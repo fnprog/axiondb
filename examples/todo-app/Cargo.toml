@@ -1,0 +1,15 @@
+[package]
+name = "todo-app"
+version = "0.1.0"
+edition = "2021"
+description = "Sample Todo application built on AxionDB (codegen, schema, columnar, pgwire)"
+
+[dependencies]
+axion-columnar = { path = "../../crates/axion-columnar" }
+axion-hal = { path = "../../crates/axion-hal" }
+axion-schema = { path = "../../crates/axion-schema" }
+axion-storage = { path = "../../crates/axion-storage" }
+
+[dev-dependencies]
+axion-codegen = { path = "../../crates/axion-codegen" }
+axion-pgwire = { path = "../../crates/axion-pgwire" }

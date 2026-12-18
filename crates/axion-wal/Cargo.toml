@@ -1,0 +1,8 @@
+[package]
+name = "axion-wal"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic Write-Ahead Log with Castagnoli CRC32C framing and torn-tail recovery"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }

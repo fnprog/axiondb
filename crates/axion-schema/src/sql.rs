@@ -1,0 +1,1107 @@
+//! SQL tokenizer, recursive-descent parser, index-aware planner, and executor.
+
+use std::cmp::Ordering;
+
+use axion_hal::Environment;
+
+use crate::catalog::TableEngine;
+use crate::types::{cmp_value, ColumnDef, ColumnType, SchemaError, TableSchema, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanPlan {
+    PrimaryKeyLookup,
+    IndexScan(String),
+    FullTableScan,
+    Literal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    Rows {
+        columns: Vec<(String, ColumnType)>,
+        rows: Vec<Vec<Value>>,
+        plan: ScanPlan,
+    },
+    Command {
+        tag: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Comma,
+    Semicolon,
+    LParen,
+    RParen,
+    Star,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `-- ...`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return Err(SchemaError::ParseError(
+                    "unterminated block comment".to_string(),
+                ));
+            }
+            i += 2;
+            continue;
+        }
+
+        match b {
+            b',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            b';' => {
+                tokens.push(Token::Semicolon);
+                i += 1;
+            }
+            b'(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            b'*' => {
+                tokens.push(Token::Star);
+                i += 1;
+            }
+            b'=' => {
+                tokens.push(Token::Eq);
+                i += 1;
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                tokens.push(Token::Neq);
+                i += 2;
+            }
+            b'<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    tokens.push(Token::Neq);
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    tokens.push(Token::Le);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    tokens.push(Token::Ge);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Gt);
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let ch = sql[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                    if ch == '\'' {
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            s.push('\'');
+                            i += 1;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        s.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(SchemaError::ParseError(
+                        "unterminated string literal".to_string(),
+                    ));
+                }
+                tokens.push(Token::Str(s));
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(SchemaError::ParseError(
+                        "unterminated quoted identifier".to_string(),
+                    ));
+                }
+                let ident = sql[start..i].to_ascii_lowercase();
+                i += 1;
+                tokens.push(Token::Ident(ident));
+            }
+            b'0'..=b'9' => {
+                let (tok, next_i) = read_number(sql, i, false)?;
+                tokens.push(tok);
+                i = next_i;
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() => {
+                let (tok, next_i) = read_number(sql, i + 1, true)?;
+                tokens.push(tok);
+                i = next_i;
+            }
+            _ if is_ident_start(b) => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+                tokens.push(Token::Ident(sql[start..i].to_ascii_lowercase()));
+            }
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "unexpected character '{}' in SQL",
+                    other as char
+                )))
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+fn read_number(sql: &str, start: usize, negative: bool) -> Result<(Token, usize), SchemaError> {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    let mut has_dot = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            i += 1;
+        } else if bytes[i] == b'.' && !has_dot {
+            has_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let slice = &sql[start..i];
+    let raw = if negative {
+        format!("-{slice}")
+    } else {
+        slice.to_string()
+    };
+    if has_dot {
+        let f = raw
+            .parse::<f64>()
+            .map_err(|_| SchemaError::ParseError(format!("invalid float literal: {raw}")))?;
+        Ok((Token::Float(f), i))
+    } else {
+        let v = raw
+            .parse::<i64>()
+            .map_err(|_| SchemaError::ParseError(format!("invalid integer literal: {raw}")))?;
+        Ok((Token::Int(v), i))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+enum Predicate {
+    Cmp { col: String, op: CmpOp, val: Value },
+    IsNull { col: String, negated: bool },
+}
+
+#[derive(Debug, Clone)]
+enum Projection {
+    All,
+    Columns(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+enum Stmt {
+    CreateTable {
+        name: String,
+        columns: Vec<ColumnDef>,
+        if_not_exists: bool,
+    },
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
+        unique: bool,
+        if_not_exists: bool,
+    },
+    Insert {
+        table: String,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+    },
+    Select {
+        projection: Projection,
+        table: String,
+        predicates: Vec<Predicate>,
+        order_by: Option<(String, bool)>, // (col, asc)
+        limit: Option<usize>,
+    },
+    Update {
+        table: String,
+        assignments: Vec<(String, Value)>,
+        predicates: Vec<Predicate>,
+    },
+    Delete {
+        table: String,
+        predicates: Vec<Predicate>,
+    },
+    ShowTables,
+    SelectLiteral {
+        name: String,
+        col_type: ColumnType,
+        val: Value,
+    },
+    NoOpCommand(String),
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn eat_ident(&mut self, kw: &str) -> bool {
+        match self.peek() {
+            Some(Token::Ident(s)) if s == kw => {
+                self.pos += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, SchemaError> {
+        match self.next() {
+            Some(Token::Ident(s)) => Ok(s.clone()),
+            other => Err(SchemaError::ParseError(format!(
+                "expected identifier, got {other:?}"
+            ))),
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), SchemaError> {
+        if self.eat_ident(kw) {
+            Ok(())
+        } else {
+            Err(SchemaError::ParseError(format!(
+                "expected keyword '{kw}', got {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    fn eat(&mut self, expected: &Token) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: &Token) -> Result<(), SchemaError> {
+        if self.eat(expected) {
+            Ok(())
+        } else {
+            Err(SchemaError::ParseError(format!(
+                "expected {expected:?}, got {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    fn parse_all(&mut self) -> Result<Vec<Stmt>, SchemaError> {
+        let mut stmts = Vec::new();
+        while let Some(tok) = self.peek() {
+            if *tok == Token::Semicolon {
+                self.pos += 1;
+                continue;
+            }
+            stmts.push(self.parse_stmt()?);
+            if let Some(Token::Semicolon) = self.peek() {
+                self.pos += 1;
+            } else if self.peek().is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "expected ';' between statements, got {:?}",
+                    self.peek()
+                )));
+            }
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, SchemaError> {
+        let kw = self.expect_ident()?;
+        match kw.as_str() {
+            "create" => self.parse_create(),
+            "insert" => self.parse_insert(),
+            "select" => self.parse_select(),
+            "update" => self.parse_update(),
+            "delete" => self.parse_delete(),
+            "show" => {
+                self.expect_kw("tables")?;
+                Ok(Stmt::ShowTables)
+            }
+            "set" => {
+                while let Some(tok) = self.peek() {
+                    if *tok == Token::Semicolon {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Ok(Stmt::NoOpCommand("SET".to_string()))
+            }
+            "begin" => {
+                let _ = self.eat_ident("transaction");
+                Ok(Stmt::NoOpCommand("BEGIN".to_string()))
+            }
+            "commit" => {
+                let _ = self.eat_ident("transaction");
+                Ok(Stmt::NoOpCommand("COMMIT".to_string()))
+            }
+            "rollback" => {
+                let _ = self.eat_ident("transaction");
+                Ok(Stmt::NoOpCommand("ROLLBACK".to_string()))
+            }
+            other => Err(SchemaError::ParseError(format!(
+                "unsupported SQL statement starting with '{other}'"
+            ))),
+        }
+    }
+
+    fn parse_create(&mut self) -> Result<Stmt, SchemaError> {
+        if self.eat_ident("table") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.parse_column_def()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(Stmt::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+            });
+        }
+
+        let unique = self.eat_ident("unique");
+        if self.eat_ident("index") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect_kw("on")?;
+            let table = self.expect_ident()?;
+            self.expect(&Token::LParen)?;
+            let column = self.expect_ident()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Stmt::CreateIndex {
+                name,
+                table,
+                column,
+                unique,
+                if_not_exists,
+            });
+        }
+
+        Err(SchemaError::ParseError(
+            "expected TABLE or [UNIQUE] INDEX after CREATE".to_string(),
+        ))
+    }
+
+    fn eat_if_not_exists(&mut self) -> Result<bool, SchemaError> {
+        if self.eat_ident("if") {
+            self.expect_kw("not")?;
+            self.expect_kw("exists")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, SchemaError> {
+        let name = self.expect_ident()?;
+        let type_kw = self.expect_ident()?;
+        let col_type = match type_kw.as_str() {
+            "int" | "integer" | "bigint" | "smallint" | "int8" | "int4" => ColumnType::Int,
+            "float" | "double" | "real" | "float8" => ColumnType::Float,
+            "bool" | "boolean" => ColumnType::Bool,
+            "text" | "varchar" | "char" => {
+                if self.eat(&Token::LParen) {
+                    let _ = self.next();
+                    self.expect(&Token::RParen)?;
+                }
+                ColumnType::Text
+            }
+            "blob" | "bytea" => ColumnType::Blob,
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "unsupported column type '{other}'"
+                )))
+            }
+        };
+
+        let mut nullable = true;
+        let mut primary_key = false;
+        let mut unique = false;
+
+        loop {
+            if self.eat_ident("primary") {
+                self.expect_kw("key")?;
+                primary_key = true;
+                nullable = false;
+                unique = true;
+            } else if self.eat_ident("unique") {
+                unique = true;
+            } else if self.eat_ident("not") {
+                self.expect_kw("null")?;
+                nullable = false;
+            } else if self.eat_ident("null") {
+                nullable = true;
+            } else {
+                break;
+            }
+        }
+
+        Ok(ColumnDef {
+            name,
+            col_type,
+            nullable,
+            primary_key,
+            unique,
+        })
+    }
+
+    fn parse_value(&mut self) -> Result<Value, SchemaError> {
+        match self.next().cloned() {
+            Some(Token::Int(v)) => Ok(Value::Int(v)),
+            Some(Token::Float(v)) => Ok(Value::Float(v)),
+            Some(Token::Str(s)) => Ok(Value::Text(s)),
+            Some(Token::Ident(s)) if s == "true" => Ok(Value::Bool(true)),
+            Some(Token::Ident(s)) if s == "false" => Ok(Value::Bool(false)),
+            Some(Token::Ident(s)) if s == "null" => Ok(Value::Null),
+            other => Err(SchemaError::ParseError(format!(
+                "expected literal value, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_insert(&mut self) -> Result<Stmt, SchemaError> {
+        self.expect_kw("into")?;
+        let table = self.expect_ident()?;
+
+        let columns = if self.eat(&Token::LParen) {
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.expect_ident()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&Token::RParen)?;
+            Some(cols)
+        } else {
+            None
+        };
+
+        self.expect_kw("values")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect(&Token::LParen)?;
+            let mut vals = Vec::new();
+            loop {
+                vals.push(self.parse_value()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&Token::RParen)?;
+            rows.push(vals);
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+
+        Ok(Stmt::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn parse_select(&mut self) -> Result<Stmt, SchemaError> {
+        // Handle common driver/client handshake queries without a FROM clause.
+        if let Some(Token::Int(v)) = self.peek().cloned() {
+            if self.tokens.get(self.pos + 1).is_none_or(|t| *t == Token::Semicolon) {
+                self.pos += 1;
+                return Ok(Stmt::SelectLiteral {
+                    name: "?column?".to_string(),
+                    col_type: ColumnType::Int,
+                    val: Value::Int(v),
+                });
+            }
+        }
+        if let Some(Token::Ident(fn_name)) = self.peek().cloned() {
+            if matches!(
+                fn_name.as_str(),
+                "version" | "current_database" | "current_schema"
+            ) && self.tokens.get(self.pos + 1) == Some(&Token::LParen)
+            {
+                self.pos += 2;
+                self.expect(&Token::RParen)?;
+                let val = match fn_name.as_str() {
+                    "version" => "AxionDB 0.1.0 (PostgreSQL 16 compatible wire)".to_string(),
+                    "current_database" => "axiondb".to_string(),
+                    _ => "public".to_string(),
+                };
+                return Ok(Stmt::SelectLiteral {
+                    name: fn_name,
+                    col_type: ColumnType::Text,
+                    val: Value::Text(val),
+                });
+            }
+        }
+
+        let projection = if self.eat(&Token::Star) {
+            Projection::All
+        } else {
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.expect_ident()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            Projection::Columns(cols)
+        };
+
+        self.expect_kw("from")?;
+        let table = self.expect_ident()?;
+        let predicates = if self.eat_ident("where") {
+            self.parse_predicates()?
+        } else {
+            Vec::new()
+        };
+
+        let order_by = if self.eat_ident("order") {
+            self.expect_kw("by")?;
+            let col = self.expect_ident()?;
+            let asc = if self.eat_ident("desc") {
+                false
+            } else {
+                let _ = self.eat_ident("asc");
+                true
+            };
+            Some((col, asc))
+        } else {
+            None
+        };
+
+        let limit = if self.eat_ident("limit") {
+            match self.next() {
+                Some(Token::Int(n)) if *n >= 0 => Some(*n as usize),
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected non-negative LIMIT integer, got {other:?}"
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(Stmt::Select {
+            projection,
+            table,
+            predicates,
+            order_by,
+            limit,
+        })
+    }
+
+    fn parse_update(&mut self) -> Result<Stmt, SchemaError> {
+        let table = self.expect_ident()?;
+        self.expect_kw("set")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let val = self.parse_value()?;
+            assignments.push((col, val));
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+        let predicates = if self.eat_ident("where") {
+            self.parse_predicates()?
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::Update {
+            table,
+            assignments,
+            predicates,
+        })
+    }
+
+    fn parse_delete(&mut self) -> Result<Stmt, SchemaError> {
+        self.expect_kw("from")?;
+        let table = self.expect_ident()?;
+        let predicates = if self.eat_ident("where") {
+            self.parse_predicates()?
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::Delete { table, predicates })
+    }
+
+    fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
+        let mut preds = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            if self.eat_ident("is") {
+                let negated = self.eat_ident("not");
+                self.expect_kw("null")?;
+                preds.push(Predicate::IsNull { col, negated });
+            } else {
+                let op = match self.next() {
+                    Some(Token::Eq) => CmpOp::Eq,
+                    Some(Token::Neq) => CmpOp::Neq,
+                    Some(Token::Lt) => CmpOp::Lt,
+                    Some(Token::Le) => CmpOp::Le,
+                    Some(Token::Gt) => CmpOp::Gt,
+                    Some(Token::Ge) => CmpOp::Ge,
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "expected comparison operator, got {other:?}"
+                        )))
+                    }
+                };
+                let val = self.parse_value()?;
+                preds.push(Predicate::Cmp { col, op, val });
+            }
+
+            if self.eat_ident("and") {
+                continue;
+            }
+            break;
+        }
+        Ok(preds)
+    }
+}
+
+struct BoundPred {
+    col_idx: usize,
+    kind: BoundPredKind,
+}
+
+enum BoundPredKind {
+    Cmp(CmpOp, Value),
+    IsNull(bool),
+}
+
+fn bind_predicates(
+    schema: &TableSchema,
+    preds: &[Predicate],
+) -> Result<Vec<BoundPred>, SchemaError> {
+    let mut out = Vec::with_capacity(preds.len());
+    for p in preds {
+        match p {
+            Predicate::Cmp { col, op, val } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                let coerced = val.coerce_for_column(schema.columns[col_idx].col_type)?;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Cmp(op.clone(), coerced),
+                });
+            }
+            Predicate::IsNull { col, negated } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::IsNull(*negated),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
+    for p in preds {
+        let cell = &row[p.col_idx];
+        match &p.kind {
+            BoundPredKind::IsNull(negated) => {
+                let is_null = cell.is_null();
+                if *negated && is_null {
+                    return false;
+                }
+                if !*negated && !is_null {
+                    return false;
+                }
+            }
+            BoundPredKind::Cmp(op, rhs) => {
+                if cell.is_null() || rhs.is_null() {
+                    return false;
+                }
+                let ord = cmp_value(cell, rhs);
+                let ok = match op {
+                    CmpOp::Eq => ord == Ordering::Equal,
+                    CmpOp::Neq => ord != Ordering::Equal,
+                    CmpOp::Lt => ord == Ordering::Less,
+                    CmpOp::Le => ord != Ordering::Greater,
+                    CmpOp::Gt => ord == Ordering::Greater,
+                    CmpOp::Ge => ord != Ordering::Less,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+impl<E: Environment> TableEngine<E> {
+    /// Parses and executes one or more semicolon-separated SQL statements.
+    pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
+        let tokens = tokenize(sql)?;
+        let mut parser = Parser {
+            tokens: &tokens,
+            pos: 0,
+        };
+        let stmts = parser.parse_all()?;
+        let mut results = Vec::with_capacity(stmts.len());
+
+        for stmt in stmts {
+            results.push(self.exec_stmt(stmt)?);
+        }
+        Ok(results)
+    }
+
+    fn fetch_candidates(
+        &self,
+        schema: &TableSchema,
+        bound: &[BoundPred],
+    ) -> Result<(Vec<Vec<Value>>, ScanPlan), SchemaError> {
+        // 1. Primary key equality lookup
+        for p in bound {
+            if p.col_idx == schema.pk_idx {
+                if let BoundPredKind::Cmp(CmpOp::Eq, val) = &p.kind {
+                    if !val.is_null() {
+                        let rows = match self.get_by_pk(&schema.name, val)? {
+                            Some(r) => vec![r],
+                            None => Vec::new(),
+                        };
+                        return Ok((rows, ScanPlan::PrimaryKeyLookup));
+                    }
+                }
+            }
+        }
+
+        // 2. Secondary index equality lookup (prefer unique indexes first)
+        let mut best_idx = None;
+        for p in bound {
+            if let BoundPredKind::Cmp(CmpOp::Eq, val) = &p.kind {
+                if let Some(idx_def) = schema.index_for_column(p.col_idx) {
+                    if idx_def.unique && !val.is_null() {
+                        best_idx = Some((idx_def, val));
+                        break;
+                    }
+                    if best_idx.is_none() && (!idx_def.unique || !val.is_null()) {
+                        best_idx = Some((idx_def, val));
+                    }
+                }
+            }
+        }
+
+        if let Some((idx_def, val)) = best_idx {
+            let rows = self.lookup_by_index(&schema.name, idx_def.id, val)?;
+            return Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())));
+        }
+
+        // 3. Fallback full table scan
+        let rows = self.scan_table(&schema.name)?;
+        Ok((rows, ScanPlan::FullTableScan))
+    }
+
+    fn exec_stmt(&mut self, stmt: Stmt) -> Result<QueryResult, SchemaError> {
+        match stmt {
+            Stmt::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+            } => {
+                self.create_table(&name, columns, if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE TABLE".to_string(),
+                })
+            }
+            Stmt::CreateIndex {
+                name,
+                table,
+                column,
+                unique,
+                if_not_exists,
+            } => {
+                self.create_index(&table, &name, &column, unique, if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE INDEX".to_string(),
+                })
+            }
+            Stmt::Insert {
+                table,
+                columns,
+                rows,
+            } => {
+                let schema = self.get_table(&table)?;
+                let mapped_rows = if let Some(col_names) = columns {
+                    let mut col_indices = Vec::with_capacity(col_names.len());
+                    for cname in &col_names {
+                        let idx = schema
+                            .column_index(cname)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(cname.clone()))?;
+                        if col_indices.contains(&idx) {
+                            return Err(SchemaError::DuplicateColumn(cname.clone()));
+                        }
+                        col_indices.push(idx);
+                    }
+                    let mut out_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row.len() != col_indices.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "INSERT column count ({}) does not match VALUES count ({})",
+                                col_indices.len(),
+                                row.len()
+                            )));
+                        }
+                        let mut full = vec![Value::Null; schema.columns.len()];
+                        for (val, &target_idx) in row.into_iter().zip(&col_indices) {
+                            full[target_idx] = val;
+                        }
+                        out_rows.push(full);
+                    }
+                    out_rows
+                } else {
+                    rows
+                };
+                let count = mapped_rows.len();
+                self.insert_rows(&table, mapped_rows)?;
+                Ok(QueryResult::Command {
+                    tag: format!("INSERT 0 {count}"),
+                })
+            }
+            Stmt::Select {
+                projection,
+                table,
+                predicates,
+                order_by,
+                limit,
+            } => {
+                let schema = self.get_table(&table)?;
+                let bound = bind_predicates(&schema, &predicates)?;
+                let (candidates, plan) = self.fetch_candidates(&schema, &bound)?;
+
+                let mut matched: Vec<Vec<Value>> = candidates
+                    .into_iter()
+                    .filter(|r| row_matches(r, &bound))
+                    .collect();
+
+                if let Some((order_col, asc)) = order_by {
+                    let col_idx = schema
+                        .column_index(&order_col)
+                        .ok_or_else(|| SchemaError::ColumnNotFound(order_col))?;
+                    matched.sort_by(|a, b| {
+                        let ord = cmp_value(&a[col_idx], &b[col_idx]);
+                        if asc {
+                            ord
+                        } else {
+                            ord.reverse()
+                        }
+                    });
+                }
+
+                if let Some(lim) = limit {
+                    matched.truncate(lim);
+                }
+
+                let (proj_indices, columns): (Vec<usize>, Vec<(String, ColumnType)>) =
+                    match projection {
+                        Projection::All => (
+                            (0..schema.columns.len()).collect(),
+                            schema
+                                .columns
+                                .iter()
+                                .map(|c| (c.name.clone(), c.col_type))
+                                .collect(),
+                        ),
+                        Projection::Columns(names) => {
+                            let mut idxs = Vec::with_capacity(names.len());
+                            let mut cols = Vec::with_capacity(names.len());
+                            for name in names {
+                                let idx = schema
+                                    .column_index(&name)
+                                    .ok_or(SchemaError::ColumnNotFound(name))?;
+                                let c = &schema.columns[idx];
+                                idxs.push(idx);
+                                cols.push((c.name.clone(), c.col_type));
+                            }
+                            (idxs, cols)
+                        }
+                    };
+
+                let projected_rows = matched
+                    .into_iter()
+                    .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
+                    .collect();
+
+                Ok(QueryResult::Rows {
+                    columns,
+                    rows: projected_rows,
+                    plan,
+                })
+            }
+            Stmt::Update {
+                table,
+                assignments,
+                predicates,
+            } => {
+                let schema = self.get_table(&table)?;
+                let bound = bind_predicates(&schema, &predicates)?;
+                let mut bound_assigns = Vec::with_capacity(assignments.len());
+                for (col, val) in assignments {
+                    let idx = schema
+                        .column_index(&col)
+                        .ok_or(SchemaError::ColumnNotFound(col))?;
+                    let coerced = val.coerce_for_column(schema.columns[idx].col_type)?;
+                    bound_assigns.push((idx, coerced));
+                }
+
+                let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
+                let mut updates = Vec::new();
+                for old_row in candidates {
+                    if row_matches(&old_row, &bound) {
+                        let mut new_row = old_row.clone();
+                        for (idx, val) in &bound_assigns {
+                            new_row[*idx] = val.clone();
+                        }
+                        updates.push((old_row, new_row));
+                    }
+                }
+                let updated = self.update_rows_by_pk(&table, updates)?;
+                Ok(QueryResult::Command {
+                    tag: format!("UPDATE {updated}"),
+                })
+            }
+            Stmt::Delete { table, predicates } => {
+                let schema = self.get_table(&table)?;
+                let bound = bind_predicates(&schema, &predicates)?;
+                let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
+                let to_delete: Vec<Vec<Value>> = candidates
+                    .into_iter()
+                    .filter(|r| row_matches(r, &bound))
+                    .collect();
+                let deleted = self.delete_rows(&table, &to_delete)?;
+                Ok(QueryResult::Command {
+                    tag: format!("DELETE {deleted}"),
+                })
+            }
+            Stmt::ShowTables => {
+                let names = self.list_tables()?;
+                let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![("table_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::SelectLiteral {
+                name,
+                col_type,
+                val,
+            } => Ok(QueryResult::Rows {
+                columns: vec![(name, col_type)],
+                rows: vec![vec![val]],
+                plan: ScanPlan::Literal,
+            }),
+            Stmt::NoOpCommand(tag) => Ok(QueryResult::Command { tag }),
+        }
+    }
+}

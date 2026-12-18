@@ -1,0 +1,9 @@
+[package]
+name = "axion-storage"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal transactional StorageEngine trait and WAL-backed RowStore for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-wal = { path = "../axion-wal" }

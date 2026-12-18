@@ -1,0 +1,520 @@
+use std::path::PathBuf;
+use std::process;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axion_codegen::{generate_rust, parse_schema};
+use axion_consensus::run_cluster_simulation;
+use axion_hal::OsEnv;
+use axion_pgwire::PgServer;
+use axion_schema::TableEngine;
+use axion_storage::{RowStore, StorageEngine, WriteBatch};
+use axion_wal::run_wal_crash_simulation;
+
+fn print_usage() {
+    eprintln!(
+        "AxionDB CLI (Phase 3 Columnar, Codegen, Schema, PGWire & Replication)\n\
+         \n\
+         USAGE:\n\
+         \taxion sim [--seed <u64>] [--cycles <usize>]\n\
+         \taxion cluster-sim [--nodes <usize>] [--ticks <u64>] [--seed <u64>]\n\
+         \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
+         \taxion serve [--addr <host:port>] [--data-dir <path>]\n\
+         \taxion compile <schema.axion> [--out <file.rs>]\n\
+         \n\
+         OPTIONS (sim):\n\
+         \t--seed <u64>         Deterministic PRNG seed (default: 42)\n\
+         \t--cycles <usize>     Number of simulated operations (default: 100000)\n\
+         \n\
+         OPTIONS (cluster-sim):\n\
+         \t--nodes <usize>      Number of Raft nodes in cluster (default: 5)\n\
+         \t--ticks <u64>        Number of virtual simulation ticks (default: 5000)\n\
+         \t--seed <u64>         Deterministic PRNG seed (default: 42)\n\
+         \n\
+         OPTIONS (bench):\n\
+         \t--ops <usize>        Number of buffered/get operations (default: 2000)\n\
+         \t--batch-size <usize> Keys per synced WriteBatch (default: 10)\n\
+         \n\
+         OPTIONS (serve):\n\
+         \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
+         \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
+         \n\
+         OPTIONS (compile):\n\
+         \t--out <file.rs>      Write generated Rust to file instead of stdout\n\
+         \n\
+         \t-h, --help           Print help"
+    );
+}
+
+fn parse_sim_args(args: &[String]) -> Result<(u64, usize), String> {
+    let mut seed: u64 = 42;
+    let mut cycles: usize = 100_000;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seed".to_string())?;
+                seed = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seed value: {val}"))?;
+            }
+            "--cycles" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --cycles".to_string())?;
+                cycles = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cycles value: {val}"))?;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok((seed, cycles))
+}
+
+fn parse_cluster_sim_args(args: &[String]) -> Result<(usize, u64, u64), String> {
+    let mut nodes: usize = 5;
+    let mut ticks: u64 = 5_000;
+    let mut seed: u64 = 42;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nodes" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --nodes".to_string())?;
+                nodes = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --nodes value: {val}"))?;
+                if nodes == 0 {
+                    return Err("--nodes must be >= 1".to_string());
+                }
+            }
+            "--ticks" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --ticks".to_string())?;
+                ticks = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ticks value: {val}"))?;
+            }
+            "--seed" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seed".to_string())?;
+                seed = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seed value: {val}"))?;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok((nodes, ticks, seed))
+}
+
+fn parse_bench_args(args: &[String]) -> Result<(usize, usize), String> {
+    let mut ops: usize = 2_000;
+    let mut batch_size: usize = 10;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ops" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --ops".to_string())?;
+                ops = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ops value: {val}"))?;
+                if ops == 0 {
+                    return Err("--ops must be > 0".to_string());
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --batch-size".to_string())?;
+                batch_size = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --batch-size value: {val}"))?;
+                if batch_size == 0 {
+                    return Err("--batch-size must be > 0".to_string());
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok((ops, batch_size))
+}
+
+fn percentile(sorted: &[u128], pct: usize) -> u128 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_bench(ops: usize, batch_size: usize) {
+    let dir = std::env::temp_dir().join(format!("axiondb_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let guard = TempDirGuard(dir.clone());
+
+    let mut env = OsEnv::new(dir).expect("failed to create OsEnv bench directory");
+    let mut store = RowStore::open(&mut env, "bench").expect("failed to open RowStore");
+
+    let val = [0xABu8; 64];
+    let keys: Vec<Vec<u8>> = (0..ops)
+        .map(|i| format!("key:{i:08}").into_bytes())
+        .collect();
+
+    let t_put = Instant::now();
+    for k in &keys {
+        store.put(k, &val).expect("put failed");
+    }
+    store.flush().expect("flush failed");
+    let put_elapsed = t_put.elapsed();
+    let put_ops_sec = (ops as f64) / put_elapsed.as_secs_f64().max(1e-9);
+
+    let num_batches = (ops / batch_size).max(1);
+    let mut latencies_us = Vec::with_capacity(num_batches);
+    let t_batches = Instant::now();
+    for b in 0..num_batches {
+        let mut batch = WriteBatch::new();
+        for j in 0..batch_size {
+            let k = format!("batch:{b:06}:{j:04}").into_bytes();
+            batch.put(k, val);
+        }
+        let t_one = Instant::now();
+        store.apply_batch(&batch).expect("apply_batch failed");
+        store.flush().expect("batch flush failed");
+        latencies_us.push(t_one.elapsed().as_micros());
+    }
+    let batch_elapsed = t_batches.elapsed();
+    latencies_us.sort_unstable();
+    let batches_sec = (num_batches as f64) / batch_elapsed.as_secs_f64().max(1e-9);
+
+    let t_get = Instant::now();
+    for k in &keys {
+        let got = store.get(k).expect("get failed");
+        assert!(got.is_some());
+    }
+    let get_elapsed = t_get.elapsed();
+    let get_ops_sec = (ops as f64) / get_elapsed.as_secs_f64().max(1e-9);
+
+    let t_ckpt = Instant::now();
+    let ckpt = store.checkpoint(&mut env).expect("checkpoint failed");
+    let ckpt_ms = t_ckpt.elapsed().as_secs_f64() * 1000.0;
+    drop(store);
+
+    let t_open = Instant::now();
+    let reopened = RowStore::open(&mut env, "bench").expect("reopen failed");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(reopened.len(), ckpt.entries_written);
+    drop(reopened);
+    drop(guard);
+
+    println!(
+        "AxionDB OsEnv Benchmark\n\
+         \tops:                    {}\n\
+         \tbatch_size:             {}\n\
+         \tbuffered_put_flush:     {:.0} ops/s ({:.2} ms)\n\
+         \tsynced_write_batches:   {:.1} batches/s (p50={} us, p95={} us, p99={} us)\n\
+         \tpoint_get:              {:.0} ops/s ({:.2} ms)\n\
+         \tcheckpoint ({} rows): {:.2} ms\n\
+         \tcold_reopen:            {:.2} ms",
+        ops,
+        batch_size,
+        put_ops_sec,
+        put_elapsed.as_secs_f64() * 1000.0,
+        batches_sec,
+        percentile(&latencies_us, 50),
+        percentile(&latencies_us, 95),
+        percentile(&latencies_us, 99),
+        get_ops_sec,
+        get_elapsed.as_secs_f64() * 1000.0,
+        ckpt.entries_written,
+        ckpt_ms,
+        open_ms,
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print_usage();
+        return;
+    }
+
+    match args[0].as_str() {
+        "sim" => {
+            let (seed, cycles) = match parse_sim_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+
+            let report = run_wal_crash_simulation(seed, cycles);
+            println!(
+                "AxionDB WAL DST PASSED\n\
+                 \tseed:                   {}\n\
+                 \tops:                    {}\n\
+                 \tepochs:                 {}\n\
+                 \tcrashes:                {}\n\
+                 \tappended_records:       {}\n\
+                 \tsynced_records:         {}\n\
+                 \trecovered_records:      {}\n\
+                 \ttruncated_bytes:        {}\n\
+                 \ttorn_writes_injected:   {}\n\
+                 \tcorrupted_tails:        {}\n\
+                 \tio_errors_injected:     {}\n\
+                 \telapsed_ms:             {}",
+                report.seed,
+                report.total_ops,
+                report.epochs,
+                report.crashes,
+                report.appended_records,
+                report.synced_records,
+                report.recovered_records,
+                report.truncated_bytes,
+                report.torn_writes_injected,
+                report.corrupted_tails_injected,
+                report.io_errors_injected,
+                report.elapsed_ms,
+            );
+        }
+        "cluster-sim" => {
+            let (nodes, ticks, seed) = match parse_cluster_sim_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+
+            let report = run_cluster_simulation(seed, nodes, ticks);
+            println!(
+                "AxionDB Raft Cluster DST PASSED\n\
+                 \tseed:                   {}\n\
+                 \tnodes:                  {}\n\
+                 \tticks:                  {}\n\
+                 \tcommitted_commands:     {}\n\
+                 \tmax_term:               {}\n\
+                 \tnode_crashes:           {}\n\
+                 \tpartitions_injected:    {}\n\
+                 \tdropped_packets:        {}\n\
+                 \tduplicated_packets:     {}\n\
+                 \telapsed_ms:             {}",
+                report.seed,
+                report.nodes,
+                report.ticks,
+                report.committed_commands,
+                report.max_term,
+                report.node_crashes,
+                report.partitions_injected,
+                report.dropped_packets,
+                report.duplicated_packets,
+                report.elapsed_ms,
+            );
+        }
+        "bench" => {
+            let (ops, batch_size) = match parse_bench_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            run_bench(ops, batch_size);
+        }
+        "serve" => {
+            let (addr, data_dir) = match parse_serve_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            run_serve(&addr, data_dir);
+        }
+        "compile" => {
+            let (schema_path, out_path) = match parse_compile_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            run_compile(&schema_path, out_path.as_deref());
+        }
+            other => {
+                eprintln!("Unknown subcommand: {other}");
+                print_usage();
+                process::exit(2);
+            }
+        }
+}
+
+fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf), String> {
+    let mut addr = "127.0.0.1:5432".to_string();
+    let mut data_dir = PathBuf::from("./axion_data");
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" => {
+                i += 1;
+                addr = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --addr".to_string())?
+                    .clone();
+            }
+            "--data-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                data_dir = PathBuf::from(val);
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok((addr, data_dir))
+}
+
+fn run_serve(addr: &str, data_dir: PathBuf) {
+    let mut env = OsEnv::new(data_dir.clone()).unwrap_or_else(|e| {
+        eprintln!("Failed to open data directory {}: {e}", data_dir.display());
+        process::exit(1);
+    });
+    let engine = TableEngine::open(&mut env, "axion").unwrap_or_else(|e| {
+        eprintln!("Failed to open TableEngine: {e}");
+        process::exit(1);
+    });
+    let server = PgServer::bind(addr, Arc::new(Mutex::new(engine))).unwrap_or_else(|e| {
+        eprintln!("Failed to bind PostgreSQL wire server at {addr}: {e}");
+        process::exit(1);
+    });
+    let bound = server.local_addr().unwrap();
+    println!(
+        "AxionDB PGWire v3 listening on {bound} (data-dir: {})",
+        data_dir.display()
+    );
+    if let Err(e) = server.serve_forever() {
+        eprintln!("Server error: {e}");
+        process::exit(1);
+    }
+}
+
+fn parse_compile_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let mut schema_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --out".to_string())?;
+                out_path = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            path => {
+                if schema_path.is_some() {
+                    return Err(format!("unexpected extra argument: {path}"));
+                }
+                schema_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let schema = schema_path.ok_or_else(|| "missing <schema.axion> path".to_string())?;
+    Ok((schema, out_path))
+}
+
+fn run_compile(schema_path: &std::path::Path, out_path: Option<&std::path::Path>) {
+    let src = std::fs::read_to_string(schema_path).unwrap_or_else(|e| {
+        eprintln!("Failed to read {}: {e}", schema_path.display());
+        process::exit(1);
+    });
+    let schema = parse_schema(&src).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(1);
+    });
+    let rust_code = generate_rust(&schema);
+
+    match out_path {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(path, &rust_code).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {e}", path.display());
+                process::exit(1);
+            });
+            println!(
+                "Generated {} ({} models) -> {}",
+                schema_path.display(),
+                schema.models.len(),
+                path.display()
+            );
+        }
+        None => print!("{rust_code}"),
+    }
+}

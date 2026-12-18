@@ -1,0 +1,16 @@
+// Todo App schema compiled with `axion compile`.
+
+model TodoUser {
+    id: int @pk
+    email: text @unique
+    name: text
+}
+
+model TodoItem {
+    id: int @pk
+    owner_id: int @index
+    title: text
+    priority: int
+    done: bool @index
+    notes: text?
+}

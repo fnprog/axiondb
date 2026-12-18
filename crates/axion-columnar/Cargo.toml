@@ -1,0 +1,10 @@
+[package]
+name = "axion-columnar"
+version = "0.1.0"
+edition = "2021"
+description = "Arrow-layout columnar buffers, .axcol segments, and vectorized execution for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-storage = { path = "../axion-storage" }

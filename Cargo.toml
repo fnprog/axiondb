@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/axion-hal",
+    "crates/axion-wal",
+    "crates/axion-storage",
+    "crates/axion-consensus",
+    "crates/axion-db",
+    "crates/axion-schema",
+    "crates/axion-pgwire",
+    "crates/axion-columnar",
+    "crates/axion-codegen",
+    "crates/axion-cli",
+    "examples/todo-app",
+]
+exclude = ["inspo"]

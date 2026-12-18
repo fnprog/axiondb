@@ -1,0 +1,311 @@
+//! Order-preserving, self-delimiting key encoding and typed row serialization.
+
+use crate::types::{SchemaError, Value};
+
+const KEY_NULL: u8 = 0x00;
+const KEY_BOOL: u8 = 0x01;
+const KEY_INT: u8 = 0x02;
+const KEY_FLOAT: u8 = 0x03;
+const KEY_TEXT: u8 = 0x04;
+const KEY_BLOB: u8 = 0x05;
+
+pub fn catalog_next_id_key() -> Vec<u8> {
+    b"__cat:next_id".to_vec()
+}
+
+pub fn catalog_table_key(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + name.len());
+    out.extend_from_slice(b"__cat:tbl:");
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn catalog_table_bounds() -> (Vec<u8>, Vec<u8>) {
+    (b"__cat:tbl:".to_vec(), b"__cat:tbl;".to_vec())
+}
+
+pub fn row_key(table_id: u32, encoded_pk: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + encoded_pk.len());
+    out.push(b'r');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.push(0x00);
+    out.extend_from_slice(encoded_pk);
+    out
+}
+
+pub fn row_scan_bounds(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(6);
+    start.push(b'r');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    start.push(0x00);
+
+    let mut end = Vec::with_capacity(6);
+    end.push(b'r');
+    end.extend_from_slice(&table_id.to_be_bytes());
+    end.push(0x01);
+
+    (start, end)
+}
+
+pub fn unique_index_key(table_id: u32, index_id: u16, encoded_col: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + encoded_col.len());
+    out.push(b'u');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&index_id.to_be_bytes());
+    out.push(0x00);
+    out.extend_from_slice(encoded_col);
+    out
+}
+
+pub fn non_unique_index_key(
+    table_id: u32,
+    index_id: u16,
+    encoded_col: &[u8],
+    encoded_pk: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + encoded_col.len() + encoded_pk.len());
+    out.push(b'i');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&index_id.to_be_bytes());
+    out.push(0x00);
+    out.extend_from_slice(encoded_col);
+    out.extend_from_slice(encoded_pk);
+    out
+}
+
+pub fn non_unique_index_prefix_bounds(
+    table_id: u32,
+    index_id: u16,
+    encoded_col: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(8 + encoded_col.len());
+    start.push(b'i');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    start.extend_from_slice(&index_id.to_be_bytes());
+    start.push(0x00);
+    start.extend_from_slice(encoded_col);
+
+    let end = prefix_end(&start);
+    (start, end)
+}
+
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    for i in (0..end.len()).rev() {
+        if end[i] < 0xFF {
+            end[i] += 1;
+            end.truncate(i + 1);
+            return end;
+        }
+    }
+    end.push(0xFF);
+    end
+}
+
+fn push_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
+}
+
+/// Encodes a `Value` into a self-delimiting, lexicographically order-preserving byte key.
+pub fn encode_key_value(val: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    match val {
+        Value::Null => out.push(KEY_NULL),
+        Value::Bool(b) => {
+            out.push(KEY_BOOL);
+            out.push(u8::from(*b));
+        }
+        Value::Int(i) => {
+            out.push(KEY_INT);
+            let ordered = (*i as u64) ^ (1u64 << 63);
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        Value::Float(f) => {
+            out.push(KEY_FLOAT);
+            let norm = if *f == 0.0 { 0.0 } else { *f };
+            let bits = norm.to_bits();
+            let ordered = if (bits >> 63) != 0 {
+                !bits
+            } else {
+                bits ^ (1u64 << 63)
+            };
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        Value::Text(s) => {
+            out.push(KEY_TEXT);
+            push_escaped_bytes(&mut out, s.as_bytes());
+        }
+        Value::Blob(bytes) => {
+            out.push(KEY_BLOB);
+            push_escaped_bytes(&mut out, bytes);
+        }
+    }
+    out
+}
+
+/// Encodes a full row of typed `Value`s into compact little-endian bytes.
+pub fn encode_row(values: &[Value]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + values.len() * 12);
+    buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for v in values {
+        match v {
+            Value::Null => buf.push(KEY_NULL),
+            Value::Bool(b) => {
+                buf.push(KEY_BOOL);
+                buf.push(u8::from(*b));
+            }
+            Value::Int(i) => {
+                buf.push(KEY_INT);
+                buf.extend_from_slice(&i.to_le_bytes());
+            }
+            Value::Float(f) => {
+                buf.push(KEY_FLOAT);
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+            Value::Text(s) => {
+                buf.push(KEY_TEXT);
+                let bytes = s.as_bytes();
+                buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                buf.extend_from_slice(bytes);
+            }
+            Value::Blob(bytes) => {
+                buf.push(KEY_BLOB);
+                buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+    buf
+}
+
+pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SchemaError> {
+    let mut pos = 0usize;
+    let count = read_u32(bytes, &mut pos)? as usize;
+    let mut values = Vec::with_capacity(count.min(256));
+
+    for _ in 0..count {
+        let tag = read_u8(bytes, &mut pos)?;
+        let v = match tag {
+            KEY_NULL => Value::Null,
+            KEY_BOOL => Value::Bool(read_u8(bytes, &mut pos)? != 0),
+            KEY_INT => Value::Int(i64::from_le_bytes(take(bytes, &mut pos, 8)?.try_into().unwrap())),
+            KEY_FLOAT => {
+                Value::Float(f64::from_le_bytes(take(bytes, &mut pos, 8)?.try_into().unwrap()))
+            }
+            KEY_TEXT => {
+                let len = read_u32(bytes, &mut pos)? as usize;
+                let s_bytes = take(bytes, &mut pos, len)?;
+                let s = String::from_utf8(s_bytes.to_vec())
+                    .map_err(|e| SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}")))?;
+                Value::Text(s)
+            }
+            KEY_BLOB => {
+                let len = read_u32(bytes, &mut pos)? as usize;
+                let b_bytes = take(bytes, &mut pos, len)?;
+                Value::Blob(b_bytes.to_vec())
+            }
+            other => {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "unknown row value tag: {other}"
+                )))
+            }
+        };
+        values.push(v);
+    }
+
+    if pos != bytes.len() {
+        return Err(SchemaError::CorruptCatalog(
+            "trailing bytes in encoded row".to_string(),
+        ));
+    }
+    Ok(values)
+}
+
+fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SchemaError> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| SchemaError::CorruptCatalog("row decode overflow".to_string()))?;
+    if end > bytes.len() {
+        return Err(SchemaError::CorruptCatalog(
+            "unexpected EOF decoding row".to_string(),
+        ));
+    }
+    let slice = &bytes[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, SchemaError> {
+    Ok(take(bytes, pos, 1)?[0])
+}
+
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, SchemaError> {
+    Ok(u32::from_le_bytes(take(bytes, pos, 4)?.try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_order_preserving_key_encoding() {
+        let ints = [i64::MIN, -100, -1, 0, 1, 42, i64::MAX];
+        for w in ints.windows(2) {
+            assert!(
+                encode_key_value(&Value::Int(w[0])) < encode_key_value(&Value::Int(w[1])),
+                "{} vs {}",
+                w[0],
+                w[1]
+            );
+        }
+
+        let floats = [f64::NEG_INFINITY, -100.5, -0.001, 0.0, 0.001, 100.5, f64::INFINITY];
+        for w in floats.windows(2) {
+            assert!(
+                encode_key_value(&Value::Float(w[0])) < encode_key_value(&Value::Float(w[1])),
+                "{} vs {}",
+                w[0],
+                w[1]
+            );
+        }
+        assert_eq!(
+            encode_key_value(&Value::Float(-0.0)),
+            encode_key_value(&Value::Float(0.0))
+        );
+
+        let texts = ["", "a", "a\0", "a\0b", "ab", "b"];
+        for w in texts.windows(2) {
+            assert!(
+                encode_key_value(&Value::Text(w[0].to_string()))
+                    < encode_key_value(&Value::Text(w[1].to_string())),
+                "{:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_row_encode_decode_roundtrip() {
+        let row = vec![
+            Value::Int(-99),
+            Value::Float(3.5),
+            Value::Bool(true),
+            Value::Text("hello".to_string()),
+            Value::Blob(vec![0, 1, 2, 255]),
+            Value::Null,
+        ];
+        let encoded = encode_row(&row);
+        let decoded = decode_row(&encoded).unwrap();
+        assert_eq!(row, decoded);
+    }
+}

@@ -1,0 +1,41 @@
+# AxionDB Status, Benchmarks & Comparison
+
+This document captures an honest engineering assessment of where AxionDB stands at the end of Phase 3 compared to established production databases, along with measured baselines on Windows (`OsEnv`).
+
+## 1. Where AxionDB Is Strong Today
+
+- **Full-stack Deterministic Simulation Testing (DST)**: Seed-reproducible fault injection covers:
+  - WAL torn writes, partial headers, I/O errors, and bit-flips (`axion-wal`, `100,000` ops in `445 ms` release).
+  - MVCC transactions, snapshots, and checkpoint/WAL-rotation crashes (`axion-storage`).
+  - Raft leader elections, asymmetric network partitions, packet drops/duplicates/delays, gray nodes, node crashes, and `InstallSnapshot` log compaction (`axion-consensus`, `axion-db`).
+  - Secondary index consistency across crashes (`axion-schema`).
+- **Zero-dependency core**: All 10 core crates compile with pure Rust `std` (no C/C++ toolchains, OpenSSL, or `tokio`).
+- **Cohesive vertical slice**: Combines WAL + MVCC + PITR + Raft + SQL/indexes + PGWire v3 + `.axcol` columnar analytics + `.axion` codegen in one workspace.
+
+## 2. Where Production Databases Are Ahead
+
+| Dimension | Production DBs (Postgres, SQLite, TigerBeetle, DuckDB) | AxionDB (End of Phase 3) |
+| --- | --- | --- |
+| **Scale Beyond RAM** | Buffer pools / LSM SSTables page cold data to disk (terabytes on modest RAM). | `RowStore` holds live keys in an in-memory `BTreeMap` backed by WAL + snapshots (RAM-bound). |
+| **SQL & Query Optimizer** | `JOIN`s, subqueries, CTEs, window functions, cost-based planning, extended PGWire (`Bind`/`Execute`). | Single-table `SELECT` (`WHERE` ANDs, `ORDER BY`, `LIMIT`), `INSERT`/`UPDATE`/`DELETE`, PGWire Simple Query (`'Q'`) only. |
+| **Write Concurrency** | Group commit (batching many writers per `fsync`) and `io_uring` / `O_DIRECT`. | Synchronous `sync_all()` per `flush()` / `apply_batch()` under a `Mutex` in `PgServer`. |
+| **Security & Auth** | TLS, SCRAM-SHA-256, RBAC (`GRANT`/`REVOKE`), row-level security, audit logs. | `PgServer` sends `AuthenticationOk` unconditionally; no TLS or RBAC yet. |
+| **Production Mileage** | Years of fuzzing and real-world edge-case hardening. | Verified against internal DST, unit, and audit suites (`51` tests). |
+
+## 3. Measured Baselines (`OsEnv`, Windows, `--release`)
+
+### `axion bench --ops 1000 --batch-size 10`
+- **Buffered `put` + final `flush`**: `140,758 ops/s` (`7.10 ms`)
+- **Synced `WriteBatch` (10 keys/batch)**: `2,453.8 batches/s` (`p50 = 307 us`, `p95 = 770 us`, `p99 = 880 us`)
+- **Point `get`**: `4,280,822 ops/s` (`0.23 ms`)
+- **Checkpoint (`2,000` rows)**: `13.39 ms`
+- **Cold reopen**: `9.80 ms`
+
+### `todo-app --bench`
+- **Synced inserts (`1,020` rows)**: `3,552.5 ops/s` (`287.12 ms`)
+- **Secondary index queries (`1,000` queries × `50` rows)**: `45,494.9 q/s` (`21.98 ms`)
+- **Columnar `GROUP BY` (`1,000` rows)**: `0.40 ms`
+
+### Interpretation
+- **Reads & columnar analytics** are already competitive with embedded in-memory/hybrid engines due to zero IPC/deserialization overhead on `RowStore` and contiguous `.axcol` buffers.
+- **Synced writes** (~`2.4k–3.5k` ops/s) match single-writer `fsync`-per-operation storage (~`300 us` p50 per `sync_all()`). Adding **group commit** and **`io_uring`** (Phase 4) is the primary lever for 10x+ synced write throughput, alongside **LSM/SSTable disk paging** for datasets larger than RAM.

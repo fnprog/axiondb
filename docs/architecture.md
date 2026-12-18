@@ -1,0 +1,107 @@
+# AxionDB Architecture
+
+## 1. Determinism & Scheduling Model
+
+Standard Rust `async` backed by `tokio` or raw `io_uring` is non-deterministic by default: task poll ordering, timer wheel jitter, OS thread preemption, and I/O completion order vary across runs. Without controlling task scheduling, a bug triggered under load cannot be reliably replayed from a seed.
+
+AxionDB adopts a **single-threaded, tick/event-driven state-machine kernel** (inspired by TigerBeetle and FoundationDB's Flow simulation):
+
+- All core engine state transitions run deterministically without OS threads, wall-clock queries, or ambient entropy.
+- Time, randomness, disk I/O, network messages, and delayed callbacks flow through `axion_hal::Environment` and `axion_hal::Scheduler`.
+- In simulation (`SimEnv`), a single seed drives both `DeterministicRng` and `SimScheduler` (`BTreeMap<(VirtualTimestamp, u64), u64>`), guaranteeing bit-for-bit reproducible execution.
+- In production (`OsEnv` today; `io_uring` / async completion drivers in the future), real I/O completions feed back into the same state-machine step boundary, keeping the core protocol and storage logic identical across simulation and bare metal.
+
+## 2. HAL Boundary (`axion-hal`)
+
+`axion-hal` defines the strict boundary between pure deterministic logic and the outside world:
+
+- `VirtualTimestamp(pub u64)`: Monotonic simulated or elapsed time in nanoseconds/ticks.
+- `StorageFile`: Positional I/O (`read_at`, `write_at`, `sync_all`, `len`, `set_len`). Positional reads/writes avoid implicit shared cursor state.
+- `Scheduler`: Schedules virtual timer events (`schedule_after`, `next_due`, `advance_to`) deterministically.
+- `Network`: Message-passing abstraction (`send`, `recv`) with deterministic queue/fault injection hooks in `SimEnv`.
+- `Environment`: Unifies file creation/opening, virtual clock, deterministic PRNG, scheduler, and network.
+
+## 3. Write-Ahead Log Format (`axion-wal`)
+
+Every record in `axion-wal` is encoded with a fixed 20-byte little-endian header followed by `payload`:
+
+```text
++---------------+---------------+---------------+---------------+-------------------+
+| magic (4B)    | lsn (8B)      | len (4B)      | crc32c (4B)   | payload (len B)   |
+| 0x4158574C    | u64 LE        | u32 LE        | u32 LE        | [u8; len]         |
++---------------+---------------+---------------+---------------+-------------------+
+```
+
+- `magic`: `0x4158_574C` (`"AXWL"`).
+- `lsn`: Strictly contiguous 1-based log sequence number (`1, 2, 3, ...`).
+- `len`: Byte length of `payload`.
+- `crc32c`: Castagnoli CRC32C (`0x82F63B78`) computed over `[magic || lsn || len || payload]`.
+
+### Recovery Semantics
+
+On `Wal::open`:
+1. Scan sequentially from offset `0`, expecting `lsn = 1, 2, ...`.
+2. Stop scanning immediately if any of the following occurs:
+   - Fewer than 20 bytes remain (partial header / torn write).
+   - `magic != 0x4158574C`.
+   - `lsn != expected_lsn`.
+   - `offset + 20 + len > file_len` (truncated payload).
+   - Computed CRC32C does not match `crc32c`.
+3. Truncate the file back to `valid_offset` via `set_len(valid_offset)` and `sync_all()`, returning all valid records and `RecoveryStats`.
+
+## 4. Storage Boundary (`axion-storage`)
+
+`StorageEngine` is intentionally minimal and row/key-value oriented for OLTP workloads:
+
+- `get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>>`
+- `put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()>`
+- `delete(&mut self, key: &[u8]) -> IoResult<()>`
+- `apply_batch(&mut self, batch: &WriteBatch) -> IoResult<()>`
+- `scan(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>>`
+- `flush(&mut self) -> IoResult<()>`
+
+Columnar / analytical integrations (such as future Arrow `RecordBatch` exports or DataFusion `TableProvider` bridges) live behind a separate, optional `ColumnarExport` trait so transactional engines never pay for or depend on analytical abstractions.
+
+`RowStore<E: Environment>` is the single-node transactional reference engine:
+
+- **WAL mutation frames**: `0x01` (`Put`), `0x02` (`Delete`), and `0x03` (`Batch` — all-or-nothing multi-key mutations in one CRC32C-framed WAL record).
+- **Checkpoints & WAL rotation**:
+  - Snapshot (`{prefix}.snap.{lsn:016x}`) stores live key-value pairs with a 24-byte header (`magic: 0x4158534E`, `version`, `checkpoint_lsn`, `entry_count`) and trailing CRC32C.
+  - Manifest (`{prefix}.manifest`, 28 bytes) records `(checkpoint_lsn, wal_generation)` with CRC32C.
+  - `checkpoint()` syncs the active WAL, writes & syncs `.snap.tmp` -> atomic rename to `.snap`, writes & syncs `.manifest.tmp` -> atomic rename to `.manifest`, opens `{prefix}.wal.{new_gen}`, drops the old WAL handle, and removes old WAL/snapshot files. On `open()`, stale `{prefix}.*.tmp` files are cleaned up before loading the verified manifest/snapshot and replaying the active WAL segment from `checkpoint_lsn + 1`.
+- **MVCC Snapshot Isolation**:
+  - Each key stores an ascending version chain `(ts, Option<Vec<u8>>)` keyed by WAL `lsn`.
+  - `SnapshotToken` (`begin_snapshot` / `release_snapshot`) pins `read_ts` in `active_snapshots`.
+  - `Txn` (`begin_txn` / `commit_txn` / `abort_txn`) provides snapshot reads, read-your-own-writes, and optimistic **First-Committer-Wins** conflict detection (`TxnError::WriteConflict`).
+  - `gc_versions()` reclaims superseded versions and tombstones strictly older than the oldest active snapshot watermark.
+
+## 5. Deterministic Consensus (`axion-consensus`)
+
+`axion-consensus` implements a single-threaded, tick-driven Raft state machine built directly over `axion-hal` and `axion-wal`:
+
+- **Pure state-machine stepping**: `RaftNode::tick(env)` advances elections and leader heartbeats, while `RaftNode::step(env, from, msg)` processes `RequestVote`, `RequestVoteResp`, `AppendEntries`, and `AppendEntriesResp` and returns outbound `(NodeId, RaftMessage)` frames.
+- **Durable persistence**:
+  - Hard state (`{prefix}.raft_meta`, 24 bytes: `magic 0x4158524D`, `term`, `voted_for`, `crc32c`) is written atomically via `.tmp` + `sync_all()` + `rename_file()`.
+  - Replicated log entries are stored in `Wal<E>` (`{prefix}.raft_wal`), with `lsn == index` and payload `[term: u64 LE][command bytes]`. Log conflicts truncate cleanly via `Wal::truncate_after(keep_lsn)`.
+- **Commit rule**: Leaders advance `commit_index` only for entries from `self.current_term` replicated to a strict majority quorum (Raft §5.4.2).
+
+## 6. Schema Catalog, Secondary Indexes & PGWire (`axion-schema`, `axion-pgwire`)
+
+- **Key layout (`axion-schema`)**:
+  - Catalog entries: `__cat:next_id` and `__cat:tbl:<name>`.
+  - Primary rows: `['r', table_id BE, 0x00, encoded_pk]` using self-delimiting order-preserving key encoding (`Int`, `Float`, `Bool`, `Text`, `Blob`, `Null`).
+  - Unique secondary indexes: `['u', table_id BE, index_id BE, 0x00, encoded_col] -> encoded_pk`.
+  - Non-unique secondary indexes: `['i', table_id BE, index_id BE, 0x00, encoded_col, encoded_pk] -> []`.
+  - Every `INSERT`, `UPDATE`, `DELETE`, and `CREATE INDEX` backfill applies row + index mutations atomically in a single `RowStore::apply_batch`.
+- **SQL Planner**: Selects `PrimaryKeyLookup`, `IndexScan`, or `FullTableScan` for `WHERE` equality predicates before applying residual filters, `ORDER BY`, `LIMIT`, and projection.
+- **PGWire v3 (`axion-pgwire`)**: Implements startup (`SSLRequest` -> `'N'`, `StartupMessage` v3.0, `AuthenticationOk`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`), simple query `'Q'` (`RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse` with SQLSTATE codes), and `'X'` termination, exposed via `axion serve`.
+
+## 7. Columnar Analytics & Schema Codegen (`axion-columnar`, `axion-codegen`)
+
+- **Columnar Engine (`axion-columnar`)**:
+  - `TableColumnarExport` pivots rows from `TableEngine` into Arrow-compatible contiguous buffers (`NullBitmap` LSB validity mask, `Int64`/`Float64`/`Bool` slices, and `Utf8`/`Binary` offset+data buffers).
+  - Immutable `.axcol` segments store a 20-byte header (`magic: 0x4158434C`), per-column directory offsets (enabling `read_segment_projected` column pruning), contiguous column payloads, and a trailing CRC32C checksum.
+  - `exec` provides vectorized predicate filtering (`filter_batch`) and aggregations (`Count`, `Sum`, `Min`, `Max`, `Avg`, `group_by_aggregate`).
+- **Schema Codegen (`axion-codegen`)**:
+  - `parse_schema` parses declarative `.axion` models (`@pk`, `@unique`, `@index`, nullable `?` types) and validates constraints.
+  - `generate_rust` (and `axion compile <schema.axion>`) emits typed Rust structs (`to_values`, `from_values`) and a `GeneratedDb<E>` wrapper over `TableEngine<E>` with typed `insert_*`, `get_*`, `list_*`, `delete_*`, and `find_*_by_*` methods.

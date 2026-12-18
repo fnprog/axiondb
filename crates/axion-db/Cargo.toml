@@ -1,0 +1,10 @@
+[package]
+name = "axion-db"
+version = "0.1.0"
+edition = "2021"
+description = "Replicated transactional KV engine wiring axion-consensus and axion-storage"
+
+[dependencies]
+axion-consensus = { path = "../axion-consensus" }
+axion-hal = { path = "../axion-hal" }
+axion-storage = { path = "../axion-storage" }

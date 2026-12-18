@@ -1,0 +1,11 @@
+[package]
+name = "axion-codegen"
+version = "0.1.0"
+edition = "2021"
+description = "Declarative .axion schema parser and typed Rust database code generator"
+
+[dependencies]
+
+[dev-dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }

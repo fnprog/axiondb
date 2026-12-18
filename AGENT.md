@@ -1,0 +1,33 @@
+# AGENT.md — Repository Rules for AI Agents & Contributors
+
+## 1. Determinism Invariants (Core Kernel)
+
+Inside `crates/axion-hal` (excluding `fs_env.rs`), `crates/axion-wal`, and `crates/axion-storage`:
+
+- **No wall-clock time**: Never call `std::time::SystemTime`, `std::time::Instant`, or sleep functions. Always use `Environment::now()` (`VirtualTimestamp`) and `Scheduler`.
+- **No OS entropy**: Never use `rand::thread_rng()`, `getrandom`, or non-seeded randomness. Always use `Environment::random_u64()` or `DeterministicRng`.
+- **No non-deterministic iteration**: Never iterate over `std::collections::HashMap` or `std::collections::HashSet` in logic that affects state, WAL order, or outputs. Use `BTreeMap` and `BTreeSet`.
+- **No direct OS I/O**: Never call `std::fs` or `std::net` outside `crates/axion-hal/src/fs_env.rs` (and temporary test directories in explicit `OsEnv` integration tests). All I/O must go through `Environment` and `StorageFile`.
+- **No un-simulated async runtimes**: Do not pull `tokio` or multi-threaded executors into the kernel. The core state machine is single-threaded and deterministic.
+
+## 2. Trait & Crate Boundaries
+
+- Keep `StorageEngine` in `axion-storage` minimal and focused on transactional row operations (`get`, `put`, `delete`, `scan`, `flush`).
+- Never leak Arrow, Parquet, DataFusion, or columnar batch methods into `StorageEngine`. Columnar capabilities belong behind the separate, optional `ColumnarExport` trait and feature-gated crates.
+- Keep kernel crates dependency-free (`std` only) unless an explicit architectural decision adds a vetted dependency.
+
+## 3. Testing & Reproducibility
+
+- Every bug discovered in simulation or production must be captured as a deterministic regression test with an explicit seed (and support `AXION_SEED` in DST harnesses).
+- Verify all changes with:
+  - `cargo test --workspace`
+  - `cargo run -p axion-cli -- sim --cycles 100000 --seed 42`
+
+## 4. Reference Repositories (`inspo/`)
+
+- Never clone external reference repositories into the workspace root or tracked paths.
+- Always shallow-clone them into `inspo/<name>` using `--depth 1`:
+  ```powershell
+  git clone --depth 1 <url> inspo/<name>
+  ```
+- `inspo/` is excluded in `Cargo.toml` and ignored in `.gitignore`.

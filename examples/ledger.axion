@@ -1,0 +1,16 @@
+// Example AxionDB schema for a typed double-entry ledger.
+
+model User {
+    id: int @pk
+    email: text @unique
+    name: text
+    age: int?
+}
+
+model Account {
+    id: int @pk
+    owner_id: int @index
+    code: text @unique
+    balance: int
+    active: bool
+}

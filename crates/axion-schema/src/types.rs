@@ -1,0 +1,430 @@
+//! Schema types, typed runtime values, and error definitions for `axion-schema`.
+
+use std::cmp::Ordering;
+use std::fmt;
+
+use axion_hal::IoError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    Int,
+    Float,
+    Bool,
+    Text,
+    Blob,
+}
+
+impl ColumnType {
+    pub fn pg_oid(self) -> i32 {
+        match self {
+            ColumnType::Int => 20,   // int8
+            ColumnType::Float => 701, // float8
+            ColumnType::Bool => 16,  // bool
+            ColumnType::Text => 25,  // text
+            ColumnType::Blob => 17,  // bytea
+        }
+    }
+
+    pub fn type_size(self) -> i16 {
+        match self {
+            ColumnType::Int => 8,
+            ColumnType::Float => 8,
+            ColumnType::Bool => 1,
+            ColumnType::Text => -1,
+            ColumnType::Blob => -1,
+        }
+    }
+
+    pub fn to_tag(self) -> u8 {
+        match self {
+            ColumnType::Int => 1,
+            ColumnType::Float => 2,
+            ColumnType::Bool => 3,
+            ColumnType::Text => 4,
+            ColumnType::Blob => 5,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self, SchemaError> {
+        match tag {
+            1 => Ok(ColumnType::Int),
+            2 => Ok(ColumnType::Float),
+            3 => Ok(ColumnType::Bool),
+            4 => Ok(ColumnType::Text),
+            5 => Ok(ColumnType::Blob),
+            _ => Err(SchemaError::CorruptCatalog(format!(
+                "unknown ColumnType tag: {tag}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn matches_type(&self, col_type: ColumnType) -> bool {
+        matches!(
+            (self, col_type),
+            (Value::Null, _)
+                | (Value::Int(_), ColumnType::Int)
+                | (Value::Float(_), ColumnType::Float)
+                | (Value::Bool(_), ColumnType::Bool)
+                | (Value::Text(_), ColumnType::Text)
+                | (Value::Blob(_), ColumnType::Blob)
+        )
+    }
+
+    pub fn coerce_for_column(&self, col_type: ColumnType) -> Result<Value, SchemaError> {
+        match (self, col_type) {
+            (Value::Null, _) => Ok(Value::Null),
+            (Value::Int(i), ColumnType::Float) => Ok(Value::Float(*i as f64)),
+            (v, expected) if v.matches_type(expected) => Ok(v.clone()),
+            (v, expected) => Err(SchemaError::TypeMismatch {
+                expected,
+                got: format!("{v:?}"),
+            }),
+        }
+    }
+
+    pub fn format_pg_text(&self) -> Option<String> {
+        match self {
+            Value::Null => None,
+            Value::Int(v) => Some(v.to_string()),
+            Value::Float(v) => {
+                let norm = if *v == 0.0 { 0.0 } else { *v };
+                Some(norm.to_string())
+            }
+            Value::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+            Value::Text(s) => Some(s.clone()),
+            Value::Blob(bytes) => {
+                let mut s = String::with_capacity(2 + bytes.len() * 2);
+                s.push_str("\\x");
+                for b in bytes {
+                    s.push_str(&format!("{b:02x}"));
+                }
+                Some(s)
+            }
+        }
+    }
+}
+
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Deterministic total ordering across all `Value` variants.
+pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => norm_f64(*x).total_cmp(&norm_f64(*y)),
+        (Value::Int(x), Value::Float(y)) => norm_f64(*x as f64).total_cmp(&norm_f64(*y)),
+        (Value::Float(x), Value::Int(y)) => norm_f64(*x).total_cmp(&norm_f64(*y as f64)),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        _ => variant_rank(a).cmp(&variant_rank(b)),
+    }
+}
+
+fn variant_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) => 2,
+        Value::Float(_) => 3,
+        Value::Text(_) => 4,
+        Value::Blob(_) => 5,
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_value(self, other) == Ordering::Equal
+    }
+}
+
+impl Eq for Value {}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(cmp_value(self, other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_value(self, other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub col_type: ColumnType,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDef {
+    pub id: u16,
+    pub name: String,
+    pub column_idx: usize,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSchema {
+    pub id: u32,
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    pub pk_idx: usize,
+    pub indexes: Vec<IndexDef>,
+    pub next_index_id: u16,
+}
+
+const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
+const SCHEMA_VERSION: u8 = 1;
+
+impl TableSchema {
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+
+    pub fn index_for_column(&self, column_idx: usize) -> Option<&IndexDef> {
+        self.indexes.iter().find(|idx| idx.column_idx == column_idx)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(&SCHEMA_MAGIC.to_le_bytes());
+        buf.push(SCHEMA_VERSION);
+        buf.extend_from_slice(&self.id.to_le_bytes());
+        write_str(&mut buf, &self.name);
+        buf.extend_from_slice(&(self.pk_idx as u32).to_le_bytes());
+        buf.extend_from_slice(&self.next_index_id.to_le_bytes());
+
+        buf.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
+        for col in &self.columns {
+            write_str(&mut buf, &col.name);
+            buf.push(col.col_type.to_tag());
+            buf.push(u8::from(col.nullable));
+            buf.push(u8::from(col.primary_key));
+            buf.push(u8::from(col.unique));
+        }
+
+        buf.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
+        for idx in &self.indexes {
+            buf.extend_from_slice(&idx.id.to_le_bytes());
+            write_str(&mut buf, &idx.name);
+            buf.extend_from_slice(&(idx.column_idx as u32).to_le_bytes());
+            buf.push(u8::from(idx.unique));
+        }
+
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SchemaError> {
+        let mut r = BytesReader { bytes, pos: 0 };
+        let magic = r.read_u32()?;
+        let version = r.read_u8()?;
+        if magic != SCHEMA_MAGIC || version != SCHEMA_VERSION {
+            return Err(SchemaError::CorruptCatalog(
+                "invalid TableSchema magic or version".to_string(),
+            ));
+        }
+        let id = r.read_u32()?;
+        let name = r.read_str()?;
+        let pk_idx = r.read_u32()? as usize;
+        let next_index_id = r.read_u16()?;
+
+        let col_count = r.read_u32()? as usize;
+        let mut columns = Vec::with_capacity(col_count.min(256));
+        for _ in 0..col_count {
+            let col_name = r.read_str()?;
+            let col_type = ColumnType::from_tag(r.read_u8()?)?;
+            let nullable = r.read_u8()? != 0;
+            let primary_key = r.read_u8()? != 0;
+            let unique = r.read_u8()? != 0;
+            columns.push(ColumnDef {
+                name: col_name,
+                col_type,
+                nullable,
+                primary_key,
+                unique,
+            });
+        }
+
+        let idx_count = r.read_u32()? as usize;
+        let mut indexes = Vec::with_capacity(idx_count.min(256));
+        for _ in 0..idx_count {
+            let idx_id = r.read_u16()?;
+            let idx_name = r.read_str()?;
+            let column_idx = r.read_u32()? as usize;
+            let unique = r.read_u8()? != 0;
+            indexes.push(IndexDef {
+                id: idx_id,
+                name: idx_name,
+                column_idx,
+                unique,
+            });
+        }
+
+        if r.pos != bytes.len() {
+            return Err(SchemaError::CorruptCatalog(
+                "trailing bytes in TableSchema".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            id,
+            name,
+            columns,
+            pk_idx,
+            indexes,
+            next_index_id,
+        })
+    }
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    buf.extend_from_slice(b);
+}
+
+struct BytesReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BytesReader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], SchemaError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| SchemaError::CorruptCatalog("catalog read overflow".to_string()))?;
+        if end > self.bytes.len() {
+            return Err(SchemaError::CorruptCatalog(
+                "unexpected EOF decoding catalog".to_string(),
+            ));
+        }
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SchemaError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, SchemaError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SchemaError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn read_str(&mut self) -> Result<String, SchemaError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| SchemaError::CorruptCatalog(format!("invalid UTF-8 in catalog: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaError {
+    TableAlreadyExists(String),
+    TableNotFound(String),
+    IndexAlreadyExists(String),
+    ColumnNotFound(String),
+    DuplicateColumn(String),
+    MissingPrimaryKey(String),
+    TypeMismatch { expected: ColumnType, got: String },
+    NotNullViolation { column: String },
+    PrimaryKeyViolation { table: String },
+    UniqueViolation { table: String, index: String },
+    ParseError(String),
+    CorruptCatalog(String),
+    Io(IoError),
+}
+
+impl SchemaError {
+    pub fn sqlstate(&self) -> &'static str {
+        match self {
+            SchemaError::TableAlreadyExists(_) | SchemaError::IndexAlreadyExists(_) => "42P07",
+            SchemaError::TableNotFound(_) => "42P01",
+            SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
+            SchemaError::MissingPrimaryKey(_) | SchemaError::ParseError(_) => "42601",
+            SchemaError::TypeMismatch { .. } => "22P02",
+            SchemaError::NotNullViolation { .. } => "23502",
+            SchemaError::PrimaryKeyViolation { .. } | SchemaError::UniqueViolation { .. } => {
+                "23505"
+            }
+            SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
+        }
+    }
+}
+
+impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SchemaError::TableAlreadyExists(t) => write!(f, "table \"{t}\" already exists"),
+            SchemaError::TableNotFound(t) => write!(f, "table \"{t}\" does not exist"),
+            SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
+            SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),
+            SchemaError::DuplicateColumn(c) => write!(f, "duplicate column \"{c}\""),
+            SchemaError::MissingPrimaryKey(t) => {
+                write!(f, "table \"{t}\" must define exactly one PRIMARY KEY")
+            }
+            SchemaError::TypeMismatch { expected, got } => {
+                write!(f, "type mismatch: expected {expected:?}, got {got}")
+            }
+            SchemaError::NotNullViolation { column } => {
+                write!(f, "null value in column \"{column}\" violates not-null constraint")
+            }
+            SchemaError::PrimaryKeyViolation { table } => {
+                write!(f, "duplicate key value violates primary key constraint on \"{table}\"")
+            }
+            SchemaError::UniqueViolation { table, index } => {
+                write!(
+                    f,
+                    "duplicate key value violates unique constraint \"{index}\" on \"{table}\""
+                )
+            }
+            SchemaError::ParseError(msg) => write!(f, "syntax error: {msg}"),
+            SchemaError::CorruptCatalog(msg) => write!(f, "corrupt catalog/row: {msg}"),
+            SchemaError::Io(err) => write!(f, "storage error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
+impl From<IoError> for SchemaError {
+    fn from(err: IoError) -> Self {
+        SchemaError::Io(err)
+    }
+}
