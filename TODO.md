@@ -85,7 +85,7 @@
   - [x] `packages/axion-sync-client`: TypeScript local-first client package (v5 wire codec, localStorage/MemoryStorage persistence, pending overlays, query subscriptions, `AccessLost` eviction, counter deltas, event/change subscriptions, Node smoke test)
   - [x] `examples/sync-notes`: browser web app using the TS client with per-tab node identity, offline simulation, live query filter, archive eviction, counter likes, and sync activity log
 - [ ] Edge expansion: WASM/NAPI/FFI bindings, WebSocket/SSE/streaming transport, chunked poke framing, shared multi-client groups, reconnect/resume UX
-- [ ] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
+- [x] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
 ### Deferred Initially (Skip for Early Phase 5)
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead

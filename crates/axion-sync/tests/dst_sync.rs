@@ -923,6 +923,29 @@ fn query_converged(cluster: &SyncCluster, idx: usize, spec: &QuerySpec) -> bool 
         && replica.is_query_got(&key).unwrap_or(false)
 }
 
+fn oracle_query_converged(cluster: &SyncCluster, idx: usize, spec: &QuerySpec) -> bool {
+    let authority = cluster.auth.as_ref().unwrap();
+    let expected = authority_matching_rows(authority, spec);
+    let Some(rep) = cluster.reps[idx].as_ref() else {
+        return false;
+    };
+    if !rep.pending_count().map(|n| n == 0).unwrap_or(false)
+        || rep.query_cursor(&spec.key()).ok().flatten() != Some(authority.seq())
+    {
+        return false;
+    }
+    let Ok(rows) = rep.query_rows(spec) else {
+        return false;
+    };
+    rows.len() == expected.len()
+        && rows.iter().zip(&expected).all(|(local, remote)| {
+            local.key == remote.key
+                && local.cells == remote.cells
+                && local.deleted == remote.deleted
+                && !local.pending
+        })
+}
+
 #[test]
 fn query_sync_ships_only_matches_incremental_updates_reset_and_access_loss() {
     let spec = active_todos_spec();
@@ -2592,4 +2615,265 @@ fn query_coverage_ttl_and_eviction_policy() {
     assert_eq!(report.evicted_queries.len(), 1);
     assert_eq!(replica.desired_queries().unwrap().len(), 1);
     assert!(report.evicted_queries[0] == open_key || report.evicted_queries[0] == closed_key);
+}
+
+#[test]
+fn differential_local_vs_authority_query_oracle_and_resync_equals_fresh() {
+    for seed in 1..=4u64 {
+        let net_faults = NetworkFaultConfig {
+            drop_prob_pct: 15,
+            duplicate_prob_pct: 10,
+            max_delay_ticks: 3,
+        };
+        let mut cluster = SyncCluster::new_query(
+            seed + 200,
+            FaultConfig::lossless(),
+            net_faults,
+            2,
+        );
+        let spec = active_todos_spec();
+        for i in 0..2 {
+            cluster
+                .with_replica(i, |rep| rep.subscribe(spec.clone()))
+                .unwrap();
+        }
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for op in 1..=8u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let id = format!("row-{}", op).into_bytes();
+            let done = state & 1 == 0;
+            let patch = make_patch(
+                &id,
+                &[
+                    ("title", Value::Text(format!("title-{op}"))),
+                    ("done", Value::Bool(done)),
+                ],
+            );
+            let replica_idx = (state as usize) % 2;
+            cluster.replica_commit(replica_idx, vec![patch]);
+            if op % 3 == 0 {
+                cluster.step();
+            }
+        }
+        cluster.heal_all();
+        assert!(
+            cluster.run_until(400, |c| {
+                (0..2).all(|i| oracle_query_converged(c, i, &spec))
+            }),
+            "seed {seed}: differential oracle cluster did not converge"
+        );
+
+        let expected = authority_matching_rows(cluster.auth.as_ref().unwrap(), &spec);
+        for idx in 0..2 {
+            let local = cluster
+                .with_replica(idx, |rep| rep.query_rows(&spec))
+                .unwrap();
+            assert_eq!(
+                local.iter().map(|row| row.key.clone()).collect::<Vec<_>>(),
+                expected.iter().map(|row| row.key.clone()).collect::<Vec<_>>(),
+                "seed {seed} replica {idx}: key order mismatch"
+            );
+            for (local_row, authority_row) in local.iter().zip(&expected) {
+                assert_eq!(local_row.cells, authority_row.cells);
+                assert_eq!(local_row.deleted, authority_row.deleted);
+                assert!(!local_row.pending);
+            }
+            assert_eq!(
+                cluster
+                    .with_replica(idx, |rep| rep.query_aggregate(&QuerySpec::new(
+                        QueryShape::new("todos", schema())
+                            .filter_param("done", "done")
+                            .aggregate(AggregateSpec::Count),
+                        Binding::new().bind("done", Value::Bool(false)),
+                    )))
+                    .unwrap(),
+                Some(Value::Int(expected.len() as i64))
+            );
+        }
+
+        // A brand-new replica resyncing from scratch matches the converged replica.
+        let mut fresh_env = lossless_env(seed + 900);
+        let mut fresh = Replica::open(&mut fresh_env, "rep_fresh", node(40)).unwrap();
+        fresh.subscribe(spec.clone()).unwrap();
+        let mut replies = Vec::new();
+        for msg in fresh.outbound_query_messages().unwrap() {
+            replies.extend(
+                cluster
+                    .auth
+                    .as_mut()
+                    .unwrap()
+                    .handle_message(msg)
+                    .unwrap(),
+            );
+        }
+        fresh.apply_messages(&replies).unwrap();
+        let fresh_rows = fresh.query_rows(&spec).unwrap();
+        let existing = cluster
+            .with_replica(0, |rep| rep.query_rows(&spec))
+            .unwrap();
+        assert_eq!(fresh_rows, existing);
+        let expected = authority_matching_rows(cluster.auth.as_ref().unwrap(), &spec);
+        assert_eq!(fresh.confirmed_rows().unwrap(), expected);
+
+        // Crash/reopen the existing replica and resync: state matches fresh.
+        let mut rep = cluster.reps[0].take().unwrap();
+        drop(rep);
+        cluster.rep_envs[0].crash();
+        rep = Replica::open(&mut cluster.rep_envs[0], "rep_0", node(2)).unwrap();
+        cluster.reps[0] = Some(rep);
+        cluster.heal_all();
+        assert!(cluster.run_until(100, |c| oracle_query_converged(c, 0, &spec)));
+        let resynced = cluster
+            .with_replica(0, |rep| rep.query_rows(&spec))
+            .unwrap();
+        assert_eq!(resynced, fresh_rows);
+        assert_eq!(
+            cluster
+                .with_replica(0, |rep| rep.query_cursor(&spec.key()))
+                .unwrap(),
+            fresh.query_cursor(&spec.key()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn mutation_and_crash_matrix_around_ack_points() {
+    let spec = active_todos_spec();
+    for seed in 1..=3u64 {
+        for crash_point in 0..=3u8 {
+            let mut cluster = SyncCluster::new_query(
+                seed + 300,
+                FaultConfig::lossless(),
+                NetworkFaultConfig::lossless(),
+                1,
+            );
+            cluster
+                .with_replica(0, |rep| rep.subscribe(spec.clone()))
+                .unwrap();
+            cluster.replica_commit(
+                0,
+                vec![make_patch(
+                    b"1",
+                    &[
+                        ("title", Value::Text("matrix".into())),
+                        ("done", Value::Bool(false)),
+                    ],
+                )],
+            );
+            if crash_point == 0 {
+                let rep = cluster.reps[0].take().unwrap();
+                drop(rep);
+                cluster.rep_envs[0].crash();
+                cluster.reps[0] =
+                    Some(Replica::open(&mut cluster.rep_envs[0], "rep_0", node(2)).unwrap());
+            }
+            for step in 0..=3u8 {
+                if crash_point == 4 {
+                    // authority crash variant handled below
+                }
+                cluster.step();
+                if step + 1 == crash_point {
+                    let rep = cluster.reps[0].take().unwrap();
+                    drop(rep);
+                    cluster.rep_envs[0].crash();
+                    cluster.reps[0] = Some(
+                        Replica::open(&mut cluster.rep_envs[0], "rep_0", node(2)).unwrap(),
+                    );
+                }
+                if step == 1 && crash_point == 3 {
+                    let auth = cluster.auth.take().unwrap();
+                    drop(auth);
+                    cluster.auth_env.crash();
+                    cluster.auth =
+                        Some(SyncAuthority::open(&mut cluster.auth_env, "auth").unwrap());
+                }
+            }
+            assert!(
+                cluster.run_until(100, |c| query_converged(c, 0, &spec)),
+                "seed {seed} crash point {crash_point} did not converge"
+            );
+            let expected = authority_matching_rows(cluster.auth.as_ref().unwrap(), &spec);
+            assert_eq!(cluster.auth.as_ref().unwrap().seq(), 1);
+            assert_eq!(
+                cluster.reps[0]
+                    .as_ref()
+                    .unwrap()
+                    .pending_count()
+                    .unwrap(),
+                0
+            );
+            let actual = cluster
+                .with_replica(0, |rep| rep.query_rows(&spec))
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual[0].cells, expected[0].cells);
+        }
+    }
+}
+
+#[test]
+fn wire_corpus_pinned_v5_vectors() {
+    let tx = TxId {
+        time: TxTime::pack(1, 2),
+        node: node(3),
+    };
+    let commit = CommitUnit {
+        tx_id: tx,
+        schema_version: SchemaVersion(1),
+        patches: vec![RowPatch::new(RowKey::new("todos", b"t1".to_vec()))
+            .set("done", Value::Bool(false))],
+        read_proofs: Vec::new(),
+    };
+    let query = QuerySpec::new(
+        QueryShape::new("todos", SchemaVersion(1))
+            .filter_eq("done", Value::Bool(false))
+            .include(QueryInclude::new("users", "owner", "id"))
+            .aggregate(AggregateSpec::Count),
+        Binding::new(),
+    );
+    let vectors: Vec<(&[u8], SyncMessage)> = vec![
+        (
+            include_bytes!("fixtures/read_since.bin"),
+            SyncMessage::Read { since: Some(7) },
+        ),
+        (
+            include_bytes!("fixtures/commit_simple.bin"),
+            SyncMessage::Commit(commit),
+        ),
+        (
+            include_bytes!("fixtures/query_spec.bin"),
+            SyncMessage::SetDesired {
+                group_id: node(9),
+                queries: vec![query],
+            },
+        ),
+        (
+            include_bytes!("fixtures/policies.bin"),
+            SyncMessage::Policies {
+                version: 2,
+                policies: vec![RlsPolicy::new("todos").read_param("owner", "uid")],
+            },
+        ),
+        (
+            include_bytes!("fixtures/fate_rejected.bin"),
+            SyncMessage::Fate {
+                tx_id: tx,
+                fate: Fate::Rejected {
+                    reason: RejectionReason::SerializationConflict,
+                },
+            },
+        ),
+        (
+            include_bytes!("fixtures/get_policies.bin"),
+            SyncMessage::GetPolicies,
+        ),
+    ];
+    for (fixture, msg) in vectors {
+        assert_eq!(
+            encode_message(&msg),
+            fixture,
+            "pinned wire encoding drifted for {msg:?}"
+        );
+        assert_eq!(decode_message(fixture).unwrap(), msg);
+    }
 }
