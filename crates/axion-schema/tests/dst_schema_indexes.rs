@@ -4,6 +4,100 @@ use axion_hal::{DeterministicRng, FaultConfig, IoError, SimEnv};
 use axion_schema::{QueryResult, ScanPlan, SchemaError, TableEngine, Value};
 
 #[test]
+fn test_sql_joins_inner_left_aliases_and_qualified_columns() {
+    let mut env = SimEnv::new(4243, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_joins").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+             INSERT INTO users VALUES (1, 'alice', 'eng'), (2, 'bob', 'eng'), (3, 'carol', 'sales');
+             INSERT INTO orders VALUES (10, 1, 100), (11, 1, 25), (12, 2, 40), (13, 3, 70);",
+        )
+        .unwrap();
+
+    let inner = engine
+        .execute_sql(
+            "SELECT u.name, o.amount
+             FROM users u JOIN orders o ON u.id = o.user_id
+             WHERE o.amount >= 40
+             ORDER BY o.amount DESC;",
+        )
+        .unwrap();
+    match &inner[0] {
+        QueryResult::Rows { rows, plan, columns } => {
+            assert_eq!(*plan, ScanPlan::JoinScan);
+            assert_eq!(
+                columns,
+                &vec![
+                    ("name".to_string(), axion_schema::ColumnType::Text),
+                    ("amount".to_string(), axion_schema::ColumnType::Int)
+                ]
+            );
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![Value::Text("alice".to_string()), Value::Int(100)],
+                    vec![Value::Text("carol".to_string()), Value::Int(70)],
+                    vec![Value::Text("bob".to_string()), Value::Int(40)],
+                ]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let left = engine
+        .execute_sql(
+            "SELECT u.name, o.amount
+             FROM users u LEFT OUTER JOIN orders o ON u.id = o.user_id
+             ORDER BY u.id ASC;",
+        )
+        .unwrap();
+    match &left[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(*plan, ScanPlan::JoinScan);
+            assert_eq!(rows.len(), 4);
+            assert_eq!(
+                rows[0],
+                vec![Value::Text("alice".to_string()), Value::Int(100)]
+            );
+            assert_eq!(
+                rows[1],
+                vec![Value::Text("alice".to_string()), Value::Int(25)]
+            );
+            assert_eq!(rows[3][0], Value::Text("carol".to_string()));
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Unqualified unique columns and WHERE predicates across both tables.
+    let qualified_where = engine
+        .execute_sql(
+            "SELECT name, amount
+             FROM users INNER JOIN orders ON users.id = orders.user_id
+             WHERE users.dept = 'eng' AND amount > 30
+             ORDER BY amount ASC;",
+        )
+        .unwrap();
+    match &qualified_where[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("bob".to_string()), Value::Int(40)],
+                vec![Value::Text("alice".to_string()), Value::Int(100)],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Ambiguous unqualified columns are rejected with a parse error.
+    let ambiguous = engine.execute_sql(
+        "SELECT id FROM users JOIN orders ON users.id = orders.user_id;",
+    );
+    assert!(matches!(ambiguous, Err(SchemaError::ParseError(_))));
+}
+
+#[test]
 fn test_catalog_format_version_and_fingerprint() {
     let mut env = SimEnv::new(4242, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();

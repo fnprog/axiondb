@@ -12,6 +12,7 @@ pub enum ScanPlan {
     PrimaryKeyLookup,
     IndexScan(String),
     FullTableScan,
+    JoinScan,
     Literal,
 }
 
@@ -264,6 +265,20 @@ enum Projection {
     Columns(Vec<String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinType {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone)]
+struct JoinClause {
+    table: String,
+    alias: Option<String>,
+    join_type: JoinType,
+    on: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 enum Stmt {
     CreateTable {
@@ -286,6 +301,8 @@ enum Stmt {
     Select {
         projection: Projection,
         table: String,
+        alias: Option<String>,
+        joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
         order_by: Option<(String, bool)>, // (col, asc)
         limit: Option<usize>,
@@ -600,6 +617,38 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_table_ref(&mut self) -> Result<(String, Option<String>), SchemaError> {
+        let table = self.expect_ident()?;
+        let alias = if self.eat_ident("as") {
+            Some(self.expect_ident()?)
+        } else if let Some(Token::Ident(next)) = self.peek() {
+            if matches!(
+                next.as_str(),
+                "where"
+                    | "join"
+                    | "inner"
+                    | "left"
+                    | "right"
+                    | "full"
+                    | "cross"
+                    | "on"
+                    | "order"
+                    | "limit"
+                    | "group"
+                    | "having"
+                    | "offset"
+                    | "union"
+            ) {
+                None
+            } else {
+                Some(self.expect_ident()?)
+            }
+        } else {
+            None
+        };
+        Ok((table, alias))
+    }
+
     fn parse_select(&mut self) -> Result<Stmt, SchemaError> {
         // Handle common driver/client handshake queries without a FROM clause.
         if let Some(Token::Int(v)) = self.peek().cloned() {
@@ -648,7 +697,49 @@ impl<'a> Parser<'a> {
         };
 
         self.expect_kw("from")?;
-        let table = self.expect_ident()?;
+        let (table, alias) = self.parse_table_ref()?;
+        let mut joins = Vec::new();
+        loop {
+            let join_type = if self.eat_ident("join") {
+                Some(JoinType::Inner)
+            } else if self.eat_ident("inner") {
+                self.expect_kw("join")?;
+                Some(JoinType::Inner)
+            } else if self.eat_ident("left") {
+                let _ = self.eat_ident("outer");
+                self.expect_kw("join")?;
+                Some(JoinType::Left)
+            } else {
+                None
+            };
+            let Some(join_type) = join_type else {
+                break;
+            };
+            let (join_table, join_alias) = self.parse_table_ref()?;
+            self.expect_kw("on")?;
+            let mut on = Vec::new();
+            loop {
+                let lhs = self.expect_ident()?;
+                if !self.eat(&Token::Eq) {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected '=' in JOIN ON condition, got {:?}",
+                        self.peek()
+                    )));
+                }
+                let rhs = self.expect_ident()?;
+                on.push((lhs, rhs));
+                if self.eat_ident("and") {
+                    continue;
+                }
+                break;
+            }
+            joins.push(JoinClause {
+                table: join_table,
+                alias: join_alias,
+                join_type,
+                on,
+            });
+        }
         let predicates = if self.eat_ident("where") {
             self.parse_predicates()?
         } else {
@@ -685,6 +776,8 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Select {
             projection,
             table,
+            alias,
+            joins,
             predicates,
             order_by,
             limit,
@@ -839,6 +932,77 @@ fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+struct JoinedColumn {
+    name: String,
+    col_type: ColumnType,
+    qualifier: String,
+}
+
+fn resolve_joined_column(columns: &[JoinedColumn], name: &str) -> Result<usize, SchemaError> {
+    if let Some((qualifier, column)) = name.split_once('.') {
+        let mut found = None;
+        for (idx, col) in columns.iter().enumerate() {
+            if col.qualifier == qualifier && col.name == column {
+                if found.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "ambiguous column: {name}"
+                    )));
+                }
+                found = Some(idx);
+            }
+        }
+        return found.ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()));
+    }
+    let mut found = None;
+    for (idx, col) in columns.iter().enumerate() {
+        if col.name == name {
+            if found.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "ambiguous column: {name}"
+                )));
+            }
+            found = Some(idx);
+        }
+    }
+    found.ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))
+}
+
+fn bind_predicates_joined(
+    columns: &[JoinedColumn],
+    preds: &[Predicate],
+) -> Result<Vec<BoundPred>, SchemaError> {
+    let mut out = Vec::with_capacity(preds.len());
+    for pred in preds {
+        match pred {
+            Predicate::IsNull { col, negated } => out.push(BoundPred {
+                col_idx: resolve_joined_column(columns, col)?,
+                kind: BoundPredKind::IsNull(*negated),
+            }),
+            Predicate::Cmp { col, op, val } => out.push(BoundPred {
+                col_idx: resolve_joined_column(columns, col)?,
+                kind: BoundPredKind::Cmp(op.clone(), val.clone()),
+            }),
+        }
+    }
+    Ok(out)
+}
+
+fn join_columns_from_schema(
+    schema: &TableSchema,
+    qualifier: &str,
+) -> Vec<JoinedColumn> {
+    schema
+        .columns
+        .iter()
+        .map(|col| JoinedColumn {
+            name: col.name.clone(),
+            col_type: col.col_type,
+            qualifier: qualifier.to_string(),
+        })
+        .collect()
+}
+
 impl<E: Environment> TableEngine<E> {
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
@@ -900,6 +1064,131 @@ impl<E: Environment> TableEngine<E> {
         // 3. Fallback full table scan
         let rows = self.scan_table(&schema.name)?;
         Ok((rows, ScanPlan::FullTableScan))
+    }
+
+    fn exec_select_joined(
+        &self,
+        projection: Projection,
+        table: &str,
+        alias: Option<&str>,
+        joins: &[JoinClause],
+        predicates: &[Predicate],
+        order_by: Option<&(String, bool)>,
+        limit: Option<usize>,
+    ) -> Result<QueryResult, SchemaError> {
+        let left_schema = self.get_table(table)?;
+        let left_qualifier = alias.unwrap_or(table).to_string();
+        let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
+        let mut rows = self.scan_table(table)?;
+
+        for join in joins {
+            let right_schema = self.get_table(&join.table)?;
+            let right_qualifier = join
+                .alias
+                .clone()
+                .unwrap_or_else(|| join.table.clone());
+            let right_start = columns.len();
+            let right_col_count = right_schema.columns.len();
+            let mut right_columns = join_columns_from_schema(&right_schema, &right_qualifier);
+            columns.append(&mut right_columns);
+            let right_rows = self.scan_table(&join.table)?;
+
+            let mut on_pairs = Vec::with_capacity(join.on.len());
+            for (lhs, rhs) in &join.on {
+                let resolve_left = resolve_joined_column(&columns[..right_start], lhs);
+                let resolve_right =
+                    resolve_joined_column(&columns[right_start..], rhs).map(|idx| idx + right_start);
+                let pair = match (resolve_left, resolve_right) {
+                    (Ok(li), Ok(ri)) => (li, ri),
+                    _ => {
+                        let li = resolve_joined_column(&columns[..right_start], rhs)?;
+                        let ri = resolve_joined_column(&columns[right_start..], lhs)?
+                            + right_start;
+                        (li, ri)
+                    }
+                };
+                on_pairs.push(pair);
+            }
+
+            let mut combined = Vec::new();
+            for left_row in &rows {
+                let mut matched = false;
+                for right_row in &right_rows {
+                    let matches_all = on_pairs.iter().all(|&(li, ri)| {
+                        let lv = &left_row[li];
+                        let rv = &right_row[ri - right_start];
+                        !lv.is_null() && !rv.is_null() && cmp_value(lv, rv) == Ordering::Equal
+                    });
+                    if matches_all {
+                        let mut row = left_row.clone();
+                        row.extend(right_row.iter().cloned());
+                        combined.push(row);
+                        matched = true;
+                    }
+                }
+                if !matched && join.join_type == JoinType::Left {
+                    let mut row = left_row.clone();
+                    row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                    combined.push(row);
+                }
+            }
+            rows = combined;
+        }
+
+        let bound = bind_predicates_joined(&columns, predicates)?;
+        let mut matched: Vec<Vec<Value>> = rows
+            .into_iter()
+            .filter(|row| row_matches(row, &bound))
+            .collect();
+
+        if let Some((order_col, asc)) = order_by {
+            let col_idx = resolve_joined_column(&columns, order_col)?;
+            matched.sort_by(|a, b| {
+                let ord = cmp_value(&a[col_idx], &b[col_idx]);
+                if *asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        if let Some(lim) = limit {
+            matched.truncate(lim);
+        }
+
+        let (proj_indices, out_columns): (Vec<usize>, Vec<(String, ColumnType)>) =
+            match projection {
+                Projection::All => (
+                    (0..columns.len()).collect(),
+                    columns
+                        .iter()
+                        .map(|col| (col.name.clone(), col.col_type))
+                        .collect(),
+                ),
+                Projection::Columns(names) => {
+                    let mut idxs = Vec::with_capacity(names.len());
+                    let mut cols = Vec::with_capacity(names.len());
+                    for name in names {
+                        let idx = resolve_joined_column(&columns, &name)?;
+                        idxs.push(idx);
+                        cols.push((columns[idx].name.clone(), columns[idx].col_type));
+                    }
+                    (idxs, cols)
+                }
+            };
+        let projected_rows = matched
+            .into_iter()
+            .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: out_columns,
+            rows: projected_rows,
+            plan: if joins.is_empty() {
+                ScanPlan::FullTableScan
+            } else {
+                ScanPlan::JoinScan
+            },
+        })
     }
 
     fn exec_stmt(&mut self, stmt: Stmt) -> Result<QueryResult, SchemaError> {
@@ -971,10 +1260,23 @@ impl<E: Environment> TableEngine<E> {
             Stmt::Select {
                 projection,
                 table,
+                alias,
+                joins,
                 predicates,
                 order_by,
                 limit,
             } => {
+                if !joins.is_empty() || alias.is_some() {
+                    return self.exec_select_joined(
+                        projection,
+                        &table,
+                        alias.as_deref(),
+                        &joins,
+                        &predicates,
+                        order_by.as_ref(),
+                        limit,
+                    );
+                }
                 let schema = self.get_table(&table)?;
                 let bound = bind_predicates(&schema, &predicates)?;
                 let (candidates, plan) = self.fetch_candidates(&schema, &bound)?;
