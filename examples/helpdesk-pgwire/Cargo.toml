@@ -1,0 +1,10 @@
+[package]
+name = "helpdesk-pgwire"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-tenant helpdesk example over AxionDB PGWire with auth, RLS, RBAC, and audit logs"
+
+[dependencies]
+axion-hal = { path = "../../crates/axion-hal" }
+axion-pgwire = { path = "../../crates/axion-pgwire" }
+axion-schema = { path = "../../crates/axion-schema" }
