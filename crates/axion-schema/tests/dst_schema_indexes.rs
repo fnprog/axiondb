@@ -212,6 +212,93 @@ fn test_sql_subqueries_in_exists_scalar() {
 }
 
 #[test]
+fn test_sql_ctes_single_chained_and_with_join() {
+    let mut env = SimEnv::new(4245, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_cte").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+             INSERT INTO users VALUES
+                (1, 'alice', 'eng'), (2, 'bob', 'eng'), (3, 'carol', 'sales');
+             INSERT INTO orders VALUES (10, 1, 100), (11, 2, 40), (12, 3, 70);",
+        )
+        .unwrap();
+
+    let single = engine
+        .execute_sql(
+            "WITH eng AS (SELECT id, name FROM users WHERE dept = 'eng')
+             SELECT name FROM eng ORDER BY name ASC;",
+        )
+        .unwrap();
+    match &single[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("alice".to_string())],
+                vec![Value::Text("bob".to_string())],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let chained = engine
+        .execute_sql(
+            "WITH base AS (SELECT id, name FROM users WHERE dept = 'eng'),
+                  filtered AS (SELECT id, name FROM base WHERE id >= 2)
+             SELECT name FROM filtered ORDER BY name;",
+        )
+        .unwrap();
+    match &chained[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![Value::Text("bob".to_string())]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let joined_cte = engine
+        .execute_sql(
+            "WITH joined AS (
+                SELECT u.name, o.amount
+                FROM users u JOIN orders o ON u.id = o.user_id
+             )
+             SELECT name, amount FROM joined WHERE amount >= 70 ORDER BY amount DESC;",
+        )
+        .unwrap();
+    match &joined_cte[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("alice".to_string()), Value::Int(100)],
+                vec![Value::Text("carol".to_string()), Value::Int(70)],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // CTE with duplicate alias column names resolves via qualified names and can be joined.
+    let cte_join = engine
+        .execute_sql(
+            "WITH eng AS (SELECT id, name FROM users WHERE dept = 'eng')
+             SELECT eng.name, orders.amount
+             FROM eng JOIN orders ON eng.id = orders.user_id
+             WHERE orders.amount >= 50;",
+        )
+        .unwrap();
+    match &cte_join[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![
+                Value::Text("alice".to_string()),
+                Value::Int(100)
+            ]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
 fn test_catalog_format_version_and_fingerprint() {
     let mut env = SimEnv::new(4242, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();

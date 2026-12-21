@@ -49,5 +49,6 @@
 - [x] Basic SQL `INNER`/`LEFT` equi-`JOIN`s with table aliases, qualified/unqualified column resolution, `WHERE`/`ORDER BY`/`LIMIT`, and `ScanPlan::JoinScan`
 - [x] PGWire Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`, `$n` parameters text/binary, portal suspension, RBAC checks)
 - [x] Uncorrelated SQL `IN`/scalar/`EXISTS` subqueries in `WHERE` (including joins inside subqueries)
+- [x] Non-recursive SQL `WITH` CTEs (single, chained, and joined)
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
 - [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts

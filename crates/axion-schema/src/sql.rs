@@ -1,6 +1,7 @@
 //! SQL tokenizer, recursive-descent parser, index-aware planner, and executor.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use axion_hal::Environment;
 
@@ -336,6 +337,10 @@ enum Stmt {
         col_type: ColumnType,
         val: Value,
     },
+    With {
+        ctes: Vec<(String, Stmt)>,
+        body: Box<Stmt>,
+    },
     NoOpCommand(String),
 }
 
@@ -431,6 +436,7 @@ impl<'a> Parser<'a> {
             "create" => self.parse_create(),
             "insert" => self.parse_insert(),
             "select" => self.parse_select(),
+            "with" => self.parse_with(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
             "show" => {
@@ -628,6 +634,29 @@ impl<'a> Parser<'a> {
             table,
             columns,
             rows,
+        })
+    }
+
+    fn parse_with(&mut self) -> Result<Stmt, SchemaError> {
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            self.expect_kw("as")?;
+            self.expect(&Token::LParen)?;
+            self.expect_kw("select")?;
+            let query = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            ctes.push((name, query));
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+        self.expect_kw("select")?;
+        let body = self.parse_select()?;
+        Ok(Stmt::With {
+            ctes,
+            body: Box::new(body),
         })
     }
 
@@ -1026,6 +1055,12 @@ fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
 }
 
 #[derive(Debug, Clone)]
+struct CteTable {
+    columns: Vec<(String, ColumnType)>,
+    rows: Vec<Vec<Value>>,
+}
+
+#[derive(Debug, Clone)]
 struct JoinedColumn {
     name: String,
     col_type: ColumnType,
@@ -1166,11 +1201,45 @@ impl<E: Environment> TableEngine<E> {
         Ok((rows, ScanPlan::FullTableScan))
     }
 
+    fn load_source(
+        &self,
+        name: &str,
+        ctes: &BTreeMap<String, CteTable>,
+    ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
+        if let Some(cte) = ctes.get(name) {
+            let columns = cte
+                .columns
+                .iter()
+                .map(|(col_name, col_type)| ColumnDef {
+                    name: col_name.clone(),
+                    col_type: *col_type,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                })
+                .collect();
+            let schema = TableSchema {
+                id: 0,
+                name: name.to_string(),
+                columns,
+                pk_idx: 0,
+                indexes: Vec::new(),
+                next_index_id: 1,
+            };
+            Ok((schema, cte.rows.clone()))
+        } else {
+            let schema = self.get_table(name)?;
+            let rows = self.scan_table(name)?;
+            Ok((schema, rows))
+        }
+    }
+
     fn row_matches_subquery_preds(
         &self,
         columns: &[JoinedColumn],
         row: &[Value],
         preds: &[&Predicate],
+        ctes: &BTreeMap<String, CteTable>,
     ) -> Result<bool, SchemaError> {
         for pred in preds {
             match pred {
@@ -1180,7 +1249,7 @@ impl<E: Environment> TableEngine<E> {
                     stmt,
                 } => {
                     let idx = resolve_joined_column(columns, col)?;
-                    let (rows, col_types) = self.eval_subquery(stmt)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "IN subquery must return exactly one column".to_string(),
@@ -1202,7 +1271,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 Predicate::CmpSubquery { col, op, stmt } => {
                     let idx = resolve_joined_column(columns, col)?;
-                    let (rows, col_types) = self.eval_subquery(stmt)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "scalar subquery must return exactly one column".to_string(),
@@ -1227,7 +1296,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 Predicate::Exists { negated, stmt } => {
-                    let (rows, _) = self.eval_subquery(stmt)?;
+                    let (_, rows) = self.eval_subquery(stmt, ctes)?;
                     let exists = !rows.is_empty();
                     let ok = if *negated { !exists } else { exists };
                     if !ok {
@@ -1244,7 +1313,11 @@ impl<E: Environment> TableEngine<E> {
         Ok(true)
     }
 
-    fn eval_subquery(&self, stmt: &Stmt) -> Result<(Vec<Vec<Value>>, Vec<ColumnType>), SchemaError> {
+    fn eval_subquery(
+        &self,
+        stmt: &Stmt,
+        ctes: &BTreeMap<String, CteTable>,
+    ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), SchemaError> {
         match stmt {
             Stmt::Select {
                 projection,
@@ -1263,19 +1336,22 @@ impl<E: Environment> TableEngine<E> {
                     predicates,
                     order_by.as_ref(),
                     *limit,
+                    ctes,
                 )?;
                 match result {
                     QueryResult::Rows {
                         columns, rows, ..
-                    } => Ok((rows, columns.into_iter().map(|(_, t)| t).collect())),
+                    } => Ok((columns, rows)),
                     QueryResult::Command { .. } => Err(SchemaError::ParseError(
                         "subquery must be a SELECT returning rows".to_string(),
                     )),
                 }
             }
-            Stmt::SelectLiteral { col_type, val, .. } => {
-                Ok((vec![vec![val.clone()]], vec![*col_type]))
-            }
+            Stmt::SelectLiteral {
+                name,
+                col_type,
+                val,
+            } => Ok((vec![(name.clone(), *col_type)], vec![vec![val.clone()]])),
             other => Err(SchemaError::ParseError(format!(
                 "unsupported subquery statement: {other:?}"
             ))),
@@ -1291,14 +1367,14 @@ impl<E: Environment> TableEngine<E> {
         predicates: &[Predicate],
         order_by: Option<&(String, bool)>,
         limit: Option<usize>,
+        ctes: &BTreeMap<String, CteTable>,
     ) -> Result<QueryResult, SchemaError> {
-        let left_schema = self.get_table(table)?;
+        let (left_schema, mut rows) = self.load_source(table, ctes)?;
         let left_qualifier = alias.unwrap_or(table).to_string();
         let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
-        let mut rows = self.scan_table(table)?;
 
         for join in joins {
-            let right_schema = self.get_table(&join.table)?;
+            let (right_schema, right_rows) = self.load_source(&join.table, ctes)?;
             let right_qualifier = join
                 .alias
                 .clone()
@@ -1307,7 +1383,6 @@ impl<E: Environment> TableEngine<E> {
             let right_col_count = right_schema.columns.len();
             let mut right_columns = join_columns_from_schema(&right_schema, &right_qualifier);
             columns.append(&mut right_columns);
-            let right_rows = self.scan_table(&join.table)?;
 
             let mut on_pairs = Vec::with_capacity(join.on.len());
             for (lhs, rhs) in &join.on {
@@ -1366,7 +1441,7 @@ impl<E: Environment> TableEngine<E> {
             if !row_matches(&row, &bound) {
                 continue;
             }
-            if self.row_matches_subquery_preds(&columns, &row, &sub_preds)? {
+            if self.row_matches_subquery_preds(&columns, &row, &sub_preds, ctes)? {
                 matched.push(row);
             }
         }
@@ -1498,6 +1573,7 @@ impl<E: Environment> TableEngine<E> {
             } => {
                 let has_subquery = predicates.iter().any(predicate_has_subquery);
                 if !joins.is_empty() || alias.is_some() || has_subquery {
+                    let ctes = BTreeMap::new();
                     return self.exec_select_joined(
                         projection,
                         &table,
@@ -1506,6 +1582,7 @@ impl<E: Environment> TableEngine<E> {
                         &predicates,
                         order_by.as_ref(),
                         limit,
+                        &ctes,
                     );
                 }
                 let schema = self.get_table(&table)?;
@@ -1624,6 +1701,36 @@ impl<E: Environment> TableEngine<E> {
                     rows,
                     plan: ScanPlan::Literal,
                 })
+            }
+            Stmt::With { ctes, body } => {
+                let mut cte_map: BTreeMap<String, CteTable> = BTreeMap::new();
+                for (name, query) in &ctes {
+                    let (columns, rows) = self.eval_subquery(query, &cte_map)?;
+                    cte_map.insert(name.clone(), CteTable { columns, rows });
+                }
+                match *body {
+                    Stmt::Select {
+                        projection,
+                        table,
+                        alias,
+                        joins,
+                        predicates,
+                        order_by,
+                        limit,
+                    } => self.exec_select_joined(
+                        projection,
+                        &table,
+                        alias.as_deref(),
+                        &joins,
+                        &predicates,
+                        order_by.as_ref(),
+                        limit,
+                        &cte_map,
+                    ),
+                    other => Err(SchemaError::ParseError(format!(
+                        "WITH body must be a SELECT, got {other:?}"
+                    ))),
+                }
             }
             Stmt::SelectLiteral {
                 name,
