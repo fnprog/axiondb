@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Axion Sync Notes</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">A</div>
+        <div>
+          <h1>Axion Sync Notes</h1>
+          <p class="subtitle">Local-first notes with offline edits, query subscriptions &amp; counter merge</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="offline-toggle" class="btn secondary" type="button">Simulate offline</button>
+        <button id="sync-now" class="btn" type="button">Sync now</button>
+      </div>
+    </header>
+
+    <section class="status-grid" aria-label="Replica status">
+      <div class="status-card" id="status-connection"><span class="status-label">Connection</span><span class="status-value">online</span></div>
+      <div class="status-card"><span class="status-label">This tab node</span><span class="status-value mono" id="status-node">—</span></div>
+      <div class="status-card"><span class="status-label">Pending local commits</span><span class="status-value" id="status-pending">0</span></div>
+      <div class="status-card"><span class="status-label">Query cursor</span><span class="status-value" id="status-cursor">—</span></div>
+      <div class="status-card"><span class="status-label">Cached rows</span><span class="status-value" id="status-confirmed">0</span></div>
+      <div class="status-card"><span class="status-label">Last error</span><span class="status-value error" id="status-error">none</span></div>
+    </section>
+
+    <main class="layout">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Notes</h2>
+            <p class="hint">Open a second tab to get another node identity. Go offline, edit, then reconnect.</p>
+          </div>
+          <div class="segmented" role="group" aria-label="Note filter">
+            <button id="filter-active" class="seg active" type="button">Active</button>
+            <button id="filter-archived" class="seg" type="button">Archived</button>
+          </div>
+        </div>
+
+        <form id="add-note-form" class="add-form">
+          <input id="add-title" type="text" placeholder="Note title" autocomplete="off" />
+          <textarea id="add-body" rows="2" placeholder="Write something (saved locally immediately)"></textarea>
+          <button class="btn" type="submit">Add note</button>
+        </form>
+
+        <div id="notes-list" class="notes-list" aria-live="polite"></div>
+      </section>
+
+      <aside class="panel side-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Sync activity</h2>
+            <p class="hint">Latest wire events from this replica.</p>
+          </div>
+        </div>
+        <ul id="activity-log" class="activity-log"></ul>
+
+        <div class="explainer">
+          <h3>What to try</h3>
+          <ol>
+            <li>Open this URL in two tabs.</li>
+            <li>Click <strong>Simulate offline</strong> in one tab and add/edit notes.</li>
+            <li>Click <strong>Sync now</strong> in both tabs to converge.</li>
+            <li>Press <strong>♥</strong> in both tabs while offline: counter deltas sum to the exact total.</li>
+            <li>Archive a note: it leaves the active query and its cached copy is evicted via <code>AccessLost</code>.</li>
+          </ol>
+        </div>
+      </aside>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

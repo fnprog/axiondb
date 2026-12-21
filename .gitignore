@@ -4,3 +4,7 @@
 .DS_Store
 Thumbs.db
 /tmp
+
+# Local sync example data
+/axion_sync_data
+node_modules/

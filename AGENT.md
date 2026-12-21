@@ -9,15 +9,17 @@ Inside `crates/axion-hal` (excluding `fs_env.rs`), `crates/axion-wal`, and `crat
 - **No non-deterministic iteration**: Never iterate over `std::collections::HashMap` or `std::collections::HashSet` in logic that affects state, WAL order, or outputs. Use `BTreeMap` and `BTreeSet`.
 - **No direct OS I/O**: Never call `std::fs` or `std::net` outside `crates/axion-hal/src/fs_env.rs` (and temporary test directories in explicit `OsEnv` integration tests). All I/O must go through `Environment` and `StorageFile`.
 - **No un-simulated async runtimes**: Do not pull `tokio` or multi-threaded executors into the kernel. The core state machine is single-threaded and deterministic.
+- **Sync kernel**: The same determinism invariants apply to `crates/axion-sync` (no wall clock, OS entropy, nondeterministic map iteration, direct OS I/O, or async runtime). Its replica/authority state machines are explicit and event-driven so DST can drive them over `SimEnv`/`SimNetwork`.
 
 ## 2. Trait & Crate Boundaries
 
 - Keep `StorageEngine` in `axion-storage` minimal and focused on transactional row operations (`get`, `put`, `delete`, `scan`, `flush`).
 - Never leak Arrow, Parquet, DataFusion, or columnar batch methods into `StorageEngine`. Columnar capabilities belong behind the separate, optional `ColumnarExport` trait and feature-gated crates.
 - Keep kernel crates dependency-free (`std` only) unless an explicit architectural decision adds a vetted dependency.
-- **Edge-crate security dependency decision (2026-12-18)**: `axion-pgwire` may depend on external crates for SCRAM-SHA-256 authentication and TLS (`ring`, `base64`, `rustls`, `rustls-pemfile`, `subtle`). No kernel crate (`axion-hal`, `axion-wal`, `axion-storage`, `axion-consensus`, `axion-db`, `axion-schema`, `axion-columnar`, `axion-codegen`) may add dependencies, and no async runtime is permitted.
+- **Edge-crate security dependency decision (2026-12-18)**: `axion-pgwire` may depend on external crates for SCRAM-SHA-256 authentication and TLS (`ring`, `base64`, `rustls`, `rustls-pemfile`, `subtle`). No kernel crate (`axion-hal`, `axion-wal`, `axion-storage`, `axion-consensus`, `axion-db`, `axion-sync`, `axion-schema`, `axion-columnar`, `axion-codegen`) may add dependencies, and no async runtime is permitted.
 - **Optional Arrow/DataFusion integration decision (2026-12-18)**: The separate `axion-arrow` crate may pull Apache Arrow (`arrow-array`, `arrow-schema`) behind the off-by-default `arrow` feature and DataFusion (`datafusion`) behind the off-by-default `datafusion` feature. Default workspace builds and all kernel crates remain dependency-free `std`-only; Arrow/DataFusion types must never enter `StorageEngine` or core kernel crates.
 - **At-rest encryption decision (2026-12-18)**: The separate `axion-crypto` crate may depend on the vetted `chacha20poly1305` crate for XChaCha20-Poly1305 authenticated encryption at rest; nonces are drawn deterministically from `Environment::random_u64()`. Kernel crates stay dependency-free and do not import crypto types.
+- **Sync edge adapter decision (2026-12-21)**: `axion-sync-server` is a std-only edge crate over `axion-sync` + `OsEnv`; it may use `std::net`/`std::fs` and threads for the HTTP/static example server, but kernel crates (`axion-sync` included) stay pure, deterministic, dependency-free, and free of direct OS I/O. The TypeScript client package and browser example live outside the Rust kernel (`packages/`, `examples/`).
 
 ## 3. Testing & Reproducibility
 

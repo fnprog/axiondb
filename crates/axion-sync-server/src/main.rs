@@ -1,0 +1,394 @@
+//! Tiny std-only HTTP sync authority server used by the local-first web example.
+//!
+//! Endpoints:
+//! - `POST /sync`: length-prefixed binary batch of `axion_sync::SyncMessage`s.
+//! - `GET /health`: JSON authority status.
+//! - `GET /...`: static files under `--static-root` (defaults to the repo root),
+//!   with `/` redirecting to `/examples/sync-notes/`.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use axion_hal::OsEnv;
+use axion_sync::{decode_message, encode_message, MergeStrategy, SyncAuthority};
+
+struct Config {
+    addr: String,
+    data_dir: PathBuf,
+    static_root: PathBuf,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut addr = "127.0.0.1:8787".to_string();
+    let mut data_dir = PathBuf::from("./axion_sync_data");
+    let mut static_root = PathBuf::from(".");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" => {
+                i += 1;
+                addr = args.get(i).ok_or("missing --addr value")?.clone();
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = PathBuf::from(args.get(i).ok_or("missing --data-dir value")?);
+            }
+            "--static-root" => {
+                i += 1;
+                static_root = PathBuf::from(args.get(i).ok_or("missing --static-root value")?);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "axion-sync-server [--addr <host:port>] [--data-dir <path>] [--static-root <path>]\n\
+                     defaults: addr=127.0.0.1:8787 data-dir=./axion_sync_data static-root=."
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Config {
+        addr,
+        data_dir,
+        static_root,
+    })
+}
+
+fn encode_batch(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+fn decode_batch(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    const MAX_FRAME: usize = 16 * 1024 * 1024;
+    let mut frames = Vec::new();
+    while !body.is_empty() {
+        if body.len() < 4 {
+            return Err("truncated frame length".to_string());
+        }
+        let len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        if len > MAX_FRAME {
+            return Err("frame exceeds size limit".to_string());
+        }
+        if body.len() < 4 + len {
+            return Err("truncated frame body".to_string());
+        }
+        frames.push(body[4..4 + len].to_vec());
+        body = &body[4 + len..];
+    }
+    Ok(frames)
+}
+
+struct Server {
+    authority: Arc<Mutex<SyncAuthority<OsEnv>>>,
+    static_root: PathBuf,
+}
+
+fn main() {
+    let config = match parse_args() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
+    let mut env = match OsEnv::new(config.data_dir.clone()) {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("failed to open data dir: {err}");
+            std::process::exit(1);
+        }
+    };
+    let mut authority = match SyncAuthority::open(&mut env, "sync_auth") {
+        Ok(authority) => authority,
+        Err(err) => {
+            eprintln!("failed to open authority store: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(err) = authority.set_merge_strategy("notes", "likes", MergeStrategy::Counter) {
+        eprintln!("failed to configure merge strategy: {err}");
+        std::process::exit(1);
+    }
+
+    let listener = match TcpListener::bind(&config.addr) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("failed to bind {}: {err}", config.addr);
+            std::process::exit(1);
+        }
+    };
+    let server = Arc::new(Server {
+        authority: Arc::new(Mutex::new(authority)),
+        static_root: config.static_root,
+    });
+    println!(
+        "Axion sync server listening on http://{}/examples/sync-notes/ (data: {}, static: {})",
+        config.addr,
+        config.data_dir.display(),
+        server.static_root.display()
+    );
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let server = Arc::clone(&server);
+                thread::spawn(move || handle_connection(stream, server));
+            }
+            Err(err) => eprintln!("accept error: {err}"),
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return,
+    };
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap_or(0);
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if content_length > 16 * 1024 * 1024 {
+        respond(&mut stream, "413 Payload Too Large", "text/plain", b"payload too large", &[]);
+        return;
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let path = target.split('?').next().unwrap_or("/");
+    if method == "OPTIONS" {
+        respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
+        return;
+    }
+    match (method.as_str(), path) {
+        ("POST", "/sync") => handle_sync(&mut stream, &server, &body),
+        ("GET", "/health") => handle_health(&mut stream, &server),
+        ("GET", "/") => {
+            respond(
+                &mut stream,
+                "302 Found",
+                "text/plain",
+                b"",
+                &[("Location", "/examples/sync-notes/")],
+            );
+        }
+        ("GET", _) => handle_static(&mut stream, &server.static_root, path),
+        _ => respond(&mut stream, "405 Method Not Allowed", "text/plain", b"method not allowed", &[]),
+    }
+}
+
+fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let frames = match decode_batch(body) {
+        Ok(frames) => frames,
+        Err(err) => {
+            respond(stream, "400 Bad Request", "text/plain", err.as_bytes(), &[]);
+            return;
+        }
+    };
+    let mut messages = Vec::with_capacity(frames.len());
+    for frame in &frames {
+        match decode_message(frame) {
+            Ok(msg) => messages.push(msg),
+            Err(err) => {
+                respond(
+                    stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    format!("decode error: {err}").as_bytes(),
+                    &[],
+                );
+                return;
+            }
+        }
+    }
+    let mut replies = Vec::new();
+    {
+        let mut authority = match server.authority.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for msg in messages {
+            match authority.handle_message(msg) {
+                Ok(out) => {
+                    for reply in out {
+                        replies.push(encode_message(&reply));
+                    }
+                }
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("sync error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    let body = encode_batch(&replies);
+    respond(
+        stream,
+        "200 OK",
+        "application/octet-stream",
+        &body,
+        &[],
+    );
+}
+
+fn handle_health(stream: &mut TcpStream, server: &Server) {
+    let seq = server
+        .authority
+        .lock()
+        .map(|auth| auth.seq())
+        .unwrap_or(0);
+    let body = format!("{{\"ok\":true,\"seq\":{seq}}}");
+    respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
+}
+
+fn handle_static(stream: &mut TcpStream, root: &Path, url_path: &str) {
+    let decoded = percent_decode(url_path);
+    let mut relative = decoded.trim_start_matches('/').to_string();
+    if relative.is_empty() || relative.ends_with('/') {
+        relative.push_str("index.html");
+    }
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains('\\') {
+            respond(stream, "400 Bad Request", "text/plain", b"bad path", &[]);
+            return;
+        }
+        path.push(segment);
+    }
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let content_type = content_type_for(&path);
+            respond(stream, "200 OK", content_type, &bytes, &[]);
+        }
+        Err(_) => respond(stream, "404 Not Found", "text/plain", b"not found", &[]),
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_batch_roundtrip_and_errors() {
+        let batch = encode_batch(&[b"hello".to_vec(), vec![0, 1, 2, 255]]);
+        assert_eq!(
+            decode_batch(&batch).unwrap(),
+            vec![b"hello".to_vec(), vec![0, 1, 2, 255]]
+        );
+        assert!(decode_batch(&[1, 2]).is_err());
+        assert!(decode_batch(&[5, 0, 0, 0, 1]).is_err());
+        assert!(decode_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn percent_decode_and_static_path_checks() {
+        assert_eq!(percent_decode("/a%20b/c.js"), "/a b/c.js");
+        assert_eq!(percent_decode("/bad%2"), "/bad%2");
+    }
+}
