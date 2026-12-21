@@ -13,7 +13,8 @@ use crate::model::{
 use crate::schema::{
     decode_lens, decode_schema, encode_lens, encode_schema, MigrationLens, SchemaDef,
 };
-use crate::query::{QueryKey, QuerySpec};
+use crate::policy::{decode_policy, encode_policy, RlsPolicy};
+use crate::query::{Binding, QueryKey, QuerySpec};
 use crate::storage_keys::{
     parse_row_key_suffix, parse_u64, prefixed_row_key, prefix_bounds, row_key_suffix,
     tx_id_key_bytes,
@@ -37,6 +38,8 @@ const STRATEGY_PREFIX: &[u8] = b"a:strat:";
 const SCHEMA_PREFIX: &[u8] = b"a:schema:";
 const LENS_PREFIX: &[u8] = b"a:lens:";
 const PARKED_PREFIX: &[u8] = b"a:parked:";
+const POLICY_PREFIX: &[u8] = b"a:policy:";
+const META_POLICY_VERSION: &[u8] = b"a:meta:policy_version";
 
 /// Result of applying one commit at the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,8 @@ pub struct SyncAuthority<E: Environment> {
     strategies: BTreeMap<(String, String), MergeStrategy>,
     schemas: BTreeMap<SchemaVersion, SchemaDef>,
     lenses: BTreeMap<(SchemaVersion, SchemaVersion), MigrationLens>,
+    policies: BTreeMap<String, RlsPolicy>,
+    policy_version: u64,
 }
 
 impl<E: Environment> SyncAuthority<E> {
@@ -115,12 +120,26 @@ impl<E: Environment> SyncAuthority<E> {
             let to = SchemaVersion(u64::from_le_bytes(suffix[8..].try_into().unwrap()));
             lenses.insert((from, to), decode_lens(&value)?);
         }
+        let policy_version = match store.get(META_POLICY_VERSION)? {
+            Some(bytes) => parse_u64(&bytes).ok_or_else(|| {
+                SyncError::Codec("corrupt policy version metadata".to_string())
+            })?,
+            None => 0,
+        };
+        let (p_start, p_end) = prefix_bounds(POLICY_PREFIX);
+        let mut policies = BTreeMap::new();
+        for (_store_key, value) in store.scan(&p_start, &p_end)? {
+            let policy = decode_policy(&value)?;
+            policies.insert(policy.table.clone(), policy);
+        }
         Ok(Self {
             store,
             seq,
             strategies,
             schemas,
             lenses,
+            policies,
+            policy_version,
         })
     }
 
@@ -344,6 +363,155 @@ impl<E: Environment> SyncAuthority<E> {
             outcomes.push(self.commit(unit)?);
         }
         Ok(outcomes)
+    }
+
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    pub fn policies(&self) -> Vec<RlsPolicy> {
+        self.policies.values().cloned().collect()
+    }
+
+    pub fn policy(&self, table: &str) -> Option<&RlsPolicy> {
+        self.policies.get(table)
+    }
+
+    /// Atomically replaces the complete authority policy set under a new version.
+    pub fn set_rls_policies(&mut self, policies: Vec<RlsPolicy>) -> Result<u64, SyncError> {
+        let mut next = BTreeMap::new();
+        for policy in policies {
+            policy.validate()?;
+            if next.insert(policy.table.clone(), policy).is_some() {
+                return Err(SyncError::InvalidQuery(
+                    "duplicate RLS policy for one table".to_string(),
+                ));
+            }
+        }
+        let next_version = self.policy_version + 1;
+        let mut batch = WriteBatch::new();
+        let (start, end) = prefix_bounds(POLICY_PREFIX);
+        for (key, _) in self.store.scan(&start, &end)? {
+            batch.delete(key);
+        }
+        for policy in next.values() {
+            batch.put(
+                policy_storage_key(&policy.table),
+                encode_policy(policy),
+            );
+        }
+        batch.put(META_POLICY_VERSION, next_version.to_le_bytes().to_vec());
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.policies = next;
+        self.policy_version = next_version;
+        Ok(next_version)
+    }
+
+    /// Authority-only read verdict. Default deny when no policy exists.
+    pub fn authorize_read(
+        &self,
+        claims: &Binding,
+        table: &str,
+        cells: &BTreeMap<String, Value>,
+        deleted: bool,
+    ) -> bool {
+        self.policies
+            .get(table)
+            .is_some_and(|policy| policy.allows_read(claims, cells, deleted))
+    }
+
+    /// Authority-only write verdict. Default deny when no policy exists.
+    pub fn authorize_write(
+        &self,
+        claims: &Binding,
+        table: &str,
+        cells: &BTreeMap<String, Value>,
+        deleted: bool,
+    ) -> bool {
+        self.policies
+            .get(table)
+            .is_some_and(|policy| policy.allows_write(claims, cells, deleted))
+    }
+
+    /// Evaluates a query against rows authorized by the current policy set.
+    pub fn query_rows_authorized(
+        &self,
+        claims: &Binding,
+        spec: &QuerySpec,
+    ) -> Result<Vec<RowImage>, SyncError> {
+        spec.validate()?;
+        let mut out = Vec::new();
+        for image in self.rows_since(0)? {
+            if spec.matches_row(&image.key, &image.cells, image.deleted)
+                && self.authorize_read(
+                    claims,
+                    &image.key.table,
+                    &image.cells,
+                    image.deleted,
+                )
+            {
+                out.push(image);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Applies a commit only when every patched row satisfies the write policy.
+    pub fn commit_authorized(
+        &mut self,
+        claims: &Binding,
+        unit: CommitUnit,
+    ) -> Result<CommitOutcome, SyncError> {
+        for patch in &unit.patches {
+            let existing = self.row(&patch.key)?;
+            let mut cells = existing
+                .as_ref()
+                .map(|image| image.cells.clone())
+                .unwrap_or_default();
+            for (column, value) in &patch.cells {
+                cells.insert(column.clone(), value.clone());
+            }
+            for (column, delta) in &patch.counter_deltas {
+                let base = match cells.get(column) {
+                    Some(Value::Int(value)) => *value,
+                    Some(_) => {
+                        return Ok(CommitOutcome {
+                            fate: Fate::Rejected {
+                                reason: RejectionReason::MalformedCommit(format!(
+                                    "counter column '{column}' holds a non-integer value"
+                                )),
+                            },
+                            rows: Vec::new(),
+                        })
+                    }
+                    None => 0,
+                };
+                let Some(sum) = base.checked_add(*delta) else {
+                    return Ok(CommitOutcome {
+                        fate: Fate::Rejected {
+                            reason: RejectionReason::MalformedCommit(format!(
+                                "counter overflow on '{column}': {base} + {delta}"
+                            )),
+                        },
+                        rows: Vec::new(),
+                    });
+                };
+                cells.insert(column.clone(), Value::Int(sum));
+            }
+            let deleted = patch
+                .deleted
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|image| image.deleted));
+            if !self.authorize_write(claims, &patch.key.table, &cells, deleted) {
+                return Ok(CommitOutcome {
+                    fate: Fate::Rejected {
+                        reason: RejectionReason::PolicyDenied,
+                    },
+                    rows: Vec::new(),
+                });
+            }
+        }
+        self.commit(unit)
     }
 
     /// Applies a commit idempotently and returns its fate plus touched row images.
@@ -647,11 +815,16 @@ impl<E: Environment> SyncAuthority<E> {
                 query,
                 since,
             } => self.subscribe(&group_id, query, since),
+            SyncMessage::GetPolicies => Ok(vec![SyncMessage::Policies {
+                version: self.policy_version,
+                policies: self.policies(),
+            }]),
             SyncMessage::Fate { .. }
             | SyncMessage::Rows { .. }
             | SyncMessage::Settled { .. }
             | SyncMessage::QueryRows { .. }
-            | SyncMessage::AccessLost { .. } => Err(SyncError::UnexpectedMessage(
+            | SyncMessage::AccessLost { .. }
+            | SyncMessage::Policies { .. } => Err(SyncError::UnexpectedMessage(
                 "authority received an authority-to-client message",
             )),
         }
@@ -1025,6 +1198,12 @@ fn union_text_lines(base: &str, incoming: &str) -> String {
     lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
+}
+
+fn policy_storage_key(table: &str) -> Vec<u8> {
+    let mut out = POLICY_PREFIX.to_vec();
+    out.extend_from_slice(table.as_bytes());
+    out
 }
 
 fn schema_storage_key(version: SchemaVersion) -> Vec<u8> {

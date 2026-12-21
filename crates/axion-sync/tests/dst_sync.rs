@@ -7,8 +7,8 @@ use axion_schema::{ColumnType, Value};
 use axion_sync::{
     decode_message, encode_message, Binding, CommitUnit, DurabilityTier, Fate, MergeStrategy,
     MigrationLens, NodeId, QueryShape, QuerySpec, ReadProof, RejectionReason, Replica, RowImage,
-    RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError, SyncMessage, TxId,
-    TxTime,
+    RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
+    SyncMessage, TxId, TxTime,
 };
 
 fn lossless_env(seed: u64) -> SimEnv {
@@ -2074,4 +2074,137 @@ fn schema_catalogue_strategies_lenses_and_parked_commits() {
             .get("headline"),
         Some(&Value::Text("write".into()))
     );
+}
+
+#[test]
+fn rls_policies_authorize_claims_and_ship_atomically() {
+    let mut env = lossless_env(58);
+    let alice = Binding::new().bind("uid", Value::Text("alice".into()));
+    let bob = Binding::new().bind("uid", Value::Text("bob".into()));
+    let policy = RlsPolicy::new("todos")
+        .read_param("owner", "uid")
+        .write_param("owner", "uid");
+    let mut authority = SyncAuthority::open(&mut env, "auth_rls").unwrap();
+
+    // Default deny before any policy exists.
+    let pre = authority
+        .commit_authorized(
+            &alice,
+            direct_commit(
+                1,
+                1,
+                vec![make_patch(b"1", &[("owner", Value::Text("alice".into()))])],
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        pre.fate,
+        Fate::Rejected {
+            reason: RejectionReason::PolicyDenied
+        }
+    );
+
+    let version = authority.set_rls_policies(vec![policy.clone()]).unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(authority.policy_version(), 1);
+    assert_eq!(authority.policy("todos"), Some(&policy));
+
+    let accepted = authority
+        .commit_authorized(
+            &alice,
+            direct_commit(
+                1,
+                2,
+                vec![make_patch(b"1", &[("owner", Value::Text("alice".into()))])],
+            ),
+        )
+        .unwrap();
+    assert_accepted(&accepted.fate, 1);
+
+    // Writing a row owned by another claim is denied.
+    let denied = authority
+        .commit_authorized(
+            &alice,
+            direct_commit(
+                1,
+                3,
+                vec![make_patch(b"2", &[("owner", Value::Text("bob".into()))])],
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        denied.fate,
+        Fate::Rejected {
+            reason: RejectionReason::PolicyDenied
+        }
+    );
+    assert_eq!(authority.seq(), 1);
+
+    let bob_commit = authority
+        .commit_authorized(
+            &bob,
+            direct_commit(
+                2,
+                4,
+                vec![make_patch(b"2", &[("owner", Value::Text("bob".into()))])],
+            ),
+        )
+        .unwrap();
+    assert_accepted(&bob_commit.fate, 2);
+
+    let spec = QuerySpec::new(QueryShape::new("todos", schema()), Binding::new());
+    let alice_rows = authority.query_rows_authorized(&alice, &spec).unwrap();
+    assert_eq!(alice_rows.len(), 1);
+    assert_eq!(alice_rows[0].key, key(b"1"));
+    let bob_rows = authority.query_rows_authorized(&bob, &spec).unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0].key, key(b"2"));
+
+    // Policy set ships atomically over the wire and persists on the replica.
+    let reply = authority.handle_message(SyncMessage::GetPolicies).unwrap();
+    assert_eq!(
+        reply,
+        vec![SyncMessage::Policies {
+            version: 1,
+            policies: vec![policy.clone()],
+        }]
+    );
+    assert_eq!(
+        decode_message(&encode_message(&reply[0])).unwrap(),
+        reply[0]
+    );
+
+    let mut replica_env = lossless_env(59);
+    let mut replica = Replica::open(&mut replica_env, "rep_rls", node(3)).unwrap();
+    assert_eq!(replica.outbound_policy_request(), SyncMessage::GetPolicies);
+    replica.apply_messages(&reply).unwrap();
+    assert_eq!(replica.policy_version(), 1);
+    assert_eq!(replica.policies().unwrap(), vec![policy.clone()]);
+
+    // Newer policy batch replaces the set; stale version is ignored.
+    let policy_v2 = RlsPolicy::new("todos")
+        .read_param("owner", "uid")
+        .write_eq("owner", Value::Text("alice".into()));
+    let v2 = authority.set_rls_policies(vec![policy_v2.clone()]).unwrap();
+    assert_eq!(v2, 2);
+    let reply2 = authority
+        .handle_message(SyncMessage::GetPolicies)
+        .unwrap();
+    replica.apply_messages(&reply2).unwrap();
+    assert_eq!(replica.policies().unwrap(), vec![policy_v2.clone()]);
+    // Replaying version 1 must not regress the replica.
+    replica.apply_messages(&reply).unwrap();
+    assert_eq!(replica.policy_version(), 2);
+
+    // Authority and replica policies survive crash/reopen.
+    drop(replica);
+    replica_env.crash();
+    let replica = Replica::open(&mut replica_env, "rep_rls", node(3)).unwrap();
+    assert_eq!(replica.policy_version(), 2);
+    assert_eq!(replica.policies().unwrap().len(), 1);
+    drop(authority);
+    env.crash();
+    let authority = SyncAuthority::open(&mut env, "auth_rls").unwrap();
+    assert_eq!(authority.policy_version(), 2);
+    assert_eq!(authority.policy("todos"), Some(&policy_v2));
 }

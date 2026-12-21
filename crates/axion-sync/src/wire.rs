@@ -8,10 +8,11 @@ use crate::model::{
     CommitUnit, Fate, NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch,
     SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
 };
+use crate::policy::{decode_policy, encode_policy};
 use crate::query::{Binding, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec};
 
 pub const SYNC_WIRE_MAGIC: u32 = 0x4158_5359; // "AXSY"
-pub const SYNC_WIRE_VERSION: u16 = 3;
+pub const SYNC_WIRE_VERSION: u16 = 4;
 
 const TAG_COMMIT: u8 = 1;
 const TAG_FATE: u8 = 2;
@@ -22,6 +23,8 @@ const TAG_SET_DESIRED: u8 = 6;
 const TAG_SUBSCRIBE: u8 = 7;
 const TAG_QUERY_ROWS: u8 = 8;
 const TAG_ACCESS_LOST: u8 = 9;
+const TAG_GET_POLICIES: u8 = 10;
+const TAG_POLICIES: u8 = 11;
 
 const VAL_NULL: u8 = 0;
 const VAL_BOOL: u8 = 1;
@@ -376,6 +379,23 @@ pub fn encode_message(msg: &SyncMessage) -> Vec<u8> {
             }
             TAG_ACCESS_LOST
         }
+        SyncMessage::GetPolicies => TAG_GET_POLICIES,
+        SyncMessage::Policies { version, policies } => {
+            put_u64(&mut body, *version);
+            put_u32(
+                &mut body,
+                u32::try_from(policies.len()).expect("policy count exceeds u32::MAX"),
+            );
+            for policy in policies {
+                let encoded = encode_policy(policy);
+                put_u32(
+                    &mut body,
+                    u32::try_from(encoded.len()).expect("policy length exceeds u32::MAX"),
+                );
+                body.extend_from_slice(&encoded);
+            }
+            TAG_POLICIES
+        }
     };
     frame(tag, &body)
 }
@@ -500,6 +520,18 @@ pub fn decode_message(bytes: &[u8]) -> Result<SyncMessage, SyncError> {
                 rows,
                 through,
             }
+        }
+        TAG_GET_POLICIES => SyncMessage::GetPolicies,
+        TAG_POLICIES => {
+            let version = r.read_u64()?;
+            let count = r.read_u32()? as usize;
+            let mut policies = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                let len = r.read_u32()? as usize;
+                let encoded = r.take(len)?;
+                policies.push(decode_policy(encoded)?);
+            }
+            SyncMessage::Policies { version, policies }
         }
         other => {
             return Err(SyncError::Codec(format!(

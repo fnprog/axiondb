@@ -7,6 +7,7 @@ use std::fmt;
 use axion_hal::{Environment, IoError};
 use axion_schema::Value;
 
+use crate::policy::RlsPolicy;
 use crate::query::{QueryKey, QuerySpec};
 
 /// Packed hybrid logical clock: 46 bits of physical milliseconds above an
@@ -281,6 +282,13 @@ pub enum SyncMessage {
         query: QueryKey,
         rows: Vec<RowKey>,
         through: u64,
+    },
+    /// Client -> authority: request the complete current policy set.
+    GetPolicies,
+    /// Authority -> client: atomically shipped complete policy set at `version`.
+    Policies {
+        version: u64,
+        policies: Vec<RlsPolicy>,
     },
 }
 

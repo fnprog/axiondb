@@ -9,6 +9,7 @@
 
 pub mod authority;
 pub mod model;
+pub mod policy;
 pub mod query;
 pub mod replica;
 pub mod schema;
@@ -21,6 +22,7 @@ pub use model::{
     ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
     SyncMessage, TxId, TxTime,
 };
+pub use policy::RlsPolicy;
 pub use query::{
     Binding, BindingId, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec, ShapeId,
 };

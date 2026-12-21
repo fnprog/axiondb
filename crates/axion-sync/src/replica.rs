@@ -11,6 +11,7 @@ use crate::model::{
     RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage, TxId,
     TxTime,
 };
+use crate::policy::{decode_policy, encode_policy, RlsPolicy};
 use crate::query::{QueryKey, QuerySpec};
 use crate::storage_keys::{
     parse_row_key_suffix, parse_u64, prefixed_row_key, prefix_bounds, row_key_suffix,
@@ -31,6 +32,8 @@ const CURRENT_PREFIX: &[u8] = b"r:cur:";
 const DESIRED_PREFIX: &[u8] = b"r:desired:";
 const Q_CURSOR_PREFIX: &[u8] = b"r:qcursor:";
 const Q_MEMBER_PREFIX: &[u8] = b"r:qmember:";
+const R_POLICY_PREFIX: &[u8] = b"r:policy:";
+const META_POLICY_VERSION: &[u8] = b"r:meta:policy_version";
 
 /// A local-first replica. Local commits are persisted as pending `CommitUnit`
 /// rows before returning Local durability; reads overlay pending patches on
@@ -42,6 +45,7 @@ pub struct Replica<E: Environment> {
     last_time: TxTime,
     through: u64,
     settled: u64,
+    policy_version: u64,
 }
 
 impl<E: Environment> Replica<E> {
@@ -75,12 +79,19 @@ impl<E: Environment> Replica<E> {
                 .ok_or_else(|| SyncError::Codec("corrupt replica settled metadata".to_string()))?,
             None => 0,
         };
+        let policy_version = match store.get(META_POLICY_VERSION)? {
+            Some(bytes) => parse_u64(&bytes).ok_or_else(|| {
+                SyncError::Codec("corrupt replica policy version".to_string())
+            })?,
+            None => 0,
+        };
         Ok(Self {
             store,
             node,
             last_time,
             through,
             settled,
+            policy_version,
         })
     }
 
@@ -368,6 +379,24 @@ impl<E: Environment> Replica<E> {
         Ok(out)
     }
 
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    pub fn policies(&self) -> Result<Vec<RlsPolicy>, SyncError> {
+        let (start, end) = prefix_bounds(R_POLICY_PREFIX);
+        let mut policies = Vec::new();
+        for (_key, value) in self.store.scan(&start, &end)? {
+            policies.push(decode_policy(&value)?);
+        }
+        policies.sort_by(|a, b| a.table.cmp(&b.table));
+        Ok(policies)
+    }
+
+    pub fn outbound_policy_request(&self) -> SyncMessage {
+        SyncMessage::GetPolicies
+    }
+
     /// Local-first query evaluation over confirmed rows plus pending local
     /// patches. Deleted rows are excluded; results are sorted by row key.
     pub fn query_rows(&self, spec: &QuerySpec) -> Result<Vec<LocalRow>, SyncError> {
@@ -415,6 +444,7 @@ impl<E: Environment> Replica<E> {
         let mut new_through = self.through;
         let mut new_settled = self.settled;
         let mut new_last_time = self.last_time;
+        let mut new_policy_version = self.policy_version;
 
         for msg in messages {
             match msg {
@@ -572,10 +602,48 @@ impl<E: Environment> Replica<E> {
                         }
                     }
                 }
+                SyncMessage::Policies { version, policies } => {
+                    let current = match planned.get(META_POLICY_VERSION) {
+                        Some(Some(bytes)) => parse_u64(bytes).ok_or_else(|| {
+                            SyncError::Codec("corrupt planned policy version".to_string())
+                        })?,
+                        Some(None) => 0,
+                        None => self.policy_version,
+                    };
+                    if *version < current {
+                        continue;
+                    }
+                    let mut seen = BTreeSet::new();
+                    for policy in policies {
+                        policy.validate()?;
+                        if !seen.insert(policy.table.clone()) {
+                            return Err(SyncError::InvalidQuery(
+                                "duplicate RLS policy for one table".to_string(),
+                            ));
+                        }
+                    }
+                    let (p_start, p_end) = prefix_bounds(R_POLICY_PREFIX);
+                    for (key, _) in self.store.scan(&p_start, &p_end)? {
+                        planned.insert(key, None);
+                    }
+                    planned.retain(|key, _| !key.starts_with(R_POLICY_PREFIX));
+                    for policy in policies {
+                        planned.insert(
+                            policy_storage_key(&policy.table),
+                            Some(encode_policy(policy)),
+                        );
+                    }
+                    planned.insert(
+                        META_POLICY_VERSION.to_vec(),
+                        Some(version.to_le_bytes().to_vec()),
+                    );
+                    new_policy_version = *version;
+                }
                 SyncMessage::Commit(_)
                 | SyncMessage::Read { .. }
                 | SyncMessage::SetDesired { .. }
-                | SyncMessage::Subscribe { .. } => {
+                | SyncMessage::Subscribe { .. }
+                | SyncMessage::GetPolicies => {
                     return Err(SyncError::UnexpectedMessage(
                         "replica received a client-to-authority message",
                     ));
@@ -606,6 +674,7 @@ impl<E: Environment> Replica<E> {
         self.through = new_through;
         self.settled = new_settled;
         self.last_time = new_last_time;
+        self.policy_version = new_policy_version;
         Ok(())
     }
 
@@ -752,6 +821,12 @@ impl<E: Environment> Replica<E> {
         }
         Ok(false)
     }
+}
+
+fn policy_storage_key(table: &str) -> Vec<u8> {
+    let mut out = R_POLICY_PREFIX.to_vec();
+    out.extend_from_slice(table.as_bytes());
+    out
 }
 
 fn prefixed_tx_key(prefix: &[u8], tx: &TxId) -> Vec<u8> {

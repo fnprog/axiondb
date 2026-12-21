@@ -75,7 +75,7 @@
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [x] Move strategy declarations into schema catalogue
 - [x] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
-- [ ] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
+- [x] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
 - [x] Schema catalogue: content-addressed versions, read-time migration lenses, unknown-schema commit parking
 - [ ] Edge bindings/transports behind separate crates: client groups/shared store, chunked pokes, reconnect/resume, WASM/NAPI/FFI/HTTP/WebSocket adapters
 - [ ] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
