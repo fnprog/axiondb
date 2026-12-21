@@ -125,3 +125,83 @@ fn field_level_e2ee_roundtrip_metadata_filters_and_tamper_checks() {
         Some(&Value::Text("top-secret".into()))
     );
 }
+
+#[test]
+fn blind_index_enables_authority_blind_equality_queries() {
+    let key = [11u8; 32];
+    let wrong_key = [12u8; 32];
+    let session = E2eeSession::new(key).with_column("todos", "body");
+    let other_session = E2eeSession::new(wrong_key).with_column("todos", "body");
+    let mut env = SimEnv::new(82, FaultConfig::lossless());
+    let mut authority = SyncAuthority::open(&mut env, "auth_bidx").unwrap();
+    let mut rep_env = SimEnv::new(83, FaultConfig::lossless());
+    let mut replica = Replica::open(&mut rep_env, "rep_bidx", node(2)).unwrap();
+    let row = RowKey::new("todos", b"1".to_vec());
+    let plain = RowPatch::new(row.clone())
+        .set("title", Value::Text("public".into()))
+        .set("body", Value::Text("needle".into()));
+    let sealed = session
+        .seal_patch_with_blind_index(&mut rep_env, &plain)
+        .unwrap();
+    let bidx = sealed
+        .cells
+        .get(&E2eeSession::blind_index_column("body"))
+        .unwrap()
+        .clone();
+    assert_ne!(&session.blind_index("todos", "body", &Value::Text("needle".into())), &other_session.blind_index("todos", "body", &Value::Text("needle".into())));
+    replica
+        .commit_local(&mut rep_env, schema(), vec![sealed])
+        .unwrap();
+    let replies = authority
+        .handle_message(replica.outbound_commits().unwrap().remove(0))
+        .unwrap();
+    replica.apply_messages(&replies).unwrap();
+    let remote = authority.row(&row).unwrap().unwrap();
+    assert_eq!(
+        remote.cells.get(&E2eeSession::blind_index_column("body")),
+        Some(&bidx)
+    );
+    assert!(matches!(remote.cells.get("body"), Some(Value::Blob(_))));
+
+    // Filtering by the blind-index token returns the row without server decryption.
+    let spec = QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq(
+            E2eeSession::blind_index_column("body"),
+            bidx.clone(),
+        ),
+        Binding::new(),
+    );
+    let out = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        &out[0],
+        SyncMessage::QueryRows { rows, .. } if rows.len() == 1 && rows[0].key == row
+    ));
+    // A different key or plaintext token does not match.
+    let wrong_token = other_session.blind_index("todos", "body", &Value::Text("needle".into()));
+    let wrong_spec = QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq(
+            E2eeSession::blind_index_column("body"),
+            wrong_token,
+        ),
+        Binding::new(),
+    );
+    let out = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: wrong_spec,
+            since: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        &out[0],
+        SyncMessage::QueryRows { rows, .. } if rows.is_empty()
+    ));
+    let decrypted = session.decrypt_row_image(&remote).unwrap();
+    assert_eq!(decrypted.cells.get("body"), Some(&Value::Text("needle".into())));
+}

@@ -12,6 +12,7 @@ use axion_crypto::{open_bytes, seal_bytes, CryptoKey, Nonce, KEY_SIZE, NONCE_SIZ
 use axion_hal::{Environment, IoError, IoResult};
 use axion_schema::Value;
 use axion_sync::{LocalRow, RowImage, RowKey, RowPatch};
+use ring::hmac;
 
 pub const E2EE_MAGIC: u32 = 0x4158_4532; // "AXE2"
 pub const E2EE_VERSION: u8 = 1;
@@ -125,6 +126,29 @@ impl E2eeSession {
         }
     }
 
+    /// Deterministic keyed blind-index token for server-blind equality lookup
+    /// of an encrypted column. The token is bound to table and column but not
+    /// to the row key, so clients can compute the same query token anywhere.
+    pub fn blind_index(&self, table: &str, column: &str, value: &Value) -> Value {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        let mut ctx = hmac::Context::with_key(&key);
+        ctx.update(b"axion-sync-e2ee-bidx-v1\0");
+        ctx.update(table.as_bytes());
+        ctx.update(&[0]);
+        ctx.update(column.as_bytes());
+        ctx.update(&[0]);
+        ctx.update(&encode_value(value));
+        let tag = ctx.sign();
+        let mut out = Vec::with_capacity(4 + tag.as_ref().len());
+        out.extend_from_slice(b"AXBI");
+        out.extend_from_slice(tag.as_ref());
+        Value::Blob(out)
+    }
+
+    pub fn blind_index_column(column: &str) -> String {
+        format!("{column}__bidx")
+    }
+
     /// Seals all declared encrypted cells in a patch. Non-declared metadata
     /// columns and deletion/counter operations are left untouched.
     pub fn seal_patch<E: Environment>(&self, env: &mut E, patch: &RowPatch) -> IoResult<RowPatch> {
@@ -134,6 +158,30 @@ impl E2eeSession {
                 let value = patch.cells.get(column).unwrap();
                 let sealed_value = self.seal_value(env, &patch.key, column, value)?;
                 sealed.cells.insert(column.clone(), sealed_value);
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Seals declared cells and also inserts deterministic `<column>__bidx`
+    /// blind-index cells so the authority can serve equality filters without
+    /// seeing plaintext. Range/order/aggregate queries on encrypted columns
+    /// remain unsupported.
+    pub fn seal_patch_with_blind_index<E: Environment>(
+        &self,
+        env: &mut E,
+        patch: &RowPatch,
+    ) -> IoResult<RowPatch> {
+        let mut sealed = self.seal_patch(env, patch)?;
+        for column in patch.cells.keys() {
+            if self.encrypts(&patch.key.table, column) {
+                let value = patch.cells.get(column).unwrap();
+                if !value.is_null() {
+                    let token = self.blind_index(&patch.key.table, column, value);
+                    sealed
+                        .cells
+                        .insert(Self::blind_index_column(column), token);
+                }
             }
         }
         Ok(sealed)

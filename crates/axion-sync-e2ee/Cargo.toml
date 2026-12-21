@@ -9,3 +9,4 @@ axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-sync = { path = "../axion-sync" }
+ring = "0.17"
