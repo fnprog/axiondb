@@ -1,0 +1,11 @@
+[package]
+name = "field-service-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Offline-first field service sync example with RLS, merge strategies, maintained views, and E2EE"
+
+[dependencies]
+axion-hal = { path = "../../crates/axion-hal" }
+axion-schema = { path = "../../crates/axion-schema" }
+axion-sync = { path = "../../crates/axion-sync" }
+axion-sync-e2ee = { path = "../../crates/axion-sync-e2ee" }
