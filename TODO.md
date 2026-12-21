@@ -106,4 +106,5 @@
 - [x] Native HTTP relay tier (`axion-sync-relay`: forwards sync/chunked/health with CORS and upstream error mapping)
 - [x] Server-blind E2EE equality querying via deterministic keyed blind-index cells
 - [x] Client-side encrypted range/order/aggregate E2EE evaluation (`evaluate_local_query`) after metadata-filtered shipping
-- [ ] (deferred) Server-side homomorphic/order-preserving encrypted querying and arbitrary client mutator replay (explicit design non-goal)
+- [x] Server-side homomorphic encrypted Sum aggregates via Paillier (`PaillierKeypair` / `homomorphic_sum_encrypted`)
+- [ ] (deferred) Order-preserving encrypted querying (intentionally not added: leaks ordering; range/order stays client-side) and arbitrary client mutator replay (explicit design non-goal)

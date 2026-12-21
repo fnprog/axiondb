@@ -452,6 +452,8 @@ dependencies = [
  "axion-hal",
  "axion-schema",
  "axion-sync",
+ "num-bigint 0.4.8",
+ "num-traits",
  "ring",
 ]
 

@@ -6,6 +6,11 @@
 //! filters and membership maintenance continue to work. Decryption happens
 //! only on clients holding the key.
 
+mod paillier;
+pub use paillier::{
+    homomorphic_sum_encrypted, PaillierKeypair, PAILLIER_MAGIC, PAILLIER_VERSION,
+};
+
 use std::collections::BTreeSet;
 
 use axion_crypto::{open_bytes, seal_bytes, CryptoKey, Nonce, KEY_SIZE, NONCE_SIZE};

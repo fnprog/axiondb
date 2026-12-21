@@ -313,3 +313,72 @@ fn encrypted_range_order_and_aggregate_queries_evaluate_locally() {
         .unwrap();
     assert_eq!(lt.aggregate, Some(Value::Int(30)));
 }
+
+#[test]
+fn paillier_server_side_encrypted_sum_without_secret_key() {
+    use axion_sync::RowPatch;
+    use axion_sync_e2ee::{homomorphic_sum_encrypted, PaillierKeypair};
+    use std::collections::BTreeSet;
+
+    let mut env = SimEnv::new(86, FaultConfig::lossless());
+    let keypair = PaillierKeypair::generate(&mut env).unwrap();
+    let mut columns = BTreeSet::new();
+    columns.insert(("payroll".to_string(), "salary".to_string()));
+    let mut authority = SyncAuthority::open(&mut env, "auth_paillier").unwrap();
+    for (id, salary, visible) in [("1", 120, true), ("2", 80, true), ("3", 500, false)] {
+        let plain = RowPatch::new(RowKey::new("payroll", id.as_bytes().to_vec()))
+            .set("visible", Value::Bool(visible))
+            .set("salary", Value::Int(salary));
+        let sealed = keypair.seal_patch(&mut env, &plain, &columns).unwrap();
+        let mut unit = axion_sync::CommitUnit {
+            tx_id: axion_sync::TxId {
+                time: axion_sync::TxTime::pack(id.parse::<u64>().unwrap(), 0),
+                node: node(1),
+            },
+            schema_version: schema(),
+            patches: vec![sealed],
+            read_proofs: Vec::new(),
+        };
+        unit.patches[0]
+            .cells
+            .insert("visible".into(), Value::Bool(visible));
+        authority.commit(unit).unwrap();
+    }
+    let rows = authority.all_rows().unwrap();
+    assert!(matches!(
+        rows[0].cells.get("salary"),
+        Some(Value::Blob(bytes)) if bytes.starts_with(&0x4158_5048u32.to_le_bytes())
+    ));
+    let spec = QuerySpec::new(
+        QueryShape::new("payroll", schema()).filter_eq("visible", Value::Bool(true)),
+        Binding::new(),
+    );
+    // Authority-side helper combines ciphertexts without any secret key.
+    let encrypted_sum = homomorphic_sum_encrypted(&rows, &spec, "salary")
+        .unwrap()
+        .unwrap();
+    assert_eq!(keypair.decrypt_value(&encrypted_sum).unwrap(), Value::Int(200));
+
+    // Negative values combine modulo the Paillier plaintext space.
+    let neg = keypair.encrypt_int(&mut env, -30).unwrap();
+    let pos = keypair.encrypt_int(&mut env, 100).unwrap();
+    let fake_row = |id: &[u8], cell: Value| axion_sync::RowImage {
+        key: RowKey::new("payroll", id.to_vec()),
+        seq: 1,
+        tx_id: axion_sync::TxId::default(),
+        schema_version: schema(),
+        cells: std::collections::BTreeMap::from([
+            ("visible".to_string(), Value::Bool(true)),
+            ("salary".to_string(), cell),
+        ]),
+        deleted: false,
+    };
+    let sum = homomorphic_sum_encrypted(
+        &[fake_row(b"a", neg), fake_row(b"b", pos)],
+        &spec,
+        "salary",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(keypair.decrypt_value(&sum).unwrap(), Value::Int(70));
+}
