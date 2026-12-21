@@ -5,8 +5,8 @@ use axion_hal::{
 };
 use axion_schema::{ColumnType, Value};
 use axion_sync::{
-    decode_message, encode_message, AggregateSpec, Binding, CommitUnit, DurabilityTier,
-    EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
+    decode_message, encode_chunked_pokes, encode_message, AggregateSpec, Binding, ChunkAssembler,
+    CommitUnit, DurabilityTier, EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
     RejectionReason, Replica, RowImage,
     RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
     SyncMessage, TxId, TxTime,
@@ -2876,4 +2876,68 @@ fn wire_corpus_pinned_v5_vectors() {
         );
         assert_eq!(decode_message(fixture).unwrap(), msg);
     }
+}
+
+#[test]
+fn chunked_poke_framing_out_of_order_duplicates_and_resume() {
+    let message = encode_message(&SyncMessage::Commit(direct_commit(
+        1,
+        1,
+        vec![make_patch(
+            b"1",
+            &[
+                ("title", Value::Text("chunked".into())),
+                ("done", Value::Bool(false)),
+            ],
+        )],
+    )));
+    assert!(message.len() > 16);
+    let frames = encode_chunked_pokes(77, &message, 11).unwrap();
+    assert!(frames.len() >= 2);
+    let mut assembler = ChunkAssembler::new();
+    // Out of order with a duplicate chunk before completion.
+    assert_eq!(assembler.push(&frames[1]).unwrap(), None);
+    assert_eq!(assembler.pending_messages(), 1);
+    assert_eq!(assembler.push(&frames[1]).unwrap(), None);
+    assert_eq!(assembler.push(frames.last().unwrap()).unwrap(), None);
+    let mut complete = None;
+    for frame in frames.iter().rev() {
+        if let Some(out) = assembler.push(frame).unwrap() {
+            complete = Some(out);
+        }
+    }
+    assert_eq!(complete.as_deref(), Some(message.as_slice()));
+    assert_eq!(assembler.pending_messages(), 0);
+    assert_eq!(decode_message(&complete.unwrap()).unwrap(), decode_message(&message).unwrap());
+
+    // Empty payloads still form one valid frame.
+    let empty_frames = encode_chunked_pokes(5, &[], 4).unwrap();
+    assert_eq!(empty_frames.len(), 1);
+    let mut assembler = ChunkAssembler::new();
+    assert_eq!(assembler.push(&empty_frames[0]).unwrap(), Some(Vec::new()));
+
+    // Corrupt/conflicting frames are rejected deterministically.
+    assert!(matches!(
+        assembler.push(&[1, 2, 3]),
+        Err(SyncError::Codec(_))
+    ));
+    let mut bad_magic = frames[0].clone();
+    bad_magic[0] ^= 0xff;
+    assert!(matches!(
+        assembler.push(&bad_magic),
+        Err(SyncError::Codec(_))
+    ));
+    let mut conflict = frames[0].clone();
+    let last = conflict.len() - 1;
+    conflict[last] ^= 0xff;
+    let mut assembler = ChunkAssembler::new();
+    assert_eq!(assembler.push(&frames[0]).unwrap(), None);
+    assert!(matches!(
+        assembler.push(&conflict),
+        Err(SyncError::Codec(_))
+    ));
+    // Reconnect reset clears partial state.
+    assert_eq!(assembler.pending_messages(), 1);
+    assembler.clear();
+    assert_eq!(assembler.pending_messages(), 0);
 }

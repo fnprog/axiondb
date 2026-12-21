@@ -29,4 +29,7 @@ pub use query::{
 };
 pub use replica::Replica;
 pub use schema::{MigrationLens, SchemaDef};
-pub use wire::{decode_message, encode_message, SYNC_WIRE_MAGIC, SYNC_WIRE_VERSION};
+pub use wire::{
+    decode_message, encode_chunked_pokes, encode_message, ChunkAssembler, SYNC_CHUNK_MAGIC,
+    SYNC_WIRE_MAGIC, SYNC_WIRE_VERSION,
+};

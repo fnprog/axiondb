@@ -15,7 +15,9 @@ use std::thread;
 use std::time::Duration;
 
 use axion_hal::OsEnv;
-use axion_sync::{decode_message, encode_message, MergeStrategy, SyncAuthority};
+use axion_sync::{
+    decode_message, encode_message, ChunkAssembler, MergeStrategy, SyncAuthority,
+};
 
 struct Config {
     addr: String,
@@ -92,6 +94,7 @@ fn decode_batch(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
 struct Server {
     authority: Arc<Mutex<SyncAuthority<OsEnv>>>,
+    chunks: Mutex<ChunkAssembler>,
     static_root: PathBuf,
 }
 
@@ -131,6 +134,7 @@ fn main() {
     };
     let server = Arc::new(Server {
         authority: Arc::new(Mutex::new(authority)),
+        chunks: Mutex::new(ChunkAssembler::new()),
         static_root: config.static_root,
     });
     println!(
@@ -192,6 +196,7 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
     }
     match (method.as_str(), path) {
         ("POST", "/sync") => handle_sync(&mut stream, &server, &body),
+        ("POST", "/sync/chunked") => handle_sync_chunked(&mut stream, &server, &body),
         ("GET", "/health") => handle_health(&mut stream, &server),
         ("GET", "/") => {
             respond(
@@ -266,6 +271,98 @@ fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
         "200 OK",
         "application/octet-stream",
         &body,
+        &[],
+    );
+}
+
+fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let frames = match decode_batch(body) {
+        Ok(frames) => frames,
+        Err(err) => {
+            respond(stream, "400 Bad Request", "text/plain", err.as_bytes(), &[]);
+            return;
+        }
+    };
+    let mut completed = Vec::new();
+    {
+        let mut assembler = match server.chunks.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for frame in frames {
+            match assembler.push(&frame) {
+                Ok(Some(message)) => completed.push(message),
+                Ok(None) => {}
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("chunk error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if completed.is_empty() {
+        respond(stream, "202 Accepted", "application/octet-stream", &[], &[]);
+        return;
+    }
+    let mut messages = Vec::with_capacity(completed.len());
+    for frame in &completed {
+        match decode_message(frame) {
+            Ok(msg) => messages.push(msg),
+            Err(err) => {
+                respond(
+                    stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    format!("decode error: {err}").as_bytes(),
+                    &[],
+                );
+                return;
+            }
+        }
+    }
+    let mut replies = Vec::new();
+    {
+        let mut authority = match server.authority.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for msg in messages {
+            match authority.handle_message(msg) {
+                Ok(out) => {
+                    for reply in out {
+                        replies.push(encode_message(&reply));
+                    }
+                }
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("sync error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/octet-stream",
+        &encode_batch(&replies),
         &[],
     );
 }
@@ -384,6 +481,70 @@ mod tests {
         assert!(decode_batch(&[1, 2]).is_err());
         assert!(decode_batch(&[5, 0, 0, 0, 1]).is_err());
         assert!(decode_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunked_endpoint_streams_partial_and_reassembles() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_chunk_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "chunk_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            static_root: PathBuf::from("."),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                if let Ok(stream) = stream {
+                    let srv = Arc::clone(&srv);
+                    thread::spawn(move || handle_connection(stream, srv));
+                }
+            }
+        });
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let chunks = axion_sync::encode_chunked_pokes(42, &wire, 3).unwrap();
+        assert!(chunks.len() > 2);
+        let post = |body: &[u8]| -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /sync/chunked HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let split = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            (text[..split].to_string(), response[split..].to_vec())
+        };
+        let first = encode_batch(&chunks[..2]);
+        let (headers, body) = post(&first);
+        assert!(headers.starts_with("HTTP/1.1 202 Accepted"), "{headers}");
+        assert!(body.is_empty());
+
+        let rest = encode_batch(&chunks[2..]);
+        let (headers, body) = post(&rest);
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        let replies = decode_batch(&body).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(handle);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

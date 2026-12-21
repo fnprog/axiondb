@@ -15,6 +15,8 @@ use crate::query::{
 
 pub const SYNC_WIRE_MAGIC: u32 = 0x4158_5359; // "AXSY"
 pub const SYNC_WIRE_VERSION: u16 = 5;
+pub const SYNC_CHUNK_MAGIC: u32 = 0x4158_504B; // "AXPK"
+const CHUNK_HEADER_LEN: usize = 4 + 8 + 4 + 4 + 4;
 
 const TAG_COMMIT: u8 = 1;
 const TAG_FATE: u8 = 2;
@@ -572,6 +574,138 @@ pub fn decode_message(bytes: &[u8]) -> Result<SyncMessage, SyncError> {
     };
     r.finish()?;
     Ok(msg)
+}
+
+/// Splits one encoded sync message into deterministic chunked poke frames.
+pub fn encode_chunked_pokes(
+    message_id: u64,
+    message: &[u8],
+    max_chunk_bytes: usize,
+) -> Result<Vec<Vec<u8>>, SyncError> {
+    if max_chunk_bytes == 0 {
+        return Err(SyncError::InvalidQuery(
+            "chunk size must be greater than zero".to_string(),
+        ));
+    }
+    let total_len = u32::try_from(message.len())
+        .map_err(|_| SyncError::InvalidQuery("message too large to chunk".to_string()))?;
+    let chunk_count = if message.is_empty() {
+        1usize
+    } else {
+        (message.len() + max_chunk_bytes - 1) / max_chunk_bytes
+    };
+    let chunk_count = u32::try_from(chunk_count)
+        .map_err(|_| SyncError::InvalidQuery("too many chunks".to_string()))?;
+    let mut frames = Vec::with_capacity(chunk_count as usize);
+    for index in 0..chunk_count {
+        let start = (index as usize).saturating_mul(max_chunk_bytes);
+        let end = if message.is_empty() {
+            0
+        } else {
+            (start + max_chunk_bytes).min(message.len())
+        };
+        let payload = if message.is_empty() { &[][..] } else { &message[start..end] };
+        let mut frame = Vec::with_capacity(CHUNK_HEADER_LEN + payload.len());
+        put_u32(&mut frame, SYNC_CHUNK_MAGIC);
+        put_u64(&mut frame, message_id);
+        put_u32(&mut frame, index);
+        put_u32(&mut frame, chunk_count);
+        put_u32(&mut frame, total_len);
+        frame.extend_from_slice(payload);
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
+#[derive(Default)]
+struct PartialPoke {
+    chunk_count: u32,
+    total_len: usize,
+    chunks: BTreeMap<u32, Vec<u8>>,
+}
+
+/// Reassembles chunked poke frames, tolerating out-of-order and duplicate
+/// chunks while staying deterministic. Incomplete state can be cleared on
+/// reconnect or retained across transport resumes.
+#[derive(Default)]
+pub struct ChunkAssembler {
+    partial: BTreeMap<u64, PartialPoke>,
+}
+
+impl ChunkAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pending_messages(&self) -> usize {
+        self.partial.len()
+    }
+
+    pub fn pending_ids(&self) -> Vec<u64> {
+        self.partial.keys().copied().collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.partial.clear();
+    }
+
+    pub fn push(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, SyncError> {
+        if frame.len() < CHUNK_HEADER_LEN {
+            return Err(SyncError::Codec("truncated chunked poke".to_string()));
+        }
+        let magic = u32::from_le_bytes(frame[0..4].try_into().unwrap());
+        if magic != SYNC_CHUNK_MAGIC {
+            return Err(SyncError::Codec("invalid chunked poke magic".to_string()));
+        }
+        let message_id = u64::from_le_bytes(frame[4..12].try_into().unwrap());
+        let index = u32::from_le_bytes(frame[12..16].try_into().unwrap());
+        let chunk_count = u32::from_le_bytes(frame[16..20].try_into().unwrap());
+        let total_len = u32::from_le_bytes(frame[20..24].try_into().unwrap()) as usize;
+        if chunk_count == 0 || index >= chunk_count {
+            return Err(SyncError::Codec("invalid chunk index/count".to_string()));
+        }
+        if total_len > 64 * 1024 * 1024 {
+            return Err(SyncError::Codec("chunked poke exceeds size limit".to_string()));
+        }
+        let payload = frame[CHUNK_HEADER_LEN..].to_vec();
+        if payload.len() > total_len && total_len != 0 {
+            return Err(SyncError::Codec("chunk payload exceeds total length".to_string()));
+        }
+        let partial = self.partial.entry(message_id).or_default();
+        if !partial.chunks.is_empty() {
+            if partial.chunk_count != chunk_count || partial.total_len != total_len {
+                return Err(SyncError::Codec(
+                    "inconsistent chunk metadata for message".to_string(),
+                ));
+            }
+        } else {
+            partial.chunk_count = chunk_count;
+            partial.total_len = total_len;
+        }
+        if let Some(existing) = partial.chunks.get(&index) {
+            if existing != &payload {
+                return Err(SyncError::Codec(
+                    "conflicting duplicate chunk payload".to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+        partial.chunks.insert(index, payload);
+        if partial.chunks.len() < partial.chunk_count as usize {
+            return Ok(None);
+        }
+        let partial = self.partial.remove(&message_id).unwrap();
+        let mut out = Vec::with_capacity(partial.total_len);
+        for idx in 0..partial.chunk_count {
+            out.extend_from_slice(partial.chunks.get(&idx).unwrap());
+        }
+        if out.len() != partial.total_len {
+            return Err(SyncError::Codec(
+                "chunked poke total length mismatch".to_string(),
+            ));
+        }
+        Ok(Some(out))
+    }
 }
 
 pub(crate) fn encode_stored_commit(unit: &CommitUnit) -> Vec<u8> {
