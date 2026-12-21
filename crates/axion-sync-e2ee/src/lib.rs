@@ -1,0 +1,257 @@
+//! Field-level end-to-end encryption for `axion-sync` cells.
+//!
+//! Declared `(table, column)` pairs are sealed client-side into authenticated
+//! `Value::Blob` envelopes before upload; authority/replica stores only
+//! ciphertext, while metadata/query columns remain plaintext so query sync
+//! filters and membership maintenance continue to work. Decryption happens
+//! only on clients holding the key.
+
+use std::collections::BTreeSet;
+
+use axion_crypto::{open_bytes, seal_bytes, CryptoKey, Nonce, KEY_SIZE, NONCE_SIZE};
+use axion_hal::{Environment, IoError, IoResult};
+use axion_schema::Value;
+use axion_sync::{LocalRow, RowImage, RowKey, RowPatch};
+
+pub const E2EE_MAGIC: u32 = 0x4158_4532; // "AXE2"
+pub const E2EE_VERSION: u8 = 1;
+const HEADER_LEN: usize = 4 + 1 + NONCE_SIZE;
+
+#[derive(Debug, Clone)]
+pub struct E2eeSession {
+    key: CryptoKey,
+    encrypted_columns: BTreeSet<(String, String)>,
+}
+
+impl E2eeSession {
+    pub fn new(key: [u8; KEY_SIZE]) -> Self {
+        Self {
+            key,
+            encrypted_columns: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_column(mut self, table: impl Into<String>, column: impl Into<String>) -> Self {
+        self.encrypted_columns
+            .insert((table.into(), column.into()));
+        self
+    }
+
+    pub fn add_column(&mut self, table: impl Into<String>, column: impl Into<String>) {
+        self.encrypted_columns
+            .insert((table.into(), column.into()));
+    }
+
+    pub fn encrypts(&self, table: &str, column: &str) -> bool {
+        self.encrypted_columns
+            .contains(&(table.to_string(), column.to_string()))
+    }
+
+    fn aad(table: &str, column: &str, row_key: &RowKey) -> Vec<u8> {
+        let mut aad = Vec::new();
+        aad.extend_from_slice(b"axion-sync-e2ee-v1\0");
+        aad.extend_from_slice(table.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(column.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(&(row_key.key.len() as u32).to_le_bytes());
+        aad.extend_from_slice(&row_key.key);
+        aad
+    }
+
+    pub fn seal_value<E: Environment>(
+        &self,
+        env: &mut E,
+        row_key: &RowKey,
+        column: &str,
+        value: &Value,
+    ) -> IoResult<Value> {
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        let aad = Self::aad(&row_key.table, column, row_key);
+        let nonce = axion_crypto::generate_nonce(env);
+        let plaintext = encode_value(value);
+        let ciphertext = seal_bytes(&self.key, &nonce, &aad, &plaintext)?;
+        let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        envelope.extend_from_slice(&E2EE_MAGIC.to_le_bytes());
+        envelope.push(E2EE_VERSION);
+        envelope.extend_from_slice(&nonce);
+        envelope.extend_from_slice(&ciphertext);
+        Ok(Value::Blob(envelope))
+    }
+
+    pub fn open_value(
+        &self,
+        row_key: &RowKey,
+        column: &str,
+        value: &Value,
+    ) -> IoResult<Value> {
+        match value {
+            Value::Null => Ok(Value::Null),
+            Value::Blob(bytes) => {
+                if bytes.len() < HEADER_LEN + 16 {
+                    return Err(IoError::InvalidInput(
+                        "encrypted sync value too small".to_string(),
+                    ));
+                }
+                let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                if magic != E2EE_MAGIC {
+                    return Err(IoError::InvalidInput(
+                        "invalid encrypted sync value magic".to_string(),
+                    ));
+                }
+                if bytes[4] != E2EE_VERSION {
+                    return Err(IoError::InvalidInput(format!(
+                        "unsupported encrypted sync value version {}",
+                        bytes[4]
+                    )));
+                }
+                let mut nonce: Nonce = [0u8; NONCE_SIZE];
+                nonce.copy_from_slice(&bytes[5..5 + NONCE_SIZE]);
+                let aad = Self::aad(&row_key.table, column, row_key);
+                let plaintext = open_bytes(
+                    &self.key,
+                    &nonce,
+                    &aad,
+                    &bytes[HEADER_LEN..],
+                )?;
+                decode_value(&plaintext)
+            }
+            other => Err(IoError::InvalidInput(format!(
+                "expected encrypted blob for {}.{}, got {other:?}",
+                row_key.table, column
+            ))),
+        }
+    }
+
+    /// Seals all declared encrypted cells in a patch. Non-declared metadata
+    /// columns and deletion/counter operations are left untouched.
+    pub fn seal_patch<E: Environment>(&self, env: &mut E, patch: &RowPatch) -> IoResult<RowPatch> {
+        let mut sealed = patch.clone();
+        for column in patch.cells.keys() {
+            if self.encrypts(&patch.key.table, column) {
+                let value = patch.cells.get(column).unwrap();
+                let sealed_value = self.seal_value(env, &patch.key, column, value)?;
+                sealed.cells.insert(column.clone(), sealed_value);
+            }
+        }
+        Ok(sealed)
+    }
+
+    pub fn decrypt_cells(
+        &self,
+        row_key: &RowKey,
+        cells: &std::collections::BTreeMap<String, Value>,
+    ) -> IoResult<std::collections::BTreeMap<String, Value>> {
+        let mut out = cells.clone();
+        for column in cells.keys() {
+            if self.encrypts(&row_key.table, column) {
+                let value = cells.get(column).unwrap();
+                out.insert(
+                    column.clone(),
+                    self.open_value(row_key, column, value)?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decrypt_row_image(&self, image: &RowImage) -> IoResult<RowImage> {
+        let mut out = image.clone();
+        out.cells = self.decrypt_cells(&image.key, &image.cells)?;
+        Ok(out)
+    }
+
+    pub fn decrypt_local_row(&self, row: &LocalRow) -> IoResult<LocalRow> {
+        let mut out = row.clone();
+        out.cells = self.decrypt_cells(&row.key, &row.cells)?;
+        Ok(out)
+    }
+}
+
+fn encode_value(value: &Value) -> Vec<u8> {
+    let mut buf = Vec::new();
+    match value {
+        Value::Null => buf.push(0),
+        Value::Bool(v) => {
+            buf.push(1);
+            buf.push(u8::from(*v));
+        }
+        Value::Int(v) => {
+            buf.push(2);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Float(v) => {
+            buf.push(3);
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        Value::Text(v) => {
+            buf.push(4);
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v.as_bytes());
+        }
+        Value::Blob(v) => {
+            buf.push(5);
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v);
+        }
+    }
+    buf
+}
+
+fn decode_value(bytes: &[u8]) -> IoResult<Value> {
+    let mut pos: usize;
+    fn read<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> IoResult<&'a [u8]> {
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| IoError::InvalidInput("encrypted value length overflow".to_string()))?;
+        if end > bytes.len() {
+            return Err(IoError::InvalidInput(
+                "truncated encrypted value".to_string(),
+            ));
+        }
+        let slice = &bytes[*pos..end];
+        *pos = end;
+        Ok(slice)
+    }
+    fn read_u32(bytes: &[u8], pos: &mut usize) -> IoResult<u32> {
+        Ok(u32::from_le_bytes(read(bytes, pos, 4)?.try_into().unwrap()))
+    }
+    if bytes.is_empty() {
+        return Err(IoError::InvalidInput("empty encrypted value".to_string()));
+    }
+    let tag = bytes[0];
+    pos = 1;
+    let value = match tag {
+        0 => Value::Null,
+        1 => Value::Bool(read(bytes, &mut pos, 1)?[0] != 0),
+        2 => Value::Int(i64::from_le_bytes(read(bytes, &mut pos, 8)?.try_into().unwrap())),
+        3 => Value::Float(f64::from_bits(u64::from_le_bytes(
+            read(bytes, &mut pos, 8)?.try_into().unwrap(),
+        ))),
+        4 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            Value::Text(
+                String::from_utf8(raw.to_vec())
+                    .map_err(|_| IoError::InvalidInput("invalid encrypted text UTF-8".to_string()))?,
+            )
+        }
+        5 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            Value::Blob(read(bytes, &mut pos, len)?.to_vec())
+        }
+        other => {
+            return Err(IoError::InvalidInput(format!(
+                "unknown encrypted value tag {other}"
+            )))
+        }
+    };
+    if pos != bytes.len() {
+        return Err(IoError::InvalidInput(
+            "trailing bytes in encrypted value".to_string(),
+        ));
+    }
+    Ok(value)
+}

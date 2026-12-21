@@ -100,4 +100,5 @@
 - [x] Maintained materialized views with atomic commit-time increment maintenance (`create_maintained_view`/`drop_maintained_view`/`maintained_views`/`maintained_view_keys`/`maintained_view_rows`; `Subscribe` uses maintained membership)
 - [x] Server-side maintained join/include membership and aggregate projections updated atomically with commits (`maintained_view_aggregate`)
 - [x] Base-aware three-way text-merge heuristic for `TextMerge` patches carrying `base_seq`
-- [ ] (deferred) Full E2EE, multi-authority sharding, and native relay tiers
+- [x] Field-level E2EE (`axion-sync-e2ee`: client-side XChaCha20-Poly1305 cell envelopes, metadata queries, tamper/wrong-key/AAD checks)
+- [ ] (deferred) Full server-blind E2EE querying, multi-authority sharding, and native relay tiers

@@ -445,6 +445,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-sync-e2ee"
+version = "0.1.0"
+dependencies = [
+ "axion-crypto",
+ "axion-hal",
+ "axion-schema",
+ "axion-sync",
+]
+
+[[package]]
 name = "axion-sync-ffi"
 version = "0.1.0"
 dependencies = [

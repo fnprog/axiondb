@@ -1,0 +1,127 @@
+use axion_hal::{FaultConfig, SimEnv};
+use axion_schema::Value;
+use axion_sync::{
+    Binding, NodeId, QueryShape, QuerySpec, Replica, RowKey, RowPatch, SchemaVersion,
+    SyncAuthority, SyncMessage,
+};
+use axion_sync_e2ee::E2eeSession;
+
+fn node(id: u8) -> NodeId {
+    NodeId([id; 16])
+}
+
+fn schema() -> SchemaVersion {
+    SchemaVersion(1)
+}
+
+#[test]
+fn field_level_e2ee_roundtrip_metadata_filters_and_tamper_checks() {
+    let key = [9u8; 32];
+    let session = E2eeSession::new(key).with_column("todos", "body");
+    let wrong_key = E2eeSession::new([8u8; 32]).with_column("todos", "body");
+
+    let mut auth_env = SimEnv::new(80, FaultConfig::lossless());
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_e2ee").unwrap();
+    let mut rep_env = SimEnv::new(81, FaultConfig::lossless());
+    let mut replica = Replica::open(&mut rep_env, "rep_e2ee", node(2)).unwrap();
+
+    let row = RowKey::new("todos", b"1".to_vec());
+    let plain = RowPatch::new(row.clone())
+        .set("title", Value::Text("public-title".into()))
+        .set("body", Value::Text("top-secret".into()))
+        .set("done", Value::Bool(false));
+    let sealed = session.seal_patch(&mut rep_env, &plain).unwrap();
+    let body = sealed.cells.get("body").unwrap();
+    assert!(matches!(body, Value::Blob(bytes) if !bytes.windows(10).any(|w| w == b"top-secret")));
+    assert_eq!(
+        sealed.cells.get("title"),
+        Some(&Value::Text("public-title".into()))
+    );
+
+    let (tx, _) = replica
+        .commit_local(&mut rep_env, schema(), vec![sealed])
+        .unwrap();
+    let replies = authority
+        .handle_message(replica.outbound_commits().unwrap().remove(0))
+        .unwrap();
+    assert!(replies.iter().any(|msg| matches!(
+        msg,
+        SyncMessage::Fate {
+            fate: axion_sync::Fate::Accepted { seq: 1 },
+            ..
+        }
+    )));
+    replica.apply_messages(&replies).unwrap();
+    assert_eq!(replica.pending_count().unwrap(), 0);
+
+    // Authority stores only ciphertext for the encrypted column.
+    let remote = authority.row(&row).unwrap().unwrap();
+    let remote_body = remote.cells.get("body").unwrap();
+    assert!(matches!(remote_body, Value::Blob(_)));
+    assert!(!format!("{remote_body:?}").contains("top-secret"));
+    assert_eq!(
+        remote.cells.get("title"),
+        Some(&Value::Text("public-title".into()))
+    );
+
+    // Metadata query filters still work; returned ciphertext decrypts locally.
+    let spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("title", Value::Text("public-title".into())),
+        Binding::new(),
+    );
+    let query_replies = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: None,
+        })
+        .unwrap();
+    replica.apply_messages(&query_replies).unwrap();
+    let local = replica.read_row(&row).unwrap().unwrap();
+    assert!(matches!(local.cells.get("body"), Some(Value::Blob(_))));
+    let decrypted = session.decrypt_local_row(&local).unwrap();
+    assert_eq!(
+        decrypted.cells.get("body"),
+        Some(&Value::Text("top-secret".into()))
+    );
+    let decrypted_image = session.decrypt_row_image(&remote).unwrap();
+    assert_eq!(
+        decrypted_image.cells.get("body"),
+        Some(&Value::Text("top-secret".into()))
+    );
+    assert_eq!(
+        decrypted_image.cells.get("title"),
+        Some(&Value::Text("public-title".into()))
+    );
+
+    // Wrong key, tampered ciphertext, and moved ciphertext (AAD row binding) fail.
+    assert!(wrong_key.open_value(&row, "body", remote_body).is_err());
+    let mut tampered = remote_body.clone();
+    if let Value::Blob(bytes) = &mut tampered {
+        bytes[30] ^= 0x01;
+    }
+    assert!(session.open_value(&row, "body", &tampered).is_err());
+    let other_row = RowKey::new("todos", b"2".to_vec());
+    assert!(session.open_value(&other_row, "body", remote_body).is_err());
+    assert!(session.open_value(&row, "title", remote_body).is_err());
+
+    let _ = tx;
+    // Ciphertext and query memberships survive authority/replica crash/reopen.
+    drop(replica);
+    rep_env.crash();
+    let replica = Replica::open(&mut rep_env, "rep_e2ee", node(2)).unwrap();
+    let local = replica.read_row(&row).unwrap().unwrap();
+    assert_eq!(
+        session.decrypt_local_row(&local).unwrap().cells.get("body"),
+        Some(&Value::Text("top-secret".into()))
+    );
+    drop(authority);
+    auth_env.crash();
+    let authority = SyncAuthority::open(&mut auth_env, "auth_e2ee").unwrap();
+    let remote = authority.row(&row).unwrap().unwrap();
+    assert_eq!(
+        session.decrypt_row_image(&remote).unwrap().cells.get("body"),
+        Some(&Value::Text("top-secret".into()))
+    );
+}
