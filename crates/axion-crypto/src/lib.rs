@@ -5,10 +5,17 @@
 
 use std::collections::BTreeMap;
 
+mod encrypted_env;
+
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
 use axion_storage::RowStore;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
+pub use encrypted_env::{
+    EncryptedEnv, EncryptedFile, BLOCK_PLAINTEXT_SIZE, ENCRYPTED_FILE_MAGIC,
+    ENCRYPTED_FILE_VERSION,
+};
 
 pub const ENVELOPE_MAGIC: u32 = 0x4158_4345; // "AXCE"
 pub const ENVELOPE_VERSION: u32 = 1;

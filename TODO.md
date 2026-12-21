@@ -39,7 +39,7 @@
 - [x] Horizontal sharding (`axion-sharding`: deterministic router, multi-Raft shard groups, fault-injection DST, durable cross-shard 2PC commit/abort)
 - [x] SCRAM-SHA-256 authentication and rustls TLS in `axion-pgwire` (opt-in `PgServerConfig`; legacy default remains compatible)
 - [x] RBAC roles in `axion-pgwire` (`ReadOnly`, `ReadWrite`, `Admin` with SQLSTATE `42501` enforcement)
-- [x] XChaCha20-Poly1305 encryption at rest for files and snapshots (`axion-crypto`, deterministic Environment nonces, tamper/wrong-key tests; transparent WAL/SST encryption pending)
+- [x] XChaCha20-Poly1305 encryption at rest (`axion-crypto`: files/snapshots + transparent `EncryptedEnv` block encryption for WAL/SST/storage files, deterministic Environment nonces, tamper/wrong-key tests)
 - [x] Structured metrics (`axion-metrics` deterministic labeled counters/gauges + sorted JSON; PGWire/group-committer instrumentation via `PgServer::metrics()`)
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
 - [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts
