@@ -23,6 +23,7 @@ use crate::wire::{
 };
 
 const META_NODE: &[u8] = b"r:meta:node";
+const META_GROUP: &[u8] = b"r:meta:group";
 const META_HLC: &[u8] = b"r:meta:hlc";
 const META_THROUGH: &[u8] = b"r:meta:through";
 const META_SETTLED: &[u8] = b"r:meta:settled";
@@ -42,6 +43,7 @@ const META_POLICY_VERSION: &[u8] = b"r:meta:policy_version";
 pub struct Replica<E: Environment> {
     store: RowStore<E>,
     node: NodeId,
+    client_group: NodeId,
     last_time: TxTime,
     through: u64,
     settled: u64,
@@ -62,6 +64,17 @@ impl<E: Environment> Replica<E> {
                 store.flush()?;
             }
         }
+        let client_group = match store.get(META_GROUP)? {
+            Some(bytes) => {
+                if bytes.len() != 16 {
+                    return Err(SyncError::Codec(
+                        "corrupt replica client group metadata".to_string(),
+                    ));
+                }
+                NodeId(bytes.try_into().unwrap())
+            }
+            None => node,
+        };
         let last_time = match store.get(META_HLC)? {
             Some(bytes) => TxTime(
                 parse_u64(&bytes)
@@ -88,6 +101,7 @@ impl<E: Environment> Replica<E> {
         Ok(Self {
             store,
             node,
+            client_group,
             last_time,
             through,
             settled,
@@ -97,6 +111,25 @@ impl<E: Environment> Replica<E> {
 
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// Client group id used for query sync state on the authority. Defaults to
+    /// the replica node id; multiple replicas may share a group.
+    pub fn client_group(&self) -> NodeId {
+        self.client_group
+    }
+
+    /// Joins a (possibly shared) client group durably.
+    pub fn set_client_group(&mut self, group_id: NodeId) -> Result<(), SyncError> {
+        if group_id == self.client_group {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(META_GROUP.to_vec(), group_id.0.to_vec());
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.client_group = group_id;
+        Ok(())
     }
 
     /// Highest authority seq through which confirmed row data is complete.
@@ -364,14 +397,14 @@ impl<E: Environment> Replica<E> {
     pub fn outbound_query_messages(&self) -> Result<Vec<SyncMessage>, SyncError> {
         let desired = self.desired_queries()?;
         let mut out = vec![SyncMessage::SetDesired {
-            group_id: self.node,
+            group_id: self.client_group,
             queries: desired.clone(),
         }];
         for spec in desired {
             let key = spec.key();
             let since = self.query_cursor(&key)?;
             out.push(SyncMessage::Subscribe {
-                group_id: self.node,
+                group_id: self.client_group,
                 query: spec,
                 since,
             });
@@ -607,7 +640,7 @@ impl<E: Environment> Replica<E> {
                     through,
                     reset,
                 } => {
-                    if group_id != &self.node {
+                    if group_id != &self.client_group {
                         return Err(SyncError::NodeMismatch);
                     }
                     if self.desired_query(query)?.is_none() {
@@ -665,7 +698,7 @@ impl<E: Environment> Replica<E> {
                     rows,
                     through,
                 } => {
-                    if group_id != &self.node {
+                    if group_id != &self.client_group {
                         return Err(SyncError::NodeMismatch);
                     }
                     if self.desired_query(query)?.is_none() {

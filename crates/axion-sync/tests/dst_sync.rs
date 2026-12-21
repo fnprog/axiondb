@@ -2391,3 +2391,105 @@ fn query_sync_includes_and_aggregates_local_evaluation() {
         Some(&Value::Text("Alice B".into()))
     );
 }
+
+#[test]
+fn multi_client_group_sharing_and_group_metadata() {
+    let mut auth_env = lossless_env(62);
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_group").unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(
+                b"1",
+                &[("title", Value::Text("shared".into())), ("done", Value::Bool(false))],
+            )],
+        ))
+        .unwrap();
+    let shared_group = node(99);
+    let spec = QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq("done", Value::Bool(false)),
+        Binding::new(),
+    );
+
+    let mut env0 = lossless_env(63);
+    let mut rep0 = Replica::open(&mut env0, "rep_group0", node(2)).unwrap();
+    let mut env1 = lossless_env(64);
+    let mut rep1 = Replica::open(&mut env1, "rep_group1", node(3)).unwrap();
+    rep0.set_client_group(shared_group).unwrap();
+    rep1.set_client_group(shared_group).unwrap();
+    assert_eq!(rep0.client_group(), shared_group);
+    rep0.subscribe(spec.clone()).unwrap();
+    rep1.subscribe(spec.clone()).unwrap();
+
+    let out = rep0.outbound_query_messages().unwrap();
+    assert!(matches!(
+        out.first().unwrap(),
+        SyncMessage::SetDesired { group_id, .. } if *group_id == shared_group
+    ));
+    let mut replies = Vec::new();
+    for msg in out {
+        replies.extend(authority.handle_message(msg).unwrap());
+    }
+    rep0.apply_messages(&replies).unwrap();
+    rep1.apply_messages(&replies).unwrap();
+    for rep in [&rep0, &rep1] {
+        assert_eq!(rep.query_rows(&spec).unwrap().len(), 1);
+        assert_eq!(rep.query_cursor(&spec.key()).unwrap(), Some(1));
+    }
+    assert_eq!(authority.desired_queries(&shared_group).unwrap(), vec![spec.clone()]);
+
+    // A second group member resumes from the shared authority cursor.
+    let out1 = rep1.outbound_query_messages().unwrap();
+    let mut replies1 = Vec::new();
+    for msg in out1 {
+        replies1.extend(authority.handle_message(msg).unwrap());
+    }
+    rep1.apply_messages(&replies1).unwrap();
+
+    // New matching row ships to the shared group; both replicas can apply it.
+    authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(
+                b"2",
+                &[("title", Value::Text("second".into())), ("done", Value::Bool(false))],
+            )],
+        ))
+        .unwrap();
+    let delta = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: shared_group,
+            query: spec.clone(),
+            since: Some(1),
+        })
+        .unwrap();
+    rep0.apply_messages(&delta).unwrap();
+    rep1.apply_messages(&delta).unwrap();
+    assert_eq!(rep0.query_rows(&spec).unwrap().len(), 2);
+    assert_eq!(rep1.query_rows(&spec).unwrap().len(), 2);
+
+    // Responses for another group are rejected by the replica.
+    let wrong_group = SyncMessage::QueryRows {
+        group_id: node(100),
+        query: spec.key(),
+        rows: Vec::new(),
+        through: 2,
+        reset: true,
+    };
+    assert_eq!(
+        rep0.apply_message(wrong_group).err(),
+        Some(SyncError::NodeMismatch)
+    );
+
+    // Group membership survives crash/reopen and is used on outbound requests.
+    drop(rep1);
+    env1.crash();
+    let rep1 = Replica::open(&mut env1, "rep_group1", node(3)).unwrap();
+    assert_eq!(rep1.client_group(), shared_group);
+    assert!(matches!(
+        rep1.outbound_query_messages().unwrap().first().unwrap(),
+        SyncMessage::SetDesired { group_id, .. } if *group_id == shared_group
+    ));
+}

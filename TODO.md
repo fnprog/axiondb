@@ -71,7 +71,8 @@
   - [x] `SetDesired`/`Subscribe`/`QueryRows`/`AccessLost` protocol, incremental delta delivery, reset fallback on unknown/stale cursor, stale response ignoring
   - [x] Local query evaluation over confirmed rows plus pending offline writes; crash recovery and multi-seed lossy-network DST
 - [x] Query sync includes and aggregates (direct includes shipping + local joined evaluation, local Count/Sum/Min/Max/Avg aggregates)
-- [ ] Query sync shape coverage/maintained views, TTL/eviction policy, multi-client groups
+- [x] Query sync multi-client groups (shared durable `client_group` id across replicas)
+- [ ] Query sync shape coverage/maintained views, TTL/eviction policy
 - [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [x] Move strategy declarations into schema catalogue
