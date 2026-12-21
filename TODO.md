@@ -52,6 +52,7 @@
 - [x] Non-recursive SQL `WITH` CTEs (single, chained, and joined)
 - [x] Correlated SQL subqueries and column-to-column `WHERE` comparisons
 - [x] Row-level security policies (`PgServerConfig::with_row_policy`, enforced on SELECT/UPDATE/DELETE joins/subqueries and INSERT/UPDATE validation)
+- [x] Structured PGWire audit logs (`AuditLog` JSON Lines, success/error detail, simple+extended execution, HAL persistence)
 - [x] SQL window functions (`ROW_NUMBER`, `RANK`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` with `PARTITION BY`/`ORDER BY` frames), projection aliases, and multi-column `ORDER BY`
 - [x] Cost-based SQL planner with persisted per-table row stats, primary-key/secondary-index range scans, and cost comparison against full scans
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics

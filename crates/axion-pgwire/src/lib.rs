@@ -1,5 +1,6 @@
 //! TCP server wrapper exposing `axion-schema` over PostgreSQL Wire Protocol v3 (`axion-pgwire`).
 
+pub mod audit;
 pub mod auth;
 pub mod protocol;
 
@@ -10,6 +11,8 @@ use std::thread;
 
 use axion_hal::Environment;
 use axion_metrics::Metrics;
+
+pub use audit::{AuditLog, AuditRecord};
 use axion_schema::TableEngine;
 
 pub use axion_metrics::{MetricKind, MetricSample, Metrics as StructuredMetrics};
@@ -26,6 +29,7 @@ pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
     committer: GroupCommitter,
     metrics: Arc<Metrics>,
+    audit: Arc<AuditLog>,
     config: PgServerConfig,
     _marker: std::marker::PhantomData<E>,
 }
@@ -48,11 +52,13 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     {
         let listener = TcpListener::bind(addr)?;
         let metrics = Arc::new(Metrics::new());
+        let audit = Arc::new(AuditLog::new());
         let committer = GroupCommitter::spawn_with_metrics(engine, Arc::clone(&metrics));
         Ok(Self {
             listener,
             committer,
             metrics,
+            audit,
             config,
             _marker: std::marker::PhantomData,
         })
@@ -67,10 +73,15 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         Arc::clone(&self.metrics)
     }
 
+    /// Returns the server-wide audit trail.
+    pub fn audit_log(&self) -> Arc<AuditLog> {
+        Arc::clone(&self.audit)
+    }
+
     /// Accepts and handles a single client connection synchronously on the calling thread.
     pub fn accept_one(&self) -> io::Result<()> {
         let (stream, _peer) = self.listener.accept()?;
-        serve_stream_with_committer_config(stream, &self.committer, &self.config)
+        serve_stream_with_committer_config(stream, &self.committer, &self.config, &self.audit)
     }
 
     /// Runs the accept loop forever, spawning one thread per client connection.
@@ -82,8 +93,9 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             let stream = incoming?;
             let committer = self.committer.clone();
             let config = self.config.clone();
+            let audit = Arc::clone(&self.audit);
             thread::spawn(move || {
-                let _ = serve_stream_with_committer_config(stream, &committer, &config);
+                let _ = serve_stream_with_committer_config(stream, &committer, &config, &audit);
             });
         }
         Ok(())

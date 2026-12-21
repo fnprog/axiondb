@@ -286,6 +286,92 @@ fn test_pgwire_row_level_security_policies() {
 }
 
 #[test]
+fn test_pgwire_audit_log_records_simple_extended_and_denials() {
+    let dir = temp_dir("audit");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "audit_db").unwrap()));
+    let config = PgServerConfig {
+        auth: Some(
+            PgAuthConfig::new()
+                .with_user_role("admin", "pw", PgRole::Admin)
+                .with_user_role("reader", "pw", PgRole::ReadOnly),
+        ),
+        tls: None,
+        require_tls: false,
+        row_policies: BTreeMap::new(),
+    };
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || {
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+    });
+
+    let mut admin = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    assert!(admin
+        .query("CREATE TABLE audit_t (id INT PRIMARY KEY, v INT NOT NULL);")
+        .unwrap()
+        .error
+        .is_none());
+    let ins = admin
+        .query_extended("INSERT INTO audit_t VALUES ($1, $2);", &[Some("1"), Some("7")])
+        .unwrap();
+    assert!(ins.error.is_none());
+    let dup = admin
+        .query("INSERT INTO audit_t VALUES (1, 8);")
+        .unwrap();
+    assert_eq!(dup.error.as_ref().unwrap().0, "23505");
+    admin.close().unwrap();
+
+    let mut reader = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "reader",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    let select = reader.query("SELECT v FROM audit_t;").unwrap();
+    assert!(select.error.is_none());
+    let denied = reader
+        .query("DELETE FROM audit_t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    reader.close().unwrap();
+    accept.join().unwrap();
+
+    let entries = server.audit_log().entries();
+    assert_eq!(entries.len(), 5);
+    assert!(entries.iter().map(|e| e.seq).eq(1..=5));
+    assert_eq!(entries[0].user, "admin");
+    assert_eq!(entries[0].role, "admin");
+    assert!(entries[0].sql.contains("CREATE TABLE audit_t"));
+    assert!(entries[0].success);
+    assert!(entries[1].sql.contains("INSERT INTO audit_t VALUES (1, 7);"));
+    assert!(entries[1].success);
+    assert!(!entries[2].success);
+    assert!(entries[2].detail.contains("23505"));
+    assert_eq!(entries[3].user, "reader");
+    assert_eq!(entries[3].role, "read_only");
+    assert!(entries[3].success);
+    assert!(!entries[4].success);
+    assert!(entries[4].detail.starts_with("42501:"));
+    let jsonl = server.audit_log().to_jsonl();
+    assert_eq!(jsonl.lines().count(), 5);
+    assert!(jsonl.contains("\"user\":\"reader\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_pgwire_structured_metrics() {
     let dir = temp_dir("metrics");
     let mut env = OsEnv::new(dir.clone()).unwrap();

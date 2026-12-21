@@ -8,6 +8,7 @@ use axion_hal::{Environment, IoError};
 use axion_metrics::Metrics;
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
 
+use crate::audit::AuditLog;
 use crate::auth::{
     check_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
     scram_server_start, scram_verify_server_final, PgAuthConfig, PgRole, PgServerConfig,
@@ -306,7 +307,8 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     engine: &Arc<Mutex<TableEngine<E>>>,
     config: &PgServerConfig,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, |sql, filters| {
+    let audit = AuditLog::new();
+    serve_stream_config_with(stream, config, &audit, |sql, filters| {
         let mut guard = engine.lock().map_err(|_| {
             SchemaError::Io(IoError::Other("TableEngine mutex poisoned".to_string()))
         })?;
@@ -318,8 +320,11 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
     stream: S,
     committer: &GroupCommitter,
     config: &PgServerConfig,
+    audit: &AuditLog,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, |sql, filters| committer.execute(sql, filters))
+    serve_stream_config_with(stream, config, audit, |sql, filters| {
+        committer.execute(sql, filters)
+    })
 }
 
 enum StartupPacket {
@@ -484,6 +489,7 @@ fn authenticate_scram<S: Read + Write>(
 fn serve_stream_config_with<S, F>(
     mut stream: S,
     config: &PgServerConfig,
+    audit: &AuditLog,
     execute_sql: F,
 ) -> io::Result<()>
 where
@@ -500,7 +506,7 @@ where
                     let connector = rustls::ServerConnection::new(Arc::clone(tls))
                         .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))?;
                     let tls_stream = rustls::StreamOwned::new(connector, stream);
-                    return serve_after_startup(tls_stream, config, execute_sql, None, true);
+                    return serve_after_startup(tls_stream, config, audit, execute_sql, None, true);
                 }
                 stream.write_all(b"N")?;
                 stream.flush()?;
@@ -516,7 +522,7 @@ where
                     stream.flush()?;
                     return Ok(());
                 }
-                return serve_after_startup(stream, config, execute_sql, Some(params), false);
+                return serve_after_startup(stream, config, audit, execute_sql, Some(params), false);
             }
         }
     }
@@ -866,6 +872,7 @@ fn is_row_returning_sql(sql: &str) -> bool {
 fn serve_after_startup<S, F>(
     mut stream: S,
     config: &PgServerConfig,
+    audit: &AuditLog,
     mut execute_sql: F,
     mut first_startup: Option<Vec<u8>>,
     tls_active: bool,
@@ -950,6 +957,7 @@ where
                 };
 
                 if let Err(message) = check_sql_permission(role, &sql) {
+                    audit.record(&user, role, &sql, false, format!("42501: {message}"));
                     send_error_response(&mut stream, "42501", &message)?;
                     send_ready_for_query(&mut stream, b'I')?;
                     stream.flush()?;
@@ -958,6 +966,7 @@ where
 
                 match execute_sql(&sql, &row_filters) {
                     Ok(results) => {
+                        audit.record(&user, role, &sql, true, "ok");
                         if results.is_empty() {
                             send_empty_query(&mut stream)?;
                         } else {
@@ -986,6 +995,13 @@ where
                         }
                     }
                     Err(err) => {
+                        audit.record(
+                            &user,
+                            role,
+                            &sql,
+                            false,
+                            format!("{}: {err}", err.sqlstate()),
+                        );
                         send_error_response(&mut stream, err.sqlstate(), &err.to_string())?;
                     }
                 }
@@ -1253,13 +1269,30 @@ where
                                 }
                             };
                             if let Err(message) = check_sql_permission(role, &sql) {
+                                audit.record(
+                                    &user,
+                                    role,
+                                    &sql,
+                                    false,
+                                    format!("42501: {message}"),
+                                );
                                 send_error_response(&mut stream, "42501", &message)?;
                                 in_extended_error = true;
                                 continue;
                             }
                             match execute_sql(&sql, &row_filters) {
-                                Ok(results) => portal.result = Some(results),
+                                Ok(results) => {
+                                    audit.record(&user, role, &sql, true, "ok");
+                                    portal.result = Some(results);
+                                }
                                 Err(err) => {
+                                    audit.record(
+                                        &user,
+                                        role,
+                                        &sql,
+                                        false,
+                                        format!("{}: {err}", err.sqlstate()),
+                                    );
                                     send_error_response(
                                         &mut stream,
                                         err.sqlstate(),
