@@ -98,6 +98,120 @@ fn test_sql_joins_inner_left_aliases_and_qualified_columns() {
 }
 
 #[test]
+fn test_sql_subqueries_in_exists_scalar() {
+    let mut env = SimEnv::new(4244, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_subq").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+             INSERT INTO users VALUES
+                (1, 'alice', 'eng'), (2, 'bob', 'eng'), (3, 'carol', 'sales'),
+                (4, 'dave', 'sales'), (5, 'erin', 'eng');
+             INSERT INTO orders VALUES (10, 1, 100), (11, 1, 25), (12, 2, 40), (13, 3, 70);",
+        )
+        .unwrap();
+
+    let in_rows = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE id IN (SELECT user_id FROM orders WHERE amount > 50)
+             ORDER BY name ASC;",
+        )
+        .unwrap();
+    match &in_rows[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("alice".to_string())],
+                vec![Value::Text("carol".to_string())],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let not_in_rows = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE dept = 'eng' AND id NOT IN (SELECT user_id FROM orders)
+             ORDER BY name ASC;",
+        )
+        .unwrap();
+    match &not_in_rows[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![Value::Text("erin".to_string())]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let scalar_rows = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE id = (SELECT user_id FROM orders WHERE amount = 100);",
+        )
+        .unwrap();
+    match &scalar_rows[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![Value::Text("alice".to_string())]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let all_exists = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE EXISTS (SELECT user_id FROM orders WHERE amount > 60)
+             ORDER BY id ASC;",
+        )
+        .unwrap();
+    match &all_exists[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(rows.len(), 5),
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let none_exists = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE NOT EXISTS (SELECT user_id FROM orders WHERE amount > 500)
+             ORDER BY id ASC;",
+        )
+        .unwrap();
+    match &none_exists[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(rows.len(), 5),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Subquery with JOIN inside and scalar cardinality error.
+    let joined_sub = engine
+        .execute_sql(
+            "SELECT name FROM users
+             WHERE id IN (
+                SELECT o.user_id FROM orders o JOIN users u2 ON o.user_id = u2.id
+                WHERE o.amount >= 70
+             )
+             ORDER BY name ASC;",
+        )
+        .unwrap();
+    match &joined_sub[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("alice".to_string())],
+                vec![Value::Text("carol".to_string())],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert!(matches!(
+        engine.execute_sql(
+            "SELECT name FROM users WHERE id = (SELECT user_id FROM orders);"
+        ),
+        Err(SchemaError::ParseError(_))
+    ));
+}
+
+#[test]
 fn test_catalog_format_version_and_fingerprint() {
     let mut env = SimEnv::new(4242, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();

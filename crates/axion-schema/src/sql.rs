@@ -257,6 +257,20 @@ enum CmpOp {
 enum Predicate {
     Cmp { col: String, op: CmpOp, val: Value },
     IsNull { col: String, negated: bool },
+    InSubquery {
+        col: String,
+        negated: bool,
+        stmt: Box<Stmt>,
+    },
+    CmpSubquery {
+        col: String,
+        op: CmpOp,
+        stmt: Box<Stmt>,
+    },
+    Exists {
+        negated: bool,
+        stmt: Box<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -821,30 +835,81 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Delete { table, predicates })
     }
 
+    fn parse_subquery(&mut self) -> Result<Box<Stmt>, SchemaError> {
+        self.expect(&Token::LParen)?;
+        self.expect_kw("select")?;
+        let stmt = self.parse_select()?;
+        self.expect(&Token::RParen)?;
+        Ok(Box::new(stmt))
+    }
+
     fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
         let mut preds = Vec::new();
         loop {
-            let col = self.expect_ident()?;
-            if self.eat_ident("is") {
-                let negated = self.eat_ident("not");
-                self.expect_kw("null")?;
-                preds.push(Predicate::IsNull { col, negated });
+            if self.eat_ident("not") {
+                self.expect_kw("exists")?;
+                let stmt = self.parse_subquery()?;
+                preds.push(Predicate::Exists {
+                    negated: true,
+                    stmt,
+                });
+            } else if self.eat_ident("exists") {
+                let stmt = self.parse_subquery()?;
+                preds.push(Predicate::Exists {
+                    negated: false,
+                    stmt,
+                });
             } else {
-                let op = match self.next() {
-                    Some(Token::Eq) => CmpOp::Eq,
-                    Some(Token::Neq) => CmpOp::Neq,
-                    Some(Token::Lt) => CmpOp::Lt,
-                    Some(Token::Le) => CmpOp::Le,
-                    Some(Token::Gt) => CmpOp::Gt,
-                    Some(Token::Ge) => CmpOp::Ge,
-                    other => {
-                        return Err(SchemaError::ParseError(format!(
-                            "expected comparison operator, got {other:?}"
-                        )))
+                let col = self.expect_ident()?;
+                if self.eat_ident("is") {
+                    let negated = self.eat_ident("not");
+                    self.expect_kw("null")?;
+                    preds.push(Predicate::IsNull { col, negated });
+                } else {
+                    let in_negated = if self.eat_ident("in") {
+                        Some(false)
+                    } else if self.eat_ident("not") {
+                        self.expect_kw("in")?;
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    if let Some(negated) = in_negated {
+                        let stmt = self.parse_subquery()?;
+                        preds.push(Predicate::InSubquery {
+                            col,
+                            negated,
+                            stmt,
+                        });
+                    } else {
+                        let op = match self.next() {
+                            Some(Token::Eq) => CmpOp::Eq,
+                            Some(Token::Neq) => CmpOp::Neq,
+                            Some(Token::Lt) => CmpOp::Lt,
+                            Some(Token::Le) => CmpOp::Le,
+                            Some(Token::Gt) => CmpOp::Gt,
+                            Some(Token::Ge) => CmpOp::Ge,
+                            other => {
+                                return Err(SchemaError::ParseError(format!(
+                                    "expected comparison operator, got {other:?}"
+                                )))
+                            }
+                        };
+                        if self.eat(&Token::LParen) {
+                            self.expect_kw("select")?;
+                            let stmt = self.parse_select()?;
+                            self.expect(&Token::RParen)?;
+                            preds.push(Predicate::CmpSubquery {
+                                col,
+                                op,
+                                stmt: Box::new(stmt),
+                            });
+                        } else {
+                            let val = self.parse_value()?;
+                            preds.push(Predicate::Cmp { col, op, val });
+                        }
                     }
-                };
-                let val = self.parse_value()?;
-                preds.push(Predicate::Cmp { col, op, val });
+                }
             }
 
             if self.eat_ident("and") {
@@ -854,6 +919,7 @@ impl<'a> Parser<'a> {
         }
         Ok(preds)
     }
+
 }
 
 struct BoundPred {
@@ -892,9 +958,36 @@ fn bind_predicates(
                     kind: BoundPredKind::IsNull(*negated),
                 });
             }
+            Predicate::InSubquery { .. }
+            | Predicate::CmpSubquery { .. }
+            | Predicate::Exists { .. } => {
+                return Err(SchemaError::ParseError(
+                    "subquery predicate must use the general SELECT path".to_string(),
+                ));
+            }
         }
     }
     Ok(out)
+}
+
+fn predicate_has_subquery(pred: &Predicate) -> bool {
+    matches!(
+        pred,
+        Predicate::InSubquery { .. }
+            | Predicate::CmpSubquery { .. }
+            | Predicate::Exists { .. }
+    )
+}
+
+fn op_matches(op: &CmpOp, ord: Ordering) -> bool {
+    match op {
+        CmpOp::Eq => ord == Ordering::Equal,
+        CmpOp::Neq => ord != Ordering::Equal,
+        CmpOp::Lt => ord == Ordering::Less,
+        CmpOp::Le => ord != Ordering::Greater,
+        CmpOp::Gt => ord == Ordering::Greater,
+        CmpOp::Ge => ord != Ordering::Less,
+    }
 }
 
 fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
@@ -983,6 +1076,13 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::Cmp(op.clone(), val.clone()),
             }),
+            Predicate::InSubquery { .. }
+            | Predicate::CmpSubquery { .. }
+            | Predicate::Exists { .. } => {
+                return Err(SchemaError::ParseError(
+                    "subquery predicate passed to simple binder".to_string(),
+                ))
+            }
         }
     }
     Ok(out)
@@ -1066,6 +1166,122 @@ impl<E: Environment> TableEngine<E> {
         Ok((rows, ScanPlan::FullTableScan))
     }
 
+    fn row_matches_subquery_preds(
+        &self,
+        columns: &[JoinedColumn],
+        row: &[Value],
+        preds: &[&Predicate],
+    ) -> Result<bool, SchemaError> {
+        for pred in preds {
+            match pred {
+                Predicate::InSubquery {
+                    col,
+                    negated,
+                    stmt,
+                } => {
+                    let idx = resolve_joined_column(columns, col)?;
+                    let (rows, col_types) = self.eval_subquery(stmt)?;
+                    if col_types.len() != 1 {
+                        return Err(SchemaError::ParseError(
+                            "IN subquery must return exactly one column".to_string(),
+                        ));
+                    }
+                    let cell = &row[idx];
+                    let found = if cell.is_null() {
+                        false
+                    } else {
+                        rows.iter().any(|sub_row| {
+                            !sub_row[0].is_null()
+                                && cmp_value(cell, &sub_row[0]) == Ordering::Equal
+                        })
+                    };
+                    let ok = if *negated { !found } else { found };
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Predicate::CmpSubquery { col, op, stmt } => {
+                    let idx = resolve_joined_column(columns, col)?;
+                    let (rows, col_types) = self.eval_subquery(stmt)?;
+                    if col_types.len() != 1 {
+                        return Err(SchemaError::ParseError(
+                            "scalar subquery must return exactly one column".to_string(),
+                        ));
+                    }
+                    if rows.len() > 1 {
+                        return Err(SchemaError::ParseError(
+                            "scalar subquery returned more than one row".to_string(),
+                        ));
+                    }
+                    let scalar = rows
+                        .first()
+                        .map(|r| &r[0])
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let cell = &row[idx];
+                    if cell.is_null() || scalar.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(cell, &scalar)) {
+                        return Ok(false);
+                    }
+                }
+                Predicate::Exists { negated, stmt } => {
+                    let (rows, _) = self.eval_subquery(stmt)?;
+                    let exists = !rows.is_empty();
+                    let ok = if *negated { !exists } else { exists };
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "unexpected predicate in subquery evaluator: {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_subquery(&self, stmt: &Stmt) -> Result<(Vec<Vec<Value>>, Vec<ColumnType>), SchemaError> {
+        match stmt {
+            Stmt::Select {
+                projection,
+                table,
+                alias,
+                joins,
+                predicates,
+                order_by,
+                limit,
+            } => {
+                let result = self.exec_select_joined(
+                    projection.clone(),
+                    table,
+                    alias.as_deref(),
+                    joins,
+                    predicates,
+                    order_by.as_ref(),
+                    *limit,
+                )?;
+                match result {
+                    QueryResult::Rows {
+                        columns, rows, ..
+                    } => Ok((rows, columns.into_iter().map(|(_, t)| t).collect())),
+                    QueryResult::Command { .. } => Err(SchemaError::ParseError(
+                        "subquery must be a SELECT returning rows".to_string(),
+                    )),
+                }
+            }
+            Stmt::SelectLiteral { col_type, val, .. } => {
+                Ok((vec![vec![val.clone()]], vec![*col_type]))
+            }
+            other => Err(SchemaError::ParseError(format!(
+                "unsupported subquery statement: {other:?}"
+            ))),
+        }
+    }
+
     fn exec_select_joined(
         &self,
         projection: Projection,
@@ -1135,11 +1351,25 @@ impl<E: Environment> TableEngine<E> {
             rows = combined;
         }
 
-        let bound = bind_predicates_joined(&columns, predicates)?;
-        let mut matched: Vec<Vec<Value>> = rows
-            .into_iter()
-            .filter(|row| row_matches(row, &bound))
+        let simple_preds: Vec<Predicate> = predicates
+            .iter()
+            .filter(|p| !predicate_has_subquery(p))
+            .cloned()
             .collect();
+        let sub_preds: Vec<&Predicate> = predicates
+            .iter()
+            .filter(|p| predicate_has_subquery(p))
+            .collect();
+        let bound = bind_predicates_joined(&columns, &simple_preds)?;
+        let mut matched: Vec<Vec<Value>> = Vec::new();
+        for row in rows {
+            if !row_matches(&row, &bound) {
+                continue;
+            }
+            if self.row_matches_subquery_preds(&columns, &row, &sub_preds)? {
+                matched.push(row);
+            }
+        }
 
         if let Some((order_col, asc)) = order_by {
             let col_idx = resolve_joined_column(&columns, order_col)?;
@@ -1266,7 +1496,8 @@ impl<E: Environment> TableEngine<E> {
                 order_by,
                 limit,
             } => {
-                if !joins.is_empty() || alias.is_some() {
+                let has_subquery = predicates.iter().any(predicate_has_subquery);
+                if !joins.is_empty() || alias.is_some() || has_subquery {
                     return self.exec_select_joined(
                         projection,
                         &table,
