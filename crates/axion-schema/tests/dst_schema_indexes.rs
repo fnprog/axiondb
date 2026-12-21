@@ -32,6 +32,32 @@ fn test_catalog_format_version_and_fingerprint() {
 }
 
 #[test]
+fn test_owned_engine_auto_flushes_memtable_at_threshold() {
+    let env = SimEnv::new(4343, FaultConfig::lossless());
+    let mut engine = TableEngine::open_owned_with_threshold(env, "auto_flush", 256).unwrap();
+    engine
+        .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, body TEXT NOT NULL);")
+        .unwrap();
+    for i in 0..40i64 {
+        engine
+            .execute_sql(&format!(
+                "INSERT INTO t VALUES ({i}, 'payload-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');"
+            ))
+            .unwrap();
+    }
+    assert!(
+        engine.store().active_sstable_count() >= 1,
+        "auto-flush should spill memtable into SSTables without explicit checkpoint"
+    );
+    assert!(engine.store().memtable_bytes() < 256);
+
+    let mut env = engine.into_env().unwrap();
+    env.crash();
+    let reopened = TableEngine::open(&mut env, "auto_flush").unwrap();
+    assert_eq!(reopened.scan_table("t").unwrap().len(), 40);
+}
+
+#[test]
 fn test_grouped_sql_shares_one_sync_and_survives_crash() {
     let mut env = SimEnv::new(33, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "group_commit").unwrap();

@@ -26,6 +26,7 @@ const SST_ENTRY_PUT: u8 = 0x01;
 const SST_ENTRY_TOMBSTONE: u8 = 0x02;
 const BLOCK_TARGET_BYTES: usize = 4096;
 const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
+const DEFAULT_AUTO_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
 fn manifest_path(prefix: &str) -> String {
     format!("{prefix}.manifest")
@@ -804,6 +805,8 @@ pub struct LsmStore<E: Environment> {
     wal_generation: u64,
     next_sst_id: u64,
     compaction_threshold: usize,
+    auto_flush_threshold_bytes: Option<usize>,
+    memtable_bytes: usize,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     tables: Vec<SstTable<E>>, // oldest -> newest
     wal: Option<Wal<E>>,
@@ -866,13 +869,30 @@ fn decode_wal_payload(payload: &[u8]) -> IoResult<Vec<BatchOp>> {
     }
 }
 
-fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, op: BatchOp) {
+fn entry_bytes(key: &[u8], value: &Option<Vec<u8>>) -> usize {
+    key.len() + value.as_ref().map_or(0, |v| v.len())
+}
+
+fn memtable_set(
+    memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable_bytes: &mut usize,
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+) {
+    if let Some(previous) = memtable.get(&key) {
+        *memtable_bytes = memtable_bytes.saturating_sub(entry_bytes(&key, previous));
+    }
+    *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(&key, &value));
+    memtable.insert(key, value);
+}
+
+fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &mut usize, op: BatchOp) {
     match op {
         BatchOp::Put { key, value } => {
-            memtable.insert(key, Some(value));
+            memtable_set(memtable, memtable_bytes, key, Some(value));
         }
         BatchOp::Delete { key } => {
-            memtable.insert(key, None);
+            memtable_set(memtable, memtable_bytes, key, None);
         }
     }
 }
@@ -933,9 +953,10 @@ impl<E: Environment> LsmStore<E> {
             .ok_or_else(|| IoError::InvalidInput("LSM checkpoint_lsn overflow".to_string()))?;
         let (wal, records, _stats) = Wal::open_from(env, &w_path, start_lsn)?;
         let mut memtable = BTreeMap::new();
+        let mut replay_bytes = 0usize;
         for rec in records {
             for op in decode_wal_payload(&rec.payload)? {
-                apply_op(&mut memtable, op);
+                apply_op(&mut memtable, &mut replay_bytes, op);
             }
         }
 
@@ -945,6 +966,8 @@ impl<E: Environment> LsmStore<E> {
             wal_generation: manifest.wal_generation,
             next_sst_id: manifest.next_sst_id,
             compaction_threshold,
+            auto_flush_threshold_bytes: None,
+            memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k, v)).sum(),
             memtable,
             tables,
             wal: Some(wal),
@@ -977,6 +1000,25 @@ impl<E: Environment> LsmStore<E> {
 
     pub fn active_sstable_count(&self) -> usize {
         self.tables.len()
+    }
+
+    pub fn memtable_bytes(&self) -> usize {
+        self.memtable_bytes
+    }
+
+    /// Enables or disables automatic memtable flushing when the estimated memtable
+    /// bytes reach `threshold` (takes effect at the next explicit flush hook).
+    pub fn set_auto_flush_threshold(&mut self, threshold: Option<usize>) {
+        self.auto_flush_threshold_bytes = threshold;
+    }
+
+    pub fn default_auto_flush_threshold() -> usize {
+        DEFAULT_AUTO_FLUSH_BYTES
+    }
+
+    pub fn should_auto_flush(&self) -> bool {
+        self.auto_flush_threshold_bytes
+            .is_some_and(|limit| self.memtable_bytes >= limit)
     }
 
     /// Flushes the memtable into a new SSTable, rotates the WAL, and compacts all active
@@ -1069,6 +1111,7 @@ impl<E: Environment> LsmStore<E> {
             self.tables.push(table);
         }
         self.memtable.clear();
+        self.memtable_bytes = 0;
 
         let active_paths: std::collections::BTreeSet<String> = self
             .tables
@@ -1107,7 +1150,12 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         let mut frame = Vec::with_capacity(9 + key.len() + value.len());
         encode_put_into(&mut frame, key, value)?;
         self.wal_mut().append(&frame)?;
-        self.memtable.insert(key.to_vec(), Some(value.to_vec()));
+        memtable_set(
+            &mut self.memtable,
+            &mut self.memtable_bytes,
+            key.to_vec(),
+            Some(value.to_vec()),
+        );
         Ok(())
     }
 
@@ -1115,7 +1163,12 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         let mut frame = Vec::with_capacity(5 + key.len());
         encode_delete_into(&mut frame, key)?;
         self.wal_mut().append(&frame)?;
-        self.memtable.insert(key.to_vec(), None);
+        memtable_set(
+            &mut self.memtable,
+            &mut self.memtable_bytes,
+            key.to_vec(),
+            None,
+        );
         Ok(())
     }
 
@@ -1128,10 +1181,20 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         for op in batch.ops() {
             match op {
                 BatchOp::Put { key, value } => {
-                    self.memtable.insert(key.clone(), Some(value.clone()));
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        key.clone(),
+                        Some(value.clone()),
+                    );
                 }
                 BatchOp::Delete { key } => {
-                    self.memtable.insert(key.clone(), None);
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        key.clone(),
+                        None,
+                    );
                 }
             }
         }

@@ -96,6 +96,7 @@ pub struct TableEngine<E: Environment> {
     store: LsmStore<E>,
     defer_flush: bool,
     pending_flush: bool,
+    owned_env: Option<E>,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -105,9 +106,47 @@ impl<E: Environment> TableEngine<E> {
             store,
             defer_flush: false,
             pending_flush: false,
+            owned_env: None,
         };
         engine.validate_catalog()?;
         Ok(engine)
+    }
+
+    /// Opens a `TableEngine` that owns its `Environment`, enabling automatic memtable
+    /// flushing to SSTables when the estimated memtable reaches the default threshold.
+    pub fn open_owned(env: E, prefix: &str) -> Result<Self, SchemaError> {
+        let threshold = LsmStore::<E>::default_auto_flush_threshold();
+        Self::open_owned_with_threshold(env, prefix, threshold)
+    }
+
+    pub fn open_owned_with_threshold(
+        mut env: E,
+        prefix: &str,
+        auto_flush_threshold_bytes: usize,
+    ) -> Result<Self, SchemaError> {
+        let mut store = LsmStore::open(&mut env, prefix)?;
+        store.set_auto_flush_threshold(Some(auto_flush_threshold_bytes.max(1)));
+        let engine = Self {
+            store,
+            defer_flush: false,
+            pending_flush: false,
+            owned_env: Some(env),
+        };
+        engine.validate_catalog()?;
+        Ok(engine)
+    }
+
+    pub fn into_env(mut self) -> Option<E> {
+        self.owned_env.take()
+    }
+
+    fn maybe_auto_flush(&mut self) -> Result<(), SchemaError> {
+        if self.store.should_auto_flush() {
+            if let Some(env) = self.owned_env.as_mut() {
+                self.store.checkpoint(env)?;
+            }
+        }
+        Ok(())
     }
 
     fn all_schemas(&self) -> Result<Vec<TableSchema>, SchemaError> {
@@ -194,6 +233,7 @@ impl<E: Environment> TableEngine<E> {
         } else {
             self.store.flush()?;
             self.pending_flush = false;
+            self.maybe_auto_flush()?;
             Ok(())
         }
     }
@@ -219,6 +259,7 @@ impl<E: Environment> TableEngine<E> {
                 return Err(SchemaError::Io(err));
             }
             self.pending_flush = false;
+            self.maybe_auto_flush()?;
         }
         Ok(results)
     }

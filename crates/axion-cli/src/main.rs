@@ -432,11 +432,11 @@ fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf), String> {
 }
 
 fn run_serve(addr: &str, data_dir: PathBuf) {
-    let mut env = OsEnv::new(data_dir.clone()).unwrap_or_else(|e| {
+    let env = OsEnv::new(data_dir.clone()).unwrap_or_else(|e| {
         eprintln!("Failed to open data directory {}: {e}", data_dir.display());
         process::exit(1);
     });
-    let engine = TableEngine::open(&mut env, "axion").unwrap_or_else(|e| {
+    let engine = TableEngine::open_owned(env, "axion").unwrap_or_else(|e| {
         eprintln!("Failed to open TableEngine: {e}");
         process::exit(1);
     });
