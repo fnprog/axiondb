@@ -6,6 +6,7 @@
 //! - `GET /...`: static files under `--static-root` (defaults to the repo root),
 //!   with `/` redirecting to `/examples/sync-notes/`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+mod ws;
 
 use axion_hal::OsEnv;
 use axion_sync::{
@@ -169,6 +172,7 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
     let target = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line).unwrap_or(0);
@@ -176,10 +180,18 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
             }
+            headers.insert(name, value);
         }
+    }
+    let path = target.split('?').next().unwrap_or("/");
+    if method == "GET" && path == "/ws" {
+        ws::handle_websocket(&mut stream, &mut reader, &server, &headers);
+        return;
     }
     if content_length > 16 * 1024 * 1024 {
         respond(&mut stream, "413 Payload Too Large", "text/plain", b"payload too large", &[]);
@@ -189,7 +201,6 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         return;
     }
-    let path = target.split('?').next().unwrap_or("/");
     if method == "OPTIONS" {
         respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
         return;
@@ -544,6 +555,75 @@ mod tests {
             axion_sync::SyncMessage::Policies { .. }
         ));
         drop(handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn websocket_transport_streams_sync_batches() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_ws_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "ws_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            static_root: PathBuf::from("."),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, srv);
+            }
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response_buf = [0u8; 512];
+        let n = stream.read(&mut response_buf).unwrap();
+        let response = String::from_utf8_lossy(&response_buf[..n]);
+        assert!(response.contains("101 Switching Protocols"), "{response}");
+        assert!(response.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{response}");
+
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let body = encode_batch(&[wire]);
+        let mask = [1u8, 2, 3, 4];
+        let mut frame = vec![0x82];
+        assert!(body.len() < 126);
+        frame.push(0x80 | body.len() as u8);
+        frame.extend_from_slice(&mask);
+        for (i, byte) in body.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x82);
+        let mut len = (hdr[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        let replies = decode_batch(&payload).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(stream);
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 

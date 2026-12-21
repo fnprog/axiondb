@@ -86,7 +86,8 @@
   - [x] `examples/sync-notes`: browser web app using the TS client with per-tab node identity, offline simulation, live query filter, archive eviction, counter likes, and sync activity log
 - [x] Chunked poke framing (`encode_chunked_pokes`/`ChunkAssembler`, server `/sync/chunked` streaming endpoint)
 - [x] Shared multi-client groups (sync `client_group`, see above)
-- [ ] Edge expansion: WASM/NAPI/FFI bindings, WebSocket/SSE streaming transport, reconnect/resume UX
+- [x] WebSocket streaming transport (`GET /ws` std-only RFC6455 handshake and framed sync batches)
+- [ ] Edge expansion: WASM/NAPI/FFI bindings, SSE transport, reconnect/resume UX
 - [x] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
 ### Deferred Initially (Skip for Early Phase 5)
