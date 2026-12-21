@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
@@ -19,7 +20,7 @@ fn print_usage() {
          \taxion sim [--seed <u64>] [--cycles <usize>]\n\
          \taxion cluster-sim [--nodes <usize>] [--ticks <u64>] [--seed <u64>]\n\
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
-         \taxion serve [--addr <host:port>] [--data-dir <path>]\n\
+         \taxion serve [--addr <host:port>] [--data-dir <path>] [--maintenance-interval-ms <u64>]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
          \n\
          OPTIONS (sim):\n\
@@ -38,6 +39,7 @@ fn print_usage() {
          OPTIONS (serve):\n\
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
+         \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \n\
          OPTIONS (compile):\n\
          \t--out <file.rs>      Write generated Rust to file instead of stdout\n\
@@ -371,14 +373,14 @@ fn main() {
             run_bench(ops, batch_size);
         }
         "serve" => {
-            let (addr, data_dir) = match parse_serve_args(&args[1..]) {
+            let (addr, data_dir, maintenance_interval_ms) = match parse_serve_args(&args[1..]) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     eprintln!("Error: {err}");
                     process::exit(2);
                 }
             };
-            run_serve(&addr, data_dir);
+            run_serve(&addr, data_dir, maintenance_interval_ms);
         }
         "compile" => {
             let (schema_path, out_path) = match parse_compile_args(&args[1..]) {
@@ -398,9 +400,10 @@ fn main() {
         }
 }
 
-fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf), String> {
+fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf, u64), String> {
     let mut addr = "127.0.0.1:5432".to_string();
     let mut data_dir = PathBuf::from("./axion_data");
+    let mut maintenance_interval_ms = 1_000u64;
     let mut i = 0;
 
     while i < args.len() {
@@ -419,6 +422,15 @@ fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf), String> {
                     .ok_or_else(|| "missing value for --data-dir".to_string())?;
                 data_dir = PathBuf::from(val);
             }
+            "--maintenance-interval-ms" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --maintenance-interval-ms".to_string())?;
+                maintenance_interval_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --maintenance-interval-ms value: {val}"))?;
+            }
             "-h" | "--help" => {
                 print_usage();
                 process::exit(0);
@@ -428,26 +440,39 @@ fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf), String> {
         i += 1;
     }
 
-    Ok((addr, data_dir))
+    Ok((addr, data_dir, maintenance_interval_ms))
 }
 
-fn run_serve(addr: &str, data_dir: PathBuf) {
+fn run_serve(addr: &str, data_dir: PathBuf, maintenance_interval_ms: u64) {
     let env = OsEnv::new(data_dir.clone()).unwrap_or_else(|e| {
         eprintln!("Failed to open data directory {}: {e}", data_dir.display());
         process::exit(1);
     });
-    let engine = TableEngine::open_owned(env, "axion").unwrap_or_else(|e| {
-        eprintln!("Failed to open TableEngine: {e}");
-        process::exit(1);
-    });
-    let server = PgServer::bind(addr, Arc::new(Mutex::new(engine))).unwrap_or_else(|e| {
+    let engine = Arc::new(Mutex::new(
+        TableEngine::open_owned(env, "axion").unwrap_or_else(|e| {
+            eprintln!("Failed to open TableEngine: {e}");
+            process::exit(1);
+        }),
+    ));
+    let server = PgServer::bind(addr, Arc::clone(&engine)).unwrap_or_else(|e| {
         eprintln!("Failed to bind PostgreSQL wire server at {addr}: {e}");
         process::exit(1);
     });
+    if maintenance_interval_ms > 0 {
+        let maintenance_engine = Arc::clone(&engine);
+        let interval = Duration::from_millis(maintenance_interval_ms);
+        thread::spawn(move || loop {
+            thread::sleep(interval);
+            if let Ok(mut guard) = maintenance_engine.lock() {
+                let _ = guard.checkpoint_owned();
+            }
+        });
+    }
     let bound = server.local_addr().unwrap();
     println!(
-        "AxionDB PGWire v3 listening on {bound} (data-dir: {})",
-        data_dir.display()
+        "AxionDB PGWire v3 listening on {bound} (data-dir: {}, maintenance: {} ms)",
+        data_dir.display(),
+        maintenance_interval_ms
     );
     if let Err(e) = server.serve_forever() {
         eprintln!("Server error: {e}");

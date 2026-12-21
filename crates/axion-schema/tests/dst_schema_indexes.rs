@@ -58,6 +58,31 @@ fn test_owned_engine_auto_flushes_memtable_at_threshold() {
 }
 
 #[test]
+fn test_owned_engine_checkpoint_owned_maintenance() {
+    let env = SimEnv::new(4344, FaultConfig::lossless());
+    let mut engine = TableEngine::open_owned_with_threshold(env, "owned_ckpt", 1_000_000).unwrap();
+    assert!(engine.owns_env());
+    engine
+        .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, body TEXT NOT NULL);")
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO t VALUES (1, 'maintenance');")
+        .unwrap();
+    assert!(engine.store().memtable_len() > 0);
+    let stats = engine.checkpoint_owned().unwrap();
+    assert_eq!(stats.wal_generation, 2);
+    assert_eq!(engine.store().memtable_len(), 0);
+    assert_eq!(engine.store().active_sstable_count(), 1);
+
+    let mut env = engine.into_env().unwrap();
+    env.crash();
+    let reopened = TableEngine::open(&mut env, "owned_ckpt").unwrap();
+    assert_eq!(reopened.scan_table("t").unwrap().len(), 1);
+    let mut non_owned = TableEngine::open(&mut env, "owned_ckpt").unwrap();
+    assert!(non_owned.checkpoint_owned().is_err());
+}
+
+#[test]
 fn test_grouped_sql_shares_one_sync_and_survives_crash() {
     let mut env = SimEnv::new(33, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "group_commit").unwrap();

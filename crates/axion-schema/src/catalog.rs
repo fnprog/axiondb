@@ -140,6 +140,21 @@ impl<E: Environment> TableEngine<E> {
         self.owned_env.take()
     }
 
+    /// Runs a checkpoint (flush memtable + rotate WAL + trigger compaction if over threshold)
+    /// using the owned `Environment`, if this engine was opened with `open_owned*`.
+    pub fn checkpoint_owned(&mut self) -> Result<CheckpointStats, SchemaError> {
+        let Some(env) = self.owned_env.as_mut() else {
+            return Err(SchemaError::ParseError(
+                "TableEngine does not own an Environment".to_string(),
+            ));
+        };
+        Ok(self.store.checkpoint(env)?)
+    }
+
+    pub fn owns_env(&self) -> bool {
+        self.owned_env.is_some()
+    }
+
     fn maybe_auto_flush(&mut self) -> Result<(), SchemaError> {
         if self.store.should_auto_flush() {
             if let Some(env) = self.owned_env.as_mut() {
