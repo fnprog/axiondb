@@ -65,18 +65,25 @@
   - [x] Authority `seq` ordering, atomic `WriteBatch` + sync, `TxId` dedupe (idempotent replay / conflicting-payload rejection), malformed rejection
   - [x] `Read`/`Rows`/`Settled` resumable snapshot-row sync with stale-row/settlement monotonicity and no cursor advance from commit replies
   - [x] Crash/restart recovery and DST tests: offline concurrent edits, delete-vs-stale-edit, multi-seed lossy networks, wire fixture-style codec fuzz
-- [ ] Query-driven sync: content-addressed `(ShapeId, BindingId)` with schema version, desired/got queries, per-group CVR/cursors, incremental row delivery, reset fallback, `AccessLost`
-- [ ] Merge strategies: counter deltas, then opt-in text merge/set union; authority-only merging
+- [x] Query-driven sync foundation:
+  - [x] Content-addressed `ShapeId`/`BindingId`/`QueryKey` with equality filters, params, schema version, and canonical hashing
+  - [x] Persisted desired/got query sets, per-client-group CVR cursors/memberships on authority, per-query cursors/memberships/cache eviction on replica
+  - [x] `SetDesired`/`Subscribe`/`QueryRows`/`AccessLost` protocol, incremental delta delivery, reset fallback on unknown/stale cursor, stale response ignoring
+  - [x] Local query evaluation over confirmed rows plus pending offline writes; crash recovery and multi-seed lossy-network DST
+- [ ] Query sync expansion: joins/includes/aggregates, shape coverage/maintained views, TTL/eviction policy, multi-client groups
+- [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
+- [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
+- [ ] Move strategy declarations into schema catalogue
 - [ ] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
 - [ ] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
 - [ ] Schema catalogue: content-addressed versions, read-time migration lenses, unknown-schema commit parking
 - [ ] Edge bindings/transports behind separate crates: client groups/shared store, chunked pokes, reconnect/resume, WASM/NAPI/FFI/HTTP/WebSocket adapters
 - [ ] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
-### Deferred Initially (Skip for First Slice)
+### Deferred Initially (Skip for Early Phase 5)
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
 - [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
 - [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
-- [ ] (deferred) Merge strategies (counter/text/set) beyond column LWW + separate deletion
+- [ ] (deferred) Text-merge/set-union strategies beyond column LWW + counter deltas
 - [ ] (deferred) Schema catalogue/lenses, RLS policy enforcement, serializable read-set conflict checks, rejected retry storage
-- [ ] (deferred) WASM/NAPI/FFI/HTTP/WebSocket edge crates and client-group GC/TTL/cached-got ergonomics
+- [ ] (deferred) WASM/NAPI/FFI/HTTP/WebSocket edge crates and multi-client group GC/TTL/cached-got ergonomics

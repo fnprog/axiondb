@@ -1,0 +1,703 @@
+//! Single-authority sync engine over `RowStore`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axion_hal::Environment;
+use axion_schema::Value;
+use axion_storage::{RowStore, StorageEngine, WriteBatch};
+
+use crate::model::{
+    validate_commit, CommitUnit, Fate, MergeStrategy, NodeId, RejectionReason, RowImage, RowKey,
+    RowPatch, SyncError, SyncMessage,
+};
+use crate::query::{QueryKey, QuerySpec};
+use crate::storage_keys::{
+    parse_row_key_suffix, parse_u64, prefixed_row_key, prefix_bounds, row_key_suffix,
+    tx_id_key_bytes,
+};
+use crate::wire::{
+    decode_stored_commit, decode_stored_image, decode_stored_query, encode_stored_commit,
+    encode_stored_image, encode_stored_query,
+};
+
+const META_SEQ: &[u8] = b"a:meta:seq";
+const COMMIT_PREFIX: &[u8] = b"a:commit:";
+const SEQ_BY_TX_PREFIX: &[u8] = b"a:seq:";
+const CONTENT_PREFIX: &[u8] = b"a:content:";
+const DELETION_PREFIX: &[u8] = b"a:del:";
+const CURRENT_PREFIX: &[u8] = b"a:cur:";
+const HISTORY_PREFIX: &[u8] = b"a:hist:";
+const CVR_DESIRED_PREFIX: &[u8] = b"a:cvr:desired:";
+const CVR_CURSOR_PREFIX: &[u8] = b"a:cvr:cursor:";
+const CVR_MEMBER_PREFIX: &[u8] = b"a:cvr:member:";
+const STRATEGY_PREFIX: &[u8] = b"a:strat:";
+
+/// Result of applying one commit at the authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitOutcome {
+    pub fate: Fate,
+    /// Current post-images for the rows this commit touched (empty on rejection).
+    pub rows: Vec<RowImage>,
+}
+
+/// Full-history authority. Every accepted commit receives the next `seq`; the
+/// authority merges column-LWW and keeps content and deletion as separate
+/// layers under a derived current-row cache.
+pub struct SyncAuthority<E: Environment> {
+    store: RowStore<E>,
+    seq: u64,
+    strategies: BTreeMap<(String, String), MergeStrategy>,
+}
+
+impl<E: Environment> SyncAuthority<E> {
+    pub fn open(env: &mut E, prefix: &str) -> Result<Self, SyncError> {
+        let store = RowStore::open(env, prefix)?;
+        let seq = match store.get(META_SEQ)? {
+            Some(bytes) => parse_u64(&bytes)
+                .ok_or_else(|| SyncError::Codec("corrupt authority seq metadata".to_string()))?,
+            None => 0,
+        };
+        let (start, end) = prefix_bounds(STRATEGY_PREFIX);
+        let mut strategies = BTreeMap::new();
+        for (store_key, value) in store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(STRATEGY_PREFIX.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed strategy key".to_string()))?;
+            let key = parse_row_key_suffix(suffix)
+                .ok_or_else(|| SyncError::Codec("malformed strategy row key".to_string()))?;
+            let column = String::from_utf8(key.key)
+                .map_err(|_| SyncError::Codec("malformed strategy column UTF-8".to_string()))?;
+            let strategy = match value.as_slice() {
+                [0] => MergeStrategy::Lww,
+                [1] => MergeStrategy::Counter,
+                [2] => MergeStrategy::TextMerge,
+                [3] => MergeStrategy::SetUnion,
+                _ => return Err(SyncError::Codec("malformed strategy value".to_string())),
+            };
+            strategies.insert((key.table, column), strategy);
+        }
+        Ok(Self {
+            store,
+            seq,
+            strategies,
+        })
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Declares a column merge strategy durably. This is the lightweight
+    /// pre-catalogue registry; schema versions will own this declaration later.
+    pub fn set_merge_strategy(
+        &mut self,
+        table: &str,
+        column: &str,
+        strategy: MergeStrategy,
+    ) -> Result<(), SyncError> {
+        if table.is_empty() || column.is_empty() {
+            return Err(SyncError::InvalidCommit(
+                "merge strategy table and column must not be empty".to_string(),
+            ));
+        }
+        let key = strategy_storage_key(table, column);
+        let tag = match strategy {
+            MergeStrategy::Lww => 0u8,
+            MergeStrategy::Counter => 1u8,
+            MergeStrategy::TextMerge => 2u8,
+            MergeStrategy::SetUnion => 3u8,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(key, vec![tag]);
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.strategies
+            .insert((table.to_string(), column.to_string()), strategy);
+        Ok(())
+    }
+
+    pub fn merge_strategy(&self, table: &str, column: &str) -> MergeStrategy {
+        self.strategies
+            .get(&(table.to_string(), column.to_string()))
+            .copied()
+            .unwrap_or(MergeStrategy::Lww)
+    }
+
+    /// Applies a commit idempotently and returns its fate plus touched row images.
+    pub fn commit(&mut self, unit: CommitUnit) -> Result<CommitOutcome, SyncError> {
+        let encoded = encode_stored_commit(&unit);
+        let dedupe_key = prefixed_tx_key(COMMIT_PREFIX, &unit.tx_id);
+        if let Some(prev_bytes) = self.store.get(&dedupe_key)? {
+            let prev_unit = decode_stored_commit(&prev_bytes)?;
+            if encode_stored_commit(&prev_unit) != encoded {
+                return Ok(CommitOutcome {
+                    fate: Fate::Rejected {
+                        reason: RejectionReason::ConflictingCommitUnit,
+                    },
+                    rows: Vec::new(),
+                });
+            }
+            let seq_key = prefixed_tx_key(SEQ_BY_TX_PREFIX, &unit.tx_id);
+            let seq = self
+                .store
+                .get(&seq_key)?
+                .as_deref()
+                .and_then(parse_u64)
+                .ok_or_else(|| {
+                    SyncError::Codec("accepted commit missing its authority seq".to_string())
+                })?;
+            let rows = self.rows_for_patches(&unit.patches)?;
+            return Ok(CommitOutcome {
+                fate: Fate::Accepted { seq },
+                rows,
+            });
+        }
+
+        if let Err(err) = validate_commit(&unit) {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::MalformedCommit(err.to_string()),
+                },
+                rows: Vec::new(),
+            });
+        }
+
+        let normalized = match self.resolve_merges(&unit)? {
+            Ok(patches) => patches,
+            Err(reason) => {
+                return Ok(CommitOutcome {
+                    fate: Fate::Rejected { reason },
+                    rows: Vec::new(),
+                })
+            }
+        };
+
+        let seq = self.seq + 1;
+        let mut batch = WriteBatch::new();
+        batch.put(dedupe_key, encoded);
+        batch.put(
+            prefixed_tx_key(SEQ_BY_TX_PREFIX, &unit.tx_id),
+            seq.to_le_bytes(),
+        );
+
+        for patch in &normalized {
+            self.apply_patch(&mut batch, seq, &unit, patch)?;
+        }
+        batch.put(META_SEQ, seq.to_le_bytes());
+        self.store.apply_batch(&batch)?;
+        // Accepted fate implies Global durability: sync before reporting acceptance.
+        self.store.flush()?;
+        self.seq = seq;
+
+        let rows = self.rows_for_patches(&normalized)?;
+        Ok(CommitOutcome {
+            fate: Fate::Accepted { seq },
+            rows,
+        })
+    }
+
+    /// Normalizes counter deltas and text/set merge columns into settled
+    /// absolute cells before applying the mixed set. Any invalid write rejects
+    /// the whole commit atomically without consuming seq.
+    fn resolve_merges(
+        &self,
+        unit: &CommitUnit,
+    ) -> Result<Result<Vec<RowPatch>, RejectionReason>, SyncError> {
+        let mut normalized = Vec::with_capacity(unit.patches.len());
+        for patch in &unit.patches {
+            let existing = if patch.cells.keys().any(|col| {
+                matches!(
+                    self.merge_strategy(&patch.key.table, col),
+                    MergeStrategy::TextMerge | MergeStrategy::SetUnion
+                )
+            }) {
+                self.get_image(&prefixed_row_key(CONTENT_PREFIX, &patch.key))?
+            } else {
+                None
+            };
+            for column in patch.cells.keys() {
+                if self.merge_strategy(&patch.key.table, column) == MergeStrategy::Counter {
+                    return Ok(Err(RejectionReason::MalformedCommit(format!(
+                        "counter column '{}.{}' must be written as a delta",
+                        patch.key.table, column
+                    ))));
+                }
+            }
+            let mut next = patch.clone();
+            for (column, value) in &patch.cells {
+                let strategy = self.merge_strategy(&patch.key.table, column);
+                if !matches!(strategy, MergeStrategy::TextMerge | MergeStrategy::SetUnion) {
+                    continue;
+                }
+                let Value::Text(incoming) = value else {
+                    return Ok(Err(RejectionReason::MalformedCommit(format!(
+                        "merge column '{}.{}' requires a text value",
+                        patch.key.table, column
+                    ))));
+                };
+                let base = match existing.as_ref().and_then(|image| image.cells.get(column)) {
+                    Some(Value::Text(text)) => text.as_str(),
+                    Some(_) => {
+                        return Ok(Err(RejectionReason::MalformedCommit(format!(
+                            "merge column '{}.{}' holds a non-text value",
+                            patch.key.table, column
+                        ))))
+                    }
+                    None => "",
+                };
+                let merged = match strategy {
+                    MergeStrategy::TextMerge => merge_text_lines(base, incoming),
+                    MergeStrategy::SetUnion => union_text_lines(base, incoming),
+                    _ => unreachable!(),
+                };
+                next.cells
+                    .insert(column.clone(), Value::Text(merged));
+            }
+            if !patch.counter_deltas.is_empty() {
+                let content = self.get_image(&prefixed_row_key(CONTENT_PREFIX, &patch.key))?;
+                for (column, delta) in &patch.counter_deltas {
+                    if self.merge_strategy(&patch.key.table, column) != MergeStrategy::Counter {
+                        return Ok(Err(RejectionReason::MalformedCommit(format!(
+                            "column '{}.{}' is not declared as a counter",
+                            patch.key.table, column
+                        ))));
+                    }
+                    let base = match content.as_ref().and_then(|image| image.cells.get(column)) {
+                        Some(axion_schema::Value::Int(value)) => *value,
+                        Some(_) => {
+                            return Ok(Err(RejectionReason::MalformedCommit(format!(
+                                "counter column '{}.{}' holds a non-integer value",
+                                patch.key.table, column
+                            ))))
+                        }
+                        None => 0,
+                    };
+                    let Some(sum) = base.checked_add(*delta) else {
+                        return Ok(Err(RejectionReason::MalformedCommit(format!(
+                            "counter overflow on '{}.{}': {base} + {delta}",
+                            patch.key.table, column
+                        ))));
+                    };
+                    next.cells.insert(column.clone(), axion_schema::Value::Int(sum));
+                }
+                next.counter_deltas.clear();
+            }
+            normalized.push(next);
+        }
+        Ok(Ok(normalized))
+    }
+
+    /// Handles any client-originated protocol message and returns messages to send back.
+    pub fn handle_message(&mut self, msg: SyncMessage) -> Result<Vec<SyncMessage>, SyncError> {
+        match msg {
+            SyncMessage::Commit(unit) => {
+                let tx_id = unit.tx_id;
+                let outcome = self.commit(unit)?;
+                let mut out = Vec::new();
+                if !outcome.rows.is_empty() {
+                    out.push(SyncMessage::Rows {
+                        rows: outcome.rows,
+                        through: None,
+                    });
+                }
+                out.push(SyncMessage::Fate {
+                    tx_id,
+                    fate: outcome.fate,
+                });
+                Ok(out)
+            }
+            SyncMessage::Read { since } => {
+                let rows = self.rows_since(since.unwrap_or(0))?;
+                let through = self.seq;
+                Ok(vec![
+                    SyncMessage::Rows {
+                        rows,
+                        through: Some(through),
+                    },
+                    SyncMessage::Settled { through },
+                ])
+            }
+            SyncMessage::SetDesired { group_id, queries } => {
+                self.set_desired(&group_id, queries)?;
+                Ok(Vec::new())
+            }
+            SyncMessage::Subscribe {
+                group_id,
+                query,
+                since,
+            } => self.subscribe(&group_id, query, since),
+            SyncMessage::Fate { .. }
+            | SyncMessage::Rows { .. }
+            | SyncMessage::Settled { .. }
+            | SyncMessage::QueryRows { .. }
+            | SyncMessage::AccessLost { .. } => Err(SyncError::UnexpectedMessage(
+                "authority received an authority-to-client message",
+            )),
+        }
+    }
+
+    /// Replaces the complete desired query set for a client group.
+    pub fn desired_queries(&self, group_id: &NodeId) -> Result<Vec<QuerySpec>, SyncError> {
+        let prefix = group_prefix(CVR_DESIRED_PREFIX, group_id);
+        let (start, end) = prefix_bounds(&prefix);
+        let mut specs = Vec::new();
+        for (_key, value) in self.store.scan(&start, &end)? {
+            specs.push(decode_stored_query(&value)?);
+        }
+        specs.sort_by_key(|spec| spec.key());
+        Ok(specs)
+    }
+
+    pub fn query_cursor(&self, group_id: &NodeId, key: &QueryKey) -> Result<Option<u64>, SyncError> {
+        let store_key = query_state_prefix(CVR_CURSOR_PREFIX, group_id, key);
+        match self.store.get(&store_key)? {
+            Some(bytes) => Ok(Some(parse_u64(&bytes).ok_or_else(|| {
+                SyncError::Codec("corrupt query cursor in CVR".to_string())
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn query_members(&self, group_id: &NodeId, key: &QueryKey) -> Result<Vec<RowKey>, SyncError> {
+        let prefix = query_state_prefix(CVR_MEMBER_PREFIX, group_id, key);
+        let (start, end) = prefix_bounds(&prefix);
+        let mut rows = Vec::new();
+        for (store_key, _value) in self.store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(prefix.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed CVR member key".to_string()))?;
+            let row_key = parse_row_key_suffix(suffix)
+                .ok_or_else(|| SyncError::Codec("malformed CVR member row key".to_string()))?;
+            rows.push(row_key);
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    pub fn is_query_got(&self, group_id: &NodeId, key: &QueryKey) -> Result<bool, SyncError> {
+        Ok(self.query_cursor(group_id, key)?.is_some())
+    }
+
+    fn set_desired(&mut self, group_id: &NodeId, queries: Vec<QuerySpec>) -> Result<(), SyncError> {
+        let mut next = BTreeMap::new();
+        for spec in queries {
+            spec.validate()?;
+            let key = spec.key();
+            if let Some(existing) = next.get(&key) {
+                if existing != &spec {
+                    return Err(SyncError::InvalidQuery(
+                        "conflicting query specs share one query key".to_string(),
+                    ));
+                }
+            } else {
+                next.insert(key, spec);
+            }
+        }
+
+        let prefix = group_prefix(CVR_DESIRED_PREFIX, group_id);
+        let (start, end) = prefix_bounds(&prefix);
+        let mut existing: BTreeMap<QueryKey, Vec<u8>> = BTreeMap::new();
+        for (store_key, _value) in self.store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(prefix.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed desired query key".to_string()))?;
+            existing.insert(QueryKey::from_bytes(suffix)?, store_key);
+        }
+
+        let mut batch = WriteBatch::new();
+        let mut changed = false;
+        let mut removed_members = Vec::new();
+        for (old_key, store_key) in &existing {
+            if !next.contains_key(old_key) {
+                batch.delete(store_key.clone());
+                batch.delete(query_state_prefix(CVR_CURSOR_PREFIX, group_id, old_key));
+                let member_prefix = query_state_prefix(CVR_MEMBER_PREFIX, group_id, old_key);
+                let (m_start, m_end) = prefix_bounds(&member_prefix);
+                for (member_key, _value) in self.store.scan(&m_start, &m_end)? {
+                    removed_members.push(member_key);
+                }
+                changed = true;
+            }
+        }
+        for member_key in removed_members {
+            batch.delete(member_key);
+        }
+        for key in next.keys() {
+            let store_key = query_state_prefix(CVR_DESIRED_PREFIX, group_id, key);
+            if !existing.contains_key(key) {
+                batch.put(store_key, encode_stored_query(&next[key]));
+                changed = true;
+            }
+        }
+        if changed {
+            self.store.apply_batch(&batch)?;
+            self.store.flush()?;
+        }
+        Ok(())
+    }
+
+    fn subscribe(
+        &mut self,
+        group_id: &NodeId,
+        query: QuerySpec,
+        since: Option<u64>,
+    ) -> Result<Vec<SyncMessage>, SyncError> {
+        query.validate()?;
+        let key = query.key();
+        let stored_cursor = self.query_cursor(group_id, &key)?;
+        let prev_members = self.query_members(group_id, &key)?;
+        let prev_set: BTreeSet<RowKey> = prev_members.iter().cloned().collect();
+
+        let reset = match (since, stored_cursor) {
+            (None, _) => true,
+            (Some(since), Some(cursor)) => since != cursor,
+            (Some(_), None) => true,
+        };
+
+        let current: BTreeMap<RowKey, RowImage> = self
+            .rows_since(0)?
+            .into_iter()
+            .filter(|image| query.matches_row(&image.key, &image.cells, image.deleted))
+            .map(|image| (image.key.clone(), image))
+            .collect();
+
+        let mut rows = Vec::new();
+        let mut removed = Vec::new();
+        if reset {
+            rows.extend(current.values().cloned());
+        } else {
+            let cursor = stored_cursor.unwrap_or(0);
+            for image in current.values() {
+                if !prev_set.contains(&image.key) || image.seq > cursor {
+                    rows.push(image.clone());
+                }
+            }
+            for old in &prev_members {
+                if !current.contains_key(old) {
+                    removed.push(old.clone());
+                }
+            }
+        }
+
+        let through = self.seq;
+        let mut batch = WriteBatch::new();
+        batch.put(
+            query_state_prefix(CVR_CURSOR_PREFIX, group_id, &key),
+            through.to_le_bytes(),
+        );
+        for old in &prev_members {
+            if !current.contains_key(old) {
+                batch.delete(member_key(group_id, &key, old));
+            }
+        }
+        for row_key in current.keys() {
+            if !prev_set.contains(row_key) {
+                batch.put(member_key(group_id, &key, row_key), Vec::new());
+            }
+        }
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+
+        let mut out = vec![SyncMessage::QueryRows {
+            group_id: *group_id,
+            query: key,
+            rows,
+            through,
+            reset,
+        }];
+        if !removed.is_empty() {
+            out.push(SyncMessage::AccessLost {
+                group_id: *group_id,
+                query: key,
+                rows: removed,
+                through,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn row(&self, key: &RowKey) -> Result<Option<RowImage>, SyncError> {
+        self.get_image(&prefixed_row_key(CURRENT_PREFIX, key))
+    }
+
+    /// Current row images whose latest authoritative change is after `since`.
+    pub fn rows_since(&self, since: u64) -> Result<Vec<RowImage>, SyncError> {
+        let (start, end) = prefix_bounds(CURRENT_PREFIX);
+        let mut rows = Vec::new();
+        for (_k, v) in self.store.scan(&start, &end)? {
+            let image = decode_stored_image(&v)?;
+            if image.seq > since {
+                rows.push(image);
+            }
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(rows)
+    }
+
+    pub fn all_rows(&self) -> Result<Vec<RowImage>, SyncError> {
+        self.rows_since(0)
+    }
+
+    /// Immutable accepted post-image history for a row, oldest first.
+    pub fn history(&self, key: &RowKey) -> Result<Vec<RowImage>, SyncError> {
+        let mut prefix = HISTORY_PREFIX.to_vec();
+        prefix.extend_from_slice(&row_key_suffix(key));
+        let (start, end) = prefix_bounds(&prefix);
+        let mut out = Vec::new();
+        for (_k, v) in self.store.scan(&start, &end)? {
+            out.push(decode_stored_image(&v)?);
+        }
+        Ok(out)
+    }
+
+    fn apply_patch(
+        &mut self,
+        batch: &mut WriteBatch,
+        seq: u64,
+        unit: &CommitUnit,
+        patch: &RowPatch,
+    ) -> Result<(), SyncError> {
+        let content_key = prefixed_row_key(CONTENT_PREFIX, &patch.key);
+        let deletion_key = prefixed_row_key(DELETION_PREFIX, &patch.key);
+        let current_key = prefixed_row_key(CURRENT_PREFIX, &patch.key);
+
+        let existing_content = self.get_image(&content_key)?;
+        let existing_deletion = self.get_image(&deletion_key)?;
+
+        let mut cells: BTreeMap<String, Value> = existing_content
+            .as_ref()
+            .map(|image| image.cells.clone())
+            .unwrap_or_default();
+        let mut deleted = existing_deletion
+            .as_ref()
+            .map(|image| image.deleted)
+            .unwrap_or(false);
+
+        if !patch.cells.is_empty() {
+            for (column, value) in &patch.cells {
+                cells.insert(column.clone(), value.clone());
+            }
+            let content = RowImage {
+                key: patch.key.clone(),
+                seq,
+                tx_id: unit.tx_id,
+                schema_version: unit.schema_version,
+                cells: cells.clone(),
+                deleted: false,
+            };
+            batch.put(content_key, encode_stored_image(&content));
+        }
+
+        if let Some(new_deleted) = patch.deleted {
+            deleted = new_deleted;
+            let deletion = RowImage {
+                key: patch.key.clone(),
+                seq,
+                tx_id: unit.tx_id,
+                schema_version: unit.schema_version,
+                cells: BTreeMap::new(),
+                deleted,
+            };
+            batch.put(deletion_key, encode_stored_image(&deletion));
+        }
+
+        let current = RowImage {
+            key: patch.key.clone(),
+            seq,
+            tx_id: unit.tx_id,
+            schema_version: unit.schema_version,
+            cells,
+            deleted,
+        };
+        batch.put(current_key, encode_stored_image(&current));
+
+        let mut history_key = HISTORY_PREFIX.to_vec();
+        history_key.extend_from_slice(&row_key_suffix(&patch.key));
+        history_key.extend_from_slice(&seq.to_be_bytes());
+        batch.put(history_key, encode_stored_image(&current));
+        Ok(())
+    }
+
+    fn rows_for_patches(&self, patches: &[RowPatch]) -> Result<Vec<RowImage>, SyncError> {
+        let mut rows = Vec::with_capacity(patches.len());
+        for patch in patches {
+            if let Some(image) = self.row(&patch.key)? {
+                rows.push(image);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn get_image(&self, key: &[u8]) -> Result<Option<RowImage>, SyncError> {
+        match self.store.get(key)? {
+            Some(bytes) => Ok(Some(decode_stored_image(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn prefixed_tx_key(prefix: &[u8], tx: &crate::model::TxId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 24);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&tx_id_key_bytes(tx));
+    out
+}
+
+fn group_prefix(prefix: &[u8], group_id: &NodeId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 16);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&group_id.0);
+    out
+}
+
+fn query_state_prefix(prefix: &[u8], group_id: &NodeId, key: &QueryKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 16 + 32);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&group_id.0);
+    out.extend_from_slice(&key.to_bytes());
+    out
+}
+
+fn member_key(group_id: &NodeId, key: &QueryKey, row_key: &RowKey) -> Vec<u8> {
+    let mut out = query_state_prefix(CVR_MEMBER_PREFIX, group_id, key);
+    out.extend_from_slice(&row_key_suffix(row_key));
+    out
+}
+
+fn text_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    }
+}
+
+fn merge_text_lines(base: &str, incoming: &str) -> String {
+    let mut lines: Vec<&str> = text_lines(base).to_vec();
+    for line in text_lines(incoming) {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn union_text_lines(base: &str, incoming: &str) -> String {
+    let mut lines: Vec<&str> = text_lines(base)
+        .into_iter()
+        .chain(text_lines(incoming))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines.join("\n")
+}
+
+fn strategy_storage_key(table: &str, column: &str) -> Vec<u8> {
+    prefixed_row_key(
+        STRATEGY_PREFIX,
+        &RowKey {
+            table: table.to_string(),
+            key: column.as_bytes().to_vec(),
+        },
+    )
+}

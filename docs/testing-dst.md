@@ -79,3 +79,8 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - Stale row images/older settlement never regress replica state; commit replies never advance the read cursor.
 - Authority and replica crash/reopen recovery preserving `seq`, history, dedupe, pending commits, node identity, HLC high-water, rows, and cursors.
 - Multi-seed `SimNetwork` runs with packet drops, duplicates, and variable delay converging all replicas to the authority state, plus versioned wire roundtrip/error/mutation fuzzing.
+
+### Query-Driven Sync & Merge Strategy DST
+- `axion-sync` `dst_sync` query tests cover content-addressed shape/binding IDs (schema-version sensitive), reset vs incremental deltas, stale reset ignoring, `AccessLost` eviction, unsubscribe cleanup, local query results over pending offline inserts, and crash recovery of desired/got sets, cursors, and memberships.
+- Multi-seed lossy-network query sync verifies convergence and eviction under packet drops, duplicates, and reordering (server cursor mismatch falls back to whole-result reset).
+- Counter-strategy tests verify concurrent offline deltas sum correctly, local optimistic overlays show base + delta, direct sets/undeclared deltas/overflow reject atomically without consuming `seq`, and strategy declarations survive crash recovery. Text-merge/set-union tests verify deterministic ordered/sorted line merging, idempotent re-merge, non-text rejection, and crash persistence of strategy tags.

@@ -1,0 +1,815 @@
+//! Versioned canonical wire encoding for the first-slice sync protocol.
+
+use std::collections::BTreeMap;
+
+use axion_schema::Value;
+
+use crate::model::{
+    CommitUnit, Fate, NodeId, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion,
+    SyncError, SyncMessage, TxId, TxTime,
+};
+use crate::query::{Binding, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec};
+
+pub const SYNC_WIRE_MAGIC: u32 = 0x4158_5359; // "AXSY"
+pub const SYNC_WIRE_VERSION: u16 = 2;
+
+const TAG_COMMIT: u8 = 1;
+const TAG_FATE: u8 = 2;
+const TAG_READ: u8 = 3;
+const TAG_ROWS: u8 = 4;
+const TAG_SETTLED: u8 = 5;
+const TAG_SET_DESIRED: u8 = 6;
+const TAG_SUBSCRIBE: u8 = 7;
+const TAG_QUERY_ROWS: u8 = 8;
+const TAG_ACCESS_LOST: u8 = 9;
+
+const VAL_NULL: u8 = 0;
+const VAL_BOOL: u8 = 1;
+const VAL_INT: u8 = 2;
+const VAL_FLOAT: u8 = 3;
+const VAL_TEXT: u8 = 4;
+const VAL_BLOB: u8 = 5;
+
+const FATE_PENDING: u8 = 0;
+const FATE_ACCEPTED: u8 = 1;
+const FATE_REJECTED: u8 = 2;
+
+const REJECT_CONFLICT: u8 = 0;
+const REJECT_MALFORMED: u8 = 1;
+const REJECT_UNKNOWN_SCHEMA: u8 = 2;
+const REJECT_DENIED: u8 = 3;
+const REJECT_SERIALIZATION: u8 = 4;
+
+fn put_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(buf, u32::try_from(bytes.len()).expect("sync wire field exceeds u32::MAX"));
+    buf.extend_from_slice(bytes);
+}
+
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    put_bytes(buf, s.as_bytes());
+}
+
+fn put_value(buf: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => buf.push(VAL_NULL),
+        Value::Bool(v) => {
+            buf.push(VAL_BOOL);
+            buf.push(u8::from(*v));
+        }
+        Value::Int(v) => {
+            buf.push(VAL_INT);
+            put_i64(buf, *v);
+        }
+        Value::Float(v) => {
+            buf.push(VAL_FLOAT);
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        Value::Text(v) => {
+            buf.push(VAL_TEXT);
+            put_str(buf, v);
+        }
+        Value::Blob(v) => {
+            buf.push(VAL_BLOB);
+            put_bytes(buf, v);
+        }
+    }
+}
+
+fn put_tx_id(buf: &mut Vec<u8>, tx: &TxId) {
+    put_u64(buf, tx.time.0);
+    buf.extend_from_slice(&tx.node.0);
+}
+
+fn put_row_key(buf: &mut Vec<u8>, key: &RowKey) {
+    put_str(buf, &key.table);
+    put_bytes(buf, &key.key);
+}
+
+fn put_cells(buf: &mut Vec<u8>, cells: &BTreeMap<String, Value>) {
+    put_u32(buf, u32::try_from(cells.len()).expect("cell count exceeds u32::MAX"));
+    for (name, value) in cells {
+        put_str(buf, name);
+        put_value(buf, value);
+    }
+}
+
+fn put_row_patch(buf: &mut Vec<u8>, patch: &RowPatch) {
+    put_row_key(buf, &patch.key);
+    match patch.deleted {
+        Some(deleted) => {
+            buf.push(1);
+            buf.push(u8::from(deleted));
+        }
+        None => buf.push(0),
+    }
+    match patch.base_seq {
+        Some(seq) => {
+            buf.push(1);
+            put_u64(buf, seq);
+        }
+        None => buf.push(0),
+    }
+    put_cells(buf, &patch.cells);
+    put_u32(
+        buf,
+        u32::try_from(patch.counter_deltas.len()).expect("counter delta count exceeds u32::MAX"),
+    );
+    for (column, delta) in &patch.counter_deltas {
+        put_str(buf, column);
+        put_i64(buf, *delta);
+    }
+}
+
+fn put_commit(buf: &mut Vec<u8>, unit: &CommitUnit) {
+    put_tx_id(buf, &unit.tx_id);
+    put_u64(buf, unit.schema_version.0);
+    put_u32(
+        buf,
+        u32::try_from(unit.patches.len()).expect("patch count exceeds u32::MAX"),
+    );
+    for patch in &unit.patches {
+        put_row_patch(buf, patch);
+    }
+}
+
+fn put_fate(buf: &mut Vec<u8>, fate: &Fate) {
+    match fate {
+        Fate::Pending => buf.push(FATE_PENDING),
+        Fate::Accepted { seq } => {
+            buf.push(FATE_ACCEPTED);
+            put_u64(buf, *seq);
+        }
+        Fate::Rejected { reason } => {
+            buf.push(FATE_REJECTED);
+            match reason {
+                RejectionReason::ConflictingCommitUnit => buf.push(REJECT_CONFLICT),
+                RejectionReason::MalformedCommit(msg) => {
+                    buf.push(REJECT_MALFORMED);
+                    put_str(buf, msg);
+                }
+                RejectionReason::UnknownSchema(schema) => {
+                    buf.push(REJECT_UNKNOWN_SCHEMA);
+                    put_u64(buf, schema.0);
+                }
+                RejectionReason::PolicyDenied => buf.push(REJECT_DENIED),
+                RejectionReason::SerializationConflict => buf.push(REJECT_SERIALIZATION),
+            }
+        }
+    }
+}
+
+fn put_row_image(buf: &mut Vec<u8>, image: &RowImage) {
+    put_row_key(buf, &image.key);
+    put_u64(buf, image.seq);
+    put_tx_id(buf, &image.tx_id);
+    put_u64(buf, image.schema_version.0);
+    buf.push(u8::from(image.deleted));
+    put_cells(buf, &image.cells);
+}
+
+fn put_operand(buf: &mut Vec<u8>, operand: &Operand) {
+    match operand {
+        Operand::Literal(value) => {
+            buf.push(0);
+            put_value(buf, value);
+        }
+        Operand::Param(name) => {
+            buf.push(1);
+            put_str(buf, name);
+        }
+    }
+}
+
+fn put_query_shape(buf: &mut Vec<u8>, shape: &QueryShape) {
+    put_str(buf, &shape.table);
+    put_u64(buf, shape.schema_version.0);
+    put_u32(
+        buf,
+        u32::try_from(shape.filters.len()).expect("query filter count exceeds u32::MAX"),
+    );
+    for filter in &shape.filters {
+        put_str(buf, &filter.column);
+        put_operand(buf, &filter.operand);
+    }
+}
+
+fn put_query_spec(buf: &mut Vec<u8>, spec: &QuerySpec) {
+    put_query_shape(buf, &spec.shape);
+    put_u32(
+        buf,
+        u32::try_from(spec.binding.params.len()).expect("query binding count exceeds u32::MAX"),
+    );
+    for (name, value) in &spec.binding.params {
+        put_str(buf, name);
+        put_value(buf, value);
+    }
+}
+
+fn put_query_key(buf: &mut Vec<u8>, key: &QueryKey) {
+    buf.extend_from_slice(&key.shape_id.0);
+    buf.extend_from_slice(&key.binding_id.0);
+}
+
+fn put_node_id(buf: &mut Vec<u8>, node: &NodeId) {
+    buf.extend_from_slice(&node.0);
+}
+
+fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 2 + 1 + body.len());
+    put_u32(&mut out, SYNC_WIRE_MAGIC);
+    put_u16(&mut out, SYNC_WIRE_VERSION);
+    out.push(tag);
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn encode_message(msg: &SyncMessage) -> Vec<u8> {
+    let mut body = Vec::new();
+    let tag = match msg {
+        SyncMessage::Commit(unit) => {
+            put_commit(&mut body, unit);
+            TAG_COMMIT
+        }
+        SyncMessage::Fate { tx_id, fate } => {
+            put_tx_id(&mut body, tx_id);
+            put_fate(&mut body, fate);
+            TAG_FATE
+        }
+        SyncMessage::Read { since } => {
+            match since {
+                Some(seq) => {
+                    body.push(1);
+                    put_u64(&mut body, *seq);
+                }
+                None => body.push(0),
+            }
+            TAG_READ
+        }
+        SyncMessage::Rows { rows, through } => {
+            match through {
+                Some(seq) => {
+                    body.push(1);
+                    put_u64(&mut body, *seq);
+                }
+                None => body.push(0),
+            }
+            put_u32(
+                &mut body,
+                u32::try_from(rows.len()).expect("row count exceeds u32::MAX"),
+            );
+            for row in rows {
+                put_row_image(&mut body, row);
+            }
+            TAG_ROWS
+        }
+        SyncMessage::Settled { through } => {
+            put_u64(&mut body, *through);
+            TAG_SETTLED
+        }
+        SyncMessage::SetDesired { group_id, queries } => {
+            put_node_id(&mut body, group_id);
+            put_u32(
+                &mut body,
+                u32::try_from(queries.len()).expect("desired query count exceeds u32::MAX"),
+            );
+            for query in queries {
+                put_query_spec(&mut body, query);
+            }
+            TAG_SET_DESIRED
+        }
+        SyncMessage::Subscribe {
+            group_id,
+            query,
+            since,
+        } => {
+            put_node_id(&mut body, group_id);
+            put_query_spec(&mut body, query);
+            match since {
+                Some(seq) => {
+                    body.push(1);
+                    put_u64(&mut body, *seq);
+                }
+                None => body.push(0),
+            }
+            TAG_SUBSCRIBE
+        }
+        SyncMessage::QueryRows {
+            group_id,
+            query,
+            rows,
+            through,
+            reset,
+        } => {
+            put_node_id(&mut body, group_id);
+            put_query_key(&mut body, query);
+            put_u64(&mut body, *through);
+            body.push(u8::from(*reset));
+            put_u32(
+                &mut body,
+                u32::try_from(rows.len()).expect("row count exceeds u32::MAX"),
+            );
+            for row in rows {
+                put_row_image(&mut body, row);
+            }
+            TAG_QUERY_ROWS
+        }
+        SyncMessage::AccessLost {
+            group_id,
+            query,
+            rows,
+            through,
+        } => {
+            put_node_id(&mut body, group_id);
+            put_query_key(&mut body, query);
+            put_u64(&mut body, *through);
+            put_u32(
+                &mut body,
+                u32::try_from(rows.len()).expect("row count exceeds u32::MAX"),
+            );
+            for row in rows {
+                put_row_key(&mut body, row);
+            }
+            TAG_ACCESS_LOST
+        }
+    };
+    frame(tag, &body)
+}
+
+pub fn decode_message(bytes: &[u8]) -> Result<SyncMessage, SyncError> {
+    let mut r = Reader::new(bytes);
+    let magic = r.read_u32()?;
+    if magic != SYNC_WIRE_MAGIC {
+        return Err(SyncError::Codec("invalid sync wire magic".to_string()));
+    }
+    let version = r.read_u16()?;
+    if version != SYNC_WIRE_VERSION {
+        return Err(SyncError::Codec(format!(
+            "unsupported sync wire version {version}"
+        )));
+    }
+    let tag = r.read_u8()?;
+    let msg = match tag {
+        TAG_COMMIT => SyncMessage::Commit(r.read_commit()?),
+        TAG_FATE => {
+            let tx_id = r.read_tx_id()?;
+            let fate = r.read_fate()?;
+            SyncMessage::Fate { tx_id, fate }
+        }
+        TAG_READ => {
+            let since = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u64()?),
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "invalid Read since option tag {other}"
+                    )))
+                }
+            };
+            SyncMessage::Read { since }
+        }
+        TAG_ROWS => {
+            let through = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u64()?),
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "invalid Rows through option tag {other}"
+                    )))
+                }
+            };
+            let count = r.read_u32()? as usize;
+            let mut rows = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                rows.push(r.read_row_image()?);
+            }
+            SyncMessage::Rows { rows, through }
+        }
+        TAG_SETTLED => SyncMessage::Settled {
+            through: r.read_u64()?,
+        },
+        TAG_SET_DESIRED => {
+            let group_id = r.read_node_id()?;
+            let count = r.read_u32()? as usize;
+            let mut queries = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                queries.push(r.read_query_spec()?);
+            }
+            SyncMessage::SetDesired { group_id, queries }
+        }
+        TAG_SUBSCRIBE => {
+            let group_id = r.read_node_id()?;
+            let query = r.read_query_spec()?;
+            let since = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u64()?),
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "invalid Subscribe since option tag {other}"
+                    )))
+                }
+            };
+            SyncMessage::Subscribe {
+                group_id,
+                query,
+                since,
+            }
+        }
+        TAG_QUERY_ROWS => {
+            let group_id = r.read_node_id()?;
+            let query = r.read_query_key()?;
+            let through = r.read_u64()?;
+            let reset = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "invalid QueryRows reset flag {other}"
+                    )))
+                }
+            };
+            let count = r.read_u32()? as usize;
+            let mut rows = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                rows.push(r.read_row_image()?);
+            }
+            SyncMessage::QueryRows {
+                group_id,
+                query,
+                rows,
+                through,
+                reset,
+            }
+        }
+        TAG_ACCESS_LOST => {
+            let group_id = r.read_node_id()?;
+            let query = r.read_query_key()?;
+            let through = r.read_u64()?;
+            let count = r.read_u32()? as usize;
+            let mut rows = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                rows.push(r.read_row_key()?);
+            }
+            SyncMessage::AccessLost {
+                group_id,
+                query,
+                rows,
+                through,
+            }
+        }
+        other => {
+            return Err(SyncError::Codec(format!(
+                "unknown sync message tag {other}"
+            )))
+        }
+    };
+    r.finish()?;
+    Ok(msg)
+}
+
+pub(crate) fn encode_stored_commit(unit: &CommitUnit) -> Vec<u8> {
+    encode_message(&SyncMessage::Commit(unit.clone()))
+}
+
+pub(crate) fn decode_stored_commit(bytes: &[u8]) -> Result<CommitUnit, SyncError> {
+    match decode_message(bytes)? {
+        SyncMessage::Commit(unit) => Ok(unit),
+        _ => Err(SyncError::Codec(
+            "stored commit record is not a Commit message".to_string(),
+        )),
+    }
+}
+
+pub(crate) fn encode_stored_image(image: &RowImage) -> Vec<u8> {
+    encode_message(&SyncMessage::Rows {
+        rows: vec![image.clone()],
+        through: None,
+    })
+}
+
+pub(crate) fn decode_stored_image(bytes: &[u8]) -> Result<RowImage, SyncError> {
+    match decode_message(bytes)? {
+        SyncMessage::Rows { mut rows, .. } if rows.len() == 1 => Ok(rows.remove(0)),
+        _ => Err(SyncError::Codec(
+            "stored row image record is malformed".to_string(),
+        )),
+    }
+}
+
+pub(crate) fn encode_stored_query(spec: &QuerySpec) -> Vec<u8> {
+    encode_message(&SyncMessage::SetDesired {
+        group_id: NodeId::default(),
+        queries: vec![spec.clone()],
+    })
+}
+
+pub(crate) fn decode_stored_query(bytes: &[u8]) -> Result<QuerySpec, SyncError> {
+    match decode_message(bytes)? {
+        SyncMessage::SetDesired { mut queries, .. } if queries.len() == 1 => {
+            Ok(queries.remove(0))
+        }
+        _ => Err(SyncError::Codec(
+            "stored query record is malformed".to_string(),
+        )),
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], SyncError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| SyncError::Codec("sync wire length overflow".to_string()))?;
+        if end > self.bytes.len() {
+            return Err(SyncError::Codec("truncated sync wire message".to_string()));
+        }
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SyncError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, SyncError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SyncError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, SyncError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, SyncError> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, SyncError> {
+        let len = self.read_u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn read_str(&mut self) -> Result<String, SyncError> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes)
+            .map_err(|e| SyncError::Codec(format!("invalid UTF-8 in sync wire string: {e}")))
+    }
+
+    fn read_value(&mut self) -> Result<Value, SyncError> {
+        let tag = self.read_u8()?;
+        match tag {
+            VAL_NULL => Ok(Value::Null),
+            VAL_BOOL => match self.read_u8()? {
+                0 => Ok(Value::Bool(false)),
+                1 => Ok(Value::Bool(true)),
+                other => Err(SyncError::Codec(format!(
+                    "invalid bool payload {other}"
+                ))),
+            },
+            VAL_INT => Ok(Value::Int(self.read_i64()?)),
+            VAL_FLOAT => Ok(Value::Float(f64::from_bits(self.read_u64()?))),
+            VAL_TEXT => Ok(Value::Text(self.read_str()?)),
+            VAL_BLOB => Ok(Value::Blob(self.read_bytes()?)),
+            other => Err(SyncError::Codec(format!(
+                "unknown sync value tag {other}"
+            ))),
+        }
+    }
+
+    fn read_tx_id(&mut self) -> Result<TxId, SyncError> {
+        let time = TxTime(self.read_u64()?);
+        let mut node = [0u8; 16];
+        node.copy_from_slice(self.take(16)?);
+        Ok(TxId {
+            time,
+            node: NodeId(node),
+        })
+    }
+
+    fn read_node_id(&mut self) -> Result<NodeId, SyncError> {
+        let mut node = [0u8; 16];
+        node.copy_from_slice(self.take(16)?);
+        Ok(NodeId(node))
+    }
+
+    fn read_query_key(&mut self) -> Result<QueryKey, SyncError> {
+        let bytes = self.take(32)?;
+        QueryKey::from_bytes(bytes)
+    }
+
+    fn read_operand(&mut self) -> Result<Operand, SyncError> {
+        match self.read_u8()? {
+            0 => Ok(Operand::Literal(self.read_value()?)),
+            1 => Ok(Operand::Param(self.read_str()?)),
+            other => Err(SyncError::Codec(format!(
+                "invalid query operand tag {other}"
+            ))),
+        }
+    }
+
+    fn read_query_spec(&mut self) -> Result<QuerySpec, SyncError> {
+        let table = self.read_str()?;
+        let schema_version = SchemaVersion(self.read_u64()?);
+        let filter_count = self.read_u32()? as usize;
+        let mut filters = Vec::with_capacity(filter_count.min(1024));
+        for _ in 0..filter_count {
+            let column = self.read_str()?;
+            let operand = self.read_operand()?;
+            filters.push(QueryFilter { column, operand });
+        }
+        let binding_count = self.read_u32()? as usize;
+        let mut params = BTreeMap::new();
+        for _ in 0..binding_count {
+            let name = self.read_str()?;
+            let value = self.read_value()?;
+            if params.insert(name, value).is_some() {
+                return Err(SyncError::Codec(
+                    "duplicate binding parameter in query".to_string(),
+                ));
+            }
+        }
+        Ok(QuerySpec {
+            shape: QueryShape {
+                table,
+                schema_version,
+                filters,
+            },
+            binding: Binding { params },
+        })
+    }
+
+    fn read_row_key(&mut self) -> Result<RowKey, SyncError> {
+        Ok(RowKey {
+            table: self.read_str()?,
+            key: self.read_bytes()?,
+        })
+    }
+
+    fn read_cells(&mut self) -> Result<BTreeMap<String, Value>, SyncError> {
+        let count = self.read_u32()? as usize;
+        let mut cells = BTreeMap::new();
+        for _ in 0..count {
+            let name = self.read_str()?;
+            let value = self.read_value()?;
+            if cells.insert(name, value).is_some() {
+                return Err(SyncError::Codec(
+                    "duplicate cell name in sync row".to_string(),
+                ));
+            }
+        }
+        Ok(cells)
+    }
+
+    fn read_row_patch(&mut self) -> Result<RowPatch, SyncError> {
+        let key = self.read_row_key()?;
+        let deleted = match self.read_u8()? {
+            0 => None,
+            1 => Some(match self.read_u8()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "invalid deleted flag {other}"
+                    )))
+                }
+            }),
+            other => {
+                return Err(SyncError::Codec(format!(
+                    "invalid deleted option tag {other}"
+                )))
+            }
+        };
+        let base_seq = match self.read_u8()? {
+            0 => None,
+            1 => Some(self.read_u64()?),
+            other => {
+                return Err(SyncError::Codec(format!(
+                    "invalid base_seq option tag {other}"
+                )))
+            }
+        };
+        let cells = self.read_cells()?;
+        let counter_count = self.read_u32()? as usize;
+        let mut counter_deltas = BTreeMap::new();
+        for _ in 0..counter_count {
+            let column = self.read_str()?;
+            let delta = self.read_i64()?;
+            if counter_deltas.insert(column, delta).is_some() {
+                return Err(SyncError::Codec(
+                    "duplicate counter column in sync row patch".to_string(),
+                ));
+            }
+        }
+        Ok(RowPatch {
+            key,
+            cells,
+            counter_deltas,
+            deleted,
+            base_seq,
+        })
+    }
+
+    fn read_commit(&mut self) -> Result<CommitUnit, SyncError> {
+        let tx_id = self.read_tx_id()?;
+        let schema_version = SchemaVersion(self.read_u64()?);
+        let count = self.read_u32()? as usize;
+        let mut patches = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            patches.push(self.read_row_patch()?);
+        }
+        Ok(CommitUnit {
+            tx_id,
+            schema_version,
+            patches,
+        })
+    }
+
+    fn read_fate(&mut self) -> Result<Fate, SyncError> {
+        match self.read_u8()? {
+            FATE_PENDING => Ok(Fate::Pending),
+            FATE_ACCEPTED => Ok(Fate::Accepted {
+                seq: self.read_u64()?,
+            }),
+            FATE_REJECTED => {
+                let reason = match self.read_u8()? {
+                    REJECT_CONFLICT => RejectionReason::ConflictingCommitUnit,
+                    REJECT_MALFORMED => RejectionReason::MalformedCommit(self.read_str()?),
+                    REJECT_UNKNOWN_SCHEMA => {
+                        RejectionReason::UnknownSchema(SchemaVersion(self.read_u64()?))
+                    }
+                    REJECT_DENIED => RejectionReason::PolicyDenied,
+                    REJECT_SERIALIZATION => RejectionReason::SerializationConflict,
+                    other => {
+                        return Err(SyncError::Codec(format!(
+                            "unknown rejection reason tag {other}"
+                        )))
+                    }
+                };
+                Ok(Fate::Rejected { reason })
+            }
+            other => Err(SyncError::Codec(format!("unknown fate tag {other}"))),
+        }
+    }
+
+    fn read_row_image(&mut self) -> Result<RowImage, SyncError> {
+        let key = self.read_row_key()?;
+        let seq = self.read_u64()?;
+        let tx_id = self.read_tx_id()?;
+        let schema_version = SchemaVersion(self.read_u64()?);
+        let deleted = match self.read_u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(SyncError::Codec(format!(
+                    "invalid row deleted flag {other}"
+                )))
+            }
+        };
+        let cells = self.read_cells()?;
+        Ok(RowImage {
+            key,
+            seq,
+            tx_id,
+            schema_version,
+            cells,
+            deleted,
+        })
+    }
+
+    fn finish(self) -> Result<(), SyncError> {
+        if self.pos != self.bytes.len() {
+            return Err(SyncError::Codec(
+                "trailing bytes in sync wire message".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
