@@ -17,6 +17,13 @@ pub fn catalog_meta_key() -> Vec<u8> {
     b"__cat:meta".to_vec()
 }
 
+pub fn table_stats_key(table_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(b"__cat:stat:");
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out
+}
+
 pub fn catalog_table_key(name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + name.len());
     out.extend_from_slice(b"__cat:tbl:");
@@ -93,7 +100,7 @@ pub fn non_unique_index_prefix_bounds(
     (start, end)
 }
 
-fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     let mut end = prefix.to_vec();
     for i in (0..end.len()).rev() {
         if end[i] < 0xFF {
@@ -154,6 +161,52 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Returns the byte length of the first self-delimiting key value at the start of `bytes`.
+pub fn encoded_value_len(bytes: &[u8]) -> Result<usize, SchemaError> {
+    let tag = *bytes
+        .first()
+        .ok_or_else(|| SchemaError::CorruptCatalog("empty encoded key value".to_string()))?;
+    match tag {
+        KEY_NULL => Ok(1),
+        KEY_BOOL => {
+            if bytes.len() < 2 {
+                return Err(SchemaError::CorruptCatalog("truncated bool key".to_string()));
+            }
+            Ok(2)
+        }
+        KEY_INT | KEY_FLOAT => {
+            if bytes.len() < 9 {
+                return Err(SchemaError::CorruptCatalog("truncated numeric key".to_string()));
+            }
+            Ok(9)
+        }
+        KEY_TEXT | KEY_BLOB => {
+            let mut i = 1usize;
+            while i < bytes.len() {
+                if bytes[i] == 0x00 {
+                    if i + 1 < bytes.len() && bytes[i + 1] == 0x00 {
+                        return Ok(i + 2);
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == 0xFF {
+                        i += 2;
+                        continue;
+                    }
+                    return Err(SchemaError::CorruptCatalog(
+                        "invalid escaped key bytes".to_string(),
+                    ));
+                }
+                i += 1;
+            }
+            Err(SchemaError::CorruptCatalog(
+                "unterminated string/blob key".to_string(),
+            ))
+        }
+        other => Err(SchemaError::CorruptCatalog(format!(
+            "unknown key value tag: {other}"
+        ))),
+    }
 }
 
 /// Encodes a full row of typed `Value`s into compact little-endian bytes.

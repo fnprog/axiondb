@@ -7,8 +7,9 @@ use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
     catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key, decode_row,
-    encode_key_value, encode_row, non_unique_index_key, non_unique_index_prefix_bounds, row_key,
-    row_scan_bounds, unique_index_key,
+    encode_key_value, encode_row, encoded_value_len, non_unique_index_key,
+    non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
+    unique_index_key,
 };
 use crate::types::{ColumnDef, IndexDef, SchemaError, TableSchema, Value};
 
@@ -392,6 +393,7 @@ impl<E: Environment> TableEngine<E> {
         batch.put(catalog_table_key(name), schema.encode());
         batch.put(catalog_next_id_key(), (table_id + 1).to_be_bytes());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        batch.put(table_stats_key(table_id), 0u64.to_le_bytes().to_vec());
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(schema)
@@ -549,6 +551,9 @@ impl<E: Environment> TableEngine<E> {
             batch.put(rk, encode_row(row));
         }
 
+        let current = self.table_row_count(&schema.name)?;
+        let updated = current.saturating_add(coerced_rows.len() as u64);
+        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(())
@@ -605,6 +610,112 @@ impl<E: Environment> TableEngine<E> {
             let Some(row_bytes) = self.store.get(&row_key(schema.id, encoded_pk))? else {
                 return Err(SchemaError::CorruptCatalog(format!(
                     "dangling non-unique index entry on {}.{}",
+                    schema.name, idx.name
+                )));
+            };
+            rows.push(decode_row(&row_bytes)?);
+        }
+        Ok(rows)
+    }
+
+    pub fn table_row_count(&self, table: &str) -> Result<u64, SchemaError> {
+        let schema = self.get_table(table)?;
+        match self.store.get(&table_stats_key(schema.id))? {
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+            }
+            Some(_) => Err(SchemaError::CorruptCatalog(format!(
+                "invalid row stats for table {}",
+                schema.name
+            ))),
+            None => Ok(self.scan_schema_rows(&schema)?.len() as u64),
+        }
+    }
+
+    pub fn lookup_by_pk_range(
+        &self,
+        table: &str,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = self.get_table(table)?;
+        let prefix = row_key(schema.id, &[]);
+        let start = match lower {
+            Some((val, _)) => {
+                let coerced = val.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
+                let mut key = prefix.clone();
+                key.extend_from_slice(&encode_key_value(&coerced));
+                key
+            }
+            None => prefix.clone(),
+        };
+        let end = match upper {
+            Some((val, _)) => {
+                let coerced = val.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
+                let mut key = prefix.clone();
+                key.extend_from_slice(&encode_key_value(&coerced));
+                prefix_end(&key)
+            }
+            None => prefix_end(&prefix),
+        };
+        let pairs = self.store.scan(&start, &end)?;
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            rows.push(decode_row(&raw)?);
+        }
+        Ok(rows)
+    }
+
+    pub fn lookup_by_index_range(
+        &self,
+        table: &str,
+        index_id: u16,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = self.get_table(table)?;
+        let idx = schema
+            .indexes
+            .iter()
+            .find(|i| i.id == index_id)
+            .ok_or_else(|| SchemaError::CorruptCatalog(format!("missing index {index_id}")))?;
+        let col_type = schema.columns[idx.column_idx].col_type;
+        let mut prefix = Vec::with_capacity(8);
+        prefix.push(if idx.unique { b'u' } else { b'i' });
+        prefix.extend_from_slice(&schema.id.to_be_bytes());
+        prefix.extend_from_slice(&idx.id.to_be_bytes());
+        prefix.push(0x00);
+        let start = match lower {
+            Some((val, _)) => {
+                let coerced = val.coerce_for_column(col_type)?;
+                let mut key = prefix.clone();
+                key.extend_from_slice(&encode_key_value(&coerced));
+                key
+            }
+            None => prefix.clone(),
+        };
+        let end = match upper {
+            Some((val, _)) => {
+                let coerced = val.coerce_for_column(col_type)?;
+                let mut key = prefix.clone();
+                key.extend_from_slice(&encode_key_value(&coerced));
+                prefix_end(&key)
+            }
+            None => prefix_end(&prefix),
+        };
+        let entries = self.store.scan(&start, &end)?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let encoded_pk = if idx.unique {
+                v
+            } else {
+                let suffix = &k[prefix.len()..];
+                let col_len = encoded_value_len(suffix)?;
+                suffix[col_len..].to_vec()
+            };
+            let Some(row_bytes) = self.store.get(&row_key(schema.id, &encoded_pk))? else {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "dangling index entry on {}.{}",
                     schema.name, idx.name
                 )));
             };
@@ -773,6 +884,9 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
+        let current = self.table_row_count(&schema.name)?;
+        let updated = current.saturating_sub(rows.len() as u64);
+        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(rows.len())

@@ -422,6 +422,129 @@ fn test_sql_window_functions_partition_rank_and_aggregates() {
 }
 
 #[test]
+fn test_sql_cost_based_planner_ranges_and_row_stats() {
+    let mut env = SimEnv::new(4247, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_cost").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE items (id INT PRIMARY KEY, score INT NOT NULL, tag TEXT UNIQUE NOT NULL);
+             CREATE INDEX idx_items_score ON items (score);",
+        )
+        .unwrap();
+    let mut values = String::new();
+    for i in 1..=20 {
+        if i > 1 {
+            values.push(',');
+        }
+        values.push_str(&format!("({i}, {}, 't{i}')", i * 10));
+    }
+    engine
+        .execute_sql(&format!("INSERT INTO items VALUES {values};"))
+        .unwrap();
+    // Creating an index after inserts also backfills; exercise it on a second table.
+    engine
+        .execute_sql(
+            "CREATE TABLE tiny (id INT PRIMARY KEY, k INT NOT NULL);
+             CREATE INDEX idx_tiny_k ON tiny (k);
+             INSERT INTO tiny VALUES (1, 10);",
+        )
+        .unwrap();
+
+    assert_eq!(engine.table_row_count("items").unwrap(), 20);
+
+    let range = engine
+        .execute_sql(
+            "SELECT id FROM items WHERE score >= 170 ORDER BY id ASC;",
+        )
+        .unwrap();
+    match &range[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(*plan, ScanPlan::IndexRangeScan("idx_items_score".to_string()));
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![Value::Int(17)],
+                    vec![Value::Int(18)],
+                    vec![Value::Int(19)],
+                    vec![Value::Int(20)],
+                ]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let bounded = engine
+        .execute_sql(
+            "SELECT id FROM items WHERE score > 170 AND score <= 190 ORDER BY id ASC;",
+        )
+        .unwrap();
+    match &bounded[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(*plan, ScanPlan::IndexRangeScan("idx_items_score".to_string()));
+            assert_eq!(
+                rows,
+                &vec![vec![Value::Int(18)], vec![Value::Int(19)]]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let unique_range = engine
+        .execute_sql("SELECT id FROM items WHERE tag >= 't18' ORDER BY id ASC;")
+        .unwrap();
+    match &unique_range[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(
+                *plan,
+                ScanPlan::IndexRangeScan("__uniq_items_tag".to_string())
+            );
+            let expected = [2, 3, 4, 5, 6, 7, 8, 9, 18, 19, 20]
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>();
+            assert_eq!(rows, &expected);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let pk_range = engine
+        .execute_sql("SELECT id FROM items WHERE id >= 18 AND id <= 20 ORDER BY id ASC;")
+        .unwrap();
+    match &pk_range[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(*plan, ScanPlan::PrimaryKeyRangeScan);
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![Value::Int(18)],
+                    vec![Value::Int(19)],
+                    vec![Value::Int(20)],
+                ]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // On a one-row table a sequential scan costs less than an index lookup.
+    let tiny = engine
+        .execute_sql("SELECT id FROM tiny WHERE k = 10;")
+        .unwrap();
+    match &tiny[0] {
+        QueryResult::Rows { rows, plan, .. } => {
+            assert_eq!(*plan, ScanPlan::FullTableScan);
+            assert_eq!(rows, &vec![vec![Value::Int(1)]]);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Row-count stats persist across reopen.
+    drop(engine);
+    let engine = TableEngine::open(&mut env, "sql_cost").unwrap();
+    assert_eq!(engine.table_row_count("items").unwrap(), 20);
+    assert_eq!(engine.table_row_count("tiny").unwrap(), 1);
+}
+
+#[test]
 fn test_catalog_format_version_and_fingerprint() {
     let mut env = SimEnv::new(4242, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();

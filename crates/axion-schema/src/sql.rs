@@ -11,7 +11,9 @@ use crate::types::{cmp_value, ColumnDef, ColumnType, SchemaError, TableSchema, V
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanPlan {
     PrimaryKeyLookup,
+    PrimaryKeyRangeScan,
     IndexScan(String),
+    IndexRangeScan(String),
     FullTableScan,
     JoinScan,
     Literal,
@@ -1342,45 +1344,193 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         bound: &[BoundPred],
     ) -> Result<(Vec<Vec<Value>>, ScanPlan), SchemaError> {
-        // 1. Primary key equality lookup
+        #[derive(Default)]
+        struct ColBounds {
+            eq: Option<Value>,
+            lower: Option<(Value, bool)>,
+            upper: Option<(Value, bool)>,
+        }
+        let mut bounds: BTreeMap<usize, ColBounds> = BTreeMap::new();
         for p in bound {
-            if p.col_idx == schema.pk_idx {
-                if let BoundPredKind::Cmp(CmpOp::Eq, val) = &p.kind {
-                    if !val.is_null() {
-                        let rows = match self.get_by_pk(&schema.name, val)? {
-                            Some(r) => vec![r],
-                            None => Vec::new(),
-                        };
-                        return Ok((rows, ScanPlan::PrimaryKeyLookup));
+            match &p.kind {
+                BoundPredKind::Cmp(CmpOp::Eq, val) => {
+                    bounds.entry(p.col_idx).or_default().eq = Some(val.clone());
+                }
+                BoundPredKind::Cmp(CmpOp::Lt, val) => {
+                    let entry = bounds.entry(p.col_idx).or_default();
+                    if entry
+                        .upper
+                        .as_ref()
+                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
+                    {
+                        entry.upper = Some((val.clone(), false));
+                    }
+                }
+                BoundPredKind::Cmp(CmpOp::Le, val) => {
+                    let entry = bounds.entry(p.col_idx).or_default();
+                    if entry
+                        .upper
+                        .as_ref()
+                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
+                    {
+                        entry.upper = Some((val.clone(), true));
+                    }
+                }
+                BoundPredKind::Cmp(CmpOp::Gt, val) => {
+                    let entry = bounds.entry(p.col_idx).or_default();
+                    if entry
+                        .lower
+                        .as_ref()
+                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
+                    {
+                        entry.lower = Some((val.clone(), false));
+                    }
+                }
+                BoundPredKind::Cmp(CmpOp::Ge, val) => {
+                    let entry = bounds.entry(p.col_idx).or_default();
+                    if entry
+                        .lower
+                        .as_ref()
+                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
+                    {
+                        entry.lower = Some((val.clone(), true));
+                    }
+                }
+                BoundPredKind::Cmp(CmpOp::Neq, _) | BoundPredKind::IsNull(_) => {}
+            }
+        }
+
+        #[derive(Debug)]
+        enum AccessPath {
+            PkEq(Value),
+            PkRange {
+                lower: Option<(Value, bool)>,
+                upper: Option<(Value, bool)>,
+            },
+            IndexEq {
+                col_idx: usize,
+                val: Value,
+            },
+            IndexRange {
+                col_idx: usize,
+                lower: Option<(Value, bool)>,
+                upper: Option<(Value, bool)>,
+            },
+            FullScan,
+        }
+
+        let total_rows = self.table_row_count(&schema.name)? as f64;
+        let full_cost = total_rows;
+        let mut best: (f64, AccessPath) = (full_cost, AccessPath::FullScan);
+        let index_batch_cost = 1.5;
+
+        for (&col_idx, col) in &bounds {
+            if let Some(val) = &col.eq {
+                if val.is_null() {
+                    continue;
+                }
+                if col_idx == schema.pk_idx {
+                    let cost = 1.0;
+                    if cost < best.0 {
+                        best = (cost, AccessPath::PkEq(val.clone()));
+                    }
+                } else if let Some(idx) = schema.index_for_column(col_idx) {
+                    let est_rows = if idx.unique {
+                        1.0
+                    } else {
+                        (total_rows * 0.1).max(1.0)
+                    };
+                    let cost = 1.0 + est_rows * index_batch_cost;
+                    if cost < best.0 {
+                        best = (
+                            cost,
+                            AccessPath::IndexEq {
+                                col_idx,
+                                val: val.clone(),
+                            },
+                        );
+                    }
+                }
+            } else if col.lower.is_some() || col.upper.is_some() {
+                let selectivity = if col.lower.is_some() && col.upper.is_some() {
+                    0.1
+                } else {
+                    0.33
+                };
+                let est_rows = (total_rows * selectivity).max(1.0);
+                if col_idx == schema.pk_idx {
+                    // Row keys are already ordered by primary key; approximate a
+                    // sequential range scan cost.
+                    let cost = 1.0 + est_rows * 0.6;
+                    if cost < best.0 {
+                        best = (
+                            cost,
+                            AccessPath::PkRange {
+                                lower: col.lower.clone(),
+                                upper: col.upper.clone(),
+                            },
+                        );
+                    }
+                } else if let Some(_idx) = schema.index_for_column(col_idx) {
+                    let cost = 1.0 + est_rows * index_batch_cost;
+                    if cost < best.0 {
+                        best = (
+                            cost,
+                            AccessPath::IndexRange {
+                                col_idx,
+                                lower: col.lower.clone(),
+                                upper: col.upper.clone(),
+                            },
+                        );
                     }
                 }
             }
         }
 
-        // 2. Secondary index equality lookup (prefer unique indexes first)
-        let mut best_idx = None;
-        for p in bound {
-            if let BoundPredKind::Cmp(CmpOp::Eq, val) = &p.kind {
-                if let Some(idx_def) = schema.index_for_column(p.col_idx) {
-                    if idx_def.unique && !val.is_null() {
-                        best_idx = Some((idx_def, val));
-                        break;
-                    }
-                    if best_idx.is_none() && (!idx_def.unique || !val.is_null()) {
-                        best_idx = Some((idx_def, val));
-                    }
-                }
+        match best.1 {
+            AccessPath::PkEq(val) => {
+                let rows = match self.get_by_pk(&schema.name, &val)? {
+                    Some(r) => vec![r],
+                    None => Vec::new(),
+                };
+                Ok((rows, ScanPlan::PrimaryKeyLookup))
+            }
+            AccessPath::PkRange { lower, upper } => {
+                let rows = self.lookup_by_pk_range(
+                    &schema.name,
+                    lower.as_ref().map(|(v, inc)| (v, *inc)),
+                    upper.as_ref().map(|(v, inc)| (v, *inc)),
+                )?;
+                Ok((rows, ScanPlan::PrimaryKeyRangeScan))
+            }
+            AccessPath::IndexEq { col_idx, val } => {
+                let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
+                    SchemaError::CorruptCatalog("index disappeared during planning".to_string())
+                })?;
+                let rows = self.lookup_by_index(&schema.name, idx_def.id, &val)?;
+                Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())))
+            }
+            AccessPath::IndexRange {
+                col_idx,
+                lower,
+                upper,
+            } => {
+                let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
+                    SchemaError::CorruptCatalog("index disappeared during planning".to_string())
+                })?;
+                let rows = self.lookup_by_index_range(
+                    &schema.name,
+                    idx_def.id,
+                    lower.as_ref().map(|(v, inc)| (v, *inc)),
+                    upper.as_ref().map(|(v, inc)| (v, *inc)),
+                )?;
+                Ok((rows, ScanPlan::IndexRangeScan(idx_def.name.clone())))
+            }
+            AccessPath::FullScan => {
+                let rows = self.scan_table(&schema.name)?;
+                Ok((rows, ScanPlan::FullTableScan))
             }
         }
-
-        if let Some((idx_def, val)) = best_idx {
-            let rows = self.lookup_by_index(&schema.name, idx_def.id, val)?;
-            return Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())));
-        }
-
-        // 3. Fallback full table scan
-        let rows = self.scan_table(&schema.name)?;
-        Ok((rows, ScanPlan::FullTableScan))
     }
 
     fn load_source(
