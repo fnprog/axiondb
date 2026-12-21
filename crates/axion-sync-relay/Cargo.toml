@@ -1,0 +1,11 @@
+[package]
+name = "axion-sync-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only HTTP relay tier proxying axion-sync batches to an upstream authority"
+
+[[bin]]
+name = "axion-sync-relay"
+path = "src/main.rs"
+
+[dependencies]

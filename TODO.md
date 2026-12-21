@@ -103,4 +103,6 @@
 - [x] Field-level E2EE (`axion-sync-e2ee`: client-side XChaCha20-Poly1305 cell envelopes, metadata queries, tamper/wrong-key/AAD checks)
 - [x] Multi-authority table sharding (`axion-sync-sharded`: deterministic table routing, cross-shard commit/include rejection, fan-in reads, metadata/policy/strategy fan-out, crash persistence)
 - [x] Cross-shard sync transactions via durable two-phase prepare/commit with idempotent crash resumption
-- [ ] (deferred) Full server-blind E2EE querying and native relay tiers
+- [x] Native HTTP relay tier (`axion-sync-relay`: forwards sync/chunked/health with CORS and upstream error mapping)
+- [x] Server-blind E2EE equality querying via deterministic keyed blind-index cells
+- [ ] (deferred) Server-blind range/order/aggregate E2EE queries and client mutator replay (explicit design non-goal)

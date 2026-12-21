@@ -452,6 +452,7 @@ dependencies = [
  "axion-hal",
  "axion-schema",
  "axion-sync",
+ "ring",
 ]
 
 [[package]]
@@ -461,6 +462,10 @@ dependencies = [
  "axion-hal",
  "axion-sync",
 ]
+
+[[package]]
+name = "axion-sync-relay"
+version = "0.1.0"
 
 [[package]]
 name = "axion-sync-server"
