@@ -1,0 +1,22 @@
+[package]
+name = "axion-arrow"
+version = "0.1.0"
+edition = "2021"
+description = "Feature-gated Apache Arrow / DataFusion bridge for AxionDB (keeps kernel std-only)"
+
+[features]
+default = []
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
+datafusion = ["arrow", "dep:datafusion"]
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-storage = { path = "../axion-storage" }
+axion-columnar = { path = "../axion-columnar" }
+arrow-array = { version = "60", optional = true, default-features = false }
+arrow-schema = { version = "60", optional = true, default-features = false }
+datafusion = { version = "56", optional = true, default-features = false, features = ["sql"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
