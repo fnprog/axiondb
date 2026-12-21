@@ -152,6 +152,234 @@ pub unsafe extern "C" fn axion_sync_authority_handle_message(
     }
 }
 
+#[cfg(feature = "napi")]
+mod napi {
+    use std::ffi::{c_char, c_void};
+
+    use super::*;
+
+    type NapiEnv = *mut c_void;
+    type NapiValue = *mut c_void;
+    type NapiCallbackInfo = *mut c_void;
+    type NapiStatus = i32;
+    type NapiCallback = extern "C" fn(NapiEnv, NapiCallbackInfo) -> NapiValue;
+
+    extern "C" {
+        fn napi_create_int32(env: NapiEnv, value: i32, result: *mut NapiValue) -> NapiStatus;
+        fn napi_create_double(env: NapiEnv, value: f64, result: *mut NapiValue) -> NapiStatus;
+        fn napi_create_function(
+            env: NapiEnv,
+            name: *const c_char,
+            length: usize,
+            callback: NapiCallback,
+            data: *mut c_void,
+            result: *mut NapiValue,
+        ) -> NapiStatus;
+        fn napi_set_named_property(
+            env: NapiEnv,
+            object: NapiValue,
+            name: *const c_char,
+            value: NapiValue,
+        ) -> NapiStatus;
+        fn napi_get_undefined(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
+        fn napi_get_cb_info(
+            env: NapiEnv,
+            info: NapiCallbackInfo,
+            argc: *mut usize,
+            argv: *mut NapiValue,
+            this_arg: *mut NapiValue,
+            data: *mut *mut c_void,
+        ) -> NapiStatus;
+        fn napi_get_value_double(
+            env: NapiEnv,
+            value: NapiValue,
+            result: *mut f64,
+        ) -> NapiStatus;
+        fn napi_get_buffer_info(
+            env: NapiEnv,
+            value: NapiValue,
+            data: *mut *mut c_void,
+            length: *mut usize,
+        ) -> NapiStatus;
+        fn napi_create_buffer_copy(
+            env: NapiEnv,
+            length: usize,
+            data: *const c_void,
+            result_data: *mut *mut c_void,
+            result: *mut NapiValue,
+        ) -> NapiStatus;
+    }
+
+    fn undefined(env: NapiEnv) -> NapiValue {
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            napi_get_undefined(env, &mut out);
+        }
+        out
+    }
+
+    extern "C" fn napi_wire_version(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            if napi_create_int32(env, axion_sync_wire_version() as i32, &mut out) != 0 {
+                return undefined(env);
+            }
+        }
+        out
+    }
+
+    extern "C" fn napi_encode_get_policies(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+        let mut buf = vec![0u8; 64];
+        let len = axion_sync_encode_get_policies(buf.as_mut_ptr(), buf.len());
+        if len < 0 {
+            return undefined(env);
+        }
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            if napi_create_buffer_copy(
+                env,
+                len as usize,
+                buf.as_ptr() as *const c_void,
+                std::ptr::null_mut(),
+                &mut out,
+            ) != 0
+            {
+                return undefined(env);
+            }
+        }
+        out
+    }
+
+    extern "C" fn napi_encode_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+        let mut argc = 1usize;
+        let mut argv: [NapiValue; 1] = [std::ptr::null_mut()];
+        unsafe {
+            if napi_get_cb_info(
+                env,
+                info,
+                &mut argc,
+                argv.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return undefined(env);
+            }
+        }
+        let mut since = 0.0f64;
+        let has_since = if argc > 0 && !argv[0].is_null() {
+            if unsafe { napi_get_value_double(env, argv[0], &mut since) } == 0
+                && since.is_finite()
+                && since >= 0.0
+            {
+                1u8
+            } else {
+                0u8
+            }
+        } else {
+            0u8
+        };
+        let mut buf = vec![0u8; 64];
+        let len = axion_sync_encode_read(
+            since as u64,
+            has_since,
+            buf.as_mut_ptr(),
+            buf.len(),
+        );
+        if len < 0 {
+            return undefined(env);
+        }
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            if napi_create_buffer_copy(
+                env,
+                len as usize,
+                buf.as_ptr() as *const c_void,
+                std::ptr::null_mut(),
+                &mut out,
+            ) != 0
+            {
+                return undefined(env);
+            }
+        }
+        out
+    }
+
+    extern "C" fn napi_decode_message_kind(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+        let mut argc = 1usize;
+        let mut argv: [NapiValue; 1] = [std::ptr::null_mut()];
+        unsafe {
+            if napi_get_cb_info(
+                env,
+                info,
+                &mut argc,
+                argv.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+                || argc == 0
+                || argv[0].is_null()
+            {
+                return undefined(env);
+            }
+        }
+        let mut data: *mut c_void = std::ptr::null_mut();
+        let mut length = 0usize;
+        let kind = if unsafe { napi_get_buffer_info(env, argv[0], &mut data, &mut length) } == 0 {
+            axion_sync_decode_message_kind(data as *const u8, length)
+        } else {
+            -1
+        };
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            if napi_create_int32(env, kind, &mut out) != 0 {
+                return undefined(env);
+            }
+        }
+        out
+    }
+
+    unsafe fn register_fn(
+        env: NapiEnv,
+        exports: NapiValue,
+        name: &'static [u8],
+        callback: NapiCallback,
+    ) {
+        let mut func = std::ptr::null_mut();
+        if napi_create_function(
+            env,
+            name.as_ptr() as *const c_char,
+            name.len().saturating_sub(1),
+            callback,
+            std::ptr::null_mut(),
+            &mut func,
+        ) == 0
+        {
+            napi_set_named_property(env, exports, name.as_ptr() as *const c_char, func);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValue) -> NapiValue {
+        unsafe {
+            register_fn(env, exports, b"wireVersion\0", napi_wire_version);
+            register_fn(env, exports, b"encodeGetPolicies\0", napi_encode_get_policies);
+            register_fn(env, exports, b"encodeRead\0", napi_encode_read);
+            register_fn(env, exports, b"decodeMessageKind\0", napi_decode_message_kind);
+        }
+        exports
+    }
+
+    #[allow(dead_code)]
+    extern "C" fn _unused_double(env: NapiEnv) -> NapiValue {
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            napi_create_double(env, 0.0, &mut out);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,7 +94,7 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 
 ### Web Example / TypeScript Client Integration
 
-- `axion-sync-ffi` unit tests cover C ABI buffer sizing, wire decode/encode, and authority message handling; the crate builds for `wasm32-unknown-unknown`.
+- `axion-sync-ffi` unit tests cover C ABI buffer sizing, wire decode/encode, and authority message handling; the crate builds for `wasm32-unknown-unknown` and with `--features napi` loads as a Node addon exposing wire codec functions.
 - `crates/axion-sync-server` unit tests cover framed batch roundtrip/errors, static path decoding, streaming chunked `/sync/chunked` requests (202 partial → 200 reassembled), WebSocket handshake + framed sync message roundtrip (`/ws`), and SSE event streaming (`/sync/sse`). Rust `dst_sync` covers chunked poke framing with out-of-order/duplicate/corrupt/reset cases.
 - `packages/axion-sync-client/test/smoke.mjs` starts from the built TS package and exercises the real v5 wire protocol against a running `axion-sync-server`: two independent MemoryStorage replicas, query subscription reset/delta, pending local overlays, concurrent counter deltas summed by the authority, archive leaving the query with `AccessLost` eviction, and switching to the archived query.
 - `examples/sync-notes/` exercises the same flow in a browser with per-tab node identity, offline simulation, and query filter switching.

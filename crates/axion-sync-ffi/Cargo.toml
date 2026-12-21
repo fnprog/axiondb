@@ -7,6 +7,9 @@ description = "Std-only C ABI / WASM-compatible FFI bindings for axion-sync wire
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+napi = []
+
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-sync = { path = "../axion-sync" }
