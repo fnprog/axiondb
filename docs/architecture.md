@@ -9,7 +9,7 @@ AxionDB adopts a **single-threaded, tick/event-driven state-machine kernel** (in
 - All core engine state transitions run deterministically without OS threads, wall-clock queries, or ambient entropy.
 - Time, randomness, disk I/O, network messages, and delayed callbacks flow through `axion_hal::Environment` and `axion_hal::Scheduler`.
 - In simulation (`SimEnv`), a single seed drives both `DeterministicRng` and `SimScheduler` (`BTreeMap<(VirtualTimestamp, u64), u64>`), guaranteeing bit-for-bit reproducible execution.
-- In production (`OsEnv` today; `io_uring` / async completion drivers in the future), real I/O completions feed back into the same state-machine step boundary, keeping the core protocol and storage logic identical across simulation and bare metal.
+- In production, `OsEnv` supports a synchronous filesystem backend and a Linux `io_uring` backend (`OsIoBackend::IoUring`) behind the same HAL traits. `AsyncStorageFile` submissions identify buffers by `BufferId`; buffer ownership transfers to the backend until the matching completion is reaped via `poll_completion`. `SimEnv` deterministically simulates completions and rejects any `BufferId` reuse while an earlier operation is still in flight (`IoError::BufferInUse`), so DST catches buffer-ownership violations before production.
 
 ## 2. HAL Boundary (`axion-hal`)
 
@@ -17,13 +17,14 @@ AxionDB adopts a **single-threaded, tick/event-driven state-machine kernel** (in
 
 - `VirtualTimestamp(pub u64)`: Monotonic simulated or elapsed time in nanoseconds/ticks.
 - `StorageFile`: Positional I/O (`read_at`, `write_at`, `sync_all`, `len`, `set_len`). Positional reads/writes avoid implicit shared cursor state.
+- `AsyncStorageFile`: Asynchronous positional read/write/sync submissions returning `IoToken`s and reaping `IoCompletion`s. Buffers are named by `BufferId` and cannot be reused until their completion is reaped. `OsEnv` uses raw Linux `io_uring` syscalls for its prototype backend (read, write, fsync), with a shared ring across open files; `SimEnv` simulates the same contract deterministically.
 - `Scheduler`: Schedules virtual timer events (`schedule_after`, `next_due`, `advance_to`) deterministically.
 - `Network`: Message-passing abstraction (`send`, `recv`) with deterministic queue/fault injection hooks in `SimEnv`.
 - `Environment`: Unifies file creation/opening, virtual clock, deterministic PRNG, scheduler, and network.
 
 ## 3. Write-Ahead Log Format (`axion-wal`)
 
-Every record in `axion-wal` is encoded with a fixed 20-byte little-endian header followed by `payload`:
+A WAL file begins with an 8-byte little-endian header (`magic: 0x4158_5746` `"AXWF"`, `version: u32 = 1`). Every record after it is encoded with a fixed 20-byte little-endian header followed by `payload`:
 
 ```text
 +---------------+---------------+---------------+---------------+-------------------+
@@ -32,7 +33,7 @@ Every record in `axion-wal` is encoded with a fixed 20-byte little-endian header
 +---------------+---------------+---------------+---------------+-------------------+
 ```
 
-- `magic`: `0x4158_574C` (`"AXWL"`).
+- `magic`: `0x4158_574C` (`"AXWL"`). Unsupported file header versions are rejected on open.
 - `lsn`: Strictly contiguous 1-based log sequence number (`1, 2, 3, ...`).
 - `len`: Byte length of `payload`.
 - `crc32c`: Castagnoli CRC32C (`0x82F63B78`) computed over `[magic || lsn || len || payload]`.
@@ -60,9 +61,15 @@ On `Wal::open`:
 - `scan(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>>`
 - `flush(&mut self) -> IoResult<()>`
 
-Columnar / analytical integrations (such as future Arrow `RecordBatch` exports or DataFusion `TableProvider` bridges) live behind a separate, optional `ColumnarExport` trait so transactional engines never pay for or depend on analytical abstractions.
+Columnar / analytical integrations live behind the separate, optional `ColumnarExport` trait and the feature-gated `axion-arrow` edge crate so transactional engines never pay for or depend on analytical abstractions. `axion-arrow` is off by default and external crates only compile when a feature is enabled: `--features arrow` converts `ColumnBatch` / `ColumnarExport` data into Apache Arrow `RecordBatch`es, and `--features datafusion` snapshots an Axion table or `ColumnarExport` source into a DataFusion `MemTable`/`SessionContext` for external SQL execution.
 
-`RowStore<E: Environment>` is the single-node transactional reference engine:
+`LsmStore<E: Environment>` is the default disk-spilling engine used by `TableEngine` / `axion serve`:
+
+- **Memtable + WAL**: writes append to the CRC32C-framed WAL and update an in-memory `BTreeMap` memtable (tombstones included).
+- **SSTables**: `checkpoint()` streams the merged live state into a sorted on-disk table with ~4 KiB data blocks, per-block CRC32C checksums, a Bloom filter, a serialized block index, and a versioned footer. The manifest (`AXLM` magic + version) records the active SSTable, WAL generation, checkpoint LSN, and next SST id, updated atomically via `.tmp` + `sync_all()` + rename.
+- **Compaction & recovery**: each checkpoint performs a full streaming merge of the previous SSTable and memtable (dropping tombstones), rotates the WAL segment, and clears the memtable so steady-state reads come from disk. `open()` verifies the manifest/SST metadata, replays the active WAL, and cleans unreferenced SST/temp files.
+
+`RowStore<E: Environment>` remains the single-node transactional reference engine for MVCC, PITR, and replicated KV tests:
 
 - **WAL mutation frames**: `0x01` (`Put`), `0x02` (`Delete`), and `0x03` (`Batch` — all-or-nothing multi-key mutations in one CRC32C-framed WAL record).
 - **Checkpoints & WAL rotation**:
@@ -84,17 +91,26 @@ Columnar / analytical integrations (such as future Arrow `RecordBatch` exports o
   - Hard state (`{prefix}.raft_meta`, 24 bytes: `magic 0x4158524D`, `term`, `voted_for`, `crc32c`) is written atomically via `.tmp` + `sync_all()` + `rename_file()`.
   - Replicated log entries are stored in `Wal<E>` (`{prefix}.raft_wal`), with `lsn == index` and payload `[term: u64 LE][command bytes]`. Log conflicts truncate cleanly via `Wal::truncate_after(keep_lsn)`.
 - **Commit rule**: Leaders advance `commit_index` only for entries from `self.current_term` replicated to a strict majority quorum (Raft §5.4.2).
+- **Corrupted-log repair from peers**: `RaftNode::open` opens its WAL with corruption preservation (`Wal::open_from_preserve_corruption`). A CRC/magic/LSN failure marks the node `needs_log_repair` while leaving the invalid tail in place. Repairing nodes refuse elections, votes, proposals, and log compaction until a leader validates their surviving prefix and resends any missing suffix via `AppendEntries` (or replaces them with `InstallSnapshot`); only after that is the corrupted tail discarded (`discard_deferred_tail`) and normal participation resumes.
+- **VOPR-style verification**: `run_cluster_liveness_simulation` permanently faults nodes outside the minimal core quorum and verifies forward commit progress; `ClusterSimReport` / `LivenessSimReport` report simulated ticks, elapsed wall time, and time-acceleration ratio. `ReplicatedKvNode::storage_image_bytes` provides deterministic byte-for-byte state-machine storage images, checked equal across caught-up replicas after chaos runs. Deterministic decoder fuzz tests cover WAL, row/schema codecs, snapshot, LSM manifest/SST, `.axcol`, and Raft messages.
 
 ## 6. Schema Catalog, Secondary Indexes & PGWire (`axion-schema`, `axion-pgwire`)
 
 - **Key layout (`axion-schema`)**:
-  - Catalog entries: `__cat:next_id` and `__cat:tbl:<name>`.
+  - Catalog entries: `__cat:next_id`, `__cat:meta` (catalog format version, schema version, and schema fingerprint), and `__cat:tbl:<name>`.
   - Primary rows: `['r', table_id BE, 0x00, encoded_pk]` using self-delimiting order-preserving key encoding (`Int`, `Float`, `Bool`, `Text`, `Blob`, `Null`).
   - Unique secondary indexes: `['u', table_id BE, index_id BE, 0x00, encoded_col] -> encoded_pk`.
   - Non-unique secondary indexes: `['i', table_id BE, index_id BE, 0x00, encoded_col, encoded_pk] -> []`.
   - Every `INSERT`, `UPDATE`, `DELETE`, and `CREATE INDEX` backfill applies row + index mutations atomically in a single `RowStore::apply_batch`.
 - **SQL Planner**: Selects `PrimaryKeyLookup`, `IndexScan`, or `FullTableScan` for `WHERE` equality predicates before applying residual filters, `ORDER BY`, `LIMIT`, and projection.
-- **PGWire v3 (`axion-pgwire`)**: Implements startup (`SSLRequest` -> `'N'`, `StartupMessage` v3.0, `AuthenticationOk`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`), simple query `'Q'` (`RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse` with SQLSTATE codes), and `'X'` termination, exposed via `axion serve`.
+- **PGWire v3 (`axion-pgwire`)**: Implements startup (`SSLRequest` -> `'N'`/`'S'`, `StartupMessage` v3.0, `AuthenticationOk`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`), simple query `'Q'` (`RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse` with SQLSTATE codes), and `'X'` termination, exposed via `axion serve`. `PgServer` routes queries through a single committer thread that drains pending client queries and flushes all writes with one WAL `sync_all()` (group commit).
+- **Security (`PgServerConfig`)**: Opt-in SCRAM-SHA-256 authentication (RFC 5802/7677 SASL exchange with PBKDF2-HMAC-SHA256, constant-time proof verification, per-session random nonces/salts) and rustls TLS with PEM cert/key loading (`load_tls_config`), `require_tls`, and `PgClient::connect_tls`. `PgServer::bind` / `serve_stream` keep the legacy unauthenticated plaintext behavior for compatibility; use `PgServer::bind_with_config` for SCRAM/TLS. External security crates are confined to `axion-pgwire` by an explicit AGENT.md decision. No RBAC or at-rest encryption yet.
+
+## 6.5 Horizontal Sharding (`axion-sharding`)
+
+- **Deterministic router (`ShardRouter`)**: maps keys to shard groups using Castagnoli `CRC32C(key) % shard_count` and partitions `WriteBatch`es into deterministic per-shard batches. Point reads and scans route to the owning shard leader and fan-in scans merge sorted results.
+- **Multi-Raft shard groups (`ShardedCluster`)**: each shard runs an independent `ReplicatedKvNode` Raft group with its own peer set and durable log/state machine; groups share a deterministic `SimNetwork`/tick driver, support per-replica crash/restart and link isolation, and verify convergence plus byte-for-byte storage image equality within each shard.
+- **Cross-shard 2PC**: `KvCommand::TxnPrepare` stages writes under durable internal pending keys, `TxnCommit` atomically applies the staged batch plus completion marker in one RowStore frame, and `TxnAbort` discards prepared state. Each applied Raft entry writes exactly one state-machine WAL frame so `last_applied` stays aligned with `RowStore::latest_lsn` across recovery. `ShardedCluster::execute_transaction` coordinates prepare/commit across shard leaders and aborts prepared shards on prepare timeout.
 
 ## 7. Columnar Analytics & Schema Codegen (`axion-columnar`, `axion-codegen`)
 

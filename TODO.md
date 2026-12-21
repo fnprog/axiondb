@@ -15,7 +15,7 @@
 - [x] Atomic multi-key `WriteBatch` (single atomic WAL frame)
 - [x] MVCC snapshot isolation (`SnapshotToken`, `Txn` First-Committer-Wins, `gc_versions`)
 - [x] Corruption & orphan `.tmp` hardening tests + `OsEnv` benchmarks (`axion bench`)
-- [ ] Linux `io_uring` backend prototype behind `Environment` (deferred to Linux target)
+- [x] Linux `io_uring` backend prototype behind `Environment` (`OsIoBackend::IoUring`, shared ring, async buffer-ownership enforcement in `SimEnv`)
 
 ## Phase 2 — Deterministic Replication
 - [x] Implement `SimNetwork` partition, delay, duplicate, and asymmetric fault modes in `axion-hal`
@@ -35,6 +35,9 @@
 - [x] Declarative `.axion` schema DSL and typed Rust database codegen (`axion-codegen` + `axion compile`)
 
 ## Phase 4 — Production Hardening & Scale
-- [ ] Feature-gated external Apache Arrow / DataFusion bridge crate (optional crates.io integration)
-- [ ] Horizontal sharding (Multi-Raft shard groups + distributed router)
-- [ ] Security & observability (TLS, RBAC, encryption at rest, structured metrics)
+- [x] Feature-gated external Apache Arrow / DataFusion bridge crate (`axion-arrow`; off-by-default `arrow` and `datafusion` features, kernel remains `std`-only)
+- [x] Horizontal sharding (`axion-sharding`: deterministic router, multi-Raft shard groups, fault-injection DST, durable cross-shard 2PC commit/abort)
+- [x] SCRAM-SHA-256 authentication and rustls TLS in `axion-pgwire` (opt-in `PgServerConfig`; legacy default remains compatible)
+- [ ] RBAC, XChaCha20-Poly1305 encryption at rest, structured metrics
+- [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
+- [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts

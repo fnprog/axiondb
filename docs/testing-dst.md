@@ -18,6 +18,7 @@ Real filesystems buffer writes in the OS page cache until `fsync` (`sync_all`) c
 - `torn_write_prob_pct`: On `SimEnv::crash()`, dirty files can either drop all uncommitted bytes (`staged = durable`) or persist a random torn prefix between `durable.len()` and `staged.len()`.
 - `corrupt_torn_tail_prob_pct`: When a torn write occurs, the last 1..=8 bytes of the torn tail may be mutated to simulate sector/tail corruption.
 - `SimEnv::corrupt_byte(path, offset)`: Explicitly flips a bit in both `durable` and `staged` to test mid-log CRC32C detection.
+- **Async buffer ownership**: `AsyncStorageFile` submissions track in-flight `BufferId`s across all files in a `SimEnv`. Reusing a buffer id before its completion is reaped returns `IoError::BufferInUse`, mirroring the io_uring rule that a buffer must not be touched while the kernel still owns it.
 
 ## Running & Reproducing DST Runs
 
@@ -60,3 +61,9 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - **Asymmetric network partitions** (`partition_link(from, to)`), e.g., `A -> B` dropped while `B -> A` succeeds.
 - **Gray / slow zombie nodes** (`set_node_delay(node, extra_ticks)`), starving heartbeats and stalling replication without cleanly crashing the process.
 - **Safety & linearizability invariants**: Every tick of `run_cluster_simulation` verifies Election Safety (at most one leader per term), Log Matching, State Machine Safety (committed prefix agreement across live nodes), and permanent Committed Durability.
+- **Corrupted WAL repair**: Deterministic tests corrupt a follower's or active leader's durable Raft WAL mid-log, restart the replica, and verify it refuses leadership/voting until the surviving majority resends the lost entries from the leader (or installs a snapshot) and converges to the same log and committed prefix.
+- **Liveness mode**: `run_cluster_liveness_simulation` permanently removes/isolates every node outside the minimal core quorum and requires the surviving core to keep committing proposals.
+- **Byte-for-byte storage check**: after replicated-KV chaos and heal, caught-up replicas' deterministic `storage_image_bytes()` snapshots are compared byte-for-byte.
+- **Time acceleration**: cluster reports expose simulated ticks, wall-clock microseconds, and measured time-acceleration ratio (`simulated ticks / wall ms`).
+- **Decoder fuzzing**: deterministic PRNG-generated and mutated byte streams are fed to WAL recovery, row/schema codecs, snapshot decode, LSM manifest/SST parsing, `.axcol` parsing, and Raft message decoding to catch panics/OOMs. Kani proofs are still pending where Kani is available.
+- **Multi-Raft sharding**: `axion-sharding` tests deterministic CRC32C routing and batch partitioning, simulated replica faults across independent shard groups with convergence/byte-identical replica images, and cross-shard 2PC commit, explicit abort, and prepare-timeout abort paths with staged writes remaining invisible until commit.

@@ -5,21 +5,23 @@ A modular, deterministically tested Rust database engine built from the simulato
 ## Core Principles
 
 - **Deterministic Simulation Testing (DST) first**: All disk, network, clock, and scheduling interactions flow through `axion-hal`. Kernel logic can be fuzzed across hundreds of thousands of simulated crashes, torn writes, I/O errors, and bit-flips with 100% seed reproducibility.
-- **Zero-dependency core kernel**: Pure Rust `std` across all Phase 0 workspace crates—no external async runtimes or hidden non-determinism inside the core state machine.
+- **Zero-dependency core kernel**: Pure Rust `std` across all core kernel crates—no external async runtimes or hidden non-determinism inside the core state machine. Security dependencies (`ring`, `rustls`, `base64`, `subtle`, `rustls-pemfile`) are confined to the edge `axion-pgwire` crate, and optional Arrow/DataFusion dependencies are confined to the off-by-default `axion-arrow` features.
 - **Minimal modular boundaries**: Core OLTP storage traits (`StorageEngine`) stay clean and decoupled from optional analytical/columnar extensions (`ColumnarExport`).
 
 ## Workspace Crates
 
 | Crate | Purpose |
 | --- | --- |
-| `axion-hal` | Hardware Abstraction Layer (`Environment`, `StorageFile`, `Scheduler`, `Network`), `SimEnv` fault-injecting simulator, `OsEnv` filesystem implementation, Castagnoli CRC32C, and Xoshiro256++ `DeterministicRng`. |
+| `axion-hal` | Hardware Abstraction Layer (`Environment`, `StorageFile`, `AsyncStorageFile`, `Scheduler`, `Network`), `SimEnv` fault-injecting simulator with async buffer-ownership checks, `OsEnv` filesystem + Linux `io_uring` prototype backend, Castagnoli CRC32C, and Xoshiro256++ `DeterministicRng`. |
 | `axion-wal` | Write-Ahead Log with 20-byte CRC32C-framed records, torn-tail truncation recovery, and the DST crash-recovery harness. |
-| `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
+| `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
-| `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together. |
+| `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
+| `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
-| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`). |
+| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
+| `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
 | `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`). |
 
@@ -35,6 +37,13 @@ Run the CLI simulator directly with a specific seed and operation count:
 
 ```powershell
 cargo run -p axion-cli -- sim --cycles 100000 --seed 42
+```
+
+Run the optional Arrow / DataFusion bridge tests (external crates only compile when enabled):
+
+```powershell
+cargo test -p axion-arrow --features arrow
+cargo test -p axion-arrow --features datafusion
 ```
 
 Reproduce a specific failure seed in the test suite:
