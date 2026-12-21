@@ -299,6 +299,129 @@ fn test_sql_ctes_single_chained_and_with_join() {
 }
 
 #[test]
+fn test_sql_window_functions_partition_rank_and_aggregates() {
+    let mut env = SimEnv::new(4246, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_window").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE emp (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL, salary INT NOT NULL);
+             INSERT INTO emp VALUES
+                (1, 'alice', 'eng', 100),
+                (2, 'bob', 'eng', 80),
+                (3, 'carol', 'sales', 70),
+                (4, 'dave', 'sales', 90),
+                (5, 'erin', 'eng', 100);",
+        )
+        .unwrap();
+
+    let result = engine
+        .execute_sql(
+            "SELECT name, dept,
+                    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, name ASC) AS rn,
+                    RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS rnk,
+                    SUM(salary) OVER (PARTITION BY dept) AS dept_total,
+                    MIN(salary) OVER (PARTITION BY dept) AS dept_min
+             FROM emp
+             ORDER BY dept ASC, salary DESC, name ASC;",
+        )
+        .unwrap();
+    match &result[0] {
+        QueryResult::Rows { columns, rows, .. } => {
+            assert_eq!(
+                columns.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+                vec!["name", "dept", "rn", "rnk", "dept_total", "dept_min"]
+            );
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![
+                        Value::Text("alice".into()),
+                        Value::Text("eng".into()),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(280),
+                        Value::Int(80)
+                    ],
+                    vec![
+                        Value::Text("erin".into()),
+                        Value::Text("eng".into()),
+                        Value::Int(2),
+                        Value::Int(1),
+                        Value::Int(280),
+                        Value::Int(80)
+                    ],
+                    vec![
+                        Value::Text("bob".into()),
+                        Value::Text("eng".into()),
+                        Value::Int(3),
+                        Value::Int(3),
+                        Value::Int(280),
+                        Value::Int(80)
+                    ],
+                    vec![
+                        Value::Text("dave".into()),
+                        Value::Text("sales".into()),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(160),
+                        Value::Int(70)
+                    ],
+                    vec![
+                        Value::Text("carol".into()),
+                        Value::Text("sales".into()),
+                        Value::Int(2),
+                        Value::Int(2),
+                        Value::Int(160),
+                        Value::Int(70)
+                    ],
+                ]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let running = engine
+        .execute_sql(
+            "SELECT name,
+                    SUM(salary) OVER (PARTITION BY dept ORDER BY salary DESC) AS running,
+                    COUNT(*) OVER () AS total_rows,
+                    AVG(salary) OVER (PARTITION BY dept) AS avg_salary
+             FROM emp
+             WHERE dept = 'eng'
+             ORDER BY name ASC;",
+        )
+        .unwrap();
+    match &running[0] {
+        QueryResult::Rows { rows, .. } => {
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![
+                        Value::Text("alice".into()),
+                        Value::Int(200),
+                        Value::Int(3),
+                        Value::Float(280.0 / 3.0)
+                    ],
+                    vec![
+                        Value::Text("bob".into()),
+                        Value::Int(280),
+                        Value::Int(3),
+                        Value::Float(280.0 / 3.0)
+                    ],
+                    vec![
+                        Value::Text("erin".into()),
+                        Value::Int(200),
+                        Value::Int(3),
+                        Value::Float(280.0 / 3.0)
+                    ],
+                ]
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
 fn test_catalog_format_version_and_fingerprint() {
     let mut env = SimEnv::new(4242, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();

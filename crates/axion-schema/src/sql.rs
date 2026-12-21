@@ -207,6 +207,13 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
+fn is_window_function_name(name: &str) -> bool {
+    matches!(
+        name,
+        "row_number" | "rank" | "count" | "sum" | "min" | "max" | "avg"
+    )
+}
+
 fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
@@ -275,9 +282,67 @@ enum Predicate {
 }
 
 #[derive(Debug, Clone)]
+enum WindowFunc {
+    RowNumber,
+    Rank,
+    CountStar,
+    Count(String),
+    Sum(String),
+    Min(String),
+    Max(String),
+    Avg(String),
+}
+
+impl WindowFunc {
+    fn name(&self) -> &'static str {
+        match self {
+            WindowFunc::RowNumber => "row_number",
+            WindowFunc::Rank => "rank",
+            WindowFunc::CountStar | WindowFunc::Count(_) => "count",
+            WindowFunc::Sum(_) => "sum",
+            WindowFunc::Min(_) => "min",
+            WindowFunc::Max(_) => "max",
+            WindowFunc::Avg(_) => "avg",
+        }
+    }
+
+    fn arg(&self) -> Option<&str> {
+        match self {
+            WindowFunc::Count(arg)
+            | WindowFunc::Sum(arg)
+            | WindowFunc::Min(arg)
+            | WindowFunc::Max(arg)
+            | WindowFunc::Avg(arg) => Some(arg.as_str()),
+            _ => None,
+        }
+    }
+
+}
+
+#[derive(Debug, Clone)]
+struct WindowExpr {
+    func: WindowFunc,
+    partition_by: Vec<String>,
+    order_by: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone)]
+enum SelectItem {
+    Column {
+        name: String,
+        alias: Option<String>,
+    },
+    Window {
+        expr: WindowExpr,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum Projection {
     All,
     Columns(Vec<String>),
+    Items(Vec<SelectItem>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,7 +384,7 @@ enum Stmt {
         alias: Option<String>,
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
-        order_by: Option<(String, bool)>, // (col, asc)
+        order_by: Vec<(String, bool)>, // (col, asc)
         limit: Option<usize>,
     },
     Update {
@@ -660,6 +725,98 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_select_item(&mut self) -> Result<SelectItem, SchemaError> {
+        let name = self.expect_ident()?;
+        if matches!(self.peek(), Some(Token::LParen)) && is_window_function_name(&name) {
+            let func = match name.as_str() {
+                "row_number" => {
+                    self.expect(&Token::LParen)?;
+                    self.expect(&Token::RParen)?;
+                    WindowFunc::RowNumber
+                }
+                "rank" => {
+                    self.expect(&Token::LParen)?;
+                    self.expect(&Token::RParen)?;
+                    WindowFunc::Rank
+                }
+                "count" => {
+                    self.expect(&Token::LParen)?;
+                    let func = if self.eat(&Token::Star) {
+                        WindowFunc::CountStar
+                    } else {
+                        WindowFunc::Count(self.expect_ident()?)
+                    };
+                    self.expect(&Token::RParen)?;
+                    func
+                }
+                "sum" | "min" | "max" | "avg" => {
+                    self.expect(&Token::LParen)?;
+                    let arg = self.expect_ident()?;
+                    self.expect(&Token::RParen)?;
+                    match name.as_str() {
+                        "sum" => WindowFunc::Sum(arg),
+                        "min" => WindowFunc::Min(arg),
+                        "max" => WindowFunc::Max(arg),
+                        _ => WindowFunc::Avg(arg),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            self.expect_kw("over")?;
+            self.expect(&Token::LParen)?;
+            let mut partition_by = Vec::new();
+            let mut order_by = Vec::new();
+            if self.eat_ident("partition") {
+                self.expect_kw("by")?;
+                loop {
+                    partition_by.push(self.expect_ident()?);
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if self.eat_ident("order") {
+                self.expect_kw("by")?;
+                loop {
+                    let col = self.expect_ident()?;
+                    let asc = if self.eat_ident("desc") {
+                        false
+                    } else {
+                        let _ = self.eat_ident("asc");
+                        true
+                    };
+                    order_by.push((col, asc));
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            let alias = if self.eat_ident("as") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Ok(SelectItem::Window {
+                expr: WindowExpr {
+                    func,
+                    partition_by,
+                    order_by,
+                },
+                alias,
+            })
+        } else {
+            let alias = if self.eat_ident("as") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Ok(SelectItem::Column { name, alias })
+        }
+    }
+
     fn parse_table_ref(&mut self) -> Result<(String, Option<String>), SchemaError> {
         let table = self.expect_ident()?;
         let alias = if self.eat_ident("as") {
@@ -728,15 +885,35 @@ impl<'a> Parser<'a> {
         let projection = if self.eat(&Token::Star) {
             Projection::All
         } else {
-            let mut cols = Vec::new();
+            let mut items = Vec::new();
+            let mut need_items = false;
             loop {
-                cols.push(self.expect_ident()?);
+                let item = self.parse_select_item()?;
+                match &item {
+                    SelectItem::Column { alias, .. } if alias.is_some() => need_items = true,
+                    SelectItem::Window { .. } => need_items = true,
+                    _ => {}
+                }
+                items.push(item);
                 if self.eat(&Token::Comma) {
                     continue;
                 }
                 break;
             }
-            Projection::Columns(cols)
+            if need_items {
+                Projection::Items(items)
+            } else {
+                let mut cols = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        SelectItem::Column { name, alias: None } => cols.push(name),
+                        other => return Err(SchemaError::ParseError(format!(
+                            "unexpected projection item: {other:?}"
+                        ))),
+                    }
+                }
+                Projection::Columns(cols)
+            }
         };
 
         self.expect_kw("from")?;
@@ -789,19 +966,24 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        let order_by = if self.eat_ident("order") {
+        let mut order_by = Vec::new();
+        if self.eat_ident("order") {
             self.expect_kw("by")?;
-            let col = self.expect_ident()?;
-            let asc = if self.eat_ident("desc") {
-                false
-            } else {
-                let _ = self.eat_ident("asc");
-                true
-            };
-            Some((col, asc))
-        } else {
-            None
-        };
+            loop {
+                let col = self.expect_ident()?;
+                let asc = if self.eat_ident("desc") {
+                    false
+                } else {
+                    let _ = self.eat_ident("asc");
+                    true
+                };
+                order_by.push((col, asc));
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+        }
 
         let limit = if self.eat_ident("limit") {
             match self.next() {
@@ -1334,7 +1516,7 @@ impl<E: Environment> TableEngine<E> {
                     alias.as_deref(),
                     joins,
                     predicates,
-                    order_by.as_ref(),
+                    order_by.as_slice(),
                     *limit,
                     ctes,
                 )?;
@@ -1358,6 +1540,172 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    fn evaluate_windows(
+        &self,
+        columns: &[JoinedColumn],
+        rows: &[Vec<Value>],
+        items: &[SelectItem],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let mut outputs: Vec<Vec<Value>> = vec![vec![Value::Null; rows.len()]; items.len()];
+        for (item_idx, item) in items.iter().enumerate() {
+            let SelectItem::Window { expr: window, .. } = item else {
+                continue;
+            };
+            let mut partition_indices = Vec::with_capacity(window.partition_by.len());
+            for col in &window.partition_by {
+                partition_indices.push(resolve_joined_column(columns, col)?);
+            }
+            let mut order_indices = Vec::with_capacity(window.order_by.len());
+            for (col, asc) in &window.order_by {
+                order_indices.push((resolve_joined_column(columns, col)?, *asc));
+            }
+            let arg_idx = match window.func.arg() {
+                Some(arg) => Some(resolve_joined_column(columns, arg)?),
+                None => None,
+            };
+            let mut partitions: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
+            for (row_idx, row) in rows.iter().enumerate() {
+                let key: Vec<Value> = partition_indices
+                    .iter()
+                    .map(|&idx| row[idx].clone())
+                    .collect();
+                partitions.entry(key).or_default().push(row_idx);
+            }
+            for mut members in partitions.into_values() {
+                if !order_indices.is_empty() {
+                    members.sort_by(|&a, &b| {
+                        for &(idx, asc) in &order_indices {
+                            let ord = cmp_value(&rows[a][idx], &rows[b][idx]);
+                            if ord != Ordering::Equal {
+                                return if asc { ord } else { ord.reverse() };
+                            }
+                        }
+                        a.cmp(&b)
+                    });
+                }
+                if matches!(window.func, WindowFunc::RowNumber) {
+                    for (pos, &row_idx) in members.iter().enumerate() {
+                        outputs[item_idx][row_idx] = Value::Int(pos as i64 + 1);
+                    }
+                    continue;
+                }
+                if matches!(window.func, WindowFunc::Rank) {
+                    let mut rank = 1i64;
+                    for (pos, &row_idx) in members.iter().enumerate() {
+                        if pos > 0 {
+                            let prev = members[pos - 1];
+                            let same = order_indices.iter().all(|&(idx, _)| {
+                                cmp_value(&rows[prev][idx], &rows[row_idx][idx])
+                                    == Ordering::Equal
+                            });
+                            if !same {
+                                rank = pos as i64 + 1;
+                            }
+                        }
+                        outputs[item_idx][row_idx] = Value::Int(rank);
+                    }
+                    continue;
+                }
+                // Aggregate window functions over partition (running frame including peers
+                // when an ORDER BY is present; whole partition otherwise).
+                for (pos, &row_idx) in members.iter().enumerate() {
+                    let end = if order_indices.is_empty() {
+                        members.len()
+                    } else {
+                        let mut end = pos + 1;
+                        while end < members.len() {
+                            let same = order_indices.iter().all(|&(idx, _)| {
+                                cmp_value(
+                                    &rows[members[pos]][idx],
+                                    &rows[members[end]][idx],
+                                ) == Ordering::Equal
+                            });
+                            if same {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        end
+                    };
+                    let frame: Vec<&Value> = members[..end]
+                        .iter()
+                        .filter_map(|&r| arg_idx.map(|idx| &rows[r][idx]))
+                        .collect();
+                    let value = match &window.func {
+                        WindowFunc::CountStar => Value::Int(end as i64),
+                        WindowFunc::Count(_) => Value::Int(
+                            frame.iter().filter(|v| !v.is_null()).count() as i64,
+                        ),
+                        WindowFunc::Sum(_) => {
+                            let non_null: Vec<&Value> =
+                                frame.into_iter().filter(|v| !v.is_null()).collect();
+                            if non_null.is_empty() {
+                                Value::Null
+                            } else if non_null.iter().all(|v| matches!(v, Value::Int(_))) {
+                                let sum: i64 = non_null
+                                    .iter()
+                                    .map(|v| match v {
+                                        Value::Int(x) => *x,
+                                        _ => 0,
+                                    })
+                                    .sum();
+                                Value::Int(sum)
+                            } else {
+                                let sum: f64 = non_null
+                                    .iter()
+                                    .map(|v| match v {
+                                        Value::Int(x) => *x as f64,
+                                        Value::Float(x) => *x,
+                                        _ => 0.0,
+                                    })
+                                    .sum();
+                                Value::Float(sum)
+                            }
+                        }
+                        WindowFunc::Min(_) | WindowFunc::Max(_) => {
+                            let non_null: Vec<&Value> =
+                                frame.into_iter().filter(|v| !v.is_null()).collect();
+                            if non_null.is_empty() {
+                                Value::Null
+                            } else {
+                                let want_min = matches!(window.func, WindowFunc::Min(_));
+                                let mut best = non_null[0].clone();
+                                for v in non_null.into_iter().skip(1) {
+                                    let ord = cmp_value(v, &best);
+                                    if (want_min && ord == Ordering::Less)
+                                        || (!want_min && ord == Ordering::Greater)
+                                    {
+                                        best = v.clone();
+                                    }
+                                }
+                                best
+                            }
+                        }
+                        WindowFunc::Avg(_) => {
+                            let vals: Vec<f64> = frame
+                                .into_iter()
+                                .filter_map(|v| match v {
+                                    Value::Int(x) => Some(*x as f64),
+                                    Value::Float(x) => Some(*x),
+                                    _ => None,
+                                })
+                                .collect();
+                            if vals.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::Float(vals.iter().sum::<f64>() / vals.len() as f64)
+                            }
+                        }
+                        WindowFunc::RowNumber | WindowFunc::Rank => unreachable!(),
+                    };
+                    outputs[item_idx][row_idx] = value;
+                }
+            }
+        }
+        Ok(outputs)
+    }
+
     fn exec_select_joined(
         &self,
         projection: Projection,
@@ -1365,7 +1713,7 @@ impl<E: Environment> TableEngine<E> {
         alias: Option<&str>,
         joins: &[JoinClause],
         predicates: &[Predicate],
-        order_by: Option<&(String, bool)>,
+        order_by: &[(String, bool)],
         limit: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
     ) -> Result<QueryResult, SchemaError> {
@@ -1446,17 +1794,100 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
-        if let Some((order_col, asc)) = order_by {
-            let col_idx = resolve_joined_column(&columns, order_col)?;
+        if !order_by.is_empty() {
+            let mut order_spec = Vec::with_capacity(order_by.len());
+            for (order_col, asc) in order_by {
+                order_spec.push((resolve_joined_column(&columns, order_col)?, *asc));
+            }
             matched.sort_by(|a, b| {
-                let ord = cmp_value(&a[col_idx], &b[col_idx]);
-                if *asc {
-                    ord
-                } else {
-                    ord.reverse()
+                for &(col_idx, asc) in &order_spec {
+                    let ord = cmp_value(&a[col_idx], &b[col_idx]);
+                    if ord != Ordering::Equal {
+                        return if asc { ord } else { ord.reverse() };
+                    }
                 }
+                Ordering::Equal
             });
         }
+        if let Projection::Items(items) = projection {
+            let window_values = self.evaluate_windows(&columns, &matched, &items)?;
+            let mut order_indices: Vec<usize> = (0..matched.len()).collect();
+            if !order_by.is_empty() {
+                let mut order_spec = Vec::with_capacity(order_by.len());
+                for (order_col, asc) in order_by {
+                    order_spec.push((resolve_joined_column(&columns, order_col)?, *asc));
+                }
+                order_indices.sort_by(|&a, &b| {
+                    for &(col_idx, asc) in &order_spec {
+                        let ord = cmp_value(&matched[a][col_idx], &matched[b][col_idx]);
+                        if ord != Ordering::Equal {
+                            return if asc { ord } else { ord.reverse() };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            if let Some(lim) = limit {
+                order_indices.truncate(lim);
+            }
+            let mut out_columns = Vec::with_capacity(items.len());
+            for item in &items {
+                match item {
+                    SelectItem::Column { name, alias } => {
+                        let idx = resolve_joined_column(&columns, name)?;
+                        let out_name = alias
+                            .clone()
+                            .unwrap_or_else(|| columns[idx].name.clone());
+                        out_columns.push((out_name, columns[idx].col_type));
+                    }
+                    SelectItem::Window { expr: window, alias } => {
+                        let col_type = match &window.func {
+                            WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {
+                                ColumnType::Int
+                            }
+                            WindowFunc::Count(_) => ColumnType::Int,
+                            WindowFunc::Avg(_) => ColumnType::Float,
+                            WindowFunc::Sum(arg)
+                            | WindowFunc::Min(arg)
+                            | WindowFunc::Max(arg) => {
+                                let idx = resolve_joined_column(&columns, arg)?;
+                                columns[idx].col_type
+                            }
+                        };
+                        let out_name = alias
+                            .clone()
+                            .unwrap_or_else(|| window.func.name().to_string());
+                        out_columns.push((out_name, col_type));
+                    }
+                }
+            }
+            let mut projected_rows = Vec::with_capacity(order_indices.len());
+            for row_idx in order_indices {
+                let mut out_row = Vec::with_capacity(items.len());
+                for (item_idx, item) in items.iter().enumerate() {
+                    match item {
+                        SelectItem::Column { name, .. } => {
+                            let idx = resolve_joined_column(&columns, name)?;
+                            out_row.push(matched[row_idx][idx].clone());
+                        }
+                        SelectItem::Window { .. } => {
+                            out_row.push(window_values[item_idx][row_idx].clone());
+                        }
+                    }
+                }
+                projected_rows.push(out_row);
+            }
+            return Ok(QueryResult::Rows {
+                columns: out_columns,
+                rows: projected_rows,
+                plan: if joins.is_empty() {
+                    ScanPlan::FullTableScan
+                } else {
+                    ScanPlan::JoinScan
+                },
+            });
+        }
+
         if let Some(lim) = limit {
             matched.truncate(lim);
         }
@@ -1480,6 +1911,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                     (idxs, cols)
                 }
+                Projection::Items(_) => unreachable!("window projection handled above"),
             };
         let projected_rows = matched
             .into_iter()
@@ -1572,7 +2004,8 @@ impl<E: Environment> TableEngine<E> {
                 limit,
             } => {
                 let has_subquery = predicates.iter().any(predicate_has_subquery);
-                if !joins.is_empty() || alias.is_some() || has_subquery {
+                let has_window = matches!(projection, Projection::Items(_));
+                if !joins.is_empty() || alias.is_some() || has_subquery || has_window {
                     let ctes = BTreeMap::new();
                     return self.exec_select_joined(
                         projection,
@@ -1580,7 +2013,7 @@ impl<E: Environment> TableEngine<E> {
                         alias.as_deref(),
                         &joins,
                         &predicates,
-                        order_by.as_ref(),
+                        order_by.as_slice(),
                         limit,
                         &ctes,
                     );
@@ -1594,17 +2027,22 @@ impl<E: Environment> TableEngine<E> {
                     .filter(|r| row_matches(r, &bound))
                     .collect();
 
-                if let Some((order_col, asc)) = order_by {
-                    let col_idx = schema
-                        .column_index(&order_col)
-                        .ok_or_else(|| SchemaError::ColumnNotFound(order_col))?;
+                if !order_by.is_empty() {
+                    let mut order_spec = Vec::with_capacity(order_by.len());
+                    for (order_col, asc) in &order_by {
+                        let col_idx = schema
+                            .column_index(order_col)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?;
+                        order_spec.push((col_idx, *asc));
+                    }
                     matched.sort_by(|a, b| {
-                        let ord = cmp_value(&a[col_idx], &b[col_idx]);
-                        if asc {
-                            ord
-                        } else {
-                            ord.reverse()
+                        for &(col_idx, asc) in &order_spec {
+                            let ord = cmp_value(&a[col_idx], &b[col_idx]);
+                            if ord != Ordering::Equal {
+                                return if asc { ord } else { ord.reverse() };
+                            }
                         }
+                        Ordering::Equal
                     });
                 }
 
@@ -1634,6 +2072,9 @@ impl<E: Environment> TableEngine<E> {
                                 cols.push((c.name.clone(), c.col_type));
                             }
                             (idxs, cols)
+                        }
+                        Projection::Items(_) => {
+                            unreachable!("window projections route through general SELECT path")
                         }
                     };
 
@@ -1723,7 +2164,7 @@ impl<E: Environment> TableEngine<E> {
                         alias.as_deref(),
                         &joins,
                         &predicates,
-                        order_by.as_ref(),
+                        order_by.as_slice(),
                         limit,
                         &cte_map,
                     ),
