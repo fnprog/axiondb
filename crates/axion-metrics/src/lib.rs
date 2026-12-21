@@ -4,6 +4,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
+use axion_hal::{Environment, IoError, IoResult, StorageFile};
+
+pub mod http;
+pub use http::{spawn_metrics_http_server, MetricsHttpServer};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetricKind {
     Counter,
@@ -132,6 +137,187 @@ impl Metrics {
         }
         out.push_str("]}");
         out
+    }
+
+    /// Prometheus text exposition format (deterministic sorted order).
+    pub fn to_prometheus(&self) -> String {
+        let mut out = String::new();
+        for sample in self.snapshot() {
+            let _ = write!(out, "{}{{", sample.name);
+            for (idx, (key, value)) in sample.labels.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{}=\"{}\"",
+                    key,
+                    value
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                );
+            }
+            let _ = writeln!(
+                out,
+                "}} {}",
+                sample.value
+            );
+        }
+        out
+    }
+
+    /// Persists a JSON snapshot atomically through the HAL `Environment`.
+    pub fn persist_json<E: Environment>(&self, env: &mut E, path: &str) -> IoResult<()> {
+        let bytes = self.to_json();
+        let tmp = format!("{path}.tmp");
+        {
+            let mut file = env.open_file(&tmp)?;
+            file.set_len(0)?;
+            file.write_all_at(0, bytes.as_bytes())?;
+            file.sync_all()?;
+        }
+        env.rename_file(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Loads a persisted JSON snapshot's counters/gauges back into this registry.
+    pub fn load_json<E: Environment>(&self, env: &mut E, path: &str) -> IoResult<usize> {
+        let file = env.open_file(path)?;
+        let len = file.len()?;
+        let len_usize = usize::try_from(len)
+            .map_err(|_| IoError::InvalidInput("metrics snapshot too large".to_string()))?;
+        let mut bytes = vec![0u8; len_usize];
+        if len_usize > 0 {
+            file.read_exact_at(0, &mut bytes)?;
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| IoError::InvalidInput("metrics snapshot is not UTF-8".to_string()))?;
+        self.load_json_str(text)
+    }
+
+    fn load_json_str(&self, text: &str) -> IoResult<usize> {
+        // Minimal parser for our own canonical JSON structure.
+        let mut pos = 0usize;
+        let bytes = text.as_bytes();
+        fn skip_ws(bytes: &[u8], pos: &mut usize) {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+        }
+        fn parse_string(bytes: &[u8], pos: &mut usize) -> IoResult<String> {
+            if bytes.get(*pos) != Some(&b'"') {
+                return Err(IoError::InvalidInput("expected JSON string".to_string()));
+            }
+            *pos += 1;
+            let mut out = String::new();
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                *pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let esc = *bytes
+                            .get(*pos)
+                            .ok_or_else(|| IoError::InvalidInput("truncated escape".to_string()))?;
+                        *pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            other => {
+                                return Err(IoError::InvalidInput(format!(
+                                    "unsupported JSON escape \\{}",
+                                    other as char
+                                )))
+                            }
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+            }
+            Err(IoError::InvalidInput("unterminated JSON string".to_string()))
+        }
+        fn parse_u64(bytes: &[u8], pos: &mut usize) -> IoResult<u64> {
+            let start = *pos;
+            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            if start == *pos {
+                return Err(IoError::InvalidInput("expected JSON number".to_string()));
+            }
+            std::str::from_utf8(&bytes[start..*pos])
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| IoError::InvalidInput("invalid JSON number".to_string()))
+        }
+        fn expect_lit(bytes: &[u8], pos: &mut usize, lit: &[u8]) -> IoResult<()> {
+            if bytes.get(*pos..*pos + lit.len()) == Some(lit) {
+                *pos += lit.len();
+                Ok(())
+            } else {
+                Err(IoError::InvalidInput("unexpected JSON token".to_string()))
+            }
+        }
+
+        skip_ws(bytes, &mut pos);
+        expect_lit(bytes, &mut pos, b"{\"metrics\":[")?;
+        skip_ws(bytes, &mut pos);
+        let mut loaded = 0usize;
+        if bytes.get(pos) != Some(&b']') {
+            loop {
+                skip_ws(bytes, &mut pos);
+                expect_lit(bytes, &mut pos, b"{\"name\":")?;
+                let name = parse_string(bytes, &mut pos)?;
+                expect_lit(bytes, &mut pos, b",\"kind\":")?;
+                let kind = parse_string(bytes, &mut pos)?;
+                expect_lit(bytes, &mut pos, b",\"labels\":{")?;
+                let mut labels: Vec<(String, String)> = Vec::new();
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) != Some(&b'}') {
+                    loop {
+                        skip_ws(bytes, &mut pos);
+                        let key = parse_string(bytes, &mut pos)?;
+                        expect_lit(bytes, &mut pos, b":")?;
+                        let value = parse_string(bytes, &mut pos)?;
+                        labels.push((key, value));
+                        skip_ws(bytes, &mut pos);
+                        if bytes.get(pos) == Some(&b',') {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                expect_lit(bytes, &mut pos, b"},\"value\":")?;
+                let value = parse_u64(bytes, &mut pos)?;
+                expect_lit(bytes, &mut pos, b"}")?;
+                let label_refs: Vec<(&str, &str)> = labels
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                match kind.as_str() {
+                    "counter" => self.inc(&name, &label_refs, value),
+                    "gauge" => self.set(&name, &label_refs, value),
+                    other => {
+                        return Err(IoError::InvalidInput(format!(
+                            "unknown metric kind {other}"
+                        )))
+                    }
+                }
+                loaded += 1;
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b',') {
+                    pos += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        expect_lit(bytes, &mut pos, b"]}")?;
+        Ok(loaded)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<MetricKey, MetricValue>> {

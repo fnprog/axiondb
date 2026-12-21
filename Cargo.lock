@@ -390,6 +390,9 @@ version = "0.1.0"
 [[package]]
 name = "axion-metrics"
 version = "0.1.0"
+dependencies = [
+ "axion-hal",
+]
 
 [[package]]
 name = "axion-pgwire"

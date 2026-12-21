@@ -40,7 +40,7 @@
 - [x] SCRAM-SHA-256 authentication and rustls TLS in `axion-pgwire` (opt-in `PgServerConfig`; legacy default remains compatible)
 - [x] RBAC roles in `axion-pgwire` (`ReadOnly`, `ReadWrite`, `Admin` with SQLSTATE `42501` enforcement)
 - [x] XChaCha20-Poly1305 encryption at rest (`axion-crypto`: files/snapshots + transparent `EncryptedEnv` block encryption for WAL/SST/storage files, deterministic Environment nonces, tamper/wrong-key tests)
-- [x] Structured metrics (`axion-metrics` deterministic labeled counters/gauges + sorted JSON; PGWire/group-committer instrumentation via `PgServer::metrics()`)
+- [x] Structured metrics (`axion-metrics` deterministic labeled counters/gauges + sorted JSON; PGWire/group-committer instrumentation via `PgServer::metrics()`; Prometheus exposition, JSON snapshot persistence, and HTTP exporter)
 - [x] Multi-level LSM SSTables with tombstone shadowing, ordered manifest, threshold-triggered streaming k-way compaction, and automatic memtable flushing via owned `TableEngine` (`axion serve` default)
 - [x] Cold snapshot-backed `RowStore` MVCC/PITR reads (spilled snapshot file index, version overlay, active-snapshot hydration fallback)
 - [x] Linux `O_DIRECT` backend (`OsIoBackend::IoUringDirect` with aligned bounce I/O and buffered fallback)

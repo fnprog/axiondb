@@ -5,3 +5,4 @@ edition = "2021"
 description = "Deterministic std-only structured metrics registry with JSON rendering"
 
 [dependencies]
+axion-hal = { path = "../axion-hal" }
