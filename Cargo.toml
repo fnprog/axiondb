@@ -22,5 +22,8 @@ members = [
     "crates/axion-codegen",
     "crates/axion-cli",
     "examples/todo-app",
+    "examples/expense-ledger",
+    "examples/helpdesk-pgwire",
+    "examples/field-service-sync",
 ]
 exclude = ["inspo"]

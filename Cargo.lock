@@ -1379,10 +1379,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "expense-ledger"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "field-service-sync"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+ "axion-sync",
+ "axion-sync-e2ee",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1603,6 +1621,15 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+]
+
+[[package]]
+name = "helpdesk-pgwire"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-pgwire",
+ "axion-schema",
 ]
 
 [[package]]
