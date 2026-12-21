@@ -11,7 +11,7 @@ use crate::codec::{
     non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
     unique_index_key,
 };
-use crate::types::{ColumnDef, IndexDef, SchemaError, TableSchema, Value};
+use crate::types::{ColumnDef, IndexDef, RowFilter, SchemaError, TableSchema, Value};
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
 const CATALOG_FORMAT_VERSION: u32 = 1;
@@ -260,11 +260,20 @@ impl<E: Environment> TableEngine<E> {
         &mut self,
         sqls: &[&str],
     ) -> Result<Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, SchemaError> {
+        let requests: Vec<(&str, &[RowFilter])> = sqls.iter().map(|sql| (*sql, &[][..])).collect();
+        self.execute_sql_group_with_row_filters(&requests)
+    }
+
+    /// Group variant where each statement carries its own row-level security filters.
+    pub fn execute_sql_group_with_row_filters(
+        &mut self,
+        requests: &[(&str, &[RowFilter])],
+    ) -> Result<Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, SchemaError> {
         let previous = self.defer_flush;
         self.defer_flush = true;
-        let mut results = Vec::with_capacity(sqls.len());
-        for sql in sqls {
-            results.push(self.execute_sql(sql));
+        let mut results = Vec::with_capacity(requests.len());
+        for (sql, filters) in requests {
+            results.push(self.execute_sql_with_row_filters(sql, filters));
         }
         self.defer_flush = previous;
         if previous {

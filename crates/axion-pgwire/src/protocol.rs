@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use axion_hal::{Environment, IoError};
 use axion_metrics::Metrics;
-use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine};
+use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
 
 use crate::auth::{
     check_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
@@ -132,6 +132,7 @@ fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()
 
 struct CommitJob {
     sql: String,
+    filters: Vec<RowFilter>,
     reply: mpsc::SyncSender<Result<Vec<QueryResult>, SchemaError>>,
 }
 
@@ -197,7 +198,11 @@ impl GroupCommitter {
         }
     }
 
-    pub(crate) fn execute(&self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
+    pub(crate) fn execute(
+        &self,
+        sql: &str,
+        filters: &[RowFilter],
+    ) -> Result<Vec<QueryResult>, SchemaError> {
         self.metrics.inc("pgwire_queries_total", &[], 1);
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -214,6 +219,7 @@ impl GroupCommitter {
             }
             queue.jobs.push_back(CommitJob {
                 sql: sql.to_string(),
+                filters: filters.to_vec(),
                 reply: tx,
             });
             self.control.shared.cv.notify_one();
@@ -254,9 +260,12 @@ fn committer_loop<E>(
         metrics.inc("group_commit_batches_total", &[], 1);
         metrics.inc("group_commit_jobs_total", &[], jobs.len() as u64);
 
-        let sqls: Vec<&str> = jobs.iter().map(|job| job.sql.as_str()).collect();
+        let requests: Vec<(&str, &[RowFilter])> = jobs
+            .iter()
+            .map(|job| (job.sql.as_str(), job.filters.as_slice()))
+            .collect();
         let outcome = match engine.lock() {
-            Ok(mut guard) => guard.execute_sql_group(&sqls),
+            Ok(mut guard) => guard.execute_sql_group_with_row_filters(&requests),
             Err(_) => Err(SchemaError::Io(IoError::Other(
                 "TableEngine mutex poisoned".to_string(),
             ))),
@@ -297,11 +306,11 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     engine: &Arc<Mutex<TableEngine<E>>>,
     config: &PgServerConfig,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, |sql| {
+    serve_stream_config_with(stream, config, |sql, filters| {
         let mut guard = engine.lock().map_err(|_| {
             SchemaError::Io(IoError::Other("TableEngine mutex poisoned".to_string()))
         })?;
-        guard.execute_sql(sql)
+        guard.execute_sql_with_row_filters(sql, filters)
     })
 }
 
@@ -310,7 +319,7 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
     committer: &GroupCommitter,
     config: &PgServerConfig,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, |sql| committer.execute(sql))
+    serve_stream_config_with(stream, config, |sql, filters| committer.execute(sql, filters))
 }
 
 enum StartupPacket {
@@ -479,7 +488,7 @@ fn serve_stream_config_with<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str) -> Result<Vec<QueryResult>, SchemaError>,
+    F: FnMut(&str, &[RowFilter]) -> Result<Vec<QueryResult>, SchemaError>,
 {
     loop {
         match read_startup_packet(&mut stream)? {
@@ -863,7 +872,7 @@ fn serve_after_startup<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str) -> Result<Vec<QueryResult>, SchemaError>,
+    F: FnMut(&str, &[RowFilter]) -> Result<Vec<QueryResult>, SchemaError>,
 {
     let params_bytes = loop {
         if let Some(params) = first_startup.take() {
@@ -902,6 +911,11 @@ where
         send_auth_ok(&mut stream)?;
         PgRole::Admin
     };
+    let row_filters = config
+        .row_policies
+        .get(&user)
+        .cloned()
+        .unwrap_or_default();
     send_param_status(&mut stream, "server_version", "16.0 (AxionDB)")?;
     send_param_status(&mut stream, "client_encoding", "UTF8")?;
     send_param_status(&mut stream, "standard_conforming_strings", "on")?;
@@ -942,7 +956,7 @@ where
                     continue;
                 }
 
-                match execute_sql(&sql) {
+                match execute_sql(&sql, &row_filters) {
                     Ok(results) => {
                         if results.is_empty() {
                             send_empty_query(&mut stream)?;
@@ -1151,7 +1165,7 @@ where
                         if is_row_returning_sql(&stmt.sql) {
                             let dummy = vec!["NULL".to_string(); stmt.param_oids.len()];
                             match substitute_parameters(&stmt.sql, &dummy)
-                                .and_then(|sql| execute_sql(&sql).map_err(|e| e.to_string()))
+                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
                             {
                                 Ok(results) => {
                                     if let Some(QueryResult::Rows { columns, .. }) = results.first() {
@@ -1177,7 +1191,7 @@ where
                         };
                         if is_row_returning_sql(&portal.sql) {
                             match substitute_parameters(&portal.sql, &portal.literals)
-                                .and_then(|sql| execute_sql(&sql).map_err(|e| e.to_string()))
+                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
                             {
                                 Ok(results) => {
                                     if let Some(QueryResult::Rows { columns, .. }) = results.first() {
@@ -1243,7 +1257,7 @@ where
                                 in_extended_error = true;
                                 continue;
                             }
-                            match execute_sql(&sql) {
+                            match execute_sql(&sql, &row_filters) {
                                 Ok(results) => portal.result = Some(results),
                                 Err(err) => {
                                     send_error_response(

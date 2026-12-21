@@ -5,6 +5,14 @@ use std::fmt;
 
 use axion_hal::IoError;
 
+/// Equality row filter enforced on every statement touching `table`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowFilter {
+    pub table: String,
+    pub column: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
     Int,
@@ -366,6 +374,7 @@ pub enum SchemaError {
     NotNullViolation { column: String },
     PrimaryKeyViolation { table: String },
     UniqueViolation { table: String, index: String },
+    PermissionDenied(String),
     ParseError(String),
     CorruptCatalog(String),
     Io(IoError),
@@ -383,6 +392,7 @@ impl SchemaError {
             SchemaError::PrimaryKeyViolation { .. } | SchemaError::UniqueViolation { .. } => {
                 "23505"
             }
+            SchemaError::PermissionDenied(_) => "42501",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
     }
@@ -414,6 +424,7 @@ impl fmt::Display for SchemaError {
                     "duplicate key value violates unique constraint \"{index}\" on \"{table}\""
                 )
             }
+            SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             SchemaError::ParseError(msg) => write!(f, "syntax error: {msg}"),
             SchemaError::CorruptCatalog(msg) => write!(f, "corrupt catalog/row: {msg}"),
             SchemaError::Io(err) => write!(f, "storage error: {err}"),

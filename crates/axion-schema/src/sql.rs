@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
-use crate::types::{cmp_value, ColumnDef, ColumnType, SchemaError, TableSchema, Value};
+use crate::types::{
+    cmp_value, ColumnDef, ColumnType, RowFilter, SchemaError, TableSchema, Value,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanPlan {
@@ -1246,6 +1248,38 @@ fn op_matches(op: &CmpOp, ord: Ordering) -> bool {
     }
 }
 
+fn row_satisfies_filters(
+    table: &str,
+    schema: &TableSchema,
+    row: &[Value],
+    filters: &[RowFilter],
+) -> Result<bool, SchemaError> {
+    for filter in filters.iter().filter(|f| f.table == table) {
+        let idx = schema
+            .column_index(&filter.column)
+            .ok_or_else(|| SchemaError::ColumnNotFound(filter.column.clone()))?;
+        let coerced = filter
+            .value
+            .coerce_for_column(schema.columns[idx].col_type)?;
+        if row[idx].is_null() || cmp_value(&row[idx], &coerced) != Ordering::Equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn table_filter_predicates(table: &str, filters: &[RowFilter]) -> Vec<Predicate> {
+    filters
+        .iter()
+        .filter(|f| f.table == table)
+        .map(|f| Predicate::Cmp {
+            col: f.column.clone(),
+            op: CmpOp::Eq,
+            val: f.value.clone(),
+        })
+        .collect()
+}
+
 fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
     for p in preds {
         let cell = &row[p.col_idx];
@@ -1369,6 +1403,15 @@ fn join_columns_from_schema(
 impl<E: Environment> TableEngine<E> {
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
+        self.execute_sql_with_row_filters(sql, &[])
+    }
+
+    /// Executes SQL with equality row-level security filters enforced per table.
+    pub fn execute_sql_with_row_filters(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+    ) -> Result<Vec<QueryResult>, SchemaError> {
         let tokens = tokenize(sql)?;
         let mut parser = Parser {
             tokens: &tokens,
@@ -1378,7 +1421,7 @@ impl<E: Environment> TableEngine<E> {
         let mut results = Vec::with_capacity(stmts.len());
 
         for stmt in stmts {
-            results.push(self.exec_stmt(stmt)?);
+            results.push(self.exec_stmt(stmt, row_filters)?);
         }
         Ok(results)
     }
@@ -1581,6 +1624,7 @@ impl<E: Environment> TableEngine<E> {
         &self,
         name: &str,
         ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
     ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
         if let Some(cte) = ctes.get(name) {
             let columns = cte
@@ -1606,7 +1650,13 @@ impl<E: Environment> TableEngine<E> {
         } else {
             let schema = self.get_table(name)?;
             let rows = self.scan_table(name)?;
-            Ok((schema, rows))
+            let mut filtered = Vec::with_capacity(rows.len());
+            for row in rows {
+                if row_satisfies_filters(name, &schema, &row, filters)? {
+                    filtered.push(row);
+                }
+            }
+            Ok((schema, filtered))
         }
     }
 
@@ -1617,6 +1667,7 @@ impl<E: Environment> TableEngine<E> {
         preds: &[&Predicate],
         outer: Option<(&[JoinedColumn], &[Value])>,
         ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
     ) -> Result<bool, SchemaError> {
         let sub_outer = Some((columns, row));
         for pred in preds {
@@ -1654,7 +1705,7 @@ impl<E: Environment> TableEngine<E> {
                     stmt,
                 } => {
                     let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "IN subquery must return exactly one column".to_string(),
@@ -1675,7 +1726,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 Predicate::CmpSubquery { col, op, stmt } => {
                     let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "scalar subquery must return exactly one column".to_string(),
@@ -1698,7 +1749,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 Predicate::Exists { negated, stmt } => {
-                    let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
+                    let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
                     let exists = !rows.is_empty();
                     let ok = if *negated { !exists } else { exists };
                     if !ok {
@@ -1715,6 +1766,7 @@ impl<E: Environment> TableEngine<E> {
         stmt: &Stmt,
         ctes: &BTreeMap<String, CteTable>,
         outer: Option<(&[JoinedColumn], &[Value])>,
+        filters: &[RowFilter],
     ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), SchemaError> {
         match stmt {
             Stmt::Select {
@@ -1735,6 +1787,7 @@ impl<E: Environment> TableEngine<E> {
                     order_by.as_slice(),
                     *limit,
                     ctes,
+                    filters,
                     outer,
                 )?;
                 match result {
@@ -1933,14 +1986,15 @@ impl<E: Environment> TableEngine<E> {
         order_by: &[(String, bool)],
         limit: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
         outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<QueryResult, SchemaError> {
-        let (left_schema, mut rows) = self.load_source(table, ctes)?;
+        let (left_schema, mut rows) = self.load_source(table, ctes, filters)?;
         let left_qualifier = alias.unwrap_or(table).to_string();
         let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
 
         for join in joins {
-            let (right_schema, right_rows) = self.load_source(&join.table, ctes)?;
+            let (right_schema, right_rows) = self.load_source(&join.table, ctes, filters)?;
             let right_qualifier = join
                 .alias
                 .clone()
@@ -2007,7 +2061,7 @@ impl<E: Environment> TableEngine<E> {
             if !row_matches(&row, &bound) {
                 continue;
             }
-            if self.row_matches_residual_preds(&columns, &row, &residual_preds, outer, ctes)? {
+            if self.row_matches_residual_preds(&columns, &row, &residual_preds, outer, ctes, filters)? {
                 matched.push(row);
             }
         }
@@ -2146,7 +2200,7 @@ impl<E: Environment> TableEngine<E> {
         })
     }
 
-    fn exec_stmt(&mut self, stmt: Stmt) -> Result<QueryResult, SchemaError> {
+    fn exec_stmt(&mut self, stmt: Stmt, filters: &[RowFilter]) -> Result<QueryResult, SchemaError> {
         match stmt {
             Stmt::CreateTable {
                 name,
@@ -2206,6 +2260,13 @@ impl<E: Environment> TableEngine<E> {
                 } else {
                     rows
                 };
+                for row in &mapped_rows {
+                    if !row_satisfies_filters(&table, &schema, row, filters)? {
+                        return Err(SchemaError::PermissionDenied(format!(
+                            "new row violates row-level security policy for table \"{table}\""
+                        )));
+                    }
+                }
                 let count = mapped_rows.len();
                 self.insert_rows(&table, mapped_rows)?;
                 Ok(QueryResult::Command {
@@ -2236,11 +2297,14 @@ impl<E: Environment> TableEngine<E> {
                         order_by.as_slice(),
                         limit,
                         &ctes,
+                        filters,
                         None,
                     );
                 }
                 let schema = self.get_table(&table)?;
-                let bound = bind_predicates(&schema, &predicates)?;
+                let mut effective_predicates = predicates;
+                effective_predicates.extend(table_filter_predicates(&table, filters));
+                let bound = bind_predicates(&schema, &effective_predicates)?;
                 let (candidates, plan) = self.fetch_candidates(&schema, &bound)?;
 
                 let mut matched: Vec<Vec<Value>> = candidates
@@ -2316,7 +2380,9 @@ impl<E: Environment> TableEngine<E> {
                 predicates,
             } => {
                 let schema = self.get_table(&table)?;
-                let bound = bind_predicates(&schema, &predicates)?;
+                let mut effective_predicates = predicates;
+                effective_predicates.extend(table_filter_predicates(&table, filters));
+                let bound = bind_predicates(&schema, &effective_predicates)?;
                 let mut bound_assigns = Vec::with_capacity(assignments.len());
                 for (col, val) in assignments {
                     let idx = schema
@@ -2334,6 +2400,11 @@ impl<E: Environment> TableEngine<E> {
                         for (idx, val) in &bound_assigns {
                             new_row[*idx] = val.clone();
                         }
+                        if !row_satisfies_filters(&table, &schema, &new_row, filters)? {
+                            return Err(SchemaError::PermissionDenied(format!(
+                                "updated row violates row-level security policy for table \"{table}\""
+                            )));
+                        }
                         updates.push((old_row, new_row));
                     }
                 }
@@ -2344,7 +2415,9 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::Delete { table, predicates } => {
                 let schema = self.get_table(&table)?;
-                let bound = bind_predicates(&schema, &predicates)?;
+                let mut effective_predicates = predicates;
+                effective_predicates.extend(table_filter_predicates(&table, filters));
+                let bound = bind_predicates(&schema, &effective_predicates)?;
                 let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
                 let to_delete: Vec<Vec<Value>> = candidates
                     .into_iter()
@@ -2367,7 +2440,7 @@ impl<E: Environment> TableEngine<E> {
             Stmt::With { ctes, body } => {
                 let mut cte_map: BTreeMap<String, CteTable> = BTreeMap::new();
                 for (name, query) in &ctes {
-                    let (columns, rows) = self.eval_subquery(query, &cte_map, None)?;
+                    let (columns, rows) = self.eval_subquery(query, &cte_map, None, filters)?;
                     cte_map.insert(name.clone(), CteTable { columns, rows });
                 }
                 match *body {
@@ -2388,6 +2461,7 @@ impl<E: Environment> TableEngine<E> {
                         order_by.as_slice(),
                         limit,
                         &cte_map,
+                        filters,
                         None,
                     ),
                     other => Err(SchemaError::ParseError(format!(

@@ -7,4 +7,6 @@ pub mod types;
 
 pub use catalog::{CatalogInfo, TableEngine};
 pub use sql::{QueryResult, ScanPlan};
-pub use types::{cmp_value, ColumnDef, ColumnType, IndexDef, SchemaError, TableSchema, Value};
+pub use types::{
+    cmp_value, ColumnDef, ColumnType, IndexDef, RowFilter, SchemaError, TableSchema, Value,
+};

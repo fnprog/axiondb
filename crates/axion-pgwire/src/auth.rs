@@ -13,6 +13,7 @@ use base64::Engine as _;
 use subtle::ConstantTimeEq;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
+use axion_schema::{RowFilter, Value};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
@@ -262,6 +263,39 @@ pub struct PgServerConfig {
     pub auth: Option<PgAuthConfig>,
     pub tls: Option<Arc<ServerConfig>>,
     pub require_tls: bool,
+    /// Per-user equality row-level security filters (table -> column = value).
+    pub row_policies: BTreeMap<String, Vec<RowFilter>>,
+}
+
+impl PgServerConfig {
+    /// Adds an equality row filter for `user` on `table.column = value`.
+    pub fn with_row_policy(
+        mut self,
+        user: impl Into<String>,
+        table: impl Into<String>,
+        column: impl Into<String>,
+        value: Value,
+    ) -> Self {
+        self.add_row_policy(user, table, column, value);
+        self
+    }
+
+    pub fn add_row_policy(
+        &mut self,
+        user: impl Into<String>,
+        table: impl Into<String>,
+        column: impl Into<String>,
+        value: Value,
+    ) {
+        self.row_policies
+            .entry(user.into())
+            .or_default()
+            .push(RowFilter {
+                table: table.into(),
+                column: column.into(),
+                value,
+            });
+    }
 }
 
 impl std::fmt::Debug for PgServerConfig {
@@ -270,6 +304,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("auth_required", &self.auth.is_some())
             .field("tls_enabled", &self.tls.is_some())
             .field("require_tls", &self.require_tls)
+            .field("row_policy_users", &self.row_policies.len())
             .finish()
     }
 }

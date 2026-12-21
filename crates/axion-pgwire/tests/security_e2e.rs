@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use axion_pgwire::{
     load_client_tls_config, load_tls_config, PgAuthConfig, PgClient, PgRole, PgServer,
     PgServerConfig,
 };
-use axion_schema::TableEngine;
+use axion_schema::{TableEngine, Value};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("axiondb_pgwire_{tag}_{}", std::process::id()));
@@ -26,6 +27,7 @@ fn test_pgwire_scram_auth_tcp() {
         auth: Some(PgAuthConfig::new().with_user("alice", "s3cret")),
         tls: None,
         require_tls: false,
+        row_policies: BTreeMap::new(),
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
@@ -159,6 +161,131 @@ fn test_pgwire_extended_query_protocol() {
 }
 
 #[test]
+fn test_pgwire_row_level_security_policies() {
+    let dir = temp_dir("rls");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "rls_db").unwrap()));
+    let config = PgServerConfig {
+        auth: Some(
+            PgAuthConfig::new()
+                .with_user_role("admin", "pw", PgRole::Admin)
+                .with_user_role("alice", "pw", PgRole::ReadWrite)
+                .with_user_role("bob", "pw", PgRole::ReadWrite),
+        ),
+        tls: None,
+        require_tls: false,
+        row_policies: BTreeMap::new(),
+    }
+    .with_row_policy("alice", "docs", "owner", Value::Text("alice".to_string()))
+    .with_row_policy("bob", "docs", "owner", Value::Text("bob".to_string()));
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || {
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+    });
+
+    let mut admin = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    assert!(admin
+        .query("CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL);")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(admin
+        .query(
+            "INSERT INTO docs VALUES
+                (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2');",
+        )
+        .unwrap()
+        .error
+        .is_none());
+    admin.close().unwrap();
+
+    let mut alice = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    let rows = alice
+        .query("SELECT id, owner, body FROM docs ORDER BY id ASC;")
+        .unwrap();
+    assert!(rows.error.is_none());
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![
+                Some("1".to_string()),
+                Some("alice".to_string()),
+                Some("a1".to_string())
+            ],
+            vec![
+                Some("3".to_string()),
+                Some("alice".to_string()),
+                Some("a2".to_string())
+            ],
+        ]
+    );
+
+    let denied = alice
+        .query("INSERT INTO docs VALUES (4, 'bob', 'bad');")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    let own_insert = alice
+        .query("INSERT INTO docs VALUES (5, 'alice', 'a3');")
+        .unwrap();
+    assert!(own_insert.error.is_none(), "error: {:?}", own_insert.error);
+
+    let update_other = alice
+        .query("UPDATE docs SET body = 'hacked' WHERE id = 2;")
+        .unwrap();
+    assert_eq!(update_other.commands, vec!["UPDATE 0"]);
+    let update_owner = alice
+        .query("UPDATE docs SET owner = 'bob' WHERE id = 1;")
+        .unwrap();
+    assert_eq!(update_owner.error.as_ref().unwrap().0, "42501");
+    let delete_other = alice
+        .query("DELETE FROM docs WHERE id = 2;")
+        .unwrap();
+    assert_eq!(delete_other.commands, vec!["DELETE 0"]);
+    let delete_own = alice
+        .query("DELETE FROM docs WHERE id = 3;")
+        .unwrap();
+    assert_eq!(delete_own.commands, vec!["DELETE 1"]);
+    alice.close().unwrap();
+
+    let mut bob = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "bob",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    let bob_rows = bob
+        .query("SELECT id, body FROM docs ORDER BY id ASC;")
+        .unwrap();
+    assert_eq!(
+        bob_rows.rows,
+        vec![vec![Some("2".to_string()), Some("b1".to_string())]]
+    );
+    bob.close().unwrap();
+    accept.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_pgwire_structured_metrics() {
     let dir = temp_dir("metrics");
     let mut env = OsEnv::new(dir.clone()).unwrap();
@@ -212,6 +339,7 @@ fn test_pgwire_rbac_roles_tcp() {
         auth: Some(auth),
         tls: None,
         require_tls: false,
+        row_policies: BTreeMap::new(),
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
@@ -302,6 +430,7 @@ fn test_pgwire_tls_and_scram_tcp() {
         auth: Some(PgAuthConfig::new().with_user("alice", "s3cret")),
         tls: Some(load_tls_config(cert_pem, key_pem).unwrap()),
         require_tls: true,
+        row_policies: BTreeMap::new(),
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
