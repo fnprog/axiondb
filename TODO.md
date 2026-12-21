@@ -88,7 +88,8 @@
 - [x] Shared multi-client groups (sync `client_group`, see above)
 - [x] WebSocket streaming transport (`GET /ws` std-only RFC6455 handshake and framed sync batches)
 - [x] C/WASM-compatible FFI binding crate (`axion-sync-ffi`, builds native + `wasm32-unknown-unknown`)
-- [ ] Edge expansion: NAPI bindings, SSE transport, reconnect/resume UX
+- [x] SSE streaming transport (`GET /sync/sse`) and reconnect/resume UX (persisted replay + online/visibility/periodic browser sync)
+- [ ] Edge expansion: Node-API (NAPI) binding wrapper
 - [x] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
 ### Deferred Initially (Skip for Early Phase 5)

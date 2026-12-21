@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -98,6 +98,7 @@ fn decode_batch(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 struct Server {
     authority: Arc<Mutex<SyncAuthority<OsEnv>>>,
     chunks: Mutex<ChunkAssembler>,
+    sse_subscribers: Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
     static_root: PathBuf,
 }
 
@@ -138,6 +139,7 @@ fn main() {
     let server = Arc::new(Server {
         authority: Arc::new(Mutex::new(authority)),
         chunks: Mutex::new(ChunkAssembler::new()),
+        sse_subscribers: Mutex::new(Vec::new()),
         static_root: config.static_root,
     });
     println!(
@@ -208,6 +210,7 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
     match (method.as_str(), path) {
         ("POST", "/sync") => handle_sync(&mut stream, &server, &body),
         ("POST", "/sync/chunked") => handle_sync_chunked(&mut stream, &server, &body),
+        ("GET", "/sync/sse") => handle_sse(&mut stream, &server),
         ("GET", "/health") => handle_health(&mut stream, &server),
         ("GET", "/") => {
             respond(
@@ -277,6 +280,7 @@ fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
         }
     }
     let body = encode_batch(&replies);
+    broadcast_sse(server, &body);
     respond(
         stream,
         "200 OK",
@@ -284,6 +288,42 @@ fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
         &body,
         &[],
     );
+}
+
+fn broadcast_sse(server: &Server, body: &[u8]) {
+    if body.is_empty() {
+        return;
+    }
+    let mut subscribers = match server.sse_subscribers.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    subscribers.retain(|tx| tx.send(body.to_vec()).is_ok());
+}
+
+fn handle_sse(stream: &mut TcpStream, server: &Server) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut subscribers = match server.sse_subscribers.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        subscribers.push(tx);
+    }
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    while let Ok(body) = rx.recv() {
+        let mut hex = String::with_capacity(body.len() * 2);
+        for byte in &body {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        let event = format!("event: sync\ndata: {hex}\n\n");
+        if stream.write_all(event.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+    }
 }
 
 fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
@@ -369,11 +409,13 @@ fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
             }
         }
     }
+    let body = encode_batch(&replies);
+    broadcast_sse(server, &body);
     respond(
         stream,
         "200 OK",
         "application/octet-stream",
-        &encode_batch(&replies),
+        &body,
         &[],
     );
 }
@@ -506,6 +548,7 @@ mod tests {
         let server = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
             chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
             static_root: PathBuf::from("."),
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -570,6 +613,7 @@ mod tests {
         let server = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
             chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
             static_root: PathBuf::from("."),
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -623,6 +667,79 @@ mod tests {
             axion_sync::SyncMessage::Policies { .. }
         ));
         drop(stream);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sse_endpoint_streams_sync_reply_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_sse_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "sse_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
+            static_root: PathBuf::from("."),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                if let Ok(stream) = stream {
+                    let srv = Arc::clone(&srv);
+                    thread::spawn(move || handle_connection(stream, srv));
+                }
+            }
+        });
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.write_all(b"GET /sync/sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0u8; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            sse.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&headers).contains("text/event-stream"));
+
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let body = encode_batch(&[wire]);
+        let mut client = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        client.write_all(&body).unwrap();
+        let mut post_reply = Vec::new();
+        client.read_to_end(&mut post_reply).unwrap();
+        assert!(String::from_utf8_lossy(&post_reply).starts_with("HTTP/1.1 200 OK"));
+
+        let mut sse_buf = [0u8; 4096];
+        let n = sse.read(&mut sse_buf).unwrap();
+        let event = String::from_utf8_lossy(&sse_buf[..n]).into_owned();
+        assert!(event.contains("event: sync\ndata: "), "{event}");
+        let hex = event
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let decoded: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let replies = decode_batch(&decoded).unwrap();
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(sse);
+        drop(client);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }

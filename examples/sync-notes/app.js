@@ -355,6 +355,21 @@ client.onChange(() => {
   render();
 });
 
+window.addEventListener('online', () => {
+  if (!offline) {
+    pushActivity({ type: 'state', message: 'network online; resuming sync' });
+    render();
+    void client.sync();
+  }
+});
+window.addEventListener('offline', () => {
+  pushActivity({ type: 'state', message: 'network offline; pending changes preserved locally' });
+  render();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !offline) void client.sync();
+});
+
 render();
 void client.sync();
 setInterval(() => {
