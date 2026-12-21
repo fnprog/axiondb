@@ -239,6 +239,13 @@ pub struct GroupGcReport {
     pub removed_members: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintainedViewInfo {
+    pub group_id: NodeId,
+    pub query: QueryKey,
+    pub row_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BranchView {
     pub through_seq: u64,

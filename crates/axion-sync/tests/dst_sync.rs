@@ -6,7 +6,8 @@ use axion_hal::{
 use axion_schema::{ColumnType, Value};
 use axion_sync::{
     decode_message, encode_chunked_pokes, encode_message, AggregateSpec, Binding, BranchView,
-    ChunkAssembler, CommitUnit, DurabilityTier, EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
+    ChunkAssembler, CommitUnit, DurabilityTier, EvictionPolicy, Fate, MaintainedViewInfo,
+    MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
     RejectionReason, Replica, RowImage,
     RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
     SyncMessage, TxId, TxTime,
@@ -3121,4 +3122,130 @@ fn large_value_chunked_pokes_roundtrip() {
     let reassembled = reassembled.unwrap();
     assert_eq!(reassembled, message);
     assert_eq!(decode_message(&reassembled).unwrap(), SyncMessage::Commit(commit));
+}
+
+#[test]
+fn maintained_materialized_views_update_atomically_and_persist() {
+    let mut env = lossless_env(70);
+    let group = node(2);
+    let simple = active_todos_spec();
+    {
+        let mut authority = SyncAuthority::open(&mut env, "auth_mv").unwrap();
+        let info = authority
+            .create_maintained_view(&group, simple.clone())
+            .unwrap();
+        assert_eq!(info.group_id, group);
+        assert_eq!(info.query, simple.key());
+        assert_eq!(info.row_count, 0);
+
+        authority
+            .commit(direct_commit(
+                1,
+                1,
+                vec![
+                    make_patch(b"1", &[("title", Value::Text("t1".into())), ("done", Value::Bool(false))]),
+                    make_patch(b"2", &[("title", Value::Text("t2".into())), ("done", Value::Bool(true))]),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(authority.maintained_view_keys(&group, &simple.key()).unwrap(), vec![key_row(b"1")]);
+        assert_eq!(
+            authority.maintained_views().unwrap(),
+            vec![MaintainedViewInfo {
+                group_id: group,
+                query: simple.key(),
+                row_count: 1,
+            }]
+        );
+
+        // Update t1 to leave and create t3 to enter atomically with the commit.
+        authority
+            .commit(direct_commit(
+                1,
+                2,
+                vec![
+                    make_patch(b"1", &[("done", Value::Bool(true))]),
+                    make_patch(b"3", &[("title", Value::Text("t3".into())), ("done", Value::Bool(false))]),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(authority.maintained_view_keys(&group, &simple.key()).unwrap(), vec![key_row(b"3")]);
+        let view_rows = authority.maintained_view_rows(&group, &simple.key()).unwrap();
+        assert_eq!(view_rows.len(), 1);
+        assert_eq!(view_rows[0].key, key_row(b"3"));
+        assert_eq!(view_rows[0].seq, 2);
+
+        // Subscribe uses maintained view membership and ships matching rows.
+        let replies = authority
+            .handle_message(SyncMessage::Subscribe {
+                group_id: group,
+                query: simple.clone(),
+                since: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &replies[0],
+            SyncMessage::QueryRows { rows, through: 2, reset: true, .. }
+                if rows.len() == 1 && rows[0].key == key_row(b"3")
+        ));
+
+        // Included view fallback recomputes membership on related table changes.
+        let user_row1 = RowKey::new("users", b"u1".to_vec());
+        let user_row2 = RowKey::new("users", b"u2".to_vec());
+        authority
+            .commit(direct_commit(
+                2,
+                3,
+                vec![
+                    RowPatch::new(user_row1.clone()).set("id", Value::Int(1)),
+                    RowPatch::new(user_row2.clone()).set("id", Value::Int(2)),
+                    make_patch(b"4", &[("title", Value::Text("t4".into())), ("done", Value::Bool(false)), ("owner_id", Value::Int(1))]),
+                ],
+            ))
+            .unwrap();
+        let included = QuerySpec::new(
+            QueryShape::new("todos", schema())
+                .filter_eq("done", Value::Bool(false))
+                .include(QueryInclude::new("users", "owner_id", "id")),
+            Binding::new(),
+        );
+        let info = authority
+            .create_maintained_view(&group, included.clone())
+            .unwrap();
+        assert_eq!(info.row_count, 3); // t3, t4, and included u1
+        let keys = authority
+            .maintained_view_keys(&group, &included.key())
+            .unwrap();
+        assert!(keys.contains(&key_row(b"3")));
+        assert!(keys.contains(&key_row(b"4")));
+        assert!(keys.contains(&user_row1));
+        assert!(!keys.contains(&user_row2));
+
+        // Changing owner_id of the primary row removes u1 and keeps u2.
+        authority
+            .commit(direct_commit(
+                2,
+                4,
+                vec![make_patch(b"4", &[("owner_id", Value::Int(2))])],
+            ))
+            .unwrap();
+        let keys = authority
+            .maintained_view_keys(&group, &included.key())
+            .unwrap();
+        assert!(!keys.contains(&user_row1));
+        assert!(keys.contains(&user_row2));
+        assert!(keys.contains(&key_row(b"4")));
+    }
+
+    env.crash();
+    let mut authority = SyncAuthority::open(&mut env, "auth_mv").unwrap();
+    assert_eq!(authority.maintained_views().unwrap().len(), 2);
+    assert_eq!(
+        authority.maintained_view_keys(&group, &simple.key()).unwrap(),
+        vec![key_row(b"3"), key_row(b"4")]
+    );
+    assert!(authority.drop_maintained_view(&group, &simple.key()).unwrap());
+    assert!(!authority.drop_maintained_view(&group, &simple.key()).unwrap());
+    assert_eq!(authority.maintained_views().unwrap().len(), 1);
+    assert!(authority.maintained_view_keys(&group, &simple.key()).unwrap().is_empty());
 }

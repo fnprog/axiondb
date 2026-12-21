@@ -7,8 +7,9 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_commit, BranchView, CommitUnit, Fate, GroupGcReport, MergeStrategy, NodeId, ReadProof,
-    RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage,
+    validate_commit, BranchView, CommitUnit, Fate, GroupGcReport, MaintainedViewInfo, MergeStrategy,
+    NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
+    SyncMessage,
 };
 use crate::schema::{
     decode_lens, decode_schema, encode_lens, encode_schema, MigrationLens, SchemaDef,
@@ -40,6 +41,8 @@ const LENS_PREFIX: &[u8] = b"a:lens:";
 const PARKED_PREFIX: &[u8] = b"a:parked:";
 const POLICY_PREFIX: &[u8] = b"a:policy:";
 const META_POLICY_VERSION: &[u8] = b"a:meta:policy_version";
+const VIEW_SPEC_PREFIX: &[u8] = b"a:view:spec:";
+const VIEW_ROW_PREFIX: &[u8] = b"a:view:rows:";
 
 /// Result of applying one commit at the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,7 @@ pub struct SyncAuthority<E: Environment> {
     lenses: BTreeMap<(SchemaVersion, SchemaVersion), MigrationLens>,
     policies: BTreeMap<String, RlsPolicy>,
     policy_version: u64,
+    views: BTreeMap<(NodeId, QueryKey), QuerySpec>,
 }
 
 impl<E: Environment> SyncAuthority<E> {
@@ -132,6 +136,25 @@ impl<E: Environment> SyncAuthority<E> {
             let policy = decode_policy(&value)?;
             policies.insert(policy.table.clone(), policy);
         }
+        let (v_start, v_end) = prefix_bounds(VIEW_SPEC_PREFIX);
+        let mut views = BTreeMap::new();
+        for (store_key, value) in store.scan(&v_start, &v_end)? {
+            let suffix = store_key
+                .get(VIEW_SPEC_PREFIX.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed view spec key".to_string()))?;
+            if suffix.len() != 16 + 32 {
+                return Err(SyncError::Codec("malformed view spec key length".to_string()));
+            }
+            let group_id = NodeId(suffix[..16].try_into().unwrap());
+            let query = QueryKey::from_bytes(&suffix[16..])?;
+            let spec = decode_stored_query(&value)?;
+            if spec.key() != query {
+                return Err(SyncError::Codec(
+                    "maintained view spec/key mismatch".to_string(),
+                ));
+            }
+            views.insert((group_id, query), spec);
+        }
         Ok(Self {
             store,
             seq,
@@ -140,6 +163,7 @@ impl<E: Environment> SyncAuthority<E> {
             lenses,
             policies,
             policy_version,
+            views,
         })
     }
 
@@ -607,6 +631,7 @@ impl<E: Environment> SyncAuthority<E> {
         for patch in &normalized {
             self.apply_patch(&mut batch, seq, &unit, patch)?;
         }
+        self.update_maintained_views(&mut batch, &normalized, &unit)?;
         batch.put(META_SEQ, seq.to_le_bytes());
         self.store.apply_batch(&batch)?;
         // Accepted fate implies Global durability: sync before reporting acceptance.
@@ -966,8 +991,18 @@ impl<E: Environment> SyncAuthority<E> {
             (Some(_), None) => true,
         };
 
-        let all_rows = self.rows_since(0)?;
-        let current: BTreeMap<RowKey, RowImage> = query.expanded_rows(&all_rows);
+        let current: BTreeMap<RowKey, RowImage> = if self.views.contains_key(&(*group_id, key)) {
+            let mut map = BTreeMap::new();
+            for row_key in self.maintained_view_keys(group_id, &key)? {
+                if let Some(image) = self.row(&row_key)? {
+                    map.insert(row_key, image);
+                }
+            }
+            map
+        } else {
+            let all_rows = self.rows_since(0)?;
+            query.expanded_rows(&all_rows)
+        };
 
         let mut rows = Vec::new();
         let mut removed = Vec::new();
@@ -1093,6 +1128,216 @@ impl<E: Environment> SyncAuthority<E> {
             }
         }
         Ok(reports)
+    }
+
+    /// Creates or replaces a durably maintained materialized view for a query.
+    /// Membership is stored under the group/query key and updated atomically
+    /// with every subsequent commit.
+    pub fn create_maintained_view(
+        &mut self,
+        group_id: &NodeId,
+        spec: QuerySpec,
+    ) -> Result<MaintainedViewInfo, SyncError> {
+        spec.validate()?;
+        let key = spec.key();
+        let all_rows = self.rows_since(0)?;
+        let current = spec.expanded_rows(&all_rows);
+        let mut batch = WriteBatch::new();
+        let row_prefix = view_rows_prefix(group_id, &key);
+        let (r_start, r_end) = prefix_bounds(&row_prefix);
+        for (old_key, _value) in self.store.scan(&r_start, &r_end)? {
+            batch.delete(old_key);
+        }
+        for row_key in current.keys() {
+            batch.put(view_row_storage_key(group_id, &key, row_key), Vec::new());
+        }
+        batch.put(
+            view_spec_storage_key(group_id, &key),
+            encode_stored_query(&spec),
+        );
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.views.insert((*group_id, key), spec);
+        Ok(MaintainedViewInfo {
+            group_id: *group_id,
+            query: key,
+            row_count: current.len(),
+        })
+    }
+
+    pub fn drop_maintained_view(
+        &mut self,
+        group_id: &NodeId,
+        key: &QueryKey,
+    ) -> Result<bool, SyncError> {
+        if !self.views.contains_key(&(*group_id, *key)) {
+            return Ok(false);
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(view_spec_storage_key(group_id, key));
+        let row_prefix = view_rows_prefix(group_id, key);
+        let (r_start, r_end) = prefix_bounds(&row_prefix);
+        for (old_key, _value) in self.store.scan(&r_start, &r_end)? {
+            batch.delete(old_key);
+        }
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.views.remove(&(*group_id, *key));
+        Ok(true)
+    }
+
+    pub fn maintained_views(&self) -> Result<Vec<MaintainedViewInfo>, SyncError> {
+        let mut out = Vec::with_capacity(self.views.len());
+        for ((group_id, key), _spec) in &self.views {
+            let row_count = self.maintained_view_keys(group_id, key)?.len();
+            out.push(MaintainedViewInfo {
+                group_id: *group_id,
+                query: *key,
+                row_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn maintained_view_keys(
+        &self,
+        group_id: &NodeId,
+        key: &QueryKey,
+    ) -> Result<Vec<RowKey>, SyncError> {
+        let prefix = view_rows_prefix(group_id, key);
+        let (start, end) = prefix_bounds(&prefix);
+        let mut rows = Vec::new();
+        for (store_key, _value) in self.store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(prefix.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed view row key".to_string()))?;
+            let row_key = parse_row_key_suffix(suffix)
+                .ok_or_else(|| SyncError::Codec("malformed view row key suffix".to_string()))?;
+            rows.push(row_key);
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    pub fn maintained_view_rows(
+        &self,
+        group_id: &NodeId,
+        key: &QueryKey,
+    ) -> Result<Vec<RowImage>, SyncError> {
+        let mut rows = Vec::new();
+        for row_key in self.maintained_view_keys(group_id, key)? {
+            if let Some(image) = self.row(&row_key)? {
+                rows.push(image);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn preview_row_after_patch(
+        &self,
+        patch: &RowPatch,
+        seq: u64,
+        unit: &CommitUnit,
+    ) -> Result<RowImage, SyncError> {
+        let existing = self.row(&patch.key)?;
+        let mut cells = existing
+            .as_ref()
+            .map(|image| image.cells.clone())
+            .unwrap_or_default();
+        let mut deleted = existing.as_ref().is_some_and(|image| image.deleted);
+        for (column, value) in &patch.cells {
+            cells.insert(column.clone(), value.clone());
+        }
+        if let Some(new_deleted) = patch.deleted {
+            deleted = new_deleted;
+        }
+        Ok(RowImage {
+            key: patch.key.clone(),
+            seq,
+            tx_id: unit.tx_id,
+            schema_version: unit.schema_version,
+            cells,
+            deleted,
+        })
+    }
+
+    fn update_maintained_views(
+        &self,
+        batch: &mut WriteBatch,
+        patches: &[RowPatch],
+        unit: &CommitUnit,
+    ) -> Result<(), SyncError> {
+        if self.views.is_empty() {
+            return Ok(());
+        }
+        let mut previews: BTreeMap<RowKey, RowImage> = BTreeMap::new();
+        for patch in patches {
+            previews.insert(
+                patch.key.clone(),
+                self.preview_row_after_patch(patch, 0, unit)?,
+            );
+        }
+        for ((group_id, key), spec) in &self.views {
+            if spec.shape.includes.is_empty() {
+                for (row_key, new_image) in &previews {
+                    let old = self.row(row_key)?;
+                    let old_matches = old.as_ref().is_some_and(|image| {
+                        spec.matches_row(&image.key, &image.cells, image.deleted)
+                    });
+                    let new_matches = spec.matches_row(
+                        &new_image.key,
+                        &new_image.cells,
+                        new_image.deleted,
+                    );
+                    if old_matches != new_matches {
+                        let view_key = view_row_storage_key(group_id, key, row_key);
+                        if new_matches {
+                            batch.put(view_key, Vec::new());
+                        } else {
+                            batch.delete(view_key);
+                        }
+                    }
+                }
+            } else {
+                let touches = patches.iter().any(|patch| {
+                    patch.key.table == spec.shape.table
+                        || spec
+                            .shape
+                            .includes
+                            .iter()
+                            .any(|include| include.table == patch.key.table)
+                });
+                if !touches {
+                    continue;
+                }
+                let mut all: BTreeMap<RowKey, RowImage> = self
+                    .rows_since(0)?
+                    .into_iter()
+                    .map(|image| (image.key.clone(), image))
+                    .collect();
+                for (row_key, image) in &previews {
+                    all.insert(row_key.clone(), image.clone());
+                }
+                let all_rows: Vec<RowImage> = all.into_values().collect();
+                let new_set = spec.expanded_rows(&all_rows);
+                let old_set: BTreeSet<RowKey> =
+                    self.maintained_view_keys(group_id, key)?.into_iter().collect();
+                for old in &old_set {
+                    if !new_set.contains_key(old) {
+                        batch.delete(view_row_storage_key(group_id, key, old));
+                    }
+                }
+                for row_key in new_set.keys() {
+                    if !old_set.contains(row_key) {
+                        batch.put(
+                            view_row_storage_key(group_id, key, row_key),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn row(&self, key: &RowKey) -> Result<Option<RowImage>, SyncError> {
@@ -1312,6 +1557,24 @@ fn union_text_lines(base: &str, incoming: &str) -> String {
     lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
+}
+
+fn view_spec_storage_key(group_id: &NodeId, key: &QueryKey) -> Vec<u8> {
+    let mut out = group_prefix(VIEW_SPEC_PREFIX, group_id);
+    out.extend_from_slice(&key.to_bytes());
+    out
+}
+
+fn view_rows_prefix(group_id: &NodeId, key: &QueryKey) -> Vec<u8> {
+    let mut out = group_prefix(VIEW_ROW_PREFIX, group_id);
+    out.extend_from_slice(&key.to_bytes());
+    out
+}
+
+fn view_row_storage_key(group_id: &NodeId, key: &QueryKey, row: &RowKey) -> Vec<u8> {
+    let mut out = view_rows_prefix(group_id, key);
+    out.extend_from_slice(&row_key_suffix(row));
+    out
 }
 
 fn policy_storage_key(table: &str) -> Vec<u8> {
