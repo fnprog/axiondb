@@ -74,7 +74,6 @@
 - [x] Query sync includes and aggregates (direct includes shipping + local joined evaluation, local Count/Sum/Min/Max/Avg aggregates)
 - [x] Query sync multi-client groups (shared durable `client_group` id across replicas)
 - [x] Query sync shape coverage (`query_coverage`) and TTL/eviction policy (`apply_eviction_policy`, `EvictionPolicy`/`EvictionReport`)
-- [ ] (deferred) Server-side maintained materialized views / full IVM
 - [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [x] Move strategy declarations into schema catalogue
@@ -93,10 +92,10 @@
 - [x] Node-API (NAPI) binding wrapper (`--features napi` in `axion-sync-ffi`)
 - [x] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
-### Deferred Initially (Skip for Early Phase 5)
-- [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
-- [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
-- [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
 - [x] Client-group GC (`active_groups`/`gc_group`/`gc_inactive_groups`) and replica cache diagnostics/pruning (`cache_stats`/`prune_unreferenced_query_cache`)
 - [x] Sync historical branch views / time travel (`row_as_of`, `branch_view`) and large-value chunked poke roundtrip
-- [ ] (deferred) Full E2EE and multi-authority sharding
+
+### Deferred Initially (Skip for Early Phase 5)
+- [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
+- [ ] (deferred) Full server-side IVM and always-on maintained subscription/materialized views — query-driven row sync + client-local query evaluation first
+- [ ] (deferred) Full E2EE, additional text-merge heuristics, multi-authority sharding, and native relay tiers
