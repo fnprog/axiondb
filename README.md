@@ -61,6 +61,17 @@ $env:AXION_SEED = "42"
 cargo test -p axion-wal --test dst_crash_recovery
 ```
 
+## Real-World Example Apps
+
+| Example | Scenario | Exercises |
+| --- | --- | --- |
+| `examples/todo-app` | Personal task tracker | SQL CRUD, secondary indexes, benchmarks, and columnar `GROUP BY` analytics |
+| `examples/expense-ledger` | Personal/business expense ledger | Joins, CTEs, window functions, correlated subqueries, indexed date-range planner, crash persistence |
+| `examples/helpdesk-pgwire` | Multi-tenant support desk | PGWire simple/extended queries, SCRAM auth, RBAC, per-user RLS, audit logs |
+| `examples/field-service-sync` | Offline technician job sync | Two offline devices, counter + three-way text merge, RLS claims, maintained aggregate views, encrypted customer notes |
+| `examples/warehouse-inventory` | Sharded warehouse stock transfers | Multi-Raft shards, cross-shard 2PC transfers, insufficient-stock rejection, leader failover |
+| `examples/sync-notes` | Local-first browser notes | HTTP sync server, TypeScript client, query subscriptions, `AccessLost`, reconnect/resume |
+
 ## Local-First Web Example & TypeScript Client
 
 Run the local-first collaborative notes example (server + static app from the repo root):

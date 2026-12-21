@@ -1,0 +1,10 @@
+[package]
+name = "warehouse-inventory"
+version = "0.1.0"
+edition = "2021"
+description = "Replicated sharded warehouse inventory transfer example with cross-shard 2PC"
+
+[dependencies]
+axion-hal = { path = "../../crates/axion-hal" }
+axion-sharding = { path = "../../crates/axion-sharding" }
+axion-storage = { path = "../../crates/axion-storage" }

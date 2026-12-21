@@ -25,5 +25,6 @@ members = [
     "examples/expense-ledger",
     "examples/helpdesk-pgwire",
     "examples/field-service-sync",
+    "examples/warehouse-inventory",
 ]
 exclude = ["inspo"]

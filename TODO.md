@@ -95,6 +95,8 @@
 - [x] Client-group GC (`active_groups`/`gc_group`/`gc_inactive_groups`) and replica cache diagnostics/pruning (`cache_stats`/`prune_unreferenced_query_cache`)
 - [x] Sync historical branch views / time travel (`row_as_of`, `branch_view`) and large-value chunked poke roundtrip
 
+- [x] More real-world example apps (`expense-ledger`, `helpdesk-pgwire`, `field-service-sync`, `warehouse-inventory`) covering SQL analytics, PGWire security/RBAC/RLS/audit, offline E2EE sync, and sharded 2PC failover
+
 ### Deferred Initially (Skip for Early Phase 5)
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
 - [x] Maintained materialized views with atomic commit-time increment maintenance (`create_maintained_view`/`drop_maintained_view`/`maintained_views`/`maintained_view_keys`/`maintained_view_rows`; `Subscribe` uses maintained membership)
