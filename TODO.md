@@ -56,6 +56,7 @@
 - [x] SQL window functions (`ROW_NUMBER`, `RANK`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` with `PARTITION BY`/`ORDER BY` frames), projection aliases, and multi-column `ORDER BY`
 - [x] Cost-based SQL planner with persisted per-table row stats, primary-key/secondary-index range scans, and cost comparison against full scans
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
+- [x] Kani proofs for CRC32C streaming/empty, integer key encoding order/self-delimiting length, and HLC `TxTime::next_after` monotonicity
 - [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts
 
 ## Phase 5 — Client-Local-First & Sync

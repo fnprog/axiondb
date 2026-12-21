@@ -84,3 +84,24 @@ mod tests {
         assert_eq!(crc32c(b""), 0x0000_0000);
     }
 }
+
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_crc32c_empty_is_zero() {
+        assert_eq!(crc32c(&[]), 0);
+    }
+
+    #[kani::proof]
+    fn proof_crc32c_streaming_matches_oneshot_two_bytes() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let mut hasher = Crc32c::new();
+        hasher.update(&[a]);
+        hasher.update(&[b]);
+        assert_eq!(hasher.finalize(), crc32c(&[a, b]));
+    }
+}

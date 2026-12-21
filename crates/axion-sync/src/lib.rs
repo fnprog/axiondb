@@ -33,3 +33,26 @@ pub use wire::{
     decode_message, encode_chunked_pokes, encode_message, ChunkAssembler, SYNC_CHUNK_MAGIC,
     SYNC_WIRE_MAGIC, SYNC_WIRE_VERSION,
 };
+
+
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::model::TxTime;
+
+    #[kani::proof]
+    fn proof_tx_time_next_after_is_monotonic() {
+        let physical: u64 = kani::any();
+        kani::assume(physical < (1u64 << 46));
+        let logical: u32 = kani::any();
+        kani::assume(logical <= 0x3_FFFF);
+        let last = TxTime::pack(physical, logical);
+        let now: u64 = kani::any();
+        let next = TxTime::next_after(last, now);
+        if last.0 != u64::MAX {
+            assert!(next.0 > last.0);
+        }
+        assert_eq!(last.physical(), physical);
+        assert_eq!(last.logical(), logical);
+    }
+}

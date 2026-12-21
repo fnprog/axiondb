@@ -10,3 +10,28 @@ pub use sql::{QueryResult, ScanPlan};
 pub use types::{
     cmp_value, ColumnDef, ColumnType, IndexDef, RowFilter, SchemaError, TableSchema, Value,
 };
+
+
+
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_int_key_encoding_preserves_order() {
+        let a: i64 = kani::any();
+        let b: i64 = kani::any();
+        kani::assume(a < b);
+        let ea = codec::encode_key_value(&Value::Int(a));
+        let eb = codec::encode_key_value(&Value::Int(b));
+        assert!(ea < eb);
+    }
+
+    #[kani::proof]
+    fn proof_encoded_value_len_matches_key_encoding() {
+        let value = Value::Int(kani::any());
+        let encoded = codec::encode_key_value(&value);
+        assert_eq!(codec::encoded_value_len(&encoded).unwrap(), encoded.len());
+    }
+}
