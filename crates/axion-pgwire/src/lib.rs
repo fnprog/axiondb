@@ -1,5 +1,6 @@
 //! TCP server wrapper exposing `axion-schema` over PostgreSQL Wire Protocol v3 (`axion-pgwire`).
 
+pub mod auth;
 pub mod protocol;
 
 use std::io;
@@ -10,20 +11,46 @@ use std::thread;
 use axion_hal::Environment;
 use axion_schema::TableEngine;
 
-pub use protocol::{serve_stream, PgClient, PgQueryOutput};
+pub use auth::{
+    check_sql_permission, load_client_tls_config, load_tls_config, PgAuthConfig, PgRole,
+    PgServerConfig, SCRAM_SHA_256,
+};
+pub use protocol::{
+    serve_stream, serve_stream_with_config, PgClient, PgQueryOutput,
+};
+use protocol::{serve_stream_with_committer_config, GroupCommitter};
 
 pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
-    engine: Arc<Mutex<TableEngine<E>>>,
+    committer: GroupCommitter,
+    config: PgServerConfig,
+    _marker: std::marker::PhantomData<E>,
 }
 
 impl<E: Environment + Send + 'static> PgServer<E> {
-    pub fn bind<A: ToSocketAddrs>(
+    pub fn bind<A: ToSocketAddrs>(addr: A, engine: Arc<Mutex<TableEngine<E>>>) -> io::Result<Self>
+    where
+        E::File: Send,
+    {
+        Self::bind_with_config(addr, engine, PgServerConfig::default())
+    }
+
+    pub fn bind_with_config<A: ToSocketAddrs>(
         addr: A,
         engine: Arc<Mutex<TableEngine<E>>>,
-    ) -> io::Result<Self> {
+        config: PgServerConfig,
+    ) -> io::Result<Self>
+    where
+        E::File: Send,
+    {
         let listener = TcpListener::bind(addr)?;
-        Ok(Self { listener, engine })
+        let committer = GroupCommitter::spawn(engine);
+        Ok(Self {
+            listener,
+            committer,
+            config,
+            _marker: std::marker::PhantomData,
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -33,7 +60,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     /// Accepts and handles a single client connection synchronously on the calling thread.
     pub fn accept_one(&self) -> io::Result<()> {
         let (stream, _peer) = self.listener.accept()?;
-        serve_stream(stream, &self.engine)
+        serve_stream_with_committer_config(stream, &self.committer, &self.config)
     }
 
     /// Runs the accept loop forever, spawning one thread per client connection.
@@ -43,9 +70,10 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     {
         for incoming in self.listener.incoming() {
             let stream = incoming?;
-            let engine = Arc::clone(&self.engine);
+            let committer = self.committer.clone();
+            let config = self.config.clone();
             thread::spawn(move || {
-                let _ = serve_stream(stream, &engine);
+                let _ = serve_stream_with_committer_config(stream, &committer, &config);
             });
         }
         Ok(())

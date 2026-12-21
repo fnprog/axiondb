@@ -8,3 +8,8 @@ description = "PostgreSQL Wire Protocol v3 frontend for AxionDB"
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
+base64 = "0.22"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+subtle = "2"

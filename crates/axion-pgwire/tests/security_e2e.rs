@@ -1,0 +1,156 @@
+use std::io;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use axion_hal::OsEnv;
+use axion_pgwire::{
+    load_client_tls_config, load_tls_config, PgAuthConfig, PgClient, PgServer, PgServerConfig,
+};
+use axion_schema::TableEngine;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("axiondb_pgwire_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn test_pgwire_scram_auth_tcp() {
+    let dir = temp_dir("scram");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "scram_db").unwrap()));
+    let config = PgServerConfig {
+        auth: Some(PgAuthConfig::new().with_user("alice", "s3cret")),
+        tls: None,
+        require_tls: false,
+    };
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || {
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+    });
+
+    let wrong = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("wrong"),
+        false,
+    );
+    assert!(matches!(wrong, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
+
+    let unknown = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "nobody",
+        "axiondb",
+        Some("s3cret"),
+        false,
+    );
+    assert!(matches!(unknown, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
+
+    let mut client = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("s3cret"),
+        false,
+    )
+    .unwrap();
+    client
+        .query("CREATE TABLE secured (id INT PRIMARY KEY, body TEXT NOT NULL);")
+        .unwrap();
+    let inserted = client
+        .query("INSERT INTO secured VALUES (1, 'authenticated');")
+        .unwrap();
+    assert!(inserted.error.is_none());
+    let rows = client.query("SELECT body FROM secured WHERE id = 1;").unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![vec![Some("authenticated".to_string())]]
+    );
+    client.close().unwrap();
+    accept.join().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_pgwire_tls_and_scram_tcp() {
+    let cert_pem = include_bytes!("fixtures/server_cert.pem");
+    let key_pem = include_bytes!("fixtures/server_key.pem");
+    let ca_pem = include_bytes!("fixtures/ca_cert.pem");
+    let dir = temp_dir("tls");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "tls_db").unwrap()));
+    let config = PgServerConfig {
+        auth: Some(PgAuthConfig::new().with_user("alice", "s3cret")),
+        tls: Some(load_tls_config(cert_pem, key_pem).unwrap()),
+        require_tls: true,
+    };
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || {
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+        srv.accept_one().unwrap();
+    });
+
+    // Plaintext startup is rejected when TLS is required.
+    let plain = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("s3cret"),
+        false,
+    );
+    assert!(matches!(plain, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
+
+    // Requesting SSL negotiation without a TLS wrapper produces a clear error on an SSL server.
+    let unwrapped = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("s3cret"),
+        true,
+    );
+    assert!(matches!(unwrapped, Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
+
+    let client_config = load_client_tls_config(ca_pem).unwrap();
+    let mut client = PgClient::connect_tls(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("s3cret"),
+        client_config,
+        "localhost",
+    )
+    .unwrap();
+    let result = client
+        .query("SELECT version();")
+        .unwrap();
+    assert!(result.error.is_none());
+    let created = client
+        .query("CREATE TABLE tls_rows (id INT PRIMARY KEY, note TEXT NOT NULL);")
+        .unwrap();
+    assert!(created.error.is_none());
+    let inserted = client
+        .query("INSERT INTO tls_rows VALUES (7, 'encrypted');")
+        .unwrap();
+    assert!(inserted.error.is_none());
+    let rows = client
+        .query("SELECT note FROM tls_rows WHERE id = 7;")
+        .unwrap();
+    assert_eq!(rows.rows, vec![vec![Some("encrypted".to_string())]]);
+    client.close().unwrap();
+    accept.join().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
