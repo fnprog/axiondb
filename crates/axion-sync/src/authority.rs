@@ -1,6 +1,6 @@
 //! Single-authority sync engine over `RowStore`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use axion_hal::Environment;
 use axion_schema::Value;
@@ -8,7 +8,10 @@ use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
     validate_commit, CommitUnit, Fate, MergeStrategy, NodeId, ReadProof, RejectionReason,
-    RowImage, RowKey, RowPatch, SyncError, SyncMessage,
+    RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage,
+};
+use crate::schema::{
+    decode_lens, decode_schema, encode_lens, encode_schema, MigrationLens, SchemaDef,
 };
 use crate::query::{QueryKey, QuerySpec};
 use crate::storage_keys::{
@@ -31,6 +34,9 @@ const CVR_DESIRED_PREFIX: &[u8] = b"a:cvr:desired:";
 const CVR_CURSOR_PREFIX: &[u8] = b"a:cvr:cursor:";
 const CVR_MEMBER_PREFIX: &[u8] = b"a:cvr:member:";
 const STRATEGY_PREFIX: &[u8] = b"a:strat:";
+const SCHEMA_PREFIX: &[u8] = b"a:schema:";
+const LENS_PREFIX: &[u8] = b"a:lens:";
+const PARKED_PREFIX: &[u8] = b"a:parked:";
 
 /// Result of applying one commit at the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +53,8 @@ pub struct SyncAuthority<E: Environment> {
     store: RowStore<E>,
     seq: u64,
     strategies: BTreeMap<(String, String), MergeStrategy>,
+    schemas: BTreeMap<SchemaVersion, SchemaDef>,
+    lenses: BTreeMap<(SchemaVersion, SchemaVersion), MigrationLens>,
 }
 
 impl<E: Environment> SyncAuthority<E> {
@@ -76,10 +84,43 @@ impl<E: Environment> SyncAuthority<E> {
             };
             strategies.insert((key.table, column), strategy);
         }
+        let (s_start, s_end) = prefix_bounds(SCHEMA_PREFIX);
+        let mut schemas = BTreeMap::new();
+        for (store_key, value) in store.scan(&s_start, &s_end)? {
+            let suffix = store_key
+                .get(SCHEMA_PREFIX.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed schema key".to_string()))?;
+            if suffix.len() != 8 {
+                return Err(SyncError::Codec("malformed schema key length".to_string()));
+            }
+            let version = SchemaVersion(u64::from_le_bytes(suffix.try_into().unwrap()));
+            let def = decode_schema(&value)?;
+            if def.version() != version {
+                return Err(SyncError::Codec(
+                    "schema catalogue version/content mismatch".to_string(),
+                ));
+            }
+            schemas.insert(version, def);
+        }
+        let (l_start, l_end) = prefix_bounds(LENS_PREFIX);
+        let mut lenses = BTreeMap::new();
+        for (store_key, value) in store.scan(&l_start, &l_end)? {
+            let suffix = store_key
+                .get(LENS_PREFIX.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed lens key".to_string()))?;
+            if suffix.len() != 16 {
+                return Err(SyncError::Codec("malformed lens key length".to_string()));
+            }
+            let from = SchemaVersion(u64::from_le_bytes(suffix[..8].try_into().unwrap()));
+            let to = SchemaVersion(u64::from_le_bytes(suffix[8..].try_into().unwrap()));
+            lenses.insert((from, to), decode_lens(&value)?);
+        }
         Ok(Self {
             store,
             seq,
             strategies,
+            schemas,
+            lenses,
         })
     }
 
@@ -123,6 +164,188 @@ impl<E: Environment> SyncAuthority<E> {
             .unwrap_or(MergeStrategy::Lww)
     }
 
+    pub fn schema(&self, version: SchemaVersion) -> Option<&SchemaDef> {
+        self.schemas.get(&version)
+    }
+
+    pub fn schema_count(&self) -> usize {
+        self.schemas.len()
+    }
+
+    pub fn latest_schema_version(&self) -> Option<SchemaVersion> {
+        self.schemas.keys().next_back().copied()
+    }
+
+    /// Registers a content-addressed schema durably, including any declared
+    /// per-column merge strategies.
+    pub fn register_schema(&mut self, def: SchemaDef) -> Result<SchemaVersion, SyncError> {
+        def.validate()?;
+        let version = def.version();
+        let encoded = encode_schema(&def);
+        if let Some(existing) = self.schemas.get(&version) {
+            if encode_schema(existing) != encoded {
+                return Err(SyncError::Schema(
+                    "content-addressed schema collision".to_string(),
+                ));
+            }
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(schema_storage_key(version), encoded);
+        for ((table, column), strategy) in &def.merge_strategies {
+            batch.put(
+                strategy_storage_key(table, column),
+                vec![merge_strategy_tag(*strategy)],
+            );
+        }
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        for ((table, column), strategy) in &def.merge_strategies {
+            self.strategies
+                .insert((table.clone(), column.clone()), *strategy);
+        }
+        self.schemas.insert(version, def);
+        Ok(version)
+    }
+
+    /// Registers a read-time migration lens between two known schema versions.
+    pub fn register_lens(
+        &mut self,
+        from: SchemaVersion,
+        to: SchemaVersion,
+        lens: MigrationLens,
+    ) -> Result<(), SyncError> {
+        if from == to {
+            return Err(SyncError::Schema(
+                "migration lens endpoints must differ".to_string(),
+            ));
+        }
+        if !self.schemas.contains_key(&from) || !self.schemas.contains_key(&to) {
+            return Err(SyncError::Schema(
+                "migration lens endpoints must be registered schemas".to_string(),
+            ));
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(lens_storage_key(from, to), encode_lens(&lens));
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.lenses.insert((from, to), lens);
+        Ok(())
+    }
+
+    pub fn migration_lens(
+        &self,
+        from: SchemaVersion,
+        to: SchemaVersion,
+    ) -> Option<&MigrationLens> {
+        self.lenses.get(&(from, to))
+    }
+
+    fn lens_path(
+        &self,
+        from: SchemaVersion,
+        to: SchemaVersion,
+    ) -> Option<Vec<MigrationLens>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(from);
+        queue.push_back((from, Vec::new()));
+        while let Some((current, path)) = queue.pop_front() {
+            for ((edge_from, edge_to), lens) in &self.lenses {
+                if *edge_from != current || visited.contains(edge_to) {
+                    continue;
+                }
+                let mut next_path = path.clone();
+                next_path.push(lens.clone());
+                if *edge_to == to {
+                    return Some(next_path);
+                }
+                visited.insert(*edge_to);
+                queue.push_back((*edge_to, next_path));
+            }
+        }
+        None
+    }
+
+    /// Applies registered migration lenses to a row image up to `target`.
+    pub fn migrate_row(
+        &self,
+        image: &RowImage,
+        target: SchemaVersion,
+    ) -> Result<RowImage, SyncError> {
+        let path = self.lens_path(image.schema_version, target).ok_or_else(|| {
+            SyncError::Schema(format!(
+                "no migration path from schema {} to {}",
+                image.schema_version.0, target.0
+            ))
+        })?;
+        let mut out = image.clone();
+        for lens in path {
+            out.cells = lens.apply(&out.cells);
+        }
+        out.schema_version = target;
+        Ok(out)
+    }
+
+    pub fn row_migrated(
+        &self,
+        key: &RowKey,
+        target: SchemaVersion,
+    ) -> Result<Option<RowImage>, SyncError> {
+        match self.row(key)? {
+            Some(image) => Ok(Some(self.migrate_row(&image, target)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn rows_since_migrated(
+        &self,
+        since: u64,
+        target: SchemaVersion,
+    ) -> Result<Vec<RowImage>, SyncError> {
+        let mut out = Vec::new();
+        for image in self.rows_since(since)? {
+            out.push(self.migrate_row(&image, target)?);
+        }
+        Ok(out)
+    }
+
+    /// Commits parked because their schema was unknown.
+    pub fn parked_commits(&self) -> Result<Vec<CommitUnit>, SyncError> {
+        let (start, end) = prefix_bounds(PARKED_PREFIX);
+        let mut commits = Vec::new();
+        for (_key, value) in self.store.scan(&start, &end)? {
+            commits.push(decode_stored_commit(&value)?);
+        }
+        commits.sort_by_key(|unit| unit.tx_id);
+        Ok(commits)
+    }
+
+    /// Registers a schema then replays any parked commits matching its version.
+    pub fn admit_schema(
+        &mut self,
+        def: SchemaDef,
+    ) -> Result<Vec<CommitOutcome>, SyncError> {
+        let version = self.register_schema(def)?;
+        let parked: Vec<CommitUnit> = self
+            .parked_commits()?
+            .into_iter()
+            .filter(|unit| unit.schema_version == version)
+            .collect();
+        let mut outcomes = Vec::new();
+        for unit in parked {
+            let key = prefixed_tx_key(PARKED_PREFIX, &unit.tx_id);
+            let mut batch = WriteBatch::new();
+            batch.delete(key);
+            self.store.apply_batch(&batch)?;
+            self.store.flush()?;
+            outcomes.push(self.commit(unit)?);
+        }
+        Ok(outcomes)
+    }
+
     /// Applies a commit idempotently and returns its fate plus touched row images.
     pub fn commit(&mut self, unit: CommitUnit) -> Result<CommitOutcome, SyncError> {
         let encoded = encode_stored_commit(&unit);
@@ -157,6 +380,24 @@ impl<E: Environment> SyncAuthority<E> {
             return Ok(CommitOutcome {
                 fate: Fate::Rejected {
                     reason: RejectionReason::MalformedCommit(err.to_string()),
+                },
+                rows: Vec::new(),
+            });
+        }
+
+        // When a catalogue is active, commits for unknown schema versions are
+        // parked durably instead of being dropped.
+        if !self.schemas.is_empty() && !self.schemas.contains_key(&unit.schema_version) {
+            let mut batch = WriteBatch::new();
+            batch.put(
+                prefixed_tx_key(PARKED_PREFIX, &unit.tx_id),
+                encoded.clone(),
+            );
+            self.store.apply_batch(&batch)?;
+            self.store.flush()?;
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::UnknownSchema(unit.schema_version),
                 },
                 rows: Vec::new(),
             });
@@ -784,6 +1025,28 @@ fn union_text_lines(base: &str, incoming: &str) -> String {
     lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
+}
+
+fn schema_storage_key(version: SchemaVersion) -> Vec<u8> {
+    let mut out = SCHEMA_PREFIX.to_vec();
+    out.extend_from_slice(&version.0.to_le_bytes());
+    out
+}
+
+fn lens_storage_key(from: SchemaVersion, to: SchemaVersion) -> Vec<u8> {
+    let mut out = LENS_PREFIX.to_vec();
+    out.extend_from_slice(&from.0.to_le_bytes());
+    out.extend_from_slice(&to.0.to_le_bytes());
+    out
+}
+
+fn merge_strategy_tag(strategy: MergeStrategy) -> u8 {
+    match strategy {
+        MergeStrategy::Lww => 0,
+        MergeStrategy::Counter => 1,
+        MergeStrategy::TextMerge => 2,
+        MergeStrategy::SetUnion => 3,
+    }
 }
 
 fn strategy_storage_key(table: &str, column: &str) -> Vec<u8> {

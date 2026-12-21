@@ -292,6 +292,7 @@ pub enum SyncError {
     InvalidQuery(String),
     UnexpectedMessage(&'static str),
     NodeMismatch,
+    Schema(String),
 }
 
 impl fmt::Display for SyncError {
@@ -303,6 +304,7 @@ impl fmt::Display for SyncError {
             SyncError::InvalidQuery(msg) => write!(f, "invalid query: {msg}"),
             SyncError::UnexpectedMessage(msg) => write!(f, "unexpected sync message: {msg}"),
             SyncError::NodeMismatch => write!(f, "replica node identity mismatch"),
+            SyncError::Schema(msg) => write!(f, "schema catalogue error: {msg}"),
         }
     }
 }

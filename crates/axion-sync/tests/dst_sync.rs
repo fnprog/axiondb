@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use axion_hal::{
     Environment, FaultConfig, Network, NetworkFaultConfig, SimEnv, SimNetwork, VirtualTimestamp,
 };
-use axion_schema::Value;
+use axion_schema::{ColumnType, Value};
 use axion_sync::{
     decode_message, encode_message, Binding, CommitUnit, DurabilityTier, Fate, MergeStrategy,
-    NodeId, QueryShape, QuerySpec, ReadProof, RejectionReason, Replica, RowImage, RowKey,
-    RowPatch, SchemaVersion, SyncAuthority, SyncError, SyncMessage, TxId, TxTime,
+    MigrationLens, NodeId, QueryShape, QuerySpec, ReadProof, RejectionReason, Replica, RowImage,
+    RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError, SyncMessage, TxId,
+    TxTime,
 };
 
 fn lossless_env(seed: u64) -> SimEnv {
@@ -1952,4 +1953,125 @@ fn rejected_commits_persist_cascade_and_can_be_retried() {
 
 fn authority_commit_unit(replica: &mut Replica<SimEnv>, index: usize) -> CommitUnit {
     replica.pending_commits().unwrap().remove(index)
+}
+
+#[test]
+fn schema_catalogue_strategies_lenses_and_parked_commits() {
+    let mut env = lossless_env(57);
+    let row = key(b"1");
+    let schema_v1 = SchemaDef::new()
+        .with_table(
+            "todos",
+            [
+                ("title", ColumnType::Text),
+                ("likes", ColumnType::Int),
+                ("notes", ColumnType::Text),
+            ],
+        )
+        .with_strategy("todos", "likes", MergeStrategy::Counter);
+    let schema_v2 = SchemaDef::new().with_table(
+        "todos",
+        [
+            ("headline", ColumnType::Text),
+            ("likes", ColumnType::Int),
+            ("memo", ColumnType::Text),
+        ],
+    );
+    let v1 = schema_v1.version();
+    let v2 = schema_v2.version();
+    assert_ne!(v1, v2);
+    assert_eq!(v1, schema_v1.clone().version());
+
+    {
+        let mut authority = SyncAuthority::open(&mut env, "auth_schema").unwrap();
+        assert_eq!(authority.register_schema(schema_v1.clone()).unwrap(), v1);
+        // Strategy declarations flow from the schema catalogue into the registry.
+        assert_eq!(
+            authority.merge_strategy("todos", "likes"),
+            MergeStrategy::Counter
+        );
+        assert_eq!(authority.register_schema(schema_v2.clone()).unwrap(), v2);
+        authority
+            .register_lens(
+                v1,
+                v2,
+                MigrationLens::new()
+                    .rename("title", "headline")
+                    .rename("notes", "memo")
+                    .default_value("memo", Value::Text("default-memo".into())),
+            )
+            .unwrap();
+
+        let mut unit = direct_commit(
+            1,
+            1,
+            vec![
+                make_patch(b"1", &[("title", Value::Text("write".into()))]).add_counter("likes", 2),
+            ],
+        );
+        unit.schema_version = v1;
+        let outcome = authority.commit(unit).unwrap();
+        assert_accepted(&outcome.fate, 1);
+        let raw = authority.row(&row).unwrap().unwrap();
+        assert_eq!(raw.schema_version, v1);
+        assert_eq!(raw.cells.get("likes"), Some(&Value::Int(2)));
+        let migrated = authority.row_migrated(&row, v2).unwrap().unwrap();
+        assert_eq!(migrated.schema_version, v2);
+        assert_eq!(
+            migrated.cells.get("headline"),
+            Some(&Value::Text("write".into()))
+        );
+        assert_eq!(
+            migrated.cells.get("memo"),
+            Some(&Value::Text("default-memo".into()))
+        );
+        let migrated_rows = authority.rows_since_migrated(0, v2).unwrap();
+        assert_eq!(migrated_rows, vec![migrated]);
+
+        // Unknown schema commits are parked and rejected with UnknownSchema.
+        let schema_v3 = SchemaDef::new()
+            .with_table("todos", [("headline", ColumnType::Text)]);
+        let v3 = schema_v3.version();
+        let mut parked_unit = direct_commit(
+            2,
+            2,
+            vec![make_patch(b"2", &[("headline", Value::Text("parked".into()))])],
+        );
+        parked_unit.schema_version = v3;
+        let rejected = authority.commit(parked_unit.clone()).unwrap();
+        assert_eq!(
+            rejected.fate,
+            Fate::Rejected {
+                reason: RejectionReason::UnknownSchema(v3)
+            }
+        );
+        assert_eq!(authority.seq(), 1);
+        assert_eq!(authority.parked_commits().unwrap(), vec![parked_unit]);
+
+        // Admitting the schema replays parked commits.
+        let outcomes = authority.admit_schema(schema_v3).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_accepted(&outcomes[0].fate, 2);
+        assert!(authority.parked_commits().unwrap().is_empty());
+        assert_eq!(authority.schema_count(), 3);
+    }
+
+    env.crash();
+    let authority = SyncAuthority::open(&mut env, "auth_schema").unwrap();
+    assert_eq!(authority.schema_count(), 3);
+    assert_eq!(authority.schema(v1), Some(&schema_v1));
+    assert_eq!(
+        authority.merge_strategy("todos", "likes"),
+        MergeStrategy::Counter
+    );
+    assert!(authority.migration_lens(v1, v2).is_some());
+    assert_eq!(
+        authority
+            .row_migrated(&row, v2)
+            .unwrap()
+            .unwrap()
+            .cells
+            .get("headline"),
+        Some(&Value::Text("write".into()))
+    );
 }

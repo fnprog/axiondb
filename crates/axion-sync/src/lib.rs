@@ -11,6 +11,7 @@ pub mod authority;
 pub mod model;
 pub mod query;
 pub mod replica;
+pub mod schema;
 mod storage_keys;
 pub mod wire;
 
@@ -24,4 +25,5 @@ pub use query::{
     Binding, BindingId, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec, ShapeId,
 };
 pub use replica::Replica;
+pub use schema::{MigrationLens, SchemaDef};
 pub use wire::{decode_message, encode_message, SYNC_WIRE_MAGIC, SYNC_WIRE_VERSION};

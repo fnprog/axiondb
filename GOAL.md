@@ -35,7 +35,7 @@ Build **AxionDB**: a modular, deterministically verified Rust database framework
 - **Merge strategies (landed)**: counter columns are declared durably, written as additive deltas, summed by the authority with overflow rejection, and overlaid optimistically on replicas. Opt-in text-merge and set-union strategies are also durable per-column declarations with deterministic line-merge semantics; the schema catalogue will own strategy declarations next.
 - Serializable transactions (landed): recorded row/predicate read proofs, `base_seq` staleness validation, atomic `SerializationConflict` rejection, dependent cascade into durable retry storage (`rejected_commits`/`retry_rejected`/`discard_rejected`), and crash persistence.
 - Authorization: RLS read/write policies expressed as query shapes bound to authenticated claims, authority-only definitive verdicts, default deny, and policy-atomic subscription shipping.
-- Schema evolution: content-addressed schema versions, read-time migration lenses, unknown-schema commit parking, and policy pinning to schema versions.
+- Schema evolution (landed): content-addressed schema versions, durable strategy declarations, read-time migration lenses, unknown-schema commit parking/replay; policy pinning to schema versions remains.
 - Client bindings and transports behind edge crates: shared durable client groups, WASM/NAPI/FFI adapters, chunked poke framing, reconnect/resume, and raw-JSON/HTTP or streaming adapters without adding kernel dependencies.
 - Sync DST expansion: multi-replica offline/concurrent edits, partitions, duplicate/reordered messages, crash points around persistence/ack, byte-pinned wire fixtures, decoder fuzzing, differential oracle (local query evaluation vs authority result at `Settled`), and convergence/resync-equals-fresh invariants.
 
@@ -44,7 +44,7 @@ Build **AxionDB**: a modular, deterministically verified Rust database framework
 - **Full server-side incremental view maintenance (IVM) and always-on maintained subscription views**: start with query-driven row shipping plus client-local query evaluation; add maintained views only for scale-sensitive shapes later.
 - **Jazz's full feature surface**: E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, and native relay tiers.
 - **Text-merge/set-union merge strategies**: landed as opt-in line-oriented strategies; richer text heuristics remain deferred.
-- **RLS policies and schema migration lenses/catalogue**: first slice carries `SchemaVersion` and `base_seq` fields and a lightweight strategy registry, but does not yet maintain a schema catalogue or enforce policies; unknown-schema parking lands with the catalogue.
+- **RLS policies in sync** remain pending; schema catalogue and migration lenses have landed.
 - **Edge bindings/transports** (WASM/NAPI/FFI/HTTP/WebSocket). Start on `SimNetwork` and in-process framed messages; edge crates carry external dependencies later.
 - **Client-side mutator APIs, query manager UX, TTL/cached-got distinctions, multi-client groups, and client-group GC**: sync foundation first, then SDK ergonomics.
 
