@@ -24,7 +24,8 @@ pub use model::{
 };
 pub use policy::RlsPolicy;
 pub use query::{
-    Binding, BindingId, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec, ShapeId,
+    AggregateSpec, Binding, BindingId, Operand, QueryFilter, QueryInclude, QueryKey, QueryShape,
+    QuerySpec, ShapeId,
 };
 pub use replica::Replica;
 pub use schema::{MigrationLens, SchemaDef};

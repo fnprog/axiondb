@@ -9,10 +9,12 @@ use crate::model::{
     SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
 };
 use crate::policy::{decode_policy, encode_policy};
-use crate::query::{Binding, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec};
+use crate::query::{
+    AggregateSpec, Binding, Operand, QueryFilter, QueryInclude, QueryKey, QueryShape, QuerySpec,
+};
 
 pub const SYNC_WIRE_MAGIC: u32 = 0x4158_5359; // "AXSY"
-pub const SYNC_WIRE_VERSION: u16 = 4;
+pub const SYNC_WIRE_VERSION: u16 = 5;
 
 const TAG_COMMIT: u8 = 1;
 const TAG_FATE: u8 = 2;
@@ -238,6 +240,35 @@ fn put_query_shape(buf: &mut Vec<u8>, shape: &QueryShape) {
     for filter in &shape.filters {
         put_str(buf, &filter.column);
         put_operand(buf, &filter.operand);
+    }
+    put_u32(
+        buf,
+        u32::try_from(shape.includes.len()).expect("query include count exceeds u32::MAX"),
+    );
+    for include in &shape.includes {
+        put_str(buf, &include.table);
+        put_str(buf, &include.local_column);
+        put_str(buf, &include.remote_column);
+    }
+    match &shape.aggregate {
+        None => buf.push(0),
+        Some(AggregateSpec::Count) => buf.push(1),
+        Some(AggregateSpec::Sum(column)) => {
+            buf.push(2);
+            put_str(buf, column);
+        }
+        Some(AggregateSpec::Min(column)) => {
+            buf.push(3);
+            put_str(buf, column);
+        }
+        Some(AggregateSpec::Max(column)) => {
+            buf.push(4);
+            put_str(buf, column);
+        }
+        Some(AggregateSpec::Avg(column)) => {
+            buf.push(5);
+            put_str(buf, column);
+        }
     }
 }
 
@@ -706,6 +737,28 @@ impl<'a> Reader<'a> {
             let operand = self.read_operand()?;
             filters.push(QueryFilter { column, operand });
         }
+        let include_count = self.read_u32()? as usize;
+        let mut includes = Vec::with_capacity(include_count.min(1024));
+        for _ in 0..include_count {
+            includes.push(QueryInclude {
+                table: self.read_str()?,
+                local_column: self.read_str()?,
+                remote_column: self.read_str()?,
+            });
+        }
+        let aggregate = match self.read_u8()? {
+            0 => None,
+            1 => Some(AggregateSpec::Count),
+            2 => Some(AggregateSpec::Sum(self.read_str()?)),
+            3 => Some(AggregateSpec::Min(self.read_str()?)),
+            4 => Some(AggregateSpec::Max(self.read_str()?)),
+            5 => Some(AggregateSpec::Avg(self.read_str()?)),
+            other => {
+                return Err(SyncError::Codec(format!(
+                    "invalid query aggregate tag {other}"
+                )))
+            }
+        };
         let binding_count = self.read_u32()? as usize;
         let mut params = BTreeMap::new();
         for _ in 0..binding_count {
@@ -722,6 +775,8 @@ impl<'a> Reader<'a> {
                 table,
                 schema_version,
                 filters,
+                includes,
+                aggregate,
             },
             binding: Binding { params },
         })

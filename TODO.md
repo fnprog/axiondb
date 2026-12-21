@@ -70,14 +70,19 @@
   - [x] Persisted desired/got query sets, per-client-group CVR cursors/memberships on authority, per-query cursors/memberships/cache eviction on replica
   - [x] `SetDesired`/`Subscribe`/`QueryRows`/`AccessLost` protocol, incremental delta delivery, reset fallback on unknown/stale cursor, stale response ignoring
   - [x] Local query evaluation over confirmed rows plus pending offline writes; crash recovery and multi-seed lossy-network DST
-- [ ] Query sync expansion: joins/includes/aggregates, shape coverage/maintained views, TTL/eviction policy, multi-client groups
+- [x] Query sync includes and aggregates (direct includes shipping + local joined evaluation, local Count/Sum/Min/Max/Avg aggregates)
+- [ ] Query sync shape coverage/maintained views, TTL/eviction policy, multi-client groups
 - [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [x] Move strategy declarations into schema catalogue
 - [x] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
 - [x] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
 - [x] Schema catalogue: content-addressed versions, read-time migration lenses, unknown-schema commit parking
-- [ ] Edge bindings/transports behind separate crates: client groups/shared store, chunked pokes, reconnect/resume, WASM/NAPI/FFI/HTTP/WebSocket adapters
+- [x] Edge/example slice:
+  - [x] `axion-sync-server`: std-only HTTP sync authority adapter (`POST /sync` framed message batches, `/health`, static serving, persisted authority via `OsEnv`)
+  - [x] `packages/axion-sync-client`: TypeScript local-first client package (v5 wire codec, localStorage/MemoryStorage persistence, pending overlays, query subscriptions, `AccessLost` eviction, counter deltas, event/change subscriptions, Node smoke test)
+  - [x] `examples/sync-notes`: browser web app using the TS client with per-tab node identity, offline simulation, live query filter, archive eviction, counter likes, and sync activity log
+- [ ] Edge expansion: WASM/NAPI/FFI bindings, WebSocket/SSE/streaming transport, chunked poke framing, shared multi-client groups, reconnect/resume UX
 - [ ] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
 ### Deferred Initially (Skip for Early Phase 5)
@@ -86,4 +91,4 @@
 - [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
 - [ ] (deferred) Text-merge/set-union strategies beyond column LWW + counter deltas
 - [ ] (deferred) Schema catalogue/lenses, RLS policy enforcement, serializable read-set conflict checks, rejected retry storage
-- [ ] (deferred) WASM/NAPI/FFI/HTTP/WebSocket edge crates and multi-client group GC/TTL/cached-got ergonomics
+- [ ] (deferred) WASM/NAPI/FFI bindings, streaming/WebSocket transports, shared multi-client groups, and client-group GC/TTL/cached-got ergonomics (HTTP authority adapter, TS client package, and web example have landed)

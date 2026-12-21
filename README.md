@@ -17,7 +17,8 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
-| `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, and claim-bound RLS policies shipped atomically, and versioned wire framing over `RowStore`. |
+| `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, and query includes/aggregates, and versioned wire framing over `RowStore`. |
+| `axion-sync-server` | Std-only HTTP sync authority adapter for local-first examples: `POST /sync` length-prefixed `SyncMessage` batches, `/health`, and static file serving with configurable data dir. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |
@@ -55,3 +56,17 @@ Reproduce a specific failure seed in the test suite:
 $env:AXION_SEED = "42"
 cargo test -p axion-wal --test dst_crash_recovery
 ```
+
+## Local-First Web Example & TypeScript Client
+
+Run the local-first collaborative notes example (server + static app from the repo root):
+
+```sh
+cargo run -p axion-sync-server
+# open http://127.0.0.1:8787/examples/sync-notes/
+```
+
+- `examples/sync-notes/`: browser app exercising offline local writes, query subscriptions, `AccessLost` eviction, and counter merge (`notes.likes`).
+- `packages/axion-sync-client/`: TypeScript local-first client package (`@axiondb/sync-client`) implementing the v5 sync wire protocol, localStorage/MemoryStorage persistence, query subscriptions, and pending overlays. Build with `npx tsc -p packages/axion-sync-client/tsconfig.json`.
+- `crates/axion-sync-server/`: std-only HTTP authority adapter over `axion-sync` and `OsEnv`.
+- Run the Node integration smoke test against a server: see `packages/axion-sync-client/test/smoke.mjs` and `examples/sync-notes/README.md`.

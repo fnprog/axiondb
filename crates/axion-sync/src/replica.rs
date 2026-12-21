@@ -437,6 +437,86 @@ impl<E: Environment> Replica<E> {
             .collect())
     }
 
+    /// Local-first query evaluation including directly included related rows.
+    pub fn query_joined_rows(&self, spec: &QuerySpec) -> Result<Vec<LocalRow>, SyncError> {
+        spec.validate()?;
+        let all = self.query_all_local_rows()?;
+        let primary: Vec<LocalRow> = all
+            .iter()
+            .filter(|row| spec.matches_row(&row.key, &row.cells, row.deleted))
+            .cloned()
+            .collect();
+        let mut out = primary.clone();
+        for include in &spec.shape.includes {
+            let mut values: Vec<Value> = Vec::new();
+            for row in &primary {
+                if row.key.table == spec.shape.table && !row.deleted {
+                    if let Some(value) = row.cells.get(&include.local_column) {
+                        if !values.contains(value) {
+                            values.push(value.clone());
+                        }
+                    }
+                }
+            }
+            if values.is_empty() {
+                continue;
+            }
+            for row in &all {
+                if row.key.table == include.table
+                    && !row.deleted
+                    && !out.iter().any(|existing| existing.key == row.key)
+                    && row
+                        .cells
+                        .get(&include.remote_column)
+                        .is_some_and(|value| values.contains(value))
+                {
+                    out.push(row.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn query_all_local_rows(&self) -> Result<Vec<LocalRow>, SyncError> {
+        let mut rows: BTreeMap<RowKey, LocalRow> = BTreeMap::new();
+        for image in self.confirmed_rows()? {
+            rows.insert(
+                image.key.clone(),
+                LocalRow {
+                    key: image.key,
+                    cells: image.cells,
+                    deleted: image.deleted,
+                    confirmed_seq: image.seq,
+                    pending: false,
+                },
+            );
+        }
+        for unit in self.pending_commits()? {
+            for patch in &unit.patches {
+                let local = rows.entry(patch.key.clone()).or_insert_with(|| LocalRow {
+                    key: patch.key.clone(),
+                    cells: BTreeMap::new(),
+                    deleted: false,
+                    confirmed_seq: 0,
+                    pending: false,
+                });
+                local.pending = true;
+                let mut cells = std::mem::take(&mut local.cells);
+                let mut deleted = local.deleted;
+                apply_patch_overlay(&mut cells, &mut deleted, patch)?;
+                local.cells = cells;
+                local.deleted = deleted;
+            }
+        }
+        Ok(rows.into_values().collect())
+    }
+
+    /// Evaluates a shape's aggregate over local primary matching rows.
+    pub fn query_aggregate(&self, spec: &QuerySpec) -> Result<Option<Value>, SyncError> {
+        let rows = self.query_rows(spec)?;
+        spec.aggregate_value(&rows)
+    }
+
     /// Applies an authority message batch atomically. Stale rows/settlements
     /// never move local state backward; duplicate rows/fates are idempotent.
     pub fn apply_messages(&mut self, messages: &[SyncMessage]) -> Result<(), SyncError> {

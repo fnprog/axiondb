@@ -948,12 +948,8 @@ impl<E: Environment> SyncAuthority<E> {
             (Some(_), None) => true,
         };
 
-        let current: BTreeMap<RowKey, RowImage> = self
-            .rows_since(0)?
-            .into_iter()
-            .filter(|image| query.matches_row(&image.key, &image.cells, image.deleted))
-            .map(|image| (image.key.clone(), image))
-            .collect();
+        let all_rows = self.rows_since(0)?;
+        let current: BTreeMap<RowKey, RowImage> = query.expanded_rows(&all_rows);
 
         let mut rows = Vec::new();
         let mut removed = Vec::new();

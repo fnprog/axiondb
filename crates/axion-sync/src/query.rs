@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_schema::Value;
+use axion_schema::{cmp_value, Value};
 
-use crate::model::{RowKey, SchemaVersion, SyncError};
+use crate::model::{RowImage, RowKey, SchemaVersion, SyncError};
 
 /// Content-addressed query shape identity (includes schema version).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -77,12 +77,60 @@ impl QueryFilter {
     }
 }
 
-/// Content-addressed query shape: table + schema version + equality filters.
+/// Included related rows: ship rows from `table` whose `remote_column` equals
+/// a selected primary row's `local_column`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryInclude {
+    pub table: String,
+    pub local_column: String,
+    pub remote_column: String,
+}
+
+impl QueryInclude {
+    pub fn new(
+        table: impl Into<String>,
+        local_column: impl Into<String>,
+        remote_column: impl Into<String>,
+    ) -> Self {
+        Self {
+            table: table.into(),
+            local_column: local_column.into(),
+            remote_column: remote_column.into(),
+        }
+    }
+}
+
+/// Aggregate computed locally over a query shape's matching rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggregateSpec {
+    Count,
+    Sum(String),
+    Min(String),
+    Max(String),
+    Avg(String),
+}
+
+impl AggregateSpec {
+    pub fn column(&self) -> Option<&str> {
+        match self {
+            AggregateSpec::Count => None,
+            AggregateSpec::Sum(column)
+            | AggregateSpec::Min(column)
+            | AggregateSpec::Max(column)
+            | AggregateSpec::Avg(column) => Some(column.as_str()),
+        }
+    }
+}
+
+/// Content-addressed query shape: table + schema version + equality filters,
+/// optional includes and optional aggregate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryShape {
     pub table: String,
     pub schema_version: SchemaVersion,
     pub filters: Vec<QueryFilter>,
+    pub includes: Vec<QueryInclude>,
+    pub aggregate: Option<AggregateSpec>,
 }
 
 impl QueryShape {
@@ -91,6 +139,8 @@ impl QueryShape {
             table: table.into(),
             schema_version,
             filters: Vec::new(),
+            includes: Vec::new(),
+            aggregate: None,
         }
     }
 
@@ -103,6 +153,16 @@ impl QueryShape {
     pub fn filter_param(mut self, column: impl Into<String>, param: impl Into<String>) -> Self {
         self.filters
             .push(QueryFilter::new(column, Operand::Param(param.into())));
+        self
+    }
+
+    pub fn include(mut self, include: QueryInclude) -> Self {
+        self.includes.push(include);
+        self
+    }
+
+    pub fn aggregate(mut self, aggregate: AggregateSpec) -> Self {
+        self.aggregate = Some(aggregate);
         self
     }
 
@@ -133,6 +193,30 @@ impl QueryShape {
                 }
             }
         }
+        for include in &self.includes {
+            if include.table.is_empty()
+                || include.local_column.is_empty()
+                || include.remote_column.is_empty()
+            {
+                return Err(SyncError::InvalidQuery(
+                    "query include table/columns must not be empty".to_string(),
+                ));
+            }
+        }
+        if let Some(aggregate) = &self.aggregate {
+            if matches!(
+                aggregate,
+                AggregateSpec::Sum(c)
+                    | AggregateSpec::Min(c)
+                    | AggregateSpec::Max(c)
+                    | AggregateSpec::Avg(c)
+                    if c.is_empty()
+            ) {
+                return Err(SyncError::InvalidQuery(
+                    "query aggregate column must not be empty".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -144,7 +228,7 @@ impl QueryShape {
                 .then_with(|| operand_canonical(&a.operand).cmp(&operand_canonical(&b.operand)))
         });
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"axqshape-v1");
+        bytes.extend_from_slice(b"axqshape-v2");
         put_str(&mut bytes, &self.table);
         bytes.extend_from_slice(&self.schema_version.0.to_le_bytes());
         bytes.extend_from_slice(&(filters.len() as u32).to_le_bytes());
@@ -159,6 +243,32 @@ impl QueryShape {
                     bytes.push(1);
                     put_str(&mut bytes, name);
                 }
+            }
+        }
+        bytes.extend_from_slice(&(self.includes.len() as u32).to_le_bytes());
+        for include in &self.includes {
+            put_str(&mut bytes, &include.table);
+            put_str(&mut bytes, &include.local_column);
+            put_str(&mut bytes, &include.remote_column);
+        }
+        match &self.aggregate {
+            None => bytes.push(0),
+            Some(AggregateSpec::Count) => bytes.push(1),
+            Some(AggregateSpec::Sum(column)) => {
+                bytes.push(2);
+                put_str(&mut bytes, column);
+            }
+            Some(AggregateSpec::Min(column)) => {
+                bytes.push(3);
+                put_str(&mut bytes, column);
+            }
+            Some(AggregateSpec::Max(column)) => {
+                bytes.push(4);
+                put_str(&mut bytes, column);
+            }
+            Some(AggregateSpec::Avg(column)) => {
+                bytes.push(5);
+                put_str(&mut bytes, column);
             }
         }
         ShapeId(hash128(&bytes))
@@ -266,6 +376,138 @@ impl QuerySpec {
             }
         }
         true
+    }
+
+    /// Selects primary matching rows plus rows referenced by `includes`.
+    pub fn expanded_rows(
+        &self,
+        all_rows: &[RowImage],
+    ) -> BTreeMap<RowKey, RowImage> {
+        let mut selected: BTreeMap<RowKey, RowImage> = all_rows
+            .iter()
+            .filter(|image| self.matches_row(&image.key, &image.cells, image.deleted))
+            .map(|image| (image.key.clone(), image.clone()))
+            .collect();
+        for include in &self.shape.includes {
+            let mut values: Vec<Value> = Vec::new();
+            for image in selected.values() {
+                if image.key.table == self.shape.table && !image.deleted {
+                    if let Some(value) = image.cells.get(&include.local_column) {
+                        if !values.contains(value) {
+                            values.push(value.clone());
+                        }
+                    }
+                }
+            }
+            if values.is_empty() {
+                continue;
+            }
+            for image in all_rows {
+                if image.key.table != include.table || image.deleted {
+                    continue;
+                }
+                if selected.contains_key(&image.key) {
+                    continue;
+                }
+                if let Some(remote) = image.cells.get(&include.remote_column) {
+                    if values.contains(remote) {
+                        selected.insert(image.key.clone(), image.clone());
+                    }
+                }
+            }
+        }
+        selected
+    }
+
+    /// Evaluates the shape's aggregate over local rows (primary matching rows
+    /// are selected when `rows` is not already filtered).
+    pub fn aggregate_value(
+        &self,
+        rows: &[crate::model::LocalRow],
+    ) -> Result<Option<Value>, SyncError> {
+        let Some(aggregate) = &self.shape.aggregate else {
+            return Ok(None);
+        };
+        let matching: Vec<&crate::model::LocalRow> = rows
+            .iter()
+            .filter(|row| self.matches_row(&row.key, &row.cells, row.deleted))
+            .collect();
+        match aggregate {
+            AggregateSpec::Count => Ok(Some(Value::Int(matching.len() as i64))),
+            AggregateSpec::Sum(column)
+            | AggregateSpec::Min(column)
+            | AggregateSpec::Max(column)
+            | AggregateSpec::Avg(column) => {
+                let values: Vec<&Value> = matching
+                    .iter()
+                    .filter_map(|row| row.cells.get(column))
+                    .filter(|value| !matches!(value, Value::Null))
+                    .collect();
+                if values.is_empty() {
+                    return Ok(Some(Value::Null));
+                }
+                match aggregate {
+                    AggregateSpec::Sum(_) => {
+                        if values.iter().all(|v| matches!(v, Value::Int(_))) {
+                            let sum: i64 = values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(x) => *x,
+                                    _ => 0,
+                                })
+                                .sum();
+                            Ok(Some(Value::Int(sum)))
+                        } else {
+                            let sum: f64 = values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(x) => *x as f64,
+                                    Value::Float(x) => *x,
+                                    _ => 0.0,
+                                })
+                                .sum();
+                            Ok(Some(Value::Float(sum)))
+                        }
+                    }
+                    AggregateSpec::Min(_) | AggregateSpec::Max(_) => {
+                        let want_min = matches!(aggregate, AggregateSpec::Min(_));
+                        let mut best = values[0];
+                        for value in values.iter().skip(1) {
+                            let ord = cmp_value(value, best);
+                            if (want_min && ord == std::cmp::Ordering::Less)
+                                || (!want_min && ord == std::cmp::Ordering::Greater)
+                            {
+                                best = value;
+                            }
+                        }
+                        Ok(Some(best.clone()))
+                    }
+                    AggregateSpec::Avg(_) => {
+                        let mut sum = 0.0f64;
+                        let mut count = 0usize;
+                        for value in &values {
+                            match value {
+                                Value::Int(x) => {
+                                    sum += *x as f64;
+                                    count += 1;
+                                }
+                                Value::Float(x) => {
+                                    sum += *x;
+                                    count += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if count == 0 {
+                            Ok(Some(Value::Null))
+                        } else {
+                            Ok(Some(Value::Float(sum / count as f64)))
+                        }
+                    }
+                    AggregateSpec::Count => unreachable!(),
+                }
+            }
+        }
     }
 }
 

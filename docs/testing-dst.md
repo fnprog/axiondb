@@ -83,7 +83,14 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 ### Query-Driven Sync & Merge Strategy DST
 - `axion-sync` `dst_sync` query tests cover content-addressed shape/binding IDs (schema-version sensitive), reset vs incremental deltas, stale reset ignoring, `AccessLost` eviction, unsubscribe cleanup, local query results over pending offline inserts, and crash recovery of desired/got sets, cursors, and memberships.
 - Multi-seed lossy-network query sync verifies convergence and eviction under packet drops, duplicates, and reordering (server cursor mismatch falls back to whole-result reset).
+- Query expansion tests verify include shape IDs, wire roundtrip, authority shipping of primary+included rows and incremental inclusion updates, local joined-row evaluation, and local aggregate evaluation (count/sum/avg/min).
 - Sync RLS tests verify default deny, claim-bound read/write filtering, authority-only verdicts, `PolicyDenied` without seq consumption, atomic policy version shipping over wire, stale-version ignore, and crash persistence on authority and replica.
 - Schema catalogue tests verify content-addressed versions, strategy declarations loaded from schemas, read-time migration lens paths, unknown-schema commit parking/replay, and crash persistence of schemas/lenses/strategies.
 - Serializable commit tests verify stale/matching row proofs, predicate proof conflicts across row transitions, base_seq staleness, atomic rejection without seq consumption, dependent cascade into rejected storage, and crash-persisted retry/discard.
 - Counter-strategy tests verify concurrent offline deltas sum correctly, local optimistic overlays show base + delta, direct sets/undeclared deltas/overflow reject atomically without consuming `seq`, and strategy declarations survive crash recovery. Text-merge/set-union tests verify deterministic ordered/sorted line merging, idempotent re-merge, non-text rejection, and crash persistence of strategy tags.
+
+### Web Example / TypeScript Client Integration
+
+- `crates/axion-sync-server` unit tests cover framed batch roundtrip/errors and static path decoding.
+- `packages/axion-sync-client/test/smoke.mjs` starts from the built TS package and exercises the real v5 wire protocol against a running `axion-sync-server`: two independent MemoryStorage replicas, query subscription reset/delta, pending local overlays, concurrent counter deltas summed by the authority, archive leaving the query with `AccessLost` eviction, and switching to the archived query.
+- `examples/sync-notes/` exercises the same flow in a browser with per-tab node identity, offline simulation, and query filter switching.

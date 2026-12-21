@@ -5,8 +5,9 @@ use axion_hal::{
 };
 use axion_schema::{ColumnType, Value};
 use axion_sync::{
-    decode_message, encode_message, Binding, CommitUnit, DurabilityTier, Fate, MergeStrategy,
-    MigrationLens, NodeId, QueryShape, QuerySpec, ReadProof, RejectionReason, Replica, RowImage,
+    decode_message, encode_message, AggregateSpec, Binding, CommitUnit, DurabilityTier, Fate,
+    MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
+    RejectionReason, Replica, RowImage,
     RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
     SyncMessage, TxId, TxTime,
 };
@@ -2207,4 +2208,186 @@ fn rls_policies_authorize_claims_and_ship_atomically() {
     let authority = SyncAuthority::open(&mut env, "auth_rls").unwrap();
     assert_eq!(authority.policy_version(), 2);
     assert_eq!(authority.policy("todos"), Some(&policy_v2));
+}
+
+#[test]
+fn query_sync_includes_and_aggregates_local_evaluation() {
+    let mut auth_env = lossless_env(60);
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_inc").unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(
+                b"t1",
+                &[
+                    ("title", Value::Text("one".into())),
+                    ("done", Value::Bool(false)),
+                    ("owner_id", Value::Int(1)),
+                    ("score", Value::Int(10)),
+                ],
+            )],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(
+                b"t2",
+                &[
+                    ("title", Value::Text("two".into())),
+                    ("done", Value::Bool(false)),
+                    ("owner_id", Value::Int(1)),
+                    ("score", Value::Int(5)),
+                ],
+            )],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            3,
+            vec![
+                make_patch(b"t3", &[("title", Value::Text("done".into())), ("done", Value::Bool(true))]),
+            ],
+        ))
+        .unwrap();
+    let user_row = RowKey::new("users", b"u1".to_vec());
+    authority
+        .commit(direct_commit(
+            2,
+            4,
+            vec![RowPatch::new(user_row.clone())
+                .set("id", Value::Int(1))
+                .set("name", Value::Text("Alice".into()))],
+        ))
+        .unwrap();
+
+    let shape = QueryShape::new("todos", schema())
+        .filter_eq("done", Value::Bool(false))
+        .include(QueryInclude::new("users", "owner_id", "id"));
+    assert_ne!(
+        shape.clone().shape_id(),
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .shape_id()
+    );
+    let spec = QuerySpec::new(shape.clone(), Binding::new());
+    let wire = encode_message(&SyncMessage::Subscribe {
+        group_id: node(2),
+        query: spec.clone(),
+        since: None,
+    });
+    assert_eq!(decode_message(&wire).unwrap(), SyncMessage::Subscribe {
+        group_id: node(2),
+        query: spec.clone(),
+        since: None,
+    });
+
+    let replies = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: None,
+        })
+        .unwrap();
+    let query_rows = replies
+        .iter()
+        .find_map(|msg| match msg {
+            SyncMessage::QueryRows { rows, reset, .. } => Some((rows.clone(), *reset)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(query_rows.1);
+    let keys: Vec<String> = query_rows
+        .0
+        .iter()
+        .map(|row| format!("{}:{}", row.key.table, String::from_utf8_lossy(&row.key.key)))
+        .collect();
+    assert_eq!(keys, vec!["todos:t1", "todos:t2", "users:u1"]);
+
+    let mut replica_env = lossless_env(61);
+    let mut replica = Replica::open(&mut replica_env, "rep_inc", node(2)).unwrap();
+    replica.subscribe(spec.clone()).unwrap();
+    replica.apply_messages(&replies).unwrap();
+    let joined = replica.query_joined_rows(&spec).unwrap();
+    let joined_keys: Vec<String> = joined
+        .iter()
+        .map(|row| format!("{}:{}", row.key.table, String::from_utf8_lossy(&row.key.key)))
+        .collect();
+    assert_eq!(joined_keys, vec!["todos:t1", "todos:t2", "users:u1"]);
+    assert_eq!(replica.query_aggregate(&spec).unwrap(), None);
+    let count_spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .aggregate(AggregateSpec::Count),
+        Binding::new(),
+    );
+    assert_eq!(
+        replica.query_aggregate(&count_spec).unwrap().unwrap(),
+        Value::Int(2)
+    );
+
+    let sum_spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .aggregate(AggregateSpec::Sum("score".into())),
+        Binding::new(),
+    );
+    assert_eq!(
+        replica.query_aggregate(&sum_spec).unwrap().unwrap(),
+        Value::Int(15)
+    );
+    let avg_spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .aggregate(AggregateSpec::Avg("score".into())),
+        Binding::new(),
+    );
+    assert_eq!(
+        replica.query_aggregate(&avg_spec).unwrap().unwrap(),
+        Value::Float(7.5)
+    );
+    let min_spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .aggregate(AggregateSpec::Min("score".into())),
+        Binding::new(),
+    );
+    assert_eq!(
+        replica.query_aggregate(&min_spec).unwrap().unwrap(),
+        Value::Int(5)
+    );
+
+    // Updating an included row reships it incrementally.
+    let cursor = authority.query_cursor(&node(2), &spec.key()).unwrap().unwrap();
+    authority
+        .commit(direct_commit(
+            2,
+            5,
+            vec![RowPatch::new(user_row.clone()).set("name", Value::Text("Alice B".into()))],
+        ))
+        .unwrap();
+    let delta = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: Some(cursor),
+        })
+        .unwrap();
+    let changed = delta
+        .iter()
+        .find_map(|msg| match msg {
+            SyncMessage::QueryRows { rows, reset, .. } => Some((rows.clone(), *reset)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!changed.1);
+    assert_eq!(changed.0.len(), 1);
+    assert_eq!(changed.0[0].key, user_row);
+    assert_eq!(
+        changed.0[0].cells.get("name"),
+        Some(&Value::Text("Alice B".into()))
+    );
 }
