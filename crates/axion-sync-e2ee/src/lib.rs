@@ -10,13 +10,59 @@ use std::collections::BTreeSet;
 
 use axion_crypto::{open_bytes, seal_bytes, CryptoKey, Nonce, KEY_SIZE, NONCE_SIZE};
 use axion_hal::{Environment, IoError, IoResult};
-use axion_schema::Value;
-use axion_sync::{LocalRow, RowImage, RowKey, RowPatch};
+use axion_schema::{cmp_value, Value};
+use axion_sync::{AggregateSpec, LocalRow, RowImage, RowKey, RowPatch};
 use ring::hmac;
 
 pub const E2EE_MAGIC: u32 = 0x4158_4532; // "AXE2"
 pub const E2EE_VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + NONCE_SIZE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptedFilterOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl EncryptedFilterOp {
+    fn matches(self, ord: std::cmp::Ordering) -> bool {
+        match self {
+            EncryptedFilterOp::Eq => ord == std::cmp::Ordering::Equal,
+            EncryptedFilterOp::Ne => ord != std::cmp::Ordering::Equal,
+            EncryptedFilterOp::Lt => ord == std::cmp::Ordering::Less,
+            EncryptedFilterOp::Le => ord != std::cmp::Ordering::Greater,
+            EncryptedFilterOp::Gt => ord == std::cmp::Ordering::Greater,
+            EncryptedFilterOp::Ge => ord != std::cmp::Ordering::Less,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedFilter {
+    pub column: String,
+    pub op: EncryptedFilterOp,
+    pub value: Value,
+}
+
+impl EncryptedFilter {
+    pub fn new(column: impl Into<String>, op: EncryptedFilterOp, value: Value) -> Self {
+        Self {
+            column: column.into(),
+            op,
+            value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedQueryResult {
+    pub rows: Vec<LocalRow>,
+    pub aggregate: Option<Value>,
+}
 
 #[derive(Debug, Clone)]
 pub struct E2eeSession {
@@ -187,6 +233,61 @@ impl E2eeSession {
         Ok(sealed)
     }
 
+    pub fn decrypt_local_rows(&self, rows: &[LocalRow]) -> IoResult<Vec<LocalRow>> {
+        rows.iter().map(|row| self.decrypt_local_row(row)).collect()
+    }
+
+    /// Client-side evaluation of range/order/aggregate queries over decrypted
+    /// rows. Metadata filtering can still be done server-side via plaintext
+    /// query columns; encrypted columns are evaluated locally by key holders.
+    pub fn evaluate_local_query(
+        &self,
+        rows: &[LocalRow],
+        filters: &[EncryptedFilter],
+        order_by: Option<(&str, bool)>,
+        aggregate: Option<&AggregateSpec>,
+    ) -> IoResult<EncryptedQueryResult> {
+        let mut matched = Vec::new();
+        for row in rows {
+            if row.deleted {
+                continue;
+            }
+            let decrypted = self.decrypt_local_row(row)?;
+            let keep = filters.iter().all(|filter| {
+                let Some(cell) = decrypted.cells.get(&filter.column) else {
+                    return false;
+                };
+                if cell.is_null() || filter.value.is_null() {
+                    return false;
+                }
+                filter.op.matches(cmp_value(cell, &filter.value))
+            });
+            if keep {
+                matched.push(decrypted);
+            }
+        }
+        if let Some((column, ascending)) = order_by {
+            matched.sort_by(|a, b| {
+                let av = a.cells.get(column).cloned().unwrap_or(Value::Null);
+                let bv = b.cells.get(column).cloned().unwrap_or(Value::Null);
+                let ord = cmp_value(&av, &bv);
+                if ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        let aggregate_value = match aggregate {
+            Some(spec) => Some(compute_aggregate(&matched, spec)),
+            None => None,
+        };
+        Ok(EncryptedQueryResult {
+            rows: matched,
+            aggregate: aggregate_value,
+        })
+    }
+
     pub fn decrypt_cells(
         &self,
         row_key: &RowKey,
@@ -215,6 +316,87 @@ impl E2eeSession {
         let mut out = row.clone();
         out.cells = self.decrypt_cells(&row.key, &row.cells)?;
         Ok(out)
+    }
+}
+
+fn compute_aggregate(rows: &[LocalRow], spec: &AggregateSpec) -> Value {
+    match spec {
+        AggregateSpec::Count => Value::Int(rows.len() as i64),
+        AggregateSpec::Sum(column)
+        | AggregateSpec::Min(column)
+        | AggregateSpec::Max(column)
+        | AggregateSpec::Avg(column) => {
+            let values: Vec<&Value> = rows
+                .iter()
+                .filter_map(|row| row.cells.get(column))
+                .filter(|value| !value.is_null())
+                .collect();
+            if values.is_empty() {
+                return Value::Null;
+            }
+            match spec {
+                AggregateSpec::Sum(_) => {
+                    if values.iter().all(|v| matches!(v, Value::Int(_))) {
+                        Value::Int(
+                            values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(x) => *x,
+                                    _ => 0,
+                                })
+                                .sum(),
+                        )
+                    } else {
+                        Value::Float(
+                            values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(x) => *x as f64,
+                                    Value::Float(x) => *x,
+                                    _ => 0.0,
+                                })
+                                .sum(),
+                        )
+                    }
+                }
+                AggregateSpec::Min(_) | AggregateSpec::Max(_) => {
+                    let want_min = matches!(spec, AggregateSpec::Min(_));
+                    let mut best = values[0];
+                    for value in values.iter().skip(1) {
+                        let ord = cmp_value(value, best);
+                        if (want_min && ord == std::cmp::Ordering::Less)
+                            || (!want_min && ord == std::cmp::Ordering::Greater)
+                        {
+                            best = value;
+                        }
+                    }
+                    best.clone()
+                }
+                AggregateSpec::Avg(_) => {
+                    let mut sum = 0.0;
+                    let mut count = 0usize;
+                    for value in &values {
+                        match value {
+                            Value::Int(x) => {
+                                sum += *x as f64;
+                                count += 1;
+                            }
+                            Value::Float(x) => {
+                                sum += *x;
+                                count += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if count == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(sum / count as f64)
+                    }
+                }
+                AggregateSpec::Count => unreachable!(),
+            }
+        }
     }
 }
 

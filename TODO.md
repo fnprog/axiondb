@@ -105,4 +105,5 @@
 - [x] Cross-shard sync transactions via durable two-phase prepare/commit with idempotent crash resumption
 - [x] Native HTTP relay tier (`axion-sync-relay`: forwards sync/chunked/health with CORS and upstream error mapping)
 - [x] Server-blind E2EE equality querying via deterministic keyed blind-index cells
-- [ ] (deferred) Server-blind range/order/aggregate E2EE queries and client mutator replay (explicit design non-goal)
+- [x] Client-side encrypted range/order/aggregate E2EE evaluation (`evaluate_local_query`) after metadata-filtered shipping
+- [ ] (deferred) Server-side homomorphic/order-preserving encrypted querying and arbitrary client mutator replay (explicit design non-goal)

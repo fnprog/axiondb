@@ -205,3 +205,111 @@ fn blind_index_enables_authority_blind_equality_queries() {
     let decrypted = session.decrypt_row_image(&remote).unwrap();
     assert_eq!(decrypted.cells.get("body"), Some(&Value::Text("needle".into())));
 }
+
+#[test]
+fn encrypted_range_order_and_aggregate_queries_evaluate_locally() {
+    use axion_sync::{AggregateSpec, RowPatch};
+    use axion_sync_e2ee::{EncryptedFilter, EncryptedFilterOp};
+
+    let session = E2eeSession::new([13u8; 32])
+        .with_column("scores", "score")
+        .with_column("scores", "note");
+    let mut auth_env = SimEnv::new(84, FaultConfig::lossless());
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_e2ee_range").unwrap();
+    let mut rep_env = SimEnv::new(85, FaultConfig::lossless());
+    let mut replica = Replica::open(&mut rep_env, "rep_e2ee_range", node(2)).unwrap();
+
+    for (id, score, note) in [("1", 30, "low"), ("2", 90, "high"), ("3", 60, "mid")] {
+        let plain = RowPatch::new(RowKey::new("scores", id.as_bytes().to_vec()))
+            .set("visible", Value::Bool(true))
+            .set("score", Value::Int(score))
+            .set("note", Value::Text(note.into()));
+        let sealed = session
+            .seal_patch_with_blind_index(&mut rep_env, &plain)
+            .unwrap();
+        replica
+            .commit_local(&mut rep_env, schema(), vec![sealed])
+            .unwrap();
+        let replies = authority
+            .handle_message(replica.outbound_commits().unwrap().remove(0))
+            .unwrap();
+        replica.apply_messages(&replies).unwrap();
+    }
+    // Authority only sees ciphertext for encrypted columns.
+    let remote = authority
+        .row(&RowKey::new("scores", b"2".to_vec()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(remote.cells.get("score"), Some(Value::Blob(_))));
+    assert!(matches!(remote.cells.get("note"), Some(Value::Blob(_))));
+
+    // Metadata-only subscription ships all encrypted rows (server cannot read them).
+    let spec = QuerySpec::new(
+        QueryShape::new("scores", schema()).filter_eq("visible", Value::Bool(true)),
+        Binding::new(),
+    );
+    replica.subscribe(spec.clone()).unwrap();
+    let replies = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: None,
+        })
+        .unwrap();
+    replica.apply_messages(&replies).unwrap();
+    let local_rows = replica.query_rows(&spec).unwrap();
+    assert_eq!(local_rows.len(), 3);
+
+    let filters = vec![EncryptedFilter::new(
+        "score",
+        EncryptedFilterOp::Ge,
+        Value::Int(60),
+    )];
+    let result = session
+        .evaluate_local_query(
+            &local_rows,
+            &filters,
+            Some(("score", false)),
+            Some(&AggregateSpec::Sum("score".into())),
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.cells.get("note").cloned().unwrap())
+            .collect::<Vec<_>>(),
+        vec![Value::Text("high".into()), Value::Text("mid".into())]
+    );
+    assert_eq!(result.aggregate, Some(Value::Int(150)));
+
+    let avg = session
+        .evaluate_local_query(
+            &local_rows,
+            &filters,
+            Some(("score", true)),
+            Some(&AggregateSpec::Avg("score".into())),
+        )
+        .unwrap();
+    assert_eq!(avg.aggregate, Some(Value::Float(75.0)));
+    assert_eq!(
+        avg.rows
+            .iter()
+            .map(|row| row.cells.get("note").cloned().unwrap())
+            .collect::<Vec<_>>(),
+        vec![Value::Text("mid".into()), Value::Text("high".into())]
+    );
+    let lt = session
+        .evaluate_local_query(
+            &local_rows,
+            &[EncryptedFilter::new(
+                "score",
+                EncryptedFilterOp::Lt,
+                Value::Int(60),
+            )],
+            None,
+            Some(&AggregateSpec::Min("score".into())),
+        )
+        .unwrap();
+    assert_eq!(lt.aggregate, Some(Value::Int(30)));
+}
