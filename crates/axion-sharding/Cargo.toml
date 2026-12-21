@@ -1,0 +1,11 @@
+[package]
+name = "axion-sharding"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic shard router and multi-Raft sharded cluster simulation for AxionDB"
+
+[dependencies]
+axion-consensus = { path = "../axion-consensus" }
+axion-db = { path = "../axion-db" }
+axion-hal = { path = "../axion-hal" }
+axion-storage = { path = "../axion-storage" }

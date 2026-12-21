@@ -7,13 +7,128 @@ use axion_storage::{BatchOp, RowStore, StorageEngine, WriteBatch};
 const CMD_PUT: u8 = 1;
 const CMD_DELETE: u8 = 2;
 const CMD_BATCH: u8 = 3;
+const CMD_TXN_PREPARE: u8 = 4;
+const CMD_TXN_COMMIT: u8 = 5;
+const CMD_TXN_ABORT: u8 = 6;
+const INTERNAL_TXN_PREFIX: &[u8] = b"\x00axion:txn:";
+
+fn txn_pending_key(txn_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(INTERNAL_TXN_PREFIX.len() + 1 + 8);
+    key.extend_from_slice(INTERNAL_TXN_PREFIX);
+    key.push(b'p');
+    key.extend_from_slice(&txn_id.to_be_bytes());
+    key
+}
+
+fn txn_finished_key(txn_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(INTERNAL_TXN_PREFIX.len() + 1 + 8);
+    key.extend_from_slice(INTERNAL_TXN_PREFIX);
+    key.push(b'f');
+    key.extend_from_slice(&txn_id.to_be_bytes());
+    key
+}
+
+fn is_internal_key(key: &[u8]) -> bool {
+    key.starts_with(INTERNAL_TXN_PREFIX)
+}
+
+fn prefix_bounds(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut end = prefix.to_vec();
+    for i in (0..end.len()).rev() {
+        if end[i] < 0xFF {
+            end[i] += 1;
+            end.truncate(i + 1);
+            return (prefix.to_vec(), end);
+        }
+    }
+    end.push(0xFF);
+    (prefix.to_vec(), end)
+}
+
+fn encode_write_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    encode_batch_body(&mut buf, batch)?;
+    Ok(buf)
+}
+
+fn decode_write_batch(bytes: &[u8]) -> IoResult<WriteBatch> {
+    let mut pos = 0usize;
+    let batch = decode_batch_body(bytes, &mut pos)?;
+    if pos != bytes.len() {
+        return Err(IoError::InvalidInput(
+            "trailing bytes in staged transaction batch".to_string(),
+        ));
+    }
+    Ok(batch)
+}
 
 /// Replicated KV mutation command serialized into Raft log entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvCommand {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        key: Vec<u8>,
+    },
     Batch(WriteBatch),
+    /// First phase of a cross-shard 2PC transaction: stage writes without applying them.
+    TxnPrepare {
+        txn_id: u64,
+        batch: WriteBatch,
+    },
+    TxnCommit {
+        txn_id: u64,
+    },
+    TxnAbort {
+        txn_id: u64,
+    },
+}
+
+fn encode_batch_body(buf: &mut Vec<u8>, batch: &WriteBatch) -> IoResult<()> {
+    let count = u32::try_from(batch.len())
+        .map_err(|_| IoError::InvalidInput("batch too large".to_string()))?;
+    buf.extend_from_slice(&count.to_le_bytes());
+    for op in batch.ops() {
+        match op {
+            BatchOp::Put { key, value } => {
+                buf.push(CMD_PUT);
+                encode_bytes(buf, key)?;
+                encode_bytes(buf, value)?;
+            }
+            BatchOp::Delete { key } => {
+                buf.push(CMD_DELETE);
+                encode_bytes(buf, key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_batch_body(bytes: &[u8], pos: &mut usize) -> IoResult<WriteBatch> {
+    let count = read_u32(bytes, pos)? as usize;
+    let mut batch = WriteBatch::new();
+    for _ in 0..count {
+        let op_tag = read_u8(bytes, pos)?;
+        match op_tag {
+            CMD_PUT => {
+                let k = read_bytes(bytes, pos)?;
+                let v = read_bytes(bytes, pos)?;
+                batch.put(k, v);
+            }
+            CMD_DELETE => {
+                let k = read_bytes(bytes, pos)?;
+                batch.delete(k);
+            }
+            other => {
+                return Err(IoError::InvalidInput(format!(
+                    "unknown batch op tag: {other}"
+                )))
+            }
+        }
+    }
+    Ok(batch)
 }
 
 impl KvCommand {
@@ -36,22 +151,25 @@ impl KvCommand {
                     ));
                 }
                 buf.push(CMD_BATCH);
-                let count = u32::try_from(batch.len())
-                    .map_err(|_| IoError::InvalidInput("batch too large".to_string()))?;
-                buf.extend_from_slice(&count.to_le_bytes());
-                for op in batch.ops() {
-                    match op {
-                        BatchOp::Put { key, value } => {
-                            buf.push(CMD_PUT);
-                            encode_bytes(&mut buf, key)?;
-                            encode_bytes(&mut buf, value)?;
-                        }
-                        BatchOp::Delete { key } => {
-                            buf.push(CMD_DELETE);
-                            encode_bytes(&mut buf, key)?;
-                        }
-                    }
+                encode_batch_body(&mut buf, batch)?;
+            }
+            KvCommand::TxnPrepare { txn_id, batch } => {
+                if batch.is_empty() {
+                    return Err(IoError::InvalidInput(
+                        "empty TxnPrepare batch cannot be encoded".to_string(),
+                    ));
                 }
+                buf.push(CMD_TXN_PREPARE);
+                buf.extend_from_slice(&txn_id.to_le_bytes());
+                encode_batch_body(&mut buf, batch)?;
+            }
+            KvCommand::TxnCommit { txn_id } => {
+                buf.push(CMD_TXN_COMMIT);
+                buf.extend_from_slice(&txn_id.to_le_bytes());
+            }
+            KvCommand::TxnAbort { txn_id } => {
+                buf.push(CMD_TXN_ABORT);
+                buf.extend_from_slice(&txn_id.to_le_bytes());
             }
         }
         Ok(buf)
@@ -70,30 +188,23 @@ impl KvCommand {
                 let key = read_bytes(bytes, &mut pos)?;
                 KvCommand::Delete { key }
             }
-            CMD_BATCH => {
-                let count = read_u32(bytes, &mut pos)? as usize;
-                let mut batch = WriteBatch::new();
-                for _ in 0..count {
-                    let op_tag = read_u8(bytes, &mut pos)?;
-                    match op_tag {
-                        CMD_PUT => {
-                            let k = read_bytes(bytes, &mut pos)?;
-                            let v = read_bytes(bytes, &mut pos)?;
-                            batch.put(k, v);
-                        }
-                        CMD_DELETE => {
-                            let k = read_bytes(bytes, &mut pos)?;
-                            batch.delete(k);
-                        }
-                        other => {
-                            return Err(IoError::InvalidInput(format!(
-                                "unknown batch op tag: {other}"
-                            )))
-                        }
-                    }
+            CMD_BATCH => KvCommand::Batch(decode_batch_body(bytes, &mut pos)?),
+            CMD_TXN_PREPARE => {
+                let txn_id = read_u64(bytes, &mut pos)?;
+                let batch = decode_batch_body(bytes, &mut pos)?;
+                if batch.is_empty() {
+                    return Err(IoError::InvalidInput(
+                        "empty TxnPrepare batch".to_string(),
+                    ));
                 }
-                KvCommand::Batch(batch)
+                KvCommand::TxnPrepare { txn_id, batch }
             }
+            CMD_TXN_COMMIT => KvCommand::TxnCommit {
+                txn_id: read_u64(bytes, &mut pos)?,
+            },
+            CMD_TXN_ABORT => KvCommand::TxnAbort {
+                txn_id: read_u64(bytes, &mut pos)?,
+            },
             other => {
                 return Err(IoError::InvalidInput(format!(
                     "unknown KvCommand tag: {other}"
@@ -107,6 +218,18 @@ impl KvCommand {
         }
         Ok(cmd)
     }
+}
+
+fn read_u64(bytes: &[u8], pos: &mut usize) -> IoResult<u64> {
+    let end = pos
+        .checked_add(8)
+        .ok_or_else(|| IoError::InvalidInput("u64 read overflow".to_string()))?;
+    if end > bytes.len() {
+        return Err(IoError::UnexpectedEof);
+    }
+    let val = u64::from_le_bytes(bytes[*pos..end].try_into().unwrap());
+    *pos = end;
+    Ok(val)
 }
 
 fn encode_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> IoResult<()> {
@@ -223,6 +346,35 @@ impl<E: Environment> ReplicatedKvNode<E> {
                     KvCommand::Put { key, value } => self.store.put(&key, &value)?,
                     KvCommand::Delete { key } => self.store.delete(&key)?,
                     KvCommand::Batch(batch) => self.store.apply_batch(&batch)?,
+                    KvCommand::TxnPrepare { txn_id, batch } => {
+                        let mut staged = WriteBatch::new();
+                        staged.put(txn_pending_key(txn_id), encode_write_batch(&batch)?);
+                        // Exactly one RowStore WAL frame per Raft entry keeps
+                        // store.latest_lsn aligned with last_applied.
+                        self.store.apply_batch(&staged)?;
+                    }
+                    KvCommand::TxnCommit { txn_id } => {
+                        let pending_key = txn_pending_key(txn_id);
+                        let mut commit = WriteBatch::new();
+                        if let Some(raw) = self.store.get(&pending_key)? {
+                            let staged = decode_write_batch(&raw)?;
+                            for op in staged.ops() {
+                                match op {
+                                    BatchOp::Put { key, value } => commit.put(key.clone(), value.clone()),
+                                    BatchOp::Delete { key } => commit.delete(key.clone()),
+                                }
+                            }
+                        }
+                        commit.delete(pending_key);
+                        commit.put(txn_finished_key(txn_id), Vec::new());
+                        self.store.apply_batch(&commit)?;
+                    }
+                    KvCommand::TxnAbort { txn_id } => {
+                        let mut abort = WriteBatch::new();
+                        abort.delete(txn_pending_key(txn_id));
+                        abort.put(txn_finished_key(txn_id), Vec::new());
+                        self.store.apply_batch(&abort)?;
+                    }
                 }
                 self.last_applied = entry.index;
                 applied += 1;
@@ -243,11 +395,16 @@ impl<E: Environment> ReplicatedKvNode<E> {
     }
 
     pub fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+        if is_internal_key(key) {
+            return Ok(None);
+        }
         self.store.get(key)
     }
 
     pub fn scan(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.store.scan(start, end)
+        let mut rows = self.store.scan(start, end)?;
+        rows.retain(|(key, _)| !is_internal_key(key));
+        Ok(rows)
     }
 
     pub fn raft(&self) -> &RaftNode<E> {
@@ -258,12 +415,32 @@ impl<E: Environment> ReplicatedKvNode<E> {
         &self.store
     }
 
+    /// Deterministic byte-for-byte image of the replicated state machine storage at
+    /// the last applied Raft index.
+    pub fn storage_image_bytes(&self) -> IoResult<Vec<u8>> {
+        self.store.export_snapshot_at_lsn(self.last_applied)
+    }
+
     pub fn last_applied(&self) -> u64 {
         self.last_applied
     }
 
     pub fn compactions(&self) -> u64 {
         self.compactions
+    }
+
+    pub fn pending_txn_count(&self) -> usize {
+        let mut prefix = INTERNAL_TXN_PREFIX.to_vec();
+        prefix.push(b'p');
+        let (start, end) = prefix_bounds(&prefix);
+        self.store.scan(&start, &end).map(|rows| rows.len()).unwrap_or(0)
+    }
+
+    pub fn finished_txn_count(&self) -> usize {
+        let mut prefix = INTERNAL_TXN_PREFIX.to_vec();
+        prefix.push(b'f');
+        let (start, end) = prefix_bounds(&prefix);
+        self.store.scan(&start, &end).map(|rows| rows.len()).unwrap_or(0)
     }
 }
 
@@ -277,6 +454,9 @@ mod tests {
         batch.put(b"a", b"1");
         batch.delete(b"b");
 
+        let mut txn_batch = WriteBatch::new();
+        txn_batch.put(b"x", b"1");
+        txn_batch.delete(b"y");
         let cmds = vec![
             KvCommand::Put {
                 key: b"k1".to_vec(),
@@ -286,6 +466,12 @@ mod tests {
                 key: b"k2".to_vec(),
             },
             KvCommand::Batch(batch),
+            KvCommand::TxnPrepare {
+                txn_id: 7,
+                batch: txn_batch,
+            },
+            KvCommand::TxnCommit { txn_id: 7 },
+            KvCommand::TxnAbort { txn_id: 8 },
         ];
 
         for cmd in cmds {

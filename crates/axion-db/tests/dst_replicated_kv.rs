@@ -457,7 +457,10 @@ fn test_replicated_kv_5node_chaos_dst() {
     );
     assert!(cluster.crashes > 0, "expected node crashes during chaos run");
 
+    let mut canonical_storage: Option<(u64, Vec<u8>)> = None;
+    let mut live_nodes = 0usize;
     for node in cluster.nodes.iter().flatten() {
+        live_nodes += 1;
         assert_eq!(
             node.last_applied(),
             expected_applied,
@@ -470,5 +473,17 @@ fn test_replicated_kv_5node_chaos_dst() {
             "node {} KV state diverged",
             node.raft().id()
         );
+        let image = node.storage_image_bytes().unwrap();
+        if let Some((canonical_id, canonical)) = &canonical_storage {
+            assert_eq!(
+                &image, canonical,
+                "node {} storage image differs byte-for-byte from node {canonical_id}",
+                node.raft().id()
+            );
+        } else {
+            canonical_storage = Some((node.raft().id(), image));
+        }
     }
+    assert_eq!(live_nodes, 5, "all replicas must be recovered after heal");
+    assert!(canonical_storage.is_some());
 }
