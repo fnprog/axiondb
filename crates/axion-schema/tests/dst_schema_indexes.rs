@@ -212,6 +212,90 @@ fn test_sql_subqueries_in_exists_scalar() {
 }
 
 #[test]
+fn test_sql_correlated_subqueries_and_column_comparisons() {
+    let mut env = SimEnv::new(4248, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_corr").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+             INSERT INTO users VALUES
+                (1, 'alice'), (2, 'bob'), (3, 'carol'), (4, 'dave'), (5, 'erin');
+             INSERT INTO orders VALUES
+                (10, 1, 100), (11, 1, 25), (12, 2, 40), (13, 3, 70), (14, 4, 3);",
+        )
+        .unwrap();
+
+    let exists = engine
+        .execute_sql(
+            "SELECT u.name FROM users u
+             WHERE EXISTS (
+                SELECT o.user_id FROM orders o
+                WHERE o.user_id = u.id AND o.amount > 50
+             )
+             ORDER BY u.id ASC;",
+        )
+        .unwrap();
+    match &exists[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Text("alice".into())],
+                vec![Value::Text("carol".into())],
+            ]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let not_exists = engine
+        .execute_sql(
+            "SELECT u.name FROM users u
+             WHERE NOT EXISTS (
+                SELECT o.user_id FROM orders o
+                WHERE o.user_id = u.id
+             )
+             ORDER BY u.id ASC;",
+        )
+        .unwrap();
+    match &not_exists[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![Value::Text("erin".into())]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Correlated scalar subquery.
+    let scalar = engine
+        .execute_sql(
+            "SELECT u.name FROM users u
+             WHERE u.id = (
+                SELECT o.user_id FROM orders o
+                WHERE o.amount > 80 AND o.user_id = u.id
+             );",
+        )
+        .unwrap();
+    match &scalar[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(
+            rows,
+            &vec![vec![Value::Text("alice".into())]]
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    // Column-to-column comparison in an ordinary WHERE.
+    let column_cmp = engine
+        .execute_sql(
+            "SELECT o.id FROM orders o WHERE o.amount < o.user_id ORDER BY o.id ASC;",
+        )
+        .unwrap();
+    match &column_cmp[0] {
+        QueryResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Value::Int(14)]]),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
 fn test_sql_ctes_single_chained_and_with_join() {
     let mut env = SimEnv::new(4245, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "sql_cte").unwrap();

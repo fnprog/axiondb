@@ -266,6 +266,7 @@ enum CmpOp {
 #[derive(Debug, Clone)]
 enum Predicate {
     Cmp { col: String, op: CmpOp, val: Value },
+    CmpColumn { left: String, op: CmpOp, right: String },
     IsNull { col: String, negated: bool },
     InSubquery {
         col: String,
@@ -1117,6 +1118,18 @@ impl<'a> Parser<'a> {
                                 op,
                                 stmt: Box::new(stmt),
                             });
+                        } else if let Some(Token::Ident(right)) = self.peek().cloned() {
+                            if matches!(right.as_str(), "null" | "true" | "false") {
+                                let val = self.parse_value()?;
+                                preds.push(Predicate::Cmp { col, op, val });
+                            } else {
+                                let right = self.expect_ident()?;
+                                preds.push(Predicate::CmpColumn {
+                                    left: col,
+                                    op,
+                                    right,
+                                });
+                            }
                         } else {
                             let val = self.parse_value()?;
                             preds.push(Predicate::Cmp { col, op, val });
@@ -1171,16 +1184,46 @@ fn bind_predicates(
                     kind: BoundPredKind::IsNull(*negated),
                 });
             }
-            Predicate::InSubquery { .. }
+            Predicate::CmpColumn { .. }
+            | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. } => {
                 return Err(SchemaError::ParseError(
-                    "subquery predicate must use the general SELECT path".to_string(),
+                    "predicate must use the general SELECT path".to_string(),
                 ));
             }
         }
     }
     Ok(out)
+}
+
+fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
+    match pred {
+        Predicate::Cmp { col, .. } | Predicate::IsNull { col, .. } => {
+            resolve_joined_column(columns, col).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn resolve_scoped_col(
+    name: &str,
+    columns: &[JoinedColumn],
+    row: &[Value],
+    outer: Option<(&[JoinedColumn], &[Value])>,
+) -> Result<(Value, ColumnType), SchemaError> {
+    match resolve_joined_column(columns, name) {
+        Ok(idx) => Ok((row[idx].clone(), columns[idx].col_type)),
+        Err(SchemaError::ColumnNotFound(missing)) => {
+            if let Some((outer_cols, outer_row)) = outer {
+                let idx = resolve_joined_column(outer_cols, name)?;
+                Ok((outer_row[idx].clone(), outer_cols[idx].col_type))
+            } else {
+                Err(SchemaError::ColumnNotFound(missing))
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn predicate_has_subquery(pred: &Predicate) -> bool {
@@ -1295,11 +1338,12 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::Cmp(op.clone(), val.clone()),
             }),
-            Predicate::InSubquery { .. }
+            Predicate::CmpColumn { .. }
+            | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. } => {
                 return Err(SchemaError::ParseError(
-                    "subquery predicate passed to simple binder".to_string(),
+                    "residual predicate passed to simple binder".to_string(),
                 ))
             }
         }
@@ -1566,34 +1610,62 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    fn row_matches_subquery_preds(
+    fn row_matches_residual_preds(
         &self,
         columns: &[JoinedColumn],
         row: &[Value],
         preds: &[&Predicate],
+        outer: Option<(&[JoinedColumn], &[Value])>,
         ctes: &BTreeMap<String, CteTable>,
     ) -> Result<bool, SchemaError> {
+        let sub_outer = Some((columns, row));
         for pred in preds {
             match pred {
+                Predicate::Cmp { col, op, val } => {
+                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                    let rhs = val.coerce_for_column(col_type)?;
+                    if cell.is_null() || rhs.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(&cell, &rhs)) {
+                        return Ok(false);
+                    }
+                }
+                Predicate::IsNull { col, negated } => {
+                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                    let is_null = cell.is_null();
+                    if *negated == is_null {
+                        return Ok(false);
+                    }
+                }
+                Predicate::CmpColumn { left, op, right } => {
+                    let (lv, _) = resolve_scoped_col(left, columns, row, outer)?;
+                    let (rv, _) = resolve_scoped_col(right, columns, row, outer)?;
+                    if lv.is_null() || rv.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(&lv, &rv)) {
+                        return Ok(false);
+                    }
+                }
                 Predicate::InSubquery {
                     col,
                     negated,
                     stmt,
                 } => {
-                    let idx = resolve_joined_column(columns, col)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes)?;
+                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "IN subquery must return exactly one column".to_string(),
                         ));
                     }
-                    let cell = &row[idx];
                     let found = if cell.is_null() {
                         false
                     } else {
                         rows.iter().any(|sub_row| {
                             !sub_row[0].is_null()
-                                && cmp_value(cell, &sub_row[0]) == Ordering::Equal
+                                && cmp_value(&cell, &sub_row[0]) == Ordering::Equal
                         })
                     };
                     let ok = if *negated { !found } else { found };
@@ -1602,8 +1674,8 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 Predicate::CmpSubquery { col, op, stmt } => {
-                    let idx = resolve_joined_column(columns, col)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes)?;
+                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
                     if col_types.len() != 1 {
                         return Err(SchemaError::ParseError(
                             "scalar subquery must return exactly one column".to_string(),
@@ -1616,29 +1688,22 @@ impl<E: Environment> TableEngine<E> {
                     }
                     let scalar = rows
                         .first()
-                        .map(|r| &r[0])
-                        .cloned()
+                        .map(|r| r[0].clone())
                         .unwrap_or(Value::Null);
-                    let cell = &row[idx];
                     if cell.is_null() || scalar.is_null() {
                         return Ok(false);
                     }
-                    if !op_matches(op, cmp_value(cell, &scalar)) {
+                    if !op_matches(op, cmp_value(&cell, &scalar)) {
                         return Ok(false);
                     }
                 }
                 Predicate::Exists { negated, stmt } => {
-                    let (_, rows) = self.eval_subquery(stmt, ctes)?;
+                    let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer)?;
                     let exists = !rows.is_empty();
                     let ok = if *negated { !exists } else { exists };
                     if !ok {
                         return Ok(false);
                     }
-                }
-                other => {
-                    return Err(SchemaError::ParseError(format!(
-                        "unexpected predicate in subquery evaluator: {other:?}"
-                    )))
                 }
             }
         }
@@ -1649,6 +1714,7 @@ impl<E: Environment> TableEngine<E> {
         &self,
         stmt: &Stmt,
         ctes: &BTreeMap<String, CteTable>,
+        outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), SchemaError> {
         match stmt {
             Stmt::Select {
@@ -1669,6 +1735,7 @@ impl<E: Environment> TableEngine<E> {
                     order_by.as_slice(),
                     *limit,
                     ctes,
+                    outer,
                 )?;
                 match result {
                     QueryResult::Rows {
@@ -1866,6 +1933,7 @@ impl<E: Environment> TableEngine<E> {
         order_by: &[(String, bool)],
         limit: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
+        outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<QueryResult, SchemaError> {
         let (left_schema, mut rows) = self.load_source(table, ctes)?;
         let left_qualifier = alias.unwrap_or(table).to_string();
@@ -1924,22 +1992,22 @@ impl<E: Environment> TableEngine<E> {
             rows = combined;
         }
 
-        let simple_preds: Vec<Predicate> = predicates
+        let bindable_preds: Vec<Predicate> = predicates
             .iter()
-            .filter(|p| !predicate_has_subquery(p))
+            .filter(|p| is_inner_bindable(&columns, p))
             .cloned()
             .collect();
-        let sub_preds: Vec<&Predicate> = predicates
+        let residual_preds: Vec<&Predicate> = predicates
             .iter()
-            .filter(|p| predicate_has_subquery(p))
+            .filter(|p| !is_inner_bindable(&columns, p))
             .collect();
-        let bound = bind_predicates_joined(&columns, &simple_preds)?;
+        let bound = bind_predicates_joined(&columns, &bindable_preds)?;
         let mut matched: Vec<Vec<Value>> = Vec::new();
         for row in rows {
             if !row_matches(&row, &bound) {
                 continue;
             }
-            if self.row_matches_subquery_preds(&columns, &row, &sub_preds, ctes)? {
+            if self.row_matches_residual_preds(&columns, &row, &residual_preds, outer, ctes)? {
                 matched.push(row);
             }
         }
@@ -2153,7 +2221,9 @@ impl<E: Environment> TableEngine<E> {
                 order_by,
                 limit,
             } => {
-                let has_subquery = predicates.iter().any(predicate_has_subquery);
+                let has_subquery = predicates
+                    .iter()
+                    .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
                 let has_window = matches!(projection, Projection::Items(_));
                 if !joins.is_empty() || alias.is_some() || has_subquery || has_window {
                     let ctes = BTreeMap::new();
@@ -2166,6 +2236,7 @@ impl<E: Environment> TableEngine<E> {
                         order_by.as_slice(),
                         limit,
                         &ctes,
+                        None,
                     );
                 }
                 let schema = self.get_table(&table)?;
@@ -2296,7 +2367,7 @@ impl<E: Environment> TableEngine<E> {
             Stmt::With { ctes, body } => {
                 let mut cte_map: BTreeMap<String, CteTable> = BTreeMap::new();
                 for (name, query) in &ctes {
-                    let (columns, rows) = self.eval_subquery(query, &cte_map)?;
+                    let (columns, rows) = self.eval_subquery(query, &cte_map, None)?;
                     cte_map.insert(name.clone(), CteTable { columns, rows });
                 }
                 match *body {
@@ -2317,6 +2388,7 @@ impl<E: Environment> TableEngine<E> {
                         order_by.as_slice(),
                         limit,
                         &cte_map,
+                        None,
                     ),
                     other => Err(SchemaError::ParseError(format!(
                         "WITH body must be a SELECT, got {other:?}"

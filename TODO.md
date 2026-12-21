@@ -50,7 +50,31 @@
 - [x] PGWire Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`, `$n` parameters text/binary, portal suspension, RBAC checks)
 - [x] Uncorrelated SQL `IN`/scalar/`EXISTS` subqueries in `WHERE` (including joins inside subqueries)
 - [x] Non-recursive SQL `WITH` CTEs (single, chained, and joined)
+- [x] Correlated SQL subqueries and column-to-column `WHERE` comparisons
 - [x] SQL window functions (`ROW_NUMBER`, `RANK`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` with `PARTITION BY`/`ORDER BY` frames), projection aliases, and multi-column `ORDER BY`
 - [x] Cost-based SQL planner with persisted per-table row stats, primary-key/secondary-index range scans, and cost comparison against full scans
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
 - [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts
+
+## Phase 5 — Client-Local-First & Sync
+- [x] `axion-sync` foundation (`SyncAuthority`, `Replica`, versioned `SyncMessage` codec):
+  - [x] Immutable row-image history, per-column LWW, separate content/deletion layers, `RowKey`/`RowPatch`/`CommitUnit`/`Fate`/`DurabilityTier`
+  - [x] Replica local commits persisted before `Local` ack; pending overlay reads; HLC `TxId` with persisted high-water; node identity mismatch fails closed
+  - [x] Authority `seq` ordering, atomic `WriteBatch` + sync, `TxId` dedupe (idempotent replay / conflicting-payload rejection), malformed rejection
+  - [x] `Read`/`Rows`/`Settled` resumable snapshot-row sync with stale-row/settlement monotonicity and no cursor advance from commit replies
+  - [x] Crash/restart recovery and DST tests: offline concurrent edits, delete-vs-stale-edit, multi-seed lossy networks, wire fixture-style codec fuzz
+- [ ] Query-driven sync: content-addressed `(ShapeId, BindingId)` with schema version, desired/got queries, per-group CVR/cursors, incremental row delivery, reset fallback, `AccessLost`
+- [ ] Merge strategies: counter deltas, then opt-in text merge/set union; authority-only merging
+- [ ] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
+- [ ] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
+- [ ] Schema catalogue: content-addressed versions, read-time migration lenses, unknown-schema commit parking
+- [ ] Edge bindings/transports behind separate crates: client groups/shared store, chunked pokes, reconnect/resume, WASM/NAPI/FFI/HTTP/WebSocket adapters
+- [ ] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
+
+### Deferred Initially (Skip for First Slice)
+- [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
+- [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
+- [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
+- [ ] (deferred) Merge strategies (counter/text/set) beyond column LWW + separate deletion
+- [ ] (deferred) Schema catalogue/lenses, RLS policy enforcement, serializable read-set conflict checks, rejected retry storage
+- [ ] (deferred) WASM/NAPI/FFI/HTTP/WebSocket edge crates and client-group GC/TTL/cached-got ergonomics

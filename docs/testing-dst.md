@@ -69,3 +69,13 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - **Multi-Raft sharding**: `axion-sharding` tests deterministic CRC32C routing and batch partitioning, simulated replica faults across independent shard groups with convergence/byte-identical replica images, and cross-shard 2PC commit, explicit abort, and prepare-timeout abort paths with staged writes remaining invisible until commit.
 - **Cold-backed RowStore**: `dst_mvcc` verifies checkpointed values move to the cold snapshot index (`in_memory_version_keys() == 0`), reads/scans come from disk, active MVCC snapshots survive checkpoints that hydrate the old baseline, and reopen/recovery preserves MVCC state.
 - **At-rest encryption**: `axion-crypto` tests deterministic nonce derivation from `Environment::random_u64`, XChaCha20-Poly1305 file/snapshot roundtrips, tamper/wrong-key/truncation rejection, ciphertext non-disclosure, decoder fuzzing on random envelopes, and transparent `EncryptedEnv` random-access blocks, sparse holes, truncate/grow, RowStore/LsmStore checkpoints, and raw-file plaintext non-disclosure.
+
+## Client-Local-First Sync DST (Phase 5)
+
+`crates/axion-sync/tests/dst_sync.rs` exercises the local-first foundation deterministically:
+- Offline concurrent edits on two replicas, same-column LWW resolution, and different-column preservation after heal.
+- Delete/restore with a stale cell edit proving the separate deletion register keeps the row deleted.
+- Idempotent `TxId` dedupe, conflicting-payload rejection, malformed rejection, and rejection overlay cleanup.
+- Stale row images/older settlement never regress replica state; commit replies never advance the read cursor.
+- Authority and replica crash/reopen recovery preserving `seq`, history, dedupe, pending commits, node identity, HLC high-water, rows, and cursors.
+- Multi-seed `SimNetwork` runs with packet drops, duplicates, and variable delay converging all replicas to the authority state, plus versioned wire roundtrip/error/mutation fuzzing.
