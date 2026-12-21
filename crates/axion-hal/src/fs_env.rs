@@ -62,6 +62,7 @@ mod sys {
     pub const IORING_OP_FSYNC: u8 = 3;
     pub const IORING_OP_READ: u8 = 22;
     pub const IORING_OP_WRITE: u8 = 23;
+    pub const IORING_OP_FTRUNCATE: u8 = 55;
 
     extern "C" {
         pub fn syscall(number: i64, ...) -> i64;
@@ -591,6 +592,23 @@ mod uring {
             res_to_sync(res)
         }
 
+        pub(super) fn sync_ftruncate(&self, file: &File, size: u64) -> IoResult<()> {
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_FTRUNCATE,
+                file.as_raw_fd(),
+                size,
+                0,
+                0,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_sync(res)
+        }
+
         pub(super) fn submit_read_async(
             &self,
             file: &File,
@@ -797,7 +815,11 @@ impl StorageFile for OsFile {
     }
 
     fn set_len(&mut self, size: u64) -> IoResult<()> {
-        self.file.set_len(size).map_err(map_io_err)
+        match &self.async_io {
+            OsFileAsync::Sync { .. } => self.file.set_len(size).map_err(map_io_err),
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.sync_ftruncate(&self.file, size),
+        }
     }
 }
 

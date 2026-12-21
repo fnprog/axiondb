@@ -122,6 +122,14 @@ fn test_os_env_io_uring_backend_roundtrip_and_async_ownership() {
     file.read_exact_at(100, &mut buf).unwrap();
     assert_eq!(&buf, b"async-data");
 
+    // Truncation also goes through io_uring FTRUNCATE and shrinks/grows raw files.
+    file.set_len(4).unwrap();
+    assert_eq!(file.len().unwrap(), 4);
+    let mut prefix = [0u8; 11];
+    assert_eq!(file.read_at(0, &mut prefix).unwrap(), 4);
+    assert_eq!(&prefix[..4], b"hell");
+    file.set_len(300).unwrap();
+    assert_eq!(file.len().unwrap(), 300);
     file.set_len(0).unwrap();
     assert_eq!(file.len().unwrap(), 0);
     let _ = std::fs::remove_dir_all(&dir);

@@ -17,7 +17,7 @@ AxionDB adopts a **single-threaded, tick/event-driven state-machine kernel** (in
 
 - `VirtualTimestamp(pub u64)`: Monotonic simulated or elapsed time in nanoseconds/ticks.
 - `StorageFile`: Positional I/O (`read_at`, `write_at`, `sync_all`, `len`, `set_len`). Positional reads/writes avoid implicit shared cursor state.
-- `AsyncStorageFile`: Asynchronous positional read/write/sync submissions returning `IoToken`s and reaping `IoCompletion`s. Buffers are named by `BufferId` and cannot be reused until their completion is reaped. `OsEnv` uses raw Linux `io_uring` syscalls for its prototype backend (read, write, fsync), with a shared ring across open files; `SimEnv` simulates the same contract deterministically.
+- `AsyncStorageFile`: Asynchronous positional read/write/sync submissions returning `IoToken`s and reaping `IoCompletion`s. Buffers are named by `BufferId` and cannot be reused until their completion is reaped. `OsEnv` uses raw Linux `io_uring` syscalls for its prototype backend (read, write, fsync, ftruncate), with a shared ring across open files; `SimEnv` simulates the same contract deterministically. `len` still uses file metadata; `O_DIRECT` is not yet enabled.
 - `Scheduler`: Schedules virtual timer events (`schedule_after`, `next_due`, `advance_to`) deterministically.
 - `Network`: Message-passing abstraction (`send`, `recv`) with deterministic queue/fault injection hooks in `SimEnv`.
 - `Environment`: Unifies file creation/opening, virtual clock, deterministic PRNG, scheduler, and network.
