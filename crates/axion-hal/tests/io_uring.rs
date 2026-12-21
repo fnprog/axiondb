@@ -29,6 +29,7 @@ fn test_sim_env_rejects_buffer_reuse_before_completion() {
             buffer_id,
             offset,
             result,
+            ..
         } => {
             assert_eq!(token, write_token);
             assert_eq!(buffer_id, BufferId(7));
@@ -56,6 +57,24 @@ fn test_sim_env_rejects_buffer_reuse_before_completion() {
     assert_eq!(done.token(), sync_token);
     assert!(matches!(done, IoCompletion::Sync { result: Ok(()), .. }));
     assert!(file.poll_completion().unwrap().is_none());
+
+    // Owned-buffer submissions must return the exact same allocation (no copy).
+    let owned = vec![0xCDu8; 64];
+    let original_ptr = owned.as_ptr();
+    let token = file
+        .submit_write_owned_at(32, BufferId(11), owned)
+        .unwrap();
+    let done = file.poll_completion().unwrap().unwrap();
+    assert_eq!(done.token(), token);
+    match done {
+        IoCompletion::Write { result, data, .. } => {
+            assert_eq!(result.unwrap(), 64);
+            assert_eq!(data.as_ptr(), original_ptr);
+            assert_eq!(data.len(), 64);
+            assert!(data.iter().all(|&b| b == 0xCD));
+        }
+        other => panic!("unexpected completion: {other:?}"),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -165,6 +184,21 @@ fn test_os_env_io_uring_backend_roundtrip_and_async_ownership() {
     assert_eq!(done.token(), write_token);
     match done {
         IoCompletion::Write { result, .. } => assert_eq!(result.unwrap(), 10),
+        other => panic!("unexpected completion: {other:?}"),
+    }
+
+    let owned = vec![0x7Au8; 32];
+    let owned_ptr = owned.as_ptr();
+    let owned_token = file
+        .submit_write_owned_at(200, BufferId(2), owned)
+        .unwrap();
+    let done = file.poll_completion().unwrap().unwrap();
+    assert_eq!(done.token(), owned_token);
+    match done {
+        IoCompletion::Write { result, data, .. } => {
+            assert_eq!(result.unwrap(), 32);
+            assert_eq!(data.as_ptr(), owned_ptr, "io_uring owned write must not copy");
+        }
         other => panic!("unexpected completion: {other:?}"),
     }
 

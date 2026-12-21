@@ -442,7 +442,7 @@ mod uring {
                 PendingOp::Write {
                     buffer_id,
                     offset,
-                    data: _,
+                    data,
                 } => {
                     self.in_flight_buffers.remove(&buffer_id);
                     IoCompletion::Write {
@@ -450,6 +450,7 @@ mod uring {
                         buffer_id,
                         offset,
                         result: res_to_count(res),
+                        data,
                     }
                 }
                 PendingOp::Sync => IoCompletion::Sync {
@@ -808,12 +809,12 @@ mod uring {
             Ok(token)
         }
 
-        pub(super) fn submit_write_async(
+        pub(super) fn submit_write_owned_async(
             &self,
             file: &File,
             offset: u64,
             buffer_id: BufferId,
-            data: &[u8],
+            data: Vec<u8>,
         ) -> IoResult<IoToken> {
             let len_u32 = u32::try_from(data.len())
                 .map_err(|_| IoError::InvalidInput("write buffer exceeds u32::MAX".to_string()))?;
@@ -831,7 +832,7 @@ mod uring {
                 PendingOp::Write {
                     buffer_id,
                     offset,
-                    data: data.to_vec(),
+                    data,
                 },
             );
             let addr = match state.pending.get(&token.0) {
@@ -1091,17 +1092,27 @@ impl AsyncStorageFile for OsFile {
         buffer_id: BufferId,
         data: &[u8],
     ) -> IoResult<IoToken> {
+        self.submit_write_owned_at(offset, buffer_id, data.to_vec())
+    }
+
+    fn submit_write_owned_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: Vec<u8>,
+    ) -> IoResult<IoToken> {
         #[cfg(target_os = "linux")]
         {
             let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
             if direct {
                 let token = self.direct_async.reserve(buffer_id)?;
-                let result = self.write_at(offset, data);
+                let result = self.write_at(offset, &data);
                 self.direct_async.pending.push_back(IoCompletion::Write {
                     token,
                     buffer_id,
                     offset,
                     result,
+                    data,
                 });
                 return Ok(token);
             }
@@ -1121,16 +1132,17 @@ impl AsyncStorageFile for OsFile {
             }
             #[cfg(target_os = "linux")]
             OsFileAsync::Uring(io) => {
-                return io.submit_write_async(&self.file, offset, buffer_id, data);
+                return io.submit_write_owned_async(&self.file, offset, buffer_id, data);
             }
         };
-        let result = self.write_at(offset, data);
+        let result = self.write_at(offset, &data);
         if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
             pending.push_back(IoCompletion::Write {
                 token,
                 buffer_id,
                 offset,
                 result,
+                data,
             });
         }
         Ok(token)

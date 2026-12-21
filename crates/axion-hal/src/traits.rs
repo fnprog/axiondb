@@ -41,6 +41,9 @@ pub enum IoCompletion {
         buffer_id: BufferId,
         offset: u64,
         result: IoResult<usize>,
+        /// Returns the submitted buffer allocation to the caller so it can be reused
+        /// without an extra copy.
+        data: Vec<u8>,
     },
     Sync {
         token: IoToken,
@@ -144,6 +147,16 @@ pub trait AsyncStorageFile {
         buffer_id: BufferId,
         data: &[u8],
     ) -> IoResult<IoToken>;
+    /// Submits an owned write buffer without copying; backends that can pin the
+    /// allocation return it in `IoCompletion::Write { data, .. }` on completion.
+    fn submit_write_owned_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: Vec<u8>,
+    ) -> IoResult<IoToken> {
+        self.submit_write_at(offset, buffer_id, &data)
+    }
     fn submit_sync_all(&mut self) -> IoResult<IoToken>;
     fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>>;
 }

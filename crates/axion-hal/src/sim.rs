@@ -351,14 +351,24 @@ impl AsyncStorageFile for SimFile {
         buffer_id: BufferId,
         data: &[u8],
     ) -> IoResult<IoToken> {
+        self.submit_write_owned_at(offset, buffer_id, data.to_vec())
+    }
+
+    fn submit_write_owned_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: Vec<u8>,
+    ) -> IoResult<IoToken> {
         self.reserve_buffer(buffer_id)?;
         let token = self.allocate_token();
-        let result = self.write_at(offset, data);
+        let result = self.write_at(offset, &data);
         self.pending_async.push_back(IoCompletion::Write {
             token,
             buffer_id,
             offset,
             result,
+            data,
         });
         Ok(token)
     }
