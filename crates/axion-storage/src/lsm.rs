@@ -13,8 +13,9 @@ use crate::{
 };
 
 const MANIFEST_MAGIC: u32 = 0x4158_4C4D; // "AXLM"
-const MANIFEST_VERSION: u32 = 1;
-const MANIFEST_SIZE: usize = 44;
+const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_FIXED_SIZE: usize = 8 + 8 + 8 + 8 + 4; // magic/version/gen/ckpt/next_id/count
+const MANIFEST_CRC_SIZE: usize = 4;
 
 const SST_MAGIC: u32 = 0x4158_4C53; // "AXLS"
 const SST_FOOTER_MAGIC: u32 = 0x4158_4C46; // "AXLF"
@@ -22,7 +23,9 @@ const SST_VERSION: u32 = 1;
 const SST_HEADER_SIZE: usize = 8;
 const SST_FOOTER_SIZE: usize = 56;
 const SST_ENTRY_PUT: u8 = 0x01;
+const SST_ENTRY_TOMBSTONE: u8 = 0x02;
 const BLOCK_TARGET_BYTES: usize = 4096;
+const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
 
 fn manifest_path(prefix: &str) -> String {
     format!("{prefix}.manifest")
@@ -44,41 +47,51 @@ fn sst_tmp_path(prefix: &str, id: u64) -> String {
     format!("{prefix}.sst.{id:016x}.tmp")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Manifest {
     wal_generation: u64,
     checkpoint_lsn: u64,
-    sst_id: u64, // 0 means no active SSTable
+    active_ssts: Vec<u64>, // oldest -> newest
     next_sst_id: u64,
 }
 
 fn encode_manifest(m: &Manifest) -> Vec<u8> {
-    let mut buf = [0u8; MANIFEST_SIZE];
-    buf[0..4].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
-    buf[4..8].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
-    buf[8..16].copy_from_slice(&m.wal_generation.to_le_bytes());
-    buf[16..24].copy_from_slice(&m.checkpoint_lsn.to_le_bytes());
-    buf[24..32].copy_from_slice(&m.sst_id.to_le_bytes());
-    buf[32..40].copy_from_slice(&m.next_sst_id.to_le_bytes());
-    let crc = crc32c(&buf[..40]);
-    buf[40..44].copy_from_slice(&crc.to_le_bytes());
-    buf.to_vec()
+    let count = u32::try_from(m.active_ssts.len()).expect("active SST count fits u32");
+    let mut buf = Vec::with_capacity(MANIFEST_FIXED_SIZE + m.active_ssts.len() * 8 + MANIFEST_CRC_SIZE);
+    buf.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+    buf.extend_from_slice(&m.wal_generation.to_le_bytes());
+    buf.extend_from_slice(&m.checkpoint_lsn.to_le_bytes());
+    buf.extend_from_slice(&m.next_sst_id.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for id in &m.active_ssts {
+        buf.extend_from_slice(&id.to_le_bytes());
+    }
+    let crc = crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
 }
 
 fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
-    if buf.len() != MANIFEST_SIZE {
+    if buf.len() < MANIFEST_FIXED_SIZE + MANIFEST_CRC_SIZE {
         return Err(IoError::InvalidInput(format!(
-            "invalid LSM manifest size {}, expected {MANIFEST_SIZE}",
+            "invalid LSM manifest size {} (< minimum)",
             buf.len()
         )));
+    }
+    let body_len = buf.len() - MANIFEST_CRC_SIZE;
+    let stored_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
+    if crc32c(&buf[..body_len]) != stored_crc {
+        return Err(IoError::InvalidInput(
+            "LSM manifest CRC32C mismatch".to_string(),
+        ));
     }
     let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let wal_generation = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let checkpoint_lsn = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let sst_id = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-    let next_sst_id = u64::from_le_bytes(buf[32..40].try_into().unwrap());
-    let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+    let next_sst_id = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let count = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize;
     if magic != MANIFEST_MAGIC {
         return Err(IoError::InvalidInput(
             "invalid LSM manifest magic".to_string(),
@@ -89,25 +102,44 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
             "unsupported LSM manifest version {version}, expected {MANIFEST_VERSION}"
         )));
     }
-    if crc32c(&buf[..40]) != stored_crc {
-        return Err(IoError::InvalidInput(
-            "LSM manifest CRC32C mismatch".to_string(),
-        ));
-    }
     if wal_generation == 0 || next_sst_id == 0 {
         return Err(IoError::InvalidInput(
             "LSM manifest generation and next_sst_id must be >= 1".to_string(),
         ));
     }
-    if sst_id != 0 && sst_id >= next_sst_id {
+    let expected_len = MANIFEST_FIXED_SIZE
+        .checked_add(count.checked_mul(8).ok_or_else(|| {
+            IoError::InvalidInput("LSM manifest SST count overflow".to_string())
+        })?)
+        .ok_or_else(|| IoError::InvalidInput("LSM manifest length overflow".to_string()))?;
+    if body_len != expected_len {
         return Err(IoError::InvalidInput(
-            "LSM manifest sst_id must be < next_sst_id".to_string(),
+            "LSM manifest body length mismatch".to_string(),
         ));
+    }
+    let mut active_ssts = Vec::with_capacity(count.min(1024));
+    let mut pos = MANIFEST_FIXED_SIZE;
+    for _ in 0..count {
+        let id = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        if id == 0 || id >= next_sst_id {
+            return Err(IoError::InvalidInput(
+                "LSM manifest SST id must be in 1..next_sst_id".to_string(),
+            ));
+        }
+        if let Some(prev) = active_ssts.last() {
+            if *prev >= id {
+                return Err(IoError::InvalidInput(
+                    "LSM manifest active SST ids must be strictly increasing".to_string(),
+                ));
+            }
+        }
+        active_ssts.push(id);
     }
     Ok(Manifest {
         wal_generation,
         checkpoint_lsn,
-        sst_id,
+        active_ssts,
         next_sst_id,
     })
 }
@@ -115,13 +147,17 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
 fn read_manifest<E: Environment>(env: &mut E, path: &str) -> IoResult<Manifest> {
     let file = env.open_file(path)?;
     let len = file.len()?;
-    if len != MANIFEST_SIZE as u64 {
-        return Err(IoError::InvalidInput(format!(
-            "invalid LSM manifest size {len}, expected {MANIFEST_SIZE}"
-        )));
+    if len > 16 * 1024 * 1024 {
+        return Err(IoError::InvalidInput(
+            "LSM manifest too large".to_string(),
+        ));
     }
-    let mut buf = [0u8; MANIFEST_SIZE];
-    file.read_exact_at(0, &mut buf)?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| IoError::InvalidInput("LSM manifest too large".to_string()))?;
+    let mut buf = vec![0u8; len_usize];
+    if len_usize > 0 {
+        file.read_exact_at(0, &mut buf)?;
+    }
     decode_manifest(&buf)
 }
 
@@ -385,7 +421,7 @@ impl<E: Environment> SstTable<E> {
         })
     }
 
-    fn read_block(&self, idx: usize) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn read_block(&self, idx: usize) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
         let meta = self
             .blocks
             .get(idx)
@@ -398,7 +434,7 @@ impl<E: Environment> SstTable<E> {
                 self.id
             )));
         }
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut pos = 0usize;
         while pos < buf.len() {
             if pos + 9 > buf.len() {
@@ -408,12 +444,6 @@ impl<E: Environment> SstTable<E> {
                 )));
             }
             let kind = buf[pos];
-            if kind != SST_ENTRY_PUT {
-                return Err(IoError::InvalidInput(format!(
-                    "unknown SST entry kind {kind} in table {}",
-                    self.id
-                )));
-            }
             let key_len = u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap()) as usize;
             let val_len = u32::from_le_bytes(buf[pos + 5..pos + 9].try_into().unwrap()) as usize;
             pos += 9;
@@ -430,7 +460,24 @@ impl<E: Environment> SstTable<E> {
                 )));
             }
             let key = buf[pos..key_end].to_vec();
-            let val = buf[key_end..val_end].to_vec();
+            let value = match kind {
+                SST_ENTRY_PUT => Some(buf[key_end..val_end].to_vec()),
+                SST_ENTRY_TOMBSTONE => {
+                    if val_len != 0 {
+                        return Err(IoError::InvalidInput(format!(
+                            "tombstone entry has non-empty value in table {}",
+                            self.id
+                        )));
+                    }
+                    None
+                }
+                other => {
+                    return Err(IoError::InvalidInput(format!(
+                        "unknown SST entry kind {other} in table {}",
+                        self.id
+                    )))
+                }
+            };
             pos = val_end;
             if let Some((prev_key, _)) = entries.last() {
                 if key <= *prev_key {
@@ -440,12 +487,14 @@ impl<E: Environment> SstTable<E> {
                     )));
                 }
             }
-            entries.push((key, val));
+            entries.push((key, value));
         }
         Ok(entries)
     }
 
-    fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+    /// Returns `None` when the key is absent from this table, or `Some(option)` where
+    /// `option` is `None` for a tombstone and `Some(value)` for a live value.
+    fn get_entry(&self, key: &[u8]) -> IoResult<Option<Option<Vec<u8>>>> {
         if !bloom_may_contain(&self.bloom, key) || self.blocks.is_empty() {
             return Ok(None);
         }
@@ -466,7 +515,11 @@ impl<E: Environment> SstTable<E> {
         }
     }
 
-    fn scan_range(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn scan_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
         if start >= end {
             return Ok(Vec::new());
         }
@@ -548,14 +601,15 @@ impl<F: StorageFile> SstWriter<F> {
         Ok(())
     }
 
-    fn add_entry(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
+    fn add_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> IoResult<()> {
         let key_len = u32::try_from(key.len())
             .map_err(|_| IoError::InvalidInput("SST key exceeds u32::MAX".to_string()))?;
-        let val_len = u32::try_from(value.len())
+        let val_bytes = value.unwrap_or(&[]);
+        let val_len = u32::try_from(val_bytes.len())
             .map_err(|_| IoError::InvalidInput("SST value exceeds u32::MAX".to_string()))?;
         let entry_len = 9usize
             .checked_add(key.len())
-            .and_then(|n| n.checked_add(value.len()))
+            .and_then(|n| n.checked_add(val_bytes.len()))
             .ok_or_else(|| IoError::InvalidInput("SST entry length overflow".to_string()))?;
         if !self.block_buf.is_empty()
             && self.block_buf.len().saturating_add(entry_len) > BLOCK_TARGET_BYTES
@@ -572,11 +626,15 @@ impl<F: StorageFile> SstWriter<F> {
             );
         }
         self.block_last = Some(key.to_vec());
-        self.block_buf.push(SST_ENTRY_PUT);
+        self.block_buf.push(if value.is_some() {
+            SST_ENTRY_PUT
+        } else {
+            SST_ENTRY_TOMBSTONE
+        });
         self.block_buf.extend_from_slice(&key_len.to_le_bytes());
         self.block_buf.extend_from_slice(&val_len.to_le_bytes());
         self.block_buf.extend_from_slice(key);
-        self.block_buf.extend_from_slice(value);
+        self.block_buf.extend_from_slice(val_bytes);
         self.entry_count += 1;
         bloom_add(&mut self.bloom, key);
         Ok(())
@@ -629,7 +687,7 @@ impl<F: StorageFile> SstWriter<F> {
 struct SstIter<'a, E: Environment> {
     table: &'a SstTable<E>,
     next_block: usize,
-    entries: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    entries: std::vec::IntoIter<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
 impl<'a, E: Environment> SstIter<'a, E> {
@@ -641,7 +699,7 @@ impl<'a, E: Environment> SstIter<'a, E> {
         }
     }
 
-    fn next_entry(&mut self) -> IoResult<Option<(Vec<u8>, Vec<u8>)>> {
+    fn next_entry(&mut self) -> IoResult<Option<(Vec<u8>, Option<Vec<u8>>)>> {
         loop {
             if let Some(entry) = self.entries.next() {
                 return Ok(Some(entry));
@@ -656,69 +714,88 @@ impl<'a, E: Environment> SstIter<'a, E> {
     }
 }
 
-fn write_merged_sst<E: Environment>(
+fn write_flush_sst<E: Environment>(
     env: &mut E,
     prefix: &str,
     id: u64,
-    old_table: Option<&SstTable<E>>,
     memtable: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 ) -> IoResult<(SstTable<E>, u64)> {
     let tmp = sst_tmp_path(prefix, id);
     let final_path = sst_path(prefix, id);
     let file = env.open_file(&tmp)?;
-    let upper_entries =
-        memtable.len() as u64 + old_table.map_or(0, |table| table.entry_count);
+    let upper_entries = memtable.len() as u64;
     let mut writer = SstWriter::new(file, upper_entries)?;
-
-    let mut table_iter = old_table.map(SstIter::new);
-    let mut table_next = match table_iter.as_mut() {
-        Some(iter) => iter.next_entry()?,
-        None => None,
-    };
-    let mut mem_iter = memtable.iter().peekable();
-
-    loop {
-        let take_table = match (&table_next, mem_iter.peek()) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some((table_key, _)), Some((mem_key, _))) => {
-                table_key.as_slice() < mem_key.as_slice()
-            }
-        };
-
-        if take_table {
-            let (key, value) = table_next.take().unwrap();
-            writer.add_entry(&key, &value)?;
-            table_next = match table_iter.as_mut() {
-                Some(iter) => iter.next_entry()?,
-                None => None,
-            };
-        } else {
-            let (key, value) = mem_iter.next().unwrap();
-            if table_next
-                .as_ref()
-                .is_some_and(|(table_key, _)| table_key.as_slice() == key.as_slice())
-            {
-                table_next = match table_iter.as_mut() {
-                    Some(iter) => iter.next_entry()?,
-                    None => None,
-                };
-            }
-            if let Some(value) = value {
-                writer.add_entry(key, value)?;
-            }
-        }
+    for (key, value) in memtable {
+        writer.add_entry(key, value.as_deref())?;
     }
-
     let written = writer.finish()?;
-    assert!(
-        written <= upper_entries,
-        "SST writer emitted more entries than its input upper bound"
-    );
+    assert!(written <= upper_entries);
     env.rename_file(&tmp, &final_path)?;
     let table = SstTable::load(env, id, final_path)?;
     Ok((table, written))
+}
+
+fn compact_sstables<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    id: u64,
+    tables: &[&SstTable<E>],
+) -> IoResult<(Option<SstTable<E>>, u64)> {
+    let tmp = sst_tmp_path(prefix, id);
+    let final_path = sst_path(prefix, id);
+    let file = env.open_file(&tmp)?;
+    let upper_entries: u64 = tables.iter().map(|t| t.entry_count).sum();
+    let mut writer = SstWriter::new(file, upper_entries)?;
+
+    let mut iters: Vec<SstIter<'_, E>> = tables.iter().copied().map(SstIter::new).collect();
+    let mut current: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>> = Vec::with_capacity(iters.len());
+    for iter in &mut iters {
+        current.push(iter.next_entry()?);
+    }
+
+    let mut written = 0u64;
+    loop {
+        let min_key = current
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|(k, _)| k.clone()))
+            .min();
+        let Some(min_key) = min_key else {
+            break;
+        };
+        // Newest table wins for equal keys.
+        let mut newest_value: Option<Option<Vec<u8>>> = None;
+        for idx in 0..current.len() {
+            if current[idx]
+                .as_ref()
+                .is_some_and(|(key, _)| key == &min_key)
+            {
+                newest_value = current[idx].as_ref().map(|(_, value)| value.clone());
+            }
+        }
+        for idx in 0..current.len() {
+            if current[idx]
+                .as_ref()
+                .is_some_and(|(key, _)| key == &min_key)
+            {
+                current[idx] = iters[idx].next_entry()?;
+            }
+        }
+        if let Some(value) = newest_value.flatten() {
+            writer.add_entry(&min_key, Some(&value))?;
+            written += 1;
+        }
+    }
+
+    let total_entries = writer.finish()?;
+    assert!(total_entries <= upper_entries);
+    assert_eq!(total_entries, written);
+    if written == 0 {
+        let _ = env.remove_file(&tmp);
+        return Ok((None, 0));
+    }
+    env.rename_file(&tmp, &final_path)?;
+    let table = SstTable::load(env, id, final_path)?;
+    Ok((Some(table), written))
 }
 
 pub struct LsmStore<E: Environment> {
@@ -726,8 +803,9 @@ pub struct LsmStore<E: Environment> {
     checkpoint_lsn: u64,
     wal_generation: u64,
     next_sst_id: u64,
+    compaction_threshold: usize,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    table: Option<SstTable<E>>,
+    tables: Vec<SstTable<E>>, // oldest -> newest
     wal: Option<Wal<E>>,
 }
 
@@ -738,7 +816,10 @@ impl<E: Environment> std::fmt::Debug for LsmStore<E> {
             .field("checkpoint_lsn", &self.checkpoint_lsn)
             .field("wal_generation", &self.wal_generation)
             .field("memtable_len", &self.memtable.len())
-            .field("sst_id", &self.table.as_ref().map(|t| t.id))
+            .field(
+                "sst_ids",
+                &self.tables.iter().map(|t| t.id).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -798,6 +879,18 @@ fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, op: BatchOp) {
 
 impl<E: Environment> LsmStore<E> {
     pub fn open(env: &mut E, prefix: &str) -> IoResult<Self> {
+        Self::open_with_compaction_threshold(env, prefix, DEFAULT_COMPACTION_THRESHOLD)
+    }
+
+    pub fn open_with_compaction_threshold(
+        env: &mut E,
+        prefix: &str,
+        compaction_threshold: usize,
+    ) -> IoResult<Self> {
+        assert!(
+            compaction_threshold >= 1,
+            "LSM compaction threshold must be >= 1"
+        );
         let tmp_prefix = format!("{prefix}.");
         for path in env.list_files() {
             if path.starts_with(&tmp_prefix) && path.ends_with(".tmp") {
@@ -812,22 +905,23 @@ impl<E: Environment> LsmStore<E> {
             Manifest {
                 wal_generation: 1,
                 checkpoint_lsn: 0,
-                sst_id: 0,
+                active_ssts: Vec::new(),
                 next_sst_id: 1,
             }
         };
 
-        let table = if manifest.sst_id == 0 {
-            None
-        } else {
-            let path = sst_path(prefix, manifest.sst_id);
-            Some(SstTable::load(env, manifest.sst_id, path)?)
-        };
+        let mut tables = Vec::with_capacity(manifest.active_ssts.len());
+        for id in &manifest.active_ssts {
+            tables.push(SstTable::load(env, *id, sst_path(prefix, *id))?);
+        }
 
-        let active_sst = table.as_ref().map(|t| t.path.clone());
+        let active_paths: std::collections::BTreeSet<String> = tables
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
         let sst_prefix = format!("{prefix}.sst.");
         for path in env.list_files() {
-            if path.starts_with(&sst_prefix) && active_sst.as_deref() != Some(path.as_str()) {
+            if path.starts_with(&sst_prefix) && !active_paths.contains(&path) {
                 let _ = env.remove_file(&path);
             }
         }
@@ -850,8 +944,9 @@ impl<E: Environment> LsmStore<E> {
             checkpoint_lsn: manifest.checkpoint_lsn,
             wal_generation: manifest.wal_generation,
             next_sst_id: manifest.next_sst_id,
+            compaction_threshold,
             memtable,
-            table,
+            tables,
             wal: Some(wal),
         })
     }
@@ -877,11 +972,15 @@ impl<E: Environment> LsmStore<E> {
     }
 
     pub fn sst_entry_count(&self) -> u64 {
-        self.table.as_ref().map_or(0, |t| t.entry_count)
+        self.tables.iter().map(|t| t.entry_count).sum()
     }
 
-    /// Flushes and compacts all live state into a new checksummed SSTable, rotates the WAL,
-    /// and clears the in-memory memtable.
+    pub fn active_sstable_count(&self) -> usize {
+        self.tables.len()
+    }
+
+    /// Flushes the memtable into a new SSTable, rotates the WAL, and compacts all active
+    /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {
         self.wal_mut().sync()?;
         let ckpt_lsn = self.wal_ref().last_lsn();
@@ -903,33 +1002,53 @@ impl<E: Environment> LsmStore<E> {
             .checked_add(1)
             .ok_or_else(|| IoError::InvalidInput("LSM wal_generation overflow".to_string()))?;
         assert_eq!(new_gen, self.wal_generation + 1);
-        let sst_id = self.next_sst_id;
-        assert!(sst_id >= 1);
-        let new_next_sst_id = sst_id
-            .checked_add(1)
-            .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
 
-        let (new_table, written) = write_merged_sst(
-            env,
-            &self.prefix,
-            sst_id,
-            self.table.as_ref(),
-            &self.memtable,
-        )?;
+        let mut next_sst_id = self.next_sst_id;
+        assert!(next_sst_id >= 1);
+        let mut active_ids: Vec<u64> = self.tables.iter().map(|table| table.id).collect();
+        let mut created_paths: Vec<String> = Vec::new();
+        let mut entries_written = 0usize;
 
-        let (new_sst_id, new_table) = if written == 0 {
-            drop(new_table);
-            let _ = env.remove_file(&sst_path(&self.prefix, sst_id));
-            (0u64, None)
-        } else {
-            (sst_id, Some(new_table))
-        };
+        let mut new_flushed_table: Option<SstTable<E>> = None;
+        if !self.memtable.is_empty() {
+            let id = next_sst_id;
+            next_sst_id = next_sst_id
+                .checked_add(1)
+                .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
+            let (table, written) = write_flush_sst(env, &self.prefix, id, &self.memtable)?;
+            created_paths.push(table.path.clone());
+            active_ids.push(id);
+            new_flushed_table = Some(table);
+            entries_written = written as usize;
+        }
+
+        let should_compact = active_ids.len() > self.compaction_threshold;
+        let mut compacted_table: Option<Option<SstTable<E>>> = None;
+        if should_compact {
+            let id = next_sst_id;
+            next_sst_id = next_sst_id
+                .checked_add(1)
+                .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
+            let mut refs: Vec<&SstTable<E>> = self.tables.iter().collect();
+            if let Some(table) = &new_flushed_table {
+                refs.push(table);
+            }
+            let (table_opt, written) = compact_sstables(env, &self.prefix, id, &refs)?;
+            if let Some(table) = &table_opt {
+                created_paths.push(table.path.clone());
+                active_ids = vec![table.id];
+            } else {
+                active_ids = Vec::new();
+            }
+            entries_written = written as usize;
+            compacted_table = Some(table_opt);
+        }
 
         let manifest = Manifest {
             wal_generation: new_gen,
             checkpoint_lsn: ckpt_lsn,
-            sst_id: new_sst_id,
-            next_sst_id: new_next_sst_id,
+            active_ssts: active_ids,
+            next_sst_id,
         };
         write_manifest_atomic(env, &self.prefix, &manifest)?;
 
@@ -938,18 +1057,27 @@ impl<E: Environment> LsmStore<E> {
         debug_assert!(existing.is_empty());
 
         let old_gen = self.wal_generation;
-        let old_table_path = self.table.as_ref().map(|t| t.path.clone());
+        let old_paths: Vec<String> = self.tables.iter().map(|t| t.path.clone()).collect();
 
         self.wal = Some(new_wal);
         self.wal_generation = new_gen;
         self.checkpoint_lsn = ckpt_lsn;
-        self.next_sst_id = new_next_sst_id;
-        self.table = new_table;
+        self.next_sst_id = next_sst_id;
+        if let Some(table_opt) = compacted_table {
+            self.tables = table_opt.into_iter().collect();
+        } else if let Some(table) = new_flushed_table {
+            self.tables.push(table);
+        }
         self.memtable.clear();
 
-        if let Some(old_path) = old_table_path {
-            if self.table.as_ref().map(|t| t.path.as_str()) != Some(old_path.as_str()) {
-                let _ = env.remove_file(&old_path);
+        let active_paths: std::collections::BTreeSet<String> = self
+            .tables
+            .iter()
+            .map(|table| table.path.clone())
+            .collect();
+        for path in old_paths.into_iter().chain(created_paths) {
+            if !active_paths.contains(&path) {
+                let _ = env.remove_file(&path);
             }
         }
         let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
@@ -957,7 +1085,7 @@ impl<E: Environment> LsmStore<E> {
         Ok(CheckpointStats {
             checkpoint_lsn: ckpt_lsn,
             wal_generation: new_gen,
-            entries_written: written as usize,
+            entries_written,
         })
     }
 }
@@ -967,10 +1095,12 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         if let Some(value) = self.memtable.get(key) {
             return Ok(value.clone());
         }
-        match &self.table {
-            Some(table) => table.get(key),
-            None => Ok(None),
+        for table in self.tables.iter().rev() {
+            if let Some(entry) = table.get_entry(key)? {
+                return Ok(entry);
+            }
         }
+        Ok(None)
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
@@ -1013,9 +1143,9 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             return Ok(Vec::new());
         }
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        if let Some(table) = &self.table {
+        for table in &self.tables {
             for (key, value) in table.scan_range(start, end)? {
-                merged.insert(key, Some(value));
+                merged.insert(key, value);
             }
         }
         for (key, value) in self
@@ -1054,7 +1184,7 @@ mod tests {
         let manifest = Manifest {
             wal_generation: 3,
             checkpoint_lsn: 99,
-            sst_id: 2,
+            active_ssts: vec![1, 2, 3],
             next_sst_id: 4,
         };
         let valid_manifest = encode_manifest(&manifest);
@@ -1078,7 +1208,7 @@ mod tests {
                 Some(vec![(i % 251) as u8; 24 + (i as usize % 16)]),
             );
         }
-        let (table, _) = write_merged_sst(&mut env, "valid", 1, None, &memtable).unwrap();
+        let (table, _) = write_flush_sst(&mut env, "valid", 1, &memtable).unwrap();
         drop(table);
         let valid_path = sst_path("valid", 1);
         let valid_file = env.open_file(&valid_path).unwrap();
@@ -1121,9 +1251,9 @@ mod tests {
             drop(file);
 
             if let Ok(table) = SstTable::load(&mut env, 1, path.clone()) {
-                let _ = table.get(b"k:000");
-                let _ = table.get(b"k:059");
-                let _ = table.get(b"missing");
+                let _ = table.get_entry(b"k:000");
+                let _ = table.get_entry(b"k:059");
+                let _ = table.get_entry(b"missing");
                 let _ = table.scan_range(b"", b"\xff");
             }
         }

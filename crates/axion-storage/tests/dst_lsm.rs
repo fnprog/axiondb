@@ -41,8 +41,9 @@ fn test_lsm_spills_memtable_to_sst_and_reopens() {
 
     store.checkpoint(&mut env).unwrap();
     assert_eq!(store.memtable_len(), 0);
-    assert_eq!(store.sst_entry_count(), oracle.len() as u64);
-    assert_eq!(store.sst_entry_count(), 200);
+    assert_eq!(store.active_sstable_count(), 2);
+    assert_eq!(store.sst_entry_count(), 500);
+    assert_eq!(oracle.len(), 200);
 
     let actual_scan = store.scan(b"k:0000", b"k:9999").unwrap();
     let expected_scan: Vec<(Vec<u8>, Vec<u8>)> = oracle
@@ -59,6 +60,114 @@ fn test_lsm_spills_memtable_to_sst_and_reopens() {
         assert_eq!(reopened.get(key).unwrap().as_ref(), Some(value));
     }
     assert_eq!(reopened.scan(b"k:0000", b"k:9999").unwrap(), expected_scan);
+}
+
+#[test]
+fn test_lsm_multilevel_compaction_and_tombstone_shadowing() {
+    let mut env = SimEnv::new(7005, FaultConfig::lossless());
+    let mut store = LsmStore::open_with_compaction_threshold(&mut env, "lsm_levels", 3).unwrap();
+    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    // Table 1: initial keys.
+    for i in 0..10u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        let value = format!("v1-{i}").into_bytes();
+        store.put(&key, &value).unwrap();
+        oracle.insert(key, value);
+    }
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 1);
+
+    // Table 2: tombstones shadow values in table 1.
+    for i in 0..5u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        store.delete(&key).unwrap();
+        oracle.remove(&key);
+    }
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 2);
+    for i in 0..10u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        assert_eq!(store.get(&key).unwrap(), oracle.get(&key).cloned());
+    }
+
+    // Table 3: updates shadow values in both older tables; still at threshold (3).
+    for i in 5..10u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        let value = format!("v2-{i}").into_bytes();
+        store.put(&key, &value).unwrap();
+        oracle.insert(key, value);
+    }
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 3);
+    let actual_scan: Vec<(Vec<u8>, Vec<u8>)> = oracle
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(store.scan(b"key:", b"key;").unwrap(), actual_scan);
+
+    // Table 4 crosses the threshold -> full compaction into one live-only table.
+    let key = b"key:zz".to_vec();
+    store.put(&key, b"final").unwrap();
+    oracle.insert(key, b"final".to_vec());
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 1);
+    assert_eq!(store.sst_entry_count(), oracle.len() as u64);
+    let actual_scan: Vec<(Vec<u8>, Vec<u8>)> = oracle
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(store.scan(b"key:", b"key;").unwrap(), actual_scan);
+    for (key, value) in &oracle {
+        assert_eq!(store.get(key).unwrap().as_ref(), Some(value));
+    }
+    // Only the compacted SST file remains alongside manifest/WAL.
+    let sst_files: Vec<String> = env
+        .list_files()
+        .into_iter()
+        .filter(|path| path.starts_with("lsm_levels.sst."))
+        .collect();
+    assert_eq!(sst_files.len(), 1);
+
+    drop(store);
+    env.crash();
+    let reopened =
+        LsmStore::open_with_compaction_threshold(&mut env, "lsm_levels", 3).unwrap();
+    assert_eq!(reopened.active_sstable_count(), 1);
+    assert_eq!(reopened.scan(b"key:", b"key;").unwrap(), actual_scan);
+}
+
+#[test]
+fn test_lsm_compaction_of_all_tombstones_drops_table() {
+    let mut env = SimEnv::new(7006, FaultConfig::lossless());
+    let mut store = LsmStore::open_with_compaction_threshold(&mut env, "lsm_tomb", 2).unwrap();
+    for i in 0..5u32 {
+        let key = format!("gone:{i}").into_bytes();
+        store.put(&key, b"value").unwrap();
+    }
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 1);
+
+    for i in 0..5u32 {
+        let key = format!("gone:{i}").into_bytes();
+        store.delete(&key).unwrap();
+    }
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.active_sstable_count(), 2);
+
+    let key = b"trigger".to_vec();
+    store.put(&key, b"x").unwrap();
+    store.delete(&key).unwrap();
+    store.checkpoint(&mut env).unwrap();
+    // 3 tables > threshold 2 -> compact; all entries are tombstones -> no table remains.
+    assert_eq!(store.active_sstable_count(), 0);
+    assert_eq!(store.sst_entry_count(), 0);
+    assert!(store.scan(b"", b"\xff").unwrap().is_empty());
+    drop(store);
+    env.crash();
+    let reopened = LsmStore::open_with_compaction_threshold(&mut env, "lsm_tomb", 2).unwrap();
+    assert_eq!(reopened.active_sstable_count(), 0);
+    assert!(reopened.scan(b"", b"\xff").unwrap().is_empty());
 }
 
 #[test]
