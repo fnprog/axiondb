@@ -233,6 +233,70 @@ fn test_mvcc_concurrent_txns_with_crashes_and_checkpoints_dst() {
 }
 
 #[test]
+fn test_row_store_cold_snapshot_disk_backed_mvcc() {
+    let mut env = SimEnv::new(8801, FaultConfig::lossless());
+    let mut store = RowStore::open(&mut env, "cold_mvcc").unwrap();
+    for i in 0..20u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        let val = format!("v1-{i}").into_bytes();
+        store.put(&key, &val).unwrap();
+    }
+    store.flush().unwrap();
+    store.checkpoint(&mut env).unwrap();
+    assert!(store.is_cold_backed());
+    assert_eq!(store.in_memory_version_keys(), 0);
+    assert_eq!(store.len(), 20);
+    assert_eq!(store.get(b"key:03").unwrap(), Some(b"v1-3".to_vec()));
+    assert_eq!(store.scan(b"key:00", b"key:99").unwrap().len(), 20);
+
+    // Snapshot opened against the cold baseline must keep seeing v1 across updates
+    // and a checkpoint that cannot spill because the snapshot is still active.
+    let snap = store.begin_snapshot();
+    for i in 0..5u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        store.put(&key, &format!("v2-{i}").into_bytes()).unwrap();
+    }
+    for i in 5..8u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        store.delete(&key).unwrap();
+    }
+    for i in 20..25u32 {
+        let key = format!("key:{i:02}").into_bytes();
+        store.put(&key, &format!("new-{i}").into_bytes()).unwrap();
+    }
+    store.flush().unwrap();
+    assert_eq!(store.get_at(&snap, b"key:03").unwrap(), Some(b"v1-3".to_vec()));
+    assert_eq!(store.get_at(&snap, b"key:06").unwrap(), Some(b"v1-6".to_vec()));
+    assert_eq!(store.get_at(&snap, b"key:20").unwrap(), None);
+
+    store.checkpoint(&mut env).unwrap();
+    assert_eq!(store.get_at(&snap, b"key:03").unwrap(), Some(b"v1-3".to_vec()));
+    assert_eq!(store.get_at(&snap, b"key:06").unwrap(), Some(b"v1-6".to_vec()));
+    assert_eq!(store.get_at(&snap, b"key:20").unwrap(), None);
+    assert_eq!(store.get(b"key:03").unwrap(), Some(b"v2-3".to_vec()));
+    assert_eq!(store.get(b"key:06").unwrap(), None);
+    assert_eq!(store.get(b"key:20").unwrap(), Some(b"new-20".to_vec()));
+
+    // After releasing the snapshot, the next checkpoint spills back to cold storage.
+    store.release_snapshot(snap);
+    store.checkpoint(&mut env).unwrap();
+    assert!(store.is_cold_backed());
+    assert_eq!(store.in_memory_version_keys(), 0);
+    assert_eq!(store.get(b"key:03").unwrap(), Some(b"v2-3".to_vec()));
+    assert_eq!(store.get(b"key:06").unwrap(), None);
+    assert_eq!(store.get(b"key:20").unwrap(), Some(b"new-20".to_vec()));
+    assert_eq!(store.scan(b"key:00", b"key:99").unwrap().len(), 22);
+
+    drop(store);
+    env.crash();
+    let reopened = RowStore::open(&mut env, "cold_mvcc").unwrap();
+    assert!(reopened.is_cold_backed());
+    assert_eq!(reopened.get(b"key:03").unwrap(), Some(b"v2-3".to_vec()));
+    assert_eq!(reopened.get(b"key:06").unwrap(), None);
+    assert_eq!(reopened.scan(b"key:00", b"key:99").unwrap().len(), 22);
+}
+
+#[test]
 fn test_corrupt_manifest_and_snapshot_detected() {
     let prefix = "corrupt_check";
 

@@ -42,5 +42,6 @@
 - [x] XChaCha20-Poly1305 encryption at rest (`axion-crypto`: files/snapshots + transparent `EncryptedEnv` block encryption for WAL/SST/storage files, deterministic Environment nonces, tamper/wrong-key tests)
 - [x] Structured metrics (`axion-metrics` deterministic labeled counters/gauges + sorted JSON; PGWire/group-committer instrumentation via `PgServer::metrics()`)
 - [x] Multi-level LSM SSTables with tombstone shadowing, ordered manifest, threshold-triggered streaming k-way compaction, and automatic memtable flushing via owned `TableEngine` (`axion serve` default)
+- [x] Cold snapshot-backed `RowStore` MVCC/PITR reads (spilled snapshot file index, version overlay, active-snapshot hydration fallback)
 - [x] VOPR-style liveness mode (permanent faults outside core quorum), byte-for-byte replicated storage image equality, and measured time-acceleration metrics
 - [x] Deterministic decoder fuzzing (WAL, row/schema, snapshot, LSM manifest/SST, `.axcol`, Raft messages) and expanded production invariant asserts

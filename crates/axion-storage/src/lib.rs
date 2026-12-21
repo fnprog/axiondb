@@ -196,6 +196,8 @@ pub struct RowStore<E: Environment> {
     checkpoint_lsn: u64,
     wal_generation: u64,
     versions: BTreeMap<Vec<u8>, VersionList>,
+    cold: Option<ColdSnapshot<E::File>>,
+    cold_lsn: u64,
     active_snapshots: BTreeMap<u64, usize>,
     wal: Option<Wal<E>>,
 }
@@ -215,15 +217,6 @@ impl<E: Environment> std::fmt::Debug for RowStore<E> {
 
 fn latest_value(entries: &[(u64, Option<Vec<u8>>)]) -> Option<&[u8]> {
     entries.last().and_then(|(_, v)| v.as_deref())
-}
-
-fn value_at(entries: &[(u64, Option<Vec<u8>>)], read_ts: u64) -> Option<&[u8]> {
-    let idx = entries.partition_point(|(ts, _)| *ts <= read_ts);
-    if idx == 0 {
-        None
-    } else {
-        entries[idx - 1].1.as_deref()
-    }
 }
 
 fn latest_ts(entries: &[(u64, Option<Vec<u8>>)]) -> Option<u64> {
@@ -608,6 +601,124 @@ fn read_snapshot<E: Environment>(
     Ok(data)
 }
 
+struct ColdSnapshot<F: StorageFile> {
+    file: F,
+    index: BTreeMap<Vec<u8>, (u64, u32)>,
+    lsn: u64,
+}
+
+impl<F: StorageFile> ColdSnapshot<F> {
+    fn get_value(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+        let Some(&(offset, len)) = self.index.get(key) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; len as usize];
+        if !buf.is_empty() {
+            self.file.read_exact_at(offset, &mut buf)?;
+        }
+        Ok(Some(buf))
+    }
+
+    fn range_values(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for (key, &(offset, len)) in
+            self.index
+                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+        {
+            let mut value = vec![0u8; len as usize];
+            if !value.is_empty() {
+                self.file.read_exact_at(offset, &mut value)?;
+            }
+            out.push((key.clone(), value));
+        }
+        Ok(out)
+    }
+
+    fn all_values(&self) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(self.index.len());
+        for (key, &(offset, len)) in &self.index {
+            let mut value = vec![0u8; len as usize];
+            if !value.is_empty() {
+                self.file.read_exact_at(offset, &mut value)?;
+            }
+            out.push((key.clone(), value));
+        }
+        Ok(out)
+    }
+}
+
+fn open_cold_snapshot<E: Environment>(
+    env: &mut E,
+    path: &str,
+    expected_lsn: u64,
+) -> IoResult<ColdSnapshot<E::File>> {
+    let file = env.open_file(path)?;
+    let len = file.len()?;
+    if len < (SNAPSHOT_HEADER_SIZE + 4) as u64 {
+        return Err(IoError::InvalidInput("snapshot file too small".to_string()));
+    }
+    let len_usize = usize::try_from(len)
+        .map_err(|_| IoError::InvalidInput("snapshot file too large".to_string()))?;
+    let mut buf = vec![0u8; len_usize];
+    file.read_exact_at(0, &mut buf)?;
+    let body_end = len_usize - 4;
+    let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().unwrap());
+    if crc32c(&buf[..body_end]) != stored_crc {
+        return Err(IoError::InvalidInput(
+            "snapshot CRC32C mismatch".to_string(),
+        ));
+    }
+    let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let snap_lsn = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let entry_count = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
+    if magic != SNAPSHOT_MAGIC || version != FORMAT_VERSION {
+        return Err(IoError::InvalidInput(
+            "snapshot header mismatch".to_string(),
+        ));
+    }
+    if snap_lsn != expected_lsn {
+        return Err(IoError::InvalidInput("snapshot LSN mismatch".to_string()));
+    }
+    let mut index = BTreeMap::new();
+    let mut pos = SNAPSHOT_HEADER_SIZE;
+    for _ in 0..entry_count {
+        if pos + 8 > body_end {
+            return Err(IoError::InvalidInput("truncated snapshot entry".to_string()));
+        }
+        let key_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        let val_len = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        let key_end = pos
+            .checked_add(key_len)
+            .ok_or_else(|| IoError::InvalidInput("snapshot entry overflow".to_string()))?;
+        let val_end = key_end
+            .checked_add(val_len as usize)
+            .ok_or_else(|| IoError::InvalidInput("snapshot entry overflow".to_string()))?;
+        if val_end > body_end {
+            return Err(IoError::InvalidInput("truncated snapshot kv".to_string()));
+        }
+        let key = buf[pos..key_end].to_vec();
+        if index.insert(key, (key_end as u64, val_len)).is_some() {
+            return Err(IoError::InvalidInput(
+                "duplicate snapshot key".to_string(),
+            ));
+        }
+        pos = val_end;
+    }
+    if pos != body_end {
+        return Err(IoError::InvalidInput(
+            "trailing bytes in snapshot body".to_string(),
+        ));
+    }
+    drop(buf);
+    Ok(ColdSnapshot {
+        file,
+        index,
+        lsn: snap_lsn,
+    })
+}
+
 impl<E: Environment> RowStore<E> {
     /// Opens a `RowStore` rooted at `prefix`, cleans up any stale `.tmp` files,
     /// loads the latest verified manifest/snapshot, and replays the active WAL segment.
@@ -627,12 +738,13 @@ impl<E: Environment> RowStore<E> {
         };
 
         let mut versions: BTreeMap<Vec<u8>, VersionList> = BTreeMap::new();
+        let mut cold = None;
+        let mut cold_lsn = 0u64;
         if checkpoint_lsn > 0 {
             let s_path = snapshot_path(prefix, checkpoint_lsn);
-            let snap_entries = read_snapshot(env, &s_path, checkpoint_lsn)?;
-            for (k, v) in snap_entries {
-                insert_version(&mut versions, k, checkpoint_lsn, Some(v));
-            }
+            let snapshot = open_cold_snapshot(env, &s_path, checkpoint_lsn)?;
+            cold_lsn = snapshot.lsn;
+            cold = Some(snapshot);
         }
 
         let w_path = wal_segment_path(prefix, wal_generation);
@@ -646,6 +758,8 @@ impl<E: Environment> RowStore<E> {
             checkpoint_lsn,
             wal_generation,
             versions,
+            cold,
+            cold_lsn,
             active_snapshots: BTreeMap::new(),
             wal: Some(wal),
         })
@@ -722,12 +836,13 @@ impl<E: Environment> RowStore<E> {
         }
 
         let mut versions: BTreeMap<Vec<u8>, VersionList> = BTreeMap::new();
+        let mut cold = None;
+        let mut cold_lsn = 0u64;
         if checkpoint_lsn > 0 {
             let s_path = snapshot_path(prefix, checkpoint_lsn);
-            let snap_entries = read_snapshot(env, &s_path, checkpoint_lsn)?;
-            for (k, v) in snap_entries {
-                insert_version(&mut versions, k, checkpoint_lsn, Some(v));
-            }
+            let snapshot = open_cold_snapshot(env, &s_path, checkpoint_lsn)?;
+            cold_lsn = snapshot.lsn;
+            cold = Some(snapshot);
         }
 
         let w_path = wal_segment_path(prefix, wal_generation);
@@ -747,31 +862,43 @@ impl<E: Environment> RowStore<E> {
             checkpoint_lsn,
             wal_generation,
             versions,
+            cold,
+            cold_lsn,
             active_snapshots: BTreeMap::new(),
             wal: Some(wal),
         })
     }
 
-    fn live_map(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    fn live_map(&self) -> IoResult<BTreeMap<Vec<u8>, Vec<u8>>> {
         let mut live = BTreeMap::new();
-        for (k, entries) in &self.versions {
-            if let Some(v) = latest_value(entries) {
-                live.insert(k.clone(), v.to_vec());
+        if let Some(cold) = &self.cold {
+            for (key, value) in cold.all_values()? {
+                live.insert(key, value);
             }
         }
-        live
+        for (k, entries) in &self.versions {
+            match latest_value(entries) {
+                Some(v) => {
+                    live.insert(k.clone(), v.to_vec());
+                }
+                None => {
+                    live.remove(k);
+                }
+            }
+        }
+        Ok(live)
     }
 
     /// Exports the current live state as a CRC32C-verified snapshot stamped at `latest_lsn()`.
     pub fn export_snapshot_bytes(&self) -> IoResult<(u64, Vec<u8>)> {
         let lsn = self.latest_lsn();
-        let bytes = encode_snapshot_bytes(lsn, &self.live_map())?;
+        let bytes = encode_snapshot_bytes(lsn, &self.live_map()?)?;
         Ok((lsn, bytes))
     }
 
     /// Exports the current live state as a CRC32C-verified snapshot stamped at `stamp_lsn`.
     pub fn export_snapshot_at_lsn(&self, stamp_lsn: u64) -> IoResult<Vec<u8>> {
-        encode_snapshot_bytes(stamp_lsn, &self.live_map())
+        encode_snapshot_bytes(stamp_lsn, &self.live_map()?)
     }
 
     /// Installs a verified snapshot payload at `snapshot_lsn`, atomically rotates manifest + WAL,
@@ -782,8 +909,10 @@ impl<E: Environment> RowStore<E> {
         snapshot_lsn: u64,
         bytes: &[u8],
     ) -> IoResult<()> {
-        let (_, live) = decode_snapshot_bytes(bytes, Some(snapshot_lsn))?;
+        decode_snapshot_bytes(bytes, Some(snapshot_lsn))?;
         write_snapshot_bytes_atomic(env, &self.prefix, snapshot_lsn, bytes)?;
+        let snap_file_path = snapshot_path(&self.prefix, snapshot_lsn);
+        let cold = open_cold_snapshot(env, &snap_file_path, snapshot_lsn)?;
 
         let new_gen = self.wal_generation + 1;
         write_manifest_atomic(env, &self.prefix, snapshot_lsn, new_gen)?;
@@ -800,9 +929,8 @@ impl<E: Environment> RowStore<E> {
         self.wal_generation = new_gen;
         self.active_snapshots.clear();
         self.versions.clear();
-        for (k, v) in live {
-            insert_version(&mut self.versions, k, snapshot_lsn, Some(v));
-        }
+        self.cold = Some(cold);
+        self.cold_lsn = snapshot_lsn;
 
         let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
         if old_ckpt > 0 && old_ckpt != snapshot_lsn {
@@ -861,11 +989,18 @@ impl<E: Environment> RowStore<E> {
     }
 
     fn get_at_ts(&self, read_ts: u64, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
-        Ok(self
-            .versions
-            .get(key)
-            .and_then(|entries| value_at(entries, read_ts))
-            .map(|v| v.to_vec()))
+        if let Some(entries) = self.versions.get(key) {
+            let idx = entries.partition_point(|(ts, _)| *ts <= read_ts);
+            if idx > 0 {
+                return Ok(entries[idx - 1].1.clone());
+            }
+        }
+        if read_ts >= self.cold_lsn {
+            if let Some(cold) = &self.cold {
+                return cold.get_value(key);
+            }
+        }
+        Ok(None)
     }
 
     fn scan_at_ts(
@@ -877,16 +1012,34 @@ impl<E: Environment> RowStore<E> {
         if start >= end {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        if read_ts >= self.cold_lsn {
+            if let Some(cold) = &self.cold {
+                for (key, value) in cold.range_values(start, end)? {
+                    merged.insert(key, Some(value));
+                }
+            }
+        }
         for (k, entries) in self
             .versions
             .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
         {
-            if let Some(v) = value_at(entries, read_ts) {
-                out.push((k.clone(), v.to_vec()));
+            let idx = entries.partition_point(|(ts, _)| *ts <= read_ts);
+            if idx > 0 {
+                match &entries[idx - 1].1 {
+                    Some(v) => {
+                        merged.insert(k.clone(), Some(v.clone()));
+                    }
+                    None => {
+                        merged.remove(k);
+                    }
+                }
             }
         }
-        Ok(out)
+        Ok(merged
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect())
     }
 
     pub fn begin_txn(&mut self) -> Txn {
@@ -939,6 +1092,7 @@ impl<E: Environment> RowStore<E> {
 
         let mut reclaimed = 0usize;
         let mut keys_to_remove = Vec::new();
+        let cold_index = self.cold.as_ref().map(|cold| &cold.index);
 
         for (key, entries) in &mut self.versions {
             let count_le = entries.partition_point(|(ts, _)| *ts <= watermark);
@@ -947,7 +1101,12 @@ impl<E: Environment> RowStore<E> {
                 entries.drain(0..drop_count);
                 reclaimed += drop_count;
             }
-            if entries.len() == 1 && entries[0].0 <= watermark && entries[0].1.is_none() {
+            let shadows_cold = cold_index.is_some_and(|index| index.contains_key(key));
+            if entries.len() == 1
+                && entries[0].0 <= watermark
+                && entries[0].1.is_none()
+                && !shadows_cold
+            {
                 keys_to_remove.push(key.clone());
             }
         }
@@ -962,7 +1121,18 @@ impl<E: Environment> RowStore<E> {
     }
 
     pub fn total_versions(&self) -> usize {
-        self.versions.values().map(|v| v.len()).sum()
+        self.versions.values().map(|v| v.len()).sum::<usize>()
+            + self.cold.as_ref().map_or(0, |cold| cold.index.len())
+    }
+
+    /// True when checkpointed base values are served from the cold snapshot file.
+    pub fn is_cold_backed(&self) -> bool {
+        self.cold.is_some()
+    }
+
+    /// Number of keys with in-memory version chains (excluding cold snapshot keys).
+    pub fn in_memory_version_keys(&self) -> usize {
+        self.versions.len()
     }
 
     /// Syncs the active WAL, writes a CRC32C-verified snapshot, atomically updates the
@@ -973,6 +1143,14 @@ impl<E: Environment> RowStore<E> {
         self.gc_versions();
 
         if ckpt_lsn == self.checkpoint_lsn {
+            if self.active_snapshots.is_empty() && self.cold.is_none() && self.checkpoint_lsn > 0
+            {
+                let snap_path = snapshot_path(&self.prefix, self.checkpoint_lsn);
+                let cold = open_cold_snapshot(env, &snap_path, self.checkpoint_lsn)?;
+                self.cold = Some(cold);
+                self.cold_lsn = self.checkpoint_lsn;
+                self.versions.clear();
+            }
             return Ok(CheckpointStats {
                 checkpoint_lsn: ckpt_lsn,
                 wal_generation: self.wal_generation,
@@ -980,9 +1158,23 @@ impl<E: Environment> RowStore<E> {
             });
         }
 
-        let live = self.live_map();
+        let live = self.live_map()?;
 
         write_snapshot_atomic(env, &self.prefix, ckpt_lsn, &live)?;
+        let snap_path = snapshot_path(&self.prefix, ckpt_lsn);
+        let spill_cold = self.active_snapshots.is_empty();
+        let new_cold = if spill_cold {
+            Some(open_cold_snapshot(env, &snap_path, ckpt_lsn)?)
+        } else {
+            None
+        };
+        let old_cold = if !spill_cold { self.cold.take() } else { None };
+        let hydrated_old: Vec<(Vec<u8>, Vec<u8>)> = if let Some(cold) = &old_cold {
+            cold.all_values()?
+        } else {
+            Vec::new()
+        };
+        let old_cold_lsn = self.cold_lsn;
 
         let new_gen = self.wal_generation + 1;
         write_manifest_atomic(env, &self.prefix, ckpt_lsn, new_gen)?;
@@ -997,6 +1189,24 @@ impl<E: Environment> RowStore<E> {
         self.wal = Some(new_wal);
         self.checkpoint_lsn = ckpt_lsn;
         self.wal_generation = new_gen;
+        if let Some(cold) = new_cold {
+            self.cold = Some(cold);
+            self.cold_lsn = ckpt_lsn;
+            self.versions.clear();
+        } else {
+            self.cold = None;
+            self.cold_lsn = 0;
+            for (key, value) in hydrated_old {
+                let entries = self.versions.entry(key).or_default();
+                if entries.is_empty() {
+                    entries.push((old_cold_lsn, Some(value)));
+                } else if let Some(slot) = entries.iter_mut().find(|(ts, _)| *ts == old_cold_lsn) {
+                    slot.1 = Some(value);
+                } else if entries[0].0 > old_cold_lsn {
+                    entries.insert(0, (old_cold_lsn, Some(value)));
+                }
+            }
+        }
 
         let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
         if old_ckpt > 0 {
@@ -1019,10 +1229,24 @@ impl<E: Environment> RowStore<E> {
     }
 
     pub fn len(&self) -> usize {
-        self.versions
-            .values()
-            .filter(|entries| latest_value(entries).is_some())
-            .count()
+        let cold = self.cold.as_ref();
+        let mut count = cold.map_or(0, |cold| cold.index.len());
+        for (key, entries) in &self.versions {
+            let in_cold = cold.is_some_and(|cold| cold.index.contains_key(key));
+            match latest_value(entries) {
+                Some(_) => {
+                    if !in_cold {
+                        count += 1;
+                    }
+                }
+                None => {
+                    if in_cold {
+                        count = count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1032,11 +1256,7 @@ impl<E: Environment> RowStore<E> {
 
 impl<E: Environment> StorageEngine for RowStore<E> {
     fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
-        Ok(self
-            .versions
-            .get(key)
-            .and_then(|entries| latest_value(entries))
-            .map(|v| v.to_vec()))
+        self.get_at_ts(self.latest_lsn(), key)
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
@@ -1075,19 +1295,7 @@ impl<E: Environment> StorageEngine for RowStore<E> {
     }
 
     fn scan(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for (k, entries) in self
-            .versions
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-        {
-            if let Some(v) = latest_value(entries) {
-                out.push((k.clone(), v.to_vec()));
-            }
-        }
-        Ok(out)
+        self.scan_at_ts(self.latest_lsn(), start, end)
     }
 
     fn flush(&mut self) -> IoResult<()> {
@@ -1101,14 +1309,12 @@ impl<E: Environment> ColumnarExport for RowStore<E> {
     }
 
     fn export_kv_columns(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let live_count = self.len();
-        let mut keys = Vec::with_capacity(live_count);
-        let mut vals = Vec::with_capacity(live_count);
-        for (k, entries) in &self.versions {
-            if let Some(v) = latest_value(entries) {
-                keys.push(k.clone());
-                vals.push(v.to_vec());
-            }
+        let live = self.live_map().unwrap_or_default();
+        let mut keys = Vec::with_capacity(live.len());
+        let mut vals = Vec::with_capacity(live.len());
+        for (key, value) in live {
+            keys.push(key);
+            vals.push(value);
         }
         (keys, vals)
     }
