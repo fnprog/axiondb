@@ -3327,3 +3327,72 @@ fn maintained_view_aggregate_projection_updates_atomically_and_persists() {
         Some(Value::Int(14))
     );
 }
+
+#[test]
+fn text_merge_base_aware_three_way_heuristic_preserves_disjoint_edits() {
+    let mut env = lossless_env(72);
+    let mut authority = SyncAuthority::open(&mut env, "auth_3way").unwrap();
+    authority
+        .set_merge_strategy("todos", "notes", MergeStrategy::TextMerge)
+        .unwrap();
+    let row = key_row(b"1");
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(b"1", &[("notes", Value::Text("a\nb\nc".into()))])],
+        ))
+        .unwrap();
+    // First offline writer changes the first line based on seq 1.
+    authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(b"1", &[("notes", Value::Text("A\nb\nc".into()))]).base(1)],
+        ))
+        .unwrap();
+    assert_eq!(
+        authority.row(&row).unwrap().unwrap().cells.get("notes"),
+        Some(&Value::Text("A\nb\nc".into()))
+    );
+    // Second offline writer changes the last line based on seq 1. Both edits survive.
+    authority
+        .commit(direct_commit(
+            1,
+            3,
+            vec![make_patch(b"1", &[("notes", Value::Text("a\nb\nC".into()))]).base(1)],
+        ))
+        .unwrap();
+    assert_eq!(
+        authority.row(&row).unwrap().unwrap().cells.get("notes"),
+        Some(&Value::Text("A\nb\nC".into()))
+    );
+
+    // Deletion on one side and edit on another disjoint line also combine.
+    let row2 = key_row(b"2");
+    authority
+        .commit(direct_commit(
+            1,
+            4,
+            vec![make_patch(b"2", &[("notes", Value::Text("x\ny\nz".into()))])],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            5,
+            vec![make_patch(b"2", &[("notes", Value::Text("x\nz".into()))]).base(4)],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            6,
+            vec![make_patch(b"2", &[("notes", Value::Text("x\ny\nZ".into()))]).base(4)],
+        ))
+        .unwrap();
+    assert_eq!(
+        authority.row(&row2).unwrap().unwrap().cells.get("notes"),
+        Some(&Value::Text("x\nZ".into()))
+    );
+}

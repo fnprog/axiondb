@@ -646,6 +646,25 @@ impl<E: Environment> SyncAuthority<E> {
         })
     }
 
+    fn text_cell_as_of(
+        &self,
+        key: &RowKey,
+        seq: u64,
+        column: &str,
+    ) -> Result<Option<String>, SyncError> {
+        let history = self.history(key)?;
+        let mut value = None;
+        for image in history {
+            if image.seq > seq {
+                break;
+            }
+            if let Some(Value::Text(text)) = image.cells.get(column) {
+                value = Some(text.clone());
+            }
+        }
+        Ok(value)
+    }
+
     fn check_base_seqs(&self, unit: &CommitUnit) -> Result<bool, SyncError> {
         for patch in &unit.patches {
             if let Some(base) = patch.base_seq {
@@ -750,7 +769,7 @@ impl<E: Environment> SyncAuthority<E> {
                         patch.key.table, column
                     ))));
                 };
-                let base = match existing.as_ref().and_then(|image| image.cells.get(column)) {
+                let current = match existing.as_ref().and_then(|image| image.cells.get(column)) {
                     Some(Value::Text(text)) => text.as_str(),
                     Some(_) => {
                         return Ok(Err(RejectionReason::MalformedCommit(format!(
@@ -761,8 +780,17 @@ impl<E: Environment> SyncAuthority<E> {
                     None => "",
                 };
                 let merged = match strategy {
-                    MergeStrategy::TextMerge => merge_text_lines(base, incoming),
-                    MergeStrategy::SetUnion => union_text_lines(base, incoming),
+                    MergeStrategy::TextMerge => {
+                        if let Some(base_seq) = patch.base_seq {
+                            let historical_base = self
+                                .text_cell_as_of(&patch.key, base_seq, column)?
+                                .unwrap_or_default();
+                            merge_text_three_way(&historical_base, current, incoming)
+                        } else {
+                            merge_text_lines(current, incoming)
+                        }
+                    }
+                    MergeStrategy::SetUnion => union_text_lines(current, incoming),
                     _ => unreachable!(),
                 };
                 next.cells
@@ -1596,6 +1624,147 @@ fn merge_text_lines(base: &str, incoming: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[derive(Debug, Clone)]
+struct LineHunk<'a> {
+    start: usize,
+    end: usize,
+    replacement: Vec<&'a str>,
+}
+
+fn line_diff<'a>(base: &[&'a str], other: &[&'a str]) -> Vec<LineHunk<'a>> {
+    let n = base.len();
+    let m = other.len();
+    let cols = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * cols + j] = if base[i] == other[j] {
+                lcs[(i + 1) * cols + j + 1] + 1
+            } else {
+                lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut base_start = 0usize;
+    let mut other_start = 0usize;
+    while i < n && j < m {
+        if base[i] == other[j] {
+            if base_start < i || other_start < j {
+                hunks.push(LineHunk {
+                    start: base_start,
+                    end: i,
+                    replacement: other[other_start..j].to_vec(),
+                });
+            }
+            i += 1;
+            j += 1;
+            base_start = i;
+            other_start = j;
+        } else if lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    if base_start < n || other_start < m {
+        hunks.push(LineHunk {
+            start: base_start,
+            end: n,
+            replacement: other[other_start..m].to_vec(),
+        });
+    }
+    hunks
+}
+
+/// Deterministic line-oriented three-way merge heuristic. Disjoint edits from
+/// both sides are preserved; conflicting replacements keep current lines first
+/// then append unseen incoming lines.
+fn merge_text_three_way(base: &str, current: &str, incoming: &str) -> String {
+    if current == incoming {
+        return current.to_string();
+    }
+    if current == base {
+        return incoming.to_string();
+    }
+    if incoming == base {
+        return current.to_string();
+    }
+    let base_lines = text_lines(base);
+    let current_lines = text_lines(current);
+    let incoming_lines = text_lines(incoming);
+    if base_lines.len().saturating_mul(current_lines.len()) > 100_000
+        || base_lines.len().saturating_mul(incoming_lines.len()) > 100_000
+    {
+        return merge_text_lines(current, incoming);
+    }
+    let current_hunks = line_diff(&base_lines, &current_lines);
+    let incoming_hunks = line_diff(&base_lines, &incoming_lines);
+    let mut all: Vec<(usize, usize, bool, Vec<&str>)> = Vec::new();
+    for hunk in current_hunks {
+        all.push((hunk.start, hunk.end, false, hunk.replacement));
+    }
+    for hunk in incoming_hunks {
+        all.push((hunk.start, hunk.end, true, hunk.replacement));
+    }
+    all.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut out: Vec<&str> = Vec::new();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < all.len() {
+        let start = all[i].0;
+        if start > pos {
+            out.extend_from_slice(&base_lines[pos..start]);
+            pos = start;
+        }
+        let mut end = all[i].1;
+        let mut j = i + 1;
+        while j < all.len() && (all[j].0 < end || all[j].0 == start) {
+            end = end.max(all[j].1);
+            j += 1;
+        }
+        let mut current_repl: Option<Vec<&str>> = None;
+        let mut incoming_repl: Option<Vec<&str>> = None;
+        for (_, _, is_incoming, repl) in &all[i..j] {
+            if *is_incoming {
+                incoming_repl = Some(repl.clone());
+            } else {
+                current_repl = Some(repl.clone());
+            }
+        }
+        match (current_repl, incoming_repl) {
+            (Some(c), Some(inc)) => {
+                if c == inc {
+                    out.extend(c);
+                } else {
+                    let mut merged = c;
+                    for line in inc {
+                        if !merged.contains(&line) {
+                            merged.push(line);
+                        }
+                    }
+                    out.extend(merged);
+                }
+            }
+            (Some(c), None) => out.extend(c),
+            (None, Some(inc)) => out.extend(inc),
+            (None, None) => {}
+        }
+        pos = pos.max(end);
+        i = j;
+    }
+    if pos < base_lines.len() {
+        out.extend_from_slice(&base_lines[pos..]);
+    }
+    out.join("\n")
 }
 
 fn union_text_lines(base: &str, incoming: &str) -> String {
