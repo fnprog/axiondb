@@ -445,6 +445,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-sync-ffi"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-sync",
+]
+
+[[package]]
 name = "axion-sync-server"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,12 @@
+[package]
+name = "axion-sync-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only C ABI / WASM-compatible FFI bindings for axion-sync wire codec and authority"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-sync = { path = "../axion-sync" }

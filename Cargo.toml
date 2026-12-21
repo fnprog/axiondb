@@ -8,6 +8,7 @@ members = [
     "crates/axion-db",
     "crates/axion-sync",
     "crates/axion-sync-server",
+    "crates/axion-sync-ffi",
     "crates/axion-sharding",
     "crates/axion-crypto",
     "crates/axion-metrics",
