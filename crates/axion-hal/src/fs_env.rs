@@ -83,11 +83,13 @@ mod sys {
 pub enum OsIoBackend {
     Sync,
     IoUring,
+    IoUringDirect,
 }
 
 #[cfg(target_os = "linux")]
 mod uring {
     use super::*;
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
     use std::ffi::c_void;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr::{null_mut, read_volatile, write_volatile};
@@ -492,8 +494,51 @@ mod uring {
         }
     }
 
+    const DIRECT_ALIGN: usize = 4096;
+
+    struct AlignedBuf {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl AlignedBuf {
+        fn new_zeroed(len: usize) -> Self {
+            assert!(len % DIRECT_ALIGN == 0);
+            let layout = Layout::from_size_align(len.max(DIRECT_ALIGN), DIRECT_ALIGN).unwrap();
+            let ptr = unsafe { alloc_zeroed(layout) };
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Self { ptr, len }
+        }
+
+        fn as_ptr(&self) -> *const u8 {
+            self.ptr
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.ptr
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            let layout = Layout::from_size_align(self.len.max(DIRECT_ALIGN), DIRECT_ALIGN).unwrap();
+            unsafe { dealloc(self.ptr, layout) };
+        }
+    }
+
     pub(super) struct OsIo {
         state: Mutex<RingState>,
+        direct: bool,
     }
 
     impl std::fmt::Debug for OsIo {
@@ -504,6 +549,14 @@ mod uring {
 
     impl OsIo {
         pub(super) fn new() -> IoResult<Self> {
+            Self::new_with_direct(false)
+        }
+
+        pub(super) fn new_direct() -> IoResult<Self> {
+            Self::new_with_direct(true)
+        }
+
+        fn new_with_direct(direct: bool) -> IoResult<Self> {
             Ok(Self {
                 state: Mutex::new(RingState {
                     ring: IoUring::new(128)?,
@@ -512,7 +565,12 @@ mod uring {
                     in_flight_buffers: BTreeSet::new(),
                     next_token: 1,
                 }),
+                direct,
             })
+        }
+
+        pub(super) fn is_direct(&self) -> bool {
+            self.direct
         }
 
         fn lock(&self) -> std::sync::MutexGuard<'_, RingState> {
@@ -529,6 +587,9 @@ mod uring {
         ) -> IoResult<usize> {
             if buf.is_empty() {
                 return Ok(0);
+            }
+            if self.direct {
+                return self.sync_read_direct(file, offset, buf);
             }
             let len = u32::try_from(buf.len())
                 .map_err(|_| IoError::InvalidInput("read buffer exceeds u32::MAX".to_string()))?;
@@ -557,6 +618,9 @@ mod uring {
             if data.is_empty() {
                 return Ok(0);
             }
+            if self.direct {
+                return self.sync_write_direct(file, offset, data);
+            }
             let len = u32::try_from(data.len())
                 .map_err(|_| IoError::InvalidInput("write buffer exceeds u32::MAX".to_string()))?;
             let mut state = self.lock();
@@ -573,6 +637,95 @@ mod uring {
             )?;
             let res = state.wait_for_sync(token)?;
             res_to_count(res)
+        }
+
+        fn direct_read_aligned(
+            &self,
+            file: &File,
+            aligned_offset: u64,
+            buf: &mut AlignedBuf,
+        ) -> IoResult<usize> {
+            let len = u32::try_from(buf.len)
+                .map_err(|_| IoError::InvalidInput("direct buffer too large".to_string()))?;
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_READ,
+                file.as_raw_fd(),
+                aligned_offset,
+                buf.as_mut_ptr() as u64,
+                len,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_count(res)
+        }
+
+        fn direct_write_aligned(
+            &self,
+            file: &File,
+            aligned_offset: u64,
+            buf: &AlignedBuf,
+        ) -> IoResult<usize> {
+            let len = u32::try_from(buf.len)
+                .map_err(|_| IoError::InvalidInput("direct buffer too large".to_string()))?;
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_WRITE,
+                file.as_raw_fd(),
+                aligned_offset,
+                buf.as_ptr() as u64,
+                len,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_count(res)
+        }
+
+        fn sync_read_direct(&self, file: &File, offset: u64, out: &mut [u8]) -> IoResult<usize> {
+            let file_len = file.metadata().map_err(map_io_err)?.len();
+            if offset >= file_len || out.is_empty() {
+                return Ok(0);
+            }
+            let available = out.len().min((file_len - offset) as usize);
+            let aligned_start = offset & !(DIRECT_ALIGN as u64 - 1);
+            let within = (offset - aligned_start) as usize;
+            let aligned_end = (offset + available as u64 + DIRECT_ALIGN as u64 - 1)
+                & !(DIRECT_ALIGN as u64 - 1);
+            let aligned_len = (aligned_end - aligned_start) as usize;
+            let mut aligned = AlignedBuf::new_zeroed(aligned_len);
+            let read = self.direct_read_aligned(file, aligned_start, &mut aligned)?;
+            if read <= within {
+                return Ok(0);
+            }
+            let copied = available.min(read - within);
+            out[..copied].copy_from_slice(&aligned.as_slice()[within..within + copied]);
+            Ok(copied)
+        }
+
+        fn sync_write_direct(&self, file: &File, offset: u64, data: &[u8]) -> IoResult<usize> {
+            let old_len = file.metadata().map_err(map_io_err)?.len();
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| IoError::InvalidInput("direct write offset overflow".to_string()))?;
+            let new_len = old_len.max(end);
+            let aligned_start = offset & !(DIRECT_ALIGN as u64 - 1);
+            let within = (offset - aligned_start) as usize;
+            let aligned_end = (end + DIRECT_ALIGN as u64 - 1) & !(DIRECT_ALIGN as u64 - 1);
+            let aligned_len = (aligned_end - aligned_start) as usize;
+            let mut aligned = AlignedBuf::new_zeroed(aligned_len);
+            if aligned_start < old_len {
+                let _ = self.direct_read_aligned(file, aligned_start, &mut aligned)?;
+            }
+            aligned.as_mut_slice()[within..within + data.len()].copy_from_slice(data);
+            let _written = self.direct_write_aligned(file, aligned_start, &aligned)?;
+            self.sync_ftruncate(file, new_len)?;
+            Ok(data.len())
         }
 
         pub(super) fn sync_sync_all(&self, file: &File) -> IoResult<()> {
@@ -764,10 +917,53 @@ impl OsFileAsync {
     }
 }
 
+struct DirectAsyncState {
+    pending: VecDeque<IoCompletion>,
+    in_flight: BTreeSet<BufferId>,
+    next_token: u64,
+}
+
+impl DirectAsyncState {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            in_flight: BTreeSet::new(),
+            next_token: 1,
+        }
+    }
+
+    fn reserve(&mut self, buffer_id: BufferId) -> IoResult<IoToken> {
+        if !self.in_flight.insert(buffer_id) {
+            return Err(IoError::BufferInUse(buffer_id.0));
+        }
+        Ok(self.alloc_token())
+    }
+
+    fn alloc_token(&mut self) -> IoToken {
+        let token = IoToken(self.next_token);
+        self.next_token = self.next_token.wrapping_add(1);
+        token
+    }
+
+    fn poll(&mut self) -> Option<IoCompletion> {
+        let completion = self.pending.pop_front();
+        if let Some(done) = &completion {
+            match done {
+                IoCompletion::Read { buffer_id, .. } | IoCompletion::Write { buffer_id, .. } => {
+                    self.in_flight.remove(buffer_id);
+                }
+                IoCompletion::Sync { .. } => {}
+            }
+        }
+        completion
+    }
+}
+
 /// OS-backed storage file using `std::fs::File` or a Linux `io_uring` ring.
 pub struct OsFile {
     file: File,
     async_io: OsFileAsync,
+    direct_async: DirectAsyncState,
 }
 
 impl std::fmt::Debug for OsFile {
@@ -830,6 +1026,28 @@ impl AsyncStorageFile for OsFile {
         buffer_id: BufferId,
         len: usize,
     ) -> IoResult<IoToken> {
+        #[cfg(target_os = "linux")]
+        {
+            let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
+            if direct {
+                let token = self.direct_async.reserve(buffer_id)?;
+                let mut data = vec![0u8; len];
+                let result = match self.read_at(offset, &mut data) {
+                    Ok(n) => {
+                        data.truncate(n);
+                        Ok(data)
+                    }
+                    Err(err) => Err(err),
+                };
+                self.direct_async.pending.push_back(IoCompletion::Read {
+                    token,
+                    buffer_id,
+                    offset,
+                    result,
+                });
+                return Ok(token);
+            }
+        }
         let token = match &mut self.async_io {
             OsFileAsync::Sync {
                 in_flight,
@@ -873,6 +1091,21 @@ impl AsyncStorageFile for OsFile {
         buffer_id: BufferId,
         data: &[u8],
     ) -> IoResult<IoToken> {
+        #[cfg(target_os = "linux")]
+        {
+            let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
+            if direct {
+                let token = self.direct_async.reserve(buffer_id)?;
+                let result = self.write_at(offset, data);
+                self.direct_async.pending.push_back(IoCompletion::Write {
+                    token,
+                    buffer_id,
+                    offset,
+                    result,
+                });
+                return Ok(token);
+            }
+        }
         let token = match &mut self.async_io {
             OsFileAsync::Sync {
                 in_flight,
@@ -904,6 +1137,19 @@ impl AsyncStorageFile for OsFile {
     }
 
     fn submit_sync_all(&mut self) -> IoResult<IoToken> {
+        #[cfg(target_os = "linux")]
+        {
+            let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
+            if direct {
+                let token = self.direct_async.alloc_token();
+                let result = self.sync_all();
+                self.direct_async.pending.push_back(IoCompletion::Sync {
+                    token,
+                    result,
+                });
+                return Ok(token);
+            }
+        }
         let token = match &mut self.async_io {
             OsFileAsync::Sync { next_token, .. } => {
                 let token = IoToken(*next_token);
@@ -921,6 +1167,13 @@ impl AsyncStorageFile for OsFile {
     }
 
     fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>> {
+        #[cfg(target_os = "linux")]
+        {
+            let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
+            if direct {
+                return Ok(self.direct_async.poll());
+            }
+        }
         match &mut self.async_io {
             OsFileAsync::Sync {
                 pending, in_flight, ..
@@ -972,9 +1225,10 @@ impl OsEnv {
         let io = match backend {
             OsIoBackend::Sync => None,
             OsIoBackend::IoUring => Some(Arc::new(OsIo::new()?)),
+            OsIoBackend::IoUringDirect => Some(Arc::new(OsIo::new_direct()?)),
         };
         #[cfg(not(target_os = "linux"))]
-        if backend == OsIoBackend::IoUring {
+        if backend != OsIoBackend::Sync {
             return Err(IoError::InvalidInput(
                 "io_uring is only supported on Linux".to_string(),
             ));
@@ -1020,12 +1274,31 @@ impl Environment for OsEnv {
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(map_io_err)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(full)
-            .map_err(map_io_err)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true);
+        let file = {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                const O_DIRECT: i32 = 0x4000;
+                let direct_required = self.io.as_ref().is_some_and(|io| io.is_direct());
+                if direct_required {
+                    match options.clone().custom_flags(O_DIRECT).open(&full) {
+                        Ok(file) => file,
+                        Err(err) if err.raw_os_error() == Some(22) => {
+                            options.open(&full).map_err(map_io_err)?
+                        }
+                        Err(err) => return Err(map_io_err(err)),
+                    }
+                } else {
+                    options.open(&full).map_err(map_io_err)?
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                options.open(&full).map_err(map_io_err)?
+            }
+        };
         let async_io = {
             #[cfg(target_os = "linux")]
             {
@@ -1039,7 +1312,11 @@ impl Environment for OsEnv {
                 OsFileAsync::sync()
             }
         };
-        Ok(OsFile { file, async_io })
+        Ok(OsFile {
+            file,
+            async_io,
+            direct_async: DirectAsyncState::new(),
+        })
     }
 
     fn file_exists(&self, path: &str) -> bool {

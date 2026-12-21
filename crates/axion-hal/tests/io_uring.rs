@@ -60,6 +60,75 @@ fn test_sim_env_rejects_buffer_reuse_before_completion() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn test_os_env_io_uring_direct_aligned_bounce_roundtrip() {
+    use std::path::PathBuf;
+
+    use axion_hal::{OsEnv, OsIoBackend};
+
+    // Place under the workspace target directory (btrfs here) so O_DIRECT is actually
+    // exercised; on filesystems without O_DIRECT the backend falls back to buffered I/O
+    // while still using aligned bounce buffers.
+    let base: PathBuf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp");
+    let dir = base.join(format!("axiondb_direct_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut env = OsEnv::new_with_backend(dir.clone(), OsIoBackend::IoUringDirect).unwrap();
+    assert_eq!(env.backend(), OsIoBackend::IoUringDirect);
+    let mut file = env.open_file("direct.dat").unwrap();
+
+    // Unaligned writes/reads, cross-block writes, sparse holes, and truncation.
+    assert_eq!(file.write_at(1, b"abc").unwrap(), 3);
+    assert_eq!(file.len().unwrap(), 4);
+    let mut buf = [0u8; 3];
+    file.read_exact_at(1, &mut buf).unwrap();
+    assert_eq!(&buf, b"abc");
+
+    file.write_at(4094, b"XYZ").unwrap();
+    assert_eq!(file.len().unwrap(), 4097);
+    let mut cross = [0u8; 4];
+    file.read_exact_at(4093, &mut cross).unwrap();
+    assert_eq!(&cross[1..4], b"XYZ");
+
+    file.write_at(10_000, b"tail").unwrap();
+    assert_eq!(file.len().unwrap(), 10_004);
+    let mut zero_check = [0u8; 32];
+    file.read_exact_at(8192, &mut zero_check).unwrap();
+    assert_eq!(zero_check, [0u8; 32]);
+
+    file.set_len(5000).unwrap();
+    assert_eq!(file.len().unwrap(), 5000);
+    let mut tail = [0u8; 4];
+    assert_eq!(file.read_at(4998, &mut tail).unwrap(), 2);
+
+    // Async direct path preserves buffer ownership and uses aligned bounce I/O.
+    let wt = file
+        .submit_write_at(6000, BufferId(9), b"direct-async")
+        .unwrap();
+    let err = file
+        .submit_write_at(0, BufferId(9), b"reuse")
+        .unwrap_err();
+    assert!(matches!(err, IoError::BufferInUse(9)));
+    let done = file.poll_completion().unwrap().unwrap();
+    assert_eq!(done.token(), wt);
+    match done {
+        IoCompletion::Write { result, .. } => assert_eq!(result.unwrap(), 12),
+        other => panic!("unexpected completion: {other:?}"),
+    }
+    let rt = file.submit_read_at(6000, BufferId(9), 12).unwrap();
+    let done = file.poll_completion().unwrap().unwrap();
+    assert_eq!(done.token(), rt);
+    match done {
+        IoCompletion::Read { result, .. } => assert_eq!(result.unwrap(), b"direct-async"),
+        other => panic!("unexpected completion: {other:?}"),
+    }
+    file.sync_all().unwrap();
+    assert_eq!(file.len().unwrap(), 6012);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn test_os_env_io_uring_backend_roundtrip_and_async_ownership() {
     use std::path::PathBuf;
 
