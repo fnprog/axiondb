@@ -1,0 +1,10 @@
+[package]
+name = "axion-crypto"
+version = "0.1.0"
+edition = "2021"
+description = "XChaCha20-Poly1305 encryption at rest with deterministic environment-sourced nonces"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-storage = { path = "../axion-storage" }
+chacha20poly1305 = "0.10"

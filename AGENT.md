@@ -17,6 +17,7 @@ Inside `crates/axion-hal` (excluding `fs_env.rs`), `crates/axion-wal`, and `crat
 - Keep kernel crates dependency-free (`std` only) unless an explicit architectural decision adds a vetted dependency.
 - **Edge-crate security dependency decision (2026-12-18)**: `axion-pgwire` may depend on external crates for SCRAM-SHA-256 authentication and TLS (`ring`, `base64`, `rustls`, `rustls-pemfile`, `subtle`). No kernel crate (`axion-hal`, `axion-wal`, `axion-storage`, `axion-consensus`, `axion-db`, `axion-schema`, `axion-columnar`, `axion-codegen`) may add dependencies, and no async runtime is permitted.
 - **Optional Arrow/DataFusion integration decision (2026-12-18)**: The separate `axion-arrow` crate may pull Apache Arrow (`arrow-array`, `arrow-schema`) behind the off-by-default `arrow` feature and DataFusion (`datafusion`) behind the off-by-default `datafusion` feature. Default workspace builds and all kernel crates remain dependency-free `std`-only; Arrow/DataFusion types must never enter `StorageEngine` or core kernel crates.
+- **At-rest encryption decision (2026-12-18)**: The separate `axion-crypto` crate may depend on the vetted `chacha20poly1305` crate for XChaCha20-Poly1305 authenticated encryption at rest; nonces are drawn deterministically from `Environment::random_u64()`. Kernel crates stay dependency-free and do not import crypto types.
 
 ## 3. Testing & Reproducibility
 
