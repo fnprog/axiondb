@@ -513,6 +513,347 @@ where
     }
 }
 
+struct PreparedStatement {
+    sql: String,
+    param_oids: Vec<i32>,
+}
+
+struct Portal {
+    sql: String,
+    literals: Vec<String>,
+    result: Option<Vec<QueryResult>>,
+    cursor: usize,
+    complete: bool,
+}
+
+struct MsgCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MsgCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let byte = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "truncated frontend message".to_string())?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        if self.pos + 2 > self.bytes.len() {
+            return Err("truncated frontend message".to_string());
+        }
+        let value = i16::from_be_bytes(self.bytes[self.pos..self.pos + 2].try_into().unwrap());
+        self.pos += 2;
+        Ok(value)
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated frontend message".to_string());
+        }
+        let value = i32::from_be_bytes(self.bytes[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "frontend message length overflow".to_string())?;
+        if end > self.bytes.len() {
+            return Err("truncated frontend message".to_string());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_cstring(&mut self) -> Result<String, String> {
+        let rest = &self.bytes[self.pos..];
+        let nul = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "unterminated cstring in frontend message".to_string())?;
+        let text = std::str::from_utf8(&rest[..nul])
+            .map_err(|_| "invalid UTF-8 in frontend message".to_string())?
+            .to_string();
+        self.pos += nul + 1;
+        Ok(text)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+}
+
+fn quote_sql_string(text: &str) -> Result<String, String> {
+    if text.contains('\0') {
+        return Err("NUL byte in text parameter".to_string());
+    }
+    Ok(format!("'{}'", text.replace('\'', "''")))
+}
+
+fn literal_for_text(oid: i32, text: &str) -> Result<String, String> {
+    match oid {
+        20 | 21 | 23 | 26 => text
+            .trim()
+            .parse::<i64>()
+            .map(|v| v.to_string())
+            .map_err(|_| format!("invalid integer parameter: {text}")),
+        700 | 701 => {
+            let value = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float parameter: {text}"))?;
+            if !value.is_finite() {
+                return Err("non-finite float parameter is unsupported".to_string());
+            }
+            Ok(value.to_string())
+        }
+        16 => match text.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "yes" | "on" => Ok("true".to_string()),
+            "f" | "false" | "0" | "no" | "off" => Ok("false".to_string()),
+            _ => Err(format!("invalid bool parameter: {text}")),
+        },
+        25 | 1043 | 19 => quote_sql_string(text),
+        0 => {
+            let trimmed = text.trim();
+            if let Ok(v) = trimmed.parse::<i64>() {
+                return Ok(v.to_string());
+            }
+            if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
+                if let Ok(v) = trimmed.parse::<f64>() {
+                    if v.is_finite() {
+                        return Ok(v.to_string());
+                    }
+                }
+            }
+            match trimmed.to_ascii_lowercase().as_str() {
+                "true" => return Ok("true".to_string()),
+                "false" => return Ok("false".to_string()),
+                "null" => return Ok("NULL".to_string()),
+                _ => quote_sql_string(text),
+            }
+        }
+        other => Err(format!("unsupported parameter OID {other}")),
+    }
+}
+
+fn literal_for_binary(oid: i32, bytes: &[u8]) -> Result<String, String> {
+    match oid {
+        20 | 26 if bytes.len() == 8 => {
+            Ok(i64::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        21 if bytes.len() == 2 => {
+            Ok(i16::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        23 if bytes.len() == 4 => {
+            Ok(i32::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        700 if bytes.len() == 4 => {
+            let v = f32::from_be_bytes(bytes.try_into().unwrap()) as f64;
+            if !v.is_finite() {
+                return Err("non-finite float parameter is unsupported".to_string());
+            }
+            Ok(v.to_string())
+        }
+        701 if bytes.len() == 8 => {
+            let v = f64::from_be_bytes(bytes.try_into().unwrap());
+            if !v.is_finite() {
+                return Err("non-finite float parameter is unsupported".to_string());
+            }
+            Ok(v.to_string())
+        }
+        16 if bytes.len() == 1 => Ok(if bytes[0] != 0 { "true" } else { "false" }.to_string()),
+        25 | 1043 | 19 => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| "invalid UTF-8 text parameter".to_string())?;
+            quote_sql_string(text)
+        }
+        other => Err(format!(
+            "unsupported binary parameter format for OID {other} ({} bytes)",
+            bytes.len()
+        )),
+    }
+}
+
+/// Scans outside strings/comments and replaces `$n` placeholders with SQL literals.
+fn substitute_parameters(sql: &str, literals: &[String]) -> Result<String, String> {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.extend_from_slice(&bytes[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return Err("unterminated block comment".to_string());
+            }
+            i += 2;
+            out.extend_from_slice(&bytes[start..i]);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated quoted SQL literal/identifier".to_string());
+            }
+            out.extend_from_slice(&bytes[start..i]);
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let idx: usize = sql[start..end]
+                .parse()
+                .map_err(|_| "invalid parameter index".to_string())?;
+            if idx == 0 || idx > literals.len() {
+                return Err(format!("no value supplied for parameter ${idx}"));
+            }
+            out.extend_from_slice(literals[idx - 1].as_bytes());
+            i = end;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| "SQL is not valid UTF-8".to_string())
+}
+
+fn max_param_index(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut max_idx = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = sql[start..end].parse::<usize>() {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    max_idx
+}
+
+fn send_parse_complete<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b'1', &[])
+}
+
+fn send_bind_complete<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b'2', &[])
+}
+
+fn send_close_complete<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b'3', &[])
+}
+
+fn send_no_data<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b'n', &[])
+}
+
+fn send_portal_suspended<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b's', &[])
+}
+
+fn send_parameter_description<W: Write>(w: &mut W, oids: &[i32]) -> io::Result<()> {
+    let count = i16::try_from(oids.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many parameters"))?;
+    let mut body = Vec::with_capacity(2 + oids.len() * 4);
+    body.extend_from_slice(&count.to_be_bytes());
+    for oid in oids {
+        body.extend_from_slice(&oid.to_be_bytes());
+    }
+    write_msg(w, b't', &body)
+}
+
+fn is_row_returning_sql(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    let upper = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    matches!(upper.as_str(), "SELECT" | "SHOW")
+}
+
 fn serve_after_startup<S, F>(
     mut stream: S,
     config: &PgServerConfig,
@@ -568,11 +909,19 @@ where
     send_ready_for_query(&mut stream, b'I')?;
     stream.flush()?;
 
-    // Query message loop
+    // Query message loop (simple + extended query protocol)
+    let mut prepared: BTreeMap<String, PreparedStatement> = BTreeMap::new();
+    let mut portals: BTreeMap<String, Portal> = BTreeMap::new();
+    let mut in_extended_error = false;
+
     while let Some((tag, mut payload)) = read_frontend_message(&mut stream)? {
+        if in_extended_error && tag != b'S' && tag != b'X' {
+            continue;
+        }
         match tag {
             b'X' => return Ok(()),
             b'Q' => {
+                in_extended_error = false;
                 if payload.last() == Some(&0) {
                     payload.pop();
                 }
@@ -629,7 +978,372 @@ where
                 send_ready_for_query(&mut stream, b'I')?;
                 stream.flush()?;
             }
+            b'P' => {
+                let mut cursor = MsgCursor::new(&payload);
+                let parsed = (|| -> Result<(String, String, Vec<i32>), String> {
+                    let stmt_name = cursor.read_cstring()?;
+                    let sql = cursor.read_cstring()?;
+                    let count = cursor.read_i16()?;
+                    if count < 0 {
+                        return Err("negative parameter count".to_string());
+                    }
+                    let mut oids = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        oids.push(cursor.read_i32()?);
+                    }
+                    if !cursor.is_finished() {
+                        return Err("trailing bytes in Parse message".to_string());
+                    }
+                    Ok((stmt_name, sql, oids))
+                })();
+                match parsed {
+                    Ok((name, sql, mut oids)) => {
+                        let required = max_param_index(&sql);
+                        if oids.len() < required {
+                            oids.resize(required, 0);
+                        }
+                        prepared.insert(name, PreparedStatement { sql, param_oids: oids });
+                        send_parse_complete(&mut stream)?;
+                    }
+                    Err(msg) => {
+                        send_error_response(&mut stream, "08P01", &msg)?;
+                        in_extended_error = true;
+                    }
+                }
+            }
+            b'B' => {
+                let mut cursor = MsgCursor::new(&payload);
+                let parsed = (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>), String> {
+                    let portal_name = cursor.read_cstring()?;
+                    let stmt_name = cursor.read_cstring()?;
+                    let fmt_count = cursor.read_i16()?;
+                    if fmt_count < 0 {
+                        return Err("negative parameter format count".to_string());
+                    }
+                    let mut formats = Vec::with_capacity(fmt_count as usize);
+                    for _ in 0..fmt_count {
+                        formats.push(cursor.read_i16()?);
+                    }
+                    let param_count = cursor.read_i16()?;
+                    if param_count < 0 {
+                        return Err("negative parameter count".to_string());
+                    }
+                    let param_count = param_count as usize;
+                    if !(formats.is_empty()
+                        || formats.len() == 1
+                        || formats.len() == param_count)
+                    {
+                        return Err("parameter format count mismatch".to_string());
+                    }
+                    let mut raw = Vec::with_capacity(param_count);
+                    for idx in 0..param_count {
+                        let format = if formats.len() == 1 {
+                            formats[0]
+                        } else if formats.len() == param_count {
+                            formats[idx]
+                        } else {
+                            0
+                        };
+                        let len = cursor.read_i32()?;
+                        if len < 0 {
+                            raw.push((format, None));
+                        } else {
+                            raw.push((format, Some(cursor.read_bytes(len as usize)?.to_vec())));
+                        }
+                    }
+                    let res_fmt_count = cursor.read_i16()?;
+                    if res_fmt_count < 0 {
+                        return Err("negative result format count".to_string());
+                    }
+                    for _ in 0..res_fmt_count {
+                        let fmt = cursor.read_i16()?;
+                        if fmt != 0 {
+                            return Err("only text result format is supported".to_string());
+                        }
+                    }
+                    if !cursor.is_finished() {
+                        return Err("trailing bytes in Bind message".to_string());
+                    }
+                    Ok((portal_name, stmt_name, raw))
+                })();
+                match parsed {
+                    Ok((portal_name, stmt_name, raw_params)) => {
+                        let Some(stmt) = prepared.get(&stmt_name) else {
+                            send_error_response(
+                                &mut stream,
+                                "26000",
+                                &format!("prepared statement \"{stmt_name}\" does not exist"),
+                            )?;
+                            in_extended_error = true;
+                            continue;
+                        };
+                        let required = max_param_index(&stmt.sql).max(stmt.param_oids.len());
+                        if raw_params.len() != required {
+                            send_error_response(
+                                &mut stream,
+                                "08P01",
+                                "bind parameter count does not match statement",
+                            )?;
+                            in_extended_error = true;
+                            continue;
+                        }
+                        let mut literals = Vec::with_capacity(raw_params.len());
+                        let mut conv_err = None;
+                        for (idx, (format, data)) in raw_params.iter().enumerate() {
+                            let oid = stmt.param_oids.get(idx).copied().unwrap_or(0);
+                            let literal = match data {
+                                None => Ok("NULL".to_string()),
+                                Some(bytes) if *format == 0 => std::str::from_utf8(bytes)
+                                    .map_err(|_| "text parameter is not UTF-8".to_string())
+                                    .and_then(|text| literal_for_text(oid, text)),
+                                Some(bytes) if *format == 1 => literal_for_binary(oid, bytes),
+                                Some(_) => Err("unsupported parameter format code".to_string()),
+                            };
+                            match literal {
+                                Ok(lit) => literals.push(lit),
+                                Err(err) => {
+                                    conv_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = conv_err {
+                            send_error_response(&mut stream, "22P02", &err)?;
+                            in_extended_error = true;
+                            continue;
+                        }
+                        portals.insert(
+                            portal_name,
+                            Portal {
+                                sql: stmt.sql.clone(),
+                                literals,
+                                result: None,
+                                cursor: 0,
+                                complete: false,
+                            },
+                        );
+                        send_bind_complete(&mut stream)?;
+                    }
+                    Err(msg) => {
+                        send_error_response(&mut stream, "08P01", &msg)?;
+                        in_extended_error = true;
+                    }
+                }
+            }
+            b'D' => {
+                let mut cursor = MsgCursor::new(&payload);
+                let parsed = (|| -> Result<(u8, String), String> {
+                    let target = cursor.read_u8()?;
+                    let name = cursor.read_cstring()?;
+                    if !cursor.is_finished() {
+                        return Err("trailing bytes in Describe message".to_string());
+                    }
+                    Ok((target, name))
+                })();
+                match parsed {
+                    Ok((b'S', stmt_name)) => {
+                        let Some(stmt) = prepared.get(&stmt_name) else {
+                            send_error_response(&mut stream, "26000", "prepared statement does not exist")?;
+                            in_extended_error = true;
+                            continue;
+                        };
+                        send_parameter_description(&mut stream, &stmt.param_oids)?;
+                        if is_row_returning_sql(&stmt.sql) {
+                            let dummy = vec!["NULL".to_string(); stmt.param_oids.len()];
+                            match substitute_parameters(&stmt.sql, &dummy)
+                                .and_then(|sql| execute_sql(&sql).map_err(|e| e.to_string()))
+                            {
+                                Ok(results) => {
+                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
+                                        send_row_description(&mut stream, columns)?;
+                                    } else {
+                                        send_no_data(&mut stream)?;
+                                    }
+                                }
+                                Err(err) => {
+                                    send_error_response(&mut stream, "42601", &err)?;
+                                    in_extended_error = true;
+                                }
+                            }
+                        } else {
+                            send_no_data(&mut stream)?;
+                        }
+                    }
+                    Ok((b'P', portal_name)) => {
+                        let Some(portal) = portals.get(&portal_name) else {
+                            send_error_response(&mut stream, "34000", "portal does not exist")?;
+                            in_extended_error = true;
+                            continue;
+                        };
+                        if is_row_returning_sql(&portal.sql) {
+                            match substitute_parameters(&portal.sql, &portal.literals)
+                                .and_then(|sql| execute_sql(&sql).map_err(|e| e.to_string()))
+                            {
+                                Ok(results) => {
+                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
+                                        send_row_description(&mut stream, columns)?;
+                                    } else {
+                                        send_no_data(&mut stream)?;
+                                    }
+                                }
+                                Err(err) => {
+                                    send_error_response(&mut stream, "42601", &err)?;
+                                    in_extended_error = true;
+                                }
+                            }
+                        } else {
+                            send_no_data(&mut stream)?;
+                        }
+                    }
+                    Ok((_other, _)) => {
+                        send_error_response(&mut stream, "08P01", "invalid Describe target")?;
+                        in_extended_error = true;
+                    }
+                    Err(msg) => {
+                        send_error_response(&mut stream, "08P01", &msg)?;
+                        in_extended_error = true;
+                    }
+                }
+            }
+            b'E' => {
+                let mut cursor = MsgCursor::new(&payload);
+                let parsed = (|| -> Result<(String, i32), String> {
+                    let portal_name = cursor.read_cstring()?;
+                    let max_rows = cursor.read_i32()?;
+                    if !cursor.is_finished() {
+                        return Err("trailing bytes in Execute message".to_string());
+                    }
+                    if max_rows < 0 {
+                        return Err("negative max_rows".to_string());
+                    }
+                    Ok((portal_name, max_rows))
+                })();
+                match parsed {
+                    Ok((portal_name, max_rows)) => {
+                        let Some(portal) = portals.get_mut(&portal_name) else {
+                            send_error_response(&mut stream, "34000", "portal does not exist")?;
+                            in_extended_error = true;
+                            continue;
+                        };
+                        if portal.complete {
+                            send_command_complete(&mut stream, "SELECT 0")?;
+                            continue;
+                        }
+                        if portal.result.is_none() {
+                            let sql = match substitute_parameters(&portal.sql, &portal.literals) {
+                                Ok(sql) => sql,
+                                Err(err) => {
+                                    send_error_response(&mut stream, "08P01", &err)?;
+                                    in_extended_error = true;
+                                    continue;
+                                }
+                            };
+                            if let Err(message) = check_sql_permission(role, &sql) {
+                                send_error_response(&mut stream, "42501", &message)?;
+                                in_extended_error = true;
+                                continue;
+                            }
+                            match execute_sql(&sql) {
+                                Ok(results) => portal.result = Some(results),
+                                Err(err) => {
+                                    send_error_response(
+                                        &mut stream,
+                                        err.sqlstate(),
+                                        &err.to_string(),
+                                    )?;
+                                    in_extended_error = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        let results = portal.result.take().unwrap_or_default();
+                        let mut suspended_remaining = Vec::new();
+                        let mut suspended = false;
+                        for res in results {
+                            match res {
+                                QueryResult::Rows { columns, rows, plan } => {
+                                    let start = portal.cursor.min(rows.len());
+                                    let remaining = rows.len() - start;
+                                    let take = if max_rows > 0 {
+                                        (max_rows as usize).min(remaining)
+                                    } else {
+                                        remaining
+                                    };
+                                    for row in &rows[start..start + take] {
+                                        let cells: Vec<Option<String>> =
+                                            row.iter().map(|v| v.format_pg_text()).collect();
+                                        send_data_row(&mut stream, &cells)?;
+                                    }
+                                    portal.cursor = start + take;
+                                    if take < remaining {
+                                        suspended = true;
+                                        send_portal_suspended(&mut stream)?;
+                                        suspended_remaining.push(QueryResult::Rows {
+                                            columns,
+                                            rows,
+                                            plan,
+                                        });
+                                        break;
+                                    } else {
+                                        send_command_complete(
+                                            &mut stream,
+                                            &format!("SELECT {}", rows.len()),
+                                        )?;
+                                        portal.complete = true;
+                                    }
+                                }
+                                QueryResult::Command { tag } => {
+                                    send_command_complete(&mut stream, &tag)?;
+                                    portal.complete = true;
+                                }
+                            }
+                        }
+                        if suspended {
+                            portal.result = Some(suspended_remaining);
+                        } else {
+                            portal.result = None;
+                        }
+                    }
+                    Err(msg) => {
+                        send_error_response(&mut stream, "08P01", &msg)?;
+                        in_extended_error = true;
+                    }
+                }
+            }
+            b'C' => {
+                let mut cursor = MsgCursor::new(&payload);
+                let parsed = (|| -> Result<(u8, String), String> {
+                    let target = cursor.read_u8()?;
+                    let name = cursor.read_cstring()?;
+                    if !cursor.is_finished() {
+                        return Err("trailing bytes in Close message".to_string());
+                    }
+                    Ok((target, name))
+                })();
+                match parsed {
+                    Ok((b'S', name)) => {
+                        prepared.remove(&name);
+                        send_close_complete(&mut stream)?;
+                    }
+                    Ok((b'P', name)) => {
+                        portals.remove(&name);
+                        send_close_complete(&mut stream)?;
+                    }
+                    Ok(_) => {
+                        send_error_response(&mut stream, "08P01", "invalid Close target")?;
+                        in_extended_error = true;
+                    }
+                    Err(msg) => {
+                        send_error_response(&mut stream, "08P01", &msg)?;
+                        in_extended_error = true;
+                    }
+                }
+            }
+            b'H' => {
+                stream.flush()?;
+            }
             b'S' => {
+                in_extended_error = false;
                 send_ready_for_query(&mut stream, b'I')?;
                 stream.flush()?;
             }
@@ -883,6 +1597,80 @@ impl<S: Read + Write> PgClient<S> {
                     let s = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
                         .to_string();
                     out.commands.push(s);
+                }
+                b'E' => out.error = Some(decode_error_response(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Executes a parameterized statement through the extended query protocol
+    /// (Parse/Bind/Describe portal/Execute/Sync) with text-format parameters.
+    pub fn query_extended(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+    ) -> io::Result<PgQueryOutput> {
+        // Parse (unnamed statement, no explicit OIDs)
+        let mut parse_body = Vec::new();
+        parse_body.push(0);
+        parse_body.extend_from_slice(sql.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&0i16.to_be_bytes());
+        write_msg(&mut self.stream, b'P', &parse_body)?;
+
+        // Bind (unnamed portal/statement, text format params)
+        let mut bind_body = Vec::new();
+        bind_body.push(0); // portal
+        bind_body.push(0); // statement
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // no explicit formats (all text)
+        bind_body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for param in params {
+            match param {
+                None => bind_body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(text) => {
+                    let bytes = text.as_bytes();
+                    bind_body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    bind_body.extend_from_slice(bytes);
+                }
+            }
+        }
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // result formats default text
+        write_msg(&mut self.stream, b'B', &bind_body)?;
+
+        // Describe portal
+        write_msg(&mut self.stream, b'D', &[b'P', 0])?;
+        // Execute with unlimited rows
+        let mut exec_body = Vec::new();
+        exec_body.push(0);
+        exec_body.extend_from_slice(&0i32.to_be_bytes());
+        write_msg(&mut self.stream, b'E', &exec_body)?;
+        // Sync
+        write_msg(&mut self.stream, b'S', &[])?;
+        self.stream.flush()?;
+
+        let mut out = PgQueryOutput::default();
+        loop {
+            let mut hdr = [0u8; 5];
+            self.stream.read_exact(&mut hdr)?;
+            let tag = hdr[0];
+            let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap());
+            if len < 4 {
+                return Err(io::Error::new(ErrorKind::InvalidData, "invalid backend message"));
+            }
+            let mut body = vec![0u8; (len - 4) as usize];
+            if !body.is_empty() {
+                self.stream.read_exact(&mut body)?;
+            }
+            match tag {
+                b'T' => out.columns = decode_row_description(&body)?,
+                b'D' => out.rows.push(decode_data_row(&body)?),
+                b'C' => {
+                    let text = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                        .to_string();
+                    out.commands.push(text);
                 }
                 b'E' => out.error = Some(decode_error_response(&body)),
                 b'Z' => break,

@@ -82,6 +82,83 @@ fn test_pgwire_scram_auth_tcp() {
 }
 
 #[test]
+fn test_pgwire_extended_query_protocol() {
+    let dir = temp_dir("extended");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "ext_db").unwrap()));
+    let server = Arc::new(PgServer::bind("127.0.0.1:0", engine).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || srv.accept_one().unwrap());
+
+    let mut client =
+        PgClient::connect(TcpStream::connect(addr).unwrap(), "postgres", "axiondb", false)
+            .unwrap();
+    assert!(client
+        .query("CREATE TABLE ext_t (id INT PRIMARY KEY, name TEXT);")
+        .unwrap()
+        .error
+        .is_none());
+
+    let inserted = client
+        .query_extended(
+            "INSERT INTO ext_t VALUES ($1, $2);",
+            &[Some("1"), Some("alice")],
+        )
+        .unwrap();
+    assert!(inserted.error.is_none(), "error: {:?}", inserted.error);
+    let inserted = client
+        .query_extended("INSERT INTO ext_t VALUES ($1, $2);", &[Some("2"), None])
+        .unwrap();
+    assert!(inserted.error.is_none(), "error: {:?}", inserted.error);
+
+    let queried = client
+        .query_extended(
+            "SELECT id, name FROM ext_t WHERE id >= $1 ORDER BY id ASC;",
+            &[Some("1")],
+        )
+        .unwrap();
+    assert!(queried.error.is_none(), "error: {:?}", queried.error);
+    assert_eq!(queried.columns, vec!["id", "name"]);
+    assert_eq!(
+        queried.rows,
+        vec![
+            vec![Some("1".to_string()), Some("alice".to_string())],
+            vec![Some("2".to_string()), None],
+        ]
+    );
+
+    let updated = client
+        .query_extended(
+            "UPDATE ext_t SET name = $1 WHERE id = $2;",
+            &[Some("bob"), Some("2")],
+        )
+        .unwrap();
+    assert_eq!(updated.commands, vec!["UPDATE 1"]);
+    let check = client
+        .query_extended("SELECT name FROM ext_t WHERE id = $1;", &[Some("2")])
+        .unwrap();
+    assert_eq!(check.rows, vec![vec![Some("bob".to_string())]]);
+
+    // Parameterized constraint error reports SQLSTATE and Sync recovers the session.
+    let duplicate = client
+        .query_extended(
+            "INSERT INTO ext_t VALUES ($1, $2);",
+            &[Some("1"), Some("dup")],
+        )
+        .unwrap();
+    assert_eq!(duplicate.error.as_ref().unwrap().0, "23505");
+    assert!(client
+        .query_extended("SELECT id FROM ext_t WHERE id = $1;", &[Some("1")])
+        .unwrap()
+        .error
+        .is_none());
+    client.close().unwrap();
+    accept.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_pgwire_structured_metrics() {
     let dir = temp_dir("metrics");
     let mut env = OsEnv::new(dir.clone()).unwrap();
