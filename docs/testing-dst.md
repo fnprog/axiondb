@@ -83,6 +83,7 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 ### Query-Driven Sync & Merge Strategy DST
 - `axion-sync` `dst_sync` query tests cover content-addressed shape/binding IDs (schema-version sensitive), reset vs incremental deltas, stale reset ignoring, `AccessLost` eviction, unsubscribe cleanup, local query results over pending offline inserts, and crash recovery of desired/got sets, cursors, and memberships.
 - Multi-seed lossy-network query sync verifies convergence and eviction under packet drops, duplicates, and reordering (server cursor mismatch falls back to whole-result reset).
+- Coverage/eviction tests verify desired/got/missing coverage on replica and authority, seq-lag TTL eviction with cached-row cleanup, deterministic max-query eviction, and eviction reports.
 - Multi-client group tests verify durable group assignment, shared authority desired/cursor state across two replicas, outbound/inbound group id enforcement, shared incremental delivery, and crash persistence.
 - Query expansion tests verify include shape IDs, wire roundtrip, authority shipping of primary+included rows and incremental inclusion updates, local joined-row evaluation, and local aggregate evaluation (count/sum/avg/min).
 - Sync RLS tests verify default deny, claim-bound read/write filtering, authority-only verdicts, `PolicyDenied` without seq consumption, atomic policy version shipping over wire, stale-version ignore, and crash persistence on authority and replica.

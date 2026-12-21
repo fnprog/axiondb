@@ -5,8 +5,8 @@ use axion_hal::{
 };
 use axion_schema::{ColumnType, Value};
 use axion_sync::{
-    decode_message, encode_message, AggregateSpec, Binding, CommitUnit, DurabilityTier, Fate,
-    MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
+    decode_message, encode_message, AggregateSpec, Binding, CommitUnit, DurabilityTier,
+    EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
     RejectionReason, Replica, RowImage,
     RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
     SyncMessage, TxId, TxTime,
@@ -2492,4 +2492,104 @@ fn multi_client_group_sharing_and_group_metadata() {
         rep1.outbound_query_messages().unwrap().first().unwrap(),
         SyncMessage::SetDesired { group_id, .. } if *group_id == shared_group
     ));
+}
+
+#[test]
+fn query_coverage_ttl_and_eviction_policy() {
+    let mut auth_env = lossless_env(65);
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_evict").unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(
+                b"1",
+                &[("title", Value::Text("open".into())), ("done", Value::Bool(false))],
+            )],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(
+                b"2",
+                &[("title", Value::Text("closed".into())), ("done", Value::Bool(true))],
+            )],
+        ))
+        .unwrap();
+
+    let mut env = lossless_env(66);
+    let mut replica = Replica::open(&mut env, "rep_evict", node(2)).unwrap();
+    let open_spec = QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq("done", Value::Bool(false)),
+        Binding::new(),
+    );
+    let closed_spec = QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq("done", Value::Bool(true)),
+        Binding::new(),
+    );
+    let open_key = replica.subscribe(open_spec.clone()).unwrap();
+    let closed_key = replica.subscribe(closed_spec).unwrap();
+
+    let coverage = replica.query_coverage().unwrap();
+    assert_eq!(coverage.desired, vec![open_key, closed_key]);
+    assert!(coverage.got.is_empty());
+    assert_eq!(coverage.missing, vec![open_key, closed_key]);
+
+    let mut replies = Vec::new();
+    for msg in replica.outbound_query_messages().unwrap() {
+        replies.extend(authority.handle_message(msg).unwrap());
+    }
+    replica.apply_messages(&replies).unwrap();
+    let coverage = replica.query_coverage().unwrap();
+    assert_eq!(coverage.got, vec![open_key, closed_key]);
+    assert!(coverage.missing.is_empty());
+    assert!(coverage.orphaned.is_empty());
+    let auth_coverage = authority.query_coverage(&node(2)).unwrap();
+    assert_eq!(auth_coverage.desired, vec![open_key, closed_key]);
+    assert_eq!(auth_coverage.got, vec![open_key, closed_key]);
+
+    // Advance confirmed through without refreshing query cursors; TTL eviction
+    // drops queries whose cursor trails by more than max_cursor_lag.
+    replica
+        .apply_message(SyncMessage::Rows {
+            rows: Vec::new(),
+            through: Some(10),
+        })
+        .unwrap();
+    assert_eq!(replica.confirmed_through(), 10);
+    let report = replica
+        .apply_eviction_policy(EvictionPolicy {
+            max_cursor_lag: Some(2),
+            max_queries: None,
+        })
+        .unwrap();
+    assert_eq!(report.evicted_queries, vec![open_key, closed_key]);
+    assert_eq!(report.evicted_rows, 2);
+    assert!(replica.desired_queries().unwrap().is_empty());
+    assert!(replica.got_queries().unwrap().is_empty());
+    assert!(replica.confirmed_rows().unwrap().is_empty());
+
+    // max_queries evicts the lowest cursor deterministically.
+    let open_key = replica.subscribe(open_spec).unwrap();
+    let closed_key = replica.subscribe(QuerySpec::new(
+        QueryShape::new("todos", schema()).filter_eq("done", Value::Bool(true)),
+        Binding::new(),
+    )).unwrap();
+    let mut replies = Vec::new();
+    for msg in replica.outbound_query_messages().unwrap() {
+        replies.extend(authority.handle_message(msg).unwrap());
+    }
+    replica.apply_messages(&replies).unwrap();
+    assert_eq!(replica.desired_queries().unwrap().len(), 2);
+    let report = replica
+        .apply_eviction_policy(EvictionPolicy {
+            max_cursor_lag: None,
+            max_queries: Some(1),
+        })
+        .unwrap();
+    assert_eq!(report.evicted_queries.len(), 1);
+    assert_eq!(replica.desired_queries().unwrap().len(), 1);
+    assert!(report.evicted_queries[0] == open_key || report.evicted_queries[0] == closed_key);
 }

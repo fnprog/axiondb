@@ -215,6 +215,23 @@ pub struct LocalRow {
     pub pending: bool,
 }
 
+/// Deterministic cache/query eviction policy (based on authority seq cursors,
+/// not wall-clock time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EvictionPolicy {
+    /// Evict got queries whose cursor trails the replica's confirmed `through`
+    /// seq by more than this many sequences.
+    pub max_cursor_lag: Option<u64>,
+    /// Keep at most this many desired/got queries, evicting lowest cursors first.
+    pub max_queries: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EvictionReport {
+    pub evicted_queries: Vec<QueryKey>,
+    pub evicted_rows: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RejectionReason {
     ConflictingCommitUnit,

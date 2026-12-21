@@ -7,12 +7,12 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_patches, CommitUnit, DurabilityTier, Fate, LocalRow, NodeId, ReadProof,
-    RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage, TxId,
-    TxTime,
+    validate_patches, CommitUnit, DurabilityTier, EvictionPolicy, EvictionReport, Fate,
+    LocalRow, NodeId, ReadProof, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
+    SyncMessage, TxId, TxTime,
 };
 use crate::policy::{decode_policy, encode_policy, RlsPolicy};
-use crate::query::{QueryKey, QuerySpec};
+use crate::query::{build_coverage, QueryCoverage, QueryKey, QuerySpec};
 use crate::storage_keys::{
     parse_row_key_suffix, parse_u64, prefixed_row_key, prefix_bounds, row_key_suffix,
     tx_id_key_bytes,
@@ -468,6 +468,65 @@ impl<E: Environment> Replica<E> {
             .into_values()
             .filter(|row| spec.matches_row(&row.key, &row.cells, row.deleted))
             .collect())
+    }
+
+    /// Desired-vs-got query shape coverage for this replica.
+    pub fn query_coverage(&self) -> Result<QueryCoverage, SyncError> {
+        let desired = self
+            .desired_queries()?
+            .into_iter()
+            .map(|spec| spec.key())
+            .collect();
+        Ok(build_coverage(desired, self.got_queries()?))
+    }
+
+    /// Deterministically evicts stale/excess queries and their unreferenced
+    /// cached rows according to `policy`.
+    pub fn apply_eviction_policy(
+        &mut self,
+        policy: EvictionPolicy,
+    ) -> Result<EvictionReport, SyncError> {
+        let mut candidates: BTreeMap<QueryKey, Option<u64>> = BTreeMap::new();
+        for spec in self.desired_queries()? {
+            let key = spec.key();
+            candidates.insert(key, self.query_cursor(&key)?);
+        }
+        for key in self.got_queries()? {
+            candidates.insert(key, self.query_cursor(&key)?);
+        }
+        let mut evict_keys: BTreeSet<QueryKey> = BTreeSet::new();
+        if let Some(max_lag) = policy.max_cursor_lag {
+            let threshold = self.through.saturating_sub(max_lag);
+            for (key, cursor) in &candidates {
+                if cursor.is_some_and(|c| c < threshold) {
+                    evict_keys.insert(*key);
+                }
+            }
+        }
+        if let Some(max_queries) = policy.max_queries {
+            if candidates.len() > max_queries {
+                let mut remaining: Vec<(QueryKey, Option<u64>)> = candidates
+                    .iter()
+                    .filter(|(key, _)| !evict_keys.contains(key))
+                    .map(|(key, cursor)| (*key, *cursor))
+                    .collect();
+                remaining.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+                let to_evict = candidates.len().saturating_sub(max_queries)
+                    - evict_keys.len().min(candidates.len().saturating_sub(max_queries));
+                for (key, _) in remaining.into_iter().take(to_evict) {
+                    evict_keys.insert(key);
+                }
+            }
+        }
+        let mut evicted_rows = 0usize;
+        for key in &evict_keys {
+            evicted_rows += self.query_members(key)?.len();
+            self.unsubscribe(*key)?;
+        }
+        Ok(EvictionReport {
+            evicted_queries: evict_keys.into_iter().collect(),
+            evicted_rows,
+        })
     }
 
     /// Local-first query evaluation including directly included related rows.

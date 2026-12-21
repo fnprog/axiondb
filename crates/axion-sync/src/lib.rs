@@ -18,14 +18,14 @@ pub mod wire;
 
 pub use authority::{CommitOutcome, SyncAuthority};
 pub use model::{
-    validate_commit, CommitUnit, DurabilityTier, Fate, LocalRow, MergeStrategy, NodeId,
-    ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
+    validate_commit, CommitUnit, DurabilityTier, EvictionPolicy, EvictionReport, Fate,
+    LocalRow, MergeStrategy, NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
     SyncMessage, TxId, TxTime,
 };
 pub use policy::RlsPolicy;
 pub use query::{
-    AggregateSpec, Binding, BindingId, Operand, QueryFilter, QueryInclude, QueryKey, QueryShape,
-    QuerySpec, ShapeId,
+    AggregateSpec, Binding, BindingId, Operand, QueryCoverage, QueryFilter, QueryInclude,
+    QueryKey, QueryShape, QuerySpec, ShapeId,
 };
 pub use replica::Replica;
 pub use schema::{MigrationLens, SchemaDef};

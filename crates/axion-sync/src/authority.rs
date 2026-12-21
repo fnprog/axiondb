@@ -14,7 +14,7 @@ use crate::schema::{
     decode_lens, decode_schema, encode_lens, encode_schema, MigrationLens, SchemaDef,
 };
 use crate::policy::{decode_policy, encode_policy, RlsPolicy};
-use crate::query::{Binding, QueryKey, QuerySpec};
+use crate::query::{build_coverage, Binding, QueryCoverage, QueryKey, QuerySpec};
 use crate::storage_keys::{
     parse_row_key_suffix, parse_u64, prefixed_row_key, prefix_bounds, row_key_suffix,
     tx_id_key_bytes,
@@ -866,6 +866,24 @@ impl<E: Environment> SyncAuthority<E> {
         }
         rows.sort();
         Ok(rows)
+    }
+
+    pub fn query_coverage(&self, group_id: &NodeId) -> Result<QueryCoverage, SyncError> {
+        let desired = self
+            .desired_queries(group_id)?
+            .into_iter()
+            .map(|spec| spec.key())
+            .collect();
+        let prefix = group_prefix(CVR_CURSOR_PREFIX, group_id);
+        let (start, end) = prefix_bounds(&prefix);
+        let mut got = Vec::new();
+        for (store_key, _value) in self.store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(prefix.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed cursor key".to_string()))?;
+            got.push(QueryKey::from_bytes(suffix)?);
+        }
+        Ok(build_coverage(desired, got))
     }
 
     pub fn is_query_got(&self, group_id: &NodeId, key: &QueryKey) -> Result<bool, SyncError> {

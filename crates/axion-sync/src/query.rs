@@ -61,6 +61,38 @@ impl Operand {
     }
 }
 
+/// Desired-vs-got shape coverage for a replica or client group.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryCoverage {
+    pub desired: Vec<QueryKey>,
+    pub got: Vec<QueryKey>,
+    pub missing: Vec<QueryKey>,
+    pub orphaned: Vec<QueryKey>,
+}
+
+pub(crate) fn build_coverage(mut desired: Vec<QueryKey>, mut got: Vec<QueryKey>) -> QueryCoverage {
+    desired.sort();
+    desired.dedup();
+    got.sort();
+    got.dedup();
+    let missing = desired
+        .iter()
+        .filter(|key| !got.contains(key))
+        .copied()
+        .collect();
+    let orphaned = got
+        .iter()
+        .filter(|key| !desired.contains(key))
+        .copied()
+        .collect();
+    QueryCoverage {
+        desired,
+        got,
+        missing,
+        orphaned,
+    }
+}
+
 /// One equality predicate in a shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryFilter {
