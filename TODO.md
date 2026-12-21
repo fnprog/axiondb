@@ -97,5 +97,5 @@
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
 - [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
 - [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
-- [ ] (deferred) Client-group GC and cached-got ergonomics beyond deterministic TTL/eviction and shared `client_group` ids
+- [x] Client-group GC (`active_groups`/`gc_group`/`gc_inactive_groups`) and replica cache diagnostics/pruning (`cache_stats`/`prune_unreferenced_query_cache`)
 - [ ] (deferred) Full E2EE, branch/time-travel views, large-value chunk protocol, and multi-authority sharding

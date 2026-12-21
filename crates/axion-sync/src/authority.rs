@@ -7,8 +7,8 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_commit, CommitUnit, Fate, MergeStrategy, NodeId, ReadProof, RejectionReason,
-    RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage,
+    validate_commit, CommitUnit, Fate, GroupGcReport, MergeStrategy, NodeId, ReadProof,
+    RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage,
 };
 use crate::schema::{
     decode_lens, decode_schema, encode_lens, encode_schema, MigrationLens, SchemaDef,
@@ -1022,6 +1022,77 @@ impl<E: Environment> SyncAuthority<E> {
             });
         }
         Ok(out)
+    }
+
+    fn groups_with_prefix(&self, prefix: &[u8]) -> Result<BTreeSet<NodeId>, SyncError> {
+        let (start, end) = prefix_bounds(prefix);
+        let mut groups = BTreeSet::new();
+        for (store_key, _value) in self.store.scan(&start, &end)? {
+            let suffix = store_key
+                .get(prefix.len()..)
+                .ok_or_else(|| SyncError::Codec("malformed group-prefixed key".to_string()))?;
+            if suffix.len() < 16 {
+                return Err(SyncError::Codec(
+                    "group-prefixed key missing group id".to_string(),
+                ));
+            }
+            groups.insert(NodeId(suffix[..16].try_into().unwrap()));
+        }
+        Ok(groups)
+    }
+
+    /// Client groups with persisted CVR desired/cursor/member state.
+    pub fn active_groups(&self) -> Result<Vec<NodeId>, SyncError> {
+        let mut groups = BTreeSet::new();
+        groups.extend(self.groups_with_prefix(CVR_DESIRED_PREFIX)?);
+        groups.extend(self.groups_with_prefix(CVR_CURSOR_PREFIX)?);
+        groups.extend(self.groups_with_prefix(CVR_MEMBER_PREFIX)?);
+        Ok(groups.into_iter().collect())
+    }
+
+    /// Deletes all durable CVR state for one client group.
+    pub fn gc_group(&mut self, group_id: &NodeId) -> Result<GroupGcReport, SyncError> {
+        let mut batch = WriteBatch::new();
+        let mut removed_queries = 0usize;
+        let mut removed_members = 0usize;
+        for (prefix, kind) in [
+            (CVR_DESIRED_PREFIX, 0u8),
+            (CVR_CURSOR_PREFIX, 1u8),
+            (CVR_MEMBER_PREFIX, 2u8),
+        ] {
+            let group_prefix = group_prefix(prefix, group_id);
+            let (start, end) = prefix_bounds(&group_prefix);
+            for (key, _value) in self.store.scan(&start, &end)? {
+                batch.delete(key);
+                match kind {
+                    0 | 1 => removed_queries += 1,
+                    _ => removed_members += 1,
+                }
+            }
+        }
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        Ok(GroupGcReport {
+            group_id: *group_id,
+            removed_queries,
+            removed_members,
+        })
+    }
+
+    /// Garbage-collects every active client group not present in `keep`.
+    pub fn gc_inactive_groups(
+        &mut self,
+        keep: &[NodeId],
+    ) -> Result<Vec<GroupGcReport>, SyncError> {
+        let keep: BTreeSet<NodeId> = keep.iter().copied().collect();
+        let groups = self.active_groups()?;
+        let mut reports = Vec::new();
+        for group in groups {
+            if !keep.contains(&group) {
+                reports.push(self.gc_group(&group)?);
+            }
+        }
+        Ok(reports)
     }
 
     pub fn row(&self, key: &RowKey) -> Result<Option<RowImage>, SyncError> {

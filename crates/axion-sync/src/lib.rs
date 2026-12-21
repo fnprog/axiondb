@@ -19,7 +19,7 @@ pub mod wire;
 pub use authority::{CommitOutcome, SyncAuthority};
 pub use model::{
     validate_commit, CommitUnit, DurabilityTier, EvictionPolicy, EvictionReport, Fate,
-    LocalRow, MergeStrategy, NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
+    GroupGcReport, LocalRow, MergeStrategy, NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
     SyncMessage, TxId, TxTime,
 };
 pub use policy::RlsPolicy;

@@ -5,3 +5,6 @@ edition = "2021"
 description = "Hardware Abstraction Layer and Deterministic Simulation environment for AxionDB"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(kani)"] }

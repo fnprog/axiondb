@@ -7,3 +7,6 @@ description = "Durable table catalog, typed rows, secondary indexes, and SQL eng
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-storage = { path = "../axion-storage" }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(kani)"] }

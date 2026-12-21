@@ -8,8 +8,8 @@ use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
     validate_patches, CommitUnit, DurabilityTier, EvictionPolicy, EvictionReport, Fate,
-    LocalRow, NodeId, ReadProof, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
-    SyncMessage, TxId, TxTime,
+    LocalRow, NodeId, ReadProof, ReplicaCacheStats, RowImage, RowKey, RowPatch, SchemaVersion,
+    SyncError, SyncMessage, TxId, TxTime,
 };
 use crate::policy::{decode_policy, encode_policy, RlsPolicy};
 use crate::query::{build_coverage, QueryCoverage, QueryKey, QuerySpec};
@@ -468,6 +468,49 @@ impl<E: Environment> Replica<E> {
             .into_values()
             .filter(|row| spec.matches_row(&row.key, &row.cells, row.deleted))
             .collect())
+    }
+
+    /// Snapshot of local cache/query/pending counts for diagnostics and GC.
+    pub fn cache_stats(&self) -> Result<ReplicaCacheStats, SyncError> {
+        let (m_start, m_end) = prefix_bounds(Q_MEMBER_PREFIX);
+        let cached_members = self.store.scan(&m_start, &m_end)?.len();
+        Ok(ReplicaCacheStats {
+            confirmed_rows: self.confirmed_rows()?.len(),
+            pending_commits: self.pending_commits()?.len(),
+            desired_queries: self.desired_queries()?.len(),
+            got_queries: self.got_queries()?.len(),
+            cached_members,
+            rejected_commits: self.rejected_commits()?.len(),
+        })
+    }
+
+    /// Evicts cached confirmed rows not referenced by any local query
+    /// membership (for example rows cached from commit replies after they
+    /// stopped matching an active query). Returns the number of rows removed.
+    pub fn prune_unreferenced_query_cache(&mut self) -> Result<usize, SyncError> {
+        let (m_start, m_end) = prefix_bounds(Q_MEMBER_PREFIX);
+        let mut referenced: BTreeSet<RowKey> = BTreeSet::new();
+        let member_prefix_len = Q_MEMBER_PREFIX.len() + 32;
+        for (key, _value) in self.store.scan(&m_start, &m_end)? {
+            if let Some(suffix) = key.get(member_prefix_len..) {
+                if let Some(row_key) = parse_row_key_suffix(suffix) {
+                    referenced.insert(row_key);
+                }
+            }
+        }
+        let mut batch = WriteBatch::new();
+        let mut removed = 0usize;
+        for image in self.confirmed_rows()? {
+            if !referenced.contains(&image.key) {
+                batch.delete(prefixed_row_key(CURRENT_PREFIX, &image.key));
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.store.apply_batch(&batch)?;
+            self.store.flush()?;
+        }
+        Ok(removed)
     }
 
     /// Desired-vs-got query shape coverage for this replica.

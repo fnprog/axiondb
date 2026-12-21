@@ -2941,3 +2941,90 @@ fn chunked_poke_framing_out_of_order_duplicates_and_resume() {
     assembler.clear();
     assert_eq!(assembler.pending_messages(), 0);
 }
+
+#[test]
+fn client_group_gc_and_replica_cache_stats_and_prune() {
+    let mut auth_env = lossless_env(67);
+    let mut authority = SyncAuthority::open(&mut auth_env, "auth_gc").unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(
+                b"1",
+                &[("title", Value::Text("gc".into())), ("done", Value::Bool(false))],
+            )],
+        ))
+        .unwrap();
+    let spec = active_todos_spec();
+    for group in [node(2), node(3)] {
+        let out = authority
+            .handle_message(SyncMessage::SetDesired {
+                group_id: group,
+                queries: vec![spec.clone()],
+            })
+            .unwrap();
+        assert!(out.is_empty());
+        authority
+            .handle_message(SyncMessage::Subscribe {
+                group_id: group,
+                query: spec.clone(),
+                since: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(authority.active_groups().unwrap(), vec![node(2), node(3)]);
+
+    let reports = authority.gc_inactive_groups(&[node(2)]).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].group_id, node(3));
+    assert_eq!(reports[0].removed_queries, 2);
+    assert_eq!(reports[0].removed_members, 1);
+    assert_eq!(authority.active_groups().unwrap(), vec![node(2)]);
+    assert!(authority.desired_queries(&node(3)).unwrap().is_empty());
+    assert_eq!(authority.query_cursor(&node(3), &spec.key()).unwrap(), None);
+    assert!(authority.query_members(&node(3), &spec.key()).unwrap().is_empty());
+
+    let report = authority.gc_group(&node(2)).unwrap();
+    assert_eq!(report.removed_queries, 2);
+    assert_eq!(report.removed_members, 1);
+    assert!(authority.active_groups().unwrap().is_empty());
+
+    let mut replica_env = lossless_env(68);
+    let mut replica = Replica::open(&mut replica_env, "rep_gc", node(2)).unwrap();
+    replica.subscribe(spec.clone()).unwrap();
+    let replies = authority
+        .handle_message(SyncMessage::Subscribe {
+            group_id: node(2),
+            query: spec.clone(),
+            since: None,
+        })
+        .unwrap();
+    replica.apply_messages(&replies).unwrap();
+    // Add an unrelated cached row (for example from a commit confirmation).
+    replica
+        .apply_message(SyncMessage::Rows {
+            rows: vec![RowImage {
+                key: key_row(b"9"),
+                seq: 1,
+                tx_id: TxId {
+                    time: TxTime::pack(1, 0),
+                    node: node(1),
+                },
+                schema_version: schema(),
+                cells: cells(&[("title", Value::Text("extra".into()))]),
+                deleted: false,
+            }],
+            through: None,
+        })
+        .unwrap();
+    let stats = replica.cache_stats().unwrap();
+    assert_eq!(stats.confirmed_rows, 2);
+    assert_eq!(stats.desired_queries, 1);
+    assert_eq!(stats.got_queries, 1);
+    assert_eq!(stats.cached_members, 1);
+    assert_eq!(replica.prune_unreferenced_query_cache().unwrap(), 1);
+    let stats = replica.cache_stats().unwrap();
+    assert_eq!(stats.confirmed_rows, 1);
+    assert_eq!(replica.query_rows(&spec).unwrap().len(), 1);
+}

@@ -232,6 +232,23 @@ pub struct EvictionReport {
     pub evicted_rows: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GroupGcReport {
+    pub group_id: NodeId,
+    pub removed_queries: usize,
+    pub removed_members: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplicaCacheStats {
+    pub confirmed_rows: usize,
+    pub pending_commits: usize,
+    pub desired_queries: usize,
+    pub got_queries: usize,
+    pub cached_members: usize,
+    pub rejected_commits: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RejectionReason {
     ConflictingCommitUnit,

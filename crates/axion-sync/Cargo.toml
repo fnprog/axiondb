@@ -8,3 +8,6 @@ description = "Deterministic local-first replica and authority sync foundation f
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(kani)"] }
