@@ -102,4 +102,5 @@
 - [x] Base-aware three-way text-merge heuristic for `TextMerge` patches carrying `base_seq`
 - [x] Field-level E2EE (`axion-sync-e2ee`: client-side XChaCha20-Poly1305 cell envelopes, metadata queries, tamper/wrong-key/AAD checks)
 - [x] Multi-authority table sharding (`axion-sync-sharded`: deterministic table routing, cross-shard commit/include rejection, fan-in reads, metadata/policy/strategy fan-out, crash persistence)
-- [ ] (deferred) Full server-blind E2EE querying, native relay tiers, and cross-shard sync transactions
+- [x] Cross-shard sync transactions via durable two-phase prepare/commit with idempotent crash resumption
+- [ ] (deferred) Full server-blind E2EE querying and native relay tiers

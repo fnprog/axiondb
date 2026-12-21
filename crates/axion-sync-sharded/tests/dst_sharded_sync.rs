@@ -1,8 +1,8 @@
 use axion_hal::{FaultConfig, SimEnv};
 use axion_schema::Value;
 use axion_sync::{
-    Binding, CommitUnit, Fate, MergeStrategy, NodeId, QueryShape, QuerySpec, RejectionReason,
-    RlsPolicy, SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
+    Binding, CommitUnit, Fate, MergeStrategy, NodeId, QueryShape, QuerySpec, RlsPolicy,
+    SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
 };
 use axion_sync_sharded::ShardedSyncAuthority;
 
@@ -92,28 +92,40 @@ fn table_sharding_routes_commits_queries_reads_and_rejects_cross_shard_commits()
         Some(&Value::Text("a1".into()))
     );
 
-    // Cross-shard commit is rejected atomically with no shard seq advance.
-    let rejected = sharded
-        .handle_message(SyncMessage::Commit(commit(
-            1,
-            3,
-            vec![
-                patch(&table_a, b"2", "a2", false),
-                patch(&table_b, b"2", "b2", false),
-            ],
-        )))
+    // Cross-shard commit uses durable two-phase commit across shards.
+    let cross = commit(
+        1,
+        3,
+        vec![
+            patch(&table_a, b"2", "a2", false),
+            patch(&table_b, b"2", "b2", false),
+        ],
+    );
+    let accepted = sharded
+        .handle_message(SyncMessage::Commit(cross.clone()))
         .unwrap();
     assert!(matches!(
-        rejected.last(),
+        accepted.last(),
         Some(SyncMessage::Fate {
-            fate: Fate::Rejected {
-                reason: RejectionReason::MalformedCommit(_)
-            },
+            fate: Fate::Accepted { seq: 2 },
             ..
         })
     ));
-    assert_eq!(sharded.seqs()[shard_a], 1);
-    assert_eq!(sharded.seqs()[shard_b], 1);
+    assert_eq!(sharded.seqs()[shard_a], 2);
+    assert_eq!(sharded.seqs()[shard_b], 2);
+    // Idempotent redelivery after 2PC completion does not double-apply.
+    let retried = sharded
+        .handle_message(SyncMessage::Commit(cross))
+        .unwrap();
+    assert!(matches!(
+        retried.last(),
+        Some(SyncMessage::Fate {
+            fate: Fate::Accepted { seq: 2 },
+            ..
+        })
+    ));
+    assert_eq!(sharded.seqs()[shard_a], 2);
+    assert_eq!(sharded.seqs()[shard_b], 2);
 
     // Subscriptions route to the query table's shard.
     let spec_a = QuerySpec::new(
@@ -129,7 +141,7 @@ fn table_sharding_routes_commits_queries_reads_and_rejects_cross_shard_commits()
         .unwrap();
     assert!(matches!(
         &replies[0],
-        SyncMessage::QueryRows { rows, through: 1, reset: true, .. } if rows.len() == 1
+        SyncMessage::QueryRows { rows, through: 2, reset: true, .. } if rows.len() == 2
     ));
 
     // Read fans in from every shard.
@@ -144,7 +156,7 @@ fn table_sharding_routes_commits_queries_reads_and_rejects_cross_shard_commits()
         })
         .flatten()
         .collect();
-    assert_eq!(row_messages.len(), 2);
+    assert_eq!(row_messages.len(), 4);
     assert!(read.iter().any(|msg| matches!(msg, SyncMessage::Settled { .. })));
 
     // Schema/strategy/policy metadata fans out to all shards.
@@ -194,8 +206,8 @@ fn table_sharding_routes_commits_queries_reads_and_rejects_cross_shard_commits()
     drop(sharded);
     env.crash();
     let mut sharded = ShardedSyncAuthority::open(&mut env, "sync_sharded", 3).unwrap();
-    assert_eq!(sharded.seqs()[shard_a], 1);
-    assert_eq!(sharded.seqs()[shard_b], 1);
+    assert_eq!(sharded.seqs()[shard_a], 2);
+    assert_eq!(sharded.seqs()[shard_b], 2);
     assert_eq!(
         sharded
             .authority(shard_b)
@@ -204,4 +216,67 @@ fn table_sharding_routes_commits_queries_reads_and_rejects_cross_shard_commits()
     );
     let policies = sharded.handle_message(SyncMessage::GetPolicies).unwrap();
     assert!(matches!(&policies[0], SyncMessage::Policies { version: 1, .. }));
+}
+
+#[test]
+fn cross_shard_2pc_resumes_after_partial_commit_crash() {
+    let mut env = SimEnv::new(91, FaultConfig::lossless());
+    let mut sharded = ShardedSyncAuthority::open(&mut env, "sync_sharded_2pc", 2).unwrap();
+    let mut tables = Vec::new();
+    for i in 0..20 {
+        tables.push(format!("t{i}"));
+    }
+    let table_a = tables
+        .iter()
+        .find(|t| sharded.shard_for_table(t) == 0)
+        .unwrap()
+        .clone();
+    let table_b = tables
+        .iter()
+        .find(|t| sharded.shard_for_table(t) == 1)
+        .unwrap()
+        .clone();
+    let tx = TxId {
+        time: TxTime::pack(1, 0),
+        node: node(9),
+    };
+    let unit_a = CommitUnit {
+        tx_id: tx,
+        schema_version: SchemaVersion(1),
+        patches: vec![patch(&table_a, b"1", "a", false)],
+        read_proofs: Vec::new(),
+    };
+    let unit_b = CommitUnit {
+        tx_id: tx,
+        schema_version: SchemaVersion(1),
+        patches: vec![patch(&table_b, b"1", "b", false)],
+        read_proofs: Vec::new(),
+    };
+    // Simulate crash after phase-1 prepare on both shards and phase-2 commit
+    // on shard 0 only.
+    let p0 = sharded.authority_mut(0).prepare_commit(&unit_a).unwrap();
+    assert_eq!(p0.fate, Fate::Pending);
+    let p1 = sharded.authority_mut(1).prepare_commit(&unit_b).unwrap();
+    assert_eq!(p1.fate, Fate::Pending);
+    let c0 = sharded.authority_mut(0).commit_prepared(&tx).unwrap();
+    assert!(matches!(c0.fate, Fate::Accepted { seq: 1 }));
+    drop(sharded);
+    env.crash();
+
+    // Reopened wrapper retries the full cross-shard commit: shard 0 is already
+    // accepted idempotently, shard 1 completes from its durable prepare record.
+    let mut sharded = ShardedSyncAuthority::open(&mut env, "sync_sharded_2pc", 2).unwrap();
+    let full = CommitUnit {
+        tx_id: tx,
+        schema_version: SchemaVersion(1),
+        patches: vec![
+            patch(&table_a, b"1", "a", false),
+            patch(&table_b, b"1", "b", false),
+        ],
+        read_proofs: Vec::new(),
+    };
+    let outcome = sharded.commit(full).unwrap();
+    assert!(matches!(outcome.fate, Fate::Accepted { seq: 1 }));
+    assert_eq!(outcome.rows.len(), 2);
+    assert_eq!(sharded.seqs(), vec![1, 1]);
 }

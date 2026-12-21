@@ -6,12 +6,12 @@
 //! than partially applied. Scheme/policy/strategy declarations fan out to all
 //! shards, and snapshot `Read` requests fan-in across all shards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::{crc32c, Environment};
 use axion_sync::{
     BranchView, CommitOutcome, CommitUnit, Fate, GroupGcReport, MaintainedViewInfo, NodeId,
-    QuerySpec, RejectionReason, RowImage, RowKey, RlsPolicy, SchemaDef, SchemaVersion,
+    QuerySpec, RowImage, RowKey, RlsPolicy, SchemaDef, SchemaVersion,
     SyncAuthority, SyncError, SyncMessage, MigrationLens,
 };
 
@@ -78,31 +78,83 @@ impl<E: Environment> ShardedSyncAuthority<E> {
         })
     }
 
-    fn single_shard_for_patches(&self, patches: &[axion_sync::RowPatch]) -> Option<usize> {
-        let mut shard = None;
-        for patch in patches {
-            let candidate = self.shard_for_table(&patch.key.table);
-            match shard {
-                None => shard = Some(candidate),
-                Some(existing) if existing != candidate => return None,
-                Some(_) => {}
-            }
+    fn split_unit_by_shard(
+        &self,
+        unit: &CommitUnit,
+    ) -> BTreeMap<usize, CommitUnit> {
+        let mut groups: BTreeMap<usize, Vec<axion_sync::RowPatch>> = BTreeMap::new();
+        for patch in &unit.patches {
+            let shard = self.shard_for_table(&patch.key.table);
+            groups.entry(shard).or_default().push(patch.clone());
         }
-        Some(shard.unwrap_or(0))
+        groups
+            .into_iter()
+            .map(|(shard, patches)| {
+                (
+                    shard,
+                    CommitUnit {
+                        tx_id: unit.tx_id,
+                        schema_version: unit.schema_version,
+                        patches,
+                        read_proofs: unit.read_proofs.clone(),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn commit(&mut self, unit: CommitUnit) -> Result<CommitOutcome, SyncError> {
-        let Some(shard) = self.single_shard_for_patches(&unit.patches) else {
-            return Ok(CommitOutcome {
-                fate: Fate::Rejected {
-                    reason: RejectionReason::MalformedCommit(
-                        "commit patches span multiple shards".to_string(),
-                    ),
-                },
-                rows: Vec::new(),
-            });
-        };
-        self.shards[shard].commit(unit)
+        if unit.patches.is_empty() {
+            return self.shards[0].commit(unit);
+        }
+        let parts = self.split_unit_by_shard(&unit);
+        if parts.len() == 1 {
+            let shard = *parts.keys().next().unwrap();
+            return self.shards[shard].commit(unit);
+        }
+        // Two-phase commit across shards using durable prepare records.
+        let mut prepared_shards = Vec::new();
+        let mut rows = Vec::new();
+        let mut max_seq = 0u64;
+        for (shard, sub_unit) in &parts {
+            let outcome = self.shards[*shard].prepare_commit(sub_unit)?;
+            match outcome.fate {
+                Fate::Pending => prepared_shards.push(*shard),
+                Fate::Accepted { seq } => {
+                    max_seq = max_seq.max(seq);
+                    rows.extend(outcome.rows);
+                }
+                Fate::Rejected { reason } => {
+                    for prepared in prepared_shards {
+                        let _ = self.shards[prepared].abort_prepared(&unit.tx_id)?;
+                    }
+                    return Ok(CommitOutcome {
+                        fate: Fate::Rejected { reason },
+                        rows: Vec::new(),
+                    });
+                }
+            }
+        }
+        for shard in prepared_shards {
+            let outcome = self.shards[shard].commit_prepared(&unit.tx_id)?;
+            match outcome.fate {
+                Fate::Accepted { seq } => {
+                    max_seq = max_seq.max(seq);
+                    rows.extend(outcome.rows);
+                }
+                other => {
+                    return Ok(CommitOutcome {
+                        fate: other,
+                        rows: Vec::new(),
+                    })
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(CommitOutcome {
+            fate: Fate::Accepted { seq: max_seq },
+            rows,
+        })
     }
 
     pub fn commit_authorized(
@@ -110,17 +162,56 @@ impl<E: Environment> ShardedSyncAuthority<E> {
         claims: &axion_sync::Binding,
         unit: CommitUnit,
     ) -> Result<CommitOutcome, SyncError> {
-        let Some(shard) = self.single_shard_for_patches(&unit.patches) else {
-            return Ok(CommitOutcome {
-                fate: Fate::Rejected {
-                    reason: RejectionReason::MalformedCommit(
-                        "commit patches span multiple shards".to_string(),
-                    ),
-                },
-                rows: Vec::new(),
-            });
-        };
-        self.shards[shard].commit_authorized(claims, unit)
+        if unit.patches.is_empty() {
+            return self.shards[0].commit_authorized(claims, unit);
+        }
+        let parts = self.split_unit_by_shard(&unit);
+        if parts.len() == 1 {
+            let shard = *parts.keys().next().unwrap();
+            return self.shards[shard].commit_authorized(claims, unit);
+        }
+        let mut prepared_shards = Vec::new();
+        let mut rows = Vec::new();
+        let mut max_seq = 0u64;
+        for (shard, sub_unit) in &parts {
+            let outcome = self.shards[*shard].prepare_commit_authorized(claims, sub_unit)?;
+            match outcome.fate {
+                Fate::Pending => prepared_shards.push(*shard),
+                Fate::Accepted { seq } => {
+                    max_seq = max_seq.max(seq);
+                    rows.extend(outcome.rows);
+                }
+                Fate::Rejected { reason } => {
+                    for prepared in prepared_shards {
+                        let _ = self.shards[prepared].abort_prepared(&unit.tx_id)?;
+                    }
+                    return Ok(CommitOutcome {
+                        fate: Fate::Rejected { reason },
+                        rows: Vec::new(),
+                    });
+                }
+            }
+        }
+        for shard in prepared_shards {
+            let outcome = self.shards[shard].commit_prepared(&unit.tx_id)?;
+            match outcome.fate {
+                Fate::Accepted { seq } => {
+                    max_seq = max_seq.max(seq);
+                    rows.extend(outcome.rows);
+                }
+                other => {
+                    return Ok(CommitOutcome {
+                        fate: other,
+                        rows: Vec::new(),
+                    })
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(CommitOutcome {
+            fate: Fate::Accepted { seq: max_seq },
+            rows,
+        })
     }
 
     pub fn register_schema(&mut self, def: SchemaDef) -> Result<SchemaVersion, SyncError> {

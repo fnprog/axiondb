@@ -44,6 +44,7 @@ const META_POLICY_VERSION: &[u8] = b"a:meta:policy_version";
 const VIEW_SPEC_PREFIX: &[u8] = b"a:view:spec:";
 const VIEW_ROW_PREFIX: &[u8] = b"a:view:rows:";
 const VIEW_AGG_PREFIX: &[u8] = b"a:view:agg:";
+const PREPARED_PREFIX: &[u8] = b"a:prep:";
 
 /// Result of applying one commit at the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,12 +483,11 @@ impl<E: Environment> SyncAuthority<E> {
         Ok(out)
     }
 
-    /// Applies a commit only when every patched row satisfies the write policy.
-    pub fn commit_authorized(
-        &mut self,
+    fn check_authorized_commit(
+        &self,
         claims: &Binding,
-        unit: CommitUnit,
-    ) -> Result<CommitOutcome, SyncError> {
+        unit: &CommitUnit,
+    ) -> Result<Option<CommitOutcome>, SyncError> {
         for patch in &unit.patches {
             let existing = self.row(&patch.key)?;
             let mut cells = existing
@@ -501,26 +501,26 @@ impl<E: Environment> SyncAuthority<E> {
                 let base = match cells.get(column) {
                     Some(Value::Int(value)) => *value,
                     Some(_) => {
-                        return Ok(CommitOutcome {
+                        return Ok(Some(CommitOutcome {
                             fate: Fate::Rejected {
                                 reason: RejectionReason::MalformedCommit(format!(
                                     "counter column '{column}' holds a non-integer value"
                                 )),
                             },
                             rows: Vec::new(),
-                        })
+                        }))
                     }
                     None => 0,
                 };
                 let Some(sum) = base.checked_add(*delta) else {
-                    return Ok(CommitOutcome {
+                    return Ok(Some(CommitOutcome {
                         fate: Fate::Rejected {
                             reason: RejectionReason::MalformedCommit(format!(
                                 "counter overflow on '{column}': {base} + {delta}"
                             )),
                         },
                         rows: Vec::new(),
-                    });
+                    }));
                 };
                 cells.insert(column.clone(), Value::Int(sum));
             }
@@ -528,15 +528,170 @@ impl<E: Environment> SyncAuthority<E> {
                 .deleted
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|image| image.deleted));
             if !self.authorize_write(claims, &patch.key.table, &cells, deleted) {
-                return Ok(CommitOutcome {
+                return Ok(Some(CommitOutcome {
                     fate: Fate::Rejected {
                         reason: RejectionReason::PolicyDenied,
                     },
                     rows: Vec::new(),
-                });
+                }));
             }
         }
+        Ok(None)
+    }
+
+    /// Applies a commit only when every patched row satisfies the write policy.
+    pub fn commit_authorized(
+        &mut self,
+        claims: &Binding,
+        unit: CommitUnit,
+    ) -> Result<CommitOutcome, SyncError> {
+        if let Some(rejected) = self.check_authorized_commit(claims, &unit)? {
+            return Ok(rejected);
+        }
         self.commit(unit)
+    }
+
+    /// Policy-checked phase-1 prepare for cross-shard authorized commits.
+    pub fn prepare_commit_authorized(
+        &mut self,
+        claims: &Binding,
+        unit: &CommitUnit,
+    ) -> Result<CommitOutcome, SyncError> {
+        if let Some(rejected) = self.check_authorized_commit(claims, unit)? {
+            return Ok(rejected);
+        }
+        self.prepare_commit(unit)
+    }
+
+    /// Durable phase-1 prepare for cross-shard commits. Validates and stages a
+    /// commit without consuming seq; idempotent redeliveries of an already
+    /// accepted commit return its original accepted outcome. The caller must
+    /// later call `commit_prepared` or `abort_prepared` with the same tx id.
+    pub fn prepare_commit(&mut self, unit: &CommitUnit) -> Result<CommitOutcome, SyncError> {
+        let encoded = encode_stored_commit(unit);
+        let dedupe_key = prefixed_tx_key(COMMIT_PREFIX, &unit.tx_id);
+        if let Some(prev_bytes) = self.store.get(&dedupe_key)? {
+            let prev_unit = decode_stored_commit(&prev_bytes)?;
+            if encode_stored_commit(&prev_unit) != encoded {
+                return Ok(CommitOutcome {
+                    fate: Fate::Rejected {
+                        reason: RejectionReason::ConflictingCommitUnit,
+                    },
+                    rows: Vec::new(),
+                });
+            }
+            let seq_key = prefixed_tx_key(SEQ_BY_TX_PREFIX, &unit.tx_id);
+            let seq = self
+                .store
+                .get(&seq_key)?
+                .as_deref()
+                .and_then(parse_u64)
+                .ok_or_else(|| {
+                    SyncError::Codec("accepted commit missing its authority seq".to_string())
+                })?;
+            let rows = self.rows_for_patches(&unit.patches)?;
+            return Ok(CommitOutcome {
+                fate: Fate::Accepted { seq },
+                rows,
+            });
+        }
+        if let Err(err) = validate_commit(unit) {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::MalformedCommit(err.to_string()),
+                },
+                rows: Vec::new(),
+            });
+        }
+        if !self.schemas.is_empty() && !self.schemas.contains_key(&unit.schema_version) {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::UnknownSchema(unit.schema_version),
+                },
+                rows: Vec::new(),
+            });
+        }
+        if let Err(reason) = self.resolve_merges(unit)? {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected { reason },
+                rows: Vec::new(),
+            });
+        }
+        let has_proofs = !unit.read_proofs.is_empty();
+        if (has_proofs && !self.check_base_seqs(unit)?)
+            || !self.check_read_proofs(unit)?
+        {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::SerializationConflict,
+                },
+                rows: Vec::new(),
+            });
+        }
+        let prepared_key = prefixed_tx_key(PREPARED_PREFIX, &unit.tx_id);
+        if self.store.get(&prepared_key)?.is_none() {
+            let mut batch = WriteBatch::new();
+            batch.put(prepared_key, encoded);
+            self.store.apply_batch(&batch)?;
+            self.store.flush()?;
+        }
+        Ok(CommitOutcome {
+            fate: Fate::Pending,
+            rows: Vec::new(),
+        })
+    }
+
+    /// Durable phase-2 commit for a previously prepared commit. Idempotent if
+    /// called after the commit was already accepted (or the staged record was
+    /// already cleared).
+    pub fn commit_prepared(
+        &mut self,
+        tx_id: &crate::model::TxId,
+    ) -> Result<CommitOutcome, SyncError> {
+        let prepared_key = prefixed_tx_key(PREPARED_PREFIX, tx_id);
+        let Some(bytes) = self.store.get(&prepared_key)? else {
+            let dedupe_key = prefixed_tx_key(COMMIT_PREFIX, tx_id);
+            let Some(prev_bytes) = self.store.get(&dedupe_key)? else {
+                return Err(SyncError::InvalidCommit(
+                    "prepared commit not found".to_string(),
+                ));
+            };
+            let prev_unit = decode_stored_commit(&prev_bytes)?;
+            let seq_key = prefixed_tx_key(SEQ_BY_TX_PREFIX, tx_id);
+            let seq = self
+                .store
+                .get(&seq_key)?
+                .as_deref()
+                .and_then(parse_u64)
+                .ok_or_else(|| {
+                    SyncError::Codec("accepted commit missing its authority seq".to_string())
+                })?;
+            let rows = self.rows_for_patches(&prev_unit.patches)?;
+            return Ok(CommitOutcome {
+                fate: Fate::Accepted { seq },
+                rows,
+            });
+        };
+        let unit = decode_stored_commit(&bytes)?;
+        let outcome = self.commit(unit)?;
+        let mut batch = WriteBatch::new();
+        batch.delete(prepared_key);
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        Ok(outcome)
+    }
+
+    /// Removes a staged prepared commit without applying it.
+    pub fn abort_prepared(&mut self, tx_id: &crate::model::TxId) -> Result<bool, SyncError> {
+        let prepared_key = prefixed_tx_key(PREPARED_PREFIX, tx_id);
+        if self.store.get(&prepared_key)?.is_none() {
+            return Ok(false);
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(prepared_key);
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        Ok(true)
     }
 
     /// Applies a commit idempotently and returns its fate plus touched row images.
