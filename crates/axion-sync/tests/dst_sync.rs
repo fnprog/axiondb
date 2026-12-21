@@ -3249,3 +3249,81 @@ fn maintained_materialized_views_update_atomically_and_persist() {
     assert_eq!(authority.maintained_views().unwrap().len(), 1);
     assert!(authority.maintained_view_keys(&group, &simple.key()).unwrap().is_empty());
 }
+
+#[test]
+fn maintained_view_aggregate_projection_updates_atomically_and_persists() {
+    let mut env = lossless_env(71);
+    let group = node(4);
+    let spec = QuerySpec::new(
+        QueryShape::new("todos", schema())
+            .filter_eq("done", Value::Bool(false))
+            .aggregate(AggregateSpec::Sum("score".into())),
+        Binding::new(),
+    );
+    {
+        let mut authority = SyncAuthority::open(&mut env, "auth_mv_agg").unwrap();
+        authority
+            .commit(direct_commit(
+                1,
+                1,
+                vec![
+                    make_patch(b"1", &[("done", Value::Bool(false)), ("score", Value::Int(10))]),
+                    make_patch(b"2", &[("done", Value::Bool(false)), ("score", Value::Int(5))]),
+                    make_patch(b"3", &[("done", Value::Bool(true)), ("score", Value::Int(100))]),
+                ],
+            ))
+            .unwrap();
+        authority
+            .create_maintained_view(&group, spec.clone())
+            .unwrap();
+        assert_eq!(
+            authority.maintained_view_aggregate(&group, &spec.key()).unwrap(),
+            Some(Value::Int(15))
+        );
+
+        // Adding a matching row updates the persisted aggregate with the commit.
+        authority
+            .commit(direct_commit(
+                1,
+                2,
+                vec![make_patch(b"4", &[("done", Value::Bool(false)), ("score", Value::Int(7))])],
+            ))
+            .unwrap();
+        assert_eq!(
+            authority.maintained_view_aggregate(&group, &spec.key()).unwrap(),
+            Some(Value::Int(22))
+        );
+
+        // A row leaving the filter and another changing score update atomically.
+        authority
+            .commit(direct_commit(
+                1,
+                3,
+                vec![
+                    make_patch(b"1", &[("done", Value::Bool(true))]),
+                    make_patch(b"4", &[("score", Value::Int(9))]),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(
+            authority.maintained_view_aggregate(&group, &spec.key()).unwrap(),
+            Some(Value::Int(14))
+        );
+
+        // Non-aggregate views report no aggregate projection.
+        let plain = active_todos_spec();
+        authority
+            .create_maintained_view(&group, plain.clone())
+            .unwrap();
+        assert_eq!(
+            authority.maintained_view_aggregate(&group, &plain.key()).unwrap(),
+            None
+        );
+    }
+    env.crash();
+    let authority = SyncAuthority::open(&mut env, "auth_mv_agg").unwrap();
+    assert_eq!(
+        authority.maintained_view_aggregate(&group, &spec.key()).unwrap(),
+        Some(Value::Int(14))
+    );
+}

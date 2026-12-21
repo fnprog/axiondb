@@ -43,6 +43,7 @@ const POLICY_PREFIX: &[u8] = b"a:policy:";
 const META_POLICY_VERSION: &[u8] = b"a:meta:policy_version";
 const VIEW_SPEC_PREFIX: &[u8] = b"a:view:spec:";
 const VIEW_ROW_PREFIX: &[u8] = b"a:view:rows:";
+const VIEW_AGG_PREFIX: &[u8] = b"a:view:agg:";
 
 /// Result of applying one commit at the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1155,6 +1156,17 @@ impl<E: Environment> SyncAuthority<E> {
             view_spec_storage_key(group_id, &key),
             encode_stored_query(&spec),
         );
+        let agg_key = view_aggregate_storage_key(group_id, &key);
+        if spec.shape.aggregate.is_some() {
+            let rows: Vec<RowImage> = current.values().cloned().collect();
+            let agg_value = spec.aggregate_images(&rows)?.unwrap_or(Value::Null);
+            batch.put(
+                agg_key,
+                encode_stored_image(&aggregate_image(0, agg_value)),
+            );
+        } else {
+            batch.delete(agg_key);
+        }
         self.store.apply_batch(&batch)?;
         self.store.flush()?;
         self.views.insert((*group_id, key), spec);
@@ -1175,6 +1187,7 @@ impl<E: Environment> SyncAuthority<E> {
         }
         let mut batch = WriteBatch::new();
         batch.delete(view_spec_storage_key(group_id, key));
+        batch.delete(view_aggregate_storage_key(group_id, key));
         let row_prefix = view_rows_prefix(group_id, key);
         let (r_start, r_end) = prefix_bounds(&row_prefix);
         for (old_key, _value) in self.store.scan(&r_start, &r_end)? {
@@ -1231,6 +1244,26 @@ impl<E: Environment> SyncAuthority<E> {
             }
         }
         Ok(rows)
+    }
+
+    /// Materialized aggregate value maintained atomically for a view, if the
+    /// view's shape declares an aggregate.
+    pub fn maintained_view_aggregate(
+        &self,
+        group_id: &NodeId,
+        key: &QueryKey,
+    ) -> Result<Option<Value>, SyncError> {
+        let Some(spec) = self.views.get(&(*group_id, *key)) else {
+            return Ok(None);
+        };
+        if spec.shape.aggregate.is_none() {
+            return Ok(None);
+        }
+        let Some(bytes) = self.store.get(&view_aggregate_storage_key(group_id, key))? else {
+            return Ok(None);
+        };
+        let image = decode_stored_image(&bytes)?;
+        Ok(image.cells.get("v").cloned())
     }
 
     fn preview_row_after_patch(
@@ -1335,6 +1368,22 @@ impl<E: Environment> SyncAuthority<E> {
                         );
                     }
                 }
+            }
+            if spec.shape.aggregate.is_some() {
+                let mut all: BTreeMap<RowKey, RowImage> = self
+                    .rows_since(0)?
+                    .into_iter()
+                    .map(|image| (image.key.clone(), image))
+                    .collect();
+                for (row_key, image) in &previews {
+                    all.insert(row_key.clone(), image.clone());
+                }
+                let rows: Vec<RowImage> = all.into_values().collect();
+                let agg_value = spec.aggregate_images(&rows)?.unwrap_or(Value::Null);
+                batch.put(
+                    view_aggregate_storage_key(group_id, key),
+                    encode_stored_image(&aggregate_image(0, agg_value)),
+                );
             }
         }
         Ok(())
@@ -1557,6 +1606,25 @@ fn union_text_lines(base: &str, incoming: &str) -> String {
     lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
+}
+
+fn view_aggregate_storage_key(group_id: &NodeId, key: &QueryKey) -> Vec<u8> {
+    let mut out = group_prefix(VIEW_AGG_PREFIX, group_id);
+    out.extend_from_slice(&key.to_bytes());
+    out
+}
+
+fn aggregate_image(seq: u64, value: Value) -> RowImage {
+    let mut cells = BTreeMap::new();
+    cells.insert("v".to_string(), value);
+    RowImage {
+        key: RowKey::new("__agg", Vec::new()),
+        seq,
+        tx_id: crate::model::TxId::default(),
+        schema_version: SchemaVersion(0),
+        cells,
+        deleted: false,
+    }
 }
 
 fn view_spec_storage_key(group_id: &NodeId, key: &QueryKey) -> Vec<u8> {

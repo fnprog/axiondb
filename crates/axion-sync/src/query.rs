@@ -451,6 +451,24 @@ impl QuerySpec {
         selected
     }
 
+    /// Evaluates the shape's aggregate over authority row images.
+    pub fn aggregate_images(
+        &self,
+        rows: &[RowImage],
+    ) -> Result<Option<Value>, SyncError> {
+        let local: Vec<crate::model::LocalRow> = rows
+            .iter()
+            .map(|image| crate::model::LocalRow {
+                key: image.key.clone(),
+                cells: image.cells.clone(),
+                deleted: image.deleted,
+                confirmed_seq: image.seq,
+                pending: false,
+            })
+            .collect();
+        self.aggregate_value(&local)
+    }
+
     /// Evaluates the shape's aggregate over local rows (primary matching rows
     /// are selected when `rows` is not already filtered).
     pub fn aggregate_value(

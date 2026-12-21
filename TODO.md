@@ -98,5 +98,5 @@
 ### Deferred Initially (Skip for Early Phase 5)
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
 - [x] Maintained materialized views with atomic commit-time increment maintenance (`create_maintained_view`/`drop_maintained_view`/`maintained_views`/`maintained_view_keys`/`maintained_view_rows`; `Subscribe` uses maintained membership)
-- [ ] (deferred) Full server-side IVM for arbitrary join/aggregate projections beyond maintained query membership
+- [x] Server-side maintained join/include membership and aggregate projections updated atomically with commits (`maintained_view_aggregate`)
 - [ ] (deferred) Full E2EE, additional text-merge heuristics, multi-authority sharding, and native relay tiers
