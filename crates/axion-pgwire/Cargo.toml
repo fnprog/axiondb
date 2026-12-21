@@ -6,6 +6,7 @@ description = "PostgreSQL Wire Protocol v3 frontend for AxionDB"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-metrics = { path = "../axion-metrics" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
 base64 = "0.22"

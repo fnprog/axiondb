@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use axion_hal::Environment;
+use axion_metrics::Metrics;
 use axion_schema::TableEngine;
 
+pub use axion_metrics::{MetricKind, MetricSample, Metrics as StructuredMetrics};
 pub use auth::{
     check_sql_permission, load_client_tls_config, load_tls_config, PgAuthConfig, PgRole,
     PgServerConfig, SCRAM_SHA_256,
@@ -23,6 +25,7 @@ use protocol::{serve_stream_with_committer_config, GroupCommitter};
 pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
     committer: GroupCommitter,
+    metrics: Arc<Metrics>,
     config: PgServerConfig,
     _marker: std::marker::PhantomData<E>,
 }
@@ -44,10 +47,12 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         E::File: Send,
     {
         let listener = TcpListener::bind(addr)?;
-        let committer = GroupCommitter::spawn(engine);
+        let metrics = Arc::new(Metrics::new());
+        let committer = GroupCommitter::spawn_with_metrics(engine, Arc::clone(&metrics));
         Ok(Self {
             listener,
             committer,
+            metrics,
             config,
             _marker: std::marker::PhantomData,
         })
@@ -55,6 +60,11 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// Returns the structured metrics registry for this server.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Accepts and handles a single client connection synchronously on the calling thread.

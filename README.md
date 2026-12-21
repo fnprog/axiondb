@@ -23,6 +23,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
 | `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest for files/snapshots, with deterministic Environment-sourced nonces. |
+| `axion-metrics` | `std`-only structured counters/gauges with labels and deterministic sorted JSON rendering. |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
 | `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`). |
 

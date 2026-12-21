@@ -8,6 +8,7 @@ members = [
     "crates/axion-db",
     "crates/axion-sharding",
     "crates/axion-crypto",
+    "crates/axion-metrics",
     "crates/axion-schema",
     "crates/axion-pgwire",
     "crates/axion-columnar",

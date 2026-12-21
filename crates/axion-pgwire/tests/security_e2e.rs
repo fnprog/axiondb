@@ -82,6 +82,47 @@ fn test_pgwire_scram_auth_tcp() {
 }
 
 #[test]
+fn test_pgwire_structured_metrics() {
+    let dir = temp_dir("metrics");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "metrics_db").unwrap()));
+    let server = Arc::new(PgServer::bind("127.0.0.1:0", engine).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || srv.accept_one().unwrap());
+
+    let mut client =
+        PgClient::connect(TcpStream::connect(addr).unwrap(), "postgres", "axiondb", true).unwrap();
+    assert!(client
+        .query("CREATE TABLE metrics_t (id INT PRIMARY KEY, v INT NOT NULL);")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(client
+        .query("INSERT INTO metrics_t VALUES (1, 10);")
+        .unwrap()
+        .error
+        .is_none());
+    let rows = client.query("SELECT * FROM missing_table;").unwrap();
+    assert!(rows.error.is_some());
+    client.close().unwrap();
+    accept.join().unwrap();
+
+    let metrics = server.metrics();
+    assert_eq!(metrics.get("pgwire_queries_total", &[]), 3);
+    assert_eq!(metrics.get("pgwire_query_errors_total", &[]), 1);
+    assert!(metrics.get("group_commit_batches_total", &[]) >= 1);
+    assert_eq!(metrics.get("group_commit_jobs_total", &[]), 3);
+
+    let json = metrics.to_json();
+    assert!(json.starts_with("{\"metrics\":["));
+    assert!(json.contains("\"name\":\"pgwire_queries_total\""));
+    assert!(json.contains("\"kind\":\"counter\""));
+    assert!(json.contains("\"value\":3"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_pgwire_rbac_roles_tcp() {
     let dir = temp_dir("rbac");
     let mut env = OsEnv::new(dir.clone()).unwrap();

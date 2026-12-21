@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use axion_hal::{Environment, IoError};
+use axion_metrics::Metrics;
 use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine};
 
 use crate::auth::{
@@ -165,10 +166,14 @@ impl Drop for CommitterControl {
 #[derive(Clone)]
 pub(crate) struct GroupCommitter {
     control: Arc<CommitterControl>,
+    metrics: Arc<Metrics>,
 }
 
 impl GroupCommitter {
-    pub(crate) fn spawn<E>(engine: Arc<Mutex<TableEngine<E>>>) -> Self
+    pub(crate) fn spawn_with_metrics<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        metrics: Arc<Metrics>,
+    ) -> Self
     where
         E: Environment + Send + 'static,
         E::File: Send,
@@ -181,16 +186,19 @@ impl GroupCommitter {
             cv: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
+        let worker_metrics = Arc::clone(&metrics);
         std::thread::Builder::new()
             .name("axion-group-commit".to_string())
-            .spawn(move || committer_loop(engine, worker_shared))
+            .spawn(move || committer_loop(engine, worker_shared, worker_metrics))
             .expect("failed to spawn group commit thread");
         Self {
             control: Arc::new(CommitterControl { shared }),
+            metrics,
         }
     }
 
     pub(crate) fn execute(&self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
+        self.metrics.inc("pgwire_queries_total", &[], 1);
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut queue = self
@@ -218,8 +226,11 @@ impl GroupCommitter {
     }
 }
 
-fn committer_loop<E>(engine: Arc<Mutex<TableEngine<E>>>, shared: Arc<CommitterShared>)
-where
+fn committer_loop<E>(
+    engine: Arc<Mutex<TableEngine<E>>>,
+    shared: Arc<CommitterShared>,
+    metrics: Arc<Metrics>,
+) where
     E: Environment + Send + 'static,
     E::File: Send,
 {
@@ -240,6 +251,8 @@ where
             }
             queue.jobs.drain(..).collect::<Vec<_>>()
         };
+        metrics.inc("group_commit_batches_total", &[], 1);
+        metrics.inc("group_commit_jobs_total", &[], jobs.len() as u64);
 
         let sqls: Vec<&str> = jobs.iter().map(|job| job.sql.as_str()).collect();
         let outcome = match engine.lock() {
@@ -252,10 +265,15 @@ where
         match outcome {
             Ok(per_job) => {
                 for (job, result) in jobs.into_iter().zip(per_job) {
+                    if result.is_err() {
+                        metrics.inc("pgwire_query_errors_total", &[], 1);
+                    }
                     let _ = job.reply.send(result);
                 }
             }
             Err(err) => {
+                metrics.inc("group_commit_batches_failed_total", &[], 1);
+                metrics.inc("pgwire_query_errors_total", &[], jobs.len() as u64);
                 for job in jobs {
                     let _ = job.reply.send(Err(err.clone()));
                 }

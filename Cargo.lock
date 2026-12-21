@@ -388,10 +388,15 @@ name = "axion-hal"
 version = "0.1.0"
 
 [[package]]
+name = "axion-metrics"
+version = "0.1.0"
+
+[[package]]
 name = "axion-pgwire"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-metrics",
  "axion-schema",
  "axion-storage",
  "base64 0.22.1",
