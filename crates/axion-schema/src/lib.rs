@@ -5,6 +5,6 @@ pub mod codec;
 pub mod sql;
 pub mod types;
 
-pub use catalog::TableEngine;
+pub use catalog::{CatalogInfo, TableEngine};
 pub use sql::{QueryResult, ScanPlan};
 pub use types::{cmp_value, ColumnDef, ColumnType, IndexDef, SchemaError, TableSchema, Value};

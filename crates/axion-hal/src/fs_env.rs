@@ -1,14 +1,19 @@
-//! Real OS filesystem environment implementation (`OsEnv` / `OsFile`).
+//! Real OS filesystem environment implementation (`OsEnv` / `OsFile`), including an
+//! optional Linux `io_uring` positional-I/O prototype behind the HAL traits.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::rng::DeterministicRng;
 use crate::sim::{SimNetwork, SimScheduler};
 use crate::traits::{
-    Environment, IoError, IoResult, Network, Scheduler, StorageFile, VirtualTimestamp,
+    AsyncStorageFile, BufferId, Environment, IoCompletion, IoError, IoResult, IoToken, Network,
+    Scheduler, StorageFile, VirtualTimestamp,
 };
 
 fn map_io_err(err: io::Error) -> IoError {
@@ -21,26 +26,770 @@ fn map_io_err(err: io::Error) -> IoError {
     }
 }
 
-/// OS-backed storage file using `std::fs::File`.
-#[derive(Debug)]
+#[cfg(target_os = "linux")]
+fn map_errno(errno: i32) -> IoError {
+    match errno {
+        2 => IoError::NotFound,
+        4 => IoError::Interrupted,
+        22 | 28 => IoError::InvalidInput(io::Error::from_raw_os_error(errno).to_string()),
+        _ => IoError::Other(format!(
+            "os error {errno}: {}",
+            io::Error::from_raw_os_error(errno)
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn last_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::ffi::c_void;
+
+    pub const SYS_IO_URING_SETUP: i64 = 425;
+    pub const SYS_IO_URING_ENTER: i64 = 426;
+    pub const PROT_READ: i32 = 1;
+    pub const PROT_WRITE: i32 = 2;
+    pub const MAP_SHARED: i32 = 0x01;
+    pub const MAP_POPULATE: i32 = 0x8000;
+    pub const IORING_ENTER_GETEVENTS: u32 = 1;
+    pub const IORING_OFF_SQ_RING: i64 = 0;
+    pub const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
+    pub const IORING_OFF_SQES: i64 = 0x1000_0000;
+    pub const IORING_FEAT_SINGLE_MMAP: u32 = 1;
+    pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_READ: u8 = 22;
+    pub const IORING_OP_WRITE: u8 = 23;
+
+    extern "C" {
+        pub fn syscall(number: i64, ...) -> i64;
+        pub fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+}
+
+/// Selects the positional-I/O implementation used by `OsEnv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsIoBackend {
+    Sync,
+    IoUring,
+}
+
+#[cfg(target_os = "linux")]
+mod uring {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::ptr::{null_mut, read_volatile, write_volatile};
+    use std::sync::atomic::{fence, Ordering};
+
+    use super::sys::*;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct SqOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        flags: u32,
+        dropped: u32,
+        array: u32,
+        resv1: u32,
+        resv2: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CqOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        overflow: u32,
+        cqes: u32,
+        flags: u32,
+        resv1: u32,
+        resv2: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Params {
+        sq_entries: u32,
+        cq_entries: u32,
+        flags: u32,
+        sq_thread_cpu: u32,
+        sq_thread_idle: u32,
+        features: u32,
+        wq_fd: u32,
+        resv: [u32; 3],
+        sq_off: SqOffsets,
+        cq_off: CqOffsets,
+    }
+
+    struct IoUring {
+        fd: OwnedFd,
+        sq_tail: usize,
+        sq_array: usize,
+        sq_mask: u32,
+        sqes_base: usize,
+        cq_head: usize,
+        cq_tail: usize,
+        cq_mask: u32,
+        cqes_base: usize,
+        regions: Vec<(usize, usize)>,
+    }
+
+    impl std::fmt::Debug for IoUring {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("IoUring").finish_non_exhaustive()
+        }
+    }
+
+    impl IoUring {
+        fn cq_entries(&self) -> usize {
+            (self.cq_mask as usize).saturating_add(1)
+        }
+
+        fn new(entries: u32) -> IoResult<Self> {
+            let mut params = Params::default();
+            let fd_raw = unsafe {
+                syscall(
+                    SYS_IO_URING_SETUP,
+                    entries as i64,
+                    &mut params as *mut Params as i64,
+                )
+            };
+            if fd_raw < 0 {
+                let errno = last_errno();
+                return Err(IoError::Other(format!(
+                    "io_uring unavailable (setup errno {errno}): {}",
+                    io::Error::from_raw_os_error(errno)
+                )));
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(fd_raw as RawFd) };
+            let raw_fd = fd.as_raw_fd();
+
+            let sq_ring_sz = params.sq_off.array as usize
+                + params.sq_entries as usize * std::mem::size_of::<u32>();
+            let cq_ring_sz =
+                params.cq_off.cqes as usize + params.cq_entries as usize * 16;
+            let sqes_sz = params.sq_entries as usize * 64;
+            let single_mmap = params.features & IORING_FEAT_SINGLE_MMAP != 0;
+
+            let mut regions: Vec<(usize, usize)> = Vec::new();
+            let sq_size = if single_mmap {
+                sq_ring_sz.max(cq_ring_sz)
+            } else {
+                sq_ring_sz
+            };
+            let sq_base = match unsafe { map_region(raw_fd, sq_size, IORING_OFF_SQ_RING) } {
+                Ok(ptr) => {
+                    regions.push((ptr, sq_size));
+                    ptr
+                }
+                Err(err) => return Err(err),
+            };
+            let cq_base = if single_mmap {
+                sq_base
+            } else {
+                match unsafe { map_region(raw_fd, cq_ring_sz, IORING_OFF_CQ_RING) } {
+                    Ok(ptr) => {
+                        regions.push((ptr, cq_ring_sz));
+                        ptr
+                    }
+                    Err(err) => {
+                        unmap_regions(&regions);
+                        return Err(err);
+                    }
+                }
+            };
+            let sqes_base = match unsafe { map_region(raw_fd, sqes_sz, IORING_OFF_SQES) } {
+                Ok(ptr) => {
+                    regions.push((ptr, sqes_sz));
+                    ptr
+                }
+                Err(err) => {
+                    unmap_regions(&regions);
+                    return Err(err);
+                }
+            };
+
+            let sq_tail = sq_base + params.sq_off.tail as usize;
+            let sq_array = sq_base + params.sq_off.array as usize;
+            let sq_mask = unsafe { read_volatile((sq_base + params.sq_off.ring_mask as usize) as *const u32) };
+            let cq_head = cq_base + params.cq_off.head as usize;
+            let cq_tail = cq_base + params.cq_off.tail as usize;
+            let cq_mask = unsafe { read_volatile((cq_base + params.cq_off.ring_mask as usize) as *const u32) };
+            let cqes_base = cq_base + params.cq_off.cqes as usize;
+
+            Ok(Self {
+                fd,
+                sq_tail,
+                sq_array,
+                sq_mask,
+                sqes_base,
+                cq_head,
+                cq_tail,
+                cq_mask,
+                cqes_base,
+                regions,
+            })
+        }
+
+        fn submit_sqe(
+            &mut self,
+            opcode: u8,
+            target_fd: i32,
+            offset: u64,
+            addr: u64,
+            len: u32,
+            flags: u32,
+            user_data: u64,
+        ) -> IoResult<()> {
+            let tail = unsafe { read_volatile(self.sq_tail as *const u32) };
+            let index = tail & self.sq_mask;
+            let sqe_ptr = (self.sqes_base + (index as usize) * 64) as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(sqe_ptr, 0, 64);
+                sqe_ptr.add(0).write(opcode);
+                sqe_ptr.add(4).cast::<i32>().write(target_fd);
+                sqe_ptr.add(8).cast::<u64>().write(offset);
+                sqe_ptr.add(16).cast::<u64>().write(addr);
+                sqe_ptr.add(24).cast::<u32>().write(len);
+                sqe_ptr.add(28).cast::<u32>().write(flags);
+                sqe_ptr.add(32).cast::<u64>().write(user_data);
+                ((self.sq_array + (index as usize) * 4) as *mut u32).write(index);
+            }
+            fence(Ordering::SeqCst);
+            unsafe { write_volatile(self.sq_tail as *mut u32, tail.wrapping_add(1)) };
+            fence(Ordering::SeqCst);
+
+            let res = unsafe {
+                syscall(
+                    SYS_IO_URING_ENTER,
+                    self.fd.as_raw_fd() as i64,
+                    1i64,
+                    0i64,
+                    0i64,
+                    0i64,
+                    0i64,
+                )
+            };
+            if res < 0 {
+                return Err(map_errno(last_errno()));
+            }
+            Ok(())
+        }
+
+        fn try_cqe(&self) -> Option<(u64, i32)> {
+            let head = unsafe { read_volatile(self.cq_head as *const u32) };
+            let tail = unsafe { read_volatile(self.cq_tail as *const u32) };
+            if head == tail {
+                return None;
+            }
+            fence(Ordering::Acquire);
+            let cqe_ptr = (self.cqes_base + ((head & self.cq_mask) as usize) * 16) as *const u8;
+            let user_data = unsafe { read_volatile(cqe_ptr as *const u64) };
+            let res = unsafe { read_volatile(cqe_ptr.add(8) as *const i32) };
+            unsafe { write_volatile(self.cq_head as *mut u32, head.wrapping_add(1)) };
+            fence(Ordering::Release);
+            Some((user_data, res))
+        }
+
+        fn wait_cqe(&self) -> IoResult<(u64, i32)> {
+            loop {
+                if let Some(cqe) = self.try_cqe() {
+                    return Ok(cqe);
+                }
+                let res = unsafe {
+                    syscall(
+                        SYS_IO_URING_ENTER,
+                        self.fd.as_raw_fd() as i64,
+                        0i64,
+                        1i64,
+                        IORING_ENTER_GETEVENTS as i64,
+                        0i64,
+                        0i64,
+                    )
+                };
+                if res < 0 {
+                    let errno = last_errno();
+                    if errno == 4 {
+                        continue;
+                    }
+                    return Err(map_errno(errno));
+                }
+            }
+        }
+    }
+
+    fn unmap_regions(regions: &[(usize, usize)]) {
+        for &(ptr, len) in regions {
+            unsafe {
+                munmap(ptr as *mut c_void, len);
+            }
+        }
+    }
+
+    impl Drop for IoUring {
+        fn drop(&mut self) {
+            for (ptr, len) in self.regions.drain(..) {
+                unsafe {
+                    munmap(ptr as *mut c_void, len);
+                }
+            }
+        }
+    }
+
+    unsafe fn map_region(fd: RawFd, len: usize, offset: i64) -> IoResult<usize> {
+        let ptr = mmap(
+            null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_POPULATE,
+            fd,
+            offset,
+        );
+        if ptr as isize == -1 {
+            return Err(map_errno(last_errno()));
+        }
+        Ok(ptr as usize)
+    }
+
+    enum PendingOp {
+        Read {
+            buffer_id: BufferId,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Write {
+            buffer_id: BufferId,
+            offset: u64,
+            #[allow(dead_code)]
+            data: Vec<u8>,
+        },
+        Sync,
+    }
+
+    struct RingState {
+        ring: IoUring,
+        pending: BTreeMap<u64, PendingOp>,
+        ready: VecDeque<IoCompletion>,
+        in_flight_buffers: BTreeSet<BufferId>,
+        next_token: u64,
+    }
+
+    fn res_to_count(res: i32) -> IoResult<usize> {
+        if res < 0 {
+            Err(map_errno(res.wrapping_neg()))
+        } else {
+            Ok(res as usize)
+        }
+    }
+
+    fn res_to_sync(res: i32) -> IoResult<()> {
+        if res < 0 {
+            Err(map_errno(res.wrapping_neg()))
+        } else {
+            Ok(())
+        }
+    }
+
+    impl RingState {
+        fn alloc_token(&mut self) -> IoToken {
+            let token = IoToken(self.next_token);
+            self.next_token = self.next_token.wrapping_add(1);
+            token
+        }
+
+        fn complete_cqe(&mut self, user_data: u64, res: i32) -> bool {
+            let Some(op) = self.pending.remove(&user_data) else {
+                return false;
+            };
+            let token = IoToken(user_data);
+            let completion = match op {
+                PendingOp::Read {
+                    buffer_id,
+                    offset,
+                    mut data,
+                } => {
+                    self.in_flight_buffers.remove(&buffer_id);
+                    let result = res_to_count(res).map(|n| {
+                        data.truncate(n.min(data.len()));
+                        data
+                    });
+                    IoCompletion::Read {
+                        token,
+                        buffer_id,
+                        offset,
+                        result,
+                    }
+                }
+                PendingOp::Write {
+                    buffer_id,
+                    offset,
+                    data: _,
+                } => {
+                    self.in_flight_buffers.remove(&buffer_id);
+                    IoCompletion::Write {
+                        token,
+                        buffer_id,
+                        offset,
+                        result: res_to_count(res),
+                    }
+                }
+                PendingOp::Sync => IoCompletion::Sync {
+                    token,
+                    result: res_to_sync(res),
+                },
+            };
+            self.ready.push_back(completion);
+            true
+        }
+
+        fn wait_for_sync(&mut self, token: IoToken) -> IoResult<i32> {
+            loop {
+                let (user_data, res) = self.ring.wait_cqe()?;
+                if user_data == token.0 {
+                    return Ok(res);
+                }
+                self.complete_cqe(user_data, res);
+            }
+        }
+
+        fn ensure_cq_room(&mut self) -> IoResult<()> {
+            let capacity = self.ring.cq_entries();
+            while self.pending.len() >= capacity {
+                let (user_data, res) = self.ring.wait_cqe()?;
+                self.complete_cqe(user_data, res);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for RingState {
+        fn drop(&mut self) {
+            while !self.pending.is_empty() {
+                match self.ring.wait_cqe() {
+                    Ok((user_data, res)) => {
+                        self.complete_cqe(user_data, res);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    pub(super) struct OsIo {
+        state: Mutex<RingState>,
+    }
+
+    impl std::fmt::Debug for OsIo {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OsIo").finish_non_exhaustive()
+        }
+    }
+
+    impl OsIo {
+        pub(super) fn new() -> IoResult<Self> {
+            Ok(Self {
+                state: Mutex::new(RingState {
+                    ring: IoUring::new(128)?,
+                    pending: BTreeMap::new(),
+                    ready: VecDeque::new(),
+                    in_flight_buffers: BTreeSet::new(),
+                    next_token: 1,
+                }),
+            })
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, RingState> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        pub(super) fn sync_read_at(
+            &self,
+            file: &File,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> IoResult<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let len = u32::try_from(buf.len())
+                .map_err(|_| IoError::InvalidInput("read buffer exceeds u32::MAX".to_string()))?;
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_READ,
+                file.as_raw_fd(),
+                offset,
+                buf.as_mut_ptr() as u64,
+                len,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_count(res)
+        }
+
+        pub(super) fn sync_write_at(
+            &self,
+            file: &File,
+            offset: u64,
+            data: &[u8],
+        ) -> IoResult<usize> {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            let len = u32::try_from(data.len())
+                .map_err(|_| IoError::InvalidInput("write buffer exceeds u32::MAX".to_string()))?;
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_WRITE,
+                file.as_raw_fd(),
+                offset,
+                data.as_ptr() as u64,
+                len,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_count(res)
+        }
+
+        pub(super) fn sync_sync_all(&self, file: &File) -> IoResult<()> {
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.ring.submit_sqe(
+                IORING_OP_FSYNC,
+                file.as_raw_fd(),
+                0,
+                0,
+                0,
+                0,
+                token.0,
+            )?;
+            let res = state.wait_for_sync(token)?;
+            res_to_sync(res)
+        }
+
+        pub(super) fn submit_read_async(
+            &self,
+            file: &File,
+            offset: u64,
+            buffer_id: BufferId,
+            len: usize,
+        ) -> IoResult<IoToken> {
+            let len_u32 = u32::try_from(len)
+                .map_err(|_| IoError::InvalidInput("read buffer exceeds u32::MAX".to_string()))?;
+            let mut state = self.lock();
+            if !state.in_flight_buffers.insert(buffer_id) {
+                return Err(IoError::BufferInUse(buffer_id.0));
+            }
+            if let Err(err) = state.ensure_cq_room() {
+                state.in_flight_buffers.remove(&buffer_id);
+                return Err(err);
+            }
+            let token = state.alloc_token();
+            state.pending.insert(
+                token.0,
+                PendingOp::Read {
+                    buffer_id,
+                    offset,
+                    data: vec![0u8; len],
+                },
+            );
+            let addr = match state.pending.get(&token.0) {
+                Some(PendingOp::Read { data, .. }) => data.as_ptr() as u64,
+                _ => 0,
+            };
+            if let Err(err) = state.ring.submit_sqe(
+                IORING_OP_READ,
+                file.as_raw_fd(),
+                offset,
+                addr,
+                len_u32,
+                0,
+                token.0,
+            ) {
+                state.pending.remove(&token.0);
+                state.in_flight_buffers.remove(&buffer_id);
+                return Err(err);
+            }
+            Ok(token)
+        }
+
+        pub(super) fn submit_write_async(
+            &self,
+            file: &File,
+            offset: u64,
+            buffer_id: BufferId,
+            data: &[u8],
+        ) -> IoResult<IoToken> {
+            let len_u32 = u32::try_from(data.len())
+                .map_err(|_| IoError::InvalidInput("write buffer exceeds u32::MAX".to_string()))?;
+            let mut state = self.lock();
+            if !state.in_flight_buffers.insert(buffer_id) {
+                return Err(IoError::BufferInUse(buffer_id.0));
+            }
+            if let Err(err) = state.ensure_cq_room() {
+                state.in_flight_buffers.remove(&buffer_id);
+                return Err(err);
+            }
+            let token = state.alloc_token();
+            state.pending.insert(
+                token.0,
+                PendingOp::Write {
+                    buffer_id,
+                    offset,
+                    data: data.to_vec(),
+                },
+            );
+            let addr = match state.pending.get(&token.0) {
+                Some(PendingOp::Write { data, .. }) => data.as_ptr() as u64,
+                _ => 0,
+            };
+            if let Err(err) = state.ring.submit_sqe(
+                IORING_OP_WRITE,
+                file.as_raw_fd(),
+                offset,
+                addr,
+                len_u32,
+                0,
+                token.0,
+            ) {
+                state.pending.remove(&token.0);
+                state.in_flight_buffers.remove(&buffer_id);
+                return Err(err);
+            }
+            Ok(token)
+        }
+
+        pub(super) fn submit_sync_async(&self, file: &File) -> IoResult<IoToken> {
+            let mut state = self.lock();
+            state.ensure_cq_room()?;
+            let token = state.alloc_token();
+            state.pending.insert(token.0, PendingOp::Sync);
+            if let Err(err) = state.ring.submit_sqe(
+                IORING_OP_FSYNC,
+                file.as_raw_fd(),
+                0,
+                0,
+                0,
+                0,
+                token.0,
+            ) {
+                state.pending.remove(&token.0);
+                return Err(err);
+            }
+            Ok(token)
+        }
+
+        pub(super) fn poll_completion_async(&self) -> IoResult<Option<IoCompletion>> {
+            let mut state = self.lock();
+            if let Some(done) = state.ready.pop_front() {
+                return Ok(Some(done));
+            }
+            if state.pending.is_empty() {
+                return Ok(None);
+            }
+            loop {
+                let (user_data, res) = state.ring.wait_cqe()?;
+                if state.complete_cqe(user_data, res) {
+                    if let Some(done) = state.ready.pop_front() {
+                        return Ok(Some(done));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+use uring::OsIo;
+
+enum OsFileAsync {
+    Sync {
+        pending: VecDeque<IoCompletion>,
+        in_flight: BTreeSet<BufferId>,
+        next_token: u64,
+    },
+    #[cfg(target_os = "linux")]
+    Uring(Arc<OsIo>),
+}
+
+impl OsFileAsync {
+    fn sync() -> Self {
+        Self::Sync {
+            pending: VecDeque::new(),
+            in_flight: BTreeSet::new(),
+            next_token: 1,
+        }
+    }
+}
+
+/// OS-backed storage file using `std::fs::File` or a Linux `io_uring` ring.
 pub struct OsFile {
     file: File,
+    async_io: OsFileAsync,
+}
+
+impl std::fmt::Debug for OsFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OsFile").field("file", &self.file).finish()
+    }
 }
 
 impl StorageFile for OsFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
-        let mut f = &self.file;
-        f.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
-        f.read(buf).map_err(map_io_err)
+        match &self.async_io {
+            OsFileAsync::Sync { .. } => {
+                let mut f = &self.file;
+                f.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
+                f.read(buf).map_err(map_io_err)
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.sync_read_at(&self.file, offset, buf),
+        }
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> IoResult<usize> {
-        self.file.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
-        self.file.write(data).map_err(map_io_err)
+        match &self.async_io {
+            OsFileAsync::Sync { .. } => {
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(map_io_err)?;
+                self.file.write(data).map_err(map_io_err)
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.sync_write_at(&self.file, offset, data),
+        }
     }
 
     fn sync_all(&mut self) -> IoResult<()> {
-        self.file.sync_all().map_err(map_io_err)
+        match &self.async_io {
+            OsFileAsync::Sync { .. } => self.file.sync_all().map_err(map_io_err),
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.sync_sync_all(&self.file),
+        }
     }
 
     fn len(&self) -> IoResult<u64> {
@@ -52,6 +801,126 @@ impl StorageFile for OsFile {
     }
 }
 
+impl AsyncStorageFile for OsFile {
+    fn submit_read_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        len: usize,
+    ) -> IoResult<IoToken> {
+        let token = match &mut self.async_io {
+            OsFileAsync::Sync {
+                in_flight,
+                next_token,
+                ..
+            } => {
+                if !in_flight.insert(buffer_id) {
+                    return Err(IoError::BufferInUse(buffer_id.0));
+                }
+                let token = IoToken(*next_token);
+                *next_token = next_token.wrapping_add(1);
+                token
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => {
+                return io.submit_read_async(&self.file, offset, buffer_id, len);
+            }
+        };
+        let mut data = vec![0u8; len];
+        let result = match self.read_at(offset, &mut data) {
+            Ok(n) => {
+                data.truncate(n);
+                Ok(data)
+            }
+            Err(err) => Err(err),
+        };
+        if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
+            pending.push_back(IoCompletion::Read {
+                token,
+                buffer_id,
+                offset,
+                result,
+            });
+        }
+        Ok(token)
+    }
+
+    fn submit_write_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: &[u8],
+    ) -> IoResult<IoToken> {
+        let token = match &mut self.async_io {
+            OsFileAsync::Sync {
+                in_flight,
+                next_token,
+                ..
+            } => {
+                if !in_flight.insert(buffer_id) {
+                    return Err(IoError::BufferInUse(buffer_id.0));
+                }
+                let token = IoToken(*next_token);
+                *next_token = next_token.wrapping_add(1);
+                token
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => {
+                return io.submit_write_async(&self.file, offset, buffer_id, data);
+            }
+        };
+        let result = self.write_at(offset, data);
+        if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
+            pending.push_back(IoCompletion::Write {
+                token,
+                buffer_id,
+                offset,
+                result,
+            });
+        }
+        Ok(token)
+    }
+
+    fn submit_sync_all(&mut self) -> IoResult<IoToken> {
+        let token = match &mut self.async_io {
+            OsFileAsync::Sync { next_token, .. } => {
+                let token = IoToken(*next_token);
+                *next_token = next_token.wrapping_add(1);
+                token
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => return io.submit_sync_async(&self.file),
+        };
+        let result = self.sync_all();
+        if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
+            pending.push_back(IoCompletion::Sync { token, result });
+        }
+        Ok(token)
+    }
+
+    fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>> {
+        match &mut self.async_io {
+            OsFileAsync::Sync {
+                pending, in_flight, ..
+            } => {
+                let completion = pending.pop_front();
+                if let Some(done) = &completion {
+                    match done {
+                        IoCompletion::Read { buffer_id, .. }
+                        | IoCompletion::Write { buffer_id, .. } => {
+                            in_flight.remove(buffer_id);
+                        }
+                        IoCompletion::Sync { .. } => {}
+                    }
+                }
+                Ok(completion)
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.poll_completion_async(),
+        }
+    }
+}
+
 /// Real OS environment rooted at a directory path.
 #[derive(Debug)]
 pub struct OsEnv {
@@ -60,18 +929,49 @@ pub struct OsEnv {
     rng: DeterministicRng,
     scheduler: SimScheduler,
     network: SimNetwork,
+    backend: OsIoBackend,
+    #[cfg(target_os = "linux")]
+    io: Option<Arc<OsIo>>,
 }
 
 impl OsEnv {
     pub fn new(root: PathBuf) -> IoResult<Self> {
+        Self::new_with_backend(root, OsIoBackend::Sync)
+    }
+
+    pub fn new_with_io_uring(root: PathBuf) -> IoResult<Self> {
+        Self::new_with_backend(root, OsIoBackend::IoUring)
+    }
+
+    pub fn new_with_backend(root: PathBuf, backend: OsIoBackend) -> IoResult<Self> {
         fs::create_dir_all(&root).map_err(map_io_err)?;
+
+        #[cfg(target_os = "linux")]
+        let io = match backend {
+            OsIoBackend::Sync => None,
+            OsIoBackend::IoUring => Some(Arc::new(OsIo::new()?)),
+        };
+        #[cfg(not(target_os = "linux"))]
+        if backend == OsIoBackend::IoUring {
+            return Err(IoError::InvalidInput(
+                "io_uring is only supported on Linux".to_string(),
+            ));
+        }
+
         Ok(Self {
             root,
             start: Instant::now(),
             rng: DeterministicRng::new(0xA710_0001),
             scheduler: SimScheduler::default(),
             network: SimNetwork::default(),
+            backend,
+            #[cfg(target_os = "linux")]
+            io,
         })
+    }
+
+    pub fn backend(&self) -> OsIoBackend {
+        self.backend
     }
 
     fn resolve(&self, path: &str) -> PathBuf {
@@ -104,7 +1004,20 @@ impl Environment for OsEnv {
             .write(true)
             .open(full)
             .map_err(map_io_err)?;
-        Ok(OsFile { file })
+        let async_io = {
+            #[cfg(target_os = "linux")]
+            {
+                match &self.io {
+                    Some(io) => OsFileAsync::Uring(Arc::clone(io)),
+                    None => OsFileAsync::sync(),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                OsFileAsync::sync()
+            }
+        };
+        Ok(OsFile { file, async_io })
     }
 
     fn file_exists(&self, path: &str) -> bool {

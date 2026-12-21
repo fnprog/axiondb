@@ -66,6 +66,9 @@ pub struct RaftNode<E: Environment> {
     snapshot_data: Vec<u8>,
     log: Vec<LogEntry>,
     wal: Option<Wal<E>>,
+    needs_log_repair: bool,
+    repaired_entries: u64,
+    repairs_completed: u64,
 
     // Volatile Raft state
     role: Role,
@@ -247,7 +250,21 @@ impl<E: Environment> RaftNode<E> {
         };
 
         let w_path = wal_path(prefix, hs.wal_generation);
-        let (wal, records, _stats) = Wal::open_from(env, &w_path, hs.snapshot_index + 1)?;
+        let wal_start_lsn = hs.snapshot_index + 1;
+        let (wal, records, corruption_detected) =
+            match Wal::open_from_preserve_corruption(env, &w_path, wal_start_lsn) {
+                Ok((wal, records, stats)) => (wal, records, stats.corruption_detected),
+                Err(IoError::InvalidInput(msg))
+                    if msg.contains("invalid WAL file header magic") =>
+                {
+                    // The WAL header itself is corrupt. Start from the sensitive Raft
+                    // hard state/snapshot and require repair from peers before voting.
+                    let _ = env.remove_file(&w_path);
+                    let (wal, records, _) = Wal::open_from(env, &w_path, wal_start_lsn)?;
+                    (wal, records, true)
+                }
+                Err(err) => return Err(err),
+            };
         let mut log = Vec::with_capacity(records.len());
         for rec in records {
             log.push(decode_wal_entry(rec.lsn, &rec.payload)?);
@@ -276,6 +293,9 @@ impl<E: Environment> RaftNode<E> {
             snapshot_data,
             log,
             wal: Some(wal),
+            needs_log_repair: corruption_detected,
+            repaired_entries: 0,
+            repairs_completed: 0,
             role: Role::Follower,
             commit_index: hs.snapshot_index,
             pending_snapshot: None,
@@ -333,6 +353,19 @@ impl<E: Environment> RaftNode<E> {
 
     pub fn take_pending_snapshot(&mut self) -> Option<(u64, Vec<u8>)> {
         self.pending_snapshot.take()
+    }
+
+    /// True while a corrupted local WAL tail is waiting to be repaired from peers.
+    pub fn needs_log_repair(&self) -> bool {
+        self.needs_log_repair
+    }
+
+    pub fn repaired_entries(&self) -> u64 {
+        self.repaired_entries
+    }
+
+    pub fn repairs_completed(&self) -> u64 {
+        self.repairs_completed
     }
 
     pub fn last_log_index(&self) -> u64 {
@@ -398,6 +431,11 @@ impl<E: Environment> RaftNode<E> {
         if snapshot_index <= self.snapshot_index {
             return Ok(());
         }
+        if self.needs_log_repair {
+            return Err(IoError::InvalidInput(
+                "cannot compact Raft log while log repair is required".to_string(),
+            ));
+        }
         if snapshot_index > self.commit_index {
             return Err(IoError::InvalidInput(
                 "cannot compact uncommitted Raft entries".to_string(),
@@ -416,10 +454,17 @@ impl<E: Environment> RaftNode<E> {
 
         let new_gen = self.wal_generation + 1;
         let new_wal_path = wal_path(&self.prefix, new_gen);
+        // Discard an orphaned segment from an earlier compact_log that failed before
+        // persisting the new hard state; the old generation is still authoritative.
+        let _ = env.remove_file(&new_wal_path);
         let (mut new_wal, existing, _) = Wal::open_from(env, &new_wal_path, snapshot_index + 1)?;
         debug_assert!(existing.is_empty());
 
         let drop_count = (snapshot_index - self.snapshot_index) as usize;
+        assert!(
+            drop_count <= self.log.len(),
+            "Raft snapshot index exceeds available log entries"
+        );
         let suffix = &self.log[drop_count..];
         if !suffix.is_empty() {
             for entry in suffix {
@@ -482,8 +527,11 @@ impl<E: Environment> RaftNode<E> {
         let prev_log_index = next_idx - 1;
         let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
 
-        let start = (next_idx - self.snapshot_index - 1) as usize;
-        let end = self.log.len().min(start + MAX_APPEND_BATCH);
+        assert!(next_idx > self.snapshot_index);
+        let start = usize::try_from(next_idx - self.snapshot_index - 1)
+            .unwrap_or(usize::MAX)
+            .min(self.log.len());
+        let end = self.log.len().min(start.saturating_add(MAX_APPEND_BATCH));
         let entries = if start < end {
             self.log[start..end].to_vec()
         } else {
@@ -570,6 +618,12 @@ impl<E: Environment> RaftNode<E> {
                 Ok(Vec::new())
             }
             Role::Follower | Role::Candidate => {
+                if self.needs_log_repair {
+                    if now >= self.election_deadline {
+                        self.reset_election_deadline(env);
+                    }
+                    return Ok(Vec::new());
+                }
                 if now >= self.election_deadline {
                     return self.start_election(env);
                 }
@@ -580,12 +634,17 @@ impl<E: Environment> RaftNode<E> {
 
     /// Appends a client command to the Leader's durable log; returns `None` if not Leader.
     pub fn propose(&mut self, _env: &mut E, command: Vec<u8>) -> IoResult<Option<u64>> {
-        if self.role != Role::Leader {
+        if self.role != Role::Leader || self.needs_log_repair {
             return Ok(None);
         }
         let term = self.current_term;
         let payload = encode_wal_entry(term, &command);
+        let expected_index = self.last_log_index() + 1;
         let index = self.wal_mut().append_and_sync(&payload)?;
+        assert_eq!(
+            index, expected_index,
+            "Raft WAL appended index must follow the last log index"
+        );
         self.log.push(LogEntry {
             index,
             term,
@@ -617,6 +676,16 @@ impl<E: Environment> RaftNode<E> {
                 last_log_term,
             } => {
                 if term < self.current_term {
+                    return Ok(vec![(
+                        from,
+                        RaftMessage::RequestVoteResp {
+                            term: self.current_term,
+                            vote_granted: false,
+                        },
+                    )]);
+                }
+
+                if self.needs_log_repair {
                     return Ok(vec![(
                         from,
                         RaftMessage::RequestVoteResp {
@@ -744,8 +813,9 @@ impl<E: Environment> RaftNode<E> {
                     )]);
                 }
 
-                let verified_end = prev_log_index + entries.len() as u64;
+                let verified_end = prev_log_index.saturating_add(entries.len() as u64);
                 let mut appended = false;
+                let mut appended_entries = 0u64;
 
                 for entry in entries {
                     let idx = entry.index;
@@ -757,8 +827,10 @@ impl<E: Environment> RaftNode<E> {
                             continue;
                         }
                         let keep = idx - 1;
-                        self.wal_mut().truncate_after(keep)?;
+                        assert!(keep >= self.snapshot_index);
                         let keep_len = (keep - self.snapshot_index) as usize;
+                        assert!(keep_len <= self.log.len());
+                        self.wal_mut().truncate_after(keep)?;
                         self.log.truncate(keep_len);
                     }
                     let payload = encode_wal_entry(entry.term, &entry.command);
@@ -766,10 +838,20 @@ impl<E: Environment> RaftNode<E> {
                     debug_assert_eq!(lsn, idx);
                     self.log.push(entry);
                     appended = true;
+                    appended_entries += 1;
                 }
 
                 if appended {
                     self.wal_mut().sync()?;
+                }
+
+                if self.needs_log_repair {
+                    // The leader has validated our prefix and (re)sent any missing suffix;
+                    // discard the preserved corrupted tail only now.
+                    self.wal_mut().discard_deferred_tail()?;
+                    self.needs_log_repair = false;
+                    self.repairs_completed += 1;
+                    self.repaired_entries += appended_entries;
                 }
 
                 let target_commit = leader_commit.min(verified_end).min(self.last_log_index());
@@ -880,10 +962,12 @@ impl<E: Environment> RaftNode<E> {
                     == Some(last_included_term)
                 {
                     let drop_count = (last_included_index - self.snapshot_index) as usize;
+                    assert!(drop_count <= self.log.len());
                     self.log[drop_count..].to_vec()
                 } else {
                     Vec::new()
                 };
+                let suffix_len = suffix.len() as u64;
 
                 write_atomic_bytes(
                     env,
@@ -922,6 +1006,11 @@ impl<E: Environment> RaftNode<E> {
                 self.log = suffix;
                 self.commit_index = self.commit_index.max(last_included_index);
                 self.pending_snapshot = Some((last_included_index, data));
+                if self.needs_log_repair {
+                    self.needs_log_repair = false;
+                    self.repairs_completed += 1;
+                    self.repaired_entries += suffix_len;
+                }
 
                 let _ = env.remove_file(&wal_path(&self.prefix, old_gen));
 

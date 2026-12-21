@@ -2,31 +2,232 @@
 
 use std::collections::BTreeSet;
 
-use axion_hal::Environment;
-use axion_storage::{CheckpointStats, RowStore, StorageEngine, WriteBatch};
+use axion_hal::{crc32c, Environment};
+use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
-    catalog_next_id_key, catalog_table_bounds, catalog_table_key, decode_row, encode_key_value,
-    encode_row, non_unique_index_key, non_unique_index_prefix_bounds, row_key, row_scan_bounds,
-    unique_index_key,
+    catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key, decode_row,
+    encode_key_value, encode_row, non_unique_index_key, non_unique_index_prefix_bounds, row_key,
+    row_scan_bounds, unique_index_key,
 };
 use crate::types::{ColumnDef, IndexDef, SchemaError, TableSchema, Value};
 
+const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
+const CATALOG_FORMAT_VERSION: u32 = 1;
+const CATALOG_META_SIZE: usize = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogInfo {
+    pub format_version: u32,
+    pub schema_version: u64,
+    pub fingerprint: u64,
+}
+
+fn encode_catalog_info(info: &CatalogInfo) -> Vec<u8> {
+    let mut buf = [0u8; CATALOG_META_SIZE];
+    buf[0..4].copy_from_slice(&CATALOG_META_MAGIC.to_le_bytes());
+    buf[4..8].copy_from_slice(&info.format_version.to_le_bytes());
+    buf[8..16].copy_from_slice(&info.schema_version.to_le_bytes());
+    buf[16..24].copy_from_slice(&info.fingerprint.to_le_bytes());
+    let crc = crc32c(&buf[..24]);
+    buf[24..28].copy_from_slice(&crc.to_le_bytes());
+    buf.to_vec()
+}
+
+fn decode_catalog_info(bytes: &[u8]) -> Result<CatalogInfo, SchemaError> {
+    if bytes.len() != CATALOG_META_SIZE {
+        return Err(SchemaError::CorruptCatalog(format!(
+            "invalid catalog metadata size {}",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let format_version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let schema_version = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let fingerprint = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    if magic != CATALOG_META_MAGIC {
+        return Err(SchemaError::CorruptCatalog(
+            "invalid catalog metadata magic".to_string(),
+        ));
+    }
+    if crc32c(&bytes[..24]) != stored_crc {
+        return Err(SchemaError::CorruptCatalog(
+            "catalog metadata CRC32C mismatch".to_string(),
+        ));
+    }
+    if format_version != CATALOG_FORMAT_VERSION {
+        return Err(SchemaError::CorruptCatalog(format!(
+            "unsupported catalog format version {format_version}, expected {CATALOG_FORMAT_VERSION}"
+        )));
+    }
+    Ok(CatalogInfo {
+        format_version,
+        schema_version,
+        fingerprint,
+    })
+}
+
+fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
+    let mut ordered: Vec<&TableSchema> = schemas.iter().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in ordered.windows(2) {
+        assert!(
+            pair[0].name != pair[1].name,
+            "catalog cannot contain duplicate table names"
+        );
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for schema in ordered {
+        let encoded = schema.encode();
+        for byte in (encoded.len() as u64)
+            .to_le_bytes()
+            .iter()
+            .chain(encoded.iter())
+        {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 pub struct TableEngine<E: Environment> {
-    store: RowStore<E>,
+    store: LsmStore<E>,
+    defer_flush: bool,
+    pending_flush: bool,
 }
 
 impl<E: Environment> TableEngine<E> {
     pub fn open(env: &mut E, prefix: &str) -> Result<Self, SchemaError> {
-        let store = RowStore::open(env, prefix)?;
-        Ok(Self { store })
+        let store = LsmStore::open(env, prefix)?;
+        let engine = Self {
+            store,
+            defer_flush: false,
+            pending_flush: false,
+        };
+        engine.validate_catalog()?;
+        Ok(engine)
     }
 
-    pub fn store(&self) -> &RowStore<E> {
+    fn all_schemas(&self) -> Result<Vec<TableSchema>, SchemaError> {
+        let (start, end) = catalog_table_bounds();
+        let pairs = self.store.scan(&start, &end)?;
+        let mut schemas = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            schemas.push(TableSchema::decode(&raw)?);
+        }
+        Ok(schemas)
+    }
+
+    fn stored_catalog_info(&self) -> Result<Option<CatalogInfo>, SchemaError> {
+        match self.store.get(&catalog_meta_key())? {
+            Some(bytes) => Ok(Some(decode_catalog_info(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn validate_catalog(&self) -> Result<(), SchemaError> {
+        let schemas = self.all_schemas()?;
+        match self.stored_catalog_info()? {
+            Some(info) => {
+                if info.fingerprint != schema_fingerprint(&schemas) {
+                    return Err(SchemaError::CorruptCatalog(
+                        "catalog schema fingerprint mismatch".to_string(),
+                    ));
+                }
+            }
+            None if !schemas.is_empty() => {
+                return Err(SchemaError::CorruptCatalog(
+                    "missing catalog metadata".to_string(),
+                ));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Returns the current catalog format version, schema version, and schema fingerprint.
+    pub fn catalog_info(&self) -> Result<CatalogInfo, SchemaError> {
+        match self.stored_catalog_info()? {
+            Some(info) => Ok(info),
+            None => {
+                let schemas = self.all_schemas()?;
+                Ok(CatalogInfo {
+                    format_version: CATALOG_FORMAT_VERSION,
+                    schema_version: 0,
+                    fingerprint: schema_fingerprint(&schemas),
+                })
+            }
+        }
+    }
+
+    fn next_catalog_info(&self, updated: TableSchema) -> Result<CatalogInfo, SchemaError> {
+        assert!(updated.id >= 1, "catalog table id must be positive");
+        assert!(
+            !updated.columns.is_empty(),
+            "catalog table must define at least one column"
+        );
+        let mut schemas = self.all_schemas()?;
+        if let Some(slot) = schemas.iter_mut().find(|s| s.name == updated.name) {
+            *slot = updated;
+        } else {
+            schemas.push(updated);
+        }
+        let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
+        let schema_version = previous
+            .checked_add(1)
+            .ok_or_else(|| SchemaError::CorruptCatalog("schema version overflow".to_string()))?;
+        assert_eq!(schema_version, previous + 1);
+        assert!(schema_version >= 1);
+        Ok(CatalogInfo {
+            format_version: CATALOG_FORMAT_VERSION,
+            schema_version,
+            fingerprint: schema_fingerprint(&schemas),
+        })
+    }
+
+    fn finish_write(&mut self) -> Result<(), SchemaError> {
+        if self.defer_flush {
+            self.pending_flush = true;
+            Ok(())
+        } else {
+            self.store.flush()?;
+            self.pending_flush = false;
+            Ok(())
+        }
+    }
+
+    /// Executes multiple SQL strings and flushes all resulting writes with a single WAL sync.
+    /// Per-statement results are returned in order; a sync failure is returned as the outer error.
+    pub fn execute_sql_group(
+        &mut self,
+        sqls: &[&str],
+    ) -> Result<Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, SchemaError> {
+        let previous = self.defer_flush;
+        self.defer_flush = true;
+        let mut results = Vec::with_capacity(sqls.len());
+        for sql in sqls {
+            results.push(self.execute_sql(sql));
+        }
+        self.defer_flush = previous;
+        if previous {
+            return Ok(results);
+        }
+        if self.pending_flush {
+            if let Err(err) = self.store.flush() {
+                return Err(SchemaError::Io(err));
+            }
+            self.pending_flush = false;
+        }
+        Ok(results)
+    }
+
+    pub fn store(&self) -> &LsmStore<E> {
         &self.store
     }
 
-    pub fn store_mut(&mut self) -> &mut RowStore<E> {
+    pub fn store_mut(&mut self) -> &mut LsmStore<E> {
         &mut self.store
     }
 
@@ -130,11 +331,13 @@ impl<E: Environment> TableEngine<E> {
             next_index_id,
         };
 
+        let meta = self.next_catalog_info(schema.clone())?;
         let mut batch = WriteBatch::new();
         batch.put(catalog_table_key(name), schema.encode());
         batch.put(catalog_next_id_key(), (table_id + 1).to_be_bytes());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;
-        self.store.flush()?;
+        self.finish_write()?;
         Ok(schema)
     }
 
@@ -200,9 +403,11 @@ impl<E: Environment> TableEngine<E> {
         }
 
         schema.indexes.push(idx_def.clone());
+        let meta = self.next_catalog_info(schema.clone())?;
         batch.put(catalog_table_key(&schema.name), schema.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;
-        self.store.flush()?;
+        self.finish_write()?;
         Ok(idx_def)
     }
 
@@ -289,7 +494,7 @@ impl<E: Environment> TableEngine<E> {
         }
 
         self.store.apply_batch(&batch)?;
-        self.store.flush()?;
+        self.finish_write()?;
         Ok(())
     }
 
@@ -394,8 +599,7 @@ impl<E: Environment> TableEngine<E> {
                     table: schema.name.clone(),
                 });
             }
-            if !old_pks.contains(&new_pk)
-                && self.store.get(&row_key(schema.id, &new_pk))?.is_some()
+            if !old_pks.contains(&new_pk) && self.store.get(&row_key(schema.id, &new_pk))?.is_some()
             {
                 return Err(SchemaError::PrimaryKeyViolation {
                     table: schema.name.clone(),
@@ -481,7 +685,7 @@ impl<E: Environment> TableEngine<E> {
 
         let count = validated.len();
         self.store.apply_batch(&batch)?;
-        self.store.flush()?;
+        self.finish_write()?;
         Ok(count)
     }
 
@@ -514,7 +718,7 @@ impl<E: Environment> TableEngine<E> {
         }
 
         self.store.apply_batch(&batch)?;
-        self.store.flush()?;
+        self.finish_write()?;
         Ok(rows.len())
     }
 }

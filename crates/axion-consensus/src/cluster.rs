@@ -12,7 +12,7 @@ use crate::msg::{NodeId, RaftMessage};
 use crate::raft::{RaftConfig, RaftNode, Role};
 
 /// Summary emitted by `run_cluster_simulation`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClusterSimReport {
     pub seed: u64,
     pub nodes: usize,
@@ -23,7 +23,34 @@ pub struct ClusterSimReport {
     pub partitions_injected: u64,
     pub dropped_packets: u64,
     pub duplicated_packets: u64,
+    pub simulated_ticks: u64,
     pub elapsed_ms: u128,
+    pub elapsed_us: u128,
+    /// Simulated virtual time divided by wall-clock time (1 tick = 1 virtual ms).
+    pub time_acceleration: f64,
+}
+
+/// Summary emitted by the liveness-mode simulator with permanent faults outside core quorum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivenessSimReport {
+    pub seed: u64,
+    pub nodes: usize,
+    pub core_quorum: usize,
+    pub permanent_faults: usize,
+    pub ticks: u64,
+    pub proposed_commands: u64,
+    pub committed_commands: u64,
+    pub max_term: u64,
+    pub liveness_achieved: bool,
+    pub simulated_ticks: u64,
+    pub elapsed_ms: u128,
+    pub elapsed_us: u128,
+    pub time_acceleration: f64,
+}
+
+fn time_acceleration(simulated_ticks: u64, elapsed: std::time::Duration) -> f64 {
+    let elapsed_us = elapsed.as_micros().max(1) as f64;
+    (simulated_ticks as f64 * 1_000.0) / elapsed_us
 }
 
 pub struct SimCluster {
@@ -291,6 +318,8 @@ pub fn run_cluster_simulation(seed: u64, num_nodes: usize, total_ticks: u64) -> 
         cluster.step_tick(tick);
     }
 
+    let elapsed = start.elapsed();
+    let simulated_ticks = total_ticks + 150;
     ClusterSimReport {
         seed,
         nodes: num_nodes,
@@ -301,6 +330,78 @@ pub fn run_cluster_simulation(seed: u64, num_nodes: usize, total_ticks: u64) -> 
         partitions_injected,
         dropped_packets: cluster.network.dropped_packets(),
         duplicated_packets: cluster.network.duplicated_packets(),
-        elapsed_ms: start.elapsed().as_millis(),
+        simulated_ticks,
+        elapsed_ms: elapsed.as_millis(),
+        elapsed_us: elapsed.as_micros(),
+        time_acceleration: time_acceleration(simulated_ticks, elapsed),
+    }
+}
+
+/// Runs a deterministic liveness simulation where a permanent fault removes every node
+/// outside the minimal core quorum. The surviving quorum must keep committing commands.
+pub fn run_cluster_liveness_simulation(
+    seed: u64,
+    num_nodes: usize,
+    total_ticks: u64,
+) -> LivenessSimReport {
+    assert!(num_nodes >= 1, "liveness simulation needs at least one node");
+    let start = Instant::now();
+    let mut cluster = SimCluster::new(
+        seed,
+        num_nodes,
+        FaultConfig::lossless(),
+        NetworkFaultConfig::lossless(),
+    );
+    let core_quorum = num_nodes / 2 + 1;
+    let permanent_faults = num_nodes - core_quorum;
+    for idx in core_quorum..num_nodes {
+        let id = cluster.ids[idx];
+        cluster.nodes[idx] = None;
+        cluster.network.isolate_node(id, &cluster.ids);
+    }
+
+    let mut proposed_commands = 0u64;
+    for tick in 1..=total_ticks {
+        cluster.step_tick(tick);
+        if tick % 3 == 0 {
+            let cmd = format!("live:{}", proposed_commands + 1).into_bytes();
+            if cluster.propose_to_leader(cmd).is_some() {
+                proposed_commands += 1;
+            }
+        }
+    }
+
+    // Permanent faults remain in place; the core quorum alone must finish replicating.
+    for tick in (total_ticks + 1)..=(total_ticks + 100) {
+        cluster.step_tick(tick);
+    }
+
+    let committed_commands = cluster.committed_history.len() as u64;
+    let live_core = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(idx, node)| *idx < core_quorum && node.is_some())
+        .count();
+    let liveness_achieved = proposed_commands > 0
+        && committed_commands == proposed_commands
+        && live_core == core_quorum;
+
+    let elapsed = start.elapsed();
+    let simulated_ticks = total_ticks + 100;
+    LivenessSimReport {
+        seed,
+        nodes: num_nodes,
+        core_quorum,
+        permanent_faults,
+        ticks: total_ticks,
+        proposed_commands,
+        committed_commands,
+        max_term: cluster.max_term,
+        liveness_achieved,
+        simulated_ticks,
+        elapsed_ms: elapsed.as_millis(),
+        elapsed_us: elapsed.as_micros(),
+        time_acceleration: time_acceleration(simulated_ticks, elapsed),
     }
 }

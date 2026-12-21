@@ -1,0 +1,73 @@
+use axion_hal::DeterministicRng;
+use axion_schema::codec::{encode_row, decode_row};
+use axion_schema::{ColumnDef, ColumnType, TableSchema, Value};
+
+#[test]
+fn test_row_and_schema_decoders_fuzz_never_panic() {
+    let mut rng = DeterministicRng::new(0xF00D_0422);
+
+    for _ in 0..3_000u64 {
+        let len = rng.gen_range(256) as usize;
+        let mut bytes = vec![0u8; len];
+        rng.fill_bytes(&mut bytes);
+        let _ = decode_row(&bytes);
+        let _ = TableSchema::decode(&bytes);
+    }
+
+    let valid_row = encode_row(&[
+        Value::Int(-42),
+        Value::Float(3.25),
+        Value::Bool(true),
+        Value::Text("hello".to_string()),
+        Value::Blob(vec![1, 2, 3, 4]),
+        Value::Null,
+    ]);
+    let schema = TableSchema {
+        id: 7,
+        name: "fuzz_table".to_string(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_string(),
+                col_type: ColumnType::Int,
+                nullable: false,
+                primary_key: true,
+                unique: true,
+            },
+            ColumnDef {
+                name: "name".to_string(),
+                col_type: ColumnType::Text,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+            },
+        ],
+        pk_idx: 0,
+        indexes: Vec::new(),
+        next_index_id: 1,
+    };
+    let valid_schema = schema.encode();
+
+    for _ in 0..1_500u64 {
+        let mut row = valid_row.clone();
+        for _ in 0..(1 + rng.gen_range(8)) {
+            let idx = rng.gen_range(row.len() as u64) as usize;
+            row[idx] ^= (1 + rng.gen_range(255)) as u8;
+        }
+        if rng.gen_bool(1, 4) {
+            let cut = rng.gen_range(row.len() as u64) as usize;
+            row.truncate(cut);
+        }
+        let _ = decode_row(&row);
+
+        let mut encoded = valid_schema.clone();
+        for _ in 0..(1 + rng.gen_range(8)) {
+            let idx = rng.gen_range(encoded.len() as u64) as usize;
+            encoded[idx] ^= (1 + rng.gen_range(255)) as u8;
+        }
+        if rng.gen_bool(1, 4) {
+            let cut = rng.gen_range(encoded.len() as u64) as usize;
+            encoded.truncate(cut);
+        }
+        let _ = TableSchema::decode(&encoded);
+    }
+}

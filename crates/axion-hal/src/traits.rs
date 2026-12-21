@@ -18,6 +18,46 @@ impl VirtualTimestamp {
     }
 }
 
+/// Identifier of an in-flight asynchronous I/O request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IoToken(pub u64);
+
+/// Caller-chosen identifier of an I/O buffer. A buffer id may not be reused until its
+/// asynchronous completion has been reaped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BufferId(pub u64);
+
+/// Completion delivered for an asynchronous I/O submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IoCompletion {
+    Read {
+        token: IoToken,
+        buffer_id: BufferId,
+        offset: u64,
+        result: IoResult<Vec<u8>>,
+    },
+    Write {
+        token: IoToken,
+        buffer_id: BufferId,
+        offset: u64,
+        result: IoResult<usize>,
+    },
+    Sync {
+        token: IoToken,
+        result: IoResult<()>,
+    },
+}
+
+impl IoCompletion {
+    pub fn token(&self) -> IoToken {
+        match self {
+            IoCompletion::Read { token, .. }
+            | IoCompletion::Write { token, .. }
+            | IoCompletion::Sync { token, .. } => *token,
+        }
+    }
+}
+
 /// I/O error surfaced across simulated and OS environments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoError {
@@ -25,6 +65,7 @@ pub enum IoError {
     Interrupted,
     UnexpectedEof,
     InvalidInput(String),
+    BufferInUse(u64),
     Other(String),
 }
 
@@ -35,6 +76,10 @@ impl fmt::Display for IoError {
             IoError::Interrupted => write!(f, "operation interrupted"),
             IoError::UnexpectedEof => write!(f, "unexpected end of file"),
             IoError::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            IoError::BufferInUse(id) => write!(
+                f,
+                "buffer id {id} reused before its previous I/O completion was reaped"
+            ),
             IoError::Other(msg) => write!(f, "io error: {msg}"),
         }
     }
@@ -79,6 +124,28 @@ pub trait StorageFile {
         }
         Ok(())
     }
+}
+
+/// Asynchronous positional I/O submission/completion contract.
+///
+/// Buffer ownership rule: once a `BufferId` is submitted, the backend owns it until the
+/// matching completion is reaped from `poll_completion`. Reusing an in-flight buffer id
+/// must return `IoError::BufferInUse`.
+pub trait AsyncStorageFile {
+    fn submit_read_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        len: usize,
+    ) -> IoResult<IoToken>;
+    fn submit_write_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: &[u8],
+    ) -> IoResult<IoToken>;
+    fn submit_sync_all(&mut self) -> IoResult<IoToken>;
+    fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>>;
 }
 
 /// Deterministic task/timer scheduler interface.

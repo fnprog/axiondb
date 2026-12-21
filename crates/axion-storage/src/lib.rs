@@ -8,9 +8,12 @@ use std::ops::Bound;
 use axion_hal::{crc32c, Environment, IoError, IoResult, StorageFile};
 use axion_wal::Wal;
 
-const OP_PUT: u8 = 0x01;
-const OP_DELETE: u8 = 0x02;
-const OP_BATCH: u8 = 0x03;
+mod lsm;
+pub use lsm::LsmStore;
+
+pub(crate) const OP_PUT: u8 = 0x01;
+pub(crate) const OP_DELETE: u8 = 0x02;
+pub(crate) const OP_BATCH: u8 = 0x03;
 
 const MANIFEST_MAGIC: u32 = 0x4158_4D4E; // "AXMN"
 const SNAPSHOT_MAGIC: u32 = 0x4158_534E; // "AXSN"
@@ -233,13 +236,14 @@ fn insert_version(
     ts: u64,
     value: Option<Vec<u8>>,
 ) {
+    assert!(ts >= 1, "MVCC version timestamp must be a positive WAL LSN");
     let list = versions.entry(key).or_default();
     if let Some((last_ts, last_val)) = list.last_mut() {
         if *last_ts == ts {
             *last_val = value;
             return;
         }
-        debug_assert!(*last_ts < ts, "WAL LSN versions must be non-decreasing");
+        assert!(*last_ts < ts, "WAL LSN versions must be strictly increasing");
     }
     list.push((ts, value));
 }
@@ -264,7 +268,7 @@ fn wal_segment_path(prefix: &str, generation: u64) -> String {
     format!("{prefix}.wal.{generation:016x}")
 }
 
-fn encode_put_into(buf: &mut Vec<u8>, key: &[u8], value: &[u8]) -> IoResult<()> {
+pub(crate) fn encode_put_into(buf: &mut Vec<u8>, key: &[u8], value: &[u8]) -> IoResult<()> {
     let key_len = u32::try_from(key.len())
         .map_err(|_| IoError::InvalidInput("key exceeds u32::MAX".to_string()))?;
     let val_len = u32::try_from(value.len())
@@ -278,7 +282,7 @@ fn encode_put_into(buf: &mut Vec<u8>, key: &[u8], value: &[u8]) -> IoResult<()> 
     Ok(())
 }
 
-fn encode_delete_into(buf: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
+pub(crate) fn encode_delete_into(buf: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
     let key_len = u32::try_from(key.len())
         .map_err(|_| IoError::InvalidInput("key exceeds u32::MAX".to_string()))?;
 
@@ -288,7 +292,7 @@ fn encode_delete_into(buf: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
     Ok(())
 }
 
-fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
+pub(crate) fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
     let count = u32::try_from(batch.ops.len())
         .map_err(|_| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
     let mut buf = Vec::with_capacity(5 + batch.ops.len() * 16);
@@ -303,7 +307,7 @@ fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
     Ok(buf)
 }
 
-fn parse_single_op(slice: &[u8]) -> IoResult<(BatchOp, usize)> {
+pub(crate) fn parse_single_op(slice: &[u8]) -> IoResult<(BatchOp, usize)> {
     if slice.is_empty() {
         return Err(IoError::InvalidInput("empty mutation op".to_string()));
     }

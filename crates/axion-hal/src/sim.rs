@@ -1,12 +1,13 @@
 //! Deterministic in-memory simulation environment with fault injection.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::rng::DeterministicRng;
 use crate::traits::{
-    Environment, IoError, IoResult, Network, Scheduler, StorageFile, VirtualTimestamp,
+    AsyncStorageFile, BufferId, Environment, IoCompletion, IoError, IoResult, IoToken, Network,
+    Scheduler, StorageFile, VirtualTimestamp,
 };
 
 /// Fault probabilities (0..=100) injected by `SimEnv`.
@@ -57,6 +58,9 @@ struct SimDiskState {
     files: BTreeMap<String, SimFileState>,
     rng: DeterministicRng,
     faults: FaultConfig,
+    sync_calls: u64,
+    in_flight_buffers: BTreeSet<BufferId>,
+    next_io_token: u64,
 }
 
 /// Deterministic event scheduler backed by a `BTreeMap` ordered by `(due_time, seq)`.
@@ -295,6 +299,89 @@ impl Network for SimNetwork {
 pub struct SimFile {
     path: String,
     disk: Rc<RefCell<SimDiskState>>,
+    pending_async: VecDeque<IoCompletion>,
+}
+
+impl SimFile {
+    fn reserve_buffer(&self, buffer_id: BufferId) -> IoResult<()> {
+        let mut disk = self.disk.borrow_mut();
+        if !disk.in_flight_buffers.insert(buffer_id) {
+            return Err(IoError::BufferInUse(buffer_id.0));
+        }
+        Ok(())
+    }
+
+    fn allocate_token(&self) -> IoToken {
+        let mut disk = self.disk.borrow_mut();
+        let token = IoToken(disk.next_io_token);
+        disk.next_io_token = disk.next_io_token.wrapping_add(1);
+        token
+    }
+}
+
+impl AsyncStorageFile for SimFile {
+    fn submit_read_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        len: usize,
+    ) -> IoResult<IoToken> {
+        self.reserve_buffer(buffer_id)?;
+        let token = self.allocate_token();
+        let mut data = vec![0u8; len];
+        let result = match self.read_at(offset, &mut data) {
+            Ok(n) => {
+                data.truncate(n);
+                Ok(data)
+            }
+            Err(err) => Err(err),
+        };
+        self.pending_async.push_back(IoCompletion::Read {
+            token,
+            buffer_id,
+            offset,
+            result,
+        });
+        Ok(token)
+    }
+
+    fn submit_write_at(
+        &mut self,
+        offset: u64,
+        buffer_id: BufferId,
+        data: &[u8],
+    ) -> IoResult<IoToken> {
+        self.reserve_buffer(buffer_id)?;
+        let token = self.allocate_token();
+        let result = self.write_at(offset, data);
+        self.pending_async.push_back(IoCompletion::Write {
+            token,
+            buffer_id,
+            offset,
+            result,
+        });
+        Ok(token)
+    }
+
+    fn submit_sync_all(&mut self) -> IoResult<IoToken> {
+        let token = self.allocate_token();
+        let result = self.sync_all();
+        self.pending_async.push_back(IoCompletion::Sync { token, result });
+        Ok(token)
+    }
+
+    fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>> {
+        let completion = self.pending_async.pop_front();
+        if let Some(done) = &completion {
+            match done {
+                IoCompletion::Read { buffer_id, .. } | IoCompletion::Write { buffer_id, .. } => {
+                    self.disk.borrow_mut().in_flight_buffers.remove(buffer_id);
+                }
+                IoCompletion::Sync { .. } => {}
+            }
+        }
+        Ok(completion)
+    }
 }
 
 impl StorageFile for SimFile {
@@ -341,6 +428,7 @@ impl StorageFile for SimFile {
         if end > file.staged.len() {
             file.staged.resize(end, 0);
         }
+        assert!(end <= file.staged.len(), "SimFile staged buffer resize invariant");
         file.staged[start..end].copy_from_slice(data);
         file.dirty = true;
         Ok(data.len())
@@ -356,6 +444,8 @@ impl StorageFile for SimFile {
         let file = disk.files.get_mut(&self.path).ok_or(IoError::NotFound)?;
         file.durable = file.staged.clone();
         file.dirty = false;
+        assert_eq!(file.durable, file.staged, "SimFile durable/staged sync invariant");
+        disk.sync_calls += 1;
         Ok(())
     }
 
@@ -395,6 +485,9 @@ impl SimEnv {
                 files: BTreeMap::new(),
                 rng: DeterministicRng::new(seed),
                 faults,
+                sync_calls: 0,
+                in_flight_buffers: BTreeSet::new(),
+                next_io_token: 1,
             })),
             scheduler: SimScheduler::default(),
             network: SimNetwork::default(),
@@ -426,6 +519,7 @@ impl SimEnv {
                 let partial = rng.gen_range((delta + 1) as u64) as usize;
                 let old_len = file.durable.len();
                 let cut = old_len + partial;
+                assert!(cut <= file.staged.len());
                 file.durable.extend_from_slice(&file.staged[old_len..cut]);
 
                 if partial > 0 {
@@ -435,6 +529,7 @@ impl SimEnv {
                     {
                         let max_corrupt = partial.min(8);
                         let corrupt_count = 1 + rng.gen_range(max_corrupt as u64) as usize;
+                        assert!(corrupt_count <= partial && corrupt_count <= cut);
                         let start_idx = cut - corrupt_count;
                         for byte in &mut file.durable[start_idx..cut] {
                             let mask = (1 + rng.gen_range(255)) as u8;
@@ -484,6 +579,10 @@ impl SimEnv {
             .get(path)
             .map(|f| f.durable.len())
     }
+
+    pub fn sync_all_count(&self) -> u64 {
+        self.disk.borrow().sync_calls
+    }
 }
 
 impl Environment for SimEnv {
@@ -508,6 +607,7 @@ impl Environment for SimEnv {
         Ok(SimFile {
             path: path.to_string(),
             disk: Rc::clone(&self.disk),
+            pending_async: VecDeque::new(),
         })
     }
 

@@ -1,5 +1,7 @@
 //! Write-Ahead Log (`axion-wal`) built over `axion-hal`.
 //!
+//! File header (8 bytes, little-endian): `magic` (`0x4158_5746`, `"AXWF"`), `version` (`u32`).
+//!
 //! Frame layout (little-endian):
 //! - `magic`:  4 bytes (`0x4158_574C`, `"AXWL"`)
 //! - `lsn`:    8 bytes (`u64`, 1-based contiguous sequence number)
@@ -13,9 +15,19 @@ use axion_hal::{
     Crc32c, DeterministicRng, Environment, FaultConfig, IoError, IoResult, SimEnv, StorageFile,
 };
 
+pub const WAL_FILE_MAGIC: u32 = 0x4158_5746; // "AXWF"
+pub const WAL_FILE_VERSION: u32 = 1;
+pub const FILE_HEADER_SIZE: usize = 8;
 pub const WAL_MAGIC: u32 = 0x4158_574C;
 pub const HEADER_SIZE: usize = 20;
 const MAX_SIM_PAYLOAD: usize = 128;
+
+fn encode_file_header() -> [u8; FILE_HEADER_SIZE] {
+    let mut header = [0u8; FILE_HEADER_SIZE];
+    header[0..4].copy_from_slice(&WAL_FILE_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&WAL_FILE_VERSION.to_le_bytes());
+    header
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalRecord {
@@ -27,6 +39,7 @@ pub struct WalRecord {
 pub struct RecoveryStats {
     pub recovered_records: usize,
     pub truncated_bytes: u64,
+    pub corruption_detected: bool,
 }
 
 pub struct Wal<E: Environment> {
@@ -35,6 +48,7 @@ pub struct Wal<E: Environment> {
     offset: u64,
     next_lsn: u64,
     record_end_offsets: Vec<u64>,
+    deferred_tail: bool,
 }
 
 impl<E: Environment> std::fmt::Debug for Wal<E> {
@@ -69,6 +83,26 @@ impl<E: Environment> Wal<E> {
         path: &str,
         start_lsn: u64,
     ) -> IoResult<(Self, Vec<WalRecord>, RecoveryStats)> {
+        Self::open_from_impl(env, path, start_lsn, false)
+    }
+
+    /// Like `open_from`, but if a corrupted frame (bad magic/LSN/CRC) is detected the
+    /// invalid tail is left in place instead of being truncated. The caller must later
+    /// repair/discard it; before the next append the tail is truncated automatically.
+    pub fn open_from_preserve_corruption(
+        env: &mut E,
+        path: &str,
+        start_lsn: u64,
+    ) -> IoResult<(Self, Vec<WalRecord>, RecoveryStats)> {
+        Self::open_from_impl(env, path, start_lsn, true)
+    }
+
+    fn open_from_impl(
+        env: &mut E,
+        path: &str,
+        start_lsn: u64,
+        preserve_corruption: bool,
+    ) -> IoResult<(Self, Vec<WalRecord>, RecoveryStats)> {
         if start_lsn == 0 {
             return Err(IoError::InvalidInput(
                 "WAL start_lsn must be >= 1".to_string(),
@@ -78,11 +112,42 @@ impl<E: Environment> Wal<E> {
         let mut file = env.open_file(path)?;
         let file_len = file.len()?;
 
+        let mut truncated_bytes = 0u64;
+        if file_len < FILE_HEADER_SIZE as u64 {
+            // New/empty WAL or a torn header from an interrupted creation: establish a
+            // durable file header before any frames can be written.
+            truncated_bytes += file_len;
+            let header = encode_file_header();
+            loop {
+                match file.write_all_at(0, &header).and_then(|()| file.sync_all()) {
+                    Ok(()) => break,
+                    Err(IoError::Interrupted) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        } else {
+            let mut file_header = [0u8; FILE_HEADER_SIZE];
+            file.read_exact_at(0, &mut file_header)?;
+            let magic = u32::from_le_bytes(file_header[0..4].try_into().unwrap());
+            let version = u32::from_le_bytes(file_header[4..8].try_into().unwrap());
+            if magic != WAL_FILE_MAGIC {
+                return Err(IoError::InvalidInput(
+                    "invalid WAL file header magic".to_string(),
+                ));
+            }
+            if version != WAL_FILE_VERSION {
+                return Err(IoError::InvalidInput(format!(
+                    "unsupported WAL format version {version}, expected {WAL_FILE_VERSION}"
+                )));
+            }
+        }
+
         let mut records = Vec::new();
         let mut record_end_offsets = Vec::new();
-        let mut valid_offset: u64 = 0;
+        let mut valid_offset: u64 = FILE_HEADER_SIZE as u64;
         let mut expected_lsn: u64 = start_lsn;
         let mut header_buf = [0u8; HEADER_SIZE];
+        let mut corruption_detected = false;
 
         while valid_offset + (HEADER_SIZE as u64) <= file_len {
             file.read_exact_at(valid_offset, &mut header_buf)?;
@@ -93,6 +158,7 @@ impl<E: Environment> Wal<E> {
             let stored_crc = u32::from_le_bytes(header_buf[16..20].try_into().unwrap());
 
             if magic != WAL_MAGIC || lsn != expected_lsn {
+                corruption_detected = true;
                 break;
             }
 
@@ -109,6 +175,7 @@ impl<E: Environment> Wal<E> {
 
             let expected_crc = compute_frame_crc(magic, lsn, len, &payload);
             if stored_crc != expected_crc {
+                corruption_detected = true;
                 break;
             }
 
@@ -118,8 +185,19 @@ impl<E: Environment> Wal<E> {
             expected_lsn += 1;
         }
 
-        let truncated_bytes = file_len.saturating_sub(valid_offset);
-        if truncated_bytes > 0 {
+        assert_eq!(records.len(), record_end_offsets.len());
+        assert_eq!(
+            valid_offset,
+            record_end_offsets
+                .last()
+                .copied()
+                .unwrap_or(FILE_HEADER_SIZE as u64),
+            "WAL valid offset must equal the end of the last valid frame"
+        );
+        let torn_tail_bytes = file_len.saturating_sub(valid_offset);
+        truncated_bytes += torn_tail_bytes;
+        let deferred_tail = preserve_corruption && corruption_detected && torn_tail_bytes > 0;
+        if torn_tail_bytes > 0 && !deferred_tail {
             file.set_len(valid_offset)?;
             file.sync_all()?;
         }
@@ -127,6 +205,7 @@ impl<E: Environment> Wal<E> {
         let stats = RecoveryStats {
             recovered_records: records.len(),
             truncated_bytes,
+            corruption_detected,
         };
 
         Ok((
@@ -136,14 +215,47 @@ impl<E: Environment> Wal<E> {
                 offset: valid_offset,
                 next_lsn: expected_lsn,
                 record_end_offsets,
+                deferred_tail,
             },
             records,
             stats,
         ))
     }
 
+    pub fn has_deferred_tail(&self) -> bool {
+        self.deferred_tail
+    }
+
+    /// Truncates and syncs a corrupted tail that was preserved by
+    /// `open_from_preserve_corruption`.
+    pub fn discard_deferred_tail(&mut self) -> IoResult<()> {
+        if self.deferred_tail {
+            self.file.set_len(self.offset)?;
+            self.file.sync_all()?;
+            self.deferred_tail = false;
+        }
+        Ok(())
+    }
+
     /// Appends a framed record to the WAL without calling `sync_all`.
     pub fn append(&mut self, payload: &[u8]) -> IoResult<u64> {
+        assert_eq!(
+            self.offset,
+            self.record_end_offsets
+                .last()
+                .copied()
+                .unwrap_or(FILE_HEADER_SIZE as u64),
+            "WAL append offset must match the previous frame end"
+        );
+        assert_eq!(
+            self.next_lsn,
+            self.start_lsn + self.record_end_offsets.len() as u64,
+            "WAL next LSN must equal start LSN plus recorded frame count"
+        );
+        if self.deferred_tail {
+            self.file.set_len(self.offset)?;
+            self.deferred_tail = false;
+        }
         let len = u32::try_from(payload.len())
             .map_err(|_| IoError::InvalidInput("payload exceeds u32::MAX".to_string()))?;
         let lsn = self.next_lsn;
@@ -173,8 +285,12 @@ impl<E: Environment> Wal<E> {
         } else {
             (keep_lsn - self.start_lsn + 1) as usize
         };
+        assert!(
+            keep_count <= self.record_end_offsets.len(),
+            "WAL truncate keep count exceeds recorded frame count"
+        );
         let new_offset = if keep_count == 0 {
-            0
+            FILE_HEADER_SIZE as u64
         } else {
             self.record_end_offsets[keep_count - 1]
         };
@@ -185,6 +301,15 @@ impl<E: Environment> Wal<E> {
         self.record_end_offsets.truncate(keep_count);
         self.offset = new_offset;
         self.next_lsn = self.start_lsn + keep_count as u64;
+        self.deferred_tail = false;
+        assert_eq!(self.record_end_offsets.len(), keep_count);
+        assert_eq!(
+            self.offset,
+            self.record_end_offsets
+                .last()
+                .copied()
+                .unwrap_or(FILE_HEADER_SIZE as u64)
+        );
         Ok(())
     }
 

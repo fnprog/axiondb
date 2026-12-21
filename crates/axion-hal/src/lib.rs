@@ -7,9 +7,10 @@ pub mod sim;
 pub mod traits;
 
 pub use crc::{crc32c, Crc32c};
-pub use fs_env::{OsEnv, OsFile};
+pub use fs_env::{OsEnv, OsFile, OsIoBackend};
 pub use rng::DeterministicRng;
 pub use sim::{FaultConfig, NetworkFaultConfig, SimEnv, SimFile, SimNetwork, SimScheduler};
 pub use traits::{
-    Environment, IoError, IoResult, Network, Scheduler, StorageFile, VirtualTimestamp,
+    AsyncStorageFile, BufferId, Environment, IoCompletion, IoError, IoResult, IoToken, Network,
+    Scheduler, StorageFile, VirtualTimestamp,
 };

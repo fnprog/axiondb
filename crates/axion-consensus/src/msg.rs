@@ -315,4 +315,52 @@ mod tests {
             assert_eq!(m, decoded);
         }
     }
+
+    #[test]
+    fn test_raft_message_decoder_fuzz_never_panics() {
+        let mut rng = axion_hal::DeterministicRng::new(0xF00D_0427);
+        for _ in 0..5_000u64 {
+            let len = rng.gen_range(160) as usize;
+            let mut bytes = vec![0u8; len];
+            rng.fill_bytes(&mut bytes);
+            let _ = RaftMessage::decode(&bytes);
+        }
+
+        let seeds = [
+            RaftMessage::RequestVote {
+                term: 5,
+                candidate_id: 2,
+                last_log_index: 12,
+                last_log_term: 4,
+            },
+            RaftMessage::AppendEntries {
+                term: 6,
+                leader_id: 1,
+                prev_log_index: 10,
+                prev_log_term: 5,
+                entries: vec![LogEntry {
+                    index: 11,
+                    term: 6,
+                    command: b"set x=1".to_vec(),
+                }],
+                leader_commit: 9,
+            },
+            RaftMessage::InstallSnapshot {
+                term: 7,
+                leader_id: 1,
+                last_included_index: 40,
+                last_included_term: 6,
+                data: vec![1, 2, 3, 4],
+            },
+        ];
+        for seed in seeds {
+            let encoded = seed.encode();
+            for _ in 0..200u64 {
+                let mut mutated = encoded.clone();
+                let idx = rng.gen_range(mutated.len() as u64) as usize;
+                mutated[idx] ^= (1 + rng.gen_range(255)) as u8;
+                let _ = RaftMessage::decode(&mutated);
+            }
+        }
+    }
 }

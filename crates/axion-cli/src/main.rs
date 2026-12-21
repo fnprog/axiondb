@@ -343,7 +343,9 @@ fn main() {
                  \tpartitions_injected:    {}\n\
                  \tdropped_packets:        {}\n\
                  \tduplicated_packets:     {}\n\
-                 \telapsed_ms:             {}",
+                 \tsimulated_ticks:        {}\n\
+                 \telapsed_ms:             {}\n\
+                 \ttime_acceleration:      {:.1}x",
                 report.seed,
                 report.nodes,
                 report.ticks,
@@ -353,7 +355,9 @@ fn main() {
                 report.partitions_injected,
                 report.dropped_packets,
                 report.duplicated_packets,
+                report.simulated_ticks,
                 report.elapsed_ms,
+                report.time_acceleration,
             );
         }
         "bench" => {

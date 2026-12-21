@@ -4,6 +4,62 @@ use axion_hal::{DeterministicRng, FaultConfig, IoError, SimEnv};
 use axion_schema::{QueryResult, ScanPlan, SchemaError, TableEngine, Value};
 
 #[test]
+fn test_catalog_format_version_and_fingerprint() {
+    let mut env = SimEnv::new(4242, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "cat_ver").unwrap();
+
+    let empty = engine.catalog_info().unwrap();
+    assert_eq!(empty.format_version, 1);
+    assert_eq!(empty.schema_version, 0);
+
+    engine
+        .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v TEXT);")
+        .unwrap();
+    let created = engine.catalog_info().unwrap();
+    assert_eq!(created.schema_version, 1);
+    assert_ne!(created.fingerprint, empty.fingerprint);
+
+    engine
+        .execute_sql("CREATE INDEX idx_t_v ON t (v);")
+        .unwrap();
+    let indexed = engine.catalog_info().unwrap();
+    assert_eq!(indexed.schema_version, 2);
+    assert_ne!(indexed.fingerprint, created.fingerprint);
+
+    drop(engine);
+    let reopened = TableEngine::open(&mut env, "cat_ver").unwrap();
+    assert_eq!(reopened.catalog_info().unwrap(), indexed);
+}
+
+#[test]
+fn test_grouped_sql_shares_one_sync_and_survives_crash() {
+    let mut env = SimEnv::new(33, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "group_commit").unwrap();
+    engine
+        .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v INT);")
+        .unwrap();
+
+    let syncs_before = env.sync_all_count();
+    let results = engine
+        .execute_sql_group(&[
+            "INSERT INTO t VALUES (1, 10);",
+            "INSERT INTO t VALUES (2, 20);",
+            "INSERT INTO t VALUES (3, 30);",
+        ])
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    for result in results {
+        assert_eq!(result.unwrap().len(), 1);
+    }
+    assert_eq!(env.sync_all_count(), syncs_before + 1);
+
+    drop(engine);
+    env.crash();
+    let reopened = TableEngine::open(&mut env, "group_commit").unwrap();
+    assert_eq!(reopened.scan_table("t").unwrap().len(), 3);
+}
+
+#[test]
 fn test_sql_crud_constraints_and_plan_selection() {
     let mut env = SimEnv::new(101, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "sql_test").unwrap();
@@ -44,12 +100,19 @@ fn test_sql_crud_constraints_and_plan_selection() {
         .execute_sql("SELECT id, email FROM users WHERE id = 2;")
         .unwrap();
     match &pk_res[0] {
-        QueryResult::Rows { columns, rows, plan } => {
+        QueryResult::Rows {
+            columns,
+            rows,
+            plan,
+        } => {
             assert_eq!(*plan, ScanPlan::PrimaryKeyLookup);
             assert_eq!(columns.len(), 2);
             assert_eq!(
                 rows,
-                &vec![vec![Value::Int(2), Value::Text("bob@axion.dev".to_string())]]
+                &vec![vec![
+                    Value::Int(2),
+                    Value::Text("bob@axion.dev".to_string())
+                ]]
             );
         }
         other => panic!("unexpected result: {other:?}"),
@@ -336,7 +399,8 @@ fn test_schema_secondary_index_consistency_dst() {
                         oracle = pending_oracle.take().unwrap();
                     }
                     Err(SchemaError::Io(IoError::Interrupted)) => {
-                        engine = recover(&mut env, &mut oracle, &mut pending_oracle, &all_skus_seen);
+                        engine =
+                            recover(&mut env, &mut oracle, &mut pending_oracle, &all_skus_seen);
                         crashes += 1;
                     }
                     Err(e) => panic!("unexpected update error: {e}"),
@@ -360,7 +424,8 @@ fn test_schema_secondary_index_consistency_dst() {
                         oracle = pending_oracle.take().unwrap();
                     }
                     Err(SchemaError::Io(IoError::Interrupted)) => {
-                        engine = recover(&mut env, &mut oracle, &mut pending_oracle, &all_skus_seen);
+                        engine =
+                            recover(&mut env, &mut oracle, &mut pending_oracle, &all_skus_seen);
                         crashes += 1;
                     }
                     Err(e) => panic!("unexpected delete error: {e}"),

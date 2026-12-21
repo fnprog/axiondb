@@ -66,9 +66,7 @@ fn test_mvcc_snapshot_isolation_and_conflicts() {
     assert!(commit_ts > snap1.read_ts());
     assert_eq!(
         store.commit_txn(t2),
-        Err(TxnError::WriteConflict {
-            key: b"a".to_vec()
-        })
+        Err(TxnError::WriteConflict { key: b"a".to_vec() })
     );
 
     // Non-conflicting concurrent transactions both succeed.
@@ -261,6 +259,42 @@ fn test_corrupt_manifest_and_snapshot_detected() {
 
         let snap_path = format!("{prefix}.snap.{:016x}", stats.checkpoint_lsn);
         env.corrupt_byte(&snap_path, 28).unwrap();
+        let err = RowStore::open(&mut env, prefix).unwrap_err();
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn test_manifest_and_snapshot_reject_unknown_format_version() {
+    // Manifest header: magic(0..4), version(4..8), ...
+    {
+        let prefix = "bad_manifest_ver";
+        let mut env = SimEnv::new(406, FaultConfig::lossless());
+        let mut store = RowStore::open(&mut env, prefix).unwrap();
+        store.put(b"k", b"v").unwrap();
+        store.checkpoint(&mut env).unwrap();
+        drop(store);
+
+        let mut raw = env.open_file(&format!("{prefix}.manifest")).unwrap();
+        raw.write_all_at(4, &999u32.to_le_bytes()).unwrap();
+        raw.sync_all().unwrap();
+        let err = RowStore::open(&mut env, prefix).unwrap_err();
+        assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
+    }
+
+    // Snapshot header starts with magic(0..4), version(4..8), ...
+    {
+        let prefix = "bad_snapshot_ver";
+        let mut env = SimEnv::new(407, FaultConfig::lossless());
+        let mut store = RowStore::open(&mut env, prefix).unwrap();
+        store.put(b"k", b"v").unwrap();
+        let stats = store.checkpoint(&mut env).unwrap();
+        drop(store);
+
+        let snap_path = format!("{prefix}.snap.{:016x}", stats.checkpoint_lsn);
+        let mut raw = env.open_file(&snap_path).unwrap();
+        raw.write_all_at(4, &999u32.to_le_bytes()).unwrap();
+        raw.sync_all().unwrap();
         let err = RowStore::open(&mut env, prefix).unwrap_err();
         assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
     }

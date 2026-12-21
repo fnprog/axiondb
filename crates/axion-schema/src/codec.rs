@@ -13,6 +13,10 @@ pub fn catalog_next_id_key() -> Vec<u8> {
     b"__cat:next_id".to_vec()
 }
 
+pub fn catalog_meta_key() -> Vec<u8> {
+    b"__cat:meta".to_vec()
+}
+
 pub fn catalog_table_key(name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + name.len());
     out.extend_from_slice(b"__cat:tbl:");
@@ -154,6 +158,10 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
 
 /// Encodes a full row of typed `Value`s into compact little-endian bytes.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
+    assert!(
+        u32::try_from(values.len()).is_ok(),
+        "row column count exceeds u32::MAX"
+    );
     let mut buf = Vec::with_capacity(4 + values.len() * 12);
     buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
     for v in values {
