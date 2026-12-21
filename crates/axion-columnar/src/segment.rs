@@ -129,9 +129,10 @@ pub fn write_segment<E: Environment>(
         dir_len += 4 + name.len() + 1 + 8 + 8;
     }
 
-    let mut buf = Vec::with_capacity(
-        AXCOL_HEADER_SIZE + dir_len + payloads.iter().map(|p| p.len()).sum::<usize>() + 4,
-    );
+    assert_eq!(batch.schema.len(), payloads.len());
+    assert_eq!(batch.columns.len(), payloads.len());
+    let payload_bytes: usize = payloads.iter().map(|p| p.len()).sum();
+    let mut buf = Vec::with_capacity(AXCOL_HEADER_SIZE + dir_len + payload_bytes + 4);
     buf.extend_from_slice(&AXCOL_MAGIC.to_le_bytes());
     buf.extend_from_slice(&AXCOL_VERSION.to_le_bytes());
     buf.extend_from_slice(&(batch.num_rows as u64).to_le_bytes());
@@ -152,6 +153,8 @@ pub fn write_segment<E: Environment>(
     for payload in payloads {
         buf.extend_from_slice(&payload);
     }
+    assert_eq!(buf.len(), cur_offset as usize);
+    assert_eq!(buf.len(), AXCOL_HEADER_SIZE + dir_len + payload_bytes);
 
     let crc = crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
@@ -181,6 +184,7 @@ fn read_and_verify_segment_bytes<E: Environment>(
     let mut buf = vec![0u8; len_usize];
     file.read_exact_at(0, &mut buf)?;
 
+    assert!(buf.len() >= AXCOL_HEADER_SIZE + 4);
     let body_end = buf.len() - 4;
     let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().unwrap());
     if crc32c(&buf[..body_end]) != stored_crc {
@@ -239,12 +243,19 @@ pub fn read_segment<E: Environment>(env: &mut E, path: &str) -> IoResult<ColumnB
     let mut columns = Vec::with_capacity(metas.len());
 
     for m in metas {
-        let start = m.data_offset as usize;
-        let end = start + m.data_len as usize;
+        let start = usize::try_from(m.data_offset)
+            .map_err(|_| IoError::InvalidInput(".axcol column offset too large".to_string()))?;
+        let end = start
+            .checked_add(usize::try_from(m.data_len).map_err(|_| {
+                IoError::InvalidInput(".axcol column length too large".to_string())
+            })?)
+            .ok_or_else(|| IoError::InvalidInput(".axcol column bounds overflow".to_string()))?;
+        assert!(end <= buf.len());
         let arr = decode_column_payload(m.col_type, num_rows_usize, &buf[start..end])?;
         schema.push((m.name, m.col_type));
         columns.push(arr);
     }
+    assert_eq!(schema.len(), columns.len());
 
     Ok(ColumnBatch::new(schema, columns, num_rows_usize))
 }
