@@ -73,7 +73,7 @@
 - [x] Query sync includes and aggregates (direct includes shipping + local joined evaluation, local Count/Sum/Min/Max/Avg aggregates)
 - [x] Query sync multi-client groups (shared durable `client_group` id across replicas)
 - [x] Query sync shape coverage (`query_coverage`) and TTL/eviction policy (`apply_eviction_policy`, `EvictionPolicy`/`EvictionReport`)
-- [ ] Server-side maintained materialized views (full IVM deferred)
+- [ ] (deferred) Server-side maintained materialized views / full IVM
 - [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [x] Move strategy declarations into schema catalogue
@@ -89,13 +89,12 @@
 - [x] WebSocket streaming transport (`GET /ws` std-only RFC6455 handshake and framed sync batches)
 - [x] C/WASM-compatible FFI binding crate (`axion-sync-ffi`, builds native + `wasm32-unknown-unknown`)
 - [x] SSE streaming transport (`GET /sync/sse`) and reconnect/resume UX (persisted replay + online/visibility/periodic browser sync)
-- [ ] Edge expansion: Node-API (NAPI) binding wrapper
+- [x] Node-API (NAPI) binding wrapper (`--features napi` in `axion-sync-ffi`)
 - [x] Sync DST expansion: differential local-vs-authority query oracle, resync-equals-fresh, byte-pinned wire corpus, mutation/crash matrix around ack points
 
 ### Deferred Initially (Skip for Early Phase 5)
 - [ ] (deferred) Arbitrary client mutator replay on authority / mutator-code rebase — use declarative `CommitUnit` patches instead
 - [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
 - [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
-- [ ] (deferred) Text-merge/set-union strategies beyond column LWW + counter deltas
-- [ ] (deferred) Schema catalogue/lenses, RLS policy enforcement, serializable read-set conflict checks, rejected retry storage
-- [ ] (deferred) WASM/NAPI/FFI bindings, streaming/WebSocket transports, shared multi-client groups, and client-group GC/TTL/cached-got ergonomics (HTTP authority adapter, TS client package, and web example have landed)
+- [ ] (deferred) Client-group GC and cached-got ergonomics beyond deterministic TTL/eviction and shared `client_group` ids
+- [ ] (deferred) Full E2EE, branch/time-travel views, large-value chunk protocol, and multi-authority sharding
