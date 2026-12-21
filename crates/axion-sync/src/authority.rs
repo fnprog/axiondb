@@ -7,7 +7,7 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_commit, CommitUnit, Fate, GroupGcReport, MergeStrategy, NodeId, ReadProof,
+    validate_commit, BranchView, CommitUnit, Fate, GroupGcReport, MergeStrategy, NodeId, ReadProof,
     RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage,
 };
 use crate::schema::{
@@ -1127,6 +1127,35 @@ impl<E: Environment> SyncAuthority<E> {
             out.push(decode_stored_image(&v)?);
         }
         Ok(out)
+    }
+
+    /// Time-travel read of a row as it existed at `seq` (latest history <= seq).
+    pub fn row_as_of(&self, key: &RowKey, seq: u64) -> Result<Option<RowImage>, SyncError> {
+        let history = self.history(key)?;
+        let mut result = None;
+        for image in history {
+            if image.seq <= seq {
+                result = Some(image);
+            } else {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Read-only branch view: every row's state as of `seq`.
+    pub fn branch_view(&self, seq: u64) -> Result<BranchView, SyncError> {
+        let mut rows = Vec::new();
+        for image in self.rows_since(0)? {
+            if let Some(row) = self.row_as_of(&image.key, seq)? {
+                rows.push(row);
+            }
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(BranchView {
+            through_seq: seq,
+            rows,
+        })
     }
 
     fn apply_patch(

@@ -98,4 +98,5 @@
 - [ ] (deferred) Full server-side IVM and always-on maintained subscription views — query-driven row sync + client-local query evaluation first
 - [ ] (deferred) E2EE, branch views/time travel, text-merge heuristics, large-value chunk protocol, multi-authority sharding, native relay tiers
 - [x] Client-group GC (`active_groups`/`gc_group`/`gc_inactive_groups`) and replica cache diagnostics/pruning (`cache_stats`/`prune_unreferenced_query_cache`)
-- [ ] (deferred) Full E2EE, branch/time-travel views, large-value chunk protocol, and multi-authority sharding
+- [x] Sync historical branch views / time travel (`row_as_of`, `branch_view`) and large-value chunked poke roundtrip
+- [ ] (deferred) Full E2EE and multi-authority sharding

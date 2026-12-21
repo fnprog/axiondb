@@ -5,8 +5,8 @@ use axion_hal::{
 };
 use axion_schema::{ColumnType, Value};
 use axion_sync::{
-    decode_message, encode_chunked_pokes, encode_message, AggregateSpec, Binding, ChunkAssembler,
-    CommitUnit, DurabilityTier, EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
+    decode_message, encode_chunked_pokes, encode_message, AggregateSpec, Binding, BranchView,
+    ChunkAssembler, CommitUnit, DurabilityTier, EvictionPolicy, Fate, MergeStrategy, MigrationLens, NodeId, QueryInclude, QueryShape, QuerySpec, ReadProof,
     RejectionReason, Replica, RowImage,
     RlsPolicy, RowKey, RowPatch, SchemaDef, SchemaVersion, SyncAuthority, SyncError,
     SyncMessage, TxId, TxTime,
@@ -3027,4 +3027,98 @@ fn client_group_gc_and_replica_cache_stats_and_prune() {
     let stats = replica.cache_stats().unwrap();
     assert_eq!(stats.confirmed_rows, 1);
     assert_eq!(replica.query_rows(&spec).unwrap().len(), 1);
+}
+
+#[test]
+fn sync_branch_views_and_row_time_travel() {
+    let mut env = lossless_env(69);
+    let mut authority = SyncAuthority::open(&mut env, "auth_branch").unwrap();
+    let row1 = key(b"1");
+    let row2 = key(b"2");
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(b"1", &[("title", Value::Text("v1".into()))])],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(b"1", &[("title", Value::Text("v2".into()))])],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            3,
+            vec![RowPatch::new(row1.clone()).delete()],
+        ))
+        .unwrap();
+    authority
+        .commit(direct_commit(
+            1,
+            4,
+            vec![make_patch(b"2", &[("title", Value::Text("new".into()))])],
+        ))
+        .unwrap();
+
+    assert!(authority.row_as_of(&row1, 0).unwrap().is_none());
+    let v1 = authority.row_as_of(&row1, 1).unwrap().unwrap();
+    assert_eq!(v1.cells.get("title"), Some(&Value::Text("v1".into())));
+    assert!(!v1.deleted);
+    let v2 = authority.row_as_of(&row1, 2).unwrap().unwrap();
+    assert_eq!(v2.cells.get("title"), Some(&Value::Text("v2".into())));
+    assert!(!v2.deleted);
+    let deleted = authority.row_as_of(&row1, 3).unwrap().unwrap();
+    assert!(deleted.deleted);
+    assert_eq!(deleted.cells.get("title"), Some(&Value::Text("v2".into())));
+
+    assert_eq!(
+        authority.branch_view(0).unwrap(),
+        BranchView {
+            through_seq: 0,
+            rows: Vec::new()
+        }
+    );
+    let view1 = authority.branch_view(1).unwrap();
+    assert_eq!(view1.rows, vec![v1]);
+    let view2 = authority.branch_view(2).unwrap();
+    assert_eq!(view2.rows, vec![v2]);
+    let view3 = authority.branch_view(3).unwrap();
+    assert_eq!(view3.rows, vec![deleted]);
+    let view4 = authority.branch_view(4).unwrap();
+    assert_eq!(view4.rows.len(), 2);
+    assert_eq!(view4.rows[1].key, row2);
+    assert_eq!(
+        view4.rows[1].cells.get("title"),
+        Some(&Value::Text("new".into()))
+    );
+    // Branch view is read-only: current authority state is unchanged.
+    assert!(authority.row(&row1).unwrap().unwrap().deleted);
+    assert_eq!(authority.seq(), 4);
+}
+
+#[test]
+fn large_value_chunked_pokes_roundtrip() {
+    let blob = vec![0xABu8; 8192];
+    let commit = direct_commit(
+        1,
+        1,
+        vec![RowPatch::new(key(b"1")).set("blob", Value::Blob(blob.clone()))],
+    );
+    let message = encode_message(&SyncMessage::Commit(commit.clone()));
+    let frames = encode_chunked_pokes(123, &message, 300).unwrap();
+    assert!(frames.len() > 20);
+    let mut assembler = ChunkAssembler::new();
+    let mut reassembled = None;
+    for frame in frames.iter().rev() {
+        if let Some(out) = assembler.push(frame).unwrap() {
+            reassembled = Some(out);
+        }
+    }
+    let reassembled = reassembled.unwrap();
+    assert_eq!(reassembled, message);
+    assert_eq!(decode_message(&reassembled).unwrap(), SyncMessage::Commit(commit));
 }

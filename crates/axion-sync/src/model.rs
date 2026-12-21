@@ -240,6 +240,12 @@ pub struct GroupGcReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BranchView {
+    pub through_seq: u64,
+    pub rows: Vec<RowImage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReplicaCacheStats {
     pub confirmed_rows: usize,
     pub pending_commits: usize,
