@@ -7,8 +7,8 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_commit, CommitUnit, Fate, MergeStrategy, NodeId, RejectionReason, RowImage, RowKey,
-    RowPatch, SyncError, SyncMessage,
+    validate_commit, CommitUnit, Fate, MergeStrategy, NodeId, ReadProof, RejectionReason,
+    RowImage, RowKey, RowPatch, SyncError, SyncMessage,
 };
 use crate::query::{QueryKey, QuerySpec};
 use crate::storage_keys::{
@@ -172,6 +172,21 @@ impl<E: Environment> SyncAuthority<E> {
             }
         };
 
+        // Legacy LWW commits (no read proofs) keep last-accepted-wins behavior;
+        // read proofs opt the commit into serializable validation (including
+        // RowPatch::base_seq staleness checks).
+        let has_proofs = !unit.read_proofs.is_empty();
+        if (has_proofs && !self.check_base_seqs(&unit)?)
+            || !self.check_read_proofs(&unit)?
+        {
+            return Ok(CommitOutcome {
+                fate: Fate::Rejected {
+                    reason: RejectionReason::SerializationConflict,
+                },
+                rows: Vec::new(),
+            });
+        }
+
         let seq = self.seq + 1;
         let mut batch = WriteBatch::new();
         batch.put(dedupe_key, encoded);
@@ -194,6 +209,71 @@ impl<E: Environment> SyncAuthority<E> {
             fate: Fate::Accepted { seq },
             rows,
         })
+    }
+
+    fn check_base_seqs(&self, unit: &CommitUnit) -> Result<bool, SyncError> {
+        for patch in &unit.patches {
+            if let Some(base) = patch.base_seq {
+                let current = self.row(&patch.key)?.map(|image| image.seq).unwrap_or(0);
+                if current > base {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn check_read_proofs(&self, unit: &CommitUnit) -> Result<bool, SyncError> {
+        for proof in &unit.read_proofs {
+            match proof {
+                ReadProof::Row { key, observed_seq } => {
+                    let current = self.row(key)?.map(|image| image.seq).unwrap_or(0);
+                    if current != observed_seq.unwrap_or(0) {
+                        return Ok(false);
+                    }
+                }
+                ReadProof::Predicate {
+                    table,
+                    filters,
+                    through_seq,
+                } => {
+                    for image in self.rows_since(*through_seq)? {
+                        if image.key.table != *table {
+                            continue;
+                        }
+                        let history = self.history(&image.key)?;
+                        let mut prev: Option<RowImage> = None;
+                        for entry in history {
+                            if entry.seq <= *through_seq {
+                                prev = Some(entry);
+                            } else {
+                                let prev_match = prev.as_ref().is_some_and(|p| {
+                                    predicate_matches(
+                                        table,
+                                        filters,
+                                        &image.key,
+                                        &p.cells,
+                                        p.deleted,
+                                    )
+                                });
+                                let entry_match = predicate_matches(
+                                    table,
+                                    filters,
+                                    &image.key,
+                                    &entry.cells,
+                                    entry.deleted,
+                                );
+                                if prev_match || entry_match {
+                                    return Ok(false);
+                                }
+                                prev = Some(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Normalizes counter deltas and text/set merge columns into settled
@@ -634,6 +714,20 @@ impl<E: Environment> SyncAuthority<E> {
             None => Ok(None),
         }
     }
+}
+
+fn predicate_matches(
+    table: &str,
+    filters: &BTreeMap<String, Value>,
+    key: &RowKey,
+    cells: &BTreeMap<String, Value>,
+    deleted: bool,
+) -> bool {
+    key.table == table
+        && !deleted
+        && filters
+            .iter()
+            .all(|(column, value)| cells.get(column) == Some(value))
 }
 
 fn prefixed_tx_key(prefix: &[u8], tx: &crate::model::TxId) -> Vec<u8> {

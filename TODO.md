@@ -74,7 +74,7 @@
 - [x] Counter merge strategy: durable per-column strategy registry, additive client deltas, authority summing/overflow rejection, optimistic local overlay, crash persistence, and tests
 - [x] Opt-in text-merge and set-union merge strategies (durable per-column strategies with deterministic line merges)
 - [ ] Move strategy declarations into schema catalogue
-- [ ] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
+- [x] Serializable transactions: row/predicate read proofs, base conflict validation, dependent rejection cascade, rejected retry storage
 - [ ] RLS policies as query shapes bound to authenticated claims; authority-only verdicts; default deny; policy-atomic shipping
 - [ ] Schema catalogue: content-addressed versions, read-time migration lenses, unknown-schema commit parking
 - [ ] Edge bindings/transports behind separate crates: client groups/shared store, chunked pokes, reconnect/resume, WASM/NAPI/FFI/HTTP/WebSocket adapters

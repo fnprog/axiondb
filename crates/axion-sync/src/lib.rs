@@ -17,8 +17,8 @@ pub mod wire;
 pub use authority::{CommitOutcome, SyncAuthority};
 pub use model::{
     validate_commit, CommitUnit, DurabilityTier, Fate, LocalRow, MergeStrategy, NodeId,
-    RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage, TxId,
-    TxTime,
+    ReadProof, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion, SyncError,
+    SyncMessage, TxId, TxTime,
 };
 pub use query::{
     Binding, BindingId, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec, ShapeId,

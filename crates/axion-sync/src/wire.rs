@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use axion_schema::Value;
 
 use crate::model::{
-    CommitUnit, Fate, NodeId, RejectionReason, RowImage, RowKey, RowPatch, SchemaVersion,
-    SyncError, SyncMessage, TxId, TxTime,
+    CommitUnit, Fate, NodeId, ReadProof, RejectionReason, RowImage, RowKey, RowPatch,
+    SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
 };
 use crate::query::{Binding, Operand, QueryFilter, QueryKey, QueryShape, QuerySpec};
 
 pub const SYNC_WIRE_MAGIC: u32 = 0x4158_5359; // "AXSY"
-pub const SYNC_WIRE_VERSION: u16 = 2;
+pub const SYNC_WIRE_VERSION: u16 = 3;
 
 const TAG_COMMIT: u8 = 1;
 const TAG_FATE: u8 = 2;
@@ -145,6 +145,35 @@ fn put_commit(buf: &mut Vec<u8>, unit: &CommitUnit) {
     );
     for patch in &unit.patches {
         put_row_patch(buf, patch);
+    }
+    put_u32(
+        buf,
+        u32::try_from(unit.read_proofs.len()).expect("proof count exceeds u32::MAX"),
+    );
+    for proof in &unit.read_proofs {
+        match proof {
+            ReadProof::Row { key, observed_seq } => {
+                buf.push(0);
+                put_row_key(buf, key);
+                match observed_seq {
+                    Some(seq) => {
+                        buf.push(1);
+                        put_u64(buf, *seq);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            ReadProof::Predicate {
+                table,
+                filters,
+                through_seq,
+            } => {
+                buf.push(1);
+                put_str(buf, table);
+                put_cells(buf, filters);
+                put_u64(buf, *through_seq);
+            }
+        }
     }
 }
 
@@ -745,10 +774,45 @@ impl<'a> Reader<'a> {
         for _ in 0..count {
             patches.push(self.read_row_patch()?);
         }
+        let proof_count = self.read_u32()? as usize;
+        let mut read_proofs = Vec::with_capacity(proof_count.min(1024));
+        for _ in 0..proof_count {
+            match self.read_u8()? {
+                0 => {
+                    let key = self.read_row_key()?;
+                    let observed_seq = match self.read_u8()? {
+                        0 => None,
+                        1 => Some(self.read_u64()?),
+                        other => {
+                            return Err(SyncError::Codec(format!(
+                                "invalid proof seq option tag {other}"
+                            )))
+                        }
+                    };
+                    read_proofs.push(ReadProof::Row { key, observed_seq });
+                }
+                1 => {
+                    let table = self.read_str()?;
+                    let filters = self.read_cells()?;
+                    let through_seq = self.read_u64()?;
+                    read_proofs.push(ReadProof::Predicate {
+                        table,
+                        filters,
+                        through_seq,
+                    });
+                }
+                other => {
+                    return Err(SyncError::Codec(format!(
+                        "unknown read proof tag {other}"
+                    )))
+                }
+            }
+        }
         Ok(CommitUnit {
             tx_id,
             schema_version,
             patches,
+            read_proofs,
         })
     }
 

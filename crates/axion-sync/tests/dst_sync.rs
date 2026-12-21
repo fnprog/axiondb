@@ -6,8 +6,8 @@ use axion_hal::{
 use axion_schema::Value;
 use axion_sync::{
     decode_message, encode_message, Binding, CommitUnit, DurabilityTier, Fate, MergeStrategy,
-    NodeId, QueryShape, QuerySpec, RejectionReason, Replica, RowImage, RowKey, RowPatch,
-    SchemaVersion, SyncAuthority, SyncError, SyncMessage, TxId, TxTime,
+    NodeId, QueryShape, QuerySpec, ReadProof, RejectionReason, Replica, RowImage, RowKey,
+    RowPatch, SchemaVersion, SyncAuthority, SyncError, SyncMessage, TxId, TxTime,
 };
 
 fn lossless_env(seed: u64) -> SimEnv {
@@ -49,6 +49,7 @@ fn direct_commit(node_id: u8, time: u64, patches: Vec<RowPatch>) -> CommitUnit {
         },
         schema_version: schema(),
         patches,
+        read_proofs: Vec::new(),
     }
 }
 
@@ -478,6 +479,17 @@ fn wire_codec_roundtrip_errors_and_deterministic_fuzz() {
             deleted: Some(true),
             base_seq: Some(42),
         }],
+        read_proofs: vec![
+            ReadProof::Row {
+                key: row_key.clone(),
+                observed_seq: Some(7),
+            },
+            ReadProof::Predicate {
+                table: "todos".into(),
+                filters: BTreeMap::from([("done".to_string(), Value::Bool(false))]),
+                through_seq: 42,
+            },
+        ],
     };
     let image = RowImage {
         key: row_key,
@@ -1722,4 +1734,222 @@ fn text_merge_and_set_union_strategies_merge_deterministically() {
         Some(&Value::Text("alpha\nbeta\ngamma".into()))
     );
     assert_eq!(image.cells.get("tags"), Some(&Value::Text("a\nb\nz".into())));
+}
+
+#[test]
+fn serializable_read_proofs_and_base_seq_conflicts_reject_atomically() {
+    let mut env = lossless_env(54);
+    let mut authority = SyncAuthority::open(&mut env, "auth_serial").unwrap();
+    let row1 = key(b"1");
+    let row2 = key(b"2");
+
+    let first = authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(b"1", &[("title", Value::Text("match".into()))])],
+        ))
+        .unwrap();
+    assert_accepted(&first.fate, 1);
+    let second = authority
+        .commit(direct_commit(
+            1,
+            2,
+            vec![make_patch(b"2", &[("title", Value::Text("other".into()))])],
+        ))
+        .unwrap();
+    assert_accepted(&second.fate, 2);
+
+    // Stale row proof (row did not exist at 0) is rejected without consuming seq.
+    let stale_row = authority
+        .commit(
+            direct_commit(
+                2,
+                3,
+                vec![make_patch(b"3", &[("title", Value::Text("x".into()))])],
+            )
+            .with_read_proof(ReadProof::Row {
+                key: row1.clone(),
+                observed_seq: Some(0),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_row.fate,
+        Fate::Rejected {
+            reason: RejectionReason::SerializationConflict
+        }
+    );
+    assert_eq!(authority.seq(), 2);
+
+    // Matching row proof at the current row seq succeeds.
+    let ok_row = authority
+        .commit(
+            direct_commit(
+                2,
+                4,
+                vec![make_patch(b"3", &[("title", Value::Text("x".into()))])],
+            )
+            .with_read_proof(ReadProof::Row {
+                key: row1.clone(),
+                observed_seq: Some(1),
+            }),
+        )
+        .unwrap();
+    assert_accepted(&ok_row.fate, 3);
+
+    // Predicate proof through seq 2 covers title='match' (row1). Changing row1
+    // after seq 2 must reject a later commit relying on that proof.
+    let matching_proof = ReadProof::Predicate {
+        table: "todos".into(),
+        filters: BTreeMap::from([("title".to_string(), Value::Text("match".into()))]),
+        through_seq: 2,
+    };
+    let change = authority
+        .commit(direct_commit(
+            3,
+            5,
+            vec![make_patch(b"1", &[("title", Value::Text("changed".into()))])],
+        ))
+        .unwrap();
+    assert_accepted(&change.fate, 4);
+
+    let predicate_conflict = authority
+        .commit(
+            direct_commit(
+                2,
+                6,
+                vec![make_patch(b"2", &[("title", Value::Text("blocked".into()))])],
+            )
+            .with_read_proof(matching_proof),
+        )
+        .unwrap();
+    assert_eq!(
+        predicate_conflict.fate,
+        Fate::Rejected {
+            reason: RejectionReason::SerializationConflict
+        }
+    );
+    assert_eq!(authority.seq(), 4);
+
+    // A predicate proof whose predicate touched no changed row remains valid.
+    let unrelated = authority
+        .commit(
+            direct_commit(
+                2,
+                7,
+                vec![make_patch(b"2", &[("title", Value::Text("allowed".into()))])],
+            )
+            .with_read_proof(ReadProof::Predicate {
+                table: "todos".into(),
+                filters: BTreeMap::from([("title".to_string(), Value::Text("never".into()))]),
+                through_seq: 2,
+            }),
+        )
+        .unwrap();
+    assert_accepted(&unrelated.fate, 5);
+
+    // Serialization mode also enforces RowPatch::base_seq staleness.
+    let stale_base = authority
+        .commit(
+            direct_commit(
+                2,
+                8,
+                vec![make_patch(b"2", &[("done", Value::Bool(true))]).base(2)],
+            )
+            .with_read_proof(ReadProof::Row {
+                key: row2.clone(),
+                observed_seq: Some(5),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_base.fate,
+        Fate::Rejected {
+            reason: RejectionReason::SerializationConflict
+        }
+    );
+    assert_eq!(authority.seq(), 5);
+}
+
+#[test]
+fn rejected_commits_persist_cascade_and_can_be_retried() {
+    let mut env = lossless_env(55);
+    let row = key(b"1");
+    let mut authority = SyncAuthority::open(&mut env, "auth_retry").unwrap();
+    // Seed seq 1 so a proof observing row absent at seq 0 is stale.
+    authority
+        .commit(direct_commit(
+            1,
+            1,
+            vec![make_patch(b"1", &[("title", Value::Text("base".into()))])],
+        ))
+        .unwrap();
+
+    let mut replica_env = lossless_env(56);
+    let mut replica = Replica::open(&mut replica_env, "rep_retry", node(2)).unwrap();
+    let proof = ReadProof::Row {
+        key: row.clone(),
+        observed_seq: None,
+    };
+    let (tx1, _) = replica
+        .commit_local_with_proofs(
+            &mut replica_env,
+            schema(),
+            vec![make_patch(b"1", &[("title", Value::Text("one".into()))])],
+            vec![proof.clone()],
+        )
+        .unwrap();
+    let (tx2, _) = replica
+        .commit_local_with_proofs(
+            &mut replica_env,
+            schema(),
+            vec![make_patch(b"1", &[("title", Value::Text("two".into()))])],
+            vec![proof],
+        )
+        .unwrap();
+    assert_eq!(replica.pending_count().unwrap(), 2);
+
+    let rejected = authority
+        .commit(authority_commit_unit(&mut replica, 0))
+        .unwrap();
+    assert_eq!(
+        rejected.fate,
+        Fate::Rejected {
+            reason: RejectionReason::SerializationConflict
+        }
+    );
+    replica
+        .apply_message(SyncMessage::Fate {
+            tx_id: tx1,
+            fate: rejected.fate,
+        })
+        .unwrap();
+    // The later proof-carrying local commit cascaded into rejected storage.
+    assert_eq!(replica.pending_count().unwrap(), 0);
+    let rejected_commits = replica.rejected_commits().unwrap();
+    assert_eq!(
+        rejected_commits
+            .iter()
+            .map(|unit| unit.tx_id)
+            .collect::<Vec<_>>(),
+        vec![tx1, tx2]
+    );
+
+    // Rejected retry payloads survive crash/reopen.
+    drop(replica);
+    replica_env.crash();
+    let mut replica = Replica::open(&mut replica_env, "rep_retry", node(2)).unwrap();
+    assert_eq!(replica.rejected_commits().unwrap().len(), 2);
+    assert!(replica.retry_rejected(&tx1).unwrap());
+    assert_eq!(replica.pending_count().unwrap(), 1);
+    assert_eq!(replica.pending_commits().unwrap()[0].tx_id, tx1);
+    assert_eq!(replica.rejected_commits().unwrap().len(), 1);
+    assert!(replica.discard_rejected(&tx2).unwrap());
+    assert!(replica.rejected_commits().unwrap().is_empty());
+    let _ = authority.seq();
+}
+
+fn authority_commit_unit(replica: &mut Replica<SimEnv>, index: usize) -> CommitUnit {
+    replica.pending_commits().unwrap().remove(index)
 }

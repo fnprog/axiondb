@@ -7,8 +7,9 @@ use axion_schema::Value;
 use axion_storage::{RowStore, StorageEngine, WriteBatch};
 
 use crate::model::{
-    validate_patches, CommitUnit, DurabilityTier, Fate, LocalRow, NodeId, RowImage, RowKey,
-    RowPatch, SchemaVersion, SyncError, SyncMessage, TxId, TxTime,
+    validate_patches, CommitUnit, DurabilityTier, Fate, LocalRow, NodeId, ReadProof,
+    RowImage, RowKey, RowPatch, SchemaVersion, SyncError, SyncMessage, TxId,
+    TxTime,
 };
 use crate::query::{QueryKey, QuerySpec};
 use crate::storage_keys::{
@@ -25,6 +26,7 @@ const META_HLC: &[u8] = b"r:meta:hlc";
 const META_THROUGH: &[u8] = b"r:meta:through";
 const META_SETTLED: &[u8] = b"r:meta:settled";
 const PENDING_PREFIX: &[u8] = b"r:pending:";
+const REJECTED_PREFIX: &[u8] = b"r:rejected:";
 const CURRENT_PREFIX: &[u8] = b"r:cur:";
 const DESIRED_PREFIX: &[u8] = b"r:desired:";
 const Q_CURSOR_PREFIX: &[u8] = b"r:qcursor:";
@@ -108,6 +110,17 @@ impl<E: Environment> Replica<E> {
         schema_version: SchemaVersion,
         patches: Vec<RowPatch>,
     ) -> Result<(TxId, DurabilityTier), SyncError> {
+        self.commit_local_with_proofs(env, schema_version, patches, Vec::new())
+    }
+
+    /// Local commit variant carrying serializable read-set proofs.
+    pub fn commit_local_with_proofs(
+        &mut self,
+        env: &mut E,
+        schema_version: SchemaVersion,
+        patches: Vec<RowPatch>,
+        read_proofs: Vec<ReadProof>,
+    ) -> Result<(TxId, DurabilityTier), SyncError> {
         validate_patches(&patches)?;
         let time = TxTime::next_after(self.last_time, env.now().as_ticks());
         let tx_id = TxId {
@@ -118,7 +131,9 @@ impl<E: Environment> Replica<E> {
             tx_id,
             schema_version,
             patches,
+            read_proofs,
         };
+        crate::model::validate_commit(&unit)?;
         let key = prefixed_tx_key(PENDING_PREFIX, &tx_id);
         let mut batch = WriteBatch::new();
         batch.put(key, encode_stored_commit(&unit));
@@ -138,6 +153,44 @@ impl<E: Environment> Replica<E> {
         }
         commits.sort_by_key(|unit| unit.tx_id);
         Ok(commits)
+    }
+
+    /// Durable storage of rejected local commits (including cascaded dependents).
+    pub fn rejected_commits(&self) -> Result<Vec<CommitUnit>, SyncError> {
+        let (start, end) = prefix_bounds(REJECTED_PREFIX);
+        let mut commits = Vec::new();
+        for (_key, value) in self.store.scan(&start, &end)? {
+            commits.push(decode_stored_commit(&value)?);
+        }
+        commits.sort_by_key(|unit| unit.tx_id);
+        Ok(commits)
+    }
+
+    /// Moves a rejected commit back to the pending queue for explicit retry.
+    pub fn retry_rejected(&mut self, tx_id: &TxId) -> Result<bool, SyncError> {
+        let rejected_key = prefixed_tx_key(REJECTED_PREFIX, tx_id);
+        let Some(bytes) = self.store.get(&rejected_key)? else {
+            return Ok(false);
+        };
+        let mut batch = WriteBatch::new();
+        batch.delete(rejected_key);
+        batch.put(prefixed_tx_key(PENDING_PREFIX, tx_id), bytes);
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        Ok(true)
+    }
+
+    /// Removes one rejected commit from durable retry storage.
+    pub fn discard_rejected(&mut self, tx_id: &TxId) -> Result<bool, SyncError> {
+        let rejected_key = prefixed_tx_key(REJECTED_PREFIX, tx_id);
+        if self.store.get(&rejected_key)?.is_none() {
+            return Ok(false);
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(rejected_key);
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        Ok(true)
     }
 
     pub fn outbound_commits(&self) -> Result<Vec<SyncMessage>, SyncError> {
@@ -392,10 +445,45 @@ impl<E: Environment> Replica<E> {
                 }
                 SyncMessage::Fate { tx_id, fate } => match fate {
                     Fate::Pending => {}
-                    Fate::Accepted { .. } | Fate::Rejected { .. } => {
+                    Fate::Accepted { .. } => {
                         let pending_key = prefixed_tx_key(PENDING_PREFIX, tx_id);
                         if self.effective_has(&planned, &pending_key)? {
                             planned.insert(pending_key, None);
+                        }
+                    }
+                    Fate::Rejected { .. } => {
+                        let pending_key = prefixed_tx_key(PENDING_PREFIX, tx_id);
+                        if let Some(bytes) = self.effective_value(&planned, &pending_key)? {
+                            let rejected_unit = decode_stored_commit(&bytes)?;
+                            planned.insert(pending_key, None);
+                            planned.insert(
+                                prefixed_tx_key(REJECTED_PREFIX, tx_id),
+                                Some(bytes),
+                            );
+                            // Serializable local commits form a dependent chain:
+                            // when a proof-carrying commit is rejected, later local
+                            // commits from the same node cascade to rejected storage.
+                            if !rejected_unit.read_proofs.is_empty() {
+                                for dependent in self.pending_commits()? {
+                                    if dependent.tx_id.node != tx_id.node
+                                        || dependent.tx_id.time <= tx_id.time
+                                    {
+                                        continue;
+                                    }
+                                    let dep_key =
+                                        prefixed_tx_key(PENDING_PREFIX, &dependent.tx_id);
+                                    if self.effective_has(&planned, &dep_key)? {
+                                        planned.insert(dep_key, None);
+                                        planned.insert(
+                                            prefixed_tx_key(
+                                                REJECTED_PREFIX,
+                                                &dependent.tx_id,
+                                            ),
+                                            Some(encode_stored_commit(&dependent)),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -578,6 +666,17 @@ impl<E: Environment> Replica<E> {
             return Ok(op.is_some());
         }
         Ok(self.store.get(key)?.is_some())
+    }
+
+    fn effective_value(
+        &self,
+        planned: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        if let Some(op) = planned.get(key) {
+            return Ok(op.clone());
+        }
+        Ok(self.store.get(key)?)
     }
 
     fn effective_query_cursor(

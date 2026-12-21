@@ -151,12 +151,43 @@ impl RowPatch {
     }
 }
 
+/// Proof that a row (or predicate result set) was read at a given authority
+/// sequence and must not have changed for the commit to serialize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadProof {
+    /// Observed row version at read time (`None` means the row was absent).
+    Row {
+        key: RowKey,
+        observed_seq: Option<u64>,
+    },
+    /// Observed equality-filtered table query at `through_seq`.
+    Predicate {
+        table: String,
+        filters: BTreeMap<String, Value>,
+        through_seq: u64,
+    },
+}
+
 /// One idempotent atomic upstream commit unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitUnit {
     pub tx_id: TxId,
     pub schema_version: SchemaVersion,
     pub patches: Vec<RowPatch>,
+    /// Optional read-set proofs enabling serializable conflict rejection.
+    pub read_proofs: Vec<ReadProof>,
+}
+
+impl CommitUnit {
+    pub fn with_read_proof(mut self, proof: ReadProof) -> Self {
+        self.read_proofs.push(proof);
+        self
+    }
+
+    pub fn with_read_proofs(mut self, proofs: Vec<ReadProof>) -> Self {
+        self.read_proofs = proofs;
+        self
+    }
 }
 
 /// Authority post-image of one row, including its independent deletion flag.
@@ -331,7 +362,26 @@ pub(crate) fn validate_patches(patches: &[RowPatch]) -> Result<(), SyncError> {
 }
 
 pub fn validate_commit(unit: &CommitUnit) -> Result<(), SyncError> {
-    validate_patches(&unit.patches)
+    validate_patches(&unit.patches)?;
+    for proof in &unit.read_proofs {
+        match proof {
+            ReadProof::Row { key, .. } => {
+                if key.table.is_empty() {
+                    return Err(SyncError::InvalidCommit(
+                        "row read proof table must not be empty".to_string(),
+                    ));
+                }
+            }
+            ReadProof::Predicate { table, .. } => {
+                if table.is_empty() {
+                    return Err(SyncError::InvalidCommit(
+                        "predicate read proof table must not be empty".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Column merge behavior. Default is authority-order column LWW. Counter
