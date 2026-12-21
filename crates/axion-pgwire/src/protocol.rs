@@ -8,8 +8,9 @@ use axion_hal::{Environment, IoError};
 use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine};
 
 use crate::auth::{
-    generate_scram_nonce, scram_client_final, scram_client_first, scram_server_start,
-    scram_verify_server_final, PgAuthConfig, PgServerConfig, SCRAM_SHA_256,
+    check_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
+    scram_server_start, scram_verify_server_final, PgAuthConfig, PgRole, PgServerConfig,
+    SCRAM_SHA_256,
 };
 
 const SSL_REQUEST_CODE: i32 = 80_877_103;
@@ -533,13 +534,15 @@ where
     let params = parse_startup_params(&params_bytes)?;
     let user = params.get("user").cloned().unwrap_or_default();
 
-    if let Some(auth) = &config.auth {
+    let role = if let Some(auth) = &config.auth {
         if !authenticate_scram(&mut stream, auth, &user)? {
             return Ok(());
         }
+        auth.role_for(&user).unwrap_or(PgRole::ReadOnly)
     } else {
         send_auth_ok(&mut stream)?;
-    }
+        PgRole::Admin
+    };
     send_param_status(&mut stream, "server_version", "16.0 (AxionDB)")?;
     send_param_status(&mut stream, "client_encoding", "UTF8")?;
     send_param_status(&mut stream, "standard_conforming_strings", "on")?;
@@ -564,6 +567,13 @@ where
                         continue;
                     }
                 };
+
+                if let Err(message) = check_sql_permission(role, &sql) {
+                    send_error_response(&mut stream, "42501", &message)?;
+                    send_ready_for_query(&mut stream, b'I')?;
+                    stream.flush()?;
+                    continue;
+                }
 
                 match execute_sql(&sql) {
                     Ok(results) => {

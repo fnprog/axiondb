@@ -6,7 +6,8 @@ use std::thread;
 
 use axion_hal::OsEnv;
 use axion_pgwire::{
-    load_client_tls_config, load_tls_config, PgAuthConfig, PgClient, PgServer, PgServerConfig,
+    load_client_tls_config, load_tls_config, PgAuthConfig, PgClient, PgRole, PgServer,
+    PgServerConfig,
 };
 use axion_schema::TableEngine;
 
@@ -77,6 +78,97 @@ fn test_pgwire_scram_auth_tcp() {
     client.close().unwrap();
     accept.join().unwrap();
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_pgwire_rbac_roles_tcp() {
+    let dir = temp_dir("rbac");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "rbac_db").unwrap()));
+    let auth = PgAuthConfig::new()
+        .with_user_role("admin", "pw", PgRole::Admin)
+        .with_user_role("writer", "pw", PgRole::ReadWrite)
+        .with_user_role("reader", "pw", PgRole::ReadOnly);
+    let config = PgServerConfig {
+        auth: Some(auth),
+        tls: None,
+        require_tls: false,
+    };
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || {
+        for _ in 0..3 {
+            srv.accept_one().unwrap();
+        }
+    });
+
+    // Admin creates schema and seeds a row.
+    let mut admin = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    assert!(admin
+        .query("CREATE TABLE rbac (id INT PRIMARY KEY, v TEXT NOT NULL);")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(admin
+        .query("INSERT INTO rbac VALUES (1, 'seed');")
+        .unwrap()
+        .error
+        .is_none());
+    admin.close().unwrap();
+
+    // Read/write user can SELECT and DML, but DDL is denied with SQLSTATE 42501.
+    let mut writer = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "writer",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    assert!(writer
+        .query("INSERT INTO rbac VALUES (2, 'writer');")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(writer.query("SELECT v FROM rbac WHERE id = 2;").unwrap().error.is_none());
+    let denied = writer.query("CREATE TABLE blocked (id INT PRIMARY KEY);").unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    writer.close().unwrap();
+
+    // Read-only user can SELECT, but writes and mixed multi-statement queries are denied.
+    let mut reader = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "reader",
+        "axiondb",
+        Some("pw"),
+        false,
+    )
+    .unwrap();
+    let rows = reader.query("SELECT v FROM rbac WHERE id = 1;").unwrap();
+    assert!(rows.error.is_none());
+    assert_eq!(rows.rows, vec![vec![Some("seed".to_string())]]);
+    let denied = reader
+        .query("INSERT INTO rbac VALUES (3, 'reader');")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    let denied = reader
+        .query("SELECT 1; DELETE FROM rbac WHERE id = 1;")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    // Session remains usable after denial.
+    assert!(reader.query("SELECT v FROM rbac WHERE id = 2;").unwrap().error.is_none());
+    reader.close().unwrap();
+
+    accept.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

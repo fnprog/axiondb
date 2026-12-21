@@ -641,6 +641,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_rbac_statement_classifier_and_denials() {
+        assert!(check_sql_permission(PgRole::ReadOnly, "SELECT 1;").is_ok());
+        assert!(check_sql_permission(PgRole::ReadOnly, "/* note ; */ SELECT ';' AS s;").is_ok());
+        assert!(check_sql_permission(PgRole::ReadOnly, "INSERT INTO t VALUES (1);").is_err());
+        assert!(check_sql_permission(
+            PgRole::ReadOnly,
+            "SELECT 1; -- sneaky\n DELETE FROM t;"
+        )
+        .is_err());
+        assert!(check_sql_permission(
+            PgRole::ReadWrite,
+            "INSERT INTO t VALUES (1); UPDATE t SET v = 2; DELETE FROM t;"
+        )
+        .is_ok());
+        assert!(check_sql_permission(PgRole::ReadWrite, "CREATE TABLE t (id INT PRIMARY KEY);").is_err());
+        assert!(check_sql_permission(PgRole::Admin, "CREATE TABLE t (id INT PRIMARY KEY);").is_ok());
+        assert!(check_sql_permission(PgRole::ReadOnly, "SELECT 'unterminated").is_err());
+        assert!(check_sql_permission(PgRole::ReadOnly, "/* unterminated").is_err());
+    }
+
+    #[test]
     fn test_scram_sha256_roundtrip_and_rejection() {
         let (client_first, client_first_bare) =
             scram_client_first("alice", "fixed-client-nonce").unwrap();
