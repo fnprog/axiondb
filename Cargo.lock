@@ -471,6 +471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-sync-sharded"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+ "axion-sync",
+]
+
+[[package]]
 name = "axion-wal"
 version = "0.1.0"
 dependencies = [

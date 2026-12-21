@@ -21,6 +21,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sync-server` | Std-only HTTP sync authority adapter for local-first examples: `POST /sync` length-prefixed `SyncMessage` batches, `/sync/chunked` streaming pokes, `/ws` WebSocket transport, `/sync/sse` event streaming, `/health`, and static file serving with configurable data dir. |
 | `axion-sync-ffi` | Std-only C ABI / WASM-compatible bindings over `axion-sync` wire codec and in-memory authority handle; optional `napi` feature exports a Node-API addon surface. |
 | `axion-sync-e2ee` | Field-level end-to-end encryption helpers for `axion-sync` cells using `axion-crypto` XChaCha20-Poly1305 authenticated envelopes. |
+| `axion-sync-sharded` | Deterministic table-sharded multi-authority routing wrapper around `axion-sync` with fan-in reads and metadata fan-out. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |

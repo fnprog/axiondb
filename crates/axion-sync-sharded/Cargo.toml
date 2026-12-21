@@ -1,0 +1,10 @@
+[package]
+name = "axion-sync-sharded"
+version = "0.1.0"
+edition = "2021"
+description = "Table-sharded multi-authority routing for axion-sync"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-sync = { path = "../axion-sync" }

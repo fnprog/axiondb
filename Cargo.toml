@@ -10,6 +10,7 @@ members = [
     "crates/axion-sync-server",
     "crates/axion-sync-ffi",
     "crates/axion-sync-e2ee",
+    "crates/axion-sync-sharded",
     "crates/axion-sharding",
     "crates/axion-crypto",
     "crates/axion-metrics",
