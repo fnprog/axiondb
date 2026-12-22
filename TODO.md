@@ -110,3 +110,10 @@
 - [x] Client-side encrypted range/order/aggregate E2EE evaluation (`evaluate_local_query`) after metadata-filtered shipping
 - [x] Server-side homomorphic encrypted Sum aggregates via Paillier (`PaillierKeypair` / `homomorphic_sum_encrypted`)
 - [ ] (deferred) Order-preserving encrypted querying (intentionally not added: leaks ordering; range/order stays client-side) and arbitrary client mutator replay (explicit design non-goal)
+
+## Phase 6 — Optional Search & Reference-Driven Extensions
+See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meilisearch, LanceDB, QuestDB, XTDB, CockroachDB, turbopuffer, etc.).
+- [x] Optional deterministic search module (`axion-search`): tokenizer + BM25 inverted index, exact and centroid/IVF vector search with binary residual prefilter + rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots
+- [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
+- [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
+- [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

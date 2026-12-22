@@ -6,7 +6,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 
 - **Deterministic Simulation Testing (DST) first**: All disk, network, clock, and scheduling interactions flow through `axion-hal`. Kernel logic can be fuzzed across hundreds of thousands of simulated crashes, torn writes, I/O errors, and bit-flips with 100% seed reproducibility.
 - **Zero-dependency core kernel**: Pure Rust `std` across all core kernel crates—no external async runtimes or hidden non-determinism inside the core state machine. Security dependencies (`ring`, `rustls`, `base64`, `subtle`, `rustls-pemfile`) are confined to the edge `axion-pgwire` crate, optional Arrow/DataFusion dependencies are confined to the off-by-default `axion-arrow` features, and `chacha20poly1305` is confined to the edge `axion-crypto` crate.
-- **Minimal modular boundaries**: Core OLTP storage traits (`StorageEngine`) stay clean and decoupled from optional analytical/columnar extensions (`ColumnarExport`).
+- **Minimal modular boundaries**: Core OLTP storage traits (`StorageEngine`) stay clean and decoupled from optional analytical/columnar extensions (`ColumnarExport`) and the optional search module (`axion-search`).
 
 ## Workspace Crates
 
@@ -27,6 +27,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
+| `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, and checksummed HAL snapshots. |
 | `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels and deterministic sorted JSON rendering. |

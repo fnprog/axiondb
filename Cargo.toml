@@ -16,6 +16,7 @@ members = [
     "crates/axion-crypto",
     "crates/axion-metrics",
     "crates/axion-schema",
+    "crates/axion-search",
     "crates/axion-pgwire",
     "crates/axion-columnar",
     "crates/axion-arrow",

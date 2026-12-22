@@ -1,0 +1,9 @@
+[package]
+name = "axion-search"
+version = "0.1.0"
+edition = "2021"
+description = "Optional deterministic full-text, vector, and hybrid search index for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }

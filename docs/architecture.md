@@ -125,6 +125,12 @@ Columnar / analytical integrations live behind the separate, optional `ColumnarE
 - **Schema Codegen (`axion-codegen`)**:
   - `parse_schema` parses declarative `.axion` models (`@pk`, `@unique`, `@index`, nullable `?` types) and validates constraints.
   - `generate_rust` (and `axion compile <schema.axion>`) emits typed Rust structs (`to_values`, `from_values`) and a `GeneratedDb<E>` wrapper over `TableEngine<E>` with typed `insert_*`, `get_*`, `list_*`, `delete_*`, and `find_*_by_*` methods.
+- **Optional Search Module (`axion-search`)**:
+  - Deterministic `std`-only document search module over `BTreeMap` documents (`id`, optional text/vector, typed attributes using `axion_schema::Value`). Indexes rebuild lazily after `upsert`/`delete`.
+  - Full-text: Unicode-aware lowercase alphanumeric tokenizer, inverted term→doc postings, BM25 scoring (`k1`/`b`, length normalization, IDF) with deterministic score/id ordering and filter pushdown.
+  - Vector: cosine/dot/L2 similarity; exact flat scan and optional deterministic k-means IVF (`clusters: Some(0)` = auto `ceil(sqrt(n))`) with residual sign-bit binary prefilter (Hamming agreement) and exact rerank; probing all clusters matches exact results. Mixed dimensions and non-finite vectors are rejected.
+  - Metadata `Filter` (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`/`In`/`And`/`Or`/`Not`) applies before vector/text retrieval; hybrid queries fuse vector+BM25 via RRF or weighted normalized scores.
+  - Checksummed `AXSR` v1 snapshots (`encode_snapshot`/`decode_snapshot`) with CRC32C and atomic HAL persistence (`save`/`load` via `Environment`).
 
 ## 8. Client-Local-First & Sync (`axion-sync`)
 
