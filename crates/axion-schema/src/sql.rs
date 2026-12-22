@@ -270,6 +270,12 @@ enum Predicate {
     Cmp { col: String, op: CmpOp, val: Value },
     CmpColumn { left: String, op: CmpOp, right: String },
     IsNull { col: String, negated: bool },
+    Like {
+        col: String,
+        pattern: String,
+        case_insensitive: bool,
+        negated: bool,
+    },
     InSubquery {
         col: String,
         negated: bool,
@@ -1059,6 +1065,27 @@ impl<'a> Parser<'a> {
         Ok(Box::new(stmt))
     }
 
+    fn try_parse_like(&mut self) -> Option<(bool, bool)> {
+        if self.eat_ident("like") {
+            return Some((false, false));
+        }
+        if self.eat_ident("ilike") {
+            return Some((true, false));
+        }
+        if matches!(self.peek(), Some(Token::Ident(s)) if s == "not") {
+            let save = self.pos;
+            self.pos += 1;
+            if self.eat_ident("like") {
+                return Some((false, true));
+            }
+            if self.eat_ident("ilike") {
+                return Some((true, true));
+            }
+            self.pos = save;
+        }
+        None
+    }
+
     fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
         let mut preds = Vec::new();
         loop {
@@ -1081,6 +1108,21 @@ impl<'a> Parser<'a> {
                     let negated = self.eat_ident("not");
                     self.expect_kw("null")?;
                     preds.push(Predicate::IsNull { col, negated });
+                } else if let Some((case_insensitive, negated)) = self.try_parse_like() {
+                    let pattern = match self.next() {
+                        Some(Token::Str(s)) => s.clone(),
+                        other => {
+                            return Err(SchemaError::ParseError(format!(
+                                "expected string pattern after LIKE, got {other:?}"
+                            )))
+                        }
+                    };
+                    preds.push(Predicate::Like {
+                        col,
+                        pattern,
+                        case_insensitive,
+                        negated,
+                    });
                 } else {
                     let in_negated = if self.eat_ident("in") {
                         Some(false)
@@ -1158,6 +1200,11 @@ struct BoundPred {
 enum BoundPredKind {
     Cmp(CmpOp, Value),
     IsNull(bool),
+    Like {
+        pattern: String,
+        case_insensitive: bool,
+        negated: bool,
+    },
 }
 
 fn bind_predicates(
@@ -1186,6 +1233,29 @@ fn bind_predicates(
                     kind: BoundPredKind::IsNull(*negated),
                 });
             }
+            Predicate::Like {
+                col,
+                pattern,
+                case_insensitive,
+                negated,
+            } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                if schema.columns[col_idx].col_type != ColumnType::Text {
+                    return Err(SchemaError::ParseError(format!(
+                        "LIKE requires a TEXT column, got '{col}'"
+                    )));
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Like {
+                        pattern: pattern.clone(),
+                        case_insensitive: *case_insensitive,
+                        negated: *negated,
+                    },
+                });
+            }
             Predicate::CmpColumn { .. }
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
@@ -1201,7 +1271,7 @@ fn bind_predicates(
 
 fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
     match pred {
-        Predicate::Cmp { col, .. } | Predicate::IsNull { col, .. } => {
+        Predicate::Cmp { col, .. } | Predicate::IsNull { col, .. } | Predicate::Like { col, .. } => {
             resolve_joined_column(columns, col).is_ok()
         }
         _ => false,
@@ -1235,6 +1305,82 @@ fn predicate_has_subquery(pred: &Predicate) -> bool {
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. }
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LikeToken {
+    AnySeq,
+    AnyChar,
+    Literal(char),
+}
+
+fn parse_like_pattern(pattern: &str) -> Vec<LikeToken> {
+    let mut chars = pattern.chars();
+    let mut tokens = Vec::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    tokens.push(LikeToken::Literal(next));
+                } else {
+                    tokens.push(LikeToken::Literal('\\'));
+                }
+            }
+            '%' => tokens.push(LikeToken::AnySeq),
+            '_' => tokens.push(LikeToken::AnyChar),
+            other => tokens.push(LikeToken::Literal(other)),
+        }
+    }
+    tokens
+}
+
+fn like_chars_eq(a: char, b: char, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    a.to_lowercase().eq(b.to_lowercase())
+}
+
+pub(crate) fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let tokens = parse_like_pattern(pattern);
+    let chars: Vec<char> = text.chars().collect();
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    while ti < chars.len() {
+        if pi < tokens.len() {
+            match tokens[pi] {
+                LikeToken::AnySeq => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::AnyChar => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::Literal(expected) if like_chars_eq(chars[ti], expected, case_insensitive) => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some((star_pi, star_ti)) = star {
+            let next_ti = star_ti + 1;
+            star = Some((star_pi, next_ti));
+            ti = next_ti;
+            pi = star_pi + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < tokens.len() && matches!(tokens[pi], LikeToken::AnySeq) {
+        pi += 1;
+    }
+    pi == tokens.len()
 }
 
 fn op_matches(op: &CmpOp, ord: Ordering) -> bool {
@@ -1310,6 +1456,19 @@ fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
                     return false;
                 }
             }
+            BoundPredKind::Like {
+                pattern,
+                case_insensitive,
+                negated,
+            } => {
+                let Value::Text(text) = cell else {
+                    return false;
+                };
+                let ok = like_match(text, pattern, *case_insensitive);
+                if *negated == ok {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -1368,6 +1527,27 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::IsNull(*negated),
             }),
+            Predicate::Like {
+                col,
+                pattern,
+                case_insensitive,
+                negated,
+            } => {
+                let col_idx = resolve_joined_column(columns, col)?;
+                if columns[col_idx].col_type != ColumnType::Text {
+                    return Err(SchemaError::ParseError(format!(
+                        "LIKE requires a TEXT column, got '{col}'"
+                    )));
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Like {
+                        pattern: pattern.clone(),
+                        case_insensitive: *case_insensitive,
+                        negated: *negated,
+                    },
+                });
+            }
             Predicate::Cmp { col, op, val } => out.push(BoundPred {
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::Cmp(op.clone(), val.clone()),
@@ -1483,7 +1663,9 @@ impl<E: Environment> TableEngine<E> {
                         entry.lower = Some((val.clone(), true));
                     }
                 }
-                BoundPredKind::Cmp(CmpOp::Neq, _) | BoundPredKind::IsNull(_) => {}
+                BoundPredKind::Cmp(CmpOp::Neq, _)
+                | BoundPredKind::IsNull(_)
+                | BoundPredKind::Like { .. } => {}
             }
         }
 
@@ -1686,6 +1868,26 @@ impl<E: Environment> TableEngine<E> {
                     let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
                     let is_null = cell.is_null();
                     if *negated == is_null {
+                        return Ok(false);
+                    }
+                }
+                Predicate::Like {
+                    col,
+                    pattern,
+                    case_insensitive,
+                    negated,
+                } => {
+                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                    if col_type != ColumnType::Text {
+                        return Err(SchemaError::ParseError(format!(
+                            "LIKE requires a TEXT column, got '{col}'"
+                        )));
+                    }
+                    let Value::Text(text) = cell else {
+                        return Ok(false);
+                    };
+                    let ok = like_match(&text, pattern, *case_insensitive);
+                    if *negated == ok {
                         return Ok(false);
                     }
                 }
