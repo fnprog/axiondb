@@ -8,7 +8,7 @@ use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
 use crate::types::{
-    cmp_value, parse_date, parse_timestamp, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction,
+    cmp_value, format_date, format_timestamp, parse_date, parse_timestamp, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction,
     ForeignKeyDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
 };
 
@@ -3742,6 +3742,8 @@ fn render_trigger_literal(value: &Value) -> Result<String, SchemaError> {
             out.push('\'');
             out
         }
+        Value::Date(days) => format!("DATE '{}'", format_date(*days)),
+        Value::Timestamp(us) => format!("TIMESTAMP '{}'", format_timestamp(*us)),
         Value::Blob(_) => {
             return Err(SchemaError::ParseError(
                 "BLOB values are not supported in trigger placeholders".to_string(),
