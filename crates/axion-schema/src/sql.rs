@@ -1556,7 +1556,19 @@ impl<'a> Parser<'a> {
         if self.eat_ident("group") {
             self.expect_kw("by")?;
             loop {
-                group_by.push(self.expect_ident()?);
+                let col = match self.peek().cloned() {
+                    Some(Token::Int(n)) if n >= 1 => {
+                        self.pos += 1;
+                        format!("#{n}")
+                    }
+                    Some(Token::Int(n)) => {
+                        return Err(SchemaError::ParseError(format!(
+                            "GROUP BY position must be >= 1, got {n}"
+                        )))
+                    }
+                    _ => self.expect_ident()?,
+                };
+                group_by.push(col);
                 if self.eat(&Token::Comma) {
                     continue;
                 }
@@ -4649,6 +4661,7 @@ impl<E: Environment> TableEngine<E> {
         offset: Option<usize>,
         joined: bool,
     ) -> Result<QueryResult, SchemaError> {
+        let projection_is_all = matches!(projection, Projection::All);
         let items = match projection {
             Projection::Items(items) => items,
             Projection::Columns(names) => names
@@ -4669,7 +4682,45 @@ impl<E: Environment> TableEngine<E> {
 
         let mut group_indices = Vec::with_capacity(group_by.len());
         for col in group_by {
-            let idx = resolve_joined_column(columns, col)?;
+            let idx = if let Some(ordinal) = order_by_ordinal(col) {
+                if projection_is_all {
+                    if ordinal > columns.len() {
+                        return Err(SchemaError::ParseError(format!(
+                            "GROUP BY position {ordinal} is out of range"
+                        )));
+                    }
+                    ordinal - 1
+                } else {
+                    let Some(SelectItem::Column { name, .. }) = items.get(ordinal - 1) else {
+                        if ordinal > items.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "GROUP BY position {ordinal} is out of range"
+                            )));
+                        }
+                        return Err(SchemaError::ParseError(format!(
+                            "GROUP BY position {ordinal} must refer to a selected column"
+                        )));
+                    };
+                    resolve_joined_column(columns, name)?
+                }
+            } else if let Ok(idx) = resolve_joined_column(columns, col) {
+                idx
+            } else {
+                let alias_match = items.iter().find_map(|item| match item {
+                    SelectItem::Column { name, alias } => {
+                        if alias.as_deref() == Some(col.as_str()) || name == col {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+                let Some(name) = alias_match else {
+                    return Err(SchemaError::ColumnNotFound(col.clone()));
+                };
+                resolve_joined_column(columns, &name)?
+            };
             group_indices.push(idx);
         }
 
