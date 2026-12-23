@@ -8,8 +8,8 @@ use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
 use crate::types::{
-    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, RowFilter,
-    SchemaError, TableSchema, Value,
+    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef,
+    RowFilter, SchemaError, TableSchema, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,7 @@ enum Token {
     Str(String),
     Int(i64),
     Float(f64),
+    Param(usize),
     Comma,
     Semicolon,
     LParen,
@@ -189,6 +190,22 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
                 tokens.push(tok);
                 i = next_i;
             }
+            b'$' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(SchemaError::ParseError(
+                        "expected parameter number after '$'".to_string(),
+                    ));
+                }
+                let n = sql[start..i].parse::<usize>().map_err(|_| {
+                    SchemaError::ParseError("invalid parameter number".to_string())
+                })?;
+                tokens.push(Token::Param(n));
+            }
             _ if is_ident_start(b) => {
                 let start = i;
                 i += 1;
@@ -211,23 +228,6 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
 
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_scalar_function_name(name: &str) -> bool {
-    matches!(
-        name,
-        "lower"
-            | "upper"
-            | "length"
-            | "abs"
-            | "round"
-            | "coalesce"
-            | "concat"
-            | "substr"
-            | "trim"
-            | "ltrim"
-            | "rtrim"
-    )
 }
 
 fn is_window_function_name(name: &str) -> bool {
@@ -402,7 +402,7 @@ impl WindowFunc {
 
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ScalarFunc {
     Lower,
     Upper,
@@ -415,22 +415,24 @@ enum ScalarFunc {
     Trim,
     Ltrim,
     Rtrim,
+    User(String),
 }
 
 impl ScalarFunc {
-    fn name(self) -> &'static str {
+    fn name(&self) -> String {
         match self {
-            ScalarFunc::Lower => "lower",
-            ScalarFunc::Upper => "upper",
-            ScalarFunc::Length => "length",
-            ScalarFunc::Abs => "abs",
-            ScalarFunc::Round => "round",
-            ScalarFunc::Coalesce => "coalesce",
-            ScalarFunc::Concat => "concat",
-            ScalarFunc::Substr => "substr",
-            ScalarFunc::Trim => "trim",
-            ScalarFunc::Ltrim => "ltrim",
-            ScalarFunc::Rtrim => "rtrim",
+            ScalarFunc::Lower => "lower".to_string(),
+            ScalarFunc::Upper => "upper".to_string(),
+            ScalarFunc::Length => "length".to_string(),
+            ScalarFunc::Abs => "abs".to_string(),
+            ScalarFunc::Round => "round".to_string(),
+            ScalarFunc::Coalesce => "coalesce".to_string(),
+            ScalarFunc::Concat => "concat".to_string(),
+            ScalarFunc::Substr => "substr".to_string(),
+            ScalarFunc::Trim => "trim".to_string(),
+            ScalarFunc::Ltrim => "ltrim".to_string(),
+            ScalarFunc::Rtrim => "rtrim".to_string(),
+            ScalarFunc::User(name) => name.clone(),
         }
     }
 }
@@ -439,6 +441,7 @@ impl ScalarFunc {
 enum ScalarArg {
     Column(String),
     Literal(Value),
+    Param(usize),
     Scalar {
         func: ScalarFunc,
         args: Vec<ScalarArg>,
@@ -563,6 +566,7 @@ enum Stmt {
     Explain(Box<Stmt>),
     ShowTables,
     ShowViews,
+    ShowFunctions,
     ShowIndexes {
         table: Option<String>,
     },
@@ -597,6 +601,18 @@ enum Stmt {
         if_not_exists: bool,
     },
     DropView {
+        name: String,
+        if_exists: bool,
+    },
+    CreateFunction {
+        name: String,
+        params: Vec<(String, ColumnType)>,
+        return_type: ColumnType,
+        body: String,
+        replace: bool,
+        if_not_exists: bool,
+    },
+    DropFunction {
         name: String,
         if_exists: bool,
     },
@@ -653,6 +669,10 @@ fn render_sql_tokens(tokens: &[Token]) -> String {
             Token::Float(v) => {
                 let rendered = format!("{v:?}");
                 out.push_str(&rendered);
+            }
+            Token::Param(n) => {
+                out.push('$');
+                out.push_str(&n.to_string());
             }
             Token::Comma => out.push(','),
             Token::Semicolon => out.push(';'),
@@ -777,6 +797,8 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::ShowTables)
                 } else if self.eat_ident("views") {
                     Ok(Stmt::ShowViews)
+                } else if self.eat_ident("functions") || self.eat_ident("function") {
+                    Ok(Stmt::ShowFunctions)
                 } else if self.eat_ident("indexes") || self.eat_ident("index") {
                     let table = if self.eat_ident("from") || self.eat_ident("on") {
                         Some(self.expect_ident()?)
@@ -786,7 +808,7 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::ShowIndexes { table })
                 } else {
                     Err(SchemaError::ParseError(
-                        "expected TABLES, VIEWS, or INDEXES after SHOW".to_string(),
+                        "expected TABLES, VIEWS, FUNCTIONS, or INDEXES after SHOW".to_string(),
                     ))
                 }
             }
@@ -851,9 +873,51 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             });
         }
+        if self.eat_ident("function") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect(&Token::LParen)?;
+            let mut params = Vec::new();
+            if self.peek() != Some(&Token::RParen) {
+                loop {
+                    let param_name = self.expect_ident()?;
+                    let param_type = self.parse_type_name()?;
+                    if params.iter().any(|(n, _)| n == &param_name) {
+                        return Err(SchemaError::ParseError(format!(
+                            "duplicate parameter \"{param_name}\" on function \"{name}\""
+                        )));
+                    }
+                    params.push((param_name, param_type));
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            self.expect_kw("returns")?;
+            let return_type = self.parse_type_name()?;
+            self.expect_kw("as")?;
+            let body = match self.next() {
+                Some(Token::Str(body)) => body.clone(),
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected single-quoted function body after AS, got {other:?}"
+                    )))
+                }
+            };
+            return Ok(Stmt::CreateFunction {
+                name,
+                params,
+                return_type,
+                body,
+                replace,
+                if_not_exists,
+            });
+        }
         if replace {
             return Err(SchemaError::ParseError(
-                "expected VIEW after CREATE OR REPLACE".to_string(),
+                "expected VIEW or FUNCTION after CREATE OR REPLACE".to_string(),
             ));
         }
         if self.eat_ident("table") {
@@ -1044,32 +1108,35 @@ impl<'a> Parser<'a> {
         self.parse_check_clause_named(table, ordinal, None)
     }
 
-    fn parse_column_def(&mut self) -> Result<ColumnDef, SchemaError> {
-        let name = self.expect_ident()?;
+    fn parse_type_name(&mut self) -> Result<ColumnType, SchemaError> {
         let type_kw = self.expect_ident()?;
-        let col_type = match type_kw.as_str() {
-            "int" | "integer" | "bigint" | "smallint" | "int8" | "int4" => ColumnType::Int,
-            "float" | "double" | "real" | "float8" => ColumnType::Float,
-            "bool" | "boolean" => ColumnType::Bool,
+        match type_kw.as_str() {
+            "int" | "integer" | "bigint" | "smallint" | "int8" | "int4" => Ok(ColumnType::Int),
+            "float" | "double" | "real" | "float8" => Ok(ColumnType::Float),
+            "bool" | "boolean" => Ok(ColumnType::Bool),
             "text" | "varchar" | "char" => {
                 if self.eat(&Token::LParen) {
                     let _ = self.next();
                     self.expect(&Token::RParen)?;
                 }
-                ColumnType::Text
+                Ok(ColumnType::Text)
             }
-            "blob" | "bytea" => ColumnType::Blob,
-            other => {
-                return Err(SchemaError::ParseError(format!(
-                    "unsupported column type '{other}'"
-                )))
-            }
-        };
+            "blob" | "bytea" => Ok(ColumnType::Blob),
+            other => Err(SchemaError::ParseError(format!(
+                "unsupported column type '{other}'"
+            ))),
+        }
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, SchemaError> {
+        let name = self.expect_ident()?;
+        let col_type = self.parse_type_name()?;
 
         let mut nullable = true;
         let mut primary_key = false;
         let mut unique = false;
         let mut default: Option<Value> = None;
+        let mut generated: Option<String> = None;
 
         loop {
             if self.eat_ident("primary") {
@@ -1091,6 +1158,22 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 default = Some(self.parse_value()?);
+            } else if self.eat_ident("generated") {
+                if generated.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "duplicate GENERATED clause on column \"{name}\""
+                    )));
+                }
+                self.expect_kw("always")?;
+                self.expect_kw("as")?;
+                self.expect(&Token::LParen)?;
+                let start = self.pos;
+                let _expr = self.parse_scalar_arg()?;
+                let end = self.pos;
+                let expr_sql = render_sql_tokens(&self.tokens[start..end]);
+                self.expect(&Token::RParen)?;
+                self.expect_kw("stored")?;
+                generated = Some(expr_sql);
             } else {
                 break;
             }
@@ -1103,6 +1186,7 @@ impl<'a> Parser<'a> {
             primary_key,
             unique,
             default,
+            generated,
         })
     }
 
@@ -1279,6 +1363,10 @@ impl<'a> Parser<'a> {
 
     fn parse_scalar_arg(&mut self) -> Result<ScalarArg, SchemaError> {
         match self.peek().cloned() {
+            Some(Token::Param(n)) => {
+                self.pos += 1;
+                Ok(ScalarArg::Param(n))
+            }
             Some(Token::Ident(ref s)) if matches!(s.as_str(), "null" | "true" | "false") => {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
@@ -1311,11 +1399,7 @@ impl<'a> Parser<'a> {
             "trim" => ScalarFunc::Trim,
             "ltrim" => ScalarFunc::Ltrim,
             "rtrim" => ScalarFunc::Rtrim,
-            _ => {
-                return Err(SchemaError::ParseError(format!(
-                    "unsupported function '{name}'"
-                )))
-            }
+            other => ScalarFunc::User(other.to_string()),
         };
         self.expect(&Token::LParen)?;
         let mut args = Vec::new();
@@ -1336,6 +1420,7 @@ impl<'a> Parser<'a> {
             ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
                 args.len() == 1 || args.len() == 2
             }
+            ScalarFunc::User(_) => true,
             _ => args.len() == 1,
         };
         if !arity_ok {
@@ -1899,11 +1984,12 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
         let is_view = self.eat_ident("view");
-        let is_table = !is_view && self.eat_ident("table");
-        let is_index = !is_view && !is_table && self.eat_ident("index");
-        if !is_view && !is_table && !is_index {
+        let is_function = !is_view && self.eat_ident("function");
+        let is_table = !is_view && !is_function && self.eat_ident("table");
+        let is_index = !is_view && !is_function && !is_table && self.eat_ident("index");
+        if !is_view && !is_function && !is_table && !is_index {
             return Err(SchemaError::ParseError(
-                "expected TABLE, VIEW, or INDEX after DROP".to_string(),
+                "expected TABLE, VIEW, FUNCTION, or INDEX after DROP".to_string(),
             ));
         }
         let if_exists = if self.eat_ident("if") {
@@ -1915,6 +2001,8 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         if is_view {
             Ok(Stmt::DropView { name, if_exists })
+        } else if is_function {
+            Ok(Stmt::DropFunction { name, if_exists })
         } else if is_table {
             Ok(Stmt::DropTable { name, if_exists })
         } else {
@@ -2133,7 +2221,7 @@ impl<'a> Parser<'a> {
             });
         }
         let col = self.expect_ident()?;
-        if matches!(self.peek(), Some(Token::LParen)) && is_scalar_function_name(&col) {
+        if matches!(self.peek(), Some(Token::LParen)) {
             let (func, args) = self.parse_scalar_call(&col)?;
             let op = self.parse_cmp_op()?;
             let val = self.parse_value()?;
@@ -2296,6 +2384,7 @@ enum BoundPredKind {
 fn bind_predicates(
     schema: &TableSchema,
     preds: &[Predicate],
+    funcs: &BTreeMap<String, FunctionDef>,
 ) -> Result<Vec<BoundPred>, SchemaError> {
     let mut out = Vec::with_capacity(preds.len());
     for p in preds {
@@ -2367,7 +2456,7 @@ fn bind_predicates(
             Predicate::And(subs) => {
                 let mut bound_subs = Vec::new();
                 for sub in subs {
-                    bound_subs.extend(bind_predicates(schema, std::slice::from_ref(sub))?);
+                    bound_subs.extend(bind_predicates(schema, std::slice::from_ref(sub), funcs)?);
                 }
                 out.push(BoundPred {
                     col_idx: 0,
@@ -2377,7 +2466,7 @@ fn bind_predicates(
             Predicate::Or(subs) => {
                 let mut bound_subs = Vec::with_capacity(subs.len());
                 for sub in subs {
-                    let mut bound = bind_predicates(schema, std::slice::from_ref(sub))?;
+                    let mut bound = bind_predicates(schema, std::slice::from_ref(sub), funcs)?;
                     bound_subs.push(bound.pop().ok_or_else(|| {
                         SchemaError::ParseError("empty OR branch".to_string())
                     })?);
@@ -2388,7 +2477,7 @@ fn bind_predicates(
                 });
             }
             Predicate::Not(sub) => {
-                let mut bound = bind_predicates(schema, std::slice::from_ref(sub))?;
+                let mut bound = bind_predicates(schema, std::slice::from_ref(sub), funcs)?;
                 let inner = bound
                     .pop()
                     .ok_or_else(|| SchemaError::ParseError("empty NOT predicate".to_string()))?;
@@ -2413,11 +2502,11 @@ fn bind_predicates(
                         qualifier: String::new(),
                     })
                     .collect();
-                validate_scalar_arg_types(*func, &bound_args, &joined)?;
+                validate_scalar_arg_types(func, &bound_args, &joined, funcs)?;
                 out.push(BoundPred {
                     col_idx: 0,
                     kind: BoundPredKind::ScalarCmp {
-                        func: *func,
+                        func: func.clone(),
                         args: bound_args,
                         op: op.clone(),
                         val: val.clone(),
@@ -2779,35 +2868,54 @@ impl TriBool {
     }
 }
 
-fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
-    preds
-        .iter()
-        .all(|pred| eval_bound_pred(row, pred) == TriBool::True)
+fn row_matches(
+    row: &[Value],
+    preds: &[BoundPred],
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<bool, SchemaError> {
+    for pred in preds {
+        if eval_bound_pred(row, pred, funcs)? != TriBool::True {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
+fn eval_bound_pred(
+    row: &[Value],
+    pred: &BoundPred,
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<TriBool, SchemaError> {
     let cell = &row[pred.col_idx];
     match &pred.kind {
-        BoundPredKind::And(subs) => subs
-            .iter()
-            .fold(TriBool::True, |acc, sub| acc.and(eval_bound_pred(row, sub))),
-        BoundPredKind::Or(subs) => subs
-            .iter()
-            .fold(TriBool::False, |acc, sub| acc.or(eval_bound_pred(row, sub))),
-        BoundPredKind::Not(sub) => eval_bound_pred(row, sub).not(),
+        BoundPredKind::And(subs) => {
+            let mut acc = TriBool::True;
+            for sub in subs {
+                acc = acc.and(eval_bound_pred(row, sub, funcs)?);
+            }
+            Ok(acc)
+        }
+        BoundPredKind::Or(subs) => {
+            let mut acc = TriBool::False;
+            for sub in subs {
+                acc = acc.or(eval_bound_pred(row, sub, funcs)?);
+            }
+            Ok(acc)
+        }
+        BoundPredKind::Not(sub) => Ok(eval_bound_pred(row, sub, funcs)?.not()),
         BoundPredKind::IsNull(negated) => {
             let is_null = cell.is_null();
-            TriBool::from_bool(if *negated { !is_null } else { is_null })
+            Ok(TriBool::from_bool(if *negated { !is_null } else { is_null }))
         }
         BoundPredKind::IsBool { value, negated } => {
             let matched = bool_is_match(cell, *value);
-            TriBool::from_bool(if *negated { !matched } else { matched })
+            Ok(TriBool::from_bool(if *negated { !matched } else { matched }))
         }
         BoundPredKind::Cmp(op, rhs) => {
             if cell.is_null() || rhs.is_null() {
-                TriBool::Unknown
+                Ok(TriBool::Unknown)
             } else {
-                TriBool::from_bool(op_matches(op, cmp_value(cell, rhs)))
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(cell, rhs))))
             }
         }
         BoundPredKind::Like {
@@ -2816,31 +2924,31 @@ fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
             negated,
         } => {
             if cell.is_null() {
-                return TriBool::Unknown;
+                return Ok(TriBool::Unknown);
             }
             match cell {
                 Value::Text(text) => {
                     let ok = like_match(text, pattern, *case_insensitive);
-                    TriBool::from_bool(if *negated { !ok } else { ok })
+                    Ok(TriBool::from_bool(if *negated { !ok } else { ok }))
                 }
-                _ => TriBool::False,
+                _ => Ok(TriBool::False),
             }
         }
         BoundPredKind::InList { values, negated } => {
             if cell.is_null() {
-                return TriBool::Unknown;
+                return Ok(TriBool::Unknown);
             }
             let has_null = values.iter().any(|v| v.is_null());
             let found = values
                 .iter()
                 .any(|v| !v.is_null() && cmp_value(cell, v) == Ordering::Equal);
-            if found {
+            Ok(if found {
                 TriBool::from_bool(!*negated)
             } else if has_null {
                 TriBool::Unknown
             } else {
                 TriBool::from_bool(*negated)
-            }
+            })
         }
         BoundPredKind::Between {
             low,
@@ -2848,11 +2956,11 @@ fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
             negated,
         } => {
             if cell.is_null() || low.is_null() || high.is_null() {
-                return TriBool::Unknown;
+                return Ok(TriBool::Unknown);
             }
             let in_range = cmp_value(cell, low) != Ordering::Less
                 && cmp_value(cell, high) != Ordering::Greater;
-            TriBool::from_bool(if *negated { !in_range } else { in_range })
+            Ok(TriBool::from_bool(if *negated { !in_range } else { in_range }))
         }
         BoundPredKind::ScalarCmp {
             func,
@@ -2860,11 +2968,11 @@ fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
             op,
             val,
         } => {
-            let value = eval_scalar(*func, args, row).unwrap_or(Value::Null);
+            let value = eval_scalar(func, args, row, funcs, 0)?;
             if value.is_null() || val.is_null() {
-                TriBool::Unknown
+                Ok(TriBool::Unknown)
             } else {
-                TriBool::from_bool(op_matches(op, cmp_value(&value, val)))
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(&value, val))))
             }
         }
     }
@@ -2915,6 +3023,7 @@ fn resolve_joined_column(columns: &[JoinedColumn], name: &str) -> Result<usize, 
 fn bind_predicates_joined(
     columns: &[JoinedColumn],
     preds: &[Predicate],
+    funcs: &BTreeMap<String, FunctionDef>,
 ) -> Result<Vec<BoundPred>, SchemaError> {
     let mut out = Vec::with_capacity(preds.len());
     for pred in preds {
@@ -2975,11 +3084,11 @@ fn bind_predicates_joined(
                 val,
             } => {
                 let bound_args = bind_scalar_args(args, columns)?;
-                validate_scalar_arg_types(*func, &bound_args, columns)?;
+                validate_scalar_arg_types(func, &bound_args, columns, funcs)?;
                 out.push(BoundPred {
                     col_idx: 0,
                     kind: BoundPredKind::ScalarCmp {
-                        func: *func,
+                        func: func.clone(),
                         args: bound_args,
                         op: op.clone(),
                         val: val.clone(),
@@ -3066,6 +3175,7 @@ enum BoundScalarArg {
 fn scalar_arg_type(
     arg: &BoundScalarArg,
     columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
 ) -> Option<ColumnType> {
     match arg {
         BoundScalarArg::Column(idx) => Some(columns[*idx].col_type),
@@ -3078,9 +3188,17 @@ fn scalar_arg_type(
             Value::Blob(_) => Some(ColumnType::Blob),
         },
         BoundScalarArg::Scalar { func, args } => {
-            scalar_output_type(*func, args, columns).ok()
+            scalar_output_type(func, args, columns, funcs).ok()
         }
     }
+}
+
+fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
+    args.iter().all(|arg| match arg {
+        ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
+        ScalarArg::Literal(_) | ScalarArg::Param(_) => false,
+        ScalarArg::Scalar { args, .. } => scalar_args_resolvable(args, columns),
+    })
 }
 
 fn bind_scalar_args_schema(
@@ -3096,20 +3214,15 @@ fn bind_scalar_args_schema(
                 Ok(BoundScalarArg::Column(idx))
             }
             ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+            ScalarArg::Param(n) => Err(SchemaError::ParseError(format!(
+                "parameter placeholder ${n} is only allowed in function bodies"
+            ))),
             ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
-                func: *func,
+                func: func.clone(),
                 args: bind_scalar_args_schema(args, schema)?,
             }),
         })
         .collect()
-}
-
-fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
-    args.iter().all(|arg| match arg {
-        ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
-        ScalarArg::Literal(_) => true,
-        ScalarArg::Scalar { args, .. } => scalar_args_resolvable(args, columns),
-    })
 }
 
 fn bind_scalar_args(
@@ -3122,27 +3235,77 @@ fn bind_scalar_args(
                 columns, name,
             )?)),
             ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+            ScalarArg::Param(n) => Err(SchemaError::ParseError(format!(
+                "parameter placeholder ${n} is only allowed in function bodies"
+            ))),
             ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
-                func: *func,
+                func: func.clone(),
                 args: bind_scalar_args(args, columns)?,
             }),
         })
         .collect()
 }
 
-fn validate_scalar_arg_types(
-    func: ScalarFunc,
+fn validate_scalar_arg_node(
+    arg: &BoundScalarArg,
+    columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<(), SchemaError> {
+    match arg {
+        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) => Ok(()),
+        BoundScalarArg::Scalar { func, args } => {
+            validate_scalar_arg_types(func, args, columns, funcs)
+        }
+    }
+}
+
+fn validate_user_call(
+    name: &str,
     args: &[BoundScalarArg],
     columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<FunctionDef, SchemaError> {
+    let def = funcs.get(name).cloned().ok_or_else(|| {
+        SchemaError::ParseError(format!("unknown function '{name}'"))
+    })?;
+    if args.len() != def.params.len() {
+        return Err(SchemaError::ParseError(format!(
+            "function '{name}' expects {} argument(s), got {}",
+            def.params.len(),
+            args.len()
+        )));
+    }
+    for (arg, (_, expected)) in args.iter().zip(&def.params) {
+        if let Some(actual) = scalar_arg_type(arg, columns, funcs) {
+            let compatible = actual == *expected
+                || matches!((actual, *expected), (ColumnType::Int, ColumnType::Float));
+            if !compatible {
+                return Err(SchemaError::TypeMismatch {
+                    expected: *expected,
+                    got: format!("{actual:?}"),
+                });
+            }
+        }
+    }
+    Ok(def)
+}
+
+fn validate_scalar_arg_types(
+    func: &ScalarFunc,
+    args: &[BoundScalarArg],
+    columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
 ) -> Result<(), SchemaError> {
     for arg in args {
-        if let BoundScalarArg::Scalar { func, args } = arg {
-            validate_scalar_arg_types(*func, args, columns)?;
-        }
+        validate_scalar_arg_node(arg, columns, funcs)?;
+    }
+    if let ScalarFunc::User(name) = func {
+        validate_user_call(name, args, columns, funcs)?;
+        return Ok(());
     }
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper => {
-            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
                 if ty != ColumnType::Text {
                     return Err(SchemaError::TypeMismatch {
                         expected: ColumnType::Text,
@@ -3152,7 +3315,7 @@ fn validate_scalar_arg_types(
             }
         }
         ScalarFunc::Length => {
-            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
                 if !matches!(ty, ColumnType::Text | ColumnType::Blob) {
                     return Err(SchemaError::TypeMismatch {
                         expected: ColumnType::Text,
@@ -3162,7 +3325,7 @@ fn validate_scalar_arg_types(
             }
         }
         ScalarFunc::Abs | ScalarFunc::Round => {
-            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
                 if !matches!(ty, ColumnType::Int | ColumnType::Float) {
                     return Err(SchemaError::TypeMismatch {
                         expected: ColumnType::Float,
@@ -3174,7 +3337,7 @@ fn validate_scalar_arg_types(
         ScalarFunc::Coalesce => {}
         ScalarFunc::Concat => {
             for arg in args {
-                if let Some(ty) = scalar_arg_type(arg, columns) {
+                if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
                     if ty != ColumnType::Text {
                         return Err(SchemaError::TypeMismatch {
                             expected: ColumnType::Text,
@@ -3185,7 +3348,7 @@ fn validate_scalar_arg_types(
             }
         }
         ScalarFunc::Substr => {
-            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
                 if ty != ColumnType::Text {
                     return Err(SchemaError::TypeMismatch {
                         expected: ColumnType::Text,
@@ -3194,7 +3357,7 @@ fn validate_scalar_arg_types(
                 }
             }
             for arg in &args[1..] {
-                if let Some(ty) = scalar_arg_type(arg, columns) {
+                if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
                     if ty != ColumnType::Int {
                         return Err(SchemaError::TypeMismatch {
                             expected: ColumnType::Int,
@@ -3206,7 +3369,7 @@ fn validate_scalar_arg_types(
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
             for arg in args {
-                if let Some(ty) = scalar_arg_type(arg, columns) {
+                if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
                     if ty != ColumnType::Text {
                         return Err(SchemaError::TypeMismatch {
                             expected: ColumnType::Text,
@@ -3216,23 +3379,25 @@ fn validate_scalar_arg_types(
                 }
             }
         }
+        ScalarFunc::User(_) => unreachable!(),
     }
     Ok(())
 }
 
 fn scalar_output_type(
-    func: ScalarFunc,
+    func: &ScalarFunc,
     args: &[BoundScalarArg],
     columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
 ) -> Result<ColumnType, SchemaError> {
-    validate_scalar_arg_types(func, args, columns)?;
+    validate_scalar_arg_types(func, args, columns, funcs)?;
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper | ScalarFunc::Length => Ok(match func {
             ScalarFunc::Length => ColumnType::Int,
             _ => ColumnType::Text,
         }),
         ScalarFunc::Abs | ScalarFunc::Round => {
-            let ty = scalar_arg_type(&args[0], columns).unwrap_or(ColumnType::Float);
+            let ty = scalar_arg_type(&args[0], columns, funcs).unwrap_or(ColumnType::Float);
             if !matches!(ty, ColumnType::Int | ColumnType::Float) {
                 return Err(SchemaError::TypeMismatch {
                     expected: ColumnType::Float,
@@ -3243,34 +3408,178 @@ fn scalar_output_type(
         }
         ScalarFunc::Coalesce => Ok(args
             .iter()
-            .find_map(|arg| scalar_arg_type(arg, columns))
+            .find_map(|arg| scalar_arg_type(arg, columns, funcs))
             .unwrap_or(ColumnType::Text)),
         ScalarFunc::Concat
         | ScalarFunc::Substr
         | ScalarFunc::Trim
         | ScalarFunc::Ltrim
         | ScalarFunc::Rtrim => Ok(ColumnType::Text),
+        ScalarFunc::User(name) => Ok(funcs
+            .get(name)
+            .ok_or_else(|| SchemaError::ParseError(format!("unknown function '{name}'")))?
+            .return_type),
+    }
+}
+
+const MAX_UDF_DEPTH: usize = 32;
+
+fn parse_body_expression(body: &str) -> Result<ScalarArg, SchemaError> {
+    let tokens = tokenize(body)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    let expr = parser.parse_scalar_arg()?;
+    if parser.peek().is_some() {
+        return Err(SchemaError::ParseError(format!(
+            "function body must be a single scalar expression, got {:?}",
+            parser.peek()
+        )));
+    }
+    Ok(expr)
+}
+
+fn validate_body_params(arg: &ScalarArg, def: &FunctionDef) -> Result<(), SchemaError> {
+    match arg {
+        ScalarArg::Literal(_) => Ok(()),
+        ScalarArg::Param(n) => {
+            if *n == 0 || *n > def.params.len() {
+                return Err(SchemaError::ParseError(format!(
+                    "placeholder ${n} is out of range for function '{}' with {} argument(s)",
+                    def.name,
+                    def.params.len()
+                )));
+            }
+            Ok(())
+        }
+        ScalarArg::Column(name) => {
+            if def.params.iter().any(|(p, _)| p == name) {
+                Ok(())
+            } else {
+                Err(SchemaError::ParseError(format!(
+                    "function body references unknown parameter '{name}' on '{}'",
+                    def.name
+                )))
+            }
+        }
+        ScalarArg::Scalar { args, .. } => {
+            for a in args {
+                validate_body_params(a, def)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// UDF body grammar: a single deterministic scalar expression built from
+/// positional placeholders `$1..$n` (or named parameters), literals, nested
+/// built-in scalar function calls (LOWER, UPPER, LENGTH, ABS, ROUND, COALESCE,
+/// CONCAT, SUBSTR, TRIM, LTRIM, RTRIM), and calls to other registered UDFs.
+/// Bodies cannot reference table columns.
+pub(crate) fn validate_function_def(def: &FunctionDef) -> Result<(), SchemaError> {
+    let expr = parse_body_expression(&def.body)?;
+    validate_body_params(&expr, def)?;
+    Ok(())
+}
+
+fn bind_body_expr(
+    arg: &ScalarArg,
+    def: &FunctionDef,
+    values: &[Value],
+) -> Result<BoundScalarArg, SchemaError> {
+    match arg {
+        ScalarArg::Param(n) => {
+            if *n == 0 || *n > values.len() {
+                return Err(SchemaError::ParseError(format!(
+                    "placeholder ${n} is out of range for function '{}'",
+                    def.name
+                )));
+            }
+            Ok(BoundScalarArg::Literal(values[*n - 1].clone()))
+        }
+        ScalarArg::Column(name) => {
+            let idx = def
+                .params
+                .iter()
+                .position(|(p, _)| p == name)
+                .ok_or_else(|| {
+                    SchemaError::ParseError(format!(
+                        "unknown parameter '{name}' in function '{}'",
+                        def.name
+                    ))
+                })?;
+            Ok(BoundScalarArg::Literal(values[idx].clone()))
+        }
+        ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+        ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| bind_body_expr(a, def, values))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+    }
+}
+
+fn eval_scalar_expr(
+    arg: &BoundScalarArg,
+    row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+) -> Result<Value, SchemaError> {
+    match arg {
+        BoundScalarArg::Column(idx) => Ok(row[*idx].clone()),
+        BoundScalarArg::Literal(value) => Ok(value.clone()),
+        BoundScalarArg::Scalar { func, args } => eval_scalar(func, args, row, funcs, depth),
     }
 }
 
 fn eval_scalar(
-    func: ScalarFunc,
+    func: &ScalarFunc,
     args: &[BoundScalarArg],
     row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
 ) -> Result<Value, SchemaError> {
+    if let ScalarFunc::User(name) = func {
+        if depth >= MAX_UDF_DEPTH {
+            return Err(SchemaError::ParseError(format!(
+                "function recursion exceeded {MAX_UDF_DEPTH} levels at '{name}'"
+            )));
+        }
+        let def = funcs.get(name).cloned().ok_or_else(|| {
+            SchemaError::ParseError(format!("unknown function '{name}'"))
+        })?;
+        if args.len() != def.params.len() {
+            return Err(SchemaError::ParseError(format!(
+                "function '{name}' expects {} argument(s), got {}",
+                def.params.len(),
+                args.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(eval_scalar_expr(arg, row, funcs, depth)?);
+        }
+        let body = parse_body_expression(&def.body)?;
+        let bound = bind_body_expr(&body, &def, &values)?;
+        let result = eval_scalar_expr(&bound, &[], funcs, depth + 1)?;
+        return result
+            .coerce_for_column(def.return_type)
+            .map_err(|_| SchemaError::TypeMismatch {
+                expected: def.return_type,
+                got: format!("{result:?}"),
+            });
+    }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        let value = match arg {
-            BoundScalarArg::Column(idx) => row[*idx].clone(),
-            BoundScalarArg::Literal(value) => value.clone(),
-            BoundScalarArg::Scalar { func, args } => eval_scalar(*func, args, row)?,
-        };
-        values.push(value);
+        values.push(eval_scalar_expr(arg, row, funcs, depth)?);
     }
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper => match &values[0] {
             Value::Null => Ok(Value::Null),
-            Value::Text(text) => Ok(Value::Text(if func == ScalarFunc::Lower {
+            Value::Text(text) => Ok(Value::Text(if func == &ScalarFunc::Lower {
                 text.to_lowercase()
             } else {
                 text.to_uppercase()
@@ -3447,7 +3756,128 @@ fn eval_scalar(
             }
             Ok(Value::Text(chars.into_iter().collect()))
         }
+        ScalarFunc::User(_) => unreachable!(),
     }
+}
+
+/// Generated column expressions use the same scalar expression grammar as UDF
+/// bodies, except placeholders are forbidden and bare identifiers must name
+/// non-generated columns of the table. The result must coerce to the declared
+/// column type.
+pub(crate) fn validate_generated_column<E: Environment>(
+    engine: &TableEngine<E>,
+    schema: &TableSchema,
+    col_idx: usize,
+) -> Result<(), SchemaError> {
+    let Some(expr_sql) = &schema.columns[col_idx].generated else {
+        return Ok(());
+    };
+    let expr = parse_body_expression(expr_sql)?;
+    match &expr {
+        ScalarArg::Param(n) => {
+            return Err(SchemaError::ParseError(format!(
+                "generated column expression cannot use placeholder ${n}"
+            )))
+        }
+        _ => {}
+    }
+    validate_generated_expr_refs(&expr, schema, col_idx)?;
+    let joined = join_columns_from_schema(schema, "");
+    let bound = bind_scalar_args(&[expr], &joined)?.pop().ok_or_else(|| {
+        SchemaError::ParseError("empty generated column expression".to_string())
+    })?;
+    let funcs = engine.all_functions_map()?;
+    validate_scalar_arg_node(&bound, &joined, &funcs)?;
+    if let Some(ty) = scalar_arg_type(&bound, &joined, &funcs) {
+        let expected = schema.columns[col_idx].col_type;
+        let compatible = ty == expected
+            || matches!((ty, expected), (ColumnType::Int, ColumnType::Float));
+        if !compatible {
+            return Err(SchemaError::TypeMismatch {
+                expected,
+                got: format!("{ty:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_generated_expr_refs(
+    expr: &ScalarArg,
+    schema: &TableSchema,
+    self_idx: usize,
+) -> Result<(), SchemaError> {
+    match expr {
+        ScalarArg::Literal(_) => Ok(()),
+        ScalarArg::Param(n) => Err(SchemaError::ParseError(format!(
+            "generated column expression cannot use placeholder ${n}"
+        ))),
+        ScalarArg::Column(name) => {
+            let idx = schema
+                .column_index(name)
+                .ok_or_else(|| SchemaError::ColumnNotFound(name.clone()))?;
+            if idx == self_idx || schema.columns[idx].generated.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "generated column \"{}\" cannot reference generated column \"{name}\"",
+                    schema.columns[self_idx].name
+                )));
+            }
+            Ok(())
+        }
+        ScalarArg::Scalar { args, .. } => {
+            for a in args {
+                validate_generated_expr_refs(a, schema, self_idx)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn generated_columns_reference(
+    schema: &TableSchema,
+    column_name: &str,
+) -> Result<bool, SchemaError> {
+    fn expr_references(arg: &ScalarArg, name: &str) -> bool {
+        match arg {
+            ScalarArg::Column(col) => col == name,
+            ScalarArg::Param(_) | ScalarArg::Literal(_) => false,
+            ScalarArg::Scalar { args, .. } => args.iter().any(|a| expr_references(a, name)),
+        }
+    }
+    for col in &schema.columns {
+        if let Some(expr_sql) = &col.generated {
+            let expr = parse_body_expression(expr_sql)?;
+            if expr_references(&expr, column_name) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn compute_generated_columns<E: Environment>(
+    engine: &TableEngine<E>,
+    schema: &TableSchema,
+    row: &mut [Value],
+) -> Result<(), SchemaError> {
+    if !schema.columns.iter().any(|col| col.generated.is_some()) {
+        return Ok(());
+    }
+    let funcs = engine.all_functions_map()?;
+    let joined = join_columns_from_schema(schema, "");
+    for (idx, col) in schema.columns.iter().enumerate() {
+        let Some(expr_sql) = &col.generated else {
+            continue;
+        };
+        let expr = parse_body_expression(expr_sql)?;
+        let bound = bind_scalar_args(&[expr], &joined)?.pop().ok_or_else(|| {
+            SchemaError::ParseError("empty generated column expression".to_string())
+        })?;
+        validate_scalar_arg_node(&bound, &joined, &funcs)?;
+        let value = eval_scalar_expr(&bound, row, &funcs, 0)?;
+        row[idx] = value.coerce_for_column(col.col_type)?;
+    }
+    Ok(())
 }
 
 fn parse_single_query(sql: &str) -> Result<Stmt, SchemaError> {
@@ -3717,6 +4147,7 @@ impl<E: Environment> TableEngine<E> {
                     primary_key: false,
                     unique: false,
                     default: None,
+                    generated: None,
                 })
                 .collect();
             let schema = TableSchema {
@@ -3762,6 +4193,7 @@ impl<E: Environment> TableEngine<E> {
                             primary_key: false,
                             unique: false,
                             default: None,
+                            generated: None,
                         })
                         .collect(),
                     pk_idx: 0,
@@ -3795,9 +4227,12 @@ impl<E: Environment> TableEngine<E> {
         outer: Option<(&[JoinedColumn], &[Value])>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
+        funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<bool, SchemaError> {
         for pred in preds {
-            if self.eval_residual_pred(columns, row, pred, outer, ctes, filters)? != TriBool::True {
+            if self.eval_residual_pred(columns, row, pred, outer, ctes, filters, funcs)?
+                != TriBool::True
+            {
                 return Ok(false);
             }
         }
@@ -3812,6 +4247,7 @@ impl<E: Environment> TableEngine<E> {
         outer: Option<(&[JoinedColumn], &[Value])>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
+        funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<TriBool, SchemaError> {
         let sub_outer = Some((columns, row));
         match pred {
@@ -3819,7 +4255,7 @@ impl<E: Environment> TableEngine<E> {
                 let mut acc = TriBool::True;
                 for sub in subs {
                     acc = acc.and(self.eval_residual_pred(
-                        columns, row, sub, outer, ctes, filters,
+                        columns, row, sub, outer, ctes, filters, funcs,
                     )?);
                     if acc == TriBool::False {
                         break;
@@ -3831,7 +4267,7 @@ impl<E: Environment> TableEngine<E> {
                 let mut acc = TriBool::False;
                 for sub in subs {
                     acc = acc.or(self.eval_residual_pred(
-                        columns, row, sub, outer, ctes, filters,
+                        columns, row, sub, outer, ctes, filters, funcs,
                     )?);
                     if acc == TriBool::True {
                         break;
@@ -3840,7 +4276,7 @@ impl<E: Environment> TableEngine<E> {
                 Ok(acc)
             }
             Predicate::Not(sub) => Ok(self
-                .eval_residual_pred(columns, row, sub, outer, ctes, filters)?
+                .eval_residual_pred(columns, row, sub, outer, ctes, filters, funcs)?
                 .not()),
             Predicate::Cmp { col, op, val } => {
                 let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
@@ -3906,8 +4342,8 @@ impl<E: Environment> TableEngine<E> {
                 val,
             } => {
                 let bound_args = bind_scalar_args(args, columns)?;
-                validate_scalar_arg_types(*func, &bound_args, columns)?;
-                let value = eval_scalar(*func, &bound_args, row)?;
+                validate_scalar_arg_types(func, &bound_args, columns, funcs)?;
+                let value = eval_scalar(func, &bound_args, row, funcs, 0)?;
                 if value.is_null() || val.is_null() {
                     return Ok(TriBool::Unknown);
                 }
@@ -4326,6 +4762,7 @@ impl<E: Environment> TableEngine<E> {
         filters: &[RowFilter],
         outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<QueryResult, SchemaError> {
+        let funcs = self.all_functions_map()?;
         let (left_schema, mut rows) = self.load_source(table, ctes, filters)?;
         let left_qualifier = alias.unwrap_or(table).to_string();
         let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
@@ -4416,13 +4853,21 @@ impl<E: Environment> TableEngine<E> {
             .iter()
             .filter(|p| !is_inner_bindable(&columns, p))
             .collect();
-        let bound = bind_predicates_joined(&columns, &bindable_preds)?;
+        let bound = bind_predicates_joined(&columns, &bindable_preds, &funcs)?;
         let mut matched: Vec<Vec<Value>> = Vec::new();
         for row in rows {
-            if !row_matches(&row, &bound) {
+            if !row_matches(&row, &bound, &funcs)? {
                 continue;
             }
-            if self.row_matches_residual_preds(&columns, &row, &residual_preds, outer, ctes, filters)? {
+            if self.row_matches_residual_preds(
+                &columns,
+                &row,
+                &residual_preds,
+                outer,
+                ctes,
+                filters,
+                &funcs,
+            )? {
                 matched.push(row);
             }
         }
@@ -4445,6 +4890,7 @@ impl<E: Environment> TableEngine<E> {
                 limit,
                 offset,
                 !joins.is_empty(),
+                &funcs,
             );
         }
 
@@ -4504,7 +4950,7 @@ impl<E: Environment> TableEngine<E> {
                     SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                     SelectItem::Scalar { func, args, alias } => {
                         let bound = bind_scalar_args(args, &columns)?;
-                        let col_type = scalar_output_type(*func, &bound, &columns)?;
+                        let col_type = scalar_output_type(func, &bound, &columns, &funcs)?;
                         out_columns.push((
                             alias.clone().unwrap_or_else(|| func.name().to_string()),
                             col_type,
@@ -4546,7 +4992,7 @@ impl<E: Environment> TableEngine<E> {
                         let bound = bound_scalars[item_idx].as_ref().unwrap();
                         let mut vals = Vec::with_capacity(matched.len());
                         for row in &matched {
-                            vals.push(eval_scalar(*func, bound, row)?);
+                            vals.push(eval_scalar(func, bound, row, &funcs, 0)?);
                         }
                         item_values.push(vals);
                     }
@@ -4844,6 +5290,7 @@ impl<E: Environment> TableEngine<E> {
         limit: Option<usize>,
         offset: Option<usize>,
         joined: bool,
+        funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<QueryResult, SchemaError> {
         let projection_is_all = matches!(projection, Projection::All);
         let items = match projection {
@@ -4971,7 +5418,7 @@ impl<E: Environment> TableEngine<E> {
                             }
                         }
                     }
-                    let col_type = scalar_output_type(*func, &bound, columns)?;
+                    let col_type = scalar_output_type(func, &bound, columns, funcs)?;
                     out_columns.push((
                         alias.clone().unwrap_or_else(|| func.name().to_string()),
                         col_type,
@@ -5003,7 +5450,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                     SelectItem::Scalar { func, args, .. } => {
                         let bound = bind_scalar_args(args, columns)?;
-                        out_row.push(eval_scalar(*func, &bound, &matched[row_indices[0]])?);
+                        out_row.push(eval_scalar(func, &bound, &matched[row_indices[0]], funcs, 0)?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
@@ -5114,6 +5561,11 @@ impl<E: Environment> TableEngine<E> {
                         let idx = schema
                             .column_index(cname)
                             .ok_or_else(|| SchemaError::ColumnNotFound(cname.clone()))?;
+                        if schema.columns[idx].generated.is_some() {
+                            return Err(SchemaError::ParseError(format!(
+                                "cannot insert a value into generated column \"{cname}\""
+                            )));
+                        }
                         if col_indices.contains(&idx) {
                             return Err(SchemaError::DuplicateColumn(cname.clone()));
                         }
@@ -5131,9 +5583,61 @@ impl<E: Environment> TableEngine<E> {
                         let mut full: Vec<Value> = schema
                             .columns
                             .iter()
-                            .map(|col| col.default.clone().unwrap_or(Value::Null))
+                            .map(|col| {
+                                if col.generated.is_some() {
+                                    Value::Null
+                                } else {
+                                    col.default.clone().unwrap_or(Value::Null)
+                                }
+                            })
                             .collect();
                         for (val, &target_idx) in row.into_iter().zip(&col_indices) {
+                            full[target_idx] = val;
+                        }
+                        out_rows.push(full);
+                    }
+                    out_rows
+                } else if schema.columns.iter().any(|col| col.generated.is_some()) {
+                    let input_indices: Vec<usize> = schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, col)| col.generated.is_none())
+                        .map(|(i, _)| i)
+                        .collect();
+                    let generated_names: Vec<&str> = schema
+                        .columns
+                        .iter()
+                        .filter(|col| col.generated.is_some())
+                        .map(|col| col.name.as_str())
+                        .collect();
+                    let mut out_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row.len() == schema.columns.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "cannot insert a value into generated column \"{}\"",
+                                generated_names.first().copied().unwrap_or("")
+                            )));
+                        }
+                        if row.len() != input_indices.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "INSERT column count ({}) does not match VALUES count ({})",
+                                input_indices.len(),
+                                row.len()
+                            )));
+                        }
+                        let mut full: Vec<Value> = schema
+                            .columns
+                            .iter()
+                            .map(|col| {
+                                if col.generated.is_some() {
+                                    Value::Null
+                                } else {
+                                    col.default.clone().unwrap_or(Value::Null)
+                                }
+                            })
+                            .collect();
+                        for (val, &target_idx) in row.into_iter().zip(&input_indices) {
                             full[target_idx] = val;
                         }
                         out_rows.push(full);
@@ -5195,6 +5699,11 @@ impl<E: Environment> TableEngine<E> {
                                             .ok_or_else(|| {
                                                 SchemaError::ColumnNotFound(col.clone())
                                             })?;
+                                        if schema.columns[idx].generated.is_some() {
+                                            return Err(SchemaError::ParseError(format!(
+                                                "cannot update generated column \"{col}\""
+                                            )));
+                                        }
                                         new_row[idx] =
                                             val.coerce_for_column(schema.columns[idx].col_type)?;
                                     }
@@ -5277,15 +5786,18 @@ impl<E: Environment> TableEngine<E> {
                     );
                 }
                 let schema = self.get_table(&table)?;
+                let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates)?;
+                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
                 let (candidates, plan) = self.fetch_candidates(&schema, &bound)?;
 
-                let mut matched: Vec<Vec<Value>> = candidates
-                    .into_iter()
-                    .filter(|r| row_matches(r, &bound))
-                    .collect();
+                let mut matched: Vec<Vec<Value>> = Vec::new();
+                for row in candidates {
+                    if row_matches(&row, &bound, &funcs)? {
+                        matched.push(row);
+                    }
+                }
 
                 if !order_by.is_empty() {
                     let mut order_spec = Vec::with_capacity(order_by.len());
@@ -5355,14 +5867,20 @@ impl<E: Environment> TableEngine<E> {
                 predicates,
             } => {
                 let schema = self.get_table(&table)?;
+                let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates)?;
+                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
                 let mut bound_assigns = Vec::with_capacity(assignments.len());
                 for (col, val) in assignments {
                     let idx = schema
                         .column_index(&col)
-                        .ok_or(SchemaError::ColumnNotFound(col))?;
+                        .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                    if schema.columns[idx].generated.is_some() {
+                        return Err(SchemaError::ParseError(format!(
+                            "cannot update generated column \"{col}\""
+                        )));
+                    }
                     let coerced = val.coerce_for_column(schema.columns[idx].col_type)?;
                     bound_assigns.push((idx, coerced));
                 }
@@ -5370,7 +5888,7 @@ impl<E: Environment> TableEngine<E> {
                 let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
                 let mut updates = Vec::new();
                 for old_row in candidates {
-                    if row_matches(&old_row, &bound) {
+                    if row_matches(&old_row, &bound, &funcs)? {
                         let mut new_row = old_row.clone();
                         for (idx, val) in &bound_assigns {
                             new_row[*idx] = val.clone();
@@ -5390,14 +5908,17 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::Delete { table, predicates } => {
                 let schema = self.get_table(&table)?;
+                let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates)?;
+                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
                 let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
-                let to_delete: Vec<Vec<Value>> = candidates
-                    .into_iter()
-                    .filter(|r| row_matches(r, &bound))
-                    .collect();
+                let mut to_delete: Vec<Vec<Value>> = Vec::new();
+                for row in candidates {
+                    if row_matches(&row, &bound, &funcs)? {
+                        to_delete.push(row);
+                    }
+                }
                 let deleted = self.delete_rows(&table, &to_delete)?;
                 Ok(QueryResult::Command {
                     tag: format!("DELETE {deleted}"),
@@ -5486,6 +6007,31 @@ impl<E: Environment> TableEngine<E> {
                     tag: "DROP VIEW".to_string(),
                 })
             }
+            Stmt::CreateFunction {
+                name,
+                params,
+                return_type,
+                body,
+                replace,
+                if_not_exists,
+            } => {
+                let def = FunctionDef {
+                    name,
+                    params,
+                    return_type,
+                    body,
+                };
+                self.create_function(def, replace, if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE FUNCTION".to_string(),
+                })
+            }
+            Stmt::DropFunction { name, if_exists } => {
+                self.drop_function(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP FUNCTION".to_string(),
+                })
+            }
             Stmt::DropTable { name, if_exists } => {
                 self.drop_table(&name, if_exists)?;
                 Ok(QueryResult::Command {
@@ -5545,6 +6091,37 @@ impl<E: Environment> TableEngine<E> {
                 let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
                 Ok(QueryResult::Rows {
                     columns: vec![("view_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowFunctions => {
+                let names = self.list_functions()?;
+                let mut rows = Vec::with_capacity(names.len());
+                for name in names {
+                    let def = self
+                        .get_function(&name)?
+                        .ok_or_else(|| SchemaError::FunctionNotFound(name.clone()))?;
+                    let args = def
+                        .params
+                        .iter()
+                        .map(|(p, t)| format!("{p} {t:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rows.push(vec![
+                        Value::Text(def.name),
+                        Value::Text(args),
+                        Value::Text(format!("{:?}", def.return_type)),
+                        Value::Text(def.body),
+                    ]);
+                }
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("function_name".to_string(), ColumnType::Text),
+                        ("arguments".to_string(), ColumnType::Text),
+                        ("return_type".to_string(), ColumnType::Text),
+                        ("body".to_string(), ColumnType::Text),
+                    ],
                     rows,
                     plan: ScanPlan::Literal,
                 })

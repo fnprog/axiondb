@@ -192,6 +192,72 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub unique: bool,
     pub default: Option<Value>,
+    /// SQL scalar expression for a `GENERATED ALWAYS AS (...) STORED` column.
+    pub generated: Option<String>,
+}
+
+/// Catalog definition of a SQL user-defined function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDef {
+    pub name: String,
+    pub params: Vec<(String, ColumnType)>,
+    pub return_type: ColumnType,
+    pub body: String,
+}
+
+const FUNCTION_MAGIC: u32 = 0x4158_5446; // "AXTF"
+const FUNCTION_VERSION: u8 = 1;
+
+impl FunctionDef {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&FUNCTION_MAGIC.to_le_bytes());
+        buf.push(FUNCTION_VERSION);
+        write_str(&mut buf, &self.name);
+        buf.extend_from_slice(&(self.params.len() as u32).to_le_bytes());
+        for (name, ty) in &self.params {
+            write_str(&mut buf, name);
+            buf.push(ty.to_tag());
+        }
+        buf.push(self.return_type.to_tag());
+        write_str(&mut buf, &self.body);
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SchemaError> {
+        let mut r = BytesReader { bytes, pos: 0 };
+        if r.read_u32()? != FUNCTION_MAGIC || r.read_u8()? != FUNCTION_VERSION {
+            return Err(SchemaError::CorruptCatalog(
+                "invalid FunctionDef magic or version".to_string(),
+            ));
+        }
+        let name = r.read_str()?;
+        let param_count = r.read_u32()? as usize;
+        if param_count > 256 {
+            return Err(SchemaError::CorruptCatalog(
+                "too many function parameters in catalog".to_string(),
+            ));
+        }
+        let mut params = Vec::with_capacity(param_count);
+        for _ in 0..param_count {
+            let pname = r.read_str()?;
+            let ty = ColumnType::from_tag(r.read_u8()?)?;
+            params.push((pname, ty));
+        }
+        let return_type = ColumnType::from_tag(r.read_u8()?)?;
+        let body = r.read_str()?;
+        if r.pos != bytes.len() {
+            return Err(SchemaError::CorruptCatalog(
+                "trailing bytes in FunctionDef".to_string(),
+            ));
+        }
+        Ok(Self {
+            name,
+            params,
+            return_type,
+            body,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,10 +374,11 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 4;
+const SCHEMA_VERSION: u8 = 5;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
+const SCHEMA_VERSION_V4: u8 = 4;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -323,9 +390,13 @@ impl TableSchema {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_version(SCHEMA_VERSION)
+    }
+
+    pub(crate) fn encode_version(&self, version: u8) -> Vec<u8> {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(&SCHEMA_MAGIC.to_le_bytes());
-        buf.push(SCHEMA_VERSION);
+        buf.push(version);
         buf.extend_from_slice(&self.id.to_le_bytes());
         write_str(&mut buf, &self.name);
         buf.extend_from_slice(&(self.pk_idx as u32).to_le_bytes());
@@ -338,13 +409,24 @@ impl TableSchema {
             buf.push(u8::from(col.nullable));
             buf.push(u8::from(col.primary_key));
             buf.push(u8::from(col.unique));
-            match &col.default {
-                None => buf.push(0),
-                Some(value) => {
-                    buf.push(1);
-                    let encoded = crate::codec::encode_row(std::slice::from_ref(value));
-                    buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(&encoded);
+            if version >= SCHEMA_VERSION_V4 {
+                match &col.default {
+                    None => buf.push(0),
+                    Some(value) => {
+                        buf.push(1);
+                        let encoded = crate::codec::encode_row(std::slice::from_ref(value));
+                        buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&encoded);
+                    }
+                }
+            }
+            if version >= SCHEMA_VERSION {
+                match &col.generated {
+                    None => buf.push(0),
+                    Some(expr) => {
+                        buf.push(1);
+                        write_str(&mut buf, expr);
+                    }
                 }
             }
         }
@@ -357,23 +439,27 @@ impl TableSchema {
             buf.push(u8::from(idx.unique));
         }
 
-        buf.extend_from_slice(&(self.checks.len() as u32).to_le_bytes());
-        for check in &self.checks {
-            write_str(&mut buf, &check.name);
-            write_str(&mut buf, &check.column);
-            buf.push(check.op.tag());
-            let encoded = crate::codec::encode_row(std::slice::from_ref(&check.value));
-            buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&encoded);
+        if version >= SCHEMA_VERSION_V2 {
+            buf.extend_from_slice(&(self.checks.len() as u32).to_le_bytes());
+            for check in &self.checks {
+                write_str(&mut buf, &check.name);
+                write_str(&mut buf, &check.column);
+                buf.push(check.op.tag());
+                let encoded = crate::codec::encode_row(std::slice::from_ref(&check.value));
+                buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&encoded);
+            }
         }
 
-        buf.extend_from_slice(&(self.foreign_keys.len() as u32).to_le_bytes());
-        for fk in &self.foreign_keys {
-            write_str(&mut buf, &fk.name);
-            write_str(&mut buf, &fk.column);
-            write_str(&mut buf, &fk.ref_table);
-            write_str(&mut buf, &fk.ref_column);
-            buf.push(fk.on_delete.tag());
+        if version >= SCHEMA_VERSION_V4 {
+            buf.extend_from_slice(&(self.foreign_keys.len() as u32).to_le_bytes());
+            for fk in &self.foreign_keys {
+                write_str(&mut buf, &fk.name);
+                write_str(&mut buf, &fk.column);
+                write_str(&mut buf, &fk.ref_table);
+                write_str(&mut buf, &fk.ref_column);
+                buf.push(fk.on_delete.tag());
+            }
         }
 
         buf
@@ -385,6 +471,7 @@ impl TableSchema {
         let version = r.read_u8()?;
         if magic != SCHEMA_MAGIC
             || (version != SCHEMA_VERSION
+                && version != SCHEMA_VERSION_V4
                 && version != SCHEMA_VERSION_V3
                 && version != SCHEMA_VERSION_V2
                 && version != SCHEMA_VERSION_V1)
@@ -406,7 +493,7 @@ impl TableSchema {
             let nullable = r.read_u8()? != 0;
             let primary_key = r.read_u8()? != 0;
             let unique = r.read_u8()? != 0;
-            let default = if version >= SCHEMA_VERSION {
+            let default = if version >= SCHEMA_VERSION_V4 {
                 match r.read_u8()? {
                     0 => None,
                     1 => {
@@ -429,6 +516,19 @@ impl TableSchema {
             } else {
                 None
             };
+            let generated = if version >= SCHEMA_VERSION {
+                match r.read_u8()? {
+                    0 => None,
+                    1 => Some(r.read_str()?),
+                    tag => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "invalid column generated tag {tag}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
             columns.push(ColumnDef {
                 name: col_name,
                 col_type,
@@ -436,6 +536,7 @@ impl TableSchema {
                 primary_key,
                 unique,
                 default,
+                generated,
             });
         }
 
@@ -484,7 +585,7 @@ impl TableSchema {
         }
 
         let mut foreign_keys = Vec::new();
-        if version >= SCHEMA_VERSION {
+        if version >= SCHEMA_VERSION_V4 {
             let fk_count = r.read_u32()? as usize;
             if fk_count > 256 {
                 return Err(SchemaError::CorruptCatalog(
@@ -574,6 +675,8 @@ pub enum SchemaError {
     TableNotFound(String),
     ViewAlreadyExists(String),
     ViewNotFound(String),
+    FunctionAlreadyExists(String),
+    FunctionNotFound(String),
     IndexAlreadyExists(String),
     IndexNotFound(String),
     ColumnNotFound(String),
@@ -597,6 +700,8 @@ impl SchemaError {
             SchemaError::TableAlreadyExists(_)
             | SchemaError::IndexAlreadyExists(_)
             | SchemaError::ViewAlreadyExists(_) => "42P07",
+            SchemaError::FunctionAlreadyExists(_) => "42723",
+            SchemaError::FunctionNotFound(_) => "42883",
             SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
             SchemaError::IndexNotFound(_) => "42704",
             SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
@@ -621,6 +726,10 @@ impl fmt::Display for SchemaError {
             SchemaError::TableNotFound(t) => write!(f, "table \"{t}\" does not exist"),
             SchemaError::ViewAlreadyExists(v) => write!(f, "view \"{v}\" already exists"),
             SchemaError::ViewNotFound(v) => write!(f, "view \"{v}\" does not exist"),
+            SchemaError::FunctionAlreadyExists(v) => {
+                write!(f, "function \"{v}\" already exists")
+            }
+            SchemaError::FunctionNotFound(v) => write!(f, "function \"{v}\" does not exist"),
             SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
             SchemaError::IndexNotFound(i) => write!(f, "index \"{i}\" does not exist"),
             SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),

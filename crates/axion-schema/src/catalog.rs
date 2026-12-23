@@ -6,14 +6,15 @@ use axion_hal::{crc32c, Environment};
 use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
-    catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key,
-    catalog_view_bounds, catalog_view_key, decode_row, encode_key_value, encode_row,
+    catalog_function_bounds, catalog_function_key, catalog_meta_key, catalog_next_id_key,
+    catalog_table_bounds, catalog_table_key, catalog_view_bounds, catalog_view_key, decode_row,
+    encode_key_value, encode_row,
     encoded_value_len, index_scan_bounds, non_unique_index_key, non_unique_index_prefix_bounds,
     prefix_end, row_key, row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::types::{
-    cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, RowFilter,
-    SchemaError, TableSchema, Value,
+    cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
+    RowFilter, SchemaError, TableSchema, Value,
 };
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
@@ -72,7 +73,7 @@ fn decode_catalog_info(bytes: &[u8]) -> Result<CatalogInfo, SchemaError> {
     })
 }
 
-fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
+fn schema_fingerprint_version(schemas: &[TableSchema], version: u8) -> u64 {
     let mut ordered: Vec<&TableSchema> = schemas.iter().collect();
     ordered.sort_by(|a, b| a.name.cmp(&b.name));
     for pair in ordered.windows(2) {
@@ -83,7 +84,7 @@ fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for schema in ordered {
-        let encoded = schema.encode();
+        let encoded = schema.encode_version(version);
         for byte in (encoded.len() as u64)
             .to_le_bytes()
             .iter()
@@ -94,6 +95,10 @@ fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
         }
     }
     hash
+}
+
+fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
+    schema_fingerprint_version(schemas, 5)
 }
 
 fn decode_row_for_schema(
@@ -206,7 +211,11 @@ impl<E: Environment> TableEngine<E> {
         let schemas = self.all_schemas()?;
         match self.stored_catalog_info()? {
             Some(info) => {
-                if info.fingerprint != schema_fingerprint(&schemas) {
+                let current = schema_fingerprint(&schemas);
+                let legacy_match = info.fingerprint != current
+                    && (1..=4u8)
+                        .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v));
+                if info.fingerprint != current && !legacy_match {
                     return Err(SchemaError::CorruptCatalog(
                         "catalog schema fingerprint mismatch".to_string(),
                     ));
@@ -400,6 +409,12 @@ impl<E: Environment> TableEngine<E> {
             if !seen_cols.insert(col.name.clone()) {
                 return Err(SchemaError::DuplicateColumn(col.name.clone()));
             }
+            if col.generated.is_some() && (col.primary_key || col.unique || col.default.is_some()) {
+                return Err(SchemaError::ParseError(format!(
+                    "generated column \"{}\" cannot be PRIMARY KEY, UNIQUE, or have a DEFAULT",
+                    col.name
+                )));
+            }
             if col.primary_key {
                 if pk_idx.is_some() {
                     return Err(SchemaError::ParseError(format!(
@@ -526,6 +541,11 @@ impl<E: Environment> TableEngine<E> {
             checks: normalized_checks,
             foreign_keys: normalized_fks,
         };
+        for idx in 0..schema.columns.len() {
+            if schema.columns[idx].generated.is_some() {
+                crate::sql::validate_generated_column(self, &schema, idx)?;
+            }
+        }
 
         let meta = self.next_catalog_info(schema.clone())?;
         let mut batch = WriteBatch::new();
@@ -603,6 +623,77 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
+    pub fn create_function(
+        &mut self,
+        def: FunctionDef,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), SchemaError> {
+        crate::sql::validate_function_def(&def)?;
+        let existed = self.store.get(&catalog_function_key(&def.name))?.is_some();
+        if existed && !replace {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::FunctionAlreadyExists(def.name));
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_function_key(&def.name), def.encode());
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn drop_function(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_function_key(name))?.is_none() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::FunctionNotFound(name.to_string()));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(catalog_function_key(name));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn get_function(&self, name: &str) -> Result<Option<FunctionDef>, SchemaError> {
+        match self.store.get(&catalog_function_key(name))? {
+            Some(bytes) => Ok(Some(FunctionDef::decode(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_functions(&self) -> Result<Vec<String>, SchemaError> {
+        let (start, end) = catalog_function_bounds();
+        let prefix = b"__cat:func:";
+        let pairs = self.store.scan(&start, &end)?;
+        let mut names = Vec::with_capacity(pairs.len());
+        for (key, _) in pairs {
+            let name_bytes = key.get(prefix.len()..).ok_or_else(|| {
+                SchemaError::CorruptCatalog("invalid function catalog key".to_string())
+            })?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| SchemaError::CorruptCatalog("invalid function name UTF-8".to_string()))?;
+            names.push(name.to_string());
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn all_functions_map(
+        &self,
+    ) -> Result<BTreeMap<String, FunctionDef>, SchemaError> {
+        let (start, end) = catalog_function_bounds();
+        let pairs = self.store.scan(&start, &end)?;
+        let mut out = BTreeMap::new();
+        for (_, raw) in pairs {
+            let def = FunctionDef::decode(&raw)?;
+            out.insert(def.name.clone(), def);
+        }
+        Ok(out)
+    }
+
     pub fn alter_table_add_column(
         &mut self,
         table: &str,
@@ -614,6 +705,12 @@ impl<E: Environment> TableEngine<E> {
                 "ALTER TABLE ADD COLUMN does not support PRIMARY KEY or UNIQUE on \"{table}\""
             )));
         }
+        if column.generated.is_some() && column.default.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "generated column \"{}\" cannot have a DEFAULT",
+                column.name
+            )));
+        }
         if let Some(default) = &column.default {
             let coerced = default.coerce_for_column(column.col_type)?;
             if coerced.is_null() && !column.nullable {
@@ -623,7 +720,7 @@ impl<E: Environment> TableEngine<E> {
             }
             column.default = Some(coerced);
         }
-        if !column.nullable && column.default.is_none() {
+        if !column.nullable && column.default.is_none() && column.generated.is_none() {
             return Err(SchemaError::ParseError(format!(
                 "ALTER TABLE ADD COLUMN requires nullable column or DEFAULT for NOT NULL column \"{}\" on \"{table}\"",
                 column.name
@@ -634,13 +731,27 @@ impl<E: Environment> TableEngine<E> {
         }
         let old_rows = self.scan_schema_rows(&schema)?;
         let default_value = column.default.clone().unwrap_or(Value::Null);
-        let rewrite_rows = column.default.is_some();
+        let is_generated = column.generated.is_some();
+        let rewrite_rows = column.default.is_some() || is_generated;
+        let new_col_idx = schema.columns.len();
         schema.columns.push(column);
+        if is_generated {
+            crate::sql::validate_generated_column(self, &schema, new_col_idx)?;
+        }
         let meta = self.next_catalog_info(schema.clone())?;
         let mut batch = WriteBatch::new();
         if rewrite_rows {
             for mut row in old_rows {
-                row.push(default_value.clone());
+                row.push(if is_generated {
+                    Value::Null
+                } else {
+                    default_value.clone()
+                });
+                let row = if is_generated {
+                    self.validate_and_coerce_row(&schema, row)?
+                } else {
+                    row
+                };
                 let encoded_pk = encode_key_value(&row[schema.pk_idx]);
                 batch.put(row_key(schema.id, &encoded_pk), encode_row(&row));
             }
@@ -797,6 +908,11 @@ impl<E: Environment> TableEngine<E> {
                 "cannot drop column \"{column_name}\": referenced by foreign key"
             )));
         }
+        if crate::sql::generated_columns_reference(&schema, column_name)? {
+            return Err(SchemaError::ParseError(format!(
+                "cannot drop column \"{column_name}\": referenced by generated column"
+            )));
+        }
         for other in self.all_schemas()? {
             if other.name != table
                 && other
@@ -864,6 +980,11 @@ impl<E: Environment> TableEngine<E> {
         }
         if original.column_index(new_name).is_some() {
             return Err(SchemaError::DuplicateColumn(new_name.to_string()));
+        }
+        if crate::sql::generated_columns_reference(&original, old_name)? {
+            return Err(SchemaError::ParseError(format!(
+                "cannot rename column \"{old_name}\": referenced by generated column"
+            )));
         }
         let mut schemas = self.all_schemas()?;
         let mut changed_names = BTreeSet::new();
@@ -1290,13 +1411,21 @@ impl<E: Environment> TableEngine<E> {
 
         let mut coerced = Vec::with_capacity(values.len());
         for (val, col) in values.into_iter().zip(&schema.columns) {
-            let v = val.coerce_for_column(col.col_type)?;
+            if col.generated.is_some() {
+                coerced.push(Value::Null);
+            } else {
+                coerced.push(val.coerce_for_column(col.col_type)?);
+            }
+        }
+        if schema.columns.iter().any(|col| col.generated.is_some()) {
+            crate::sql::compute_generated_columns(self, schema, &mut coerced)?;
+        }
+        for (v, col) in coerced.iter().zip(&schema.columns) {
             if v.is_null() && !col.nullable {
                 return Err(SchemaError::NotNullViolation {
                     column: col.name.clone(),
                 });
             }
-            coerced.push(v);
         }
         for check in &schema.checks {
             let idx = schema.column_index(&check.column).ok_or_else(|| {
@@ -1769,5 +1898,41 @@ impl<E: Environment> TableEngine<E> {
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(rows.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axion_hal::{FaultConfig, SimEnv};
+
+    #[test]
+    fn legacy_v4_catalog_with_old_fingerprint_opens() {
+        let mut env = SimEnv::new(9911, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "legacy_v4").unwrap();
+        engine
+            .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, name TEXT DEFAULT 'x');")
+            .unwrap();
+        let schema = engine.get_table("t").unwrap();
+        let legacy_bytes = schema.encode_version(4);
+        let legacy_fp = schema_fingerprint_version(std::slice::from_ref(&schema), 4);
+        let meta = CatalogInfo {
+            format_version: 1,
+            schema_version: 1,
+            fingerprint: legacy_fp,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key("t"), legacy_bytes);
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        engine.store.apply_batch(&batch).unwrap();
+        engine.store.flush().unwrap();
+        drop(engine);
+
+        let mut reopened = TableEngine::open(&mut env, "legacy_v4").unwrap();
+        reopened
+            .execute_sql("INSERT INTO t (id) VALUES (1);")
+            .unwrap();
+        let rows = reopened.scan_table("t").unwrap();
+        assert_eq!(rows, vec![vec![Value::Int(1), Value::Text("x".into())]]);
     }
 }

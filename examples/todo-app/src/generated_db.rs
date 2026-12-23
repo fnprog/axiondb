@@ -84,21 +84,21 @@ impl<E: Environment> GeneratedDb<E> {
         engine.create_table(
             "todo_user",
             vec![
-                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None },
-                ColumnDef { name: "email".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true, default: None },
-                ColumnDef { name: "name".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false, default: None },
+                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None, generated: None },
+                ColumnDef { name: "email".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true, default: None, generated: None },
+                ColumnDef { name: "name".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false, default: None, generated: None },
             ],
             true,
         )?;
         engine.create_table(
             "todo_item",
             vec![
-                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None },
-                ColumnDef { name: "owner_id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None },
-                ColumnDef { name: "title".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false, default: None },
-                ColumnDef { name: "priority".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None },
-                ColumnDef { name: "done".to_string(), col_type: ColumnType::Bool, nullable: false, primary_key: false, unique: false, default: None },
-                ColumnDef { name: "notes".to_string(), col_type: ColumnType::Text, nullable: true, primary_key: false, unique: false, default: None },
+                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None, generated: None },
+                ColumnDef { name: "owner_id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None, generated: None },
+                ColumnDef { name: "title".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false, default: None, generated: None },
+                ColumnDef { name: "priority".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None, generated: None },
+                ColumnDef { name: "done".to_string(), col_type: ColumnType::Bool, nullable: false, primary_key: false, unique: false, default: None, generated: None },
+                ColumnDef { name: "notes".to_string(), col_type: ColumnType::Text, nullable: true, primary_key: false, unique: false, default: None, generated: None },
             ],
             true,
         )?;
