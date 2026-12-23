@@ -5,11 +5,11 @@ pub mod codec;
 pub mod sql;
 pub mod types;
 
-pub use catalog::{CatalogInfo, TableEngine};
+pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
 pub use sql::{QueryResult, ScanPlan};
 pub use types::{
     cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef,
-    RowFilter, SchemaError, TableSchema, Value,
+    RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
 };
 
 

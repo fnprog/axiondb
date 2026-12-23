@@ -46,6 +46,17 @@ pub fn catalog_view_bounds() -> (Vec<u8>, Vec<u8>) {
     (b"__cat:view:".to_vec(), b"__cat:view;".to_vec())
 }
 
+pub fn catalog_trigger_key(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + name.len());
+    out.extend_from_slice(b"__cat:trigger:");
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn catalog_trigger_bounds() -> (Vec<u8>, Vec<u8>) {
+    (b"__cat:trigger:".to_vec(), b"__cat:trigger;".to_vec())
+}
+
 pub fn row_key(table_id: u32, encoded_pk: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + encoded_pk.len());
     out.push(b'r');

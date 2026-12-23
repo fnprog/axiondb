@@ -13,6 +13,33 @@ pub struct RowFilter {
     pub value: Value,
 }
 
+/// Row-level trigger event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Update => "UPDATE",
+            TriggerEvent::Delete => "DELETE",
+        }
+    }
+}
+
+/// A persisted AFTER ROW trigger definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerDef {
+    pub name: String,
+    pub table: String,
+    pub event: TriggerEvent,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
     Int,
@@ -574,6 +601,9 @@ pub enum SchemaError {
     TableNotFound(String),
     ViewAlreadyExists(String),
     ViewNotFound(String),
+    TriggerAlreadyExists(String),
+    TriggerNotFound(String),
+    TriggerRecursionExceeded(usize),
     IndexAlreadyExists(String),
     IndexNotFound(String),
     ColumnNotFound(String),
@@ -596,8 +626,11 @@ impl SchemaError {
         match self {
             SchemaError::TableAlreadyExists(_)
             | SchemaError::IndexAlreadyExists(_)
-            | SchemaError::ViewAlreadyExists(_) => "42P07",
+            | SchemaError::ViewAlreadyExists(_)
+            | SchemaError::TriggerAlreadyExists(_) => "42P07",
             SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
+            SchemaError::TriggerNotFound(_) => "42704",
+            SchemaError::TriggerRecursionExceeded(_) => "54001",
             SchemaError::IndexNotFound(_) => "42704",
             SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
             SchemaError::MissingPrimaryKey(_) | SchemaError::ParseError(_) => "42601",
@@ -621,6 +654,12 @@ impl fmt::Display for SchemaError {
             SchemaError::TableNotFound(t) => write!(f, "table \"{t}\" does not exist"),
             SchemaError::ViewAlreadyExists(v) => write!(f, "view \"{v}\" already exists"),
             SchemaError::ViewNotFound(v) => write!(f, "view \"{v}\" does not exist"),
+            SchemaError::TriggerAlreadyExists(t) => write!(f, "trigger \"{t}\" already exists"),
+            SchemaError::TriggerNotFound(t) => write!(f, "trigger \"{t}\" does not exist"),
+            SchemaError::TriggerRecursionExceeded(max) => write!(
+                f,
+                "trigger recursion depth exceeded the maximum of {max} nested trigger invocations"
+            ),
             SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
             SchemaError::IndexNotFound(i) => write!(f, "index \"{i}\" does not exist"),
             SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),

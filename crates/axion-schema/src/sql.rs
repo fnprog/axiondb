@@ -9,7 +9,7 @@ use axion_hal::Environment;
 use crate::catalog::TableEngine;
 use crate::types::{
     cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, RowFilter,
-    SchemaError, TableSchema, Value,
+    SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +563,7 @@ enum Stmt {
     Explain(Box<Stmt>),
     ShowTables,
     ShowViews,
+    ShowTriggers,
     ShowIndexes {
         table: Option<String>,
     },
@@ -597,6 +598,19 @@ enum Stmt {
         if_not_exists: bool,
     },
     DropView {
+        name: String,
+        if_exists: bool,
+    },
+    CreateTrigger {
+        name: String,
+        table: String,
+        before: bool,
+        event: TriggerEvent,
+        body: String,
+        replace: bool,
+        if_not_exists: bool,
+    },
+    DropTrigger {
         name: String,
         if_exists: bool,
     },
@@ -777,6 +791,8 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::ShowTables)
                 } else if self.eat_ident("views") {
                     Ok(Stmt::ShowViews)
+                } else if self.eat_ident("triggers") {
+                    Ok(Stmt::ShowTriggers)
                 } else if self.eat_ident("indexes") || self.eat_ident("index") {
                     let table = if self.eat_ident("from") || self.eat_ident("on") {
                         Some(self.expect_ident()?)
@@ -786,7 +802,7 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::ShowIndexes { table })
                 } else {
                     Err(SchemaError::ParseError(
-                        "expected TABLES, VIEWS, or INDEXES after SHOW".to_string(),
+                        "expected TABLES, VIEWS, TRIGGERS, or INDEXES after SHOW".to_string(),
                     ))
                 }
             }
@@ -851,9 +867,60 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             });
         }
+        if self.eat_ident("trigger") {
+            let if_not_exists = if replace {
+                false
+            } else {
+                self.eat_if_not_exists()?
+            };
+            let name = self.expect_ident()?;
+            let before = if self.eat_ident("after") {
+                false
+            } else if self.eat_ident("before") {
+                true
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected AFTER or BEFORE after trigger name".to_string(),
+                ));
+            };
+            let event = if self.eat_ident("insert") {
+                TriggerEvent::Insert
+            } else if self.eat_ident("update") {
+                TriggerEvent::Update
+            } else if self.eat_ident("delete") {
+                TriggerEvent::Delete
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected INSERT, UPDATE, or DELETE trigger event".to_string(),
+                ));
+            };
+            self.expect_kw("on")?;
+            let table = self.expect_ident()?;
+            self.expect_kw("for")?;
+            self.expect_kw("each")?;
+            self.expect_kw("row")?;
+            self.expect_kw("execute")?;
+            let body = match self.next() {
+                Some(Token::Str(body)) => body.clone(),
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected trigger body string literal after EXECUTE, got {other:?}"
+                    )))
+                }
+            };
+            return Ok(Stmt::CreateTrigger {
+                name,
+                table,
+                before,
+                event,
+                body,
+                replace,
+                if_not_exists,
+            });
+        }
         if replace {
             return Err(SchemaError::ParseError(
-                "expected VIEW after CREATE OR REPLACE".to_string(),
+                "expected VIEW or TRIGGER after CREATE OR REPLACE".to_string(),
             ));
         }
         if self.eat_ident("table") {
@@ -921,7 +988,7 @@ impl<'a> Parser<'a> {
         }
 
         Err(SchemaError::ParseError(
-            "expected TABLE or [UNIQUE] INDEX after CREATE".to_string(),
+            "expected TABLE, VIEW, TRIGGER, or [UNIQUE] INDEX after CREATE".to_string(),
         ))
     }
 
@@ -1898,12 +1965,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
-        let is_view = self.eat_ident("view");
-        let is_table = !is_view && self.eat_ident("table");
-        let is_index = !is_view && !is_table && self.eat_ident("index");
-        if !is_view && !is_table && !is_index {
+        let is_trigger = self.eat_ident("trigger");
+        let is_view = !is_trigger && self.eat_ident("view");
+        let is_table = !is_trigger && !is_view && self.eat_ident("table");
+        let is_index = !is_trigger && !is_view && !is_table && self.eat_ident("index");
+        if !is_trigger && !is_view && !is_table && !is_index {
             return Err(SchemaError::ParseError(
-                "expected TABLE, VIEW, or INDEX after DROP".to_string(),
+                "expected TABLE, VIEW, TRIGGER, or INDEX after DROP".to_string(),
             ));
         }
         let if_exists = if self.eat_ident("if") {
@@ -1913,7 +1981,9 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
-        if is_view {
+        if is_trigger {
+            Ok(Stmt::DropTrigger { name, if_exists })
+        } else if is_view {
             Ok(Stmt::DropView { name, if_exists })
         } else if is_table {
             Ok(Stmt::DropTable { name, if_exists })
@@ -3471,6 +3541,281 @@ fn parse_single_query(sql: &str) -> Result<Stmt, SchemaError> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerRowRef {
+    New,
+    Old,
+}
+
+#[derive(Debug, Clone)]
+struct TriggerPlaceholder {
+    start: usize,
+    end: usize,
+    row: TriggerRowRef,
+    column: String,
+}
+
+fn invalid_trigger_placeholder(pos: usize) -> SchemaError {
+    SchemaError::ParseError(format!(
+        "invalid trigger placeholder at byte {pos}; expected :NEW.column or :OLD.column"
+    ))
+}
+
+fn scan_trigger_placeholders(body: &str) -> Result<Vec<TriggerPlaceholder>, SchemaError> {
+    let bytes = body.as_bytes();
+    let mut placeholders = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return Err(SchemaError::ParseError(
+                    "unterminated block comment in trigger body".to_string(),
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if b == b':' {
+            let start = i;
+            i += 1;
+            let rest = &bytes[i..];
+            let (row, advance) =
+                if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"new") {
+                    (TriggerRowRef::New, 3)
+                } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"old") {
+                    (TriggerRowRef::Old, 3)
+                } else {
+                    return Err(invalid_trigger_placeholder(start));
+                };
+            let mut j = i + advance;
+            if j >= bytes.len() || bytes[j] != b'.' {
+                return Err(invalid_trigger_placeholder(start));
+            }
+            j += 1;
+            let col_start = j;
+            if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                return Err(invalid_trigger_placeholder(start));
+            }
+            j += 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            placeholders.push(TriggerPlaceholder {
+                start,
+                end: j,
+                row,
+                column: body[col_start..j].to_ascii_lowercase(),
+            });
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(placeholders)
+}
+
+fn substitute_trigger_placeholders<F>(
+    body: &str,
+    placeholders: &[TriggerPlaceholder],
+    mut replace: F,
+) -> Result<String, SchemaError>
+where
+    F: FnMut(&TriggerPlaceholder) -> Result<String, SchemaError>,
+{
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0usize;
+    for placeholder in placeholders {
+        out.push_str(&body[last..placeholder.start]);
+        out.push_str(&replace(placeholder)?);
+        last = placeholder.end;
+    }
+    out.push_str(&body[last..]);
+    Ok(out)
+}
+
+fn render_trigger_literal(value: &Value) -> Result<String, SchemaError> {
+    Ok(match value {
+        Value::Null => "NULL".to_string(),
+        Value::Int(v) => v.to_string(),
+        Value::Float(v) => {
+            if !v.is_finite() {
+                return Err(SchemaError::ParseError(
+                    "non-finite FLOAT cannot be substituted into trigger SQL".to_string(),
+                ));
+            }
+            let mut rendered = format!("{v}");
+            if !rendered.contains('.') {
+                rendered.push_str(".0");
+            }
+            rendered
+        }
+        Value::Bool(true) => "TRUE".to_string(),
+        Value::Bool(false) => "FALSE".to_string(),
+        Value::Text(v) => {
+            let mut out = String::with_capacity(v.len() + 2);
+            out.push('\'');
+            for ch in v.chars() {
+                if ch == '\'' {
+                    out.push('\'');
+                }
+                out.push(ch);
+            }
+            out.push('\'');
+            out
+        }
+        Value::Blob(_) => {
+            return Err(SchemaError::ParseError(
+                "BLOB values are not supported in trigger placeholders".to_string(),
+            ))
+        }
+    })
+}
+
+fn validate_trigger_placeholders(
+    schema: &TableSchema,
+    event: TriggerEvent,
+    placeholders: &[TriggerPlaceholder],
+) -> Result<(), SchemaError> {
+    for placeholder in placeholders {
+        let source = match placeholder.row {
+            TriggerRowRef::New => "NEW",
+            TriggerRowRef::Old => "OLD",
+        };
+        let unavailable = matches!(
+            (event, placeholder.row),
+            (TriggerEvent::Insert, TriggerRowRef::Old)
+                | (TriggerEvent::Delete, TriggerRowRef::New)
+        );
+        if unavailable {
+            return Err(SchemaError::ParseError(format!(
+                ":{source}.{} is not available in {} triggers on table \"{}\"",
+                placeholder.column,
+                event.as_str(),
+                schema.name
+            )));
+        }
+        if schema.column_index(&placeholder.column).is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "trigger placeholder :{source}.{} references unknown column on table \"{}\"",
+                placeholder.column, schema.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_trigger_body(
+    schema: &TableSchema,
+    event: TriggerEvent,
+    body: &str,
+) -> Result<(), SchemaError> {
+    let placeholders = scan_trigger_placeholders(body)?;
+    validate_trigger_placeholders(schema, event, &placeholders)?;
+    let dummy = substitute_trigger_placeholders(body, &placeholders, |_| {
+        Ok("NULL".to_string())
+    })?;
+    let tokens = tokenize(&dummy)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    let mut stmts = parser.parse_all()?;
+    if stmts.len() != 1 {
+        return Err(SchemaError::ParseError(
+            "trigger body must contain exactly one SQL statement".to_string(),
+        ));
+    }
+    match stmts.remove(0) {
+        Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } => Ok(()),
+        _ => Err(SchemaError::ParseError(
+            "trigger body must be an INSERT, UPDATE, or DELETE statement".to_string(),
+        )),
+    }
+}
+
+pub(crate) fn render_trigger_sql(
+    trigger: &TriggerDef,
+    schema: &TableSchema,
+    old_row: Option<&[Value]>,
+    new_row: Option<&[Value]>,
+) -> Result<String, SchemaError> {
+    let placeholders = scan_trigger_placeholders(&trigger.body)?;
+    validate_trigger_placeholders(schema, trigger.event, &placeholders)?;
+    substitute_trigger_placeholders(&trigger.body, &placeholders, |placeholder| {
+        let (source, row) = match placeholder.row {
+            TriggerRowRef::New => (
+                "NEW",
+                new_row.ok_or_else(|| {
+                    SchemaError::ParseError(format!(
+                        ":NEW is not available while firing trigger \"{}\" on table \"{}\"",
+                        trigger.name, schema.name
+                    ))
+                })?,
+            ),
+            TriggerRowRef::Old => (
+                "OLD",
+                old_row.ok_or_else(|| {
+                    SchemaError::ParseError(format!(
+                        ":OLD is not available while firing trigger \"{}\" on table \"{}\"",
+                        trigger.name, schema.name
+                    ))
+                })?,
+            ),
+        };
+        let idx = schema.column_index(&placeholder.column).ok_or_else(|| {
+            SchemaError::ParseError(format!(
+                "trigger \"{}\" placeholder :{source}.{} references unknown column on table \"{}\"",
+                trigger.name, placeholder.column, schema.name
+            ))
+        })?;
+        let value = row.get(idx).ok_or_else(|| {
+            SchemaError::ParseError(format!(
+                "trigger \"{}\" placeholder :{source}.{} is missing from row on table \"{}\"",
+                trigger.name, placeholder.column, schema.name
+            ))
+        })?;
+        render_trigger_literal(value)
+    })
+}
+
 impl<E: Environment> TableEngine<E> {
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
@@ -3483,18 +3828,26 @@ impl<E: Environment> TableEngine<E> {
         sql: &str,
         row_filters: &[RowFilter],
     ) -> Result<Vec<QueryResult>, SchemaError> {
-        let tokens = tokenize(sql)?;
-        let mut parser = Parser {
-            tokens: &tokens,
-            pos: 0,
-        };
-        let stmts = parser.parse_all()?;
-        let mut results = Vec::with_capacity(stmts.len());
+        let previous_filters = std::mem::replace(
+            &mut self.active_row_filters,
+            row_filters.to_vec(),
+        );
+        let result = (|| {
+            let tokens = tokenize(sql)?;
+            let mut parser = Parser {
+                tokens: &tokens,
+                pos: 0,
+            };
+            let stmts = parser.parse_all()?;
+            let mut results = Vec::with_capacity(stmts.len());
 
-        for stmt in stmts {
-            results.push(self.exec_stmt(stmt, row_filters)?);
-        }
-        Ok(results)
+            for stmt in stmts {
+                results.push(self.exec_stmt(stmt, row_filters)?);
+            }
+            Ok(results)
+        })();
+        self.active_row_filters = previous_filters;
+        result
     }
 
     fn fetch_candidates(
@@ -5480,6 +5833,42 @@ impl<E: Environment> TableEngine<E> {
                     tag: "CREATE VIEW".to_string(),
                 })
             }
+            Stmt::CreateTrigger {
+                name,
+                table,
+                before,
+                event,
+                body,
+                replace,
+                if_not_exists,
+            } => {
+                if before {
+                    return Err(SchemaError::ParseError(
+                        "BEFORE triggers are not supported; use an AFTER trigger".to_string(),
+                    ));
+                }
+                let schema = self.get_table(&table)?;
+                validate_trigger_body(&schema, event, &body)?;
+                self.create_trigger(
+                    TriggerDef {
+                        name: name.clone(),
+                        table,
+                        event,
+                        body,
+                    },
+                    replace,
+                    if_not_exists,
+                )?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE TRIGGER".to_string(),
+                })
+            }
+            Stmt::DropTrigger { name, if_exists } => {
+                self.drop_trigger(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP TRIGGER".to_string(),
+                })
+            }
             Stmt::DropView { name, if_exists } => {
                 self.drop_view(&name, if_exists)?;
                 Ok(QueryResult::Command {
@@ -5545,6 +5934,32 @@ impl<E: Environment> TableEngine<E> {
                 let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
                 Ok(QueryResult::Rows {
                     columns: vec![("view_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowTriggers => {
+                let triggers = self.list_triggers()?;
+                let rows = triggers
+                    .into_iter()
+                    .map(|t| {
+                        vec![
+                            Value::Text(t.name),
+                            Value::Text(t.table),
+                            Value::Text("AFTER".to_string()),
+                            Value::Text(t.event.as_str().to_string()),
+                            Value::Text(t.body),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("trigger_name".to_string(), ColumnType::Text),
+                        ("table_name".to_string(), ColumnType::Text),
+                        ("timing".to_string(), ColumnType::Text),
+                        ("event".to_string(), ColumnType::Text),
+                        ("statement".to_string(), ColumnType::Text),
+                    ],
                     rows,
                     plan: ScanPlan::Literal,
                 })

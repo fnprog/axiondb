@@ -7,14 +7,19 @@ use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
     catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key,
-    catalog_view_bounds, catalog_view_key, decode_row, encode_key_value, encode_row,
-    encoded_value_len, index_scan_bounds, non_unique_index_key, non_unique_index_prefix_bounds,
-    prefix_end, row_key, row_scan_bounds, table_stats_key, unique_index_key,
+    catalog_trigger_bounds, catalog_trigger_key, catalog_view_bounds, catalog_view_key, decode_row,
+    encode_key_value, encode_row, encoded_value_len, index_scan_bounds, non_unique_index_key,
+    non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
+    unique_index_key,
 };
+use crate::sql::render_trigger_sql;
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, RowFilter,
-    SchemaError, TableSchema, Value,
+    SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
 };
+
+/// Maximum number of nested trigger invocations allowed for one SQL statement.
+pub const MAX_TRIGGER_DEPTH: usize = 16;
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
 const CATALOG_FORMAT_VERSION: u32 = 1;
@@ -96,6 +101,82 @@ fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
     hash
 }
 
+fn push_len_str(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn read_len_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, SchemaError> {
+    let len_end = pos
+        .checked_add(4)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| SchemaError::CorruptCatalog("truncated trigger definition".to_string()))?;
+    let len = u32::from_le_bytes(bytes[*pos..len_end].try_into().unwrap()) as usize;
+    *pos = len_end;
+    let end = pos
+        .checked_add(len)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| SchemaError::CorruptCatalog("truncated trigger definition".to_string()))?;
+    let s = std::str::from_utf8(&bytes[*pos..end])
+        .map_err(|_| SchemaError::CorruptCatalog("invalid UTF-8 in trigger definition".to_string()))?;
+    *pos = end;
+    Ok(s)
+}
+
+fn encode_trigger_def(def: &TriggerDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"AXTR");
+    out.push(1);
+    push_len_str(&mut out, &def.name);
+    push_len_str(&mut out, &def.table);
+    out.push(match def.event {
+        TriggerEvent::Insert => 1,
+        TriggerEvent::Update => 2,
+        TriggerEvent::Delete => 3,
+    });
+    push_len_str(&mut out, &def.body);
+    out
+}
+
+fn decode_trigger_def(bytes: &[u8]) -> Result<TriggerDef, SchemaError> {
+    if bytes.len() < 5 || &bytes[..4] != b"AXTR" || bytes[4] != 1 {
+        return Err(SchemaError::CorruptCatalog(
+            "invalid trigger definition header".to_string(),
+        ));
+    }
+    let mut pos = 5;
+    let name = read_len_str(bytes, &mut pos)?.to_string();
+    let table = read_len_str(bytes, &mut pos)?.to_string();
+    if pos >= bytes.len() {
+        return Err(SchemaError::CorruptCatalog(
+            "truncated trigger event".to_string(),
+        ));
+    }
+    let event = match bytes[pos] {
+        1 => TriggerEvent::Insert,
+        2 => TriggerEvent::Update,
+        3 => TriggerEvent::Delete,
+        tag => {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "unknown trigger event tag {tag}"
+            )))
+        }
+    };
+    pos += 1;
+    let body = read_len_str(bytes, &mut pos)?.to_string();
+    if pos != bytes.len() {
+        return Err(SchemaError::CorruptCatalog(
+            "trailing bytes in trigger definition".to_string(),
+        ));
+    }
+    Ok(TriggerDef {
+        name,
+        table,
+        event,
+        body,
+    })
+}
+
 fn decode_row_for_schema(
     schema: &TableSchema,
     bytes: &[u8],
@@ -118,6 +199,8 @@ pub struct TableEngine<E: Environment> {
     defer_flush: bool,
     pending_flush: bool,
     owned_env: Option<E>,
+    pub(crate) trigger_depth: usize,
+    pub(crate) active_row_filters: Vec<RowFilter>,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -128,6 +211,8 @@ impl<E: Environment> TableEngine<E> {
             defer_flush: false,
             pending_flush: false,
             owned_env: None,
+            trigger_depth: 0,
+            active_row_filters: Vec::new(),
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -152,6 +237,8 @@ impl<E: Environment> TableEngine<E> {
             defer_flush: false,
             pending_flush: false,
             owned_env: Some(env),
+            trigger_depth: 0,
+            active_row_filters: Vec::new(),
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -603,6 +690,120 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
+    pub fn get_trigger(&self, name: &str) -> Result<Option<TriggerDef>, SchemaError> {
+        let Some(bytes) = self.store.get(&catalog_trigger_key(name))? else {
+            return Ok(None);
+        };
+        let def = decode_trigger_def(&bytes)?;
+        if def.name != name {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "trigger catalog key/name mismatch: key \"{name}\" contains \"{}\"",
+                def.name
+            )));
+        }
+        Ok(Some(def))
+    }
+
+    /// Lists triggers deterministically in ascending trigger-name order.
+    pub fn list_triggers(&self) -> Result<Vec<TriggerDef>, SchemaError> {
+        let (start, end) = catalog_trigger_bounds();
+        let prefix = b"__cat:trigger:";
+        let pairs = self.store.scan(&start, &end)?;
+        let mut triggers = Vec::with_capacity(pairs.len());
+        for (key, bytes) in pairs {
+            let name_bytes = key.get(prefix.len()..).ok_or_else(|| {
+                SchemaError::CorruptCatalog("invalid trigger catalog key".to_string())
+            })?;
+            let name = std::str::from_utf8(name_bytes).map_err(|_| {
+                SchemaError::CorruptCatalog("invalid trigger name UTF-8".to_string())
+            })?;
+            let def = decode_trigger_def(&bytes)?;
+            if def.name != name {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "trigger catalog key/name mismatch: key \"{name}\" contains \"{}\"",
+                    def.name
+                )));
+            }
+            triggers.push(def);
+        }
+        Ok(triggers)
+    }
+
+    pub fn list_triggers_for_table(
+        &self,
+        table: &str,
+        event: TriggerEvent,
+    ) -> Result<Vec<TriggerDef>, SchemaError> {
+        Ok(self
+            .list_triggers()?
+            .into_iter()
+            .filter(|t| t.table == table && t.event == event)
+            .collect())
+    }
+
+    pub fn create_trigger(
+        &mut self,
+        def: TriggerDef,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), SchemaError> {
+        self.get_table(&def.table)?;
+        let existed = self.store.get(&catalog_trigger_key(&def.name))?.is_some();
+        if existed && !replace {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::TriggerAlreadyExists(def.name));
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_trigger_key(&def.name), encode_trigger_def(&def));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn drop_trigger(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_trigger_key(name))?.is_none() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::TriggerNotFound(name.to_string()));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(catalog_trigger_key(name));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    fn fire_triggers(
+        &mut self,
+        table: &str,
+        event: TriggerEvent,
+        old_row: Option<&[Value]>,
+        new_row: Option<&[Value]>,
+    ) -> Result<(), SchemaError> {
+        let triggers = self.list_triggers_for_table(table, event)?;
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        if self.trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(SchemaError::TriggerRecursionExceeded(MAX_TRIGGER_DEPTH));
+        }
+        self.trigger_depth += 1;
+        let result: Result<(), SchemaError> = (|| {
+            let schema = self.get_table(table)?;
+            for trigger in triggers {
+                let body_sql = render_trigger_sql(&trigger, &schema, old_row, new_row)?;
+                let filters = self.active_row_filters.clone();
+                self.execute_sql_with_row_filters(&body_sql, &filters)?;
+            }
+            Ok(())
+        })();
+        self.trigger_depth -= 1;
+        result
+    }
+
     pub fn alter_table_add_column(
         &mut self,
         table: &str,
@@ -973,6 +1174,11 @@ impl<E: Environment> TableEngine<E> {
         }
         batch.delete(table_stats_key(schema.id));
         batch.delete(catalog_table_key(table));
+        for trigger in self.list_triggers()? {
+            if trigger.table == table {
+                batch.delete(catalog_trigger_key(&trigger.name));
+            }
+        }
         let remaining: Vec<TableSchema> = self
             .all_schemas()?
             .into_iter()
@@ -1398,6 +1604,9 @@ impl<E: Environment> TableEngine<E> {
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
+        for row in &coerced_rows {
+            self.fire_triggers(table, TriggerEvent::Insert, None, Some(row))?;
+        }
         Ok(())
     }
 
@@ -1696,6 +1905,14 @@ impl<E: Environment> TableEngine<E> {
         let count = validated.len();
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
+        for (old_row, new_row) in &validated {
+            self.fire_triggers(
+                table,
+                TriggerEvent::Update,
+                Some(old_row),
+                Some(new_row),
+            )?;
+        }
         Ok(count)
     }
 
@@ -1768,6 +1985,9 @@ impl<E: Environment> TableEngine<E> {
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
+        for row in rows {
+            self.fire_triggers(table, TriggerEvent::Delete, Some(row), None)?;
+        }
         Ok(rows.len())
     }
 }
