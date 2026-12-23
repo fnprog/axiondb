@@ -743,6 +743,78 @@ impl<E: Environment> TableEngine<E> {
         Ok(updated)
     }
 
+    pub fn drop_column(&mut self, table: &str, column_name: &str) -> Result<TableSchema, SchemaError> {
+        let schema = self.get_table(table)?;
+        let Some(col_idx) = schema.column_index(column_name) else {
+            return Err(SchemaError::ColumnNotFound(column_name.to_string()));
+        };
+        if col_idx == schema.pk_idx {
+            return Err(SchemaError::ParseError(format!(
+                "cannot drop primary key column \"{column_name}\""
+            )));
+        }
+        if schema.checks.iter().any(|c| c.column == column_name) {
+            return Err(SchemaError::ParseError(format!(
+                "cannot drop column \"{column_name}\": referenced by CHECK constraint"
+            )));
+        }
+        if schema.foreign_keys.iter().any(|fk| fk.column == column_name) {
+            return Err(SchemaError::ParseError(format!(
+                "cannot drop column \"{column_name}\": referenced by foreign key"
+            )));
+        }
+        for other in self.all_schemas()? {
+            if other.name != table
+                && other
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.ref_table == table && fk.ref_column == column_name)
+            {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": referenced by foreign key on \"{}\"",
+                    other.name
+                )));
+            }
+        }
+        let rows = self.scan_schema_rows(&schema)?;
+        let mut batch = WriteBatch::new();
+        let mut updated = schema.clone();
+        let dropped_indexes: Vec<IndexDef> = updated
+            .indexes
+            .iter()
+            .filter(|idx| idx.column_idx == col_idx)
+            .cloned()
+            .collect();
+        for idx in &dropped_indexes {
+            let (start, end) = index_scan_bounds(updated.id, idx.id, idx.unique);
+            for (key, _) in self.store.scan(&start, &end)? {
+                batch.delete(key);
+            }
+        }
+        updated.indexes.retain(|idx| idx.column_idx != col_idx);
+        for idx in &mut updated.indexes {
+            if idx.column_idx > col_idx {
+                idx.column_idx -= 1;
+            }
+        }
+        updated.columns.remove(col_idx);
+        if updated.pk_idx > col_idx {
+            updated.pk_idx -= 1;
+        }
+        for row in rows {
+            let mut new_row = row.clone();
+            new_row.remove(col_idx);
+            let encoded_pk = encode_key_value(&new_row[updated.pk_idx]);
+            batch.put(row_key(updated.id, &encoded_pk), encode_row(&new_row));
+        }
+        let meta = self.next_catalog_info(updated.clone())?;
+        batch.put(catalog_table_key(&updated.name), updated.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(updated)
+    }
+
     pub fn rename_column(
         &mut self,
         table: &str,

@@ -134,6 +134,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL boolean predicate trees (`AND`/`OR`/`NOT`, parentheses, precedence, three-valued NULL logic) across scans/joins/CTEs/DML
 - [x] SQL foreign-key `ON DELETE CASCADE` (recursive) and `ON DELETE SET NULL` actions with nullable-column validation
 - [x] SQL `IS [NOT] TRUE`/`FALSE` predicates and `SHOW VIEWS` / `SHOW INDEXES [FROM table]` introspection
+- [x] `ALTER TABLE ... DROP [COLUMN]` with row rewrite, dependent-index removal, PK/index adjustment, and constraint-reference rejection
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

@@ -118,7 +118,7 @@ fn alter_table_add_column_validation_errors() {
         .unwrap_err();
     assert!(matches!(err, SchemaError::TableNotFound(_)));
     let err = engine
-        .execute_sql("ALTER TABLE items DROP COLUMN label;")
+        .execute_sql("ALTER TABLE items DROP COLUMN id;")
         .unwrap_err();
     assert!(matches!(err, SchemaError::ParseError(_)));
 }

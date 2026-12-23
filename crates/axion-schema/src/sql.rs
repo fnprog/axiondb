@@ -544,6 +544,10 @@ enum Stmt {
         old_name: String,
         new_name: String,
     },
+    AlterTableDropColumn {
+        table: String,
+        column: String,
+    },
     AlterTableAddCheck {
         table: String,
         check: CheckDef,
@@ -1733,6 +1737,11 @@ impl<'a> Parser<'a> {
                 old_name,
                 new_name,
             });
+        }
+        if self.eat_ident("drop") {
+            let _ = self.eat_ident("column");
+            let column = self.expect_ident()?;
+            return Ok(Stmt::AlterTableDropColumn { table, column });
         }
         self.expect_kw("add")?;
         if self.eat_ident("constraint") {
@@ -4993,6 +5002,12 @@ impl<E: Environment> TableEngine<E> {
                 new_name,
             } => {
                 self.rename_column(&table, &old_name, &new_name)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::AlterTableDropColumn { table, column } => {
+                self.drop_column(&table, &column)?;
                 Ok(QueryResult::Command {
                     tag: "ALTER TABLE".to_string(),
                 })
