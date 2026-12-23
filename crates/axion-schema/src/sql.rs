@@ -1,5 +1,6 @@
 //! SQL tokenizer, recursive-descent parser, index-aware planner, and executor.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -451,6 +452,16 @@ enum Stmt {
         predicates: Vec<Predicate>,
     },
     ShowTables,
+    CreateView {
+        name: String,
+        query_sql: String,
+        replace: bool,
+        if_not_exists: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
     SelectLiteral {
         name: String,
         col_type: ColumnType,
@@ -470,6 +481,46 @@ enum Stmt {
         offset: Option<usize>,
     },
     NoOpCommand(String),
+}
+
+fn render_sql_tokens(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        match tok {
+            Token::Ident(s) => out.push_str(s),
+            Token::Str(s) => {
+                out.push('\'');
+                for ch in s.chars() {
+                    if ch == '\'' {
+                        out.push_str("''");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('\'');
+            }
+            Token::Int(v) => out.push_str(&v.to_string()),
+            Token::Float(v) => {
+                let rendered = format!("{v:?}");
+                out.push_str(&rendered);
+            }
+            Token::Comma => out.push(','),
+            Token::Semicolon => out.push(';'),
+            Token::LParen => out.push('('),
+            Token::RParen => out.push(')'),
+            Token::Star => out.push('*'),
+            Token::Eq => out.push('='),
+            Token::Neq => out.push_str("!="),
+            Token::Lt => out.push('<'),
+            Token::Le => out.push_str("<="),
+            Token::Gt => out.push('>'),
+            Token::Ge => out.push_str(">="),
+        }
+    }
+    out
 }
 
 struct Parser<'a> {
@@ -567,6 +618,7 @@ impl<'a> Parser<'a> {
             "with" => self.parse_with(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
+            "drop" => self.parse_drop(),
             "show" => {
                 self.expect_kw("tables")?;
                 Ok(Stmt::ShowTables)
@@ -599,6 +651,44 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create(&mut self) -> Result<Stmt, SchemaError> {
+        let replace = if self.eat_ident("or") {
+            self.expect_kw("replace")?;
+            true
+        } else {
+            false
+        };
+        if self.eat_ident("view") {
+            let if_not_exists = if replace {
+                false
+            } else {
+                self.eat_if_not_exists()?
+            };
+            let name = self.expect_ident()?;
+            self.expect_kw("as")?;
+            let start = self.pos;
+            if self.eat_ident("select") {
+                let _query = self.parse_select()?;
+            } else if self.eat_ident("with") {
+                let _query = self.parse_with()?;
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected SELECT after CREATE VIEW ... AS".to_string(),
+                ));
+            }
+            let end = self.pos;
+            let query_sql = render_sql_tokens(&self.tokens[start..end]);
+            return Ok(Stmt::CreateView {
+                name,
+                query_sql,
+                replace,
+                if_not_exists,
+            });
+        }
+        if replace {
+            return Err(SchemaError::ParseError(
+                "expected VIEW after CREATE OR REPLACE".to_string(),
+            ));
+        }
         if self.eat_ident("table") {
             let if_not_exists = self.eat_if_not_exists()?;
             let name = self.expect_ident()?;
@@ -1284,6 +1374,18 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         Ok(Stmt::Delete { table, predicates })
+    }
+
+    fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
+        self.expect_kw("view")?;
+        let if_exists = if self.eat_ident("if") {
+            self.expect_kw("exists")?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_ident()?;
+        Ok(Stmt::DropView { name, if_exists })
     }
 
     fn parse_subquery(&mut self) -> Result<Box<Stmt>, SchemaError> {
@@ -1976,6 +2078,27 @@ fn join_columns_from_schema(
         .collect()
 }
 
+fn parse_single_query(sql: &str) -> Result<Stmt, SchemaError> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    let mut stmts = parser.parse_all()?;
+    if stmts.len() != 1 {
+        return Err(SchemaError::ParseError(
+            "view definition must contain exactly one query".to_string(),
+        ));
+    }
+    let stmt = stmts.pop().unwrap();
+    match stmt {
+        Stmt::Select { .. } | Stmt::SetOp { .. } | Stmt::With { .. } => Ok(stmt),
+        _ => Err(SchemaError::ParseError(
+            "view definition must be a SELECT query".to_string(),
+        )),
+    }
+}
+
 impl<E: Environment> TableEngine<E> {
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
@@ -2225,6 +2348,47 @@ impl<E: Environment> TableEngine<E> {
                 next_index_id: 1,
             };
             Ok((schema, cte.rows.clone()))
+        } else if let Some(query_sql) = self.get_view_sql(name)? {
+            thread_local! {
+                static VIEW_DEPTH: Cell<usize> = const { Cell::new(0) };
+            }
+            const MAX_VIEW_DEPTH: usize = 32;
+            let depth = VIEW_DEPTH.with(|cell| {
+                let next = cell.get() + 1;
+                cell.set(next);
+                next
+            });
+            if depth > MAX_VIEW_DEPTH {
+                VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+                return Err(SchemaError::ParseError(format!(
+                    "view nesting exceeded {MAX_VIEW_DEPTH} levels (possible cycle) at \"{name}\""
+                )));
+            }
+            let result = (|| {
+                let stmt = parse_single_query(&query_sql)?;
+                let (columns, rows) =
+                    self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+                let schema = TableSchema {
+                    id: 0,
+                    name: name.to_string(),
+                    columns: columns
+                        .into_iter()
+                        .map(|(col_name, col_type)| ColumnDef {
+                            name: col_name,
+                            col_type,
+                            nullable: true,
+                            primary_key: false,
+                            unique: false,
+                        })
+                        .collect(),
+                    pk_idx: 0,
+                    indexes: Vec::new(),
+                    next_index_id: 1,
+                };
+                Ok((schema, rows))
+            })();
+            VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+            result
         } else {
             let schema = self.get_table(name)?;
             let rows = self.scan_table(name)?;
@@ -2367,6 +2531,15 @@ impl<E: Environment> TableEngine<E> {
         filters: &[RowFilter],
     ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), SchemaError> {
         match stmt {
+            Stmt::With { ctes, body } => {
+                let mut cte_map: BTreeMap<String, CteTable> = BTreeMap::new();
+                for (name, query) in ctes {
+                    let (columns, rows) =
+                        self.eval_subquery(query, &cte_map, outer, filters)?;
+                    cte_map.insert(name.clone(), CteTable { columns, rows });
+                }
+                self.eval_subquery(body, &cte_map, outer, filters)
+            }
             Stmt::Select {
                 projection,
                 table,
@@ -3313,10 +3486,12 @@ impl<E: Environment> TableEngine<E> {
                     .iter()
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
                 let has_items = matches!(projection, Projection::Items(_));
+                let is_view = self.get_view_sql(&table)?.is_some();
                 if !joins.is_empty()
                     || alias.is_some()
                     || has_subquery
                     || has_items
+                    || is_view
                     || !group_by.is_empty()
                     || !having.is_empty()
                 {
@@ -3489,6 +3664,23 @@ impl<E: Environment> TableEngine<E> {
                     columns,
                     rows,
                     plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::CreateView {
+                name,
+                query_sql,
+                replace,
+                if_not_exists,
+            } => {
+                self.create_view(&name, &query_sql, replace, if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE VIEW".to_string(),
+                })
+            }
+            Stmt::DropView { name, if_exists } => {
+                self.drop_view(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP VIEW".to_string(),
                 })
             }
             Stmt::ShowTables => {

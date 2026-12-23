@@ -6,10 +6,10 @@ use axion_hal::{crc32c, Environment};
 use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
-    catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key, decode_row,
-    encode_key_value, encode_row, encoded_value_len, non_unique_index_key,
-    non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
-    unique_index_key,
+    catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key,
+    catalog_view_bounds, catalog_view_key, decode_row, encode_key_value, encode_row,
+    encoded_value_len, non_unique_index_key, non_unique_index_prefix_bounds, prefix_end, row_key,
+    row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::types::{ColumnDef, IndexDef, RowFilter, SchemaError, TableSchema, Value};
 
@@ -406,6 +406,71 @@ impl<E: Environment> TableEngine<E> {
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(schema)
+    }
+
+    pub fn get_view_sql(&self, name: &str) -> Result<Option<String>, SchemaError> {
+        let Some(bytes) = self.store.get(&catalog_view_key(name))? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| SchemaError::CorruptCatalog(format!("invalid UTF-8 in view \"{name}\"")))
+    }
+
+    pub fn list_views(&self) -> Result<Vec<String>, SchemaError> {
+        let (start, end) = catalog_view_bounds();
+        let prefix = b"__cat:view:";
+        let pairs = self.store.scan(&start, &end)?;
+        let mut names = Vec::with_capacity(pairs.len());
+        for (key, _) in pairs {
+            let name_bytes = key.get(prefix.len()..).ok_or_else(|| {
+                SchemaError::CorruptCatalog("invalid view catalog key".to_string())
+            })?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| SchemaError::CorruptCatalog("invalid view name UTF-8".to_string()))?;
+            names.push(name.to_string());
+        }
+        Ok(names)
+    }
+
+    pub fn create_view(
+        &mut self,
+        name: &str,
+        query_sql: &str,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_table_key(name))?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create view \"{name}\": a table with that name exists"
+            )));
+        }
+        let existed = self.store.get(&catalog_view_key(name))?.is_some();
+        if existed && !replace {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ViewAlreadyExists(name.to_string()));
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_view_key(name), query_sql.as_bytes().to_vec());
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn drop_view(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_view_key(name))?.is_none() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ViewNotFound(name.to_string()));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(catalog_view_key(name));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
     }
 
     pub fn create_index(

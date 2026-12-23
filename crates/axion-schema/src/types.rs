@@ -366,6 +366,8 @@ impl<'a> BytesReader<'a> {
 pub enum SchemaError {
     TableAlreadyExists(String),
     TableNotFound(String),
+    ViewAlreadyExists(String),
+    ViewNotFound(String),
     IndexAlreadyExists(String),
     ColumnNotFound(String),
     DuplicateColumn(String),
@@ -383,8 +385,10 @@ pub enum SchemaError {
 impl SchemaError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
-            SchemaError::TableAlreadyExists(_) | SchemaError::IndexAlreadyExists(_) => "42P07",
-            SchemaError::TableNotFound(_) => "42P01",
+            SchemaError::TableAlreadyExists(_)
+            | SchemaError::IndexAlreadyExists(_)
+            | SchemaError::ViewAlreadyExists(_) => "42P07",
+            SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
             SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
             SchemaError::MissingPrimaryKey(_) | SchemaError::ParseError(_) => "42601",
             SchemaError::TypeMismatch { .. } => "22P02",
@@ -403,6 +407,8 @@ impl fmt::Display for SchemaError {
         match self {
             SchemaError::TableAlreadyExists(t) => write!(f, "table \"{t}\" already exists"),
             SchemaError::TableNotFound(t) => write!(f, "table \"{t}\" does not exist"),
+            SchemaError::ViewAlreadyExists(v) => write!(f, "view \"{v}\" already exists"),
+            SchemaError::ViewNotFound(v) => write!(f, "view \"{v}\" does not exist"),
             SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
             SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),
             SchemaError::DuplicateColumn(c) => write!(f, "duplicate column \"{c}\""),
