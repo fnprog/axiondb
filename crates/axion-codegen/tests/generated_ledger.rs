@@ -84,21 +84,21 @@ impl<E: Environment> GeneratedDb<E> {
         engine.create_table(
             "user",
             vec![
-                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true },
-                ColumnDef { name: "email".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true },
-                ColumnDef { name: "name".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false },
-                ColumnDef { name: "age".to_string(), col_type: ColumnType::Int, nullable: true, primary_key: false, unique: false },
+                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None },
+                ColumnDef { name: "email".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true, default: None },
+                ColumnDef { name: "name".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: false, default: None },
+                ColumnDef { name: "age".to_string(), col_type: ColumnType::Int, nullable: true, primary_key: false, unique: false, default: None },
             ],
             true,
         )?;
         engine.create_table(
             "account",
             vec![
-                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true },
-                ColumnDef { name: "owner_id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false },
-                ColumnDef { name: "code".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true },
-                ColumnDef { name: "balance".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false },
-                ColumnDef { name: "active".to_string(), col_type: ColumnType::Bool, nullable: false, primary_key: false, unique: false },
+                ColumnDef { name: "id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: true, unique: true, default: None },
+                ColumnDef { name: "owner_id".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None },
+                ColumnDef { name: "code".to_string(), col_type: ColumnType::Text, nullable: false, primary_key: false, unique: true, default: None },
+                ColumnDef { name: "balance".to_string(), col_type: ColumnType::Int, nullable: false, primary_key: false, unique: false, default: None },
+                ColumnDef { name: "active".to_string(), col_type: ColumnType::Bool, nullable: false, primary_key: false, unique: false, default: None },
             ],
             true,
         )?;

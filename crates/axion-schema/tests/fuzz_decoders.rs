@@ -32,6 +32,7 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
                 nullable: false,
                 primary_key: true,
                 unique: true,
+                default: None,
             },
             ColumnDef {
                 name: "name".to_string(),
@@ -39,6 +40,7 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
                 nullable: true,
                 primary_key: false,
                 unique: false,
+                default: None,
             },
         ],
         pk_idx: 0,

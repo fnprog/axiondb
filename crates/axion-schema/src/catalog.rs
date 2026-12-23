@@ -410,6 +410,15 @@ impl<E: Environment> TableEngine<E> {
                 col.unique = true;
                 pk_idx = Some(i);
             }
+            if let Some(default) = &col.default {
+                let coerced = default.coerce_for_column(col.col_type)?;
+                if coerced.is_null() && !col.nullable {
+                    return Err(SchemaError::NotNullViolation {
+                        column: col.name.clone(),
+                    });
+                }
+                col.default = Some(coerced);
+            }
         }
 
         let pk_idx = pk_idx.ok_or_else(|| SchemaError::MissingPrimaryKey(name.to_string()))?;
@@ -597,20 +606,45 @@ impl<E: Environment> TableEngine<E> {
     pub fn alter_table_add_column(
         &mut self,
         table: &str,
-        column: ColumnDef,
+        mut column: ColumnDef,
     ) -> Result<TableSchema, SchemaError> {
         let mut schema = self.get_table(table)?;
-        if !column.nullable || column.primary_key || column.unique {
+        if column.primary_key || column.unique {
             return Err(SchemaError::ParseError(format!(
-                "ALTER TABLE ADD COLUMN only supports nullable columns without PRIMARY KEY or UNIQUE on \"{table}\""
+                "ALTER TABLE ADD COLUMN does not support PRIMARY KEY or UNIQUE on \"{table}\""
+            )));
+        }
+        if let Some(default) = &column.default {
+            let coerced = default.coerce_for_column(column.col_type)?;
+            if coerced.is_null() && !column.nullable {
+                return Err(SchemaError::NotNullViolation {
+                    column: column.name.clone(),
+                });
+            }
+            column.default = Some(coerced);
+        }
+        if !column.nullable && column.default.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "ALTER TABLE ADD COLUMN requires nullable column or DEFAULT for NOT NULL column \"{}\" on \"{table}\"",
+                column.name
             )));
         }
         if schema.column_index(&column.name).is_some() {
             return Err(SchemaError::DuplicateColumn(column.name));
         }
+        let old_rows = self.scan_schema_rows(&schema)?;
+        let default_value = column.default.clone().unwrap_or(Value::Null);
+        let rewrite_rows = column.default.is_some();
         schema.columns.push(column);
         let meta = self.next_catalog_info(schema.clone())?;
         let mut batch = WriteBatch::new();
+        if rewrite_rows {
+            for mut row in old_rows {
+                row.push(default_value.clone());
+                let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+                batch.put(row_key(schema.id, &encoded_pk), encode_row(&row));
+            }
+        }
         batch.put(catalog_table_key(&schema.name), schema.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;

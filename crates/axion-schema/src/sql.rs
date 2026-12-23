@@ -1049,6 +1049,7 @@ impl<'a> Parser<'a> {
         let mut nullable = true;
         let mut primary_key = false;
         let mut unique = false;
+        let mut default: Option<Value> = None;
 
         loop {
             if self.eat_ident("primary") {
@@ -1063,6 +1064,13 @@ impl<'a> Parser<'a> {
                 nullable = false;
             } else if self.eat_ident("null") {
                 nullable = true;
+            } else if self.eat_ident("default") {
+                if default.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "duplicate DEFAULT clause on column \"{name}\""
+                    )));
+                }
+                default = Some(self.parse_value()?);
             } else {
                 break;
             }
@@ -1074,6 +1082,7 @@ impl<'a> Parser<'a> {
             nullable,
             primary_key,
             unique,
+            default,
         })
     }
 
@@ -3494,6 +3503,7 @@ impl<E: Environment> TableEngine<E> {
                     nullable: true,
                     primary_key: false,
                     unique: false,
+                    default: None,
                 })
                 .collect();
             let schema = TableSchema {
@@ -3538,6 +3548,7 @@ impl<E: Environment> TableEngine<E> {
                             nullable: true,
                             primary_key: false,
                             unique: false,
+                            default: None,
                         })
                         .collect(),
                     pk_idx: 0,
@@ -4828,7 +4839,11 @@ impl<E: Environment> TableEngine<E> {
                                 row.len()
                             )));
                         }
-                        let mut full = vec![Value::Null; schema.columns.len()];
+                        let mut full: Vec<Value> = schema
+                            .columns
+                            .iter()
+                            .map(|col| col.default.clone().unwrap_or(Value::Null))
+                            .collect();
                         for (val, &target_idx) in row.into_iter().zip(&col_indices) {
                             full[target_idx] = val;
                         }

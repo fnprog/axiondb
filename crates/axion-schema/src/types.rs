@@ -191,6 +191,7 @@ pub struct ColumnDef {
     pub nullable: bool,
     pub primary_key: bool,
     pub unique: bool,
+    pub default: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,9 +308,10 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 3;
+const SCHEMA_VERSION: u8 = 4;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
+const SCHEMA_VERSION_V3: u8 = 3;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -336,6 +338,15 @@ impl TableSchema {
             buf.push(u8::from(col.nullable));
             buf.push(u8::from(col.primary_key));
             buf.push(u8::from(col.unique));
+            match &col.default {
+                None => buf.push(0),
+                Some(value) => {
+                    buf.push(1);
+                    let encoded = crate::codec::encode_row(std::slice::from_ref(value));
+                    buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&encoded);
+                }
+            }
         }
 
         buf.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
@@ -374,6 +385,7 @@ impl TableSchema {
         let version = r.read_u8()?;
         if magic != SCHEMA_MAGIC
             || (version != SCHEMA_VERSION
+                && version != SCHEMA_VERSION_V3
                 && version != SCHEMA_VERSION_V2
                 && version != SCHEMA_VERSION_V1)
         {
@@ -394,12 +406,36 @@ impl TableSchema {
             let nullable = r.read_u8()? != 0;
             let primary_key = r.read_u8()? != 0;
             let unique = r.read_u8()? != 0;
+            let default = if version >= SCHEMA_VERSION {
+                match r.read_u8()? {
+                    0 => None,
+                    1 => {
+                        let len = r.read_u32()? as usize;
+                        let raw = r.take(len)?;
+                        let mut values = crate::codec::decode_row(raw)?;
+                        if values.len() != 1 {
+                            return Err(SchemaError::CorruptCatalog(
+                                "column default must contain exactly one value".to_string(),
+                            ));
+                        }
+                        Some(values.pop().unwrap())
+                    }
+                    tag => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "invalid column default tag {tag}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
             columns.push(ColumnDef {
                 name: col_name,
                 col_type,
                 nullable,
                 primary_key,
                 unique,
+                default,
             });
         }
 
