@@ -8,7 +8,7 @@ pub mod sql;
 pub mod stats;
 pub mod types;
 
-pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
+pub use catalog::{CatalogInfo, HistoryOp, HistoryRecord, TableEngine, MAX_TRIGGER_DEPTH};
 pub use cdc::{
     CdcMeta, ChangeBatch, ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef, JsonlSink,
     MemorySink,

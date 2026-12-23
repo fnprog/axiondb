@@ -538,6 +538,7 @@ pub(crate) enum OnConflict {
 pub(crate) struct JoinClause {
     pub(crate) table: String,
     pub(crate) alias: Option<String>,
+    pub(crate) as_of: Option<u64>,
     pub(crate) join_type: JoinType,
     pub(crate) on: Vec<(String, String)>,
 }
@@ -569,6 +570,7 @@ pub(crate) enum Stmt {
         projection: Projection,
         table: String,
         alias: Option<String>,
+        as_of: Option<u64>,
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
         group_by: Vec<KeyExpr>,
@@ -1782,38 +1784,62 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_table_ref(&mut self) -> Result<(String, Option<String>), SchemaError> {
+    fn parse_as_of_seq(&mut self) -> Result<u64, SchemaError> {
+        match self.next().cloned() {
+            Some(Token::Int(v)) if v >= 0 => Ok(v as u64),
+            Some(Token::Int(v)) => Err(SchemaError::ParseError(format!(
+                "AS OF sequence must be non-negative, got {v}"
+            ))),
+            other => Err(SchemaError::ParseError(format!(
+                "AS OF requires a non-negative integer sequence number, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_table_ref(
+        &mut self,
+    ) -> Result<(String, Option<String>, Option<u64>), SchemaError> {
         let table = self.expect_ident()?;
-        let alias = if self.eat_ident("as") {
-            Some(self.expect_ident()?)
-        } else if let Some(Token::Ident(next)) = self.peek() {
-            if matches!(
-                next.as_str(),
-                "where"
-                    | "join"
-                    | "inner"
-                    | "left"
-                    | "right"
-                    | "full"
-                    | "cross"
-                    | "on"
-                    | "order"
-                    | "limit"
-                    | "group"
-                    | "having"
-                    | "offset"
-                    | "union"
-                    | "intersect"
-                    | "except"
-            ) {
-                None
+        let mut alias = None;
+        let mut as_of = None;
+        if self.eat_ident("as") {
+            if self.eat_ident("of") {
+                as_of = Some(self.parse_as_of_seq()?);
             } else {
-                Some(self.expect_ident()?)
+                alias = Some(self.expect_ident()?);
             }
-        } else {
-            None
-        };
-        Ok((table, alias))
+        }
+        if alias.is_none() {
+            let can_alias = if self.eat_ident("as") {
+                true
+            } else if let Some(Token::Ident(next)) = self.peek() {
+                !matches!(
+                    next.as_str(),
+                    "where"
+                        | "join"
+                        | "inner"
+                        | "left"
+                        | "right"
+                        | "full"
+                        | "cross"
+                        | "on"
+                        | "order"
+                        | "limit"
+                        | "group"
+                        | "having"
+                        | "offset"
+                        | "union"
+                        | "intersect"
+                        | "except"
+                )
+            } else {
+                false
+            };
+            if can_alias {
+                alias = Some(self.expect_ident()?);
+            }
+        }
+        Ok((table, alias, as_of))
     }
 
     fn parse_select_core(&mut self) -> Result<Stmt, SchemaError> {
@@ -1887,7 +1913,7 @@ impl<'a> Parser<'a> {
         };
 
         self.expect_kw("from")?;
-        let (table, alias) = self.parse_table_ref()?;
+        let (table, alias, as_of) = self.parse_table_ref()?;
         let mut joins = Vec::new();
         loop {
             let join_type = if self.eat_ident("join") {
@@ -1905,7 +1931,7 @@ impl<'a> Parser<'a> {
             let Some(join_type) = join_type else {
                 break;
             };
-            let (join_table, join_alias) = self.parse_table_ref()?;
+            let (join_table, join_alias, join_as_of) = self.parse_table_ref()?;
             self.expect_kw("on")?;
             let mut on = Vec::new();
             loop {
@@ -1926,6 +1952,7 @@ impl<'a> Parser<'a> {
             joins.push(JoinClause {
                 table: join_table,
                 alias: join_alias,
+                as_of: join_as_of,
                 join_type,
                 on,
             });
@@ -1958,6 +1985,7 @@ impl<'a> Parser<'a> {
             projection,
             table,
             alias,
+            as_of,
             joins,
             predicates,
             group_by,
@@ -1978,6 +2006,7 @@ impl<'a> Parser<'a> {
                 projection,
                 table,
                 alias,
+                as_of,
                 joins,
                 predicates,
                 group_by,
@@ -1988,6 +2017,7 @@ impl<'a> Parser<'a> {
                 projection,
                 table,
                 alias,
+                as_of,
                 joins,
                 predicates,
                 group_by,
@@ -5245,9 +5275,15 @@ impl<E: Environment> TableEngine<E> {
     fn load_source(
         &self,
         name: &str,
+        as_of: Option<u64>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
     ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
+        if as_of.is_some() && (ctes.contains_key(name) || self.get_view_sql(name)?.is_some()) {
+            return Err(SchemaError::ParseError(format!(
+                "AS OF is only supported on base tables, not \"{name}\""
+            )));
+        }
         if let Some(cte) = ctes.get(name) {
             let columns = cte
                 .columns
@@ -5320,7 +5356,10 @@ impl<E: Environment> TableEngine<E> {
             result
         } else {
             let schema = self.get_table(name)?;
-            let rows = self.scan_table(name)?;
+            let rows = match as_of {
+                Some(seq) => self.scan_table_as_of(name, seq)?,
+                None => self.scan_table(name)?,
+            };
             let mut filtered = Vec::with_capacity(rows.len());
             for row in rows {
                 if row_satisfies_filters(name, &schema, &row, filters)? {
@@ -5594,6 +5633,7 @@ impl<E: Environment> TableEngine<E> {
                 projection,
                 table,
                 alias,
+                as_of,
                 joins,
                 predicates,
                 group_by,
@@ -5607,6 +5647,7 @@ impl<E: Environment> TableEngine<E> {
                     projection.clone(),
                     table,
                     alias.as_deref(),
+                    *as_of,
                     joins,
                     predicates,
                     group_by.as_slice(),
@@ -5921,6 +5962,7 @@ impl<E: Environment> TableEngine<E> {
         projection: Projection,
         table: &str,
         alias: Option<&str>,
+        base_as_of: Option<u64>,
         joins: &[JoinClause],
         predicates: &[Predicate],
         group_by: &[KeyExpr],
@@ -5936,7 +5978,7 @@ impl<E: Environment> TableEngine<E> {
         let funcs = self.all_functions_map()?;
         // Load every source once, then let the rule optimizer plan pushdown,
         // pruning, and join order over a uniform logical plan.
-        let (left_schema, base_rows) = self.load_source(table, ctes, filters)?;
+        let (left_schema, base_rows) = self.load_source(table, base_as_of, ctes, filters)?;
         let base_estimate = self.source_row_estimate(table, base_rows.len(), ctes);
         let base_source = make_source_node(
             0,
@@ -5954,7 +5996,7 @@ impl<E: Environment> TableEngine<E> {
         let mut join_nodes = Vec::with_capacity(joins.len());
         for (idx, join) in joins.iter().enumerate() {
             let (right_schema, right_rows) =
-                self.load_source(&join.table, ctes, filters)?;
+                self.load_source(&join.table, join.as_of, ctes, filters)?;
             let estimate =
                 self.source_row_estimate(&join.table, right_rows.len(), ctes);
             let source = make_source_node(
@@ -7205,6 +7247,7 @@ impl<E: Environment> TableEngine<E> {
             projection,
             table,
             alias,
+            as_of,
             joins,
             predicates,
             group_by,
@@ -7216,7 +7259,7 @@ impl<E: Environment> TableEngine<E> {
             return Ok(None);
         };
         let ctes = BTreeMap::new();
-        let (base_schema, base_rows) = self.load_source(table, &ctes, filters)?;
+        let (base_schema, base_rows) = self.load_source(table, *as_of, &ctes, filters)?;
         let base_estimate = self.source_row_estimate(table, base_rows.len(), &ctes);
         let base_source = make_source_node(
             0,
@@ -7232,7 +7275,7 @@ impl<E: Environment> TableEngine<E> {
         let mut join_nodes = Vec::with_capacity(joins.len());
         for (idx, join) in joins.iter().enumerate() {
             let (right_schema, right_rows) =
-                self.load_source(&join.table, &ctes, filters)?;
+                self.load_source(&join.table, join.as_of, &ctes, filters)?;
             let estimate =
                 self.source_row_estimate(&join.table, right_rows.len(), &ctes);
             let source = make_source_node(
@@ -7559,6 +7602,7 @@ impl<E: Environment> TableEngine<E> {
                 projection,
                 table,
                 alias,
+                as_of,
                 joins,
                 predicates,
                 group_by,
@@ -7576,7 +7620,8 @@ impl<E: Environment> TableEngine<E> {
                 let has_ordinal_order = order_by
                     .iter()
                     .any(|(key, _)| matches!(key, KeyExpr::Ordinal(_)));
-                if !joins.is_empty()
+                if as_of.is_some()
+                    || !joins.is_empty()
                     || alias.is_some()
                     || has_subquery
                     || has_items
@@ -7590,6 +7635,7 @@ impl<E: Environment> TableEngine<E> {
                         projection,
                         &table,
                         alias.as_deref(),
+                        as_of,
                         &joins,
                         &predicates,
                         group_by.as_slice(),
@@ -8345,6 +8391,7 @@ impl<E: Environment> TableEngine<E> {
                         projection,
                         table,
                         alias,
+                        as_of,
                         joins,
                         predicates,
                         group_by,
@@ -8357,6 +8404,7 @@ impl<E: Environment> TableEngine<E> {
                         projection,
                         &table,
                         alias.as_deref(),
+                        as_of,
                         &joins,
                         &predicates,
                         group_by.as_slice(),
