@@ -291,6 +291,9 @@ enum Predicate {
         op: CmpOp,
         val: Value,
     },
+    And(Vec<Predicate>),
+    Or(Vec<Predicate>),
+    Not(Box<Predicate>),
     InList {
         col: String,
         negated: bool,
@@ -1923,132 +1926,169 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
-        let mut preds = Vec::new();
-        loop {
-            if self.eat_ident("not") {
-                self.expect_kw("exists")?;
+        let expr = self.parse_or_predicate()?;
+        match expr {
+            Predicate::And(terms) => Ok(terms),
+            other => Ok(vec![other]),
+        }
+    }
+
+    fn parse_or_predicate(&mut self) -> Result<Predicate, SchemaError> {
+        let mut terms = vec![self.parse_and_predicate()?];
+        while self.eat_ident("or") {
+            terms.push(self.parse_and_predicate()?);
+        }
+        if terms.len() == 1 {
+            Ok(terms.pop().unwrap())
+        } else {
+            Ok(Predicate::Or(terms))
+        }
+    }
+
+    fn parse_and_predicate(&mut self) -> Result<Predicate, SchemaError> {
+        let mut terms = vec![self.parse_not_predicate()?];
+        while self.eat_ident("and") {
+            terms.push(self.parse_not_predicate()?);
+        }
+        if terms.len() == 1 {
+            Ok(terms.pop().unwrap())
+        } else {
+            Ok(Predicate::And(terms))
+        }
+    }
+
+    fn parse_not_predicate(&mut self) -> Result<Predicate, SchemaError> {
+        if self.eat_ident("not") {
+            if self.eat_ident("exists") {
                 let stmt = self.parse_subquery()?;
-                preds.push(Predicate::Exists {
+                return Ok(Predicate::Exists {
                     negated: true,
                     stmt,
                 });
-            } else if self.eat_ident("exists") {
-                let stmt = self.parse_subquery()?;
-                preds.push(Predicate::Exists {
-                    negated: false,
-                    stmt,
-                });
-            } else {
-                let col = self.expect_ident()?;
-                if matches!(self.peek(), Some(Token::LParen)) && is_scalar_function_name(&col) {
-                    let (func, args) = self.parse_scalar_call(&col)?;
-                    let op = self.parse_cmp_op()?;
-                    let val = self.parse_value()?;
-                    preds.push(Predicate::ScalarCmp {
-                        func,
-                        args,
-                        op,
-                        val,
-                    });
-                } else if self.eat_ident("is") {
-                    let negated = self.eat_ident("not");
-                    self.expect_kw("null")?;
-                    preds.push(Predicate::IsNull { col, negated });
-                } else if let Some((case_insensitive, negated)) = self.try_parse_like() {
-                    let pattern = match self.next() {
-                        Some(Token::Str(s)) => s.clone(),
-                        other => {
-                            return Err(SchemaError::ParseError(format!(
-                                "expected string pattern after LIKE, got {other:?}"
-                            )))
-                        }
-                    };
-                    preds.push(Predicate::Like {
-                        col,
-                        pattern,
-                        case_insensitive,
-                        negated,
-                    });
-                } else if self.eat_ident("between") {
-                    let low = self.parse_value()?;
-                    self.expect_kw("and")?;
-                    let high = self.parse_value()?;
-                    preds.push(Predicate::Between {
-                        col,
-                        negated: false,
-                        low,
-                        high,
-                    });
-                } else if self.eat_ident("in") {
-                    preds.push(self.parse_in_predicate(col, false)?);
-                } else if self.eat_ident("not") {
-                    if self.eat_ident("between") {
-                        let low = self.parse_value()?;
-                        self.expect_kw("and")?;
-                        let high = self.parse_value()?;
-                        preds.push(Predicate::Between {
-                            col,
-                            negated: true,
-                            low,
-                            high,
-                        });
-                    } else if self.eat_ident("in") {
-                        preds.push(self.parse_in_predicate(col, true)?);
-                    } else {
-                        return Err(SchemaError::ParseError(
-                            "expected IN or BETWEEN after NOT".to_string(),
-                        ));
-                    }
-                } else {
-                    let op = match self.next() {
-                        Some(Token::Eq) => CmpOp::Eq,
-                        Some(Token::Neq) => CmpOp::Neq,
-                        Some(Token::Lt) => CmpOp::Lt,
-                        Some(Token::Le) => CmpOp::Le,
-                        Some(Token::Gt) => CmpOp::Gt,
-                        Some(Token::Ge) => CmpOp::Ge,
-                        other => {
-                            return Err(SchemaError::ParseError(format!(
-                                "expected comparison operator, got {other:?}"
-                            )))
-                        }
-                    };
-                    if self.eat(&Token::LParen) {
-                        self.expect_kw("select")?;
-                        let stmt = self.parse_select()?;
-                        self.expect(&Token::RParen)?;
-                        preds.push(Predicate::CmpSubquery {
-                            col,
-                            op,
-                            stmt: Box::new(stmt),
-                        });
-                    } else if let Some(Token::Ident(right)) = self.peek().cloned() {
-                        if matches!(right.as_str(), "null" | "true" | "false") {
-                            let val = self.parse_value()?;
-                            preds.push(Predicate::Cmp { col, op, val });
-                        } else {
-                            let right = self.expect_ident()?;
-                            preds.push(Predicate::CmpColumn {
-                                left: col,
-                                op,
-                                right,
-                            });
-                        }
-                    } else {
-                        let val = self.parse_value()?;
-                        preds.push(Predicate::Cmp { col, op, val });
-                    }
-                }
             }
-
-            if self.eat_ident("and") {
-                continue;
-            }
-            break;
+            let inner = self.parse_not_predicate()?;
+            return Ok(Predicate::Not(Box::new(inner)));
         }
-        Ok(preds)
+        if self.eat(&Token::LParen) {
+            let inner = self.parse_or_predicate()?;
+            self.expect(&Token::RParen)?;
+            return Ok(inner);
+        }
+        self.parse_atom_predicate()
     }
 
+    fn parse_atom_predicate(&mut self) -> Result<Predicate, SchemaError> {
+        if self.eat_ident("exists") {
+            let stmt = self.parse_subquery()?;
+            return Ok(Predicate::Exists {
+                negated: false,
+                stmt,
+            });
+        }
+        let col = self.expect_ident()?;
+        if matches!(self.peek(), Some(Token::LParen)) && is_scalar_function_name(&col) {
+            let (func, args) = self.parse_scalar_call(&col)?;
+            let op = self.parse_cmp_op()?;
+            let val = self.parse_value()?;
+            return Ok(Predicate::ScalarCmp {
+                func,
+                args,
+                op,
+                val,
+            });
+        }
+        if self.eat_ident("is") {
+            let negated = self.eat_ident("not");
+            self.expect_kw("null")?;
+            return Ok(Predicate::IsNull { col, negated });
+        }
+        if let Some((case_insensitive, negated)) = self.try_parse_like() {
+            let pattern = match self.next() {
+                Some(Token::Str(s)) => s.clone(),
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected string pattern after LIKE, got {other:?}"
+                    )))
+                }
+            };
+            return Ok(Predicate::Like {
+                col,
+                pattern,
+                case_insensitive,
+                negated,
+            });
+        }
+        if self.eat_ident("between") {
+            let low = self.parse_value()?;
+            self.expect_kw("and")?;
+            let high = self.parse_value()?;
+            return Ok(Predicate::Between {
+                col,
+                negated: false,
+                low,
+                high,
+            });
+        }
+        if self.eat_ident("in") {
+            return self.parse_in_predicate(col, false);
+        }
+        if self.eat_ident("not") {
+            if self.eat_ident("between") {
+                let low = self.parse_value()?;
+                self.expect_kw("and")?;
+                let high = self.parse_value()?;
+                return Ok(Predicate::Between {
+                    col,
+                    negated: true,
+                    low,
+                    high,
+                });
+            }
+            if self.eat_ident("in") {
+                return self.parse_in_predicate(col, true);
+            }
+            return Err(SchemaError::ParseError(
+                "expected IN or BETWEEN after NOT".to_string(),
+            ));
+        }
+        let op = match self.next() {
+            Some(Token::Eq) => CmpOp::Eq,
+            Some(Token::Neq) => CmpOp::Neq,
+            Some(Token::Lt) => CmpOp::Lt,
+            Some(Token::Le) => CmpOp::Le,
+            Some(Token::Gt) => CmpOp::Gt,
+            Some(Token::Ge) => CmpOp::Ge,
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "expected comparison operator, got {other:?}"
+                )))
+            }
+        };
+        if self.eat(&Token::LParen) {
+            self.expect_kw("select")?;
+            let stmt = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Predicate::CmpSubquery {
+                col,
+                op,
+                stmt: Box::new(stmt),
+            });
+        }
+        if let Some(Token::Ident(right)) = self.peek().cloned() {
+            if matches!(right.as_str(), "null" | "true" | "false") {
+                let val = self.parse_value()?;
+                return Ok(Predicate::Cmp { col, op, val });
+            }
+            let right = self.expect_ident()?;
+            return Ok(Predicate::CmpColumn {
+                left: col,
+                op,
+                right,
+            });
+        }
+        let val = self.parse_value()?;
+        Ok(Predicate::Cmp { col, op, val })
+    }
 }
 
 struct BoundPred {
@@ -2079,6 +2119,9 @@ enum BoundPredKind {
         op: CmpOp,
         val: Value,
     },
+    And(Vec<BoundPred>),
+    Or(Vec<BoundPred>),
+    Not(Box<BoundPred>),
 }
 
 fn bind_predicates(
@@ -2128,6 +2171,39 @@ fn bind_predicates(
                         case_insensitive: *case_insensitive,
                         negated: *negated,
                     },
+                });
+            }
+            Predicate::And(subs) => {
+                let mut bound_subs = Vec::new();
+                for sub in subs {
+                    bound_subs.extend(bind_predicates(schema, std::slice::from_ref(sub))?);
+                }
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::And(bound_subs),
+                });
+            }
+            Predicate::Or(subs) => {
+                let mut bound_subs = Vec::with_capacity(subs.len());
+                for sub in subs {
+                    let mut bound = bind_predicates(schema, std::slice::from_ref(sub))?;
+                    bound_subs.push(bound.pop().ok_or_else(|| {
+                        SchemaError::ParseError("empty OR branch".to_string())
+                    })?);
+                }
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::Or(bound_subs),
+                });
+            }
+            Predicate::Not(sub) => {
+                let mut bound = bind_predicates(schema, std::slice::from_ref(sub))?;
+                let inner = bound
+                    .pop()
+                    .ok_or_else(|| SchemaError::ParseError("empty NOT predicate".to_string()))?;
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::Not(Box::new(inner)),
                 });
             }
             Predicate::ScalarCmp {
@@ -2242,12 +2318,17 @@ fn resolve_scoped_col(
 }
 
 fn predicate_has_subquery(pred: &Predicate) -> bool {
-    matches!(
-        pred,
+    match pred {
         Predicate::InSubquery { .. }
-            | Predicate::CmpSubquery { .. }
-            | Predicate::Exists { .. }
-    )
+        | Predicate::CmpSubquery { .. }
+        | Predicate::Exists { .. }
+        | Predicate::CmpColumn { .. } => true,
+        Predicate::And(subs) | Predicate::Or(subs) => {
+            subs.iter().any(predicate_has_subquery)
+        }
+        Predicate::Not(sub) => predicate_has_subquery(sub),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2462,99 +2543,125 @@ fn table_filter_predicates(table: &str, filters: &[RowFilter]) -> Vec<Predicate>
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    fn from_bool(value: bool) -> Self {
+        if value { TriBool::True } else { TriBool::False }
+    }
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (TriBool::False, _) | (_, TriBool::False) => TriBool::False,
+            (TriBool::Unknown, _) | (_, TriBool::Unknown) => TriBool::Unknown,
+            _ => TriBool::True,
+        }
+    }
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
+            (TriBool::Unknown, _) | (_, TriBool::Unknown) => TriBool::Unknown,
+            _ => TriBool::False,
+        }
+    }
+    fn not(self) -> Self {
+        match self {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Unknown => TriBool::Unknown,
+        }
+    }
+}
+
 fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
-    for p in preds {
-        let cell = &row[p.col_idx];
-        match &p.kind {
-            BoundPredKind::IsNull(negated) => {
-                let is_null = cell.is_null();
-                if *negated && is_null {
-                    return false;
-                }
-                if !*negated && !is_null {
-                    return false;
-                }
+    preds
+        .iter()
+        .all(|pred| eval_bound_pred(row, pred) == TriBool::True)
+}
+
+fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
+    let cell = &row[pred.col_idx];
+    match &pred.kind {
+        BoundPredKind::And(subs) => subs
+            .iter()
+            .fold(TriBool::True, |acc, sub| acc.and(eval_bound_pred(row, sub))),
+        BoundPredKind::Or(subs) => subs
+            .iter()
+            .fold(TriBool::False, |acc, sub| acc.or(eval_bound_pred(row, sub))),
+        BoundPredKind::Not(sub) => eval_bound_pred(row, sub).not(),
+        BoundPredKind::IsNull(negated) => {
+            let is_null = cell.is_null();
+            TriBool::from_bool(if *negated { !is_null } else { is_null })
+        }
+        BoundPredKind::Cmp(op, rhs) => {
+            if cell.is_null() || rhs.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(op_matches(op, cmp_value(cell, rhs)))
             }
-            BoundPredKind::Cmp(op, rhs) => {
-                if cell.is_null() || rhs.is_null() {
-                    return false;
-                }
-                let ord = cmp_value(cell, rhs);
-                let ok = match op {
-                    CmpOp::Eq => ord == Ordering::Equal,
-                    CmpOp::Neq => ord != Ordering::Equal,
-                    CmpOp::Lt => ord == Ordering::Less,
-                    CmpOp::Le => ord != Ordering::Greater,
-                    CmpOp::Gt => ord == Ordering::Greater,
-                    CmpOp::Ge => ord != Ordering::Less,
-                };
-                if !ok {
-                    return false;
-                }
+        }
+        BoundPredKind::Like {
+            pattern,
+            case_insensitive,
+            negated,
+        } => {
+            if cell.is_null() {
+                return TriBool::Unknown;
             }
-            BoundPredKind::Like {
-                pattern,
-                case_insensitive,
-                negated,
-            } => {
-                let Value::Text(text) = cell else {
-                    return false;
-                };
-                let ok = like_match(text, pattern, *case_insensitive);
-                if *negated == ok {
-                    return false;
+            match cell {
+                Value::Text(text) => {
+                    let ok = like_match(text, pattern, *case_insensitive);
+                    TriBool::from_bool(if *negated { !ok } else { ok })
                 }
+                _ => TriBool::False,
             }
-            BoundPredKind::InList { values, negated } => {
-                if cell.is_null() {
-                    return false;
-                }
-                let has_null = values.iter().any(|v| v.is_null());
-                let found = values
-                    .iter()
-                    .any(|v| !v.is_null() && cmp_value(cell, v) == Ordering::Equal);
-                let ok = if found {
-                    !*negated
-                } else if has_null {
-                    false
-                } else {
-                    *negated
-                };
-                if !ok {
-                    return false;
-                }
+        }
+        BoundPredKind::InList { values, negated } => {
+            if cell.is_null() {
+                return TriBool::Unknown;
             }
-            BoundPredKind::Between {
-                low,
-                high,
-                negated,
-            } => {
-                if cell.is_null() || low.is_null() || high.is_null() {
-                    return false;
-                }
-                let in_range = cmp_value(cell, low) != Ordering::Less
-                    && cmp_value(cell, high) != Ordering::Greater;
-                if in_range == *negated {
-                    return false;
-                }
+            let has_null = values.iter().any(|v| v.is_null());
+            let found = values
+                .iter()
+                .any(|v| !v.is_null() && cmp_value(cell, v) == Ordering::Equal);
+            if found {
+                TriBool::from_bool(!*negated)
+            } else if has_null {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(*negated)
             }
-            BoundPredKind::ScalarCmp {
-                func,
-                args,
-                op,
-                val,
-            } => {
-                let value = eval_scalar(*func, args, row).unwrap_or(Value::Null);
-                if value.is_null() || val.is_null() {
-                    return false;
-                }
-                if !op_matches(op, cmp_value(&value, val)) {
-                    return false;
-                }
+        }
+        BoundPredKind::Between {
+            low,
+            high,
+            negated,
+        } => {
+            if cell.is_null() || low.is_null() || high.is_null() {
+                return TriBool::Unknown;
+            }
+            let in_range = cmp_value(cell, low) != Ordering::Less
+                && cmp_value(cell, high) != Ordering::Greater;
+            TriBool::from_bool(if *negated { !in_range } else { in_range })
+        }
+        BoundPredKind::ScalarCmp {
+            func,
+            args,
+            op,
+            val,
+        } => {
+            let value = eval_scalar(*func, args, row).unwrap_or(Value::Null);
+            if value.is_null() || val.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(op_matches(op, cmp_value(&value, val)))
             }
         }
     }
-    true
 }
 
 #[derive(Debug, Clone)]
@@ -2692,7 +2799,10 @@ fn bind_predicates_joined(
             Predicate::CmpColumn { .. }
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
-            | Predicate::Exists { .. } => {
+            | Predicate::Exists { .. }
+            | Predicate::And(_)
+            | Predicate::Or(_)
+            | Predicate::Not(_) => {
                 return Err(SchemaError::ParseError(
                     "residual predicate passed to simple binder".to_string(),
                 ))
@@ -3068,7 +3178,10 @@ impl<E: Environment> TableEngine<E> {
                 | BoundPredKind::Like { .. }
                 | BoundPredKind::InList { .. }
                 | BoundPredKind::Between { .. }
-                | BoundPredKind::ScalarCmp { .. } => {}
+                | BoundPredKind::ScalarCmp { .. }
+                | BoundPredKind::And(_)
+                | BoundPredKind::Or(_)
+                | BoundPredKind::Not(_) => {}
             }
         }
 
@@ -3299,181 +3412,213 @@ impl<E: Environment> TableEngine<E> {
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
     ) -> Result<bool, SchemaError> {
-        let sub_outer = Some((columns, row));
         for pred in preds {
-            match pred {
-                Predicate::Cmp { col, op, val } => {
-                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
-                    let rhs = val.coerce_for_column(col_type)?;
-                    if cell.is_null() || rhs.is_null() {
-                        return Ok(false);
-                    }
-                    if !op_matches(op, cmp_value(&cell, &rhs)) {
-                        return Ok(false);
-                    }
-                }
-                Predicate::IsNull { col, negated } => {
-                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
-                    let is_null = cell.is_null();
-                    if *negated == is_null {
-                        return Ok(false);
-                    }
-                }
-                Predicate::Like {
-                    col,
-                    pattern,
-                    case_insensitive,
-                    negated,
-                } => {
-                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
-                    if col_type != ColumnType::Text {
-                        return Err(SchemaError::ParseError(format!(
-                            "LIKE requires a TEXT column, got '{col}'"
-                        )));
-                    }
-                    let Value::Text(text) = cell else {
-                        return Ok(false);
-                    };
-                    let ok = like_match(&text, pattern, *case_insensitive);
-                    if *negated == ok {
-                        return Ok(false);
-                    }
-                }
-                Predicate::CmpColumn { left, op, right } => {
-                    let (lv, _) = resolve_scoped_col(left, columns, row, outer)?;
-                    let (rv, _) = resolve_scoped_col(right, columns, row, outer)?;
-                    if lv.is_null() || rv.is_null() {
-                        return Ok(false);
-                    }
-                    if !op_matches(op, cmp_value(&lv, &rv)) {
-                        return Ok(false);
-                    }
-                }
-                Predicate::ScalarCmp {
-                    func,
-                    args,
-                    op,
-                    val,
-                } => {
-                    let bound_args = bind_scalar_args(args, columns)?;
-                    validate_scalar_arg_types(*func, &bound_args, columns)?;
-                    let value = eval_scalar(*func, &bound_args, row)?;
-                    if value.is_null() || val.is_null() {
-                        return Ok(false);
-                    }
-                    if !op_matches(op, cmp_value(&value, val)) {
-                        return Ok(false);
-                    }
-                }
-                Predicate::InList {
-                    col,
-                    negated,
-                    values,
-                } => {
-                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
-                    if cell.is_null() {
-                        return Ok(false);
-                    }
-                    let mut found = false;
-                    let mut has_null = false;
-                    for value in values {
-                        let coerced = value.coerce_for_column(col_type)?;
-                        if coerced.is_null() {
-                            has_null = true;
-                        } else if cmp_value(&cell, &coerced) == Ordering::Equal {
-                            found = true;
-                            break;
-                        }
-                    }
-                    let ok = if found {
-                        !*negated
-                    } else if has_null {
-                        false
-                    } else {
-                        *negated
-                    };
-                    if !ok {
-                        return Ok(false);
-                    }
-                }
-                Predicate::Between {
-                    col,
-                    negated,
-                    low,
-                    high,
-                } => {
-                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
-                    let low = low.coerce_for_column(col_type)?;
-                    let high = high.coerce_for_column(col_type)?;
-                    if cell.is_null() || low.is_null() || high.is_null() {
-                        return Ok(false);
-                    }
-                    let in_range = cmp_value(&cell, &low) != Ordering::Less
-                        && cmp_value(&cell, &high) != Ordering::Greater;
-                    if in_range == *negated {
-                        return Ok(false);
-                    }
-                }
-                Predicate::InSubquery {
-                    col,
-                    negated,
-                    stmt,
-                } => {
-                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
-                    if col_types.len() != 1 {
-                        return Err(SchemaError::ParseError(
-                            "IN subquery must return exactly one column".to_string(),
-                        ));
-                    }
-                    let found = if cell.is_null() {
-                        false
-                    } else {
-                        rows.iter().any(|sub_row| {
-                            !sub_row[0].is_null()
-                                && cmp_value(&cell, &sub_row[0]) == Ordering::Equal
-                        })
-                    };
-                    let ok = if *negated { !found } else { found };
-                    if !ok {
-                        return Ok(false);
-                    }
-                }
-                Predicate::CmpSubquery { col, op, stmt } => {
-                    let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
-                    let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
-                    if col_types.len() != 1 {
-                        return Err(SchemaError::ParseError(
-                            "scalar subquery must return exactly one column".to_string(),
-                        ));
-                    }
-                    if rows.len() > 1 {
-                        return Err(SchemaError::ParseError(
-                            "scalar subquery returned more than one row".to_string(),
-                        ));
-                    }
-                    let scalar = rows
-                        .first()
-                        .map(|r| r[0].clone())
-                        .unwrap_or(Value::Null);
-                    if cell.is_null() || scalar.is_null() {
-                        return Ok(false);
-                    }
-                    if !op_matches(op, cmp_value(&cell, &scalar)) {
-                        return Ok(false);
-                    }
-                }
-                Predicate::Exists { negated, stmt } => {
-                    let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
-                    let exists = !rows.is_empty();
-                    let ok = if *negated { !exists } else { exists };
-                    if !ok {
-                        return Ok(false);
-                    }
-                }
+            if self.eval_residual_pred(columns, row, pred, outer, ctes, filters)? != TriBool::True {
+                return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    fn eval_residual_pred(
+        &self,
+        columns: &[JoinedColumn],
+        row: &[Value],
+        pred: &Predicate,
+        outer: Option<(&[JoinedColumn], &[Value])>,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+    ) -> Result<TriBool, SchemaError> {
+        let sub_outer = Some((columns, row));
+        match pred {
+            Predicate::And(subs) => {
+                let mut acc = TriBool::True;
+                for sub in subs {
+                    acc = acc.and(self.eval_residual_pred(
+                        columns, row, sub, outer, ctes, filters,
+                    )?);
+                    if acc == TriBool::False {
+                        break;
+                    }
+                }
+                Ok(acc)
+            }
+            Predicate::Or(subs) => {
+                let mut acc = TriBool::False;
+                for sub in subs {
+                    acc = acc.or(self.eval_residual_pred(
+                        columns, row, sub, outer, ctes, filters,
+                    )?);
+                    if acc == TriBool::True {
+                        break;
+                    }
+                }
+                Ok(acc)
+            }
+            Predicate::Not(sub) => Ok(self
+                .eval_residual_pred(columns, row, sub, outer, ctes, filters)?
+                .not()),
+            Predicate::Cmp { col, op, val } => {
+                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let rhs = val.coerce_for_column(col_type)?;
+                if cell.is_null() || rhs.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(&cell, &rhs))))
+            }
+            Predicate::IsNull { col, negated } => {
+                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let is_null = cell.is_null();
+                Ok(TriBool::from_bool(if *negated { !is_null } else { is_null }))
+            }
+            Predicate::Like {
+                col,
+                pattern,
+                case_insensitive,
+                negated,
+            } => {
+                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                if col_type != ColumnType::Text {
+                    return Err(SchemaError::ParseError(format!(
+                        "LIKE requires a TEXT column, got '{col}'"
+                    )));
+                }
+                if cell.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                let Value::Text(text) = cell else {
+                    return Ok(TriBool::False);
+                };
+                let ok = like_match(&text, pattern, *case_insensitive);
+                Ok(TriBool::from_bool(if *negated { !ok } else { ok }))
+            }
+            Predicate::CmpColumn { left, op, right } => {
+                let (lv, _) = resolve_scoped_col(left, columns, row, outer)?;
+                let (rv, _) = resolve_scoped_col(right, columns, row, outer)?;
+                if lv.is_null() || rv.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(&lv, &rv))))
+            }
+            Predicate::ScalarCmp {
+                func,
+                args,
+                op,
+                val,
+            } => {
+                let bound_args = bind_scalar_args(args, columns)?;
+                validate_scalar_arg_types(*func, &bound_args, columns)?;
+                let value = eval_scalar(*func, &bound_args, row)?;
+                if value.is_null() || val.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(&value, val))))
+            }
+            Predicate::InList {
+                col,
+                negated,
+                values,
+            } => {
+                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                if cell.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                let mut found = false;
+                let mut has_null = false;
+                for value in values {
+                    let coerced = value.coerce_for_column(col_type)?;
+                    if coerced.is_null() {
+                        has_null = true;
+                    } else if cmp_value(&cell, &coerced) == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    Ok(TriBool::from_bool(!*negated))
+                } else if has_null {
+                    Ok(TriBool::Unknown)
+                } else {
+                    Ok(TriBool::from_bool(*negated))
+                }
+            }
+            Predicate::Between {
+                col,
+                negated,
+                low,
+                high,
+            } => {
+                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let low = low.coerce_for_column(col_type)?;
+                let high = high.coerce_for_column(col_type)?;
+                if cell.is_null() || low.is_null() || high.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                let in_range = cmp_value(&cell, &low) != Ordering::Less
+                    && cmp_value(&cell, &high) != Ordering::Greater;
+                Ok(TriBool::from_bool(if *negated { !in_range } else { in_range }))
+            }
+            Predicate::InSubquery {
+                col,
+                negated,
+                stmt,
+            } => {
+                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
+                if col_types.len() != 1 {
+                    return Err(SchemaError::ParseError(
+                        "IN subquery must return exactly one column".to_string(),
+                    ));
+                }
+                if cell.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                let mut found = false;
+                let mut has_null = false;
+                for sub_row in &rows {
+                    if sub_row[0].is_null() {
+                        has_null = true;
+                    } else if cmp_value(&cell, &sub_row[0]) == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    Ok(TriBool::from_bool(!*negated))
+                } else if has_null {
+                    Ok(TriBool::Unknown)
+                } else {
+                    Ok(TriBool::from_bool(*negated))
+                }
+            }
+            Predicate::CmpSubquery { col, op, stmt } => {
+                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
+                if col_types.len() != 1 {
+                    return Err(SchemaError::ParseError(
+                        "scalar subquery must return exactly one column".to_string(),
+                    ));
+                }
+                if rows.len() > 1 {
+                    return Err(SchemaError::ParseError(
+                        "scalar subquery returned more than one row".to_string(),
+                    ));
+                }
+                let scalar = rows
+                    .first()
+                    .map(|r| r[0].clone())
+                    .unwrap_or(Value::Null);
+                if cell.is_null() || scalar.is_null() {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(&cell, &scalar))))
+            }
+            Predicate::Exists { negated, stmt } => {
+                let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
+                let exists = !rows.is_empty();
+                Ok(TriBool::from_bool(if *negated { !exists } else { exists }))
+            }
+        }
     }
 
     fn eval_subquery(
