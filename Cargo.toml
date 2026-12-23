@@ -23,6 +23,7 @@ members = [
     "crates/axion-arrow",
     "crates/axion-codegen",
     "crates/axion-cli",
+    "crates/axion-tpch-bench",
     "examples/todo-app",
     "examples/expense-ledger",
     "examples/helpdesk-pgwire",
