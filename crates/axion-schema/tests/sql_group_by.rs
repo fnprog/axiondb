@@ -187,6 +187,90 @@ fn group_by_works_with_joins_ctes_and_subqueries() {
 }
 
 #[test]
+fn having_filters_groups_by_aggregates_columns_like_and_global() {
+    let mut engine = seeded_engine();
+
+    let by_count = engine
+        .execute_sql(
+            "SELECT dept, COUNT(*) AS n
+             FROM employees GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&by_count[0]),
+        &vec![
+            vec![Value::Text("eng".to_string()), Value::Int(3)],
+            vec![Value::Text("sales".to_string()), Value::Int(2)],
+        ]
+    );
+
+    let by_sum = engine
+        .execute_sql(
+            "SELECT dept, SUM(salary) AS total
+             FROM employees GROUP BY dept HAVING SUM(salary) >= 200;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&by_sum[0]),
+        &vec![vec![Value::Text("eng".to_string()), Value::Int(370)]]
+    );
+
+    let by_count_non_null = engine
+        .execute_sql(
+            "SELECT dept FROM employees GROUP BY dept HAVING COUNT(bonus) = 1 ORDER BY dept;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&by_count_non_null[0]),
+        &vec![vec![Value::Text("sales".to_string())]]
+    );
+
+    let by_column_and_like = engine
+        .execute_sql(
+            "SELECT dept FROM employees
+             GROUP BY dept HAVING dept LIKE 'e%' AND COUNT(*) = 3;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&by_column_and_like[0]),
+        &vec![vec![Value::Text("eng".to_string())]]
+    );
+
+    let by_null = engine
+        .execute_sql(
+            "SELECT dept FROM employees
+             GROUP BY dept HAVING SUM(salary) IS NOT NULL ORDER BY dept;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&by_null[0]),
+        &vec![
+            vec![Value::Text("eng".to_string())],
+            vec![Value::Text("sales".to_string())],
+        ]
+    );
+
+    let global = engine
+        .execute_sql("SELECT COUNT(*) AS n FROM employees HAVING COUNT(*) > 1;")
+        .unwrap();
+    assert_eq!(rows(&global[0]), &vec![vec![Value::Int(6)]]);
+
+    // HAVING over a non-grouped column is rejected.
+    let err = engine
+        .execute_sql(
+            "SELECT dept FROM employees GROUP BY dept HAVING id > 1;",
+        )
+        .unwrap_err();
+    assert!(matches!(err, SchemaError::ParseError(_)));
+
+    // HAVING on a global aggregate that does not pass returns no rows.
+    let none = engine
+        .execute_sql("SELECT COUNT(*) AS n FROM employees HAVING COUNT(*) > 100;")
+        .unwrap();
+    assert!(rows(&none[0]).is_empty());
+}
+
+#[test]
 fn group_by_validation_errors() {
     let mut engine = seeded_engine();
     let err = engine

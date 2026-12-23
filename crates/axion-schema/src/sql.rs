@@ -293,6 +293,34 @@ enum Predicate {
 }
 
 #[derive(Debug, Clone)]
+enum HavingPred {
+    AggCmp {
+        func: WindowFunc,
+        op: CmpOp,
+        val: Value,
+    },
+    AggIsNull {
+        func: WindowFunc,
+        negated: bool,
+    },
+    Cmp {
+        col: String,
+        op: CmpOp,
+        val: Value,
+    },
+    IsNull {
+        col: String,
+        negated: bool,
+    },
+    Like {
+        col: String,
+        pattern: String,
+        case_insensitive: bool,
+        negated: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum WindowFunc {
     RowNumber,
     Rank,
@@ -400,6 +428,7 @@ enum Stmt {
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
         group_by: Vec<String>,
+        having: Vec<HavingPred>,
         order_by: Vec<(String, bool)>, // (col, asc)
         limit: Option<usize>,
     },
@@ -1013,6 +1042,12 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let having = if self.eat_ident("having") {
+            self.parse_having_predicates()?
+        } else {
+            Vec::new()
+        };
+
         let mut order_by = Vec::new();
         if self.eat_ident("order") {
             self.expect_kw("by")?;
@@ -1052,6 +1087,7 @@ impl<'a> Parser<'a> {
             joins,
             predicates,
             group_by,
+            having,
             order_by,
             limit,
         })
@@ -1121,6 +1157,80 @@ impl<'a> Parser<'a> {
             self.pos = save;
         }
         None
+    }
+
+    fn parse_cmp_op(&mut self) -> Result<CmpOp, SchemaError> {
+        match self.next() {
+            Some(Token::Eq) => Ok(CmpOp::Eq),
+            Some(Token::Neq) => Ok(CmpOp::Neq),
+            Some(Token::Lt) => Ok(CmpOp::Lt),
+            Some(Token::Le) => Ok(CmpOp::Le),
+            Some(Token::Gt) => Ok(CmpOp::Gt),
+            Some(Token::Ge) => Ok(CmpOp::Ge),
+            other => Err(SchemaError::ParseError(format!(
+                "expected comparison operator, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_having_predicates(&mut self) -> Result<Vec<HavingPred>, SchemaError> {
+        let mut preds = Vec::new();
+        loop {
+            let starts_function = matches!(
+                self.peek(),
+                Some(Token::Ident(name)) if is_window_function_name(name)
+            ) && self.tokens.get(self.pos + 1) == Some(&Token::LParen);
+            let pred = if starts_function {
+                let name = self.expect_ident()?;
+                let func = self.parse_function_call(&name)?;
+                if matches!(func, WindowFunc::RowNumber | WindowFunc::Rank) {
+                    return Err(SchemaError::ParseError(format!(
+                        "{name}() is not an aggregate function"
+                    )));
+                }
+                if self.eat_ident("is") {
+                    let negated = self.eat_ident("not");
+                    self.expect_kw("null")?;
+                    HavingPred::AggIsNull { func, negated }
+                } else {
+                    let op = self.parse_cmp_op()?;
+                    let val = self.parse_value()?;
+                    HavingPred::AggCmp { func, op, val }
+                }
+            } else {
+                let col = self.expect_ident()?;
+                if self.eat_ident("is") {
+                    let negated = self.eat_ident("not");
+                    self.expect_kw("null")?;
+                    HavingPred::IsNull { col, negated }
+                } else if let Some((case_insensitive, negated)) = self.try_parse_like() {
+                    let pattern = match self.next() {
+                        Some(Token::Str(pattern)) => pattern.clone(),
+                        other => {
+                            return Err(SchemaError::ParseError(format!(
+                                "expected string pattern after LIKE, got {other:?}"
+                            )))
+                        }
+                    };
+                    HavingPred::Like {
+                        col,
+                        pattern,
+                        case_insensitive,
+                        negated,
+                    }
+                } else {
+                    let op = self.parse_cmp_op()?;
+                    let val = self.parse_value()?;
+                    HavingPred::Cmp { col, op, val }
+                }
+            };
+            preds.push(pred);
+            if self.eat_ident("and") {
+                continue;
+            }
+            break;
+        }
+        Ok(preds)
     }
 
     fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
@@ -2015,6 +2125,7 @@ impl<E: Environment> TableEngine<E> {
                 joins,
                 predicates,
                 group_by,
+                having,
                 order_by,
                 limit,
             } => {
@@ -2025,6 +2136,7 @@ impl<E: Environment> TableEngine<E> {
                     joins,
                     predicates,
                     group_by.as_slice(),
+                    having.as_slice(),
                     order_by.as_slice(),
                     *limit,
                     ctes,
@@ -2225,6 +2337,7 @@ impl<E: Environment> TableEngine<E> {
         joins: &[JoinClause],
         predicates: &[Predicate],
         group_by: &[String],
+        having: &[HavingPred],
         order_by: &[(String, bool)],
         limit: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
@@ -2314,12 +2427,13 @@ impl<E: Environment> TableEngine<E> {
                 .any(|item| matches!(item, SelectItem::Aggregate { .. })),
             _ => false,
         };
-        if !group_by.is_empty() || has_aggregate {
+        if !group_by.is_empty() || has_aggregate || !having.is_empty() {
             return self.exec_grouped_select(
                 projection,
                 &columns,
                 &matched,
                 group_by,
+                having,
                 order_by,
                 limit,
                 !joins.is_empty(),
@@ -2547,12 +2661,99 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    fn having_matches(
+        &self,
+        having: &[HavingPred],
+        columns: &[JoinedColumn],
+        matched: &[Vec<Value>],
+        row_indices: &[usize],
+        group_indices: &[usize],
+    ) -> Result<bool, SchemaError> {
+        for pred in having {
+            match pred {
+                HavingPred::AggCmp { func, op, val } => {
+                    let arg_idx = match func.arg() {
+                        Some(arg) => Some(resolve_joined_column(columns, arg)?),
+                        None => None,
+                    };
+                    let agg = Self::aggregate_value(func, arg_idx, matched, row_indices);
+                    if agg.is_null() || val.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(&agg, val)) {
+                        return Ok(false);
+                    }
+                }
+                HavingPred::AggIsNull { func, negated } => {
+                    let arg_idx = match func.arg() {
+                        Some(arg) => Some(resolve_joined_column(columns, arg)?),
+                        None => None,
+                    };
+                    let agg = Self::aggregate_value(func, arg_idx, matched, row_indices);
+                    let is_null = agg.is_null();
+                    if *negated == is_null {
+                        return Ok(false);
+                    }
+                }
+                HavingPred::Cmp { col, op, val } => {
+                    let idx = resolve_joined_column(columns, col)?;
+                    if !group_indices.contains(&idx) {
+                        return Err(SchemaError::ParseError(format!(
+                            "column '{col}' must appear in GROUP BY or be aggregated"
+                        )));
+                    }
+                    let cell = &matched[row_indices[0]][idx];
+                    if cell.is_null() || val.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(cell, val)) {
+                        return Ok(false);
+                    }
+                }
+                HavingPred::IsNull { col, negated } => {
+                    let idx = resolve_joined_column(columns, col)?;
+                    if !group_indices.contains(&idx) {
+                        return Err(SchemaError::ParseError(format!(
+                            "column '{col}' must appear in GROUP BY or be aggregated"
+                        )));
+                    }
+                    let is_null = matched[row_indices[0]][idx].is_null();
+                    if *negated == is_null {
+                        return Ok(false);
+                    }
+                }
+                HavingPred::Like {
+                    col,
+                    pattern,
+                    case_insensitive,
+                    negated,
+                } => {
+                    let idx = resolve_joined_column(columns, col)?;
+                    if !group_indices.contains(&idx) {
+                        return Err(SchemaError::ParseError(format!(
+                            "column '{col}' must appear in GROUP BY or be aggregated"
+                        )));
+                    }
+                    let Value::Text(text) = &matched[row_indices[0]][idx] else {
+                        return Ok(false);
+                    };
+                    let ok = like_match(text, pattern, *case_insensitive);
+                    if *negated == ok {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn exec_grouped_select(
         &self,
         projection: Projection,
         columns: &[JoinedColumn],
         matched: &[Vec<Value>],
         group_by: &[String],
+        having: &[HavingPred],
         order_by: &[(String, bool)],
         limit: Option<usize>,
         joined: bool,
@@ -2639,6 +2840,9 @@ impl<E: Environment> TableEngine<E> {
 
         let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
         for row_indices in groups.values() {
+            if !self.having_matches(having, columns, matched, row_indices, &group_indices)? {
+                continue;
+            }
             let mut out_row = Vec::with_capacity(items.len());
             for item in &items {
                 match item {
@@ -2781,6 +2985,7 @@ impl<E: Environment> TableEngine<E> {
                 joins,
                 predicates,
                 group_by,
+                having,
                 order_by,
                 limit,
             } => {
@@ -2793,6 +2998,7 @@ impl<E: Environment> TableEngine<E> {
                     || has_subquery
                     || has_items
                     || !group_by.is_empty()
+                    || !having.is_empty()
                 {
                     let ctes = BTreeMap::new();
                     return self.exec_select_joined(
@@ -2802,6 +3008,7 @@ impl<E: Environment> TableEngine<E> {
                         &joins,
                         &predicates,
                         group_by.as_slice(),
+                        having.as_slice(),
                         order_by.as_slice(),
                         limit,
                         &ctes,
@@ -2959,6 +3166,7 @@ impl<E: Environment> TableEngine<E> {
                         joins,
                         predicates,
                         group_by,
+                        having,
                         order_by,
                         limit,
                     } => self.exec_select_joined(
@@ -2968,6 +3176,7 @@ impl<E: Environment> TableEngine<E> {
                         &joins,
                         &predicates,
                         group_by.as_slice(),
+                        having.as_slice(),
                         order_by.as_slice(),
                         limit,
                         &cte_map,
