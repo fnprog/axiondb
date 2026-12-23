@@ -19,6 +19,41 @@ pub fn catalog_meta_key() -> Vec<u8> {
     b"__cat:meta".to_vec()
 }
 
+pub fn history_seq_key() -> Vec<u8> {
+    b"__cat:hseq".to_vec()
+}
+
+/// Key for an append-only row history record: `h | table_id | seq | encoded_pk`.
+pub fn history_key(table_id: u32, seq: u64, encoded_pk: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + encoded_pk.len());
+    out.push(b'h');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(encoded_pk);
+    out
+}
+
+pub fn history_table_bounds(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(5);
+    start.push(b'h');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    let end = prefix_end(&start);
+    (start, end)
+}
+
+/// Scan bounds covering all history records for `table_id` with sequence `<= max_seq`.
+pub fn history_scan_bounds(table_id: u32, max_seq: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(5);
+    start.push(b'h');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    if max_seq == u64::MAX {
+        return (start.clone(), prefix_end(&start));
+    }
+    let mut end = start.clone();
+    end.extend_from_slice(&(max_seq + 1).to_be_bytes());
+    (start, end)
+}
+
 pub fn table_stats_key(table_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(20);
     out.extend_from_slice(b"__cat:stat:");

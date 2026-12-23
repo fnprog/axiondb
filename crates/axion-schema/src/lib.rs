@@ -7,7 +7,7 @@ pub mod sql;
 pub mod stats;
 pub mod types;
 
-pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
+pub use catalog::{CatalogInfo, HistoryOp, HistoryRecord, TableEngine, MAX_TRIGGER_DEPTH};
 pub use optimizer::{OptimizationReport, OptimizerConfig};
 pub use sql::{QueryResult, ScanPlan};
 pub use stats::{
