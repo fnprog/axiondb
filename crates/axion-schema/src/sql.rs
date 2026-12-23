@@ -2901,20 +2901,44 @@ impl<E: Environment> TableEngine<E> {
                 on_pairs.push(pair);
             }
 
+            let mut right_index: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
+            for (right_idx, right_row) in right_rows.iter().enumerate() {
+                let mut key = Vec::with_capacity(on_pairs.len());
+                let mut has_null = false;
+                for &(_, ri) in &on_pairs {
+                    let rv = &right_row[ri - right_start];
+                    if rv.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    key.push(rv.clone());
+                }
+                if !has_null {
+                    right_index.entry(key).or_default().push(right_idx);
+                }
+            }
             let mut combined = Vec::new();
             for left_row in &rows {
+                let mut key = Vec::with_capacity(on_pairs.len());
+                let mut has_null = false;
+                for &(li, _) in &on_pairs {
+                    let lv = &left_row[li];
+                    if lv.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    key.push(lv.clone());
+                }
                 let mut matched = false;
-                for right_row in &right_rows {
-                    let matches_all = on_pairs.iter().all(|&(li, ri)| {
-                        let lv = &left_row[li];
-                        let rv = &right_row[ri - right_start];
-                        !lv.is_null() && !rv.is_null() && cmp_value(lv, rv) == Ordering::Equal
-                    });
-                    if matches_all {
-                        let mut row = left_row.clone();
-                        row.extend(right_row.iter().cloned());
-                        combined.push(row);
-                        matched = true;
+                if !has_null {
+                    if let Some(indices) = right_index.get(&key) {
+                        for &right_idx in indices {
+                            let right_row = &right_rows[right_idx];
+                            let mut row = left_row.clone();
+                            row.extend(right_row.iter().cloned());
+                            combined.push(row);
+                            matched = true;
+                        }
                     }
                 }
                 if !matched && join.join_type == JoinType::Left {
@@ -2967,7 +2991,7 @@ impl<E: Environment> TableEngine<E> {
             );
         }
 
-        if !order_by.is_empty() {
+        if !matches!(projection, Projection::Items(_)) && !order_by.is_empty() {
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (order_col, asc) in order_by {
                 order_spec.push((resolve_joined_column(&columns, order_col)?, *asc));
@@ -2984,23 +3008,8 @@ impl<E: Environment> TableEngine<E> {
         }
         if let Projection::Items(items) = projection {
             let window_values = self.evaluate_windows(&columns, &matched, &items)?;
-            let mut order_indices: Vec<usize> = (0..matched.len()).collect();
-            if !order_by.is_empty() {
-                let mut order_spec = Vec::with_capacity(order_by.len());
-                for (order_col, asc) in order_by {
-                    order_spec.push((resolve_joined_column(&columns, order_col)?, *asc));
-                }
-                order_indices.sort_by(|&a, &b| {
-                    for &(col_idx, asc) in &order_spec {
-                        let ord = cmp_value(&matched[a][col_idx], &matched[b][col_idx]);
-                        if ord != Ordering::Equal {
-                            return if asc { ord } else { ord.reverse() };
-                        }
-                    }
-                    Ordering::Equal
-                });
-            }
             let mut out_columns = Vec::with_capacity(items.len());
+            let mut item_source_indices: Vec<Option<usize>> = Vec::with_capacity(items.len());
             for item in &items {
                 match item {
                     SelectItem::Column { name, alias } => {
@@ -3009,6 +3018,7 @@ impl<E: Environment> TableEngine<E> {
                             .clone()
                             .unwrap_or_else(|| columns[idx].name.clone());
                         out_columns.push((out_name, columns[idx].col_type));
+                        item_source_indices.push(Some(idx));
                     }
                     SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                     SelectItem::Window { expr: window, alias } => {
@@ -3029,8 +3039,48 @@ impl<E: Environment> TableEngine<E> {
                             .clone()
                             .unwrap_or_else(|| window.func.name().to_string());
                         out_columns.push((out_name, col_type));
+                        item_source_indices.push(None);
                     }
                 }
+            }
+            let mut order_indices: Vec<usize> = (0..matched.len()).collect();
+            if !order_by.is_empty() {
+                enum SortTarget {
+                    Source(usize),
+                    Item(usize),
+                }
+                let mut order_spec = Vec::with_capacity(order_by.len());
+                for (order_col, asc) in order_by {
+                    let target = if let Some(item_idx) = out_columns
+                        .iter()
+                        .position(|(name, _)| name == order_col)
+                    {
+                        if let Some(source_idx) = item_source_indices[item_idx] {
+                            SortTarget::Source(source_idx)
+                        } else {
+                            SortTarget::Item(item_idx)
+                        }
+                    } else {
+                        SortTarget::Source(resolve_joined_column(&columns, order_col)?)
+                    };
+                    order_spec.push((target, *asc));
+                }
+                order_indices.sort_by(|&a, &b| {
+                    for (target, asc) in &order_spec {
+                        let ord = match target {
+                            SortTarget::Source(idx) => {
+                                cmp_value(&matched[a][*idx], &matched[b][*idx])
+                            }
+                            SortTarget::Item(item_idx) => {
+                                cmp_value(&window_values[*item_idx][a], &window_values[*item_idx][b])
+                            }
+                        };
+                        if ord != Ordering::Equal {
+                            return if *asc { ord } else { ord.reverse() };
+                        }
+                    }
+                    Ordering::Equal
+                });
             }
             let mut projected_rows = Vec::with_capacity(order_indices.len());
             for row_idx in order_indices {
