@@ -533,6 +533,7 @@ pub enum SchemaError {
     ViewAlreadyExists(String),
     ViewNotFound(String),
     IndexAlreadyExists(String),
+    IndexNotFound(String),
     ColumnNotFound(String),
     DuplicateColumn(String),
     MissingPrimaryKey(String),
@@ -555,6 +556,7 @@ impl SchemaError {
             | SchemaError::IndexAlreadyExists(_)
             | SchemaError::ViewAlreadyExists(_) => "42P07",
             SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
+            SchemaError::IndexNotFound(_) => "42704",
             SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
             SchemaError::MissingPrimaryKey(_) | SchemaError::ParseError(_) => "42601",
             SchemaError::TypeMismatch { .. } => "22P02",
@@ -578,6 +580,7 @@ impl fmt::Display for SchemaError {
             SchemaError::ViewAlreadyExists(v) => write!(f, "view \"{v}\" already exists"),
             SchemaError::ViewNotFound(v) => write!(f, "view \"{v}\" does not exist"),
             SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
+            SchemaError::IndexNotFound(i) => write!(f, "index \"{i}\" does not exist"),
             SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),
             SchemaError::DuplicateColumn(c) => write!(f, "duplicate column \"{c}\""),
             SchemaError::MissingPrimaryKey(t) => {

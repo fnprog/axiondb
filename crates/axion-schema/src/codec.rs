@@ -79,6 +79,14 @@ pub fn unique_index_key(table_id: u32, index_id: u16, encoded_col: &[u8]) -> Vec
     out
 }
 
+pub fn index_scan_bounds(table_id: u32, index_id: u16, unique: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(7);
+    start.push(if unique { b'u' } else { b'i' });
+    start.extend_from_slice(&table_id.to_be_bytes());
+    start.extend_from_slice(&index_id.to_be_bytes());
+    (start.clone(), prefix_end(&start))
+}
+
 pub fn non_unique_index_key(
     table_id: u32,
     index_id: u16,

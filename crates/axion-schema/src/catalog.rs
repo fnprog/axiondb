@@ -8,8 +8,8 @@ use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 use crate::codec::{
     catalog_meta_key, catalog_next_id_key, catalog_table_bounds, catalog_table_key,
     catalog_view_bounds, catalog_view_key, decode_row, encode_key_value, encode_row,
-    encoded_value_len, non_unique_index_key, non_unique_index_prefix_bounds, prefix_end, row_key,
-    row_scan_bounds, table_stats_key, unique_index_key,
+    encoded_value_len, index_scan_bounds, non_unique_index_key, non_unique_index_prefix_bounds,
+    prefix_end, row_key, row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, RowFilter,
@@ -758,6 +758,38 @@ impl<E: Environment> TableEngine<E> {
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(idx_def)
+    }
+
+    pub fn drop_index(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        let mut schema = match self.get_table(table) {
+            Ok(schema) => schema,
+            Err(SchemaError::TableNotFound(_)) if if_exists => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let Some(pos) = schema.indexes.iter().position(|idx| idx.name == index_name) else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::IndexNotFound(index_name.to_string()));
+        };
+        let idx = schema.indexes.remove(pos);
+        let (start, end) = index_scan_bounds(schema.id, idx.id, idx.unique);
+        let entries = self.store.scan(&start, &end)?;
+        let mut batch = WriteBatch::new();
+        for (key, _) in entries {
+            batch.delete(key);
+        }
+        let meta = self.next_catalog_info(schema.clone())?;
+        batch.put(catalog_table_key(&schema.name), schema.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
     }
 
     fn foreign_key_parent_exists(

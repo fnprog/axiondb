@@ -126,6 +126,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL `CHECK` constraints (column/table-level, schema v2 encoding with v1 decode, insert/update enforcement, SQLSTATE 23514)
 - [x] SQL single-column foreign keys (inline/table-level `REFERENCES`, PK/UNIQUE parent validation, child write validation, parent delete/update/truncate/drop restrictions, schema v3 with v1/v2 decode, SQLSTATE 23503)
 - [x] SQL `IN (literal list)` / `NOT IN` and `BETWEEN` / `NOT BETWEEN` predicates with SQL NULL semantics across scans/joins/CTEs/UPDATE/DELETE
+- [x] `DROP INDEX [IF EXISTS] name [ON table]` removing index entries and catalog definitions
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

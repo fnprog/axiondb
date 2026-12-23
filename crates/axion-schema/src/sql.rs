@@ -493,6 +493,11 @@ enum Stmt {
         name: String,
         if_exists: bool,
     },
+    DropIndex {
+        name: String,
+        table: Option<String>,
+        if_exists: bool,
+    },
     SelectLiteral {
         name: String,
         col_type: ColumnType,
@@ -1546,9 +1551,11 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
         let is_view = self.eat_ident("view");
-        if !is_view && !self.eat_ident("table") {
+        let is_table = !is_view && self.eat_ident("table");
+        let is_index = !is_view && !is_table && self.eat_ident("index");
+        if !is_view && !is_table && !is_index {
             return Err(SchemaError::ParseError(
-                "expected TABLE or VIEW after DROP".to_string(),
+                "expected TABLE, VIEW, or INDEX after DROP".to_string(),
             ));
         }
         let if_exists = if self.eat_ident("if") {
@@ -1560,8 +1567,19 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         if is_view {
             Ok(Stmt::DropView { name, if_exists })
-        } else {
+        } else if is_table {
             Ok(Stmt::DropTable { name, if_exists })
+        } else {
+            let table = if self.eat_ident("on") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Ok(Stmt::DropIndex {
+                name,
+                table,
+                if_exists,
+            })
         }
     }
 
@@ -4167,6 +4185,32 @@ impl<E: Environment> TableEngine<E> {
                 self.drop_table(&name, if_exists)?;
                 Ok(QueryResult::Command {
                     tag: "DROP TABLE".to_string(),
+                })
+            }
+            Stmt::DropIndex {
+                name,
+                table,
+                if_exists,
+            } => {
+                if let Some(table) = table {
+                    self.drop_index(&table, &name, if_exists)?;
+                } else {
+                    let tables = self.list_tables()?;
+                    let mut found = false;
+                    for candidate in tables {
+                        let schema = self.get_table(&candidate)?;
+                        if schema.indexes.iter().any(|idx| idx.name == name) {
+                            self.drop_index(&candidate, &name, false)?;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && !if_exists {
+                        return Err(SchemaError::IndexNotFound(name));
+                    }
+                }
+                Ok(QueryResult::Command {
+                    tag: "DROP INDEX".to_string(),
                 })
             }
             Stmt::ShowTables => {
