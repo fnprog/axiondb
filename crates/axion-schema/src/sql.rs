@@ -371,6 +371,39 @@ impl WindowFunc {
 
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarFunc {
+    Lower,
+    Upper,
+    Length,
+    Abs,
+    Round,
+    Coalesce,
+}
+
+impl ScalarFunc {
+    fn name(self) -> &'static str {
+        match self {
+            ScalarFunc::Lower => "lower",
+            ScalarFunc::Upper => "upper",
+            ScalarFunc::Length => "length",
+            ScalarFunc::Abs => "abs",
+            ScalarFunc::Round => "round",
+            ScalarFunc::Coalesce => "coalesce",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ScalarArg {
+    Column(String),
+    Literal(Value),
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<ScalarArg>,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct WindowExpr {
     func: WindowFunc,
@@ -386,6 +419,11 @@ enum SelectItem {
     },
     Aggregate {
         func: WindowFunc,
+        alias: Option<String>,
+    },
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<ScalarArg>,
         alias: Option<String>,
     },
     Window {
@@ -1075,6 +1113,67 @@ impl<'a> Parser<'a> {
         Ok(func)
     }
 
+    fn parse_scalar_arg(&mut self) -> Result<ScalarArg, SchemaError> {
+        match self.peek().cloned() {
+            Some(Token::Ident(ref s)) if matches!(s.as_str(), "null" | "true" | "false") => {
+                Ok(ScalarArg::Literal(self.parse_value()?))
+            }
+            Some(Token::Str(_)) | Some(Token::Int(_)) | Some(Token::Float(_)) => {
+                Ok(ScalarArg::Literal(self.parse_value()?))
+            }
+            Some(Token::Ident(_)) => {
+                let name = self.expect_ident()?;
+                if matches!(self.peek(), Some(Token::LParen)) {
+                    let (func, args) = self.parse_scalar_call(&name)?;
+                    Ok(ScalarArg::Scalar { func, args })
+                } else {
+                    Ok(ScalarArg::Column(name))
+                }
+            }
+            _ => Ok(ScalarArg::Column(self.expect_ident()?)),
+        }
+    }
+
+    fn parse_scalar_call(&mut self, name: &str) -> Result<(ScalarFunc, Vec<ScalarArg>), SchemaError> {
+        let func = match name {
+            "lower" => ScalarFunc::Lower,
+            "upper" => ScalarFunc::Upper,
+            "length" => ScalarFunc::Length,
+            "abs" => ScalarFunc::Abs,
+            "round" => ScalarFunc::Round,
+            "coalesce" => ScalarFunc::Coalesce,
+            _ => {
+                return Err(SchemaError::ParseError(format!(
+                    "unsupported function '{name}'"
+                )))
+            }
+        };
+        self.expect(&Token::LParen)?;
+        let mut args = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                args.push(self.parse_scalar_arg()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let arity_ok = match func {
+            ScalarFunc::Round => args.len() == 1 || args.len() == 2,
+            ScalarFunc::Coalesce => !args.is_empty(),
+            _ => args.len() == 1,
+        };
+        if !arity_ok {
+            return Err(SchemaError::ParseError(format!(
+                "wrong number of arguments for {}()",
+                func.name()
+            )));
+        }
+        Ok((func, args))
+    }
+
     fn parse_select_item(&mut self) -> Result<SelectItem, SchemaError> {
         let name = self.expect_ident()?;
         if matches!(self.peek(), Some(Token::LParen)) && is_window_function_name(&name) {
@@ -1137,6 +1236,14 @@ impl<'a> Parser<'a> {
                 };
                 Ok(SelectItem::Aggregate { func, alias })
             }
+        } else if matches!(self.peek(), Some(Token::LParen)) {
+            let (func, args) = self.parse_scalar_call(&name)?;
+            let alias = if self.eat_ident("as") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Ok(SelectItem::Scalar { func, args, alias })
         } else {
             let alias = if self.eat_ident("as") {
                 Some(self.expect_ident()?)
@@ -1224,7 +1331,9 @@ impl<'a> Parser<'a> {
                 let item = self.parse_select_item()?;
                 match &item {
                     SelectItem::Column { alias, .. } if alias.is_some() => need_items = true,
-                    SelectItem::Aggregate { .. } | SelectItem::Window { .. } => need_items = true,
+                    SelectItem::Aggregate { .. }
+                    | SelectItem::Scalar { .. }
+                    | SelectItem::Window { .. } => need_items = true,
                     _ => {}
                 }
                 items.push(item);
@@ -2443,6 +2552,172 @@ fn join_columns_from_schema(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+enum BoundScalarArg {
+    Column(usize),
+    Literal(Value),
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<BoundScalarArg>,
+    },
+}
+
+fn scalar_arg_type(
+    arg: &BoundScalarArg,
+    columns: &[JoinedColumn],
+) -> Option<ColumnType> {
+    match arg {
+        BoundScalarArg::Column(idx) => Some(columns[*idx].col_type),
+        BoundScalarArg::Literal(value) => match value {
+            Value::Null => None,
+            Value::Int(_) => Some(ColumnType::Int),
+            Value::Float(_) => Some(ColumnType::Float),
+            Value::Bool(_) => Some(ColumnType::Bool),
+            Value::Text(_) => Some(ColumnType::Text),
+            Value::Blob(_) => Some(ColumnType::Blob),
+        },
+        BoundScalarArg::Scalar { func, args } => {
+            scalar_output_type(*func, args, columns).ok()
+        }
+    }
+}
+
+fn bind_scalar_args(
+    args: &[ScalarArg],
+    columns: &[JoinedColumn],
+) -> Result<Vec<BoundScalarArg>, SchemaError> {
+    args.iter()
+        .map(|arg| match arg {
+            ScalarArg::Column(name) => Ok(BoundScalarArg::Column(resolve_joined_column(
+                columns, name,
+            )?)),
+            ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+            ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
+                func: *func,
+                args: bind_scalar_args(args, columns)?,
+            }),
+        })
+        .collect()
+}
+
+fn scalar_output_type(
+    func: ScalarFunc,
+    args: &[BoundScalarArg],
+    columns: &[JoinedColumn],
+) -> Result<ColumnType, SchemaError> {
+    match func {
+        ScalarFunc::Lower | ScalarFunc::Upper | ScalarFunc::Length => Ok(match func {
+            ScalarFunc::Length => ColumnType::Int,
+            _ => ColumnType::Text,
+        }),
+        ScalarFunc::Abs | ScalarFunc::Round => {
+            let ty = scalar_arg_type(&args[0], columns).unwrap_or(ColumnType::Float);
+            if !matches!(ty, ColumnType::Int | ColumnType::Float) {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Float,
+                    got: format!("{ty:?}"),
+                });
+            }
+            Ok(ty)
+        }
+        ScalarFunc::Coalesce => Ok(args
+            .iter()
+            .find_map(|arg| scalar_arg_type(arg, columns))
+            .unwrap_or(ColumnType::Text)),
+    }
+}
+
+fn eval_scalar(
+    func: ScalarFunc,
+    args: &[BoundScalarArg],
+    row: &[Value],
+) -> Result<Value, SchemaError> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        let value = match arg {
+            BoundScalarArg::Column(idx) => row[*idx].clone(),
+            BoundScalarArg::Literal(value) => value.clone(),
+            BoundScalarArg::Scalar { func, args } => eval_scalar(*func, args, row)?,
+        };
+        values.push(value);
+    }
+    match func {
+        ScalarFunc::Lower | ScalarFunc::Upper => match &values[0] {
+            Value::Null => Ok(Value::Null),
+            Value::Text(text) => Ok(Value::Text(if func == ScalarFunc::Lower {
+                text.to_lowercase()
+            } else {
+                text.to_uppercase()
+            })),
+            other => Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Text,
+                got: format!("{other:?}"),
+            }),
+        },
+        ScalarFunc::Length => match &values[0] {
+            Value::Null => Ok(Value::Null),
+            Value::Text(text) => Ok(Value::Int(text.chars().count() as i64)),
+            Value::Blob(bytes) => Ok(Value::Int(bytes.len() as i64)),
+            other => Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Text,
+                got: format!("{other:?}"),
+            }),
+        },
+        ScalarFunc::Abs => match &values[0] {
+            Value::Null => Ok(Value::Null),
+            Value::Int(v) => v
+                .checked_abs()
+                .map(Value::Int)
+                .ok_or_else(|| SchemaError::ParseError("abs() integer overflow".to_string())),
+            Value::Float(v) => Ok(Value::Float(v.abs())),
+            other => Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Float,
+                got: format!("{other:?}"),
+            }),
+        },
+        ScalarFunc::Round => {
+            let digits = if values.len() == 2 {
+                match &values[1] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Int(v) => *v as i32,
+                    other => {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Int,
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            } else {
+                0
+            };
+            match &values[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Int(v) => {
+                    if digits >= 0 {
+                        Ok(Value::Int(*v))
+                    } else {
+                        let factor = 10f64.powi(-digits);
+                        let rounded = ((*v as f64 / factor).round() * factor) as i64;
+                        Ok(Value::Int(rounded))
+                    }
+                }
+                Value::Float(v) => {
+                    let factor = 10f64.powi(digits);
+                    Ok(Value::Float((v * factor).round() / factor))
+                }
+                other => Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Float,
+                    got: format!("{other:?}"),
+                }),
+            }
+        }
+        ScalarFunc::Coalesce => Ok(values
+            .into_iter()
+            .find(|value| !value.is_null())
+            .unwrap_or(Value::Null)),
+    }
+}
+
 fn parse_single_query(sql: &str) -> Result<Stmt, SchemaError> {
     let tokens = tokenize(sql)?;
     let mut parser = Parser {
@@ -3389,7 +3664,8 @@ impl<E: Environment> TableEngine<E> {
         if let Projection::Items(items) = projection {
             let window_values = self.evaluate_windows(&columns, &matched, &items)?;
             let mut out_columns = Vec::with_capacity(items.len());
-            let mut item_source_indices: Vec<Option<usize>> = Vec::with_capacity(items.len());
+            let mut bound_scalars: Vec<Option<Vec<BoundScalarArg>>> =
+                Vec::with_capacity(items.len());
             for item in &items {
                 match item {
                     SelectItem::Column { name, alias } => {
@@ -3398,9 +3674,18 @@ impl<E: Environment> TableEngine<E> {
                             .clone()
                             .unwrap_or_else(|| columns[idx].name.clone());
                         out_columns.push((out_name, columns[idx].col_type));
-                        item_source_indices.push(Some(idx));
+                        bound_scalars.push(None);
                     }
                     SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
+                    SelectItem::Scalar { func, args, alias } => {
+                        let bound = bind_scalar_args(args, &columns)?;
+                        let col_type = scalar_output_type(*func, &bound, &columns)?;
+                        out_columns.push((
+                            alias.clone().unwrap_or_else(|| func.name().to_string()),
+                            col_type,
+                        ));
+                        bound_scalars.push(Some(bound));
+                    }
                     SelectItem::Window { expr: window, alias } => {
                         let col_type = match &window.func {
                             WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {
@@ -3419,8 +3704,31 @@ impl<E: Environment> TableEngine<E> {
                             .clone()
                             .unwrap_or_else(|| window.func.name().to_string());
                         out_columns.push((out_name, col_type));
-                        item_source_indices.push(None);
+                        bound_scalars.push(None);
                     }
+                }
+            }
+            let mut item_values: Vec<Vec<Value>> = Vec::with_capacity(items.len());
+            for (item_idx, item) in items.iter().enumerate() {
+                match item {
+                    SelectItem::Column { name, .. } => {
+                        let idx = resolve_joined_column(&columns, name)?;
+                        item_values.push(
+                            matched.iter().map(|row| row[idx].clone()).collect(),
+                        );
+                    }
+                    SelectItem::Scalar { func, .. } => {
+                        let bound = bound_scalars[item_idx].as_ref().unwrap();
+                        let mut vals = Vec::with_capacity(matched.len());
+                        for row in &matched {
+                            vals.push(eval_scalar(*func, bound, row)?);
+                        }
+                        item_values.push(vals);
+                    }
+                    SelectItem::Window { .. } => {
+                        item_values.push(window_values[item_idx].clone());
+                    }
+                    SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                 }
             }
             let mut order_indices: Vec<usize> = (0..matched.len()).collect();
@@ -3435,11 +3743,7 @@ impl<E: Environment> TableEngine<E> {
                         .iter()
                         .position(|(name, _)| name == order_col)
                     {
-                        if let Some(source_idx) = item_source_indices[item_idx] {
-                            SortTarget::Source(source_idx)
-                        } else {
-                            SortTarget::Item(item_idx)
-                        }
+                        SortTarget::Item(item_idx)
                     } else {
                         SortTarget::Source(resolve_joined_column(&columns, order_col)?)
                     };
@@ -3452,7 +3756,7 @@ impl<E: Environment> TableEngine<E> {
                                 cmp_value(&matched[a][*idx], &matched[b][*idx])
                             }
                             SortTarget::Item(item_idx) => {
-                                cmp_value(&window_values[*item_idx][a], &window_values[*item_idx][b])
+                                cmp_value(&item_values[*item_idx][a], &item_values[*item_idx][b])
                             }
                         };
                         if ord != Ordering::Equal {
@@ -3465,17 +3769,8 @@ impl<E: Environment> TableEngine<E> {
             let mut projected_rows = Vec::with_capacity(order_indices.len());
             for row_idx in order_indices {
                 let mut out_row = Vec::with_capacity(items.len());
-                for (item_idx, item) in items.iter().enumerate() {
-                    match item {
-                        SelectItem::Column { name, .. } => {
-                            let idx = resolve_joined_column(&columns, name)?;
-                            out_row.push(matched[row_idx][idx].clone());
-                        }
-                        SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
-                        SelectItem::Window { .. } => {
-                            out_row.push(window_values[item_idx][row_idx].clone());
-                        }
-                    }
+                for item_idx in 0..items.len() {
+                    out_row.push(item_values[item_idx][row_idx].clone());
                 }
                 projected_rows.push(out_row);
             }
@@ -3794,6 +4089,24 @@ impl<E: Environment> TableEngine<E> {
                     ));
                     item_source_indices.push(None);
                 }
+                SelectItem::Scalar { func, args, alias } => {
+                    let bound = bind_scalar_args(args, columns)?;
+                    for arg in &bound {
+                        if let BoundScalarArg::Column(idx) = arg {
+                            if !group_indices.contains(idx) {
+                                return Err(SchemaError::ParseError(
+                                    "scalar function arguments must appear in GROUP BY".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    let col_type = scalar_output_type(*func, &bound, columns)?;
+                    out_columns.push((
+                        alias.clone().unwrap_or_else(|| func.name().to_string()),
+                        col_type,
+                    ));
+                    item_source_indices.push(None);
+                }
                 SelectItem::Window { .. } => unreachable!("rejected above"),
             }
         }
@@ -3816,6 +4129,10 @@ impl<E: Environment> TableEngine<E> {
                             None => None,
                         };
                         out_row.push(Self::aggregate_value(func, arg_idx, matched, row_indices));
+                    }
+                    SelectItem::Scalar { func, args, .. } => {
+                        let bound = bind_scalar_args(args, columns)?;
+                        out_row.push(eval_scalar(*func, &bound, &matched[row_indices[0]])?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
