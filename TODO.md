@@ -149,6 +149,12 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] Catalog-persisted SQL scalar UDFs (`CREATE/DROP FUNCTION`, `SHOW FUNCTIONS`, `$n`/named parameters, recursion guard, type/arity validation) and stored generated columns (`GENERATED ALWAYS AS (...) STORED`) with SQL write rejection and ALTER support
 - [x] Unified schema encoding v7 (v1-v6 decode + legacy fingerprint compatibility across composite/FK/generated/default/check layouts)
 - [x] SQL conformance/differential oracle suite and fault-injected SimEnv SQL recovery DST tests
+- [x] Cascades-style optimizer framework (`optimizer.rs`: memo/groups/rules/cost) with 3VL constant folding, predicate normalization/pushdown, join reordering, projection-pruning report, `EmptyResult`, `EXPLAIN VERBOSE`, and optimized-vs-disabled execution helper
+- [x] Persisted column statistics (`ANALYZE`, `SHOW STATS`, nulls/NDV/min/max/histograms/MCV/width) with WAL persistence, DDL/DML invalidation, and stats-aware planner selectivity/index costs
+- [x] Join strategy selection (`IndexJoinScan`/`NestedLoopJoinScan`/`JoinScan`) and single-pass deterministic hash aggregation execution
+- [x] Vectorized columnar execution (`axion-columnar`: 64-bit selection bitmaps, 3VL filters, scalar expression/projection engine, multi-key sort/top-K, typed hash aggregation/equi-join, `vcol_bench`)
+- [x] Deterministic parallel execution edge crate (`axion-parallel`: bounded scoped-thread work splitting, ordered row/columnar ops, hash/index join probes, top-K, Environment row table, `axion-parallel-bench`)
+- [x] Deterministic TPC-H-style SQL benchmark harness (`axion-tpch-bench`: scalable schema/data generation, checksums, adapted analytical queries, CLI + tests)
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
-- [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
+- [ ] Columnar/object-store lakehouse tier, Parquet partitions, and DataFusion/lakehouse connector expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
