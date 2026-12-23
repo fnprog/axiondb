@@ -1146,6 +1146,12 @@ pub enum SchemaError {
     TriggerRecursionExceeded(usize),
     FunctionAlreadyExists(String),
     FunctionNotFound(String),
+    ChangefeedAlreadyExists(String),
+    ChangefeedNotFound(String),
+    ChangeCursorExpired {
+        requested: u64,
+        earliest_available: u64,
+    },
     IndexAlreadyExists(String),
     IndexNotFound(String),
     ColumnNotFound(String),
@@ -1169,11 +1175,13 @@ impl SchemaError {
             SchemaError::TableAlreadyExists(_)
             | SchemaError::IndexAlreadyExists(_)
             | SchemaError::ViewAlreadyExists(_)
-            | SchemaError::TriggerAlreadyExists(_) => "42P07",
+            | SchemaError::TriggerAlreadyExists(_)
+            | SchemaError::ChangefeedAlreadyExists(_) => "42P07",
             SchemaError::FunctionAlreadyExists(_) => "42723",
             SchemaError::FunctionNotFound(_) => "42883",
             SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
-            SchemaError::TriggerNotFound(_) => "42704",
+            SchemaError::TriggerNotFound(_) | SchemaError::ChangefeedNotFound(_) => "42704",
+            SchemaError::ChangeCursorExpired { .. } => "22023",
             SchemaError::TriggerRecursionExceeded(_) => "54001",
             SchemaError::IndexNotFound(_) => "42704",
             SchemaError::ColumnNotFound(_) | SchemaError::DuplicateColumn(_) => "42703",
@@ -1208,6 +1216,17 @@ impl fmt::Display for SchemaError {
                 write!(f, "function \"{v}\" already exists")
             }
             SchemaError::FunctionNotFound(v) => write!(f, "function \"{v}\" does not exist"),
+            SchemaError::ChangefeedAlreadyExists(v) => {
+                write!(f, "changefeed \"{v}\" already exists")
+            }
+            SchemaError::ChangefeedNotFound(v) => write!(f, "changefeed \"{v}\" does not exist"),
+            SchemaError::ChangeCursorExpired {
+                requested,
+                earliest_available,
+            } => write!(
+                f,
+                "CDC cursor {requested} has expired; earliest available sequence is {earliest_available}"
+            ),
             SchemaError::IndexAlreadyExists(i) => write!(f, "index \"{i}\" already exists"),
             SchemaError::IndexNotFound(i) => write!(f, "index \"{i}\" does not exist"),
             SchemaError::ColumnNotFound(c) => write!(f, "column \"{c}\" does not exist"),

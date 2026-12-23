@@ -657,6 +657,21 @@ pub(crate) enum Stmt {
         name: String,
         if_exists: bool,
     },
+    CreateChangefeed {
+        name: String,
+        table: Option<String>,
+        if_not_exists: bool,
+    },
+    DropChangefeed {
+        name: String,
+        if_exists: bool,
+    },
+    ShowChangefeeds,
+    ShowChanges {
+        table: Option<String>,
+        since: Option<u64>,
+        limit: Option<usize>,
+    },
     DropFunction {
         name: String,
         if_exists: bool,
@@ -873,9 +888,47 @@ impl<'a> Parser<'a> {
                         None
                     };
                     Ok(Stmt::ShowStats { table })
+                } else if self.eat_ident("changefeeds") || self.eat_ident("changefeed") {
+                    Ok(Stmt::ShowChangefeeds)
+                } else if self.eat_ident("changes") {
+                    let mut table = None;
+                    let mut since = None;
+                    let mut limit = None;
+                    loop {
+                        if self.eat_ident("on") || self.eat_ident("from") {
+                            table = Some(self.expect_ident()?);
+                        } else if self.eat_ident("since") {
+                            match self.next() {
+                                Some(Token::Int(v)) if *v >= 0 => since = Some(*v as u64),
+                                other => {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "expected non-negative integer after SINCE, got {other:?}"
+                                    )))
+                                }
+                            }
+                        } else if self.eat_ident("limit") {
+                            match self.next() {
+                                Some(Token::Int(v)) if *v >= 0 => {
+                                    limit = Some(*v as usize)
+                                }
+                                other => {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "expected non-negative integer after LIMIT, got {other:?}"
+                                    )))
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(Stmt::ShowChanges {
+                        table,
+                        since,
+                        limit,
+                    })
                 } else {
                     Err(SchemaError::ParseError(
-                        "expected TABLES, VIEWS, TRIGGERS, FUNCTIONS, INDEXES, or STATS after SHOW"
+                        "expected TABLES, VIEWS, TRIGGERS, FUNCTIONS, INDEXES, STATS, CHANGEFEEDS, or CHANGES after SHOW"
                             .to_string(),
                     ))
                 }
@@ -914,6 +967,25 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
+        if self.eat_ident("changefeed") {
+            if replace {
+                return Err(SchemaError::ParseError(
+                    "CREATE OR REPLACE CHANGEFEED is not supported".to_string(),
+                ));
+            }
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            let table = if self.eat_ident("on") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::CreateChangefeed {
+                name,
+                table,
+                if_not_exists,
+            });
+        }
         if self.eat_ident("view") {
             let if_not_exists = if replace {
                 false
@@ -2187,9 +2259,16 @@ impl<'a> Parser<'a> {
             && !is_function
             && !is_table
             && self.eat_ident("index");
-        if !is_trigger && !is_view && !is_function && !is_table && !is_index {
+        let is_changefeed = !is_trigger
+            && !is_view
+            && !is_function
+            && !is_table
+            && !is_index
+            && self.eat_ident("changefeed");
+        if !is_trigger && !is_view && !is_function && !is_table && !is_index && !is_changefeed {
             return Err(SchemaError::ParseError(
-                "expected TABLE, VIEW, TRIGGER, FUNCTION, or INDEX after DROP".to_string(),
+                "expected TABLE, VIEW, TRIGGER, FUNCTION, INDEX, or CHANGEFEED after DROP"
+                    .to_string(),
             ));
         }
         let if_exists = if self.eat_ident("if") {
@@ -2199,6 +2278,9 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
+        if is_changefeed {
+            return Ok(Stmt::DropChangefeed { name, if_exists });
+        }
         if is_trigger {
             Ok(Stmt::DropTrigger { name, if_exists })
         } else if is_view {
@@ -8166,6 +8248,87 @@ impl<E: Environment> TableEngine<E> {
                         ("max_value".to_string(), ColumnType::Text),
                         ("avg_width".to_string(), ColumnType::Float),
                         ("histogram_buckets".to_string(), ColumnType::Int),
+                    ],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::CreateChangefeed {
+                name,
+                table,
+                if_not_exists,
+            } => {
+                self.create_changefeed(&name, table.as_deref(), if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE CHANGEFEED".to_string(),
+                })
+            }
+            Stmt::DropChangefeed { name, if_exists } => {
+                self.drop_changefeed(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP CHANGEFEED".to_string(),
+                })
+            }
+            Stmt::ShowChangefeeds => {
+                let feeds = self.list_changefeeds()?;
+                let rows = feeds
+                    .into_iter()
+                    .map(|feed| {
+                        vec![
+                            Value::Text(feed.name),
+                            feed.table.map(Value::Text).unwrap_or(Value::Null),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("changefeed_name".to_string(), ColumnType::Text),
+                        ("table_name".to_string(), ColumnType::Text),
+                    ],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowChanges {
+                table,
+                since,
+                limit,
+            } => {
+                let batch = self.changes_since(table.as_deref(), since, limit)?;
+                let rows = batch
+                    .events
+                    .iter()
+                    .map(|event| {
+                        vec![
+                            Value::Int(event.seq as i64),
+                            Value::Text(event.table.clone()),
+                            Value::Text(event.op.as_str().to_string()),
+                            Value::Text(crate::cdc::hex_bytes(&event.row_key)),
+                            event
+                                .old_row
+                                .as_ref()
+                                .map(|row| Value::Text(crate::cdc::json_row(row)))
+                                .unwrap_or(Value::Null),
+                            event
+                                .new_row
+                                .as_ref()
+                                .map(|row| Value::Text(crate::cdc::json_row(row)))
+                                .unwrap_or(Value::Null),
+                            Value::Text(crate::cdc::json_values(&event.old_values)),
+                            Value::Text(crate::cdc::json_values(&event.new_values)),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("seq".to_string(), ColumnType::Int),
+                        ("table_name".to_string(), ColumnType::Text),
+                        ("op".to_string(), ColumnType::Text),
+                        ("row_key".to_string(), ColumnType::Text),
+                        ("old_row".to_string(), ColumnType::Text),
+                        ("new_row".to_string(), ColumnType::Text),
+                        ("old_values".to_string(), ColumnType::Text),
+                        ("new_values".to_string(), ColumnType::Text),
                     ],
                     rows,
                     plan: ScanPlan::Literal,

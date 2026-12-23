@@ -5,11 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use axion_hal::{crc32c, Environment};
 use axion_storage::{CheckpointStats, LsmConfig, LsmStore, StorageEngine, WriteBatch};
 
+use crate::cdc::{
+    decode_cdc_meta, decode_change_event, decode_changefeed, encode_cdc_meta, encode_change_event,
+    encode_changefeed, CdcMeta, ChangeBatch, ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef,
+};
 use crate::codec::{
-    catalog_function_bounds, catalog_function_key, catalog_meta_key, catalog_next_id_key,
-    catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
-    catalog_view_bounds, catalog_view_key, column_stats_key, decode_row, encode_key_value,
-    encode_row, encoded_value_len, index_scan_bounds, non_unique_index_key,
+    catalog_changefeed_bounds, catalog_changefeed_key, catalog_function_bounds,
+    catalog_function_key, catalog_meta_key, catalog_next_id_key, catalog_table_bounds,
+    catalog_table_key, catalog_trigger_bounds, catalog_trigger_key, catalog_view_bounds,
+    catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key, column_stats_key, decode_row,
+    encode_key_value, encode_row, encoded_value_len, index_scan_bounds, non_unique_index_key,
     non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
     unique_index_key,
 };
@@ -259,6 +264,87 @@ fn tuples_equal(a: &[Value], b: &[Value]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(x, y)| cmp_value(x, y) == std::cmp::Ordering::Equal)
+}
+
+struct PendingChange {
+    table: String,
+    table_id: u32,
+    row_key: Vec<u8>,
+    new_row_key: Option<Vec<u8>>,
+    op: ChangeOp,
+    old_row: Option<Vec<Value>>,
+    new_row: Option<Vec<Value>>,
+    old_values: BTreeMap<String, Value>,
+    new_values: BTreeMap<String, Value>,
+}
+
+fn pending_change(
+    schema: &TableSchema,
+    op: ChangeOp,
+    old_row: Option<&[Value]>,
+    new_row: Option<&[Value]>,
+) -> PendingChange {
+    let row_key = match op {
+        ChangeOp::Insert => {
+            let new = new_row.expect("insert change needs new row");
+            encode_key_value(&new[schema.pk_idx])
+        }
+        ChangeOp::Update | ChangeOp::Delete => {
+            let old = old_row.expect("update/delete change needs old row");
+            encode_key_value(&old[schema.pk_idx])
+        }
+    };
+    let new_row_key = match op {
+        ChangeOp::Insert | ChangeOp::Delete => None,
+        ChangeOp::Update => {
+            let new = new_row.expect("update change needs new row");
+            let new_pk = encode_key_value(&new[schema.pk_idx]);
+            if new_pk != row_key {
+                Some(new_pk)
+            } else {
+                None
+            }
+        }
+    };
+    let mut old_values = BTreeMap::new();
+    let mut new_values = BTreeMap::new();
+    match op {
+        ChangeOp::Insert => {
+            if let Some(new) = new_row {
+                for (schema_col, value) in schema.columns.iter().zip(new) {
+                    new_values.insert(schema_col.name.clone(), value.clone());
+                }
+            }
+        }
+        ChangeOp::Delete => {
+            if let Some(old) = old_row {
+                for (schema_col, value) in schema.columns.iter().zip(old) {
+                    old_values.insert(schema_col.name.clone(), value.clone());
+                }
+            }
+        }
+        ChangeOp::Update => {
+            if let (Some(old), Some(new)) = (old_row, new_row) {
+                for (idx, schema_col) in schema.columns.iter().enumerate() {
+                    if cmp_value(&old[idx], &new[idx]) != std::cmp::Ordering::Equal {
+                        old_values.insert(schema_col.name.clone(), old[idx].clone());
+                        new_values.insert(schema_col.name.clone(), new[idx].clone());
+                    }
+                }
+            }
+        }
+    }
+    PendingChange {
+        table: schema.name.clone(),
+        table_id: schema.id,
+        row_key,
+        new_row_key,
+        op,
+        old_row: old_row.map(|r| r.to_vec()),
+        new_row: new_row.map(|r| r.to_vec()),
+        old_values,
+        new_values,
+    }
 }
 
 pub struct TableEngine<E: Environment> {
@@ -512,6 +598,302 @@ impl<E: Environment> TableEngine<E> {
 
     pub fn checkpoint(&mut self, env: &mut E) -> Result<CheckpointStats, SchemaError> {
         Ok(self.store.checkpoint(env)?)
+    }
+
+    fn cdc_meta_state(&self) -> Result<CdcMeta, SchemaError> {
+        match self.store.get(&cdc_meta_key())? {
+            Some(bytes) => decode_cdc_meta(&bytes),
+            None => Ok(CdcMeta::default()),
+        }
+    }
+
+    fn stage_changes(
+        &self,
+        batch: &mut WriteBatch,
+        pending: Vec<PendingChange>,
+    ) -> Result<(), SchemaError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut meta = self.cdc_meta_state()?;
+        let original_pruned = meta.pruned_through;
+        let original_head = meta.head_seq();
+        let count = u64::try_from(pending.len())
+            .map_err(|_| SchemaError::CorruptCatalog("too many CDC events in one batch".to_string()))?;
+        let next = meta
+            .next_seq
+            .checked_add(count)
+            .ok_or_else(|| SchemaError::CorruptCatalog("CDC sequence overflow".to_string()))?;
+
+        let mut events = Vec::with_capacity(pending.len());
+        for p in pending {
+            let seq = meta.next_seq;
+            meta.next_seq += 1;
+            events.push(ChangeEvent {
+                seq,
+                table: p.table,
+                table_id: p.table_id,
+                row_key: p.row_key,
+                new_row_key: p.new_row_key,
+                op: p.op,
+                old_row: p.old_row,
+                new_row: p.new_row,
+                old_values: p.old_values,
+                new_values: p.new_values,
+            });
+        }
+        debug_assert_eq!(meta.next_seq, next);
+
+        if let Some(max_events) = meta.retention_max_events {
+            let head = meta.head_seq();
+            let target = head.saturating_sub(max_events);
+            if target > meta.pruned_through {
+                meta.pruned_through = target;
+            }
+        }
+        let delete_through = meta.pruned_through.min(original_head);
+        if delete_through > original_pruned {
+            for seq in (original_pruned + 1)..=delete_through {
+                batch.delete(cdc_log_key(seq));
+            }
+        }
+        for event in events {
+            if event.seq <= meta.pruned_through {
+                continue;
+            }
+            batch.put(cdc_log_key(event.seq), encode_change_event(&event));
+        }
+        batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
+        Ok(())
+    }
+
+    /// Current CDC head sequence (the resume token after all existing events).
+    pub fn cdc_current_cursor(&self) -> Result<u64, SchemaError> {
+        Ok(self.cdc_meta_state()?.head_seq())
+    }
+
+    /// Number of row-change events currently retained in the CDC log.
+    pub fn cdc_retained_events(&self) -> Result<u64, SchemaError> {
+        let meta = self.cdc_meta_state()?;
+        Ok(meta.head_seq().saturating_sub(meta.pruned_through))
+    }
+
+    /// Configure automatic CDC log retention by maximum retained event count.
+    /// Returns the number of events pruned immediately.
+    pub fn set_cdc_retention(
+        &mut self,
+        max_events: Option<u64>,
+    ) -> Result<u64, SchemaError> {
+        if max_events == Some(0) {
+            return Err(SchemaError::ParseError(
+                "CDC retention max_events must be >= 1".to_string(),
+            ));
+        }
+        let mut meta = self.cdc_meta_state()?;
+        meta.retention_max_events = max_events;
+        let head = meta.head_seq();
+        let target = max_events
+            .map(|max| head.saturating_sub(max))
+            .unwrap_or(meta.pruned_through);
+        let pruned = if target > meta.pruned_through {
+            let count = target - meta.pruned_through;
+            let old_pruned = meta.pruned_through;
+            meta.pruned_through = target;
+            let mut batch = WriteBatch::new();
+            for seq in (old_pruned + 1)..=target {
+                batch.delete(cdc_log_key(seq));
+            }
+            batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
+            self.store.apply_batch(&batch)?;
+            self.finish_write()?;
+            count
+        } else {
+            let mut batch = WriteBatch::new();
+            batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
+            self.store.apply_batch(&batch)?;
+            self.finish_write()?;
+            0
+        };
+        Ok(pruned)
+    }
+
+    /// Current CDC retention setting, if any.
+    pub fn cdc_retention(&self) -> Result<Option<u64>, SchemaError> {
+        Ok(self.cdc_meta_state()?.retention_max_events)
+    }
+
+    /// Deletes CDC events with sequence `<= through_seq` (clamped to the current head).
+    /// Returns the number of events deleted.
+    pub fn prune_changes_through(&mut self, through_seq: u64) -> Result<u64, SchemaError> {
+        let mut meta = self.cdc_meta_state()?;
+        let target = through_seq.min(meta.head_seq());
+        if target <= meta.pruned_through {
+            return Ok(0);
+        }
+        let count = target - meta.pruned_through;
+        let old_pruned = meta.pruned_through;
+        let mut batch = WriteBatch::new();
+        for seq in (old_pruned + 1)..=target {
+            batch.delete(cdc_log_key(seq));
+        }
+        meta.pruned_through = target;
+        batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(count)
+    }
+
+    /// Reads changes with `seq > cursor` in strictly ascending sequence order.
+    /// `cursor = None` starts at the earliest retained event. A cursor older than the
+    /// retention watermark returns `ChangeCursorExpired`.
+    pub fn changes_since(
+        &self,
+        table: Option<&str>,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<ChangeBatch, SchemaError> {
+        let meta = self.cdc_meta_state()?;
+        let pruned_through = meta.pruned_through;
+        let latest_cursor = meta.head_seq();
+        let requested = match cursor {
+            Some(c) => {
+                if c < pruned_through {
+                    return Err(SchemaError::ChangeCursorExpired {
+                        requested: c,
+                        earliest_available: pruned_through.saturating_add(1),
+                    });
+                }
+                c
+            }
+            None => pruned_through,
+        };
+        let start_after = requested.min(latest_cursor);
+        let max_events = limit.unwrap_or(usize::MAX);
+        let mut events = Vec::new();
+        let mut has_more = false;
+        if start_after < latest_cursor && max_events > 0 {
+            let start_key = cdc_log_key(start_after + 1);
+            let (_, end_key) = cdc_log_bounds();
+            let pairs = self.store.scan(&start_key, &end_key)?;
+            for (_, raw) in pairs {
+                let event = decode_change_event(&raw)?;
+                if let Some(table) = table {
+                    if event.table != table {
+                        continue;
+                    }
+                }
+                if events.len() >= max_events {
+                    has_more = true;
+                    break;
+                }
+                events.push(event);
+            }
+        } else if start_after < latest_cursor && max_events == 0 {
+            if let Some(table) = table {
+                let (_, end_key) = cdc_log_bounds();
+                for (_, raw) in self
+                    .store
+                    .scan(&cdc_log_key(start_after + 1), &end_key)?
+                {
+                    let event = decode_change_event(&raw)?;
+                    if event.table == table {
+                        has_more = true;
+                        break;
+                    }
+                }
+            } else {
+                has_more = true;
+            }
+        }
+        let next_cursor = if has_more {
+            events
+                .last()
+                .map(|e| e.seq)
+                .unwrap_or(start_after)
+        } else {
+            requested.max(latest_cursor)
+        };
+        Ok(ChangeBatch {
+            events,
+            next_cursor,
+            latest_cursor,
+            has_more,
+            pruned_through,
+        })
+    }
+
+    /// Polls changes and forwards them to a sink adapter. The cursor is not persisted by the engine;
+    /// callers resume with `batch.next_cursor`.
+    pub fn deliver_changes<S: ChangeSink>(
+        &self,
+        sink: &mut S,
+        table: Option<&str>,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<ChangeBatch, SchemaError> {
+        let batch = self.changes_since(table, cursor, limit)?;
+        if !batch.events.is_empty() {
+            sink.emit(&batch.events)?;
+        }
+        Ok(batch)
+    }
+
+    pub fn get_changefeed(&self, name: &str) -> Result<Option<ChangefeedDef>, SchemaError> {
+        match self.store.get(&catalog_changefeed_key(name))? {
+            Some(bytes) => Ok(Some(decode_changefeed(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists changefeed definitions in ascending name order.
+    pub fn list_changefeeds(&self) -> Result<Vec<ChangefeedDef>, SchemaError> {
+        let (start, end) = catalog_changefeed_bounds();
+        let pairs = self.store.scan(&start, &end)?;
+        let mut feeds = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            feeds.push(decode_changefeed(&raw)?);
+        }
+        Ok(feeds)
+    }
+
+    pub fn create_changefeed(
+        &mut self,
+        name: &str,
+        table: Option<&str>,
+        if_not_exists: bool,
+    ) -> Result<ChangefeedDef, SchemaError> {
+        if let Some(existing) = self.get_changefeed(name)? {
+            if if_not_exists {
+                return Ok(existing);
+            }
+            return Err(SchemaError::ChangefeedAlreadyExists(name.to_string()));
+        }
+        if let Some(table) = table {
+            let _ = self.get_table(table)?;
+        }
+        let def = ChangefeedDef {
+            name: name.to_string(),
+            table: table.map(str::to_string),
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_changefeed_key(name), encode_changefeed(&def));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(def)
+    }
+
+    pub fn drop_changefeed(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_changefeed_key(name))?.is_none() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ChangefeedNotFound(name.to_string()));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(catalog_changefeed_key(name));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
     }
 
     fn next_table_id(&self) -> Result<u32, SchemaError> {
@@ -2226,6 +2608,11 @@ impl<E: Environment> TableEngine<E> {
         let updated = current.saturating_add(coerced_rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));
+        let pending: Vec<PendingChange> = coerced_rows
+            .iter()
+            .map(|row| pending_change(&schema, ChangeOp::Insert, None, Some(row)))
+            .collect();
+        self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for row in &coerced_rows {
@@ -2545,6 +2932,19 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
+        let pending: Vec<PendingChange> = plan
+            .iter()
+            .filter(|(_, (old_row, new_row))| !tuples_equal(old_row, new_row))
+            .map(|((planned_table, _), (old_row, new_row))| {
+                pending_change(
+                    &schemas[planned_table],
+                    ChangeOp::Update,
+                    Some(old_row),
+                    Some(new_row),
+                )
+            })
+            .collect();
+        self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for ((planned_table, _), (old_row, new_row)) in &plan {
@@ -2625,6 +3025,11 @@ impl<E: Environment> TableEngine<E> {
         let updated = current.saturating_sub(rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));
+        let pending: Vec<PendingChange> = rows
+            .iter()
+            .map(|row| pending_change(&schema, ChangeOp::Delete, Some(row), None))
+            .collect();
+        self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for row in rows {
