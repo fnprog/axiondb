@@ -216,7 +216,17 @@ fn is_ident_start(b: u8) -> bool {
 fn is_scalar_function_name(name: &str) -> bool {
     matches!(
         name,
-        "lower" | "upper" | "length" | "abs" | "round" | "coalesce"
+        "lower"
+            | "upper"
+            | "length"
+            | "abs"
+            | "round"
+            | "coalesce"
+            | "concat"
+            | "substr"
+            | "trim"
+            | "ltrim"
+            | "rtrim"
     )
 }
 
@@ -400,6 +410,11 @@ enum ScalarFunc {
     Abs,
     Round,
     Coalesce,
+    Concat,
+    Substr,
+    Trim,
+    Ltrim,
+    Rtrim,
 }
 
 impl ScalarFunc {
@@ -411,6 +426,11 @@ impl ScalarFunc {
             ScalarFunc::Abs => "abs",
             ScalarFunc::Round => "round",
             ScalarFunc::Coalesce => "coalesce",
+            ScalarFunc::Concat => "concat",
+            ScalarFunc::Substr => "substr",
+            ScalarFunc::Trim => "trim",
+            ScalarFunc::Ltrim => "ltrim",
+            ScalarFunc::Rtrim => "rtrim",
         }
     }
 }
@@ -1286,6 +1306,11 @@ impl<'a> Parser<'a> {
             "abs" => ScalarFunc::Abs,
             "round" => ScalarFunc::Round,
             "coalesce" => ScalarFunc::Coalesce,
+            "concat" => ScalarFunc::Concat,
+            "substr" => ScalarFunc::Substr,
+            "trim" => ScalarFunc::Trim,
+            "ltrim" => ScalarFunc::Ltrim,
+            "rtrim" => ScalarFunc::Rtrim,
             _ => {
                 return Err(SchemaError::ParseError(format!(
                     "unsupported function '{name}'"
@@ -1306,7 +1331,11 @@ impl<'a> Parser<'a> {
         self.expect(&Token::RParen)?;
         let arity_ok = match func {
             ScalarFunc::Round => args.len() == 1 || args.len() == 2,
-            ScalarFunc::Coalesce => !args.is_empty(),
+            ScalarFunc::Coalesce | ScalarFunc::Concat => !args.is_empty(),
+            ScalarFunc::Substr => args.len() == 2 || args.len() == 3,
+            ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
+                args.len() == 1 || args.len() == 2
+            }
             _ => args.len() == 1,
         };
         if !arity_ok {
@@ -3143,6 +3172,50 @@ fn validate_scalar_arg_types(
             }
         }
         ScalarFunc::Coalesce => {}
+        ScalarFunc::Concat => {
+            for arg in args {
+                if let Some(ty) = scalar_arg_type(arg, columns) {
+                    if ty != ColumnType::Text {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Text,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+            }
+        }
+        ScalarFunc::Substr => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+                if ty != ColumnType::Text {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+            for arg in &args[1..] {
+                if let Some(ty) = scalar_arg_type(arg, columns) {
+                    if ty != ColumnType::Int {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Int,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+            }
+        }
+        ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
+            for arg in args {
+                if let Some(ty) = scalar_arg_type(arg, columns) {
+                    if ty != ColumnType::Text {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Text,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3172,6 +3245,11 @@ fn scalar_output_type(
             .iter()
             .find_map(|arg| scalar_arg_type(arg, columns))
             .unwrap_or(ColumnType::Text)),
+        ScalarFunc::Concat
+        | ScalarFunc::Substr
+        | ScalarFunc::Trim
+        | ScalarFunc::Ltrim
+        | ScalarFunc::Rtrim => Ok(ColumnType::Text),
     }
 }
 
@@ -3263,6 +3341,112 @@ fn eval_scalar(
             .into_iter()
             .find(|value| !value.is_null())
             .unwrap_or(Value::Null)),
+        ScalarFunc::Concat => {
+            let mut out = String::new();
+            for value in values {
+                match value {
+                    Value::Null => {}
+                    Value::Text(text) => out.push_str(&text),
+                    other => {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Text,
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::Text(out))
+        }
+        ScalarFunc::Substr => {
+            if values[0].is_null() || values[1].is_null() {
+                return Ok(Value::Null);
+            }
+            let Value::Text(text) = &values[0] else {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Text,
+                    got: format!("{:?}", values[0]),
+                });
+            };
+            let Value::Int(start) = values[1] else {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Int,
+                    got: format!("{:?}", values[1]),
+                });
+            };
+            let length = if values.len() == 3 {
+                if values[2].is_null() {
+                    return Ok(Value::Null);
+                }
+                match values[2] {
+                    Value::Int(n) => {
+                        if n < 0 {
+                            return Err(SchemaError::ParseError(
+                                "substr length must be non-negative".to_string(),
+                            ));
+                        }
+                        Some(n as usize)
+                    }
+                    ref other => {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Int,
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+            let start = if start <= 1 { 0 } else { (start - 1) as usize };
+            let chars: Vec<char> = text.chars().collect();
+            let slice: String = if start >= chars.len() {
+                String::new()
+            } else {
+                let end = length
+                    .map(|len| start.saturating_add(len).min(chars.len()))
+                    .unwrap_or(chars.len());
+                chars[start..end].iter().collect()
+            };
+            Ok(Value::Text(slice))
+        }
+        ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
+            if values[0].is_null()
+                || (values.len() == 2 && values[1].is_null())
+            {
+                return Ok(Value::Null);
+            }
+            let Value::Text(text) = &values[0] else {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Text,
+                    got: format!("{:?}", values[0]),
+                });
+            };
+            let char_set: Option<Vec<char>> = if values.len() == 2 {
+                let Value::Text(chars) = &values[1] else {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{:?}", values[1]),
+                    });
+                };
+                Some(chars.chars().collect())
+            } else {
+                None
+            };
+            let mut chars: Vec<char> = text.chars().collect();
+            let should_trim = |ch: char| match &char_set {
+                Some(set) => set.contains(&ch),
+                None => ch.is_whitespace(),
+            };
+            if matches!(func, ScalarFunc::Trim | ScalarFunc::Ltrim) {
+                let start = chars.iter().position(|c| !should_trim(*c)).unwrap_or(chars.len());
+                chars.drain(..start);
+            }
+            if matches!(func, ScalarFunc::Trim | ScalarFunc::Rtrim) {
+                while chars.last().is_some_and(|c| should_trim(*c)) {
+                    chars.pop();
+                }
+            }
+            Ok(Value::Text(chars.into_iter().collect()))
+        }
     }
 }
 

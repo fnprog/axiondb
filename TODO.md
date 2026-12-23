@@ -140,6 +140,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] Column `DEFAULT` values (CREATE TABLE, INSERT omitted columns, INSERT SELECT, ALTER ADD COLUMN DEFAULT/NOT NULL DEFAULT, schema v4 with v1-v3 decode)
 - [x] SQL positional `ORDER BY 1..n` ordinals across projection/window/grouped/DISTINCT/join paths
 - [x] SQL `GROUP BY` projection aliases and positional ordinals
+- [x] SQL string scalar functions (`CONCAT`, `SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`) in projections and predicates
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
