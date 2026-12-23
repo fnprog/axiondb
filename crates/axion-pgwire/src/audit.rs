@@ -92,6 +92,27 @@ impl AuditLog {
         out
     }
 
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"entries\":[");
+        for (idx, record) in self.entries().into_iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"seq\":{},\"user\":\"{}\",\"role\":\"{}\",\"sql\":\"{}\",\"success\":{},\"detail\":\"{}\"}}",
+                record.seq,
+                escape_json(&record.user),
+                escape_json(&record.role),
+                escape_json(&record.sql),
+                record.success,
+                escape_json(&record.detail)
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+
     /// Atomically persists the audit trail as JSON Lines through the HAL environment.
     pub fn persist_jsonl<E: Environment>(&self, env: &mut E, path: &str) -> IoResult<()> {
         let bytes = self.to_jsonl();

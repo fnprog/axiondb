@@ -24,6 +24,7 @@ pub fn helpdesk_config() -> PgServerConfig {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     }
     .with_row_policy("alice", "tickets", "owner", Value::Text("alice".into()))
     .with_row_policy("bob", "tickets", "owner", Value::Text("bob".into()))

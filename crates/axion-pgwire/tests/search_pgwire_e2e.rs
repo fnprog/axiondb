@@ -193,6 +193,7 @@ fn search_sql_respects_pgwire_rbac_and_rls() {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..Default::default()
     }
     .with_row_policy("alice", "docs", "owner", Value::Text("alice".into()))
     .with_row_policy("bob", "docs", "owner", Value::Text("bob".into()));

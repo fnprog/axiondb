@@ -26,7 +26,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sync-relay` | Std-only HTTP relay tier proxying sync batches to an upstream authority. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
-| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`), plus `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
+| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, scoped salted-hash API keys and tenant tokens, RBAC/table/index scopes, claim and tenant-isolation RLS, deterministic quotas, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, and deterministic JSON responses with SQLSTATE errors. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
 | `axion-lakehouse` | Std-only local object-store lakehouse: memory/`OsEnv`/`SimEnv` object stores with CAS, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
@@ -35,9 +35,9 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
 | `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
-| `axion-metrics` | `std`-only structured counters/gauges with labels and deterministic sorted JSON rendering. |
+| `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, and deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with optional `--admin-addr`/`--admin-token`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`, `axion verify`). |
 
 ## Quickstart
 
@@ -77,6 +77,15 @@ Reproduce a specific failure seed in the test suite:
 $env:AXION_SEED = "42"
 cargo test -p axion-wal --test dst_crash_recovery
 ```
+
+## Operations, Security & Multi-Tenancy
+
+- **Scoped API keys** (`axk_<id>_<base64url-secret>`): minted via `ApiKeyStore::create(ApiKeySpec)`, stored only as salted PBKDF2-HMAC-SHA256 hashes (constant-time verify), with role, table/index scopes (exact, `*`, or `prefix*`), optional claims, expiry, revoke/list metadata (never secrets/hashes). Clients connect with `PgClient::connect_with_api_key` / `connect_with_tenant_token`; startup accepts `api_key` or `tenant_token` alongside existing SCRAM/TLS.
+- **Tenant/claim RLS**: `PgServerConfig::with_tenant_policy(table, column)` enforces strict `tenant` isolation (denies sessions without a tenant claim; tenantless admins manage schema), and `with_claim_row_policy(claim, table, column)` injects equality filters from API-key claims. API-key metadata accepts `tenant`, and keys with a tenant work as tenant tokens.
+- **Quotas**: `QuotaLimits { max_queries, max_rows, max_bytes }` via `PgServerConfig::with_quota(user, ..)`, `with_tenant_quota(tenant, ..)`, and `with_role_quota(role, ..)` (stricter component-wise limits apply). Exceeding a quota returns SQLSTATE `53400` with a clear message, records an audit failure, and increments `pgwire_quota_rejections_total{subject,resource}`. Counters reset with `QuotaRegistry::reset`/`reset_all` or admin HTTP.
+- **Admin HTTP/JSON** (`PgServer::spawn_admin_http_server`): `GET /health`, `/metrics`, `/config`, `/audit`, `/keys`, `/quotas`; `POST /keys/{id}/revoke`, `POST /quotas/reset`, `POST /quotas/{subject}/reset`. Optional bearer token via `with_admin_token` is required on everything except `/health`. SQL introspection: `SHOW API_KEYS` (admin) and `SHOW QUOTAS` (own subject; admin sees all).
+- **CLI**: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret` exposes the admin surface for the running server.
+- See [docs/operations.md](docs/operations.md) for API examples and current first-slice limitations (in-memory key/audit/quota state, static role model, approximate SQL scope extraction, rows/bytes charged after execution).
 
 ## Real-World Example Apps
 

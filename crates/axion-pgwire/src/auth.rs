@@ -3,21 +3,26 @@
 //! This is the only kernel-adjacent crate permitted to pull external crates for security
 //! (explicit decision recorded in AGENT.md); core storage/consensus/schema crates stay `std`-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use subtle::ConstantTimeEq;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
+use axion_metrics::{QuotaLimits, QuotaRegistry};
 use axion_schema::{RowFilter, Value};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
+/// PostgreSQL SQLSTATE used when a per-user/tenant/role quota is exceeded.
+pub const SQLSTATE_QUOTA_EXCEEDED: &str = "53400";
+/// Fixed prefix for generated API keys (`axk_<id>_<base64url-secret>`).
+pub const API_KEY_PREFIX: &str = "axk_";
 
 /// Role-based access control level attached to an authenticated user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -314,6 +319,16 @@ pub struct PgServerConfig {
     pub require_tls: bool,
     /// Per-user equality row-level security filters (table -> column = value).
     pub row_policies: BTreeMap<String, Vec<RowFilter>>,
+    /// Scoped API keys and tenant tokens (shared across server connections).
+    pub api_keys: Arc<ApiKeyStore>,
+    /// Deterministic query/rows/bytes quota registry.
+    pub quotas: Arc<QuotaRegistry>,
+    /// Claim-injected equality row policies keyed by claim name (e.g. `tenant`).
+    pub claim_policies: BTreeMap<String, Vec<ClaimRowPolicy>>,
+    /// Simple tenant isolation: table name (case-insensitive) -> tenant column.
+    pub tenant_policies: BTreeMap<String, String>,
+    /// Optional bearer token required for the admin HTTP surface.
+    pub admin_token: Option<String>,
 }
 
 impl PgServerConfig {
@@ -345,15 +360,141 @@ impl PgServerConfig {
                 value,
             });
     }
+
+    /// Injects `table.column = <claim value>` for authenticated sessions carrying `claim`.
+    pub fn with_claim_row_policy(
+        mut self,
+        claim: impl Into<String>,
+        table: impl Into<String>,
+        column: impl Into<String>,
+    ) -> Self {
+        self.claim_policies
+            .entry(claim.into())
+            .or_default()
+            .push(ClaimRowPolicy {
+                table: table.into(),
+                column: column.into(),
+            });
+        self
+    }
+
+    /// Enables strict tenant isolation on `table.column`; sessions without a tenant claim
+    /// are denied access to the table.
+    pub fn with_tenant_policy(
+        mut self,
+        table: impl Into<String>,
+        column: impl Into<String>,
+    ) -> Self {
+        self.tenant_policies.insert(table.into(), column.into());
+        self
+    }
+
+    pub fn with_quota(
+        self,
+        subject: impl AsRef<str>,
+        limits: QuotaLimits,
+    ) -> Self {
+        self.quotas.set_subject_limit(subject.as_ref(), limits);
+        self
+    }
+
+    pub fn with_tenant_quota(
+        self,
+        tenant: impl AsRef<str>,
+        limits: QuotaLimits,
+    ) -> Self {
+        self.quotas.set_tenant_limit(tenant.as_ref(), limits);
+        self
+    }
+
+    pub fn with_role_quota(self, role: PgRole, limits: QuotaLimits) -> Self {
+        self.quotas.set_role_limit(role.as_str(), limits);
+        self
+    }
+
+    pub fn with_admin_token(mut self, token: impl Into<String>) -> Self {
+        self.admin_token = Some(token.into());
+        self
+    }
+
+    /// True when either SCRAM users or API keys are configured.
+    pub fn auth_required(&self) -> bool {
+        self.auth.is_some() || !self.api_keys.is_empty()
+    }
+
+    /// Resolves all RLS equality filters for `session` and validates tenant policies
+    /// against the tables referenced by `sql`.
+    pub fn resolve_row_filters(
+        &self,
+        session: &PgSession,
+        sql: &str,
+    ) -> Result<Vec<RowFilter>, String> {
+        let mut filters = self
+            .row_policies
+            .get(&session.user)
+            .cloned()
+            .unwrap_or_default();
+        for (claim, policies) in &self.claim_policies {
+            let Some(value) = session.claims.get(claim) else {
+                continue;
+            };
+            for policy in policies {
+                let filter = RowFilter {
+                    table: policy.table.clone(),
+                    column: policy.column.clone(),
+                    value: Value::Text(value.clone()),
+                };
+                if !filters.contains(&filter) {
+                    filters.push(filter);
+                }
+            }
+        }
+        if !self.tenant_policies.is_empty() {
+            let tenant = session
+                .tenant
+                .clone()
+                .or_else(|| session.claims.get("tenant").cloned());
+            // Tenantless admin sessions manage schema and bypass tenant row filters.
+            let bypass = session.role == PgRole::Admin && tenant.is_none();
+            if !bypass {
+                let tables = extract_table_refs(sql)?;
+                for referenced in &tables {
+                    let policy = self
+                        .tenant_policies
+                        .iter()
+                        .find(|(table, _)| table.eq_ignore_ascii_case(referenced));
+                    if let Some((table, column)) = policy {
+                        let Some(tenant) = &tenant else {
+                            return Err(format!(
+                                "permission denied: tenant claim required for table \"{table}\""
+                            ));
+                        };
+                        let filter = RowFilter {
+                            table: table.clone(),
+                            column: column.clone(),
+                            value: Value::Text(tenant.clone()),
+                        };
+                        if !filters.contains(&filter) {
+                            filters.push(filter);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(filters)
+    }
 }
 
 impl std::fmt::Debug for PgServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgServerConfig")
-            .field("auth_required", &self.auth.is_some())
+            .field("auth_required", &self.auth_required())
             .field("tls_enabled", &self.tls.is_some())
             .field("require_tls", &self.require_tls)
             .field("row_policy_users", &self.row_policies.len())
+            .field("api_keys", &self.api_keys.len())
+            .field("quotas_configured", &!self.quotas.snapshot().is_empty())
+            .field("tenant_policies", &self.tenant_policies.len())
             .finish()
     }
 }
@@ -720,6 +861,1006 @@ impl ScramServerState {
     }
 }
 
+
+/// A claim-injected RLS equality policy (`table.column = session.claims[claim]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRowPolicy {
+    pub table: String,
+    pub column: String,
+}
+
+/// Public metadata for an API key. Secrets and salted hashes are never included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyMetadata {
+    pub id: String,
+    pub user: String,
+    pub role: PgRole,
+    pub tenant: Option<String>,
+    pub claims: BTreeMap<String, String>,
+    /// Empty means unrestricted; entries support exact names, `*`, or `prefix*`.
+    pub tables: Vec<String>,
+    /// Empty means unrestricted; entries support exact names, `*`, or `prefix*`.
+    pub indexes: Vec<String>,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
+}
+
+impl ApiKeyMetadata {
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"id\":\"");
+        json_escape_into(&mut out, &self.id);
+        out.push_str("\",\"user\":\"");
+        json_escape_into(&mut out, &self.user);
+        out.push_str("\",\"role\":\"");
+        out.push_str(self.role.as_str());
+        out.push_str("\",\"tenant\":");
+        match &self.tenant {
+            Some(tenant) => {
+                out.push('"');
+                json_escape_into(&mut out, tenant);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"claims\":{");
+        for (idx, (k, v)) in self.claims.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, k);
+            out.push_str("\":\"");
+            json_escape_into(&mut out, v);
+            out.push('"');
+        }
+        out.push_str("},\"tables\":[");
+        for (idx, table) in self.tables.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, table);
+            out.push('"');
+        }
+        out.push_str("],\"indexes\":[");
+        for (idx, index) in self.indexes.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, index);
+            out.push('"');
+        }
+        out.push_str("],\"created_at\":");
+        out.push_str(&self.created_at.to_string());
+        out.push_str(",\"expires_at\":");
+        match self.expires_at {
+            Some(ts) => out.push_str(&ts.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"revoked\":");
+        out.push_str(if self.revoked { "true" } else { "false" });
+        out.push('}');
+        out
+    }
+}
+
+/// Specification used to mint a new scoped API key.
+#[derive(Debug, Clone)]
+pub struct ApiKeySpec {
+    pub id: Option<String>,
+    pub user: String,
+    pub role: PgRole,
+    pub tenant: Option<String>,
+    pub claims: BTreeMap<String, String>,
+    pub tables: Vec<String>,
+    pub indexes: Vec<String>,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl ApiKeySpec {
+    pub fn new(user: impl Into<String>, role: PgRole) -> Self {
+        Self {
+            id: None,
+            user: user.into(),
+            role,
+            tenant: None,
+            claims: BTreeMap::new(),
+            tables: Vec::new(),
+            indexes: Vec::new(),
+            created_at: 0,
+            expires_at: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
+    pub fn with_claim(mut self, claim: impl Into<String>, value: impl Into<String>) -> Self {
+        self.claims.insert(claim.into(), value.into());
+        self
+    }
+
+    pub fn with_tables<I, S>(mut self, tables: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tables = tables.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_indexes<I, S>(mut self, indexes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.indexes = indexes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_created_at(mut self, created_at: u64) -> Self {
+        self.created_at = created_at;
+        self
+    }
+
+    pub fn with_expires_at(mut self, expires_at: u64) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+}
+
+/// Result of creating an API key. `api_key` is the only time the plaintext key is exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedApiKey {
+    pub id: String,
+    pub api_key: String,
+    pub metadata: ApiKeyMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeyError {
+    Malformed(String),
+    Invalid,
+    Revoked,
+    Expired,
+    Duplicate(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for ApiKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiKeyError::Malformed(msg) => write!(f, "malformed API key: {msg}"),
+            ApiKeyError::Invalid => write!(f, "invalid API key"),
+            ApiKeyError::Revoked => write!(f, "API key revoked"),
+            ApiKeyError::Expired => write!(f, "API key expired"),
+            ApiKeyError::Duplicate(id) => write!(f, "API key id already exists: {id}"),
+            ApiKeyError::Storage(msg) => write!(f, "API key storage error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ApiKeyError {}
+
+#[derive(Clone)]
+struct StoredApiKey {
+    metadata: ApiKeyMetadata,
+    salt: [u8; 16],
+    hash: [u8; 32],
+    iterations: u32,
+}
+
+impl std::fmt::Debug for StoredApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredApiKey")
+            .field("id", &self.metadata.id)
+            .field("revoked", &self.metadata.revoked)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ApiKeyState {
+    keys: BTreeMap<String, StoredApiKey>,
+    next_id: u64,
+}
+
+/// Thread-safe scoped API-key/tenant-token store. Keys are stored only as
+/// PBKDF2-HMAC-SHA256(salt, secret) hashes; verification is constant-time.
+pub struct ApiKeyStore {
+    state: Mutex<ApiKeyState>,
+    iterations: u32,
+}
+
+impl std::fmt::Debug for ApiKeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyStore")
+            .field("len", &self.len())
+            .field("iterations", &self.iterations)
+            .finish()
+    }
+}
+
+impl Default for ApiKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn validate_key_id(id: &str) -> Result<(), ApiKeyError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err(ApiKeyError::Malformed(
+            "id must be 1..=64 chars of ASCII alphanumerics, '-' or '.'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl ApiKeyStore {
+    pub fn new() -> Self {
+        Self::with_iterations(4_096)
+    }
+
+    pub fn with_iterations(iterations: u32) -> Self {
+        Self {
+            state: Mutex::new(ApiKeyState {
+                keys: BTreeMap::new(),
+                next_id: 0,
+            }),
+            iterations: iterations.max(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ApiKeyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().keys.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().keys.len()
+    }
+
+    /// Mints a new key with format `axk_<id>_<base64url(32-byte secret)>`.
+    pub fn create(&self, spec: ApiKeySpec) -> Result<CreatedApiKey, ApiKeyError> {
+        if spec.user.is_empty() {
+            return Err(ApiKeyError::Malformed("user must not be empty".to_string()));
+        }
+        let mut state = self.lock();
+        let id = match spec.id {
+            Some(id) => {
+                validate_key_id(&id)?;
+                if state.keys.contains_key(&id) {
+                    return Err(ApiKeyError::Duplicate(id));
+                }
+                id
+            }
+            None => loop {
+                state.next_id += 1;
+                let candidate = format!("key-{:06}", state.next_id);
+                if !state.keys.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
+        };
+        let secret = random_bytes(32).map_err(ApiKeyError::Storage)?;
+        let salt_vec = random_bytes(16).map_err(ApiKeyError::Storage)?;
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
+        let hash = pbkdf2_sha256(&secret, &salt, self.iterations);
+        let api_key = format!(
+            "{API_KEY_PREFIX}{id}_{}",
+            URL_SAFE_NO_PAD.encode(&secret)
+        );
+        let mut claims = spec.claims;
+        if let Some(tenant) = &spec.tenant {
+            claims.insert("tenant".to_string(), tenant.clone());
+        }
+        let metadata = ApiKeyMetadata {
+            id: id.clone(),
+            user: spec.user,
+            role: spec.role,
+            tenant: spec.tenant,
+            claims,
+            tables: spec.tables,
+            indexes: spec.indexes,
+            created_at: spec.created_at,
+            expires_at: spec.expires_at,
+            revoked: false,
+        };
+        let stored = StoredApiKey {
+            metadata: metadata.clone(),
+            salt,
+            hash,
+            iterations: self.iterations,
+        };
+        state.keys.insert(id.clone(), stored);
+        Ok(CreatedApiKey {
+            id,
+            api_key,
+            metadata,
+        })
+    }
+
+    /// Parses and authenticates a bearer key at `now` (Unix seconds).
+    pub fn authenticate(&self, api_key: &str, now: u64) -> Result<ApiKeyMetadata, ApiKeyError> {
+        let (id, secret) = parse_api_key(api_key)?;
+        let stored = self.lock().keys.get(&id).cloned().ok_or(ApiKeyError::Invalid)?;
+        let hash = pbkdf2_sha256(&secret, &stored.salt, stored.iterations);
+        if !bool::from(hash.ct_eq(&stored.hash)) {
+            return Err(ApiKeyError::Invalid);
+        }
+        if stored.metadata.revoked {
+            return Err(ApiKeyError::Revoked);
+        }
+        if let Some(expires_at) = stored.metadata.expires_at {
+            if now >= expires_at {
+                return Err(ApiKeyError::Expired);
+            }
+        }
+        Ok(stored.metadata)
+    }
+
+    pub fn revoke(&self, id: &str) -> bool {
+        let mut state = self.lock();
+        match state.keys.get_mut(id) {
+            Some(stored) => {
+                stored.metadata.revoked = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<ApiKeyMetadata> {
+        self.lock().keys.get(id).map(|stored| stored.metadata.clone())
+    }
+
+    pub fn list(&self) -> Vec<ApiKeyMetadata> {
+        self.lock()
+            .keys
+            .values()
+            .map(|stored| stored.metadata.clone())
+            .collect()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"keys\":[");
+        for (idx, meta) in self.list().iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&meta.to_json());
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn parse_api_key(api_key: &str) -> Result<(String, Vec<u8>), ApiKeyError> {
+    let rest = api_key
+        .strip_prefix(API_KEY_PREFIX)
+        .ok_or_else(|| ApiKeyError::Malformed("missing axk_ prefix".to_string()))?;
+    let (id, secret_b64) = rest
+        .split_once('_')
+        .ok_or_else(|| ApiKeyError::Malformed("expected axk_<id>_<secret>".to_string()))?;
+    validate_key_id(id)?;
+    if secret_b64.is_empty() {
+        return Err(ApiKeyError::Malformed(
+            "secret must be URL-safe base64 without padding".to_string(),
+        ));
+    }
+    let secret = URL_SAFE_NO_PAD
+        .decode(secret_b64)
+        .map_err(|_| ApiKeyError::Malformed("invalid base64url secret".to_string()))?;
+    if secret.len() != 32 {
+        return Err(ApiKeyError::Malformed(
+            "secret must decode to exactly 32 bytes".to_string(),
+        ));
+    }
+    Ok((id.to_string(), secret))
+}
+
+fn json_escape_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// Authenticated session claims derived from SCRAM or API-key/tenant-token auth.
+#[derive(Debug, Clone)]
+pub struct PgSession {
+    pub user: String,
+    pub role: PgRole,
+    pub tenant: Option<String>,
+    pub claims: BTreeMap<String, String>,
+    pub table_scopes: Vec<String>,
+    pub index_scopes: Vec<String>,
+    pub key_id: Option<String>,
+}
+
+impl PgSession {
+    pub fn legacy_admin(user: impl Into<String>) -> Self {
+        Self {
+            user: user.into(),
+            role: PgRole::Admin,
+            tenant: None,
+            claims: BTreeMap::new(),
+            table_scopes: Vec::new(),
+            index_scopes: Vec::new(),
+            key_id: None,
+        }
+    }
+
+    pub fn from_api_key(metadata: &ApiKeyMetadata) -> Self {
+        let mut claims = metadata.claims.clone();
+        if let Some(tenant) = &metadata.tenant {
+            claims.insert("tenant".to_string(), tenant.clone());
+        }
+        let tenant = metadata
+            .tenant
+            .clone()
+            .or_else(|| claims.get("tenant").cloned());
+        Self {
+            user: metadata.user.clone(),
+            role: metadata.role,
+            tenant,
+            claims,
+            table_scopes: metadata.tables.clone(),
+            index_scopes: metadata.indexes.clone(),
+            key_id: Some(metadata.id.clone()),
+        }
+    }
+
+    pub fn claim(&self, name: &str) -> Option<&str> {
+        self.claims.get(name).map(String::as_str)
+    }
+
+    /// Quota counter subject: tenant-scoped keys share `tenant:<name>` counters.
+    pub fn quota_subject(&self) -> String {
+        match &self.tenant {
+            Some(tenant) => format!("tenant:{tenant}"),
+            None => self.user.clone(),
+        }
+    }
+}
+
+fn scope_allows(scopes: &[String], name: &str) -> bool {
+    if scopes.is_empty() {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    scopes.iter().any(|scope| {
+        let scope = scope.to_ascii_lowercase();
+        if scope == "*" {
+            return true;
+        }
+        if let Some(prefix) = scope.strip_suffix('*') {
+            return name.starts_with(prefix);
+        }
+        scope == name
+    })
+}
+
+/// Authorizes `sql` using the session's role and optional table/index scopes.
+pub fn check_session_sql_permission(session: &PgSession, sql: &str) -> Result<(), String> {
+    check_sql_permission(session.role, sql)?;
+    if !session.table_scopes.is_empty() {
+        for table in extract_table_refs(sql)? {
+            if !scope_allows(&session.table_scopes, &table) {
+                return Err(format!(
+                    "permission denied: API key is not scoped to table \"{table}\""
+                ));
+            }
+        }
+    }
+    if !session.index_scopes.is_empty() {
+        for index in extract_index_refs(sql)? {
+            if !scope_allows(&session.index_scopes, &index) {
+                return Err(format!(
+                    "permission denied: API key is not scoped to index \"{index}\""
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlToken {
+    Ident(String),
+    Punct(char),
+}
+
+fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment".to_string());
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal".to_string());
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut ident = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        ident.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else if bytes[i].is_ascii() {
+                    ident.push(bytes[i] as char);
+                    i += 1;
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    ident.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err("unterminated quoted identifier".to_string());
+            }
+            tokens.push(SqlToken::Ident(ident.to_ascii_lowercase()));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            tokens.push(SqlToken::Ident(sql[start..i].to_ascii_lowercase()));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'(' | b')' | b',' | b'.' | b';') {
+            tokens.push(SqlToken::Punct(b as char));
+        }
+        i += 1;
+    }
+    Ok(tokens)
+}
+
+fn ident_at(tokens: &[SqlToken], idx: usize) -> Option<&str> {
+    match tokens.get(idx) {
+        Some(SqlToken::Ident(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn parse_table_name(tokens: &[SqlToken], idx: usize) -> Option<(String, usize)> {
+    let first = ident_at(tokens, idx)?;
+    if first.is_empty() || is_clause_keyword(first) {
+        return None;
+    }
+    if tokens.get(idx + 1) == Some(&SqlToken::Punct('.')) {
+        let second = ident_at(tokens, idx + 2)?;
+        if !second.is_empty() {
+            return Some((second.to_string(), idx + 3));
+        }
+    }
+    Some((first.to_string(), idx + 1))
+}
+
+fn skip_if_not_exists(tokens: &[SqlToken], idx: usize) -> usize {
+    if ident_at(tokens, idx) == Some("if")
+        && ident_at(tokens, idx + 1) == Some("not")
+        && ident_at(tokens, idx + 2) == Some("exists")
+    {
+        idx + 3
+    } else if ident_at(tokens, idx) == Some("if") && ident_at(tokens, idx + 1) == Some("exists") {
+        idx + 2
+    } else {
+        idx
+    }
+}
+
+fn is_clause_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "where"
+            | "group"
+            | "order"
+            | "limit"
+            | "offset"
+            | "having"
+            | "union"
+            | "intersect"
+            | "except"
+            | "join"
+            | "left"
+            | "right"
+            | "inner"
+            | "outer"
+            | "full"
+            | "cross"
+            | "on"
+            | "using"
+            | "set"
+            | "values"
+            | "returning"
+            | "as"
+            | "from"
+            | "into"
+            | "table"
+            | "index"
+            | "select"
+            | "insert"
+            | "update"
+            | "delete"
+            | "create"
+            | "drop"
+            | "alter"
+            | "truncate"
+            | "show"
+            | "analyze"
+            | "with"
+            | "and"
+            | "or"
+    )
+}
+
+fn skip_balanced(tokens: &[SqlToken], mut idx: usize) -> usize {
+    if tokens.get(idx) != Some(&SqlToken::Punct('(')) {
+        return idx;
+    }
+    let mut depth = 0usize;
+    while idx < tokens.len() {
+        match tokens.get(idx) {
+            Some(SqlToken::Punct('(')) => depth += 1,
+            Some(SqlToken::Punct(')')) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return idx + 1;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if ident_at(tokens, i) != Some("with") {
+            i += 1;
+            continue;
+        }
+        if i > 0 && tokens.get(i - 1) != Some(&SqlToken::Punct(';')) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if ident_at(tokens, j) == Some("recursive") {
+            j += 1;
+        }
+        loop {
+            let Some(name) = ident_at(tokens, j) else { break };
+            names.insert(name.to_string());
+            j += 1;
+            if tokens.get(j) == Some(&SqlToken::Punct('(')) {
+                j = skip_balanced(tokens, j);
+            }
+            if ident_at(tokens, j) != Some("as") {
+                break;
+            }
+            j += 1;
+            if tokens.get(j) != Some(&SqlToken::Punct('(')) {
+                break;
+            }
+            j = skip_balanced(tokens, j);
+            if tokens.get(j) == Some(&SqlToken::Punct(',')) {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        i = j.max(i + 1);
+    }
+    names
+}
+
+/// Extracts table names referenced by a SQL statement (fail-closed on lex errors).
+pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
+    let tokens = tokenize_sql(sql)?;
+    let ctes = collect_cte_names(&tokens);
+    let mut refs = BTreeSet::new();
+    let mut create_index = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == SqlToken::Punct(';') {
+            create_index = false;
+            i += 1;
+            continue;
+        }
+        let Some(word) = ident_at(&tokens, i) else {
+            i += 1;
+            continue;
+        };
+        match word {
+            "create" => {
+                let mut j = i + 1;
+                if ident_at(&tokens, j) == Some("unique") {
+                    j += 1;
+                }
+                match ident_at(&tokens, j) {
+                    Some("index") => {
+                        create_index = true;
+                        j += 1;
+                        j = skip_if_not_exists(&tokens, j);
+                        if ident_at(&tokens, j).is_some() {
+                            j += 1;
+                        }
+                        while j < tokens.len()
+                            && tokens[j] != SqlToken::Punct(';')
+                            && ident_at(&tokens, j) != Some("on")
+                        {
+                            j += 1;
+                        }
+                        if ident_at(&tokens, j) == Some("on") {
+                            if let Some((table, next)) = parse_table_name(&tokens, j + 1) {
+                                refs.insert(table);
+                                i = next;
+                                continue;
+                            }
+                        }
+                    }
+                    Some("table") => {
+                        j += 1;
+                        j = skip_if_not_exists(&tokens, j);
+                        if let Some((table, next)) = parse_table_name(&tokens, j) {
+                            refs.insert(table);
+                            i = next;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "drop" => {
+                let j = i + 1;
+                match ident_at(&tokens, j) {
+                    Some("table") => {
+                        let k = skip_if_not_exists(&tokens, j + 1);
+                        if let Some((table, next)) = parse_table_name(&tokens, k) {
+                            refs.insert(table);
+                            i = next;
+                            continue;
+                        }
+                    }
+                    Some("index") => {
+                        create_index = false;
+                    }
+                    _ => {}
+                }
+            }
+            "alter" | "truncate" | "analyze" => {
+                let mut j = i + 1;
+                if ident_at(&tokens, j) == Some("table") {
+                    j += 1;
+                }
+                let k = skip_if_not_exists(&tokens, j);
+                if let Some((table, next)) = parse_table_name(&tokens, k) {
+                    refs.insert(table);
+                    i = next;
+                    continue;
+                }
+            }
+            "insert" => {
+                if ident_at(&tokens, i + 1) == Some("into") {
+                    if let Some((table, next)) = parse_table_name(&tokens, i + 2) {
+                        refs.insert(table);
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            "update" => {
+                if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
+                    refs.insert(table);
+                    i = next;
+                    continue;
+                }
+            }
+            "delete" => {
+                if ident_at(&tokens, i + 1) == Some("from") {
+                    if let Some((table, next)) = parse_table_name(&tokens, i + 2) {
+                        refs.insert(table);
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            "from" => {
+                let mut j = i + 1;
+                loop {
+                    if tokens.get(j) == Some(&SqlToken::Punct('(')) {
+                        break;
+                    }
+                    let Some((table, next)) = parse_table_name(&tokens, j) else {
+                        break;
+                    };
+                    refs.insert(table);
+                    j = next;
+                    if ident_at(&tokens, j) == Some("as") && ident_at(&tokens, j + 1).is_some() {
+                        j += 2;
+                    } else if let Some(alias) = ident_at(&tokens, j) {
+                        if !is_clause_keyword(alias) {
+                            j += 1;
+                        }
+                    }
+                    if tokens.get(j) == Some(&SqlToken::Punct(',')) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i = j.max(i + 1);
+                continue;
+            }
+            "join" => {
+                if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
+                    refs.insert(table);
+                    i = next;
+                    continue;
+                }
+            }
+            "on" if create_index => {
+                if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
+                    refs.insert(table);
+                    i = next;
+                    create_index = false;
+                    continue;
+                }
+            }
+            "show" => {
+                if matches!(ident_at(&tokens, i + 1), Some("indexes") | Some("stats")) {
+                    let j = i + 2;
+                    if matches!(ident_at(&tokens, j), Some("from") | Some("on")) {
+                        if let Some((table, next)) = parse_table_name(&tokens, j + 1) {
+                            refs.insert(table);
+                            i = next;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(refs
+        .into_iter()
+        .filter(|name| !ctes.contains(name) && !name.is_empty())
+        .collect())
+}
+
+/// Extracts index names referenced by CREATE/DROP INDEX statements.
+pub fn extract_index_refs(sql: &str) -> Result<Vec<String>, String> {
+    let tokens = tokenize_sql(sql)?;
+    let mut refs = BTreeSet::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match ident_at(&tokens, i) {
+            Some("create") => {
+                let mut j = i + 1;
+                if ident_at(&tokens, j) == Some("unique") {
+                    j += 1;
+                }
+                if ident_at(&tokens, j) == Some("index") {
+                    j += 1;
+                    j = skip_if_not_exists(&tokens, j);
+                    if let Some((name, _)) = parse_table_name(&tokens, j) {
+                        refs.insert(name);
+                    }
+                }
+            }
+            Some("drop") => {
+                if ident_at(&tokens, i + 1) == Some("index") {
+                    let j = skip_if_not_exists(&tokens, i + 2);
+                    if let Some((name, _)) = parse_table_name(&tokens, j) {
+                        refs.insert(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(refs.into_iter().filter(|name| !name.is_empty()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +1905,215 @@ mod tests {
         let wrong = scram_client_final("wrong password", &client_first_bare, &server_first).unwrap();
         assert!(state.finish(&wrong.client_final).is_err());
         assert!(scram_verify_server_final(&finish.expected_server_final, "v=bogus").is_err());
+    }
+
+    #[test]
+    fn test_api_key_format_hash_storage_expiry_and_revocation() {
+        let store = ApiKeyStore::with_iterations(128);
+        assert!(store.is_empty());
+        let created = store
+            .create(
+                ApiKeySpec::new("alice", PgRole::ReadWrite)
+                    .with_id("k1")
+                    .with_tenant("acme")
+                    .with_claim("region", "eu")
+                    .with_tables(["docs"])
+                    .with_indexes(["idx_docs"])
+                    .with_created_at(10)
+                    .with_expires_at(1_000),
+            )
+            .unwrap();
+        assert!(created.api_key.starts_with("axk_k1_"));
+        assert_eq!(created.id, "k1");
+        assert_eq!(parse_api_key(&created.api_key).unwrap().0, "k1");
+        assert_eq!(created.metadata.tenant.as_deref(), Some("acme"));
+        assert_eq!(created.metadata.claims.get("tenant").map(String::as_str), Some("acme"));
+        assert_eq!(created.metadata.claims.get("region").map(String::as_str), Some("eu"));
+        assert_eq!(created.metadata.tables, vec!["docs"]);
+        assert_eq!(created.metadata.indexes, vec!["idx_docs"]);
+
+        let duplicate = store
+            .create(ApiKeySpec::new("bob", PgRole::ReadOnly).with_id("k1"))
+            .unwrap_err();
+        assert_eq!(duplicate, ApiKeyError::Duplicate("k1".to_string()));
+        assert!(store
+            .create(ApiKeySpec::new("bad", PgRole::ReadOnly).with_id("bad_id"))
+            .is_err());
+        assert!(store
+            .create(ApiKeySpec::new("", PgRole::ReadOnly).with_id("empty"))
+            .is_err());
+
+        // Raw secrets and hashes never appear in Debug/JSON metadata.
+        assert!(!format!("{:?}", store).contains(&created.api_key));
+        assert!(!store.to_json().contains(&created.api_key));
+        assert!(!store.to_json().contains("hash"));
+        assert!(!store.to_json().contains("salt"));
+
+        let meta = store.authenticate(&created.api_key, 999).unwrap();
+        assert_eq!(meta.id, "k1");
+        assert_eq!(meta.user, "alice");
+        assert_eq!(meta.role, PgRole::ReadWrite);
+
+        // Tamper with a meaningful base64url secret character.
+        let secret_start = "axk_k1_".len();
+        let mut tampered = created.api_key.clone().into_bytes();
+        tampered[secret_start + 5] = if tampered[secret_start + 5] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert_eq!(store.authenticate(&tampered, 0).unwrap_err(), ApiKeyError::Invalid);
+
+        assert_eq!(
+            store.authenticate(&created.api_key, 1_000).unwrap_err(),
+            ApiKeyError::Expired
+        );
+        assert!(store.revoke("k1"));
+        assert_eq!(
+            store.authenticate(&created.api_key, 999).unwrap_err(),
+            ApiKeyError::Revoked
+        );
+        assert!(!store.revoke("missing"));
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.get("k1").unwrap().revoked, true);
+
+        // Auto ids are deterministic and sequential.
+        let auto = store
+            .create(ApiKeySpec::new("bob", PgRole::ReadOnly))
+            .unwrap();
+        assert_eq!(auto.id, "key-000001");
+    }
+
+    #[test]
+    fn test_api_key_malformed_inputs_and_scope_extraction() {
+        for bad in [
+            "",
+            "plain",
+            "axk_",
+            "axk_id",
+            "axk_bad_id_secret",
+            "axk_id_short",
+            "axk_id_!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+            "axk_id_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let store = ApiKeyStore::new();
+            let err = store.authenticate(bad, 0).unwrap_err();
+            assert!(matches!(err, ApiKeyError::Malformed(_) | ApiKeyError::Invalid), "{bad}: {err}");
+        }
+        let store = ApiKeyStore::with_iterations(16);
+        let valid = store
+            .create(ApiKeySpec::new("u", PgRole::ReadOnly).with_id("id1"))
+            .unwrap();
+        let wrong_id = valid.api_key.replacen("axk_id1_", "axk_id2_", 1);
+        assert_eq!(
+            store.authenticate(&wrong_id, 0).unwrap_err(),
+            ApiKeyError::Invalid
+        );
+
+        assert_eq!(
+            extract_table_refs(
+                "SELECT * FROM docs d JOIN secrets s ON d.id = s.id WHERE d.id = 1;"
+            )
+            .unwrap(),
+            vec!["docs", "secrets"]
+        );
+        assert_eq!(
+            extract_table_refs("INSERT INTO docs VALUES (1); UPDATE docs SET x = 1; DELETE FROM docs;").unwrap(),
+            vec!["docs"]
+        );
+        assert_eq!(
+            extract_table_refs("CREATE TABLE IF NOT EXISTS t (id INT); DROP TABLE IF EXISTS old_t;").unwrap(),
+            vec!["old_t", "t"]
+        );
+        assert_eq!(
+            extract_table_refs("CREATE INDEX idx_t ON t (id); DROP INDEX idx_t;").unwrap(),
+            vec!["t"]
+        );
+        assert_eq!(
+            extract_index_refs("CREATE UNIQUE INDEX IF NOT EXISTS idx_a ON t (id); DROP INDEX IF EXISTS idx_b;").unwrap(),
+            vec!["idx_a", "idx_b"]
+        );
+        assert_eq!(
+            extract_table_refs("WITH c AS (SELECT * FROM t) SELECT * FROM c;").unwrap(),
+            vec!["t"]
+        );
+        assert!(extract_table_refs("SELECT 'unterminated").is_err());
+
+        let admin = PgSession {
+            user: "svc".into(),
+            role: PgRole::Admin,
+            tenant: Some("acme".into()),
+            claims: BTreeMap::new(),
+            table_scopes: vec!["docs".into(), "idx_*".into()],
+            index_scopes: vec!["idx_docs".into()],
+            key_id: Some("k".into()),
+        };
+        assert!(check_session_sql_permission(&admin, "SELECT * FROM docs;").is_ok());
+        let denied = check_session_sql_permission(&admin, "SELECT * FROM secrets;").unwrap_err();
+        assert!(denied.contains("not scoped to table"));
+        let denied = check_session_sql_permission(
+            &admin,
+            "CREATE INDEX idx_other ON docs (id);",
+        )
+        .unwrap_err();
+        assert!(denied.contains("not scoped to index"));
+        assert!(check_session_sql_permission(&admin, "CREATE INDEX idx_docs ON docs (id);").is_ok());
+
+        let read_only = PgSession {
+            role: PgRole::ReadOnly,
+            table_scopes: vec!["docs".into()],
+            ..admin.clone()
+        };
+        assert!(check_session_sql_permission(&read_only, "INSERT INTO docs VALUES (1);").is_err());
+        assert!(check_session_sql_permission(&read_only, "SELECT * FROM docs;").is_ok());
+    }
+
+    #[test]
+    fn test_claim_and_tenant_row_filter_resolution() {
+        let config = PgServerConfig::default()
+            .with_tenant_policy("docs", "tenant")
+            .with_claim_row_policy("team", "docs", "team");
+        let session = PgSession {
+            user: "svc".into(),
+            role: PgRole::ReadWrite,
+            tenant: Some("acme".into()),
+            claims: BTreeMap::from([
+                ("tenant".to_string(), "acme".to_string()),
+                ("team".to_string(), "alpha".to_string()),
+            ]),
+            table_scopes: vec!["docs".into()],
+            index_scopes: Vec::new(),
+            key_id: None,
+        };
+        let filters = config
+            .resolve_row_filters(&session, "SELECT * FROM docs WHERE id = 1;")
+            .unwrap();
+        assert_eq!(filters.len(), 2);
+        assert!(filters.iter().any(|f| f.column == "tenant"
+            && f.value == Value::Text("acme".into())));
+        assert!(filters.iter().any(|f| f.column == "team"
+            && f.value == Value::Text("alpha".into())));
+
+        let tenantless = PgSession {
+            tenant: None,
+            claims: BTreeMap::new(),
+            ..session.clone()
+        };
+        let denied = config
+            .resolve_row_filters(&tenantless, "SELECT * FROM docs;")
+            .unwrap_err();
+        assert!(denied.contains("tenant claim required"));
+
+        let admin = PgSession {
+            role: PgRole::Admin,
+            tenant: None,
+            claims: BTreeMap::new(),
+            ..session
+        };
+        assert!(config
+            .resolve_row_filters(&admin, "SELECT * FROM docs;")
+            .unwrap()
+            .is_empty());
     }
 }
