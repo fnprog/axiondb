@@ -1,3 +1,5 @@
+mod search;
+
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,7 @@ fn print_usage() {
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
          \taxion serve [--addr <host:port>] [--data-dir <path>] [--maintenance-interval-ms <u64>]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
+         \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \n\
          OPTIONS (sim):\n\
          \t--seed <u64>         Deterministic PRNG seed (default: 42)\n\
@@ -392,12 +395,18 @@ fn main() {
             };
             run_compile(&schema_path, out_path.as_deref());
         }
-            other => {
-                eprintln!("Unknown subcommand: {other}");
-                print_usage();
+        "search" => {
+            if let Err(err) = search::run(&args[1..]) {
+                eprintln!("Error: {err}");
                 process::exit(2);
             }
         }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_usage();
+            process::exit(2);
+        }
+    }
 }
 
 fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf, u64), String> {

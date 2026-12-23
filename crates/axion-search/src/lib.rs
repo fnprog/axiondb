@@ -7,6 +7,7 @@
 pub mod bm25;
 pub mod index;
 pub mod snapshot;
+pub mod sql;
 pub mod tokenize;
 pub mod types;
 pub mod vector;
