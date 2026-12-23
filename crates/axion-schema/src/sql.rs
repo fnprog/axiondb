@@ -3104,6 +3104,16 @@ fn bind_scalar_args_schema(
         .collect()
 }
 
+fn scalar_arg_columns_grouped(arg: &BoundScalarArg, group_indices: &[usize]) -> bool {
+    match arg {
+        BoundScalarArg::Column(idx) => group_indices.contains(idx),
+        BoundScalarArg::Literal(_) => true,
+        BoundScalarArg::Scalar { args, .. } => args
+            .iter()
+            .all(|nested| scalar_arg_columns_grouped(nested, group_indices)),
+    }
+}
+
 fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
     args.iter().all(|arg| match arg {
         ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
@@ -4112,11 +4122,22 @@ impl<E: Environment> TableEngine<E> {
                 if !order_by.is_empty() {
                     let mut order_spec = Vec::with_capacity(order_by.len());
                     for (order_col, asc) in order_by {
-                        let unqualified = order_col.rsplit('.').next().unwrap_or(order_col);
-                        let idx = left_cols
-                            .iter()
-                            .position(|(name, _)| name == order_col || name == unqualified)
-                            .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?;
+                        let idx = if let Some(ordinal) = order_by_ordinal(order_col) {
+                            if ordinal > left_cols.len() {
+                                return Err(SchemaError::ParseError(format!(
+                                    "ORDER BY position {ordinal} is out of range"
+                                )));
+                            }
+                            ordinal - 1
+                        } else {
+                            let unqualified = order_col.rsplit('.').next().unwrap_or(order_col);
+                            left_cols
+                                .iter()
+                                .position(|(name, _)| name == order_col || name == unqualified)
+                                .ok_or_else(|| {
+                                    SchemaError::ColumnNotFound(order_col.clone())
+                                })?
+                        };
                         order_spec.push((idx, *asc));
                     }
                     rows.sort_by(|a, b| {
@@ -4962,14 +4983,13 @@ impl<E: Environment> TableEngine<E> {
                 }
                 SelectItem::Scalar { func, args, alias } => {
                     let bound = bind_scalar_args(args, columns)?;
-                    for arg in &bound {
-                        if let BoundScalarArg::Column(idx) = arg {
-                            if !group_indices.contains(idx) {
-                                return Err(SchemaError::ParseError(
-                                    "scalar function arguments must appear in GROUP BY".to_string(),
-                                ));
-                            }
-                        }
+                    if !bound
+                        .iter()
+                        .all(|arg| scalar_arg_columns_grouped(arg, &group_indices))
+                    {
+                        return Err(SchemaError::ParseError(
+                            "scalar function arguments must appear in GROUP BY".to_string(),
+                        ));
                     }
                     let col_type = scalar_output_type(*func, &bound, columns)?;
                     out_columns.push((
@@ -5003,7 +5023,11 @@ impl<E: Environment> TableEngine<E> {
                     }
                     SelectItem::Scalar { func, args, .. } => {
                         let bound = bind_scalar_args(args, columns)?;
-                        out_row.push(eval_scalar(*func, &bound, &matched[row_indices[0]])?);
+                        let row = row_indices
+                            .first()
+                            .map(|&idx| matched[idx].as_slice())
+                            .unwrap_or(&[]);
+                        out_row.push(eval_scalar(*func, &bound, row)?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
