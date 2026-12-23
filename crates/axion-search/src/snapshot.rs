@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use axion_hal::{crc32c, Environment, IoError, StorageFile};
 use axion_schema::Value;
 
+use crate::graph::{HnswConfig, Quantization};
 use crate::index::SearchIndex;
 use crate::types::{
     Bm25Params, DistanceMetric, Document, IvfConfig, Result, SearchError, SearchIndexConfig,
 };
 
 pub const SNAPSHOT_MAGIC: u32 = 0x4158_5352; // "AXSR"
-pub const SNAPSHOT_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION_V1: u8 = 1;
 
 fn push_str(buf: &mut Vec<u8>, text: &str) {
     buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -80,6 +82,16 @@ fn encode_body(index: &SearchIndex) -> Vec<u8> {
         Some(rerank) => {
             buf.push(1);
             buf.extend_from_slice(&(rerank as u64).to_le_bytes());
+        }
+    }
+    match index.hnsw_config() {
+        None => buf.push(0),
+        Some(hnsw) => {
+            buf.push(1);
+            buf.extend_from_slice(&(hnsw.m as u64).to_le_bytes());
+            buf.extend_from_slice(&(hnsw.ef_construction as u64).to_le_bytes());
+            buf.extend_from_slice(&(hnsw.ef_search as u64).to_le_bytes());
+            buf.push(hnsw.quantization.tag());
         }
     }
     buf.extend_from_slice(&(index.len() as u64).to_le_bytes());
@@ -212,7 +224,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<SearchIndex> {
         return Err(SearchError::CorruptSnapshot("invalid magic".to_string()));
     }
     let version = r.read_u8()?;
-    if version != SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION_V1 && version != SNAPSHOT_VERSION {
         return Err(SearchError::CorruptSnapshot(format!(
             "unsupported snapshot version {version}"
         )));
@@ -254,8 +266,42 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<SearchIndex> {
             rerank,
         },
     };
+    let hnsw = if version >= SNAPSHOT_VERSION {
+        match r.read_u8()? {
+            0 => None,
+            1 => {
+                let m = r.read_u64()? as usize;
+                let ef_construction = r.read_u64()? as usize;
+                let ef_search = r.read_u64()? as usize;
+                let quantization = match Quantization::from_tag(r.read_u8()?) {
+                    Ok(q) => q,
+                    Err(_) => {
+                        return Err(SearchError::CorruptSnapshot(
+                            "invalid HNSW quantization tag".to_string(),
+                        ))
+                    }
+                };
+                Some(HnswConfig {
+                    m,
+                    ef_construction,
+                    ef_search,
+                    quantization,
+                })
+            }
+            tag => {
+                return Err(SearchError::CorruptSnapshot(format!(
+                    "invalid HNSW option tag {tag}"
+                )))
+            }
+        }
+    } else {
+        None
+    };
     let doc_count = r.read_u64()? as usize;
-    let mut index = SearchIndex::new(config)?;
+    let mut index = match hnsw {
+        Some(hnsw) => SearchIndex::with_hnsw(config, hnsw)?,
+        None => SearchIndex::new(config)?,
+    };
     for _ in 0..doc_count {
         let id = r.read_string()?;
         let text = match r.read_u8()? {

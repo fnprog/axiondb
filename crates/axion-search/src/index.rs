@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bm25::Bm25Index;
+use crate::bm25::{Bm25Index, TextQuery};
+use crate::filter_index::{BitmapFilterIndex, Bitset};
+use crate::graph::{HnswConfig, HnswIndex};
 use crate::types::{
-    validate_vector, Document, HybridMethod, Result, SearchError, SearchHit, SearchIndexConfig,
-    SearchQuery,
+    validate_vector, Document, Filter, HybridMethod, QueryPlan, QueryStrategy, Result,
+    SearchError, SearchHit, SearchIndexConfig, SearchQuery,
 };
 use crate::vector::VectorIndex;
 
@@ -16,6 +18,9 @@ pub struct SearchIndex {
     vector_dims: Option<usize>,
     bm25: Bm25Index,
     vectors: VectorIndex,
+    filters: BitmapFilterIndex,
+    hnsw_config: Option<HnswConfig>,
+    graph: Option<HnswIndex>,
     dirty: bool,
 }
 
@@ -37,12 +42,33 @@ impl SearchIndex {
             vector_dims: None,
             bm25,
             vectors,
+            filters: BitmapFilterIndex::default(),
+            hnsw_config: None,
+            graph: None,
             dirty: false,
         })
     }
 
+    /// Create an index whose vector queries use the graph ANN index instead of flat/IVF search.
+    pub fn with_hnsw(config: SearchIndexConfig, hnsw: HnswConfig) -> Result<Self> {
+        config.validate()?;
+        hnsw.validate()?;
+        let mut index = Self::new(config)?;
+        index.hnsw_config = Some(hnsw);
+        index.rebuild()?;
+        Ok(index)
+    }
+
+    pub fn with_hnsw_config(config: SearchIndexConfig, hnsw: HnswConfig) -> Result<Self> {
+        Self::with_hnsw(config, hnsw)
+    }
+
     pub fn config(&self) -> &SearchIndexConfig {
         &self.config
+    }
+
+    pub fn hnsw_config(&self) -> Option<&HnswConfig> {
+        self.hnsw_config.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -113,6 +139,15 @@ impl SearchIndex {
     pub fn rebuild(&mut self) -> Result<()> {
         self.bm25 = Bm25Index::build(&self.docs, self.config.bm25);
         self.vectors = VectorIndex::build(&self.docs, self.config.metric, &self.config.ivf)?;
+        self.filters = BitmapFilterIndex::build(&self.docs);
+        self.graph = match &self.hnsw_config {
+            Some(config) => Some(HnswIndex::build(
+                &self.docs,
+                self.config.metric,
+                config,
+            )?),
+            None => None,
+        };
         self.vector_dims = if self.vectors.is_empty() {
             None
         } else {
@@ -129,7 +164,12 @@ impl SearchIndex {
         Ok(())
     }
 
-    pub fn search(&mut self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+    pub fn filter_index(&mut self) -> Result<&BitmapFilterIndex> {
+        self.ensure_built()?;
+        Ok(&self.filters)
+    }
+
+    fn validate_query(query: &SearchQuery) -> Result<()> {
         query.hybrid.validate()?;
         if query.vector.is_none() && query.text.is_none() {
             return Err(SearchError::InvalidQuery(
@@ -139,27 +179,96 @@ impl SearchIndex {
         if let Some(vector) = &query.vector {
             validate_vector(vector)?;
         }
+        Ok(())
+    }
+
+    /// Inspect the filter/search execution plan without running the query.
+    pub fn explain_query(&mut self, query: &SearchQuery) -> Result<QueryPlan> {
+        Self::validate_query(query)?;
         self.ensure_built()?;
-        if query.limit == 0 || self.docs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let allowed: BTreeSet<String> = match &query.filter {
-            Some(filter) => self
-                .docs
-                .iter()
-                .filter(|(_, doc)| filter.matches(doc))
-                .map(|(id, _)| id.clone())
-                .collect(),
-            None => self.docs.keys().cloned().collect(),
+        let filter_matches = match &query.filter {
+            Some(filter) => self.filters.evaluate(filter).count(),
+            None => self.docs.len(),
         };
-        if allowed.is_empty() {
-            return Ok(Vec::new());
+        Ok(QueryPlan::for_query(
+            self.docs.len(),
+            filter_matches,
+            query.filter.is_some(),
+        ))
+    }
+
+    pub fn search(&mut self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+        Ok(self.search_with_plan(query)?.0)
+    }
+
+    pub fn search_with_plan(&mut self, query: &SearchQuery) -> Result<(Vec<SearchHit>, QueryPlan)> {
+        Self::validate_query(query)?;
+        self.ensure_built()?;
+        let has_filter = query.filter.is_some();
+        let bitset = query
+            .filter
+            .as_ref()
+            .map(|filter| self.filters.evaluate(filter));
+        let filter_matches = bitset
+            .as_ref()
+            .map(|bits| bits.count())
+            .unwrap_or(self.docs.len());
+        let mut plan = QueryPlan::for_query(self.docs.len(), filter_matches, has_filter);
+        if query.limit == 0 || self.docs.is_empty() || filter_matches == 0 {
+            return Ok((Vec::new(), plan));
         }
 
+        match plan.strategy {
+            QueryStrategy::FilterFirst => {
+                let allowed = self.allowed_ids(bitset.as_ref().expect("filter present"));
+                let hits = self.execute_query(query, Some(&allowed), query.limit)?;
+                Ok((hits, plan))
+            }
+            QueryStrategy::SearchFirst => {
+                let Some(filter_bits) = bitset.as_ref() else {
+                    let hits = self.execute_query(query, None, query.limit)?;
+                    return Ok((hits, plan));
+                };
+                let fetch = query
+                    .limit
+                    .saturating_mul(plan.oversample)
+                    .max(query.limit);
+                let mut hits = self.execute_query(query, None, fetch)?;
+                hits.retain(|hit| {
+                    self.filters
+                        .id_position(&hit.id)
+                        .is_some_and(|pos| filter_bits.contains(pos))
+                });
+                if hits.len() >= query.limit {
+                    hits.truncate(query.limit);
+                    return Ok((hits, plan));
+                }
+                let allowed = self.allowed_ids(filter_bits);
+                let hits = self.execute_query(query, Some(&allowed), query.limit)?;
+                plan.fallback = true;
+                Ok((hits, plan))
+            }
+        }
+    }
+
+    fn allowed_ids(&self, bits: &Bitset) -> BTreeSet<String> {
+        bits.iter()
+            .filter_map(|pos| self.filters.doc_ids().get(pos).cloned())
+            .collect()
+    }
+
+    fn execute_query(
+        &self,
+        query: &SearchQuery,
+        allowed: Option<&BTreeSet<String>>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         match (&query.vector, &query.text) {
             (Some(vector), None) => {
-                let results = self.vectors.search(vector, query.limit, Some(&allowed))?;
+                let results = match &self.graph {
+                    Some(graph) => graph.search(vector, limit, allowed)?,
+                    None => self.vectors.search(vector, limit, allowed)?,
+                };
                 Ok(results
                     .into_iter()
                     .map(|(id, score)| SearchHit {
@@ -171,10 +280,13 @@ impl SearchIndex {
                     .collect())
             }
             (None, Some(text)) => {
-                let mut results = self.bm25.search(text, Some(&|id| allowed.contains(id)));
-                results.truncate(query.limit);
+                let results = match allowed {
+                    Some(set) => self.bm25.search(text, Some(&|id| set.contains(id))),
+                    None => self.bm25.search(text, None),
+                };
                 Ok(results
                     .into_iter()
+                    .take(limit)
                     .map(|(id, score)| SearchHit {
                         id,
                         score,
@@ -184,20 +296,60 @@ impl SearchIndex {
                     .collect())
             }
             (Some(vector), Some(text)) => {
-                let fetch = query.limit.max(1);
-                let vec_results = self.vectors.search(vector, fetch, Some(&allowed))?;
-                let mut text_results =
-                    self.bm25.search(text, Some(&|id| allowed.contains(id)));
+                let fetch = limit.max(1);
+                let vec_results = match &self.graph {
+                    Some(graph) => graph.search(vector, fetch, allowed)?,
+                    None => self.vectors.search(vector, fetch, allowed)?,
+                };
+                let mut text_results = match allowed {
+                    Some(set) => self.bm25.search(text, Some(&|id| set.contains(id))),
+                    None => self.bm25.search(text, None),
+                };
                 text_results.truncate(fetch);
-                Ok(fuse(
-                    &query.hybrid,
-                    vec_results,
-                    text_results,
-                    query.limit,
-                ))
+                Ok(fuse(&query.hybrid, vec_results, text_results, limit))
             }
-            (None, None) => unreachable!("checked above"),
+            (None, None) => unreachable!("validated by caller"),
         }
+    }
+
+    /// Text query with phrase, prefix, substring, boost, and AND options.
+    pub fn search_text_advanced(
+        &mut self,
+        query: &TextQuery,
+        filter: Option<&Filter>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        query.validate()?;
+        self.ensure_built()?;
+        if limit == 0 || self.docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let allowed = match filter {
+            Some(filter) => {
+                let bits = self.filters.evaluate(filter);
+                if bits.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(self.allowed_ids(&bits))
+            }
+            None => None,
+        };
+        let results = match &allowed {
+            Some(set) => self
+                .bm25
+                .search_advanced(query, Some(&|id| set.contains(id)))?,
+            None => self.bm25.search_advanced(query, None)?,
+        };
+        Ok(results
+            .into_iter()
+            .take(limit)
+            .map(|(id, score)| SearchHit {
+                id,
+                score,
+                vector_score: None,
+                text_score: Some(score),
+            })
+            .collect())
     }
 }
 
