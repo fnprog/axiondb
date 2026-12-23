@@ -21,6 +21,10 @@ pub enum ScanPlan {
     FullTableScan,
     JoinScan,
     Literal,
+    Insert,
+    InsertSelect,
+    Update,
+    Delete,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -446,6 +450,13 @@ enum ScalarArg {
 }
 
 #[derive(Debug, Clone)]
+enum KeyExpr {
+    Column(String),
+    Ordinal(usize),
+    Scalar { func: ScalarFunc, args: Vec<ScalarArg> },
+}
+
+#[derive(Debug, Clone)]
 struct WindowExpr {
     func: WindowFunc,
     partition_by: Vec<String>,
@@ -545,10 +556,10 @@ enum Stmt {
         alias: Option<String>,
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
-        group_by: Vec<String>,
+        group_by: Vec<KeyExpr>,
         having: Vec<HavingPred>,
         distinct: bool,
-        order_by: Vec<(String, bool)>, // (col, asc)
+        order_by: Vec<(KeyExpr, bool)>,
         limit: Option<usize>,
         offset: Option<usize>,
     },
@@ -638,7 +649,7 @@ enum Stmt {
         all: bool,
         left: Box<Stmt>,
         right: Box<Stmt>,
-        order_by: Vec<(String, bool)>,
+        order_by: Vec<(KeyExpr, bool)>,
         limit: Option<usize>,
         offset: Option<usize>,
     },
@@ -1706,19 +1717,7 @@ impl<'a> Parser<'a> {
         if self.eat_ident("group") {
             self.expect_kw("by")?;
             loop {
-                let col = match self.peek().cloned() {
-                    Some(Token::Int(n)) if n >= 1 => {
-                        self.pos += 1;
-                        format!("#{n}")
-                    }
-                    Some(Token::Int(n)) => {
-                        return Err(SchemaError::ParseError(format!(
-                            "GROUP BY position must be >= 1, got {n}"
-                        )))
-                    }
-                    _ => self.expect_ident()?,
-                };
-                group_by.push(col);
+                group_by.push(self.parse_key_expr("GROUP BY")?);
                 if self.eat(&Token::Comma) {
                     continue;
                 }
@@ -1851,30 +1850,39 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_order_by_clause(&mut self) -> Result<Vec<(String, bool)>, SchemaError> {
+    fn parse_key_expr(&mut self, clause: &str) -> Result<KeyExpr, SchemaError> {
+        match self.peek().cloned() {
+            Some(Token::Int(n)) if n >= 1 => {
+                self.pos += 1;
+                Ok(KeyExpr::Ordinal(n as usize))
+            }
+            Some(Token::Int(n)) => Err(SchemaError::ParseError(format!(
+                "{clause} position must be >= 1, got {n}"
+            ))),
+            Some(Token::Ident(name))
+                if self.tokens.get(self.pos + 1) == Some(&Token::LParen) =>
+            {
+                self.pos += 1;
+                let (func, args) = self.parse_scalar_call(&name)?;
+                Ok(KeyExpr::Scalar { func, args })
+            }
+            _ => Ok(KeyExpr::Column(self.expect_ident()?)),
+        }
+    }
+
+    fn parse_order_by_clause(&mut self) -> Result<Vec<(KeyExpr, bool)>, SchemaError> {
         let mut order_by = Vec::new();
         if self.eat_ident("order") {
             self.expect_kw("by")?;
             loop {
-                let col = match self.peek().cloned() {
-                    Some(Token::Int(n)) if n >= 1 => {
-                        self.pos += 1;
-                        format!("#{n}")
-                    }
-                    Some(Token::Int(n)) => {
-                        return Err(SchemaError::ParseError(format!(
-                            "ORDER BY position must be >= 1, got {n}"
-                        )))
-                    }
-                    _ => self.expect_ident()?,
-                };
+                let key = self.parse_key_expr("ORDER BY")?;
                 let asc = if self.eat_ident("desc") {
                     false
                 } else {
                     let _ = self.eat_ident("asc");
                     true
                 };
-                order_by.push((col, asc));
+                order_by.push((key, asc));
                 if self.eat(&Token::Comma) {
                     continue;
                 }
@@ -2793,12 +2801,6 @@ fn combine_set_rows(
     }
 }
 
-fn order_by_ordinal(name: &str) -> Option<usize> {
-    name.strip_prefix('#')
-        .and_then(|rest| rest.parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-}
-
 fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
     rows.into_iter()
@@ -3179,7 +3181,7 @@ fn join_columns_from_schema(
         .collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum BoundScalarArg {
     Column(usize),
     Literal(Value),
@@ -3187,6 +3189,55 @@ enum BoundScalarArg {
         func: ScalarFunc,
         args: Vec<BoundScalarArg>,
     },
+}
+
+#[derive(Debug, Clone)]
+enum BoundGroupKey {
+    Column(usize),
+    Scalar {
+        func: ScalarFunc,
+        args: Vec<BoundScalarArg>,
+    },
+}
+
+impl BoundGroupKey {
+    fn eval(&self, row: &[Value]) -> Result<Value, SchemaError> {
+        match self {
+            BoundGroupKey::Column(idx) => Ok(row[*idx].clone()),
+            BoundGroupKey::Scalar { func, args } => eval_scalar(*func, args, row),
+        }
+    }
+}
+
+fn is_grouped_column(group_keys: &[BoundGroupKey], idx: usize) -> bool {
+    group_keys
+        .iter()
+        .any(|key| matches!(key, BoundGroupKey::Column(i) if *i == idx))
+}
+
+fn scalar_matches_group(
+    func: ScalarFunc,
+    args: &[BoundScalarArg],
+    group_keys: &[BoundGroupKey],
+) -> bool {
+    group_keys.iter().any(|key| {
+        matches!(
+            key,
+            BoundGroupKey::Scalar { func: gf, args: ga }
+                if *gf == func && ga == args
+        )
+    })
+}
+
+fn scalar_args_grouped(args: &[BoundScalarArg], group_keys: &[BoundGroupKey]) -> bool {
+    args.iter().all(|arg| match arg {
+        BoundScalarArg::Column(idx) => is_grouped_column(group_keys, *idx),
+        BoundScalarArg::Literal(_) => true,
+        BoundScalarArg::Scalar { func, args } => {
+            scalar_matches_group(*func, args, group_keys)
+                || scalar_args_grouped(args, group_keys)
+        }
+    })
 }
 
 fn scalar_arg_type(
@@ -3232,15 +3283,6 @@ fn bind_scalar_args_schema(
         .collect()
 }
 
-fn scalar_arg_columns_grouped(arg: &BoundScalarArg, group_indices: &[usize]) -> bool {
-    match arg {
-        BoundScalarArg::Column(idx) => group_indices.contains(idx),
-        BoundScalarArg::Literal(_) => true,
-        BoundScalarArg::Scalar { args, .. } => args
-            .iter()
-            .all(|nested| scalar_arg_columns_grouped(nested, group_indices)),
-    }
-}
 
 fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
     args.iter().all(|arg| match arg {
@@ -3266,6 +3308,16 @@ fn bind_scalar_args(
             }),
         })
         .collect()
+}
+
+fn bind_scalar_checked(
+    func: ScalarFunc,
+    args: &[ScalarArg],
+    columns: &[JoinedColumn],
+) -> Result<Vec<BoundScalarArg>, SchemaError> {
+    let bound = bind_scalar_args(args, columns)?;
+    scalar_output_type(func, &bound, columns)?;
+    Ok(bound)
 }
 
 fn validate_scalar_arg_types(
@@ -4533,35 +4585,78 @@ impl<E: Environment> TableEngine<E> {
                 }
                 let mut rows = combine_set_rows(*op, *all, left_rows, right_rows);
                 if !order_by.is_empty() {
-                    let mut order_spec = Vec::with_capacity(order_by.len());
-                    for (order_col, asc) in order_by {
-                        let idx = if let Some(ordinal) = order_by_ordinal(order_col) {
-                            if ordinal > left_cols.len() {
-                                return Err(SchemaError::ParseError(format!(
-                                    "ORDER BY position {ordinal} is out of range"
-                                )));
-                            }
-                            ordinal - 1
-                        } else {
-                            let unqualified = order_col.rsplit('.').next().unwrap_or(order_col);
-                            left_cols
-                                .iter()
-                                .position(|(name, _)| name == order_col || name == unqualified)
-                                .ok_or_else(|| {
-                                    SchemaError::ColumnNotFound(order_col.clone())
-                                })?
-                        };
-                        order_spec.push((idx, *asc));
+
+                    enum SetOrderTarget {
+                        Column(usize),
+                        Scalar(ScalarFunc, Vec<BoundScalarArg>),
                     }
-                    rows.sort_by(|a, b| {
-                        for &(idx, asc) in &order_spec {
-                            let ord = cmp_value(&a[idx], &b[idx]);
+                    let joined: Vec<JoinedColumn> = left_cols
+                        .iter()
+                        .map(|(name, col_type)| JoinedColumn {
+                            name: name.clone(),
+                            col_type: *col_type,
+                            qualifier: String::new(),
+                        })
+                        .collect();
+                    let mut order_spec = Vec::with_capacity(order_by.len());
+                    for (key, asc) in order_by {
+                        let target = match key {
+                            KeyExpr::Ordinal(n) => {
+                                if *n > left_cols.len() {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "ORDER BY position {n} is out of range"
+                                    )));
+                                }
+                                SetOrderTarget::Column(n - 1)
+                            }
+                            KeyExpr::Column(order_col) => {
+                                let unqualified =
+                                    order_col.rsplit('.').next().unwrap_or(order_col);
+                                let idx = left_cols
+                                    .iter()
+                                    .position(|(name, _)| {
+                                        name == order_col || name == unqualified
+                                    })
+                                    .ok_or_else(|| {
+                                        SchemaError::ColumnNotFound(order_col.clone())
+                                    })?;
+                                SetOrderTarget::Column(idx)
+                            }
+                            KeyExpr::Scalar { func, args } => {
+                                let bound = bind_scalar_args(args, &joined)?;
+                                scalar_output_type(*func, &bound, &joined)?;
+                                SetOrderTarget::Scalar(*func, bound)
+                            }
+                        };
+                        order_spec.push((target, *asc));
+                    }
+                    let keyed = rows
+                        .into_iter()
+                        .map(|row| {
+                            let mut keys = Vec::with_capacity(order_spec.len());
+                            for (target, _) in &order_spec {
+                                let value = match target {
+                                    SetOrderTarget::Column(idx) => row[*idx].clone(),
+                                    SetOrderTarget::Scalar(func, args) => {
+                                        eval_scalar(*func, args, &row)?
+                                    }
+                                };
+                                keys.push(value);
+                            }
+                            Ok::<_, SchemaError>((row, keys))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut keyed = keyed;
+                    keyed.sort_by(|(_, a), (_, b)| {
+                        for (term, (_, asc)) in order_spec.iter().enumerate() {
+                            let ord = cmp_value(&a[term], &b[term]);
                             if ord != Ordering::Equal {
-                                return if asc { ord } else { ord.reverse() };
+                                return if *asc { ord } else { ord.reverse() };
                             }
                         }
                         Ordering::Equal
                     });
+                    rows = keyed.into_iter().map(|(row, _)| row).collect();
                 }
                 let rows = apply_offset_limit(rows, *offset, *limit);
                 Ok((left_cols, rows))
@@ -4750,10 +4845,10 @@ impl<E: Environment> TableEngine<E> {
         alias: Option<&str>,
         joins: &[JoinClause],
         predicates: &[Predicate],
-        group_by: &[String],
+        group_by: &[KeyExpr],
         having: &[HavingPred],
         distinct: bool,
-        order_by: &[(String, bool)],
+        order_by: &[(KeyExpr, bool)],
         limit: Option<usize>,
         offset: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
@@ -4883,42 +4978,72 @@ impl<E: Environment> TableEngine<E> {
         }
 
         if !matches!(projection, Projection::Items(_)) && !order_by.is_empty() {
-            let mut order_spec = Vec::with_capacity(order_by.len());
-            for (order_col, asc) in order_by {
-                let col_idx = if let Some(ordinal) = order_by_ordinal(order_col) {
-                    match &projection {
-                        Projection::All => {
-                            if ordinal > columns.len() {
-                                return Err(SchemaError::ParseError(format!(
-                                    "ORDER BY position {ordinal} is out of range"
-                                )));
-                            }
-                            ordinal - 1
-                        }
-                        Projection::Columns(names) => {
-                            if ordinal > names.len() {
-                                return Err(SchemaError::ParseError(format!(
-                                    "ORDER BY position {ordinal} is out of range"
-                                )));
-                            }
-                            resolve_joined_column(&columns, &names[ordinal - 1])?
-                        }
-                        Projection::Items(_) => unreachable!(),
-                    }
-                } else {
-                    resolve_joined_column(&columns, order_col)?
-                };
-                order_spec.push((col_idx, *asc));
+            enum SortSource {
+                Column(usize),
+                Scalar(ScalarFunc, Vec<BoundScalarArg>),
             }
-            matched.sort_by(|a, b| {
-                for &(col_idx, asc) in &order_spec {
-                    let ord = cmp_value(&a[col_idx], &b[col_idx]);
+            let mut order_spec = Vec::with_capacity(order_by.len());
+            for (key, asc) in order_by {
+                let source = match key {
+                    KeyExpr::Column(order_col) => {
+                        SortSource::Column(resolve_joined_column(&columns, order_col)?)
+                    }
+                    KeyExpr::Ordinal(ordinal) => {
+                        let col_idx = match &projection {
+                            Projection::All => {
+                                if *ordinal > columns.len() {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "ORDER BY position {ordinal} is out of range"
+                                    )));
+                                }
+                                ordinal - 1
+                            }
+                            Projection::Columns(names) => {
+                                if *ordinal > names.len() {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "ORDER BY position {ordinal} is out of range"
+                                    )));
+                                }
+                                resolve_joined_column(&columns, &names[ordinal - 1])?
+                            }
+                            Projection::Items(_) => unreachable!(),
+                        };
+                        SortSource::Column(col_idx)
+                    }
+                    KeyExpr::Scalar { func, args } => {
+                        let bound = bind_scalar_checked(*func, args, &columns)?;
+                        SortSource::Scalar(*func, bound)
+                    }
+                };
+                order_spec.push((source, *asc));
+            }
+            let keyed = matched
+                .into_iter()
+                .map(|row| {
+                    let mut keys = Vec::with_capacity(order_spec.len());
+                    for (source, _) in &order_spec {
+                        let value = match source {
+                            SortSource::Column(idx) => row[*idx].clone(),
+                            SortSource::Scalar(func, args) => {
+                                eval_scalar(*func, args, &row)?
+                            }
+                        };
+                        keys.push(value);
+                    }
+                    Ok::<_, SchemaError>((row, keys))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut keyed = keyed;
+            keyed.sort_by(|(_, a), (_, b)| {
+                for (term, (_, asc)) in order_spec.iter().enumerate() {
+                    let ord = cmp_value(&a[term], &b[term]);
                     if ord != Ordering::Equal {
-                        return if asc { ord } else { ord.reverse() };
+                        return if *asc { ord } else { ord.reverse() };
                     }
                 }
                 Ordering::Equal
             });
+            matched = keyed.into_iter().map(|(row, _)| row).collect();
         }
         if let Projection::Items(items) = projection {
             let window_values = self.evaluate_windows(&columns, &matched, &items)?;
@@ -4995,36 +5120,56 @@ impl<E: Environment> TableEngine<E> {
                 enum SortTarget {
                     Source(usize),
                     Item(usize),
+                    Scalar(ScalarFunc, Vec<BoundScalarArg>),
                 }
                 let mut order_spec = Vec::with_capacity(order_by.len());
-                for (order_col, asc) in order_by {
-                    let target = if let Some(ordinal) = order_by_ordinal(order_col) {
-                        if ordinal > out_columns.len() {
-                            return Err(SchemaError::ParseError(format!(
-                                "ORDER BY position {ordinal} is out of range"
-                            )));
+                for (key, asc) in order_by {
+                    let target = match key {
+                        KeyExpr::Ordinal(ordinal) => {
+                            if *ordinal > out_columns.len() {
+                                return Err(SchemaError::ParseError(format!(
+                                    "ORDER BY position {ordinal} is out of range"
+                                )));
+                            }
+                            SortTarget::Item(ordinal - 1)
                         }
-                        SortTarget::Item(ordinal - 1)
-                    } else if let Some(item_idx) = out_columns
-                        .iter()
-                        .position(|(name, _)| name == order_col)
-                    {
-                        SortTarget::Item(item_idx)
-                    } else {
-                        SortTarget::Source(resolve_joined_column(&columns, order_col)?)
+                        KeyExpr::Column(order_col) => {
+                            if let Some(item_idx) = out_columns
+                                .iter()
+                                .position(|(name, _)| name == order_col)
+                            {
+                                SortTarget::Item(item_idx)
+                            } else {
+                                SortTarget::Source(resolve_joined_column(
+                                    &columns, order_col,
+                                )?)
+                            }
+                        }
+                        KeyExpr::Scalar { func, args } => {
+                            let bound = bind_scalar_checked(*func, args, &columns)?;
+                            SortTarget::Scalar(*func, bound)
+                        }
                     };
                     order_spec.push((target, *asc));
                 }
+                let mut order_values: Vec<Vec<Value>> =
+                    Vec::with_capacity(order_spec.len());
+                for (target, _) in &order_spec {
+                    let values = match target {
+                        SortTarget::Source(idx) => {
+                            matched.iter().map(|row| row[*idx].clone()).collect()
+                        }
+                        SortTarget::Item(item_idx) => item_values[*item_idx].clone(),
+                        SortTarget::Scalar(func, args) => matched
+                            .iter()
+                            .map(|row| eval_scalar(*func, args, row))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    };
+                    order_values.push(values);
+                }
                 order_indices.sort_by(|&a, &b| {
-                    for (target, asc) in &order_spec {
-                        let ord = match target {
-                            SortTarget::Source(idx) => {
-                                cmp_value(&matched[a][*idx], &matched[b][*idx])
-                            }
-                            SortTarget::Item(item_idx) => {
-                                cmp_value(&item_values[*item_idx][a], &item_values[*item_idx][b])
-                            }
-                        };
+                    for (term, (_, asc)) in order_spec.iter().enumerate() {
+                        let ord = cmp_value(&order_values[term][a], &order_values[term][b]);
                         if ord != Ordering::Equal {
                             return if *asc { ord } else { ord.reverse() };
                         }
@@ -5180,13 +5325,85 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    fn having_column_value(
+        &self,
+        col: &str,
+        columns: &[JoinedColumn],
+        items: &[SelectItem],
+        matched: &[Vec<Value>],
+        row_indices: &[usize],
+        group_keys: &[BoundGroupKey],
+    ) -> Result<Value, SchemaError> {
+        let rep: &[Value] = row_indices
+            .first()
+            .map(|&idx| matched[idx].as_slice())
+            .unwrap_or(&[]);
+        match resolve_joined_column(columns, col) {
+            Ok(idx) => {
+                if !is_grouped_column(group_keys, idx) {
+                    return Err(SchemaError::ParseError(format!(
+                        "column '{col}' must appear in GROUP BY or be aggregated"
+                    )));
+                }
+                Ok(rep[idx].clone())
+            }
+            Err(SchemaError::ColumnNotFound(_)) => {
+                let item = items.iter().find(|item| {
+                    let name = match item {
+                        SelectItem::Column { name, alias } => {
+                            Some(alias.as_deref().unwrap_or(name.as_str()))
+                        }
+                        SelectItem::Aggregate { func, alias } => {
+                            Some(alias.as_deref().unwrap_or(func.name()))
+                        }
+                        SelectItem::Scalar { func, alias, .. } => {
+                            Some(alias.as_deref().unwrap_or(func.name()))
+                        }
+                        SelectItem::Window { .. } => None,
+                    };
+                    name == Some(col)
+                });
+                let Some(item) = item else {
+                    return Err(SchemaError::ColumnNotFound(col.to_string()));
+                };
+                match item {
+                    SelectItem::Column { name, .. } => {
+                        let idx = resolve_joined_column(columns, name)?;
+                        if !is_grouped_column(group_keys, idx) {
+                            return Err(SchemaError::ParseError(format!(
+                                "column '{col}' must appear in GROUP BY or be aggregated"
+                            )));
+                        }
+                        Ok(rep[idx].clone())
+                    }
+                    SelectItem::Aggregate { func, .. } => {
+                        let arg_idx = match func.arg() {
+                            Some(arg) => Some(resolve_joined_column(columns, arg)?),
+                            None => None,
+                        };
+                        Ok(Self::aggregate_value(func, arg_idx, matched, row_indices))
+                    }
+                    SelectItem::Scalar { func, args, .. } => {
+                        let bound = bind_scalar_args(args, columns)?;
+                        eval_scalar(*func, &bound, rep)
+                    }
+                    SelectItem::Window { .. } => Err(SchemaError::ParseError(
+                        "window functions cannot be used in HAVING".to_string(),
+                    )),
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     fn having_matches(
         &self,
         having: &[HavingPred],
         columns: &[JoinedColumn],
+        items: &[SelectItem],
         matched: &[Vec<Value>],
         row_indices: &[usize],
-        group_indices: &[usize],
+        group_keys: &[BoundGroupKey],
     ) -> Result<bool, SchemaError> {
         for pred in having {
             match pred {
@@ -5215,28 +5432,31 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 HavingPred::Cmp { col, op, val } => {
-                    let idx = resolve_joined_column(columns, col)?;
-                    if !group_indices.contains(&idx) {
-                        return Err(SchemaError::ParseError(format!(
-                            "column '{col}' must appear in GROUP BY or be aggregated"
-                        )));
-                    }
-                    let cell = &matched[row_indices[0]][idx];
+                    let cell = self.having_column_value(
+                        col,
+                        columns,
+                        items,
+                        matched,
+                        row_indices,
+                        group_keys,
+                    )?;
                     if cell.is_null() || val.is_null() {
                         return Ok(false);
                     }
-                    if !op_matches(op, cmp_value(cell, val)) {
+                    if !op_matches(op, cmp_value(&cell, val)) {
                         return Ok(false);
                     }
                 }
                 HavingPred::IsNull { col, negated } => {
-                    let idx = resolve_joined_column(columns, col)?;
-                    if !group_indices.contains(&idx) {
-                        return Err(SchemaError::ParseError(format!(
-                            "column '{col}' must appear in GROUP BY or be aggregated"
-                        )));
-                    }
-                    let is_null = matched[row_indices[0]][idx].is_null();
+                    let cell = self.having_column_value(
+                        col,
+                        columns,
+                        items,
+                        matched,
+                        row_indices,
+                        group_keys,
+                    )?;
+                    let is_null = cell.is_null();
                     if *negated == is_null {
                         return Ok(false);
                     }
@@ -5247,13 +5467,15 @@ impl<E: Environment> TableEngine<E> {
                     case_insensitive,
                     negated,
                 } => {
-                    let idx = resolve_joined_column(columns, col)?;
-                    if !group_indices.contains(&idx) {
-                        return Err(SchemaError::ParseError(format!(
-                            "column '{col}' must appear in GROUP BY or be aggregated"
-                        )));
-                    }
-                    let Value::Text(text) = &matched[row_indices[0]][idx] else {
+                    let cell = self.having_column_value(
+                        col,
+                        columns,
+                        items,
+                        matched,
+                        row_indices,
+                        group_keys,
+                    )?;
+                    let Value::Text(text) = &cell else {
                         return Ok(false);
                     };
                     let ok = like_match(text, pattern, *case_insensitive);
@@ -5271,10 +5493,10 @@ impl<E: Environment> TableEngine<E> {
         projection: Projection,
         columns: &[JoinedColumn],
         matched: &[Vec<Value>],
-        group_by: &[String],
+        group_by: &[KeyExpr],
         having: &[HavingPred],
         distinct: bool,
-        order_by: &[(String, bool)],
+        order_by: &[(KeyExpr, bool)],
         limit: Option<usize>,
         offset: Option<usize>,
         joined: bool,
@@ -5298,70 +5520,111 @@ impl<E: Environment> TableEngine<E> {
             ));
         }
 
-        let mut group_indices = Vec::with_capacity(group_by.len());
-        for col in group_by {
-            let idx = if let Some(ordinal) = order_by_ordinal(col) {
-                if projection_is_all {
-                    if ordinal > columns.len() {
-                        return Err(SchemaError::ParseError(format!(
-                            "GROUP BY position {ordinal} is out of range"
-                        )));
-                    }
-                    ordinal - 1
-                } else {
-                    let Some(SelectItem::Column { name, .. }) = items.get(ordinal - 1) else {
-                        if ordinal > items.len() {
+        let mut group_keys = Vec::with_capacity(group_by.len());
+        for key in group_by {
+            let resolved = match key {
+                KeyExpr::Ordinal(ordinal) => {
+                    let ordinal = *ordinal;
+                    if projection_is_all {
+                        if ordinal > columns.len() {
                             return Err(SchemaError::ParseError(format!(
                                 "GROUP BY position {ordinal} is out of range"
                             )));
                         }
-                        return Err(SchemaError::ParseError(format!(
-                            "GROUP BY position {ordinal} must refer to a selected column"
-                        )));
-                    };
-                    resolve_joined_column(columns, name)?
-                }
-            } else if let Ok(idx) = resolve_joined_column(columns, col) {
-                idx
-            } else {
-                let alias_match = items.iter().find_map(|item| match item {
-                    SelectItem::Column { name, alias } => {
-                        if alias.as_deref() == Some(col.as_str()) || name == col {
-                            Some(name.clone())
-                        } else {
-                            None
+                        BoundGroupKey::Column(ordinal - 1)
+                    } else {
+                        let Some(item) = items.get(ordinal - 1) else {
+                            return Err(SchemaError::ParseError(format!(
+                                "GROUP BY position {ordinal} is out of range"
+                            )));
+                        };
+                        match item {
+                            SelectItem::Column { name, .. } => {
+                                BoundGroupKey::Column(resolve_joined_column(columns, name)?)
+                            }
+                            SelectItem::Scalar { func, args, .. } => {
+                                let bound = bind_scalar_checked(*func, args, columns)?;
+                                BoundGroupKey::Scalar {
+                                    func: *func,
+                                    args: bound,
+                                }
+                            }
+                            _ => {
+                                return Err(SchemaError::ParseError(format!(
+                                    "GROUP BY position {ordinal} must refer to a selected column"
+                                )))
+                            }
                         }
                     }
-                    _ => None,
-                });
-                let Some(name) = alias_match else {
-                    return Err(SchemaError::ColumnNotFound(col.clone()));
-                };
-                resolve_joined_column(columns, &name)?
+                }
+                KeyExpr::Column(col) => match resolve_joined_column(columns, col) {
+                    Ok(idx) => BoundGroupKey::Column(idx),
+                    Err(SchemaError::ColumnNotFound(_)) => {
+                        let mut found = None;
+                        for item in &items {
+                            match item {
+                                SelectItem::Column { name, alias }
+                                    if alias.as_deref() == Some(col.as_str()) || name == col =>
+                                {
+                                    found = Some(BoundGroupKey::Column(
+                                        resolve_joined_column(columns, name)?,
+                                    ));
+                                    break;
+                                }
+                                SelectItem::Scalar {
+                                    func,
+                                    args,
+                                    alias: Some(alias),
+                                } if alias == col => {
+                                    let bound = bind_scalar_checked(*func, args, columns)?;
+                                    found = Some(BoundGroupKey::Scalar {
+                                        func: *func,
+                                        args: bound,
+                                    });
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let Some(resolved) = found else {
+                            return Err(SchemaError::ColumnNotFound(col.clone()));
+                        };
+                        resolved
+                    }
+                    Err(other) => return Err(other),
+                },
+                KeyExpr::Scalar { func, args } => {
+                    let bound = bind_scalar_checked(*func, args, columns)?;
+                    BoundGroupKey::Scalar {
+                        func: *func,
+                        args: bound,
+                    }
+                }
             };
-            group_indices.push(idx);
+            group_keys.push(resolved);
         }
 
         let mut groups: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
-        if group_indices.is_empty() {
+        if group_keys.is_empty() {
             groups.insert(Vec::new(), (0..matched.len()).collect());
         } else {
             for (row_idx, row) in matched.iter().enumerate() {
-                let key: Vec<Value> = group_indices
-                    .iter()
-                    .map(|&idx| row[idx].clone())
-                    .collect();
+                let mut key = Vec::with_capacity(group_keys.len());
+                for group_key in &group_keys {
+                    key.push(group_key.eval(row)?);
+                }
                 groups.entry(key).or_default().push(row_idx);
             }
         }
 
         let mut out_columns = Vec::with_capacity(items.len());
-        let mut item_source_indices: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        let mut item_scalar_bounds: Vec<Option<Vec<BoundScalarArg>>> =
+            Vec::with_capacity(items.len());
         for item in &items {
             match item {
                 SelectItem::Column { name, alias } => {
                     let idx = resolve_joined_column(columns, name)?;
-                    if !group_indices.contains(&idx) {
+                    if !is_grouped_column(&group_keys, idx) {
                         return Err(SchemaError::ParseError(format!(
                             "column '{name}' must appear in GROUP BY or be aggregated"
                         )));
@@ -5370,7 +5633,7 @@ impl<E: Environment> TableEngine<E> {
                         alias.clone().unwrap_or_else(|| columns[idx].name.clone()),
                         columns[idx].col_type,
                     ));
-                    item_source_indices.push(Some(idx));
+                    item_scalar_bounds.push(None);
                 }
                 SelectItem::Aggregate { func, alias } => {
                     let col_type = match func {
@@ -5392,99 +5655,157 @@ impl<E: Environment> TableEngine<E> {
                         alias.clone().unwrap_or_else(|| func.name().to_string()),
                         col_type,
                     ));
-                    item_source_indices.push(None);
+                    item_scalar_bounds.push(None);
                 }
                 SelectItem::Scalar { func, args, alias } => {
                     let bound = bind_scalar_args(args, columns)?;
-                    if !bound
-                        .iter()
-                        .all(|arg| scalar_arg_columns_grouped(arg, &group_indices))
+
+                    let col_type = scalar_output_type(*func, &bound, columns)?;
+                    if !scalar_matches_group(*func, &bound, &group_keys)
+                        && !scalar_args_grouped(&bound, &group_keys)
                     {
                         return Err(SchemaError::ParseError(
                             "scalar function arguments must appear in GROUP BY".to_string(),
                         ));
                     }
-                    let col_type = scalar_output_type(*func, &bound, columns)?;
                     out_columns.push((
                         alias.clone().unwrap_or_else(|| func.name().to_string()),
                         col_type,
                     ));
-                    item_source_indices.push(None);
+                    item_scalar_bounds.push(Some(bound));
                 }
                 SelectItem::Window { .. } => unreachable!("rejected above"),
             }
         }
 
-        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+        enum GroupOrderTarget {
+            Item(usize),
+            Source(usize),
+            Scalar(ScalarFunc, Vec<BoundScalarArg>),
+        }
+        let mut order_spec = Vec::with_capacity(order_by.len());
+        for (key, asc) in order_by {
+            let target = match key {
+                KeyExpr::Ordinal(ordinal) => {
+                    if *ordinal > out_columns.len() {
+                        return Err(SchemaError::ParseError(format!(
+                            "ORDER BY position {ordinal} is out of range"
+                        )));
+                    }
+                    GroupOrderTarget::Item(ordinal - 1)
+                }
+                KeyExpr::Column(order_col) => {
+                    if let Some(pos) = out_columns
+                        .iter()
+                        .position(|(name, _)| name == order_col)
+                    {
+                        GroupOrderTarget::Item(pos)
+                    } else {
+                        match resolve_joined_column(columns, order_col) {
+                            Ok(idx) => {
+                                if !is_grouped_column(&group_keys, idx) {
+                                    return Err(SchemaError::ParseError(format!(
+                                        "column '{order_col}' must appear in GROUP BY or be aggregated"
+                                    )));
+                                }
+                                GroupOrderTarget::Source(idx)
+                            }
+                            Err(SchemaError::ColumnNotFound(_)) => {
+                                return Err(SchemaError::ColumnNotFound(order_col.clone()))
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+                KeyExpr::Scalar { func, args } => {
+                    let bound = bind_scalar_checked(*func, args, columns)?;
+                    if !scalar_matches_group(*func, &bound, &group_keys)
+                        && !scalar_args_grouped(&bound, &group_keys)
+                    {
+                        return Err(SchemaError::ParseError(
+                            "scalar function arguments must appear in GROUP BY".to_string(),
+                        ));
+                    }
+                    GroupOrderTarget::Scalar(*func, bound)
+                }
+            };
+            order_spec.push((target, *asc));
+        }
+
+        let mut keyed_rows: Vec<(Vec<Value>, Vec<Value>)> =
+            Vec::with_capacity(groups.len());
         for row_indices in groups.values() {
-            if !self.having_matches(having, columns, matched, row_indices, &group_indices)? {
+            if !self.having_matches(
+                having,
+                columns,
+                &items,
+                matched,
+                row_indices,
+                &group_keys,
+            )? {
                 continue;
             }
+            let rep: &[Value] = row_indices
+                .first()
+                .map(|&idx| matched[idx].as_slice())
+                .unwrap_or(&[]);
             let mut out_row = Vec::with_capacity(items.len());
-            for item in &items {
+            for (item_idx, item) in items.iter().enumerate() {
                 match item {
                     SelectItem::Column { name, .. } => {
                         let idx = resolve_joined_column(columns, name)?;
-                        out_row.push(matched[row_indices[0]][idx].clone());
+                        out_row.push(rep[idx].clone());
                     }
                     SelectItem::Aggregate { func, .. } => {
                         let arg_idx = match func.arg() {
                             Some(arg) => Some(resolve_joined_column(columns, arg)?),
                             None => None,
                         };
-                        out_row.push(Self::aggregate_value(func, arg_idx, matched, row_indices));
+                        out_row.push(Self::aggregate_value(
+                            func,
+                            arg_idx,
+                            matched,
+                            row_indices,
+                        ));
                     }
-                    SelectItem::Scalar { func, args, .. } => {
-                        let bound = bind_scalar_args(args, columns)?;
-                        let row = row_indices
-                            .first()
-                            .map(|&idx| matched[idx].as_slice())
-                            .unwrap_or(&[]);
-                        out_row.push(eval_scalar(*func, &bound, row)?);
+
+                    SelectItem::Scalar { func, .. } => {
+                        let bound = item_scalar_bounds[item_idx].as_ref().unwrap();
+                        out_row.push(eval_scalar(*func, bound, rep)?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
             }
-            out_rows.push(out_row);
+            let mut order_values = Vec::with_capacity(order_spec.len());
+            for (target, _) in &order_spec {
+                let value = match target {
+                    GroupOrderTarget::Item(idx) => out_row[*idx].clone(),
+                    GroupOrderTarget::Source(idx) => rep[*idx].clone(),
+                    GroupOrderTarget::Scalar(func, args) => {
+                        eval_scalar(*func, args, rep)?
+                    }
+                };
+                order_values.push(value);
+            }
+            keyed_rows.push((out_row, order_values));
         }
 
         if distinct {
-            out_rows = dedup_rows(out_rows);
+            let mut seen = BTreeSet::new();
+            keyed_rows.retain(|(row, _)| seen.insert(row.clone()));
         }
-        if !order_by.is_empty() {
-            let mut order_spec = Vec::with_capacity(order_by.len());
-            for (order_col, asc) in order_by {
-                let idx = if let Some(ordinal) = order_by_ordinal(order_col) {
-                    if ordinal > out_columns.len() {
-                        return Err(SchemaError::ParseError(format!(
-                            "ORDER BY position {ordinal} is out of range"
-                        )));
-                    }
-                    ordinal - 1
-                } else if let Some(pos) = out_columns
-                    .iter()
-                    .position(|(name, _)| name == order_col)
-                {
-                    pos
-                } else {
-                    let source_idx = resolve_joined_column(columns, order_col)?;
-                    item_source_indices
-                        .iter()
-                        .position(|source| *source == Some(source_idx))
-                        .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?
-                };
-                order_spec.push((idx, *asc));
-            }
-            out_rows.sort_by(|a, b| {
-                for &(idx, asc) in &order_spec {
-                    let ord = cmp_value(&a[idx], &b[idx]);
+        if !order_spec.is_empty() {
+            keyed_rows.sort_by(|(_, a), (_, b)| {
+                for (term, (_, asc)) in order_spec.iter().enumerate() {
+                    let ord = cmp_value(&a[term], &b[term]);
                     if ord != Ordering::Equal {
-                        return if asc { ord } else { ord.reverse() };
+                        return if *asc { ord } else { ord.reverse() };
                     }
                 }
                 Ordering::Equal
             });
         }
+        let out_rows: Vec<Vec<Value>> = keyed_rows.into_iter().map(|(row, _)| row).collect();
         let out_rows = apply_offset_limit(out_rows, offset, limit);
 
         Ok(QueryResult::Rows {
@@ -5496,6 +5817,60 @@ impl<E: Environment> TableEngine<E> {
                 ScanPlan::FullTableScan
             },
         })
+    }
+
+    fn explain_dml_plan(
+        &self,
+        stmt: &Stmt,
+        filters: &[RowFilter],
+    ) -> Result<Option<ScanPlan>, SchemaError> {
+        match stmt {
+            Stmt::Insert {
+                table,
+                columns,
+                source,
+                ..
+            } => {
+                let schema = self.get_table(table)?;
+                if let Some(col_names) = columns {
+                    for cname in col_names {
+                        schema
+                            .column_index(cname)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(cname.clone()))?;
+                    }
+                }
+                let plan = match source {
+                    InsertSource::Values(_) => ScanPlan::Insert,
+                    InsertSource::Select(_) => ScanPlan::InsertSelect,
+                };
+                Ok(Some(plan))
+            }
+            Stmt::Update {
+                table,
+                assignments,
+                predicates,
+            } => {
+                let schema = self.get_table(table)?;
+                let mut effective = predicates.clone();
+                effective.extend(table_filter_predicates(table, filters));
+                bind_predicates(&schema, &effective)?;
+                for (col, val) in assignments {
+                    let idx = schema
+                        .column_index(col)
+                        .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                    val.coerce_for_column(schema.columns[idx].col_type)?;
+                }
+                Ok(Some(ScanPlan::Update))
+            }
+            Stmt::Delete { table, predicates } => {
+                let schema = self.get_table(table)?;
+                let mut effective = predicates.clone();
+                effective.extend(table_filter_predicates(table, filters));
+                bind_predicates(&schema, &effective)?;
+                Ok(Some(ScanPlan::Delete))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn exec_stmt(&mut self, stmt: Stmt, filters: &[RowFilter]) -> Result<QueryResult, SchemaError> {
@@ -5687,7 +6062,7 @@ impl<E: Environment> TableEngine<E> {
                 let is_view = self.get_view_sql(&table)?.is_some();
                 let has_ordinal_order = order_by
                     .iter()
-                    .any(|(name, _)| order_by_ordinal(name).is_some());
+                    .any(|(key, _)| matches!(key, KeyExpr::Ordinal(_)));
                 if !joins.is_empty()
                     || alias.is_some()
                     || has_subquery
@@ -5727,22 +6102,81 @@ impl<E: Environment> TableEngine<E> {
                     .collect();
 
                 if !order_by.is_empty() {
-                    let mut order_spec = Vec::with_capacity(order_by.len());
-                    for (order_col, asc) in &order_by {
-                        let col_idx = schema
-                            .column_index(order_col)
-                            .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?;
-                        order_spec.push((col_idx, *asc));
+                    enum FastOrderTarget {
+                        Column(usize),
+                        Scalar(ScalarFunc, Vec<BoundScalarArg>),
                     }
-                    matched.sort_by(|a, b| {
-                        for &(col_idx, asc) in &order_spec {
-                            let ord = cmp_value(&a[col_idx], &b[col_idx]);
+                    let joined = join_columns_from_schema(&schema, &table);
+                    let mut order_spec = Vec::with_capacity(order_by.len());
+                    for (key, asc) in &order_by {
+                        let target = match key {
+                            KeyExpr::Ordinal(ordinal) => {
+                                let col_idx = match &projection {
+                                    Projection::All => {
+                                        if *ordinal > schema.columns.len() {
+                                            return Err(SchemaError::ParseError(format!(
+                                                "ORDER BY position {ordinal} is out of range"
+                                            )));
+                                        }
+                                        ordinal - 1
+                                    }
+                                    Projection::Columns(names) => {
+                                        if *ordinal > names.len() {
+                                            return Err(SchemaError::ParseError(format!(
+                                                "ORDER BY position {ordinal} is out of range"
+                                            )));
+                                        }
+                                        schema.column_index(&names[*ordinal - 1]).ok_or_else(
+                                            || {
+                                                SchemaError::ColumnNotFound(
+                                                    names[*ordinal - 1].clone(),
+                                                )
+                                            },
+                                        )?
+                                    }
+                                    Projection::Items(_) => unreachable!(),
+                                };
+                                FastOrderTarget::Column(col_idx)
+                            }
+                            KeyExpr::Column(order_col) => FastOrderTarget::Column(
+                                schema.column_index(order_col).ok_or_else(|| {
+                                    SchemaError::ColumnNotFound(order_col.clone())
+                                })?,
+                            ),
+                            KeyExpr::Scalar { func, args } => {
+                                let bound = bind_scalar_checked(*func, args, &joined)?;
+                                FastOrderTarget::Scalar(*func, bound)
+                            }
+                        };
+                        order_spec.push((target, *asc));
+                    }
+                    let keyed = matched
+                        .into_iter()
+                        .map(|row| {
+                            let mut keys = Vec::with_capacity(order_spec.len());
+                            for (target, _) in &order_spec {
+                                let value = match target {
+                                    FastOrderTarget::Column(idx) => row[*idx].clone(),
+                                    FastOrderTarget::Scalar(func, args) => {
+                                        eval_scalar(*func, args, &row)?
+                                    }
+                                };
+                                keys.push(value);
+                            }
+                            Ok::<_, SchemaError>((row, keys))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut keyed = keyed;
+                    keyed.sort_by(|(_, a), (_, b)| {
+                        for (term, (_, asc)) in order_spec.iter().enumerate() {
+                            let ord = cmp_value(&a[term], &b[term]);
                             if ord != Ordering::Equal {
-                                return if asc { ord } else { ord.reverse() };
+                                return if *asc { ord } else { ord.reverse() };
                             }
                         }
                         Ordering::Equal
                     });
+                    matched = keyed.into_iter().map(|(row, _)| row).collect();
                 }
 
                 let (proj_indices, columns): (Vec<usize>, Vec<(String, ColumnType)>) =
@@ -5994,6 +6428,13 @@ impl<E: Environment> TableEngine<E> {
                 })
             }
             Stmt::Explain(inner) => {
+                if let Some(plan) = self.explain_dml_plan(&inner, filters)? {
+                    return Ok(QueryResult::Rows {
+                        columns: vec![("plan".to_string(), ColumnType::Text)],
+                        rows: vec![vec![Value::Text(format!("{plan:?}"))]],
+                        plan: ScanPlan::Literal,
+                    });
+                }
                 let result = self.exec_stmt(*inner, filters)?;
                 match result {
                     QueryResult::Rows { plan, .. } => Ok(QueryResult::Rows {

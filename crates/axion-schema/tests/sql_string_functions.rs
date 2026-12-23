@@ -120,9 +120,16 @@ fn concat_substr_trim_functions_work_in_projection_and_where() {
     let ordered = engine
         .execute_sql(
             "SELECT id FROM names ORDER BY CONCAT(' ', TRIM(last)) DESC;",
-        );
-    // ORDER BY arbitrary scalar expression is not supported; use alias.
-    assert!(ordered.is_err());
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&ordered[0]),
+        &vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)],
+        ]
+    );
 }
 
 #[test]
