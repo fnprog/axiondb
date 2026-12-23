@@ -213,6 +213,13 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
+fn is_scalar_function_name(name: &str) -> bool {
+    matches!(
+        name,
+        "lower" | "upper" | "length" | "abs" | "round" | "coalesce"
+    )
+}
+
 fn is_window_function_name(name: &str) -> bool {
     matches!(
         name,
@@ -277,6 +284,12 @@ enum Predicate {
         pattern: String,
         case_insensitive: bool,
         negated: bool,
+    },
+    ScalarCmp {
+        func: ScalarFunc,
+        args: Vec<ScalarArg>,
+        op: CmpOp,
+        val: Value,
     },
     InList {
         col: String,
@@ -1851,7 +1864,17 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 let col = self.expect_ident()?;
-                if self.eat_ident("is") {
+                if matches!(self.peek(), Some(Token::LParen)) && is_scalar_function_name(&col) {
+                    let (func, args) = self.parse_scalar_call(&col)?;
+                    let op = self.parse_cmp_op()?;
+                    let val = self.parse_value()?;
+                    preds.push(Predicate::ScalarCmp {
+                        func,
+                        args,
+                        op,
+                        val,
+                    });
+                } else if self.eat_ident("is") {
                     let negated = self.eat_ident("not");
                     self.expect_kw("null")?;
                     preds.push(Predicate::IsNull { col, negated });
@@ -1974,6 +1997,12 @@ enum BoundPredKind {
         high: Value,
         negated: bool,
     },
+    ScalarCmp {
+        func: ScalarFunc,
+        args: Vec<BoundScalarArg>,
+        op: CmpOp,
+        val: Value,
+    },
 }
 
 fn bind_predicates(
@@ -2022,6 +2051,33 @@ fn bind_predicates(
                         pattern: pattern.clone(),
                         case_insensitive: *case_insensitive,
                         negated: *negated,
+                    },
+                });
+            }
+            Predicate::ScalarCmp {
+                func,
+                args,
+                op,
+                val,
+            } => {
+                let bound_args = bind_scalar_args_schema(args, schema)?;
+                let joined: Vec<JoinedColumn> = schema
+                    .columns
+                    .iter()
+                    .map(|col| JoinedColumn {
+                        name: col.name.clone(),
+                        col_type: col.col_type,
+                        qualifier: String::new(),
+                    })
+                    .collect();
+                validate_scalar_arg_types(*func, &bound_args, &joined)?;
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::ScalarCmp {
+                        func: *func,
+                        args: bound_args,
+                        op: op.clone(),
+                        val: val.clone(),
                     },
                 });
             }
@@ -2084,6 +2140,7 @@ fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
         | Predicate::Like { col, .. }
         | Predicate::InList { col, .. }
         | Predicate::Between { col, .. } => resolve_joined_column(columns, col).is_ok(),
+        Predicate::ScalarCmp { args, .. } => scalar_args_resolvable(args, columns),
         _ => false,
     }
 }
@@ -2405,6 +2462,20 @@ fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
                     return false;
                 }
             }
+            BoundPredKind::ScalarCmp {
+                func,
+                args,
+                op,
+                val,
+            } => {
+                let value = eval_scalar(*func, args, row).unwrap_or(Value::Null);
+                if value.is_null() || val.is_null() {
+                    return false;
+                }
+                if !op_matches(op, cmp_value(&value, val)) {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -2488,6 +2559,24 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::Cmp(op.clone(), val.clone()),
             }),
+            Predicate::ScalarCmp {
+                func,
+                args,
+                op,
+                val,
+            } => {
+                let bound_args = bind_scalar_args(args, columns)?;
+                validate_scalar_arg_types(*func, &bound_args, columns)?;
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::ScalarCmp {
+                        func: *func,
+                        args: bound_args,
+                        op: op.clone(),
+                        val: val.clone(),
+                    },
+                });
+            }
             Predicate::InList {
                 col,
                 negated,
@@ -2582,6 +2671,35 @@ fn scalar_arg_type(
     }
 }
 
+fn bind_scalar_args_schema(
+    args: &[ScalarArg],
+    schema: &TableSchema,
+) -> Result<Vec<BoundScalarArg>, SchemaError> {
+    args.iter()
+        .map(|arg| match arg {
+            ScalarArg::Column(name) => {
+                let idx = schema
+                    .column_index(name)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(name.clone()))?;
+                Ok(BoundScalarArg::Column(idx))
+            }
+            ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+            ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
+                func: *func,
+                args: bind_scalar_args_schema(args, schema)?,
+            }),
+        })
+        .collect()
+}
+
+fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
+    args.iter().all(|arg| match arg {
+        ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
+        ScalarArg::Literal(_) => true,
+        ScalarArg::Scalar { args, .. } => scalar_args_resolvable(args, columns),
+    })
+}
+
 fn bind_scalar_args(
     args: &[ScalarArg],
     columns: &[JoinedColumn],
@@ -2600,11 +2718,58 @@ fn bind_scalar_args(
         .collect()
 }
 
+fn validate_scalar_arg_types(
+    func: ScalarFunc,
+    args: &[BoundScalarArg],
+    columns: &[JoinedColumn],
+) -> Result<(), SchemaError> {
+    for arg in args {
+        if let BoundScalarArg::Scalar { func, args } = arg {
+            validate_scalar_arg_types(*func, args, columns)?;
+        }
+    }
+    match func {
+        ScalarFunc::Lower | ScalarFunc::Upper => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+                if ty != ColumnType::Text {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::Length => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+                if !matches!(ty, ColumnType::Text | ColumnType::Blob) {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::Abs | ScalarFunc::Round => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns) {
+                if !matches!(ty, ColumnType::Int | ColumnType::Float) {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Float,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::Coalesce => {}
+    }
+    Ok(())
+}
+
 fn scalar_output_type(
     func: ScalarFunc,
     args: &[BoundScalarArg],
     columns: &[JoinedColumn],
 ) -> Result<ColumnType, SchemaError> {
+    validate_scalar_arg_types(func, args, columns)?;
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper | ScalarFunc::Length => Ok(match func {
             ScalarFunc::Length => ColumnType::Int,
@@ -2826,7 +2991,8 @@ impl<E: Environment> TableEngine<E> {
                 | BoundPredKind::IsNull(_)
                 | BoundPredKind::Like { .. }
                 | BoundPredKind::InList { .. }
-                | BoundPredKind::Between { .. } => {}
+                | BoundPredKind::Between { .. }
+                | BoundPredKind::ScalarCmp { .. } => {}
             }
         }
 
@@ -3104,6 +3270,22 @@ impl<E: Environment> TableEngine<E> {
                         return Ok(false);
                     }
                     if !op_matches(op, cmp_value(&lv, &rv)) {
+                        return Ok(false);
+                    }
+                }
+                Predicate::ScalarCmp {
+                    func,
+                    args,
+                    op,
+                    val,
+                } => {
+                    let bound_args = bind_scalar_args(args, columns)?;
+                    validate_scalar_arg_types(*func, &bound_args, columns)?;
+                    let value = eval_scalar(*func, &bound_args, row)?;
+                    if value.is_null() || val.is_null() {
+                        return Ok(false);
+                    }
+                    if !op_matches(op, cmp_value(&value, val)) {
                         return Ok(false);
                     }
                 }

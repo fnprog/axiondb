@@ -183,3 +183,79 @@ fn scalar_function_errors_for_unknown_names_arity_and_types() {
         Err(SchemaError::ParseError(_))
     ));
 }
+
+#[test]
+fn scalar_functions_work_in_where_joins_and_dml() {
+    let mut engine = seeded_engine();
+
+    let by_lower = engine
+        .execute_sql("SELECT id FROM users WHERE LOWER(name) = 'alice';")
+        .unwrap();
+    assert_eq!(rows(&by_lower[0]), &vec![vec![Value::Int(1)]]);
+
+    let by_length = engine
+        .execute_sql("SELECT id FROM users WHERE LENGTH(name) >= 3 ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&by_length[0]),
+        &vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
+
+    let by_abs = engine
+        .execute_sql("SELECT id FROM users WHERE ABS(balance) >= 10 ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&by_abs[0]),
+        &vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
+
+    let by_round = engine
+        .execute_sql("SELECT id FROM users WHERE ROUND(ratio, 1) = 3.1;")
+        .unwrap();
+    assert_eq!(rows(&by_round[0]), &vec![vec![Value::Int(1)]]);
+
+    // NULL results never match.
+    let nulls = engine
+        .execute_sql("SELECT id FROM users WHERE LOWER(name) != 'x';")
+        .unwrap();
+    assert_eq!(rows(&nulls[0]).len(), 2);
+
+    // Join + scalar predicate.
+    engine
+        .execute_sql(
+            "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL);
+             INSERT INTO orders VALUES (10, 1), (11, 2);",
+        )
+        .unwrap();
+    let joined = engine
+        .execute_sql(
+            "SELECT o.id FROM orders o JOIN users u ON o.user_id = u.id
+             WHERE UPPER(u.name) = 'BOB';",
+        )
+        .unwrap();
+    assert_eq!(rows(&joined[0]), &vec![vec![Value::Int(11)]]);
+
+    // UPDATE/DELETE with scalar predicates.
+    engine
+        .execute_sql("UPDATE users SET dept = 'lead' WHERE UPPER(name) = 'ALICE';")
+        .unwrap();
+    let updated = engine
+        .execute_sql("SELECT dept FROM users WHERE id = 1;")
+        .unwrap();
+    assert_eq!(rows(&updated[0]), &vec![vec![Value::Text("lead".into())]]);
+    engine
+        .execute_sql("DELETE FROM users WHERE LENGTH(name) = 3;")
+        .unwrap();
+    let remaining = engine
+        .execute_sql("SELECT id FROM users ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&remaining[0]),
+        &vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+
+    assert!(matches!(
+        engine.execute_sql("SELECT id FROM users WHERE LOWER(balance) = 'x';"),
+        Err(SchemaError::TypeMismatch { .. })
+    ));
+}
