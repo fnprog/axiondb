@@ -466,6 +466,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-sql-http"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-storage"
 version = "0.1.0"
 dependencies = [

@@ -27,6 +27,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |
+| `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, and deterministic JSON responses with SQLSTATE errors. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
 | `axion-lakehouse` | Std-only local object-store lakehouse: memory/`OsEnv`/`SimEnv` object stores with CAS, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
