@@ -231,7 +231,7 @@ fn emit_open_method(out: &mut String, schema: &AxionSchema) {
         for f in &model.fields {
             writeln!(
                 out,
-                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: None }},",
+                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: None, generated: None }},",
                 f.name,
                 schema_col_type(f.field_type),
                 f.nullable,
