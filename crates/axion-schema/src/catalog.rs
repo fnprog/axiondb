@@ -12,6 +12,7 @@ use crate::codec::{
     encoded_value_len, index_scan_bounds, non_unique_index_key, non_unique_index_prefix_bounds,
     prefix_end, row_key, row_scan_bounds, table_stats_key, unique_index_key,
 };
+use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
@@ -265,6 +266,7 @@ pub struct TableEngine<E: Environment> {
     owned_env: Option<E>,
     pub(crate) trigger_depth: usize,
     pub(crate) active_row_filters: Vec<RowFilter>,
+    pub(crate) optimizer_config: OptimizerConfig,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -277,6 +279,7 @@ impl<E: Environment> TableEngine<E> {
             owned_env: None,
             trigger_depth: 0,
             active_row_filters: Vec::new(),
+            optimizer_config: OptimizerConfig::default(),
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -303,6 +306,7 @@ impl<E: Environment> TableEngine<E> {
             owned_env: Some(env),
             trigger_depth: 0,
             active_row_filters: Vec::new(),
+            optimizer_config: OptimizerConfig::default(),
         };
         engine.validate_catalog()?;
         Ok(engine)

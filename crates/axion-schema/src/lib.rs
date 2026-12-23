@@ -2,10 +2,12 @@
 
 pub mod catalog;
 pub mod codec;
+pub mod optimizer;
 pub mod sql;
 pub mod types;
 
 pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
+pub use optimizer::{OptimizationReport, OptimizerConfig};
 pub use sql::{QueryResult, ScanPlan};
 pub use types::{
     cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef,

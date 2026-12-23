@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
+use crate::optimizer::{
+    make_source_node, optimize_select_plan, simplify_filter_predicates, JoinNode, LogicalPlan,
+    OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
+};
 use crate::types::{
     cmp_value, format_date, format_timestamp, parse_date, parse_timestamp, CheckDef, CheckOp,
     ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, RowFilter, SchemaError,
@@ -21,6 +25,7 @@ pub enum ScanPlan {
     IndexRangeScan(String),
     FullTableScan,
     JoinScan,
+    EmptyResult,
     Literal,
     Insert,
     InsertSelect,
@@ -280,7 +285,7 @@ fn read_number(sql: &str, start: usize, negative: bool) -> Result<(Token, usize)
 }
 
 #[derive(Debug, Clone)]
-enum CmpOp {
+pub(crate) enum CmpOp {
     Eq,
     Neq,
     Lt,
@@ -290,7 +295,10 @@ enum CmpOp {
 }
 
 #[derive(Debug, Clone)]
-enum Predicate {
+pub(crate) enum Predicate {
+    /// SQL boolean constant: `Some(true)` = TRUE, `Some(false)` = FALSE,
+    /// `None` = UNKNOWN (three-valued logic).
+    Const(Option<bool>),
     Cmp { col: String, op: CmpOp, val: Value },
     CmpColumn { left: String, op: CmpOp, right: String },
     IsNull { col: String, negated: bool },
@@ -342,7 +350,7 @@ enum Predicate {
 }
 
 #[derive(Debug, Clone)]
-enum HavingPred {
+pub(crate) enum HavingPred {
     AggCmp {
         func: WindowFunc,
         op: CmpOp,
@@ -370,7 +378,7 @@ enum HavingPred {
 }
 
 #[derive(Debug, Clone)]
-enum WindowFunc {
+pub(crate) enum WindowFunc {
     RowNumber,
     Rank,
     CountStar,
@@ -408,7 +416,7 @@ impl WindowFunc {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ScalarFunc {
+pub(crate) enum ScalarFunc {
     Lower,
     Upper,
     Length,
@@ -443,7 +451,7 @@ impl ScalarFunc {
 }
 
 #[derive(Debug, Clone)]
-enum ScalarArg {
+pub(crate) enum ScalarArg {
     Column(String),
     Literal(Value),
     Param(usize),
@@ -454,21 +462,21 @@ enum ScalarArg {
 }
 
 #[derive(Debug, Clone)]
-enum KeyExpr {
+pub(crate) enum KeyExpr {
     Column(String),
     Ordinal(usize),
     Scalar { func: ScalarFunc, args: Vec<ScalarArg> },
 }
 
 #[derive(Debug, Clone)]
-struct WindowExpr {
-    func: WindowFunc,
-    partition_by: Vec<String>,
-    order_by: Vec<(String, bool)>,
+pub(crate) struct WindowExpr {
+    pub(crate) func: WindowFunc,
+    pub(crate) partition_by: Vec<String>,
+    pub(crate) order_by: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone)]
-enum SelectItem {
+pub(crate) enum SelectItem {
     Column {
         name: String,
         alias: Option<String>,
@@ -489,33 +497,33 @@ enum SelectItem {
 }
 
 #[derive(Debug, Clone)]
-enum Projection {
+pub(crate) enum Projection {
     All,
     Columns(Vec<String>),
     Items(Vec<SelectItem>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinType {
+pub(crate) enum JoinType {
     Inner,
     Left,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SetOpKind {
+pub(crate) enum SetOpKind {
     Union,
     Intersect,
     Except,
 }
 
 #[derive(Debug, Clone)]
-enum InsertSource {
+pub(crate) enum InsertSource {
     Values(Vec<Vec<Value>>),
     Select(Box<Stmt>),
 }
 
 #[derive(Debug, Clone)]
-enum OnConflict {
+pub(crate) enum OnConflict {
     DoNothing,
     DoUpdate {
         target: Option<String>,
@@ -524,15 +532,15 @@ enum OnConflict {
 }
 
 #[derive(Debug, Clone)]
-struct JoinClause {
-    table: String,
-    alias: Option<String>,
-    join_type: JoinType,
-    on: Vec<(String, String)>,
+pub(crate) struct JoinClause {
+    pub(crate) table: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) join_type: JoinType,
+    pub(crate) on: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
-enum Stmt {
+pub(crate) enum Stmt {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
@@ -577,6 +585,7 @@ enum Stmt {
         predicates: Vec<Predicate>,
     },
     Explain(Box<Stmt>),
+    ExplainVerbose(Box<Stmt>),
     ShowTables,
     ShowViews,
     ShowTriggers,
@@ -816,8 +825,13 @@ impl<'a> Parser<'a> {
             "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
             "explain" => {
+                let verbose = self.eat_ident("verbose");
                 let inner = self.parse_stmt()?;
-                Ok(Stmt::Explain(Box::new(inner)))
+                if verbose {
+                    Ok(Stmt::ExplainVerbose(Box::new(inner)))
+                } else {
+                    Ok(Stmt::Explain(Box::new(inner)))
+                }
             }
             "show" => {
                 if self.eat_ident("tables") {
@@ -2376,6 +2390,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom_predicate(&mut self) -> Result<Predicate, SchemaError> {
+        if self.eat_ident("true") {
+            return Ok(Predicate::Const(Some(true)));
+        }
+        if self.eat_ident("false") {
+            return Ok(Predicate::Const(Some(false)));
+        }
         if self.eat_ident("exists") {
             let stmt = self.parse_subquery()?;
             return Ok(Predicate::Exists {
@@ -2515,6 +2535,7 @@ struct BoundPred {
 }
 
 enum BoundPredKind {
+    Const(Option<bool>),
     Cmp(CmpOp, Value),
     IsNull(bool),
     IsBool {
@@ -2554,6 +2575,10 @@ fn bind_predicates(
     let mut out = Vec::with_capacity(preds.len());
     for p in preds {
         match p {
+            Predicate::Const(value) => out.push(BoundPred {
+                col_idx: 0,
+                kind: BoundPredKind::Const(*value),
+            }),
             Predicate::Cmp { col, op, val } => {
                 let col_idx = schema
                     .column_index(col)
@@ -2732,6 +2757,7 @@ fn bind_predicates(
 
 fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
     match pred {
+        Predicate::Const(_) => true,
         Predicate::Cmp { col, .. }
         | Predicate::IsNull { col, .. }
         | Predicate::IsBool { col, .. }
@@ -2765,6 +2791,7 @@ fn resolve_scoped_col(
 
 fn predicate_has_subquery(pred: &Predicate) -> bool {
     match pred {
+        Predicate::Const(_) => false,
         Predicate::InSubquery { .. }
         | Predicate::CmpSubquery { .. }
         | Predicate::Exists { .. }
@@ -2994,7 +3021,7 @@ fn bool_is_match(cell: &Value, value: bool) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TriBool {
+pub(crate) enum TriBool {
     True,
     False,
     Unknown,
@@ -3047,6 +3074,11 @@ fn eval_bound_pred(
 ) -> Result<TriBool, SchemaError> {
     let cell = &row[pred.col_idx];
     match &pred.kind {
+        BoundPredKind::Const(value) => Ok(match value {
+            Some(true) => TriBool::True,
+            Some(false) => TriBool::False,
+            None => TriBool::Unknown,
+        }),
         BoundPredKind::And(subs) => {
             let mut acc = TriBool::True;
             for sub in subs {
@@ -3187,6 +3219,10 @@ fn bind_predicates_joined(
     let mut out = Vec::with_capacity(preds.len());
     for pred in preds {
         match pred {
+            Predicate::Const(value) => out.push(BoundPred {
+                col_idx: 0,
+                kind: BoundPredKind::Const(*value),
+            }),
             Predicate::IsNull { col, negated } => out.push(BoundPred {
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::IsNull(*negated),
@@ -3319,6 +3355,81 @@ fn join_columns_from_schema(
             qualifier: qualifier.to_string(),
         })
         .collect()
+}
+
+fn joined_columns_from_source(source: &SourceNode) -> Vec<JoinedColumn> {
+    let qualifier = source.qualifier();
+    source
+        .columns
+        .iter()
+        .map(|col| JoinedColumn {
+            name: col.name.clone(),
+            col_type: col.col_type,
+            qualifier: qualifier.clone(),
+        })
+        .collect()
+}
+
+fn validate_scoped_column(
+    columns: &[JoinedColumn],
+    outer: Option<&[JoinedColumn]>,
+    name: &str,
+) -> Result<(), SchemaError> {
+    match resolve_joined_column(columns, name) {
+        Ok(_) => Ok(()),
+        Err(error @ SchemaError::ColumnNotFound(_)) => {
+            if let Some(outer_columns) = outer {
+                resolve_joined_column(outer_columns, name)?;
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_predicates_for_columns(
+    columns: &[JoinedColumn],
+    outer: Option<&[JoinedColumn]>,
+    predicates: &[Predicate],
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<(), SchemaError> {
+    for predicate in predicates {
+        validate_predicate_for_columns(columns, outer, predicate, funcs)?;
+    }
+    Ok(())
+}
+
+fn validate_predicate_for_columns(
+    columns: &[JoinedColumn],
+    outer: Option<&[JoinedColumn]>,
+    predicate: &Predicate,
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<(), SchemaError> {
+    match predicate {
+        Predicate::And(subs) | Predicate::Or(subs) => {
+            for sub in subs {
+                validate_predicate_for_columns(columns, outer, sub, funcs)?;
+            }
+            Ok(())
+        }
+        Predicate::Not(sub) => validate_predicate_for_columns(columns, outer, sub, funcs),
+        Predicate::CmpColumn { left, right, .. } => {
+            validate_scoped_column(columns, outer, left)?;
+            validate_scoped_column(columns, outer, right)?;
+            Ok(())
+        }
+        Predicate::InSubquery { col, .. } | Predicate::CmpSubquery { col, .. } => {
+            validate_scoped_column(columns, outer, col)?;
+            Ok(())
+        }
+        Predicate::Exists { .. } => Ok(()),
+        other => {
+            bind_predicates_joined(columns, std::slice::from_ref(other), funcs)?;
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4438,6 +4549,43 @@ impl<E: Environment> TableEngine<E> {
         result
     }
 
+    /// Executes SQL with an explicit optimizer configuration (deterministic rules).
+    pub fn execute_sql_with_optimizer_config(
+        &mut self,
+        sql: &str,
+        config: OptimizerConfig,
+    ) -> Result<Vec<QueryResult>, SchemaError> {
+        self.execute_sql_with_row_filters_and_optimizer_config(sql, &[], config)
+    }
+
+    /// Executes SQL with explicit row filters and optimizer configuration.
+    pub fn execute_sql_with_row_filters_and_optimizer_config(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+        config: OptimizerConfig,
+    ) -> Result<Vec<QueryResult>, SchemaError> {
+        let previous = std::mem::replace(&mut self.optimizer_config, config);
+        let result = self.execute_sql_with_row_filters(sql, row_filters);
+        self.optimizer_config = previous;
+        result
+    }
+
+    fn source_row_estimate(
+        &self,
+        name: &str,
+        loaded_rows: usize,
+        ctes: &BTreeMap<String, CteTable>,
+    ) -> u64 {
+        if let Some(cte) = ctes.get(name) {
+            return cte.rows.len() as u64;
+        }
+        if self.get_view_sql(name).ok().flatten().is_some() {
+            return loaded_rows as u64;
+        }
+        self.table_row_count(name).unwrap_or(loaded_rows as u64)
+    }
+
     fn fetch_candidates(
         &self,
         schema: &TableSchema,
@@ -4495,7 +4643,8 @@ impl<E: Environment> TableEngine<E> {
                         entry.lower = Some((val.clone(), true));
                     }
                 }
-                BoundPredKind::Cmp(CmpOp::Neq, _)
+                BoundPredKind::Const(_)
+                | BoundPredKind::Cmp(CmpOp::Neq, _)
                 | BoundPredKind::IsNull(_)
                 | BoundPredKind::IsBool { .. }
                 | BoundPredKind::Like { .. }
@@ -4762,6 +4911,11 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<TriBool, SchemaError> {
         let sub_outer = Some((columns, row));
         match pred {
+            Predicate::Const(value) => Ok(match value {
+                Some(true) => TriBool::True,
+                Some(false) => TriBool::False,
+                None => TriBool::Unknown,
+            }),
             Predicate::And(subs) => {
                 let mut acc = TriBool::True;
                 for sub in subs {
@@ -5328,31 +5482,154 @@ impl<E: Environment> TableEngine<E> {
         outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<QueryResult, SchemaError> {
         let funcs = self.all_functions_map()?;
-        let (left_schema, mut rows) = self.load_source(table, ctes, filters)?;
-        let left_qualifier = alias.unwrap_or(table).to_string();
-        let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
+        // Load every source once, then let the rule optimizer plan pushdown,
+        // pruning, and join order over a uniform logical plan.
+        let (left_schema, base_rows) = self.load_source(table, ctes, filters)?;
+        let base_estimate = self.source_row_estimate(table, base_rows.len(), ctes);
+        let base_source = make_source_node(
+            0,
+            table.to_string(),
+            alias.map(|value| value.to_string()),
+            left_schema
+                .columns
+                .iter()
+                .map(|col| (col.name.clone(), col.col_type))
+                .collect(),
+            Some(base_estimate),
+        );
+        let mut full_columns = joined_columns_from_source(&base_source);
+        let mut source_rows: Vec<Vec<Vec<Value>>> = vec![base_rows];
+        let mut join_nodes = Vec::with_capacity(joins.len());
+        for (idx, join) in joins.iter().enumerate() {
+            let (right_schema, right_rows) =
+                self.load_source(&join.table, ctes, filters)?;
+            let estimate =
+                self.source_row_estimate(&join.table, right_rows.len(), ctes);
+            let source = make_source_node(
+                idx + 1,
+                join.table.clone(),
+                join.alias.clone(),
+                right_schema
+                    .columns
+                    .iter()
+                    .map(|col| (col.name.clone(), col.col_type))
+                    .collect(),
+                Some(estimate),
+            );
+            let mut right_columns = joined_columns_from_source(&source);
+            full_columns.append(&mut right_columns);
+            source_rows.push(right_rows);
+            join_nodes.push(JoinNode {
+                source,
+                join_type: join.join_type,
+                on: join.on.clone(),
+            });
+        }
+        let source_count = source_rows.len();
 
-        for join in joins {
-            let (right_schema, right_rows) = self.load_source(&join.table, ctes, filters)?;
-            let right_qualifier = join
-                .alias
-                .clone()
-                .unwrap_or_else(|| join.table.clone());
-            let right_start = columns.len();
-            let right_col_count = right_schema.columns.len();
-            let mut right_columns = join_columns_from_schema(&right_schema, &right_qualifier);
-            columns.append(&mut right_columns);
+        // Validate the original predicate tree before rewrites can remove any
+        // branch, preserving column/type errors.
+        validate_predicates_for_columns(
+            &full_columns,
+            outer.map(|(outer_columns, _)| outer_columns),
+            predicates,
+            &funcs,
+        )?;
 
+        let shape = PlanShape {
+            projection: projection.clone(),
+            group_by: group_by.to_vec(),
+            having: having.to_vec(),
+            order_by: order_by.to_vec(),
+        };
+        let (optimized_plan, optimization_report) = optimize_select_plan(
+            base_source,
+            join_nodes,
+            predicates.to_vec(),
+            shape,
+            self.optimizer_config.clone(),
+        );
+        let optimized_node = match optimized_plan {
+            LogicalPlan::Select(node) => *node,
+        };
+
+        // Apply source-local predicates pushed below joins (after RLS filters
+        // were already enforced by load_source).
+        for source in std::iter::once(&optimized_node.base)
+            .chain(optimized_node.joins.iter().map(|join| &join.source))
+        {
+            if source.pushed.is_empty() {
+                continue;
+            }
+            let source_columns = joined_columns_from_source(source);
+            let refs: Vec<&Predicate> = source.pushed.iter().collect();
+            let rows = std::mem::take(&mut source_rows[source.source_id]);
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                if self.row_matches_residual_preds(
+                    &source_columns,
+                    &row,
+                    &refs,
+                    None,
+                    ctes,
+                    filters,
+                    &funcs,
+                )? {
+                    kept.push(row);
+                }
+            }
+            source_rows[source.source_id] = kept;
+        }
+
+        let original_order: Vec<usize> = (0..source_count).collect();
+        let mut optimized_order = Vec::with_capacity(source_count);
+        optimized_order.push(optimized_node.base.source_id);
+        for join in &optimized_node.joins {
+            optimized_order.push(join.source.source_id);
+        }
+        let reordered = optimized_order != original_order;
+
+        let mut rows = std::mem::take(&mut source_rows[optimized_node.base.source_id]);
+        let mut execution_columns = joined_columns_from_source(&optimized_node.base);
+        let mut offsets: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        offsets.insert(
+            optimized_node.base.source_id,
+            (0, optimized_node.base.columns.len()),
+        );
+        let mut provenance: Option<Vec<Vec<usize>>> = if reordered {
+            Some(
+                (0..rows.len())
+                    .map(|row_idx| {
+                        let mut slots = vec![0usize; source_count];
+                        slots[optimized_node.base.source_id] = row_idx;
+                        slots
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        for join in &optimized_node.joins {
+            let right_rows = std::mem::take(&mut source_rows[join.source.source_id]);
+            let right_start = execution_columns.len();
+            let mut right_columns = joined_columns_from_source(&join.source);
+            let right_col_count = right_columns.len();
+            execution_columns.append(&mut right_columns);
+            offsets.insert(
+                join.source.source_id,
+                (right_start, right_col_count),
+            );
             let mut on_pairs = Vec::with_capacity(join.on.len());
             for (lhs, rhs) in &join.on {
-                let resolve_left = resolve_joined_column(&columns[..right_start], lhs);
-                let resolve_right =
-                    resolve_joined_column(&columns[right_start..], rhs).map(|idx| idx + right_start);
+                let resolve_left = resolve_joined_column(&execution_columns[..right_start], lhs);
+                let resolve_right = resolve_joined_column(&execution_columns[right_start..], rhs)
+                    .map(|idx| idx + right_start);
                 let pair = match (resolve_left, resolve_right) {
                     (Ok(li), Ok(ri)) => (li, ri),
                     _ => {
-                        let li = resolve_joined_column(&columns[..right_start], rhs)?;
-                        let ri = resolve_joined_column(&columns[right_start..], lhs)?
+                        let li = resolve_joined_column(&execution_columns[..right_start], rhs)?;
+                        let ri = resolve_joined_column(&execution_columns[right_start..], lhs)?
                             + right_start;
                         (li, ri)
                     }
@@ -5377,7 +5654,9 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
             let mut combined = Vec::new();
-            for left_row in &rows {
+            let mut combined_provenance: Option<Vec<Vec<usize>>> =
+                provenance.as_ref().map(|_| Vec::with_capacity(rows.len()));
+            for (left_idx, left_row) in rows.iter().enumerate() {
                 let mut key = Vec::with_capacity(on_pairs.len());
                 let mut has_null = false;
                 for &(li, _) in &on_pairs {
@@ -5396,6 +5675,13 @@ impl<E: Environment> TableEngine<E> {
                             let mut row = left_row.clone();
                             row.extend(right_row.iter().cloned());
                             combined.push(row);
+                            if let (Some(left_prov), Some(prov_out)) =
+                                (&provenance, &mut combined_provenance)
+                            {
+                                let mut slots = left_prov[left_idx].clone();
+                                slots[join.source.source_id] = right_idx;
+                                prov_out.push(slots);
+                            }
                             matched = true;
                         }
                     }
@@ -5404,17 +5690,49 @@ impl<E: Environment> TableEngine<E> {
                     let mut row = left_row.clone();
                     row.extend(std::iter::repeat(Value::Null).take(right_col_count));
                     combined.push(row);
+                    if let (Some(left_prov), Some(prov_out)) =
+                        (&provenance, &mut combined_provenance)
+                    {
+                        prov_out.push(left_prov[left_idx].clone());
+                    }
                 }
             }
             rows = combined;
+            if provenance.is_some() {
+                provenance = combined_provenance;
+            }
         }
 
-        let bindable_preds: Vec<Predicate> = predicates
+        let columns;
+        if reordered {
+            // Reordering inner joins changes intermediate row order; restore
+            // the exact original source-row lexicographic order before output.
+            let provs = provenance.unwrap_or_default();
+            let mut paired: Vec<(Vec<usize>, Vec<Value>)> =
+                provs.into_iter().zip(rows.into_iter()).collect();
+            paired.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut restored = Vec::with_capacity(paired.len());
+            for (_, exec_row) in paired {
+                let mut original_row = Vec::with_capacity(full_columns.len());
+                for source_id in 0..source_count {
+                    let (start, len) = offsets[&source_id];
+                    original_row.extend(exec_row[start..start + len].iter().cloned());
+                }
+                restored.push(original_row);
+            }
+            rows = restored;
+            columns = full_columns;
+        } else {
+            columns = full_columns;
+        }
+
+        let residual_filters = &optimized_node.filters;
+        let bindable_preds: Vec<Predicate> = residual_filters
             .iter()
             .filter(|p| is_inner_bindable(&columns, p))
             .cloned()
             .collect();
-        let residual_preds: Vec<&Predicate> = predicates
+        let residual_preds: Vec<&Predicate> = residual_filters
             .iter()
             .filter(|p| !is_inner_bindable(&columns, p))
             .collect();
@@ -5436,6 +5754,8 @@ impl<E: Environment> TableEngine<E> {
                 matched.push(row);
             }
         }
+        let optimized_always_false = optimization_report.always_false;
+        let _ = optimization_report;
 
         let has_aggregate = match &projection {
             Projection::Items(items) => items
@@ -5674,7 +5994,9 @@ impl<E: Environment> TableEngine<E> {
             return Ok(QueryResult::Rows {
                 columns: out_columns,
                 rows: projected_rows,
-                plan: if joins.is_empty() {
+                plan: if optimized_always_false {
+                    ScanPlan::EmptyResult
+                } else if joins.is_empty() {
                     ScanPlan::FullTableScan
                 } else {
                     ScanPlan::JoinScan
@@ -5714,7 +6036,9 @@ impl<E: Environment> TableEngine<E> {
         Ok(QueryResult::Rows {
             columns: out_columns,
             rows: projected_rows,
-            plan: if joins.is_empty() {
+            plan: if optimized_always_false {
+                ScanPlan::EmptyResult
+            } else if joins.is_empty() {
                 ScanPlan::FullTableScan
             } else {
                 ScanPlan::JoinScan
@@ -6306,6 +6630,78 @@ impl<E: Environment> TableEngine<E> {
         })
     }
 
+    fn select_optimization_report(
+        &self,
+        stmt: &Stmt,
+        filters: &[RowFilter],
+    ) -> Result<Option<OptimizationReport>, SchemaError> {
+        let Stmt::Select {
+            projection,
+            table,
+            alias,
+            joins,
+            predicates,
+            group_by,
+            having,
+            order_by,
+            ..
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        let ctes = BTreeMap::new();
+        let (base_schema, base_rows) = self.load_source(table, &ctes, filters)?;
+        let base_estimate = self.source_row_estimate(table, base_rows.len(), &ctes);
+        let base_source = make_source_node(
+            0,
+            table.clone(),
+            alias.clone(),
+            base_schema
+                .columns
+                .iter()
+                .map(|col| (col.name.clone(), col.col_type))
+                .collect(),
+            Some(base_estimate),
+        );
+        let mut join_nodes = Vec::with_capacity(joins.len());
+        for (idx, join) in joins.iter().enumerate() {
+            let (right_schema, right_rows) =
+                self.load_source(&join.table, &ctes, filters)?;
+            let estimate =
+                self.source_row_estimate(&join.table, right_rows.len(), &ctes);
+            let source = make_source_node(
+                idx + 1,
+                join.table.clone(),
+                join.alias.clone(),
+                right_schema
+                    .columns
+                    .iter()
+                    .map(|col| (col.name.clone(), col.col_type))
+                    .collect(),
+                Some(estimate),
+            );
+            join_nodes.push(JoinNode {
+                source,
+                join_type: join.join_type,
+                on: join.on.clone(),
+            });
+        }
+        let shape = PlanShape {
+            projection: projection.clone(),
+            group_by: group_by.clone(),
+            having: having.clone(),
+            order_by: order_by.clone(),
+        };
+        let (_, report) = optimize_select_plan(
+            base_source,
+            join_nodes,
+            predicates.clone(),
+            shape,
+            self.optimizer_config.clone(),
+        );
+        Ok(Some(report))
+    }
+
     fn explain_dml_plan(
         &self,
         stmt: &Stmt,
@@ -6645,8 +7041,42 @@ impl<E: Environment> TableEngine<E> {
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
-                let (candidates, plan) = self.fetch_candidates(&schema, &bound)?;
+                // Validate the original predicate tree first so simplification
+                // never hides a bad column/type error.
+                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let base_source = make_source_node(
+                    0,
+                    table.clone(),
+                    None,
+                    schema
+                        .columns
+                        .iter()
+                        .map(|col| (col.name.clone(), col.col_type))
+                        .collect(),
+                    self.table_row_count(&table).ok(),
+                );
+                let shape = PlanShape {
+                    projection: projection.clone(),
+                    group_by: group_by.to_vec(),
+                    having: having.to_vec(),
+                    order_by: order_by.to_vec(),
+                };
+                let (optimized_plan, optimization_report) = optimize_select_plan(
+                    base_source,
+                    Vec::new(),
+                    effective_predicates,
+                    shape,
+                    self.optimizer_config.clone(),
+                );
+                let optimized_predicates = match optimized_plan {
+                    LogicalPlan::Select(node) => node.filters,
+                };
+                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let (candidates, plan) = if optimization_report.always_false {
+                    (Vec::new(), ScanPlan::EmptyResult)
+                } else {
+                    self.fetch_candidates(&schema, &bound)?
+                };
 
                 let mut matched: Vec<Vec<Value>> = Vec::new();
                 for row in candidates {
@@ -6785,7 +7215,16 @@ impl<E: Environment> TableEngine<E> {
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let optimized_predicates = if self.optimizer_config.predicate_simplification {
+                    simplify_filter_predicates(&effective_predicates)
+                } else {
+                    effective_predicates
+                };
+                let optimized_false = optimized_predicates.iter().any(|predicate| {
+                    matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
+                });
+                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
                 let mut bound_assigns = Vec::with_capacity(assignments.len());
                 for (col, val) in assignments {
                     let idx = schema
@@ -6800,7 +7239,11 @@ impl<E: Environment> TableEngine<E> {
                     bound_assigns.push((idx, coerced));
                 }
 
-                let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
+                let (candidates, _) = if optimized_false {
+                    (Vec::new(), ScanPlan::EmptyResult)
+                } else {
+                    self.fetch_candidates(&schema, &bound)?
+                };
                 let mut updates = Vec::new();
                 for old_row in candidates {
                     if row_matches(&old_row, &bound, &funcs)? {
@@ -6826,8 +7269,21 @@ impl<E: Environment> TableEngine<E> {
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let bound = bind_predicates(&schema, &effective_predicates, &funcs)?;
-                let (candidates, _) = self.fetch_candidates(&schema, &bound)?;
+                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let optimized_predicates = if self.optimizer_config.predicate_simplification {
+                    simplify_filter_predicates(&effective_predicates)
+                } else {
+                    effective_predicates
+                };
+                let optimized_false = optimized_predicates.iter().any(|predicate| {
+                    matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
+                });
+                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let (candidates, _) = if optimized_false {
+                    (Vec::new(), ScanPlan::EmptyResult)
+                } else {
+                    self.fetch_candidates(&schema, &bound)?
+                };
                 let mut to_delete: Vec<Vec<Value>> = Vec::new();
                 for row in candidates {
                     if row_matches(&row, &bound, &funcs)? {
@@ -7014,6 +7470,43 @@ impl<E: Environment> TableEngine<E> {
                 Ok(QueryResult::Command {
                     tag: "DROP INDEX".to_string(),
                 })
+            }
+            Stmt::ExplainVerbose(inner) => {
+                if let Some(plan) = self.explain_dml_plan(&inner, filters)? {
+                    return Ok(QueryResult::Rows {
+                        columns: vec![
+                            ("plan".to_string(), ColumnType::Text),
+                            ("optimization".to_string(), ColumnType::Text),
+                        ],
+                        rows: vec![vec![
+                            Value::Text(format!("{plan:?}")),
+                            Value::Text("not-applicable".to_string()),
+                        ]],
+                        plan: ScanPlan::Literal,
+                    });
+                }
+                let report = self.select_optimization_report(&inner, filters)?;
+                let result = self.exec_stmt(*inner, filters)?;
+                match result {
+                    QueryResult::Rows { plan, .. } => Ok(QueryResult::Rows {
+                        columns: vec![
+                            ("plan".to_string(), ColumnType::Text),
+                            ("optimization".to_string(), ColumnType::Text),
+                        ],
+                        rows: vec![vec![
+                            Value::Text(format!("{plan:?}")),
+                            Value::Text(
+                                report
+                                    .map(|report| report.summary())
+                                    .unwrap_or_else(|| "not-applicable".to_string()),
+                            ),
+                        ]],
+                        plan: ScanPlan::Literal,
+                    }),
+                    QueryResult::Command { .. } => Err(SchemaError::ParseError(
+                        "EXPLAIN only supports query statements".to_string(),
+                    )),
+                }
             }
             Stmt::Explain(inner) => {
                 if let Some(plan) = self.explain_dml_plan(&inner, filters)? {
