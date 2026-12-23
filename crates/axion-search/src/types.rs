@@ -329,6 +329,43 @@ impl SearchQuery {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryStrategy {
+    /// Evaluate the attribute filter with bitmap indexes and restrict search candidates.
+    FilterFirst,
+    /// Run the search unfiltered and apply the filter to over-fetched results.
+    SearchFirst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryPlan {
+    pub strategy: QueryStrategy,
+    pub filter_matches: usize,
+    pub total_docs: usize,
+    pub oversample: usize,
+    /// Set when a search-first plan had too few filtered hits and fell back to filter-first.
+    pub fallback: bool,
+}
+
+impl QueryPlan {
+    pub(crate) fn for_query(total_docs: usize, filter_matches: usize, has_filter: bool) -> Self {
+        let (strategy, oversample) = if !has_filter {
+            (QueryStrategy::SearchFirst, 1)
+        } else if filter_matches.saturating_mul(2) <= total_docs {
+            (QueryStrategy::FilterFirst, 1)
+        } else {
+            (QueryStrategy::SearchFirst, 4)
+        };
+        Self {
+            strategy,
+            filter_matches,
+            total_docs,
+            oversample,
+            fallback: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub id: String,
