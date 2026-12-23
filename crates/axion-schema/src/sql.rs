@@ -540,6 +540,7 @@ enum Stmt {
         table: String,
         predicates: Vec<Predicate>,
     },
+    Explain(Box<Stmt>),
     ShowTables,
     ShowViews,
     ShowIndexes {
@@ -747,6 +748,10 @@ impl<'a> Parser<'a> {
             "alter" => self.parse_alter(),
             "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
+            "explain" => {
+                let inner = self.parse_stmt()?;
+                Ok(Stmt::Explain(Box::new(inner)))
+            }
             "show" => {
                 if self.eat_ident("tables") {
                     Ok(Stmt::ShowTables)
@@ -1700,18 +1705,21 @@ impl<'a> Parser<'a> {
     fn parse_limit_offset_clause(&mut self) -> Result<(Option<usize>, Option<usize>), SchemaError> {
         let mut limit = None;
         let mut offset = None;
+        let mut seen_limit = false;
         loop {
             if self.eat_ident("limit") {
-                if limit.is_some() {
+                if seen_limit {
                     return Err(SchemaError::ParseError(
                         "duplicate LIMIT clause".to_string(),
                     ));
                 }
+                seen_limit = true;
                 limit = match self.next() {
                     Some(Token::Int(n)) if *n >= 0 => Some(*n as usize),
+                    Some(Token::Ident(word)) if word == "all" => None,
                     other => {
                         return Err(SchemaError::ParseError(format!(
-                            "expected non-negative LIMIT integer, got {other:?}"
+                            "expected non-negative LIMIT integer or ALL, got {other:?}"
                         )))
                     }
                 };
@@ -5201,6 +5209,19 @@ impl<E: Environment> TableEngine<E> {
                 Ok(QueryResult::Command {
                     tag: "DROP INDEX".to_string(),
                 })
+            }
+            Stmt::Explain(inner) => {
+                let result = self.exec_stmt(*inner, filters)?;
+                match result {
+                    QueryResult::Rows { plan, .. } => Ok(QueryResult::Rows {
+                        columns: vec![("plan".to_string(), ColumnType::Text)],
+                        rows: vec![vec![Value::Text(format!("{plan:?}"))]],
+                        plan: ScanPlan::Literal,
+                    }),
+                    QueryResult::Command { .. } => Err(SchemaError::ParseError(
+                        "EXPLAIN only supports query statements".to_string(),
+                    )),
+                }
             }
             Stmt::ShowTables => {
                 let names = self.list_tables()?;

@@ -136,6 +136,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL `IS [NOT] TRUE`/`FALSE` predicates and `SHOW VIEWS` / `SHOW INDEXES [FROM table]` introspection
 - [x] `ALTER TABLE ... DROP [COLUMN]` with row rewrite, dependent-index removal, PK/index adjustment, and constraint-reference rejection
 - [x] SQL `INSERT ... ON CONFLICT DO NOTHING` / `ON CONFLICT (pk|unique) DO UPDATE SET` upserts with RLS/constraint validation
+- [x] SQL `EXPLAIN <query>` plan output and `LIMIT ALL` pagination modifier
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
