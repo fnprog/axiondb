@@ -1228,6 +1228,10 @@ impl<E: Environment> RowStore<E> {
         self.wal_generation
     }
 
+    pub fn storage_prefix(&self) -> &str {
+        &self.prefix
+    }
+
     pub fn len(&self) -> usize {
         let cold = self.cold.as_ref();
         let mut count = cold.map_or(0, |cold| cold.index.len());

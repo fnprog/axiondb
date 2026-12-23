@@ -4,6 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axion_backup::{
+    backup_table_engine, list_backups, prune_backups, restore_backup, verify_backup,
+    BackupOptions, RestoreOptions,
+};
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
 use axion_hal::OsEnv;
@@ -22,6 +26,15 @@ fn print_usage() {
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
          \taxion serve [--addr <host:port>] [--data-dir <path>] [--maintenance-interval-ms <u64>]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
+         \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental] [--key <hex64>]\n\
+         \taxion backup list|verify|prune --repo <dir> [--backup-id <id>] [--keep <n>] [--key <hex64>]\n\
+         \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
+         \n\
+         \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
+         \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
+         \t--backup-id <id>     Explicit backup id to restore/verify\n\
+         \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
+         \t--keep <n>           Retention count for backup prune (must be >= 1)\n\
          \n\
          OPTIONS (sim):\n\
          \t--seed <u64>         Deterministic PRNG seed (default: 42)\n\
@@ -278,6 +291,244 @@ fn run_bench(ops: usize, batch_size: usize) {
     );
 }
 
+#[derive(Default)]
+struct BackupCliArgs {
+    data_dir: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    prefix: Option<String>,
+    incremental: bool,
+    key: Option<[u8; 32]>,
+    backup_id: Option<u64>,
+    target_lsn: Option<u64>,
+    keep: Option<usize>,
+}
+
+fn parse_backup_key(value: &str) -> Result<[u8; 32], String> {
+    if value.len() != 64 {
+        return Err("--key must be exactly 64 hex characters (32 bytes)".to_string());
+    }
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "--key contains invalid hex characters".to_string())?;
+    }
+    Ok(key)
+}
+
+fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
+    let mut parsed = BackupCliArgs::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                parsed.data_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-dir".to_string())?,
+                ));
+            }
+            "--repo" => {
+                i += 1;
+                parsed.repo = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --repo".to_string())?,
+                ));
+            }
+            "--prefix" => {
+                i += 1;
+                parsed.prefix = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --prefix".to_string())?
+                        .clone(),
+                );
+            }
+            "--incremental" => parsed.incremental = true,
+            "--key" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --key".to_string())?;
+                parsed.key = Some(parse_backup_key(val)?);
+            }
+            "--backup-id" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --backup-id".to_string())?;
+                parsed.backup_id = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --backup-id value: {val}"))?,
+                );
+            }
+            "--target-lsn" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --target-lsn".to_string())?;
+                parsed.target_lsn = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --target-lsn value: {val}"))?,
+                );
+            }
+            "--keep" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --keep".to_string())?;
+                parsed.keep = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --keep value: {val}"))?,
+                );
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
+fn run_backup_command(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first() else {
+        return Err("missing backup subcommand (create, list, verify, prune)".to_string());
+    };
+    let parsed = parse_backup_cli_args(&args[1..])?;
+    match sub.as_str() {
+        "create" => {
+            let data_dir = parsed
+                .data_dir
+                .ok_or_else(|| "backup create requires --data-dir".to_string())?;
+            let repo_dir = parsed
+                .repo
+                .ok_or_else(|| "backup create requires --repo".to_string())?;
+            let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
+            let mut data_env = OsEnv::new(data_dir).map_err(|e| e.to_string())?;
+            let mut engine =
+                TableEngine::open(&mut data_env, &prefix).map_err(|e| e.to_string())?;
+            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let options = BackupOptions {
+                incremental: parsed.incremental,
+                key: parsed.key,
+            };
+            let result =
+                backup_table_engine(&mut data_env, &mut engine, &mut repo_env, "", &options)
+                    .map_err(|e| e.to_string())?;
+            println!(
+                "Created {} backup {} at LSN {} (checkpoint {}, files {}, blobs written {}, reused {})",
+                match result.manifest.kind {
+                    axion_backup::BackupKind::Full => "full",
+                    axion_backup::BackupKind::Incremental => "incremental",
+                },
+                result.manifest.backup_id,
+                result.manifest.backup_lsn,
+                result.manifest.checkpoint_lsn,
+                result.manifest.files.len(),
+                result.blobs_written,
+                result.blobs_reused
+            );
+        }
+        "list" => {
+            let repo_dir = parsed
+                .repo
+                .ok_or_else(|| "backup list requires --repo".to_string())?;
+            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let backups =
+                list_backups(&mut repo_env, "", parsed.key.as_ref()).map_err(|e| e.to_string())?;
+            if backups.is_empty() {
+                println!("No backups found.");
+            }
+            for manifest in backups {
+                println!(
+                    "backup {} kind={:?} parent={:?} chain={} checkpoint_lsn={} backup_lsn={} files={} encrypted={}",
+                    manifest.backup_id,
+                    manifest.kind,
+                    manifest.parent_id,
+                    manifest.chain_id,
+                    manifest.checkpoint_lsn,
+                    manifest.backup_lsn,
+                    manifest.files.len(),
+                    manifest.files.iter().any(|f| f.encrypted)
+                );
+            }
+        }
+        "verify" => {
+            let repo_dir = parsed
+                .repo
+                .ok_or_else(|| "backup verify requires --repo".to_string())?;
+            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let report = verify_backup(
+                &mut repo_env,
+                "",
+                parsed.backup_id,
+                parsed.key.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "Backup {} verified: {} files, {} bytes, encrypted={}",
+                report.backup_id, report.files, report.bytes, report.encrypted
+            );
+        }
+        "prune" => {
+            let repo_dir = parsed
+                .repo
+                .ok_or_else(|| "backup prune requires --repo".to_string())?;
+            let keep = parsed
+                .keep
+                .ok_or_else(|| "backup prune requires --keep <n>".to_string())?;
+            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let report =
+                prune_backups(&mut repo_env, "", keep, parsed.key.as_ref())
+                    .map_err(|e| e.to_string())?;
+            println!(
+                "Pruned backups {:?}, removed {} blobs and {} temp files",
+                report.removed_backups, report.removed_blobs, report.removed_temp_files
+            );
+        }
+        other => return Err(format!("unknown backup subcommand: {other}")),
+    }
+    Ok(())
+}
+
+fn run_restore_command(args: &[String]) -> Result<(), String> {
+    let parsed = parse_backup_cli_args(args)?;
+    let repo_dir = parsed
+        .repo
+        .ok_or_else(|| "restore requires --repo".to_string())?;
+    let data_dir = parsed
+        .data_dir
+        .ok_or_else(|| "restore requires --data-dir".to_string())?;
+    let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
+    let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+    let mut data_env = OsEnv::new(data_dir).map_err(|e| e.to_string())?;
+    let options = RestoreOptions {
+        backup_id: parsed.backup_id,
+        target_lsn: parsed.target_lsn,
+        key: parsed.key,
+    };
+    let report = restore_backup(&mut repo_env, "", &mut data_env, &prefix, &options)
+        .map_err(|e| e.to_string())?;
+    let engine = TableEngine::open(&mut data_env, &prefix)
+        .map_err(|e| format!("restored files failed to open: {e}"))?;
+    let tables = engine.list_tables().map_err(|e| e.to_string())?;
+    println!(
+        "Restored backup {} to prefix \"{}\" at LSN {} ({} files, {} bytes); validated tables: {}",
+        report.backup_id,
+        report.target_prefix,
+        report.restored_lsn,
+        report.files_written,
+        report.bytes_written,
+        if tables.is_empty() {
+            "<none>".to_string()
+        } else {
+            tables.join(", ")
+        }
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -381,6 +632,18 @@ fn main() {
                 }
             };
             run_serve(&addr, data_dir, maintenance_interval_ms);
+        }
+        "backup" => {
+            if let Err(err) = run_backup_command(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        }
+        "restore" => {
+            if let Err(err) = run_restore_command(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
         }
         "compile" => {
             let (schema_path, out_path) = match parse_compile_args(&args[1..]) {

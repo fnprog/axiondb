@@ -9,6 +9,7 @@ name = "axion"
 path = "src/main.rs"
 
 [dependencies]
+axion-backup = { path = "../axion-backup" }
 axion-codegen = { path = "../axion-codegen" }
 axion-consensus = { path = "../axion-consensus" }
 axion-hal = { path = "../axion-hal" }
