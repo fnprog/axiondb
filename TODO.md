@@ -115,6 +115,7 @@
 See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meilisearch, LanceDB, QuestDB, XTDB, CockroachDB, turbopuffer, etc.).
 - [x] Optional deterministic search module (`axion-search`): tokenizer + BM25 inverted index, exact and centroid/IVF vector search with binary residual prefilter + rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots
 - [x] SQL `LIKE`/`ILIKE`/`NOT LIKE`/`NOT ILIKE` predicates with `%`/`_` wildcards and backslash escapes across scans, joins, CTEs, subqueries, UPDATE, and DELETE
+- [x] SQL `GROUP BY` and aggregate SELECT items (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) with aliases, ordering, `LIMIT`, joins/CTEs/subqueries, and empty-input semantics
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

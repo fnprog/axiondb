@@ -343,6 +343,10 @@ enum SelectItem {
         name: String,
         alias: Option<String>,
     },
+    Aggregate {
+        func: WindowFunc,
+        alias: Option<String>,
+    },
     Window {
         expr: WindowExpr,
         alias: Option<String>,
@@ -395,6 +399,7 @@ enum Stmt {
         alias: Option<String>,
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
+        group_by: Vec<String>,
         order_by: Vec<(String, bool)>, // (col, asc)
         limit: Option<usize>,
     },
@@ -736,88 +741,107 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_function_call(&mut self, name: &str) -> Result<WindowFunc, SchemaError> {
+        self.expect(&Token::LParen)?;
+        let func = match name {
+            "row_number" => {
+                self.expect(&Token::RParen)?;
+                return Ok(WindowFunc::RowNumber);
+            }
+            "rank" => {
+                self.expect(&Token::RParen)?;
+                return Ok(WindowFunc::Rank);
+            }
+            "count" => {
+                let func = if self.eat(&Token::Star) {
+                    WindowFunc::CountStar
+                } else {
+                    WindowFunc::Count(self.expect_ident()?)
+                };
+                self.expect(&Token::RParen)?;
+                func
+            }
+            "sum" | "min" | "max" | "avg" => {
+                let arg = self.expect_ident()?;
+                self.expect(&Token::RParen)?;
+                match name {
+                    "sum" => WindowFunc::Sum(arg),
+                    "min" => WindowFunc::Min(arg),
+                    "max" => WindowFunc::Max(arg),
+                    _ => WindowFunc::Avg(arg),
+                }
+            }
+            _ => {
+                return Err(SchemaError::ParseError(format!(
+                    "unsupported function '{name}'"
+                )))
+            }
+        };
+        Ok(func)
+    }
+
     fn parse_select_item(&mut self) -> Result<SelectItem, SchemaError> {
         let name = self.expect_ident()?;
         if matches!(self.peek(), Some(Token::LParen)) && is_window_function_name(&name) {
-            let func = match name.as_str() {
-                "row_number" => {
-                    self.expect(&Token::LParen)?;
-                    self.expect(&Token::RParen)?;
-                    WindowFunc::RowNumber
-                }
-                "rank" => {
-                    self.expect(&Token::LParen)?;
-                    self.expect(&Token::RParen)?;
-                    WindowFunc::Rank
-                }
-                "count" => {
-                    self.expect(&Token::LParen)?;
-                    let func = if self.eat(&Token::Star) {
-                        WindowFunc::CountStar
-                    } else {
-                        WindowFunc::Count(self.expect_ident()?)
-                    };
-                    self.expect(&Token::RParen)?;
-                    func
-                }
-                "sum" | "min" | "max" | "avg" => {
-                    self.expect(&Token::LParen)?;
-                    let arg = self.expect_ident()?;
-                    self.expect(&Token::RParen)?;
-                    match name.as_str() {
-                        "sum" => WindowFunc::Sum(arg),
-                        "min" => WindowFunc::Min(arg),
-                        "max" => WindowFunc::Max(arg),
-                        _ => WindowFunc::Avg(arg),
+            let func = self.parse_function_call(&name)?;
+            if self.eat_ident("over") {
+                self.expect(&Token::LParen)?;
+                let mut partition_by = Vec::new();
+                let mut order_by = Vec::new();
+                if self.eat_ident("partition") {
+                    self.expect_kw("by")?;
+                    loop {
+                        partition_by.push(self.expect_ident()?);
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        break;
                     }
                 }
-                _ => unreachable!(),
-            };
-            self.expect_kw("over")?;
-            self.expect(&Token::LParen)?;
-            let mut partition_by = Vec::new();
-            let mut order_by = Vec::new();
-            if self.eat_ident("partition") {
-                self.expect_kw("by")?;
-                loop {
-                    partition_by.push(self.expect_ident()?);
-                    if self.eat(&Token::Comma) {
-                        continue;
+                if self.eat_ident("order") {
+                    self.expect_kw("by")?;
+                    loop {
+                        let col = self.expect_ident()?;
+                        let asc = if self.eat_ident("desc") {
+                            false
+                        } else {
+                            let _ = self.eat_ident("asc");
+                            true
+                        };
+                        order_by.push((col, asc));
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        break;
                     }
-                    break;
                 }
-            }
-            if self.eat_ident("order") {
-                self.expect_kw("by")?;
-                loop {
-                    let col = self.expect_ident()?;
-                    let asc = if self.eat_ident("desc") {
-                        false
-                    } else {
-                        let _ = self.eat_ident("asc");
-                        true
-                    };
-                    order_by.push((col, asc));
-                    if self.eat(&Token::Comma) {
-                        continue;
-                    }
-                    break;
-                }
-            }
-            self.expect(&Token::RParen)?;
-            let alias = if self.eat_ident("as") {
-                Some(self.expect_ident()?)
+                self.expect(&Token::RParen)?;
+                let alias = if self.eat_ident("as") {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                Ok(SelectItem::Window {
+                    expr: WindowExpr {
+                        func,
+                        partition_by,
+                        order_by,
+                    },
+                    alias,
+                })
             } else {
-                None
-            };
-            Ok(SelectItem::Window {
-                expr: WindowExpr {
-                    func,
-                    partition_by,
-                    order_by,
-                },
-                alias,
-            })
+                if matches!(func, WindowFunc::RowNumber | WindowFunc::Rank) {
+                    return Err(SchemaError::ParseError(format!(
+                        "{name}() requires an OVER clause"
+                    )));
+                }
+                let alias = if self.eat_ident("as") {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                Ok(SelectItem::Aggregate { func, alias })
+            }
         } else {
             let alias = if self.eat_ident("as") {
                 Some(self.expect_ident()?)
@@ -902,7 +926,7 @@ impl<'a> Parser<'a> {
                 let item = self.parse_select_item()?;
                 match &item {
                     SelectItem::Column { alias, .. } if alias.is_some() => need_items = true,
-                    SelectItem::Window { .. } => need_items = true,
+                    SelectItem::Aggregate { .. } | SelectItem::Window { .. } => need_items = true,
                     _ => {}
                 }
                 items.push(item);
@@ -977,6 +1001,18 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        let mut group_by = Vec::new();
+        if self.eat_ident("group") {
+            self.expect_kw("by")?;
+            loop {
+                group_by.push(self.expect_ident()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+        }
+
         let mut order_by = Vec::new();
         if self.eat_ident("order") {
             self.expect_kw("by")?;
@@ -1015,6 +1051,7 @@ impl<'a> Parser<'a> {
             alias,
             joins,
             predicates,
+            group_by,
             order_by,
             limit,
         })
@@ -1977,6 +2014,7 @@ impl<E: Environment> TableEngine<E> {
                 alias,
                 joins,
                 predicates,
+                group_by,
                 order_by,
                 limit,
             } => {
@@ -1986,6 +2024,7 @@ impl<E: Environment> TableEngine<E> {
                     alias.as_deref(),
                     joins,
                     predicates,
+                    group_by.as_slice(),
                     order_by.as_slice(),
                     *limit,
                     ctes,
@@ -2185,6 +2224,7 @@ impl<E: Environment> TableEngine<E> {
         alias: Option<&str>,
         joins: &[JoinClause],
         predicates: &[Predicate],
+        group_by: &[String],
         order_by: &[(String, bool)],
         limit: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
@@ -2268,6 +2308,24 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
+        let has_aggregate = match &projection {
+            Projection::Items(items) => items
+                .iter()
+                .any(|item| matches!(item, SelectItem::Aggregate { .. })),
+            _ => false,
+        };
+        if !group_by.is_empty() || has_aggregate {
+            return self.exec_grouped_select(
+                projection,
+                &columns,
+                &matched,
+                group_by,
+                order_by,
+                limit,
+                !joins.is_empty(),
+            );
+        }
+
         if !order_by.is_empty() {
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (order_col, asc) in order_by {
@@ -2314,6 +2372,7 @@ impl<E: Environment> TableEngine<E> {
                             .unwrap_or_else(|| columns[idx].name.clone());
                         out_columns.push((out_name, columns[idx].col_type));
                     }
+                    SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                     SelectItem::Window { expr: window, alias } => {
                         let col_type = match &window.func {
                             WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {
@@ -2344,6 +2403,7 @@ impl<E: Environment> TableEngine<E> {
                             let idx = resolve_joined_column(&columns, name)?;
                             out_row.push(matched[row_idx][idx].clone());
                         }
+                        SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                         SelectItem::Window { .. } => {
                             out_row.push(window_values[item_idx][row_idx].clone());
                         }
@@ -2398,6 +2458,245 @@ impl<E: Environment> TableEngine<E> {
                 ScanPlan::FullTableScan
             } else {
                 ScanPlan::JoinScan
+            },
+        })
+    }
+
+    fn aggregate_value(
+        func: &WindowFunc,
+        arg_idx: Option<usize>,
+        rows: &[Vec<Value>],
+        row_indices: &[usize],
+    ) -> Value {
+        match func {
+            WindowFunc::CountStar => Value::Int(row_indices.len() as i64),
+            WindowFunc::Count(_) => Value::Int(
+                row_indices
+                    .iter()
+                    .filter(|&&idx| arg_idx.is_some_and(|a| !rows[idx][a].is_null()))
+                    .count() as i64,
+            ),
+            WindowFunc::Sum(_) => {
+                let non_null: Vec<&Value> = row_indices
+                    .iter()
+                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
+                    .filter(|v| !v.is_null())
+                    .collect();
+                if non_null.is_empty() {
+                    Value::Null
+                } else if non_null.iter().all(|v| matches!(v, Value::Int(_))) {
+                    let sum: i64 = non_null
+                        .iter()
+                        .map(|v| match v {
+                            Value::Int(x) => *x,
+                            _ => 0,
+                        })
+                        .sum();
+                    Value::Int(sum)
+                } else {
+                    let sum: f64 = non_null
+                        .iter()
+                        .map(|v| match v {
+                            Value::Int(x) => *x as f64,
+                            Value::Float(x) => *x,
+                            _ => 0.0,
+                        })
+                        .sum();
+                    Value::Float(sum)
+                }
+            }
+            WindowFunc::Min(_) | WindowFunc::Max(_) => {
+                let non_null: Vec<&Value> = row_indices
+                    .iter()
+                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
+                    .filter(|v| !v.is_null())
+                    .collect();
+                if non_null.is_empty() {
+                    Value::Null
+                } else {
+                    let want_min = matches!(func, WindowFunc::Min(_));
+                    let mut best = non_null[0].clone();
+                    for v in non_null.into_iter().skip(1) {
+                        let ord = cmp_value(v, &best);
+                        if (want_min && ord == Ordering::Less)
+                            || (!want_min && ord == Ordering::Greater)
+                        {
+                            best = v.clone();
+                        }
+                    }
+                    best
+                }
+            }
+            WindowFunc::Avg(_) => {
+                let vals: Vec<f64> = row_indices
+                    .iter()
+                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
+                    .filter_map(|v| match v {
+                        Value::Int(x) => Some(*x as f64),
+                        Value::Float(x) => Some(*x),
+                        _ => None,
+                    })
+                    .collect();
+                if vals.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Float(vals.iter().sum::<f64>() / vals.len() as f64)
+                }
+            }
+            WindowFunc::RowNumber | WindowFunc::Rank => Value::Null,
+        }
+    }
+
+    fn exec_grouped_select(
+        &self,
+        projection: Projection,
+        columns: &[JoinedColumn],
+        matched: &[Vec<Value>],
+        group_by: &[String],
+        order_by: &[(String, bool)],
+        limit: Option<usize>,
+        joined: bool,
+    ) -> Result<QueryResult, SchemaError> {
+        let items = match projection {
+            Projection::Items(items) => items,
+            Projection::Columns(names) => names
+                .into_iter()
+                .map(|name| SelectItem::Column { name, alias: None })
+                .collect(),
+            Projection::All => {
+                return Err(SchemaError::ParseError(
+                    "SELECT * is not supported with GROUP BY/aggregates".to_string(),
+                ))
+            }
+        };
+        if items.iter().any(|item| matches!(item, SelectItem::Window { .. })) {
+            return Err(SchemaError::ParseError(
+                "window functions cannot be combined with GROUP BY/aggregates".to_string(),
+            ));
+        }
+
+        let mut group_indices = Vec::with_capacity(group_by.len());
+        for col in group_by {
+            let idx = resolve_joined_column(columns, col)?;
+            group_indices.push(idx);
+        }
+
+        let mut groups: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
+        if group_indices.is_empty() {
+            groups.insert(Vec::new(), (0..matched.len()).collect());
+        } else {
+            for (row_idx, row) in matched.iter().enumerate() {
+                let key: Vec<Value> = group_indices
+                    .iter()
+                    .map(|&idx| row[idx].clone())
+                    .collect();
+                groups.entry(key).or_default().push(row_idx);
+            }
+        }
+
+        let mut out_columns = Vec::with_capacity(items.len());
+        let mut item_source_indices: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        for item in &items {
+            match item {
+                SelectItem::Column { name, alias } => {
+                    let idx = resolve_joined_column(columns, name)?;
+                    if !group_indices.contains(&idx) {
+                        return Err(SchemaError::ParseError(format!(
+                            "column '{name}' must appear in GROUP BY or be aggregated"
+                        )));
+                    }
+                    out_columns.push((
+                        alias.clone().unwrap_or_else(|| columns[idx].name.clone()),
+                        columns[idx].col_type,
+                    ));
+                    item_source_indices.push(Some(idx));
+                }
+                SelectItem::Aggregate { func, alias } => {
+                    let col_type = match func {
+                        WindowFunc::CountStar | WindowFunc::Count(_) => ColumnType::Int,
+                        WindowFunc::Avg(_) => ColumnType::Float,
+                        WindowFunc::Sum(arg)
+                        | WindowFunc::Min(arg)
+                        | WindowFunc::Max(arg) => {
+                            let idx = resolve_joined_column(columns, arg)?;
+                            columns[idx].col_type
+                        }
+                        WindowFunc::RowNumber | WindowFunc::Rank => {
+                            return Err(SchemaError::ParseError(
+                                "row_number/rank are not aggregate functions".to_string(),
+                            ))
+                        }
+                    };
+                    out_columns.push((
+                        alias.clone().unwrap_or_else(|| func.name().to_string()),
+                        col_type,
+                    ));
+                    item_source_indices.push(None);
+                }
+                SelectItem::Window { .. } => unreachable!("rejected above"),
+            }
+        }
+
+        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+        for row_indices in groups.values() {
+            let mut out_row = Vec::with_capacity(items.len());
+            for item in &items {
+                match item {
+                    SelectItem::Column { name, .. } => {
+                        let idx = resolve_joined_column(columns, name)?;
+                        out_row.push(matched[row_indices[0]][idx].clone());
+                    }
+                    SelectItem::Aggregate { func, .. } => {
+                        let arg_idx = match func.arg() {
+                            Some(arg) => Some(resolve_joined_column(columns, arg)?),
+                            None => None,
+                        };
+                        out_row.push(Self::aggregate_value(func, arg_idx, matched, row_indices));
+                    }
+                    SelectItem::Window { .. } => unreachable!(),
+                }
+            }
+            out_rows.push(out_row);
+        }
+
+        if !order_by.is_empty() {
+            let mut order_spec = Vec::with_capacity(order_by.len());
+            for (order_col, asc) in order_by {
+                let idx = if let Some(pos) = out_columns
+                    .iter()
+                    .position(|(name, _)| name == order_col)
+                {
+                    pos
+                } else {
+                    let source_idx = resolve_joined_column(columns, order_col)?;
+                    item_source_indices
+                        .iter()
+                        .position(|source| *source == Some(source_idx))
+                        .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?
+                };
+                order_spec.push((idx, *asc));
+            }
+            out_rows.sort_by(|a, b| {
+                for &(idx, asc) in &order_spec {
+                    let ord = cmp_value(&a[idx], &b[idx]);
+                    if ord != Ordering::Equal {
+                        return if asc { ord } else { ord.reverse() };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+        if let Some(lim) = limit {
+            out_rows.truncate(lim);
+        }
+
+        Ok(QueryResult::Rows {
+            columns: out_columns,
+            rows: out_rows,
+            plan: if joined {
+                ScanPlan::JoinScan
+            } else {
+                ScanPlan::FullTableScan
             },
         })
     }
@@ -2481,14 +2780,20 @@ impl<E: Environment> TableEngine<E> {
                 alias,
                 joins,
                 predicates,
+                group_by,
                 order_by,
                 limit,
             } => {
                 let has_subquery = predicates
                     .iter()
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
-                let has_window = matches!(projection, Projection::Items(_));
-                if !joins.is_empty() || alias.is_some() || has_subquery || has_window {
+                let has_items = matches!(projection, Projection::Items(_));
+                if !joins.is_empty()
+                    || alias.is_some()
+                    || has_subquery
+                    || has_items
+                    || !group_by.is_empty()
+                {
                     let ctes = BTreeMap::new();
                     return self.exec_select_joined(
                         projection,
@@ -2496,6 +2801,7 @@ impl<E: Environment> TableEngine<E> {
                         alias.as_deref(),
                         &joins,
                         &predicates,
+                        group_by.as_slice(),
                         order_by.as_slice(),
                         limit,
                         &ctes,
@@ -2652,6 +2958,7 @@ impl<E: Environment> TableEngine<E> {
                         alias,
                         joins,
                         predicates,
+                        group_by,
                         order_by,
                         limit,
                     } => self.exec_select_joined(
@@ -2660,6 +2967,7 @@ impl<E: Environment> TableEngine<E> {
                         alias.as_deref(),
                         &joins,
                         &predicates,
+                        group_by.as_slice(),
                         order_by.as_slice(),
                         limit,
                         &cte_map,
