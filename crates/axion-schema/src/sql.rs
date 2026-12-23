@@ -279,6 +279,11 @@ enum Predicate {
     Cmp { col: String, op: CmpOp, val: Value },
     CmpColumn { left: String, op: CmpOp, right: String },
     IsNull { col: String, negated: bool },
+    IsBool {
+        col: String,
+        value: bool,
+        negated: bool,
+    },
     Like {
         col: String,
         pattern: String,
@@ -526,6 +531,10 @@ enum Stmt {
         predicates: Vec<Predicate>,
     },
     ShowTables,
+    ShowViews,
+    ShowIndexes {
+        table: Option<String>,
+    },
     AlterTableAddColumn {
         table: String,
         column: ColumnDef,
@@ -725,8 +734,22 @@ impl<'a> Parser<'a> {
             "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
             "show" => {
-                self.expect_kw("tables")?;
-                Ok(Stmt::ShowTables)
+                if self.eat_ident("tables") {
+                    Ok(Stmt::ShowTables)
+                } else if self.eat_ident("views") {
+                    Ok(Stmt::ShowViews)
+                } else if self.eat_ident("indexes") || self.eat_ident("index") {
+                    let table = if self.eat_ident("from") || self.eat_ident("on") {
+                        Some(self.expect_ident()?)
+                    } else {
+                        None
+                    };
+                    Ok(Stmt::ShowIndexes { table })
+                } else {
+                    Err(SchemaError::ParseError(
+                        "expected TABLES, VIEWS, or INDEXES after SHOW".to_string(),
+                    ))
+                }
             }
             "set" => {
                 while let Some(tok) = self.peek() {
@@ -1996,8 +2019,26 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("is") {
             let negated = self.eat_ident("not");
-            self.expect_kw("null")?;
-            return Ok(Predicate::IsNull { col, negated });
+            if self.eat_ident("null") {
+                return Ok(Predicate::IsNull { col, negated });
+            }
+            if self.eat_ident("true") {
+                return Ok(Predicate::IsBool {
+                    col,
+                    value: true,
+                    negated,
+                });
+            }
+            if self.eat_ident("false") {
+                return Ok(Predicate::IsBool {
+                    col,
+                    value: false,
+                    negated,
+                });
+            }
+            return Err(SchemaError::ParseError(
+                "expected NULL, TRUE, or FALSE after IS".to_string(),
+            ));
         }
         if let Some((case_insensitive, negated)) = self.try_parse_like() {
             let pattern = match self.next() {
@@ -2096,6 +2137,10 @@ struct BoundPred {
 enum BoundPredKind {
     Cmp(CmpOp, Value),
     IsNull(bool),
+    IsBool {
+        value: bool,
+        negated: bool,
+    },
     Like {
         pattern: String,
         case_insensitive: bool,
@@ -2145,6 +2190,28 @@ fn bind_predicates(
                 out.push(BoundPred {
                     col_idx,
                     kind: BoundPredKind::IsNull(*negated),
+                });
+            }
+            Predicate::IsBool {
+                col,
+                value,
+                negated,
+            } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                if schema.columns[col_idx].col_type != ColumnType::Bool {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Bool,
+                        got: format!("{:?}", schema.columns[col_idx].col_type),
+                    });
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::IsBool {
+                        value: *value,
+                        negated: *negated,
+                    },
                 });
             }
             Predicate::Like {
@@ -2286,6 +2353,7 @@ fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
     match pred {
         Predicate::Cmp { col, .. }
         | Predicate::IsNull { col, .. }
+        | Predicate::IsBool { col, .. }
         | Predicate::Like { col, .. }
         | Predicate::InList { col, .. }
         | Predicate::Between { col, .. } => resolve_joined_column(columns, col).is_ok(),
@@ -2540,6 +2608,10 @@ fn table_filter_predicates(table: &str, filters: &[RowFilter]) -> Vec<Predicate>
         .collect()
 }
 
+fn bool_is_match(cell: &Value, value: bool) -> bool {
+    matches!(cell, Value::Bool(b) if *b == value)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TriBool {
     True,
@@ -2593,6 +2665,10 @@ fn eval_bound_pred(row: &[Value], pred: &BoundPred) -> TriBool {
         BoundPredKind::IsNull(negated) => {
             let is_null = cell.is_null();
             TriBool::from_bool(if *negated { !is_null } else { is_null })
+        }
+        BoundPredKind::IsBool { value, negated } => {
+            let matched = bool_is_match(cell, *value);
+            TriBool::from_bool(if *negated { !matched } else { matched })
         }
         BoundPredKind::Cmp(op, rhs) => {
             if cell.is_null() || rhs.is_null() {
@@ -2714,6 +2790,26 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::IsNull(*negated),
             }),
+            Predicate::IsBool {
+                col,
+                value,
+                negated,
+            } => {
+                let col_idx = resolve_joined_column(columns, col)?;
+                if columns[col_idx].col_type != ColumnType::Bool {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Bool,
+                        got: format!("{:?}", columns[col_idx].col_type),
+                    });
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::IsBool {
+                        value: *value,
+                        negated: *negated,
+                    },
+                });
+            }
             Predicate::Like {
                 col,
                 pattern,
@@ -3172,6 +3268,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 BoundPredKind::Cmp(CmpOp::Neq, _)
                 | BoundPredKind::IsNull(_)
+                | BoundPredKind::IsBool { .. }
                 | BoundPredKind::Like { .. }
                 | BoundPredKind::InList { .. }
                 | BoundPredKind::Between { .. }
@@ -3467,6 +3564,21 @@ impl<E: Environment> TableEngine<E> {
                 let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
                 let is_null = cell.is_null();
                 Ok(TriBool::from_bool(if *negated { !is_null } else { is_null }))
+            }
+            Predicate::IsBool {
+                col,
+                value,
+                negated,
+            } => {
+                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                if col_type != ColumnType::Bool {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Bool,
+                        got: format!("{col_type:?}"),
+                    });
+                }
+                let matched = bool_is_match(&cell, *value);
+                Ok(TriBool::from_bool(if *negated { !matched } else { matched }))
             }
             Predicate::Like {
                 col,
@@ -4957,6 +5069,44 @@ impl<E: Environment> TableEngine<E> {
                 let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
                 Ok(QueryResult::Rows {
                     columns: vec![("table_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowViews => {
+                let names = self.list_views()?;
+                let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![("view_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowIndexes { table } => {
+                let tables = match table {
+                    Some(table) => vec![table],
+                    None => self.list_tables()?,
+                };
+                let mut rows = Vec::new();
+                for table_name in tables {
+                    let schema = self.get_table(&table_name)?;
+                    for idx in &schema.indexes {
+                        rows.push(vec![
+                            Value::Text(schema.name.clone()),
+                            Value::Text(idx.name.clone()),
+                            Value::Text(schema.columns[idx.column_idx].name.clone()),
+                            Value::Bool(idx.unique),
+                        ]);
+                    }
+                }
+                rows.sort();
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("table_name".to_string(), ColumnType::Text),
+                        ("index_name".to_string(), ColumnType::Text),
+                        ("column_name".to_string(), ColumnType::Text),
+                        ("is_unique".to_string(), ColumnType::Bool),
+                    ],
                     rows,
                     plan: ScanPlan::Literal,
                 })
