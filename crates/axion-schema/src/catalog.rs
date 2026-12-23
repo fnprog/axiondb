@@ -735,6 +735,75 @@ impl<E: Environment> TableEngine<E> {
         Ok(updated)
     }
 
+    pub fn rename_column(
+        &mut self,
+        table: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<TableSchema, SchemaError> {
+        let original = self.get_table(table)?;
+        let Some(col_idx) = original.column_index(old_name) else {
+            return Err(SchemaError::ColumnNotFound(old_name.to_string()));
+        };
+        if old_name == new_name {
+            return Ok(original);
+        }
+        if original.column_index(new_name).is_some() {
+            return Err(SchemaError::DuplicateColumn(new_name.to_string()));
+        }
+        let mut schemas = self.all_schemas()?;
+        let mut changed_names = BTreeSet::new();
+        let mut updated_table = None;
+        for schema in schemas.iter_mut() {
+            if schema.name == table {
+                schema.columns[col_idx].name = new_name.to_string();
+                for check in &mut schema.checks {
+                    if check.column == old_name {
+                        check.column = new_name.to_string();
+                    }
+                }
+                for fk in &mut schema.foreign_keys {
+                    if fk.column == old_name {
+                        fk.column = new_name.to_string();
+                    }
+                }
+                changed_names.insert(schema.name.clone());
+                updated_table = Some(schema.clone());
+            } else {
+                let mut changed = false;
+                for fk in &mut schema.foreign_keys {
+                    if fk.ref_table == table && fk.ref_column == old_name {
+                        fk.ref_column = new_name.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    changed_names.insert(schema.name.clone());
+                }
+            }
+        }
+        let updated_table = updated_table.expect("target table exists");
+        let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
+        let schema_version = previous.checked_add(1).ok_or_else(|| {
+            SchemaError::CorruptCatalog("schema version overflow".to_string())
+        })?;
+        let meta = CatalogInfo {
+            format_version: CATALOG_FORMAT_VERSION,
+            schema_version,
+            fingerprint: schema_fingerprint(&schemas),
+        };
+        let mut batch = WriteBatch::new();
+        for schema in &schemas {
+            if changed_names.contains(&schema.name) {
+                batch.put(catalog_table_key(&schema.name), schema.encode());
+            }
+        }
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(updated_table)
+    }
+
     pub fn truncate_table(&mut self, table: &str) -> Result<u64, SchemaError> {
         let schema = self.get_table(table)?;
         let rows = self.scan_table(table)?;

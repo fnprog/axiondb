@@ -527,6 +527,11 @@ enum Stmt {
         table: String,
         column: ColumnDef,
     },
+    AlterTableRenameColumn {
+        table: String,
+        old_name: String,
+        new_name: String,
+    },
     AlterTableAddCheck {
         table: String,
         check: CheckDef,
@@ -1695,6 +1700,17 @@ impl<'a> Parser<'a> {
     fn parse_alter(&mut self) -> Result<Stmt, SchemaError> {
         self.expect_kw("table")?;
         let table = self.expect_ident()?;
+        if self.eat_ident("rename") {
+            let _ = self.eat_ident("column");
+            let old_name = self.expect_ident()?;
+            self.expect_kw("to")?;
+            let new_name = self.expect_ident()?;
+            return Ok(Stmt::AlterTableRenameColumn {
+                table,
+                old_name,
+                new_name,
+            });
+        }
         self.expect_kw("add")?;
         if self.eat_ident("constraint") {
             let name = self.expect_ident()?;
@@ -4713,6 +4729,16 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::AlterTableAddColumn { table, column } => {
                 self.alter_table_add_column(&table, column)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::AlterTableRenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                self.rename_column(&table, &old_name, &new_name)?;
                 Ok(QueryResult::Command {
                     tag: "ALTER TABLE".to_string(),
                 })
