@@ -3,10 +3,14 @@
 pub mod catalog;
 pub mod codec;
 pub mod sql;
+pub mod stats;
 pub mod types;
 
 pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
 pub use sql::{QueryResult, ScanPlan};
+pub use stats::{
+    estimate_join_rows, ColumnStats, HistogramBucket, TableStats,
+};
 pub use types::{
     cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef,
     IndexDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
