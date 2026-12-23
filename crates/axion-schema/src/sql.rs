@@ -1694,7 +1694,18 @@ impl<'a> Parser<'a> {
         if self.eat_ident("order") {
             self.expect_kw("by")?;
             loop {
-                let col = self.expect_ident()?;
+                let col = match self.peek().cloned() {
+                    Some(Token::Int(n)) if n >= 1 => {
+                        self.pos += 1;
+                        format!("#{n}")
+                    }
+                    Some(Token::Int(n)) => {
+                        return Err(SchemaError::ParseError(format!(
+                            "ORDER BY position must be >= 1, got {n}"
+                        )))
+                    }
+                    _ => self.expect_ident()?,
+                };
                 let asc = if self.eat_ident("desc") {
                     false
                 } else {
@@ -2613,6 +2624,12 @@ fn combine_set_rows(
             }
         }
     }
+}
+
+fn order_by_ordinal(name: &str) -> Option<usize> {
+    name.strip_prefix('#')
+        .and_then(|rest| rest.parse::<usize>().ok())
+        .filter(|n| *n >= 1)
 }
 
 fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
@@ -4238,7 +4255,30 @@ impl<E: Environment> TableEngine<E> {
         if !matches!(projection, Projection::Items(_)) && !order_by.is_empty() {
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (order_col, asc) in order_by {
-                order_spec.push((resolve_joined_column(&columns, order_col)?, *asc));
+                let col_idx = if let Some(ordinal) = order_by_ordinal(order_col) {
+                    match &projection {
+                        Projection::All => {
+                            if ordinal > columns.len() {
+                                return Err(SchemaError::ParseError(format!(
+                                    "ORDER BY position {ordinal} is out of range"
+                                )));
+                            }
+                            ordinal - 1
+                        }
+                        Projection::Columns(names) => {
+                            if ordinal > names.len() {
+                                return Err(SchemaError::ParseError(format!(
+                                    "ORDER BY position {ordinal} is out of range"
+                                )));
+                            }
+                            resolve_joined_column(&columns, &names[ordinal - 1])?
+                        }
+                        Projection::Items(_) => unreachable!(),
+                    }
+                } else {
+                    resolve_joined_column(&columns, order_col)?
+                };
+                order_spec.push((col_idx, *asc));
             }
             matched.sort_by(|a, b| {
                 for &(col_idx, asc) in &order_spec {
@@ -4328,7 +4368,14 @@ impl<E: Environment> TableEngine<E> {
                 }
                 let mut order_spec = Vec::with_capacity(order_by.len());
                 for (order_col, asc) in order_by {
-                    let target = if let Some(item_idx) = out_columns
+                    let target = if let Some(ordinal) = order_by_ordinal(order_col) {
+                        if ordinal > out_columns.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "ORDER BY position {ordinal} is out of range"
+                            )));
+                        }
+                        SortTarget::Item(ordinal - 1)
+                    } else if let Some(item_idx) = out_columns
                         .iter()
                         .position(|(name, _)| name == order_col)
                     {
@@ -4735,7 +4782,14 @@ impl<E: Environment> TableEngine<E> {
         if !order_by.is_empty() {
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (order_col, asc) in order_by {
-                let idx = if let Some(pos) = out_columns
+                let idx = if let Some(ordinal) = order_by_ordinal(order_col) {
+                    if ordinal > out_columns.len() {
+                        return Err(SchemaError::ParseError(format!(
+                            "ORDER BY position {ordinal} is out of range"
+                        )));
+                    }
+                    ordinal - 1
+                } else if let Some(pos) = out_columns
                     .iter()
                     .position(|(name, _)| name == order_col)
                 {
@@ -4957,11 +5011,15 @@ impl<E: Environment> TableEngine<E> {
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
                 let has_items = matches!(projection, Projection::Items(_));
                 let is_view = self.get_view_sql(&table)?.is_some();
+                let has_ordinal_order = order_by
+                    .iter()
+                    .any(|(name, _)| order_by_ordinal(name).is_some());
                 if !joins.is_empty()
                     || alias.is_some()
                     || has_subquery
                     || has_items
                     || is_view
+                    || has_ordinal_order
                     || !group_by.is_empty()
                     || !having.is_empty()
                 {
