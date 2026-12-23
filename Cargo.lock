@@ -395,6 +395,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-parallel"
+version = "0.1.0"
+dependencies = [
+ "axion-columnar",
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-pgwire"
 version = "0.1.0"
 dependencies = [
