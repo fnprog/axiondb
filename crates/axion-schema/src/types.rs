@@ -260,18 +260,24 @@ pub struct CheckDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FkAction {
     Restrict,
+    Cascade,
+    SetNull,
 }
 
 impl FkAction {
     fn tag(self) -> u8 {
         match self {
             FkAction::Restrict => 1,
+            FkAction::Cascade => 2,
+            FkAction::SetNull => 3,
         }
     }
 
     fn from_tag(tag: u8) -> Result<Self, SchemaError> {
         match tag {
             1 => Ok(FkAction::Restrict),
+            2 => Ok(FkAction::Cascade),
+            3 => Ok(FkAction::SetNull),
             other => Err(SchemaError::CorruptCatalog(format!(
                 "unknown foreign-key action tag {other}"
             ))),

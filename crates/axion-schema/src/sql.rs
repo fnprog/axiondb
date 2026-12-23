@@ -883,16 +883,13 @@ impl<'a> Parser<'a> {
                 self.expect_kw("action")?;
                 Ok(FkAction::Restrict)
             } else if self.eat_ident("cascade") {
-                Err(SchemaError::ParseError(
-                    "ON DELETE CASCADE is not supported".to_string(),
-                ))
+                Ok(FkAction::Cascade)
             } else if self.eat_ident("set") {
-                Err(SchemaError::ParseError(
-                    "ON DELETE SET NULL is not supported".to_string(),
-                ))
+                self.expect_kw("null")?;
+                Ok(FkAction::SetNull)
             } else {
                 Err(SchemaError::ParseError(
-                    "expected RESTRICT or NO ACTION after ON DELETE".to_string(),
+                    "expected RESTRICT, NO ACTION, CASCADE, or SET NULL after ON DELETE".to_string(),
                 ))
             }
         } else {

@@ -132,6 +132,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] `ALTER TABLE ... ADD [CONSTRAINT] CHECK (...) / FOREIGN KEY (...) REFERENCES ...` with existing-row validation and persistence
 - [x] `ALTER TABLE ... RENAME [COLUMN] old TO new` updating schema, checks, and referencing foreign-key metadata
 - [x] SQL boolean predicate trees (`AND`/`OR`/`NOT`, parentheses, precedence, three-valued NULL logic) across scans/joins/CTEs/DML
+- [x] SQL foreign-key `ON DELETE CASCADE` (recursive) and `ON DELETE SET NULL` actions with nullable-column validation
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

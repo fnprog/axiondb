@@ -1,6 +1,6 @@
 //! Durable table catalog, constraint checks, and atomic secondary index maintenance.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::{crc32c, Environment};
 use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
@@ -483,10 +483,13 @@ impl<E: Environment> TableEngine<E> {
                     name, fk.column, fk.ref_table, fk.ref_column
                 )));
             }
-            normalized_fks.push(ForeignKeyDef {
-                on_delete: FkAction::Restrict,
-                ..fk
-            });
+            if fk.on_delete == FkAction::SetNull && !columns[child_idx].nullable {
+                return Err(SchemaError::ParseError(format!(
+                    "ON DELETE SET NULL requires nullable column \"{}.{}\"",
+                    name, fk.column
+                )));
+            }
+            normalized_fks.push(fk);
         }
         let table_id = self.next_table_id()?;
 
@@ -720,7 +723,12 @@ impl<E: Environment> TableEngine<E> {
                 table, fk.column, fk.ref_table, fk.ref_column
             )));
         }
-        fk.on_delete = FkAction::Restrict;
+        if fk.on_delete == FkAction::SetNull && !schema.columns[child_idx].nullable {
+            return Err(SchemaError::ParseError(format!(
+                "ON DELETE SET NULL requires nullable column \"{}.{}\"",
+                table, fk.column
+            )));
+        }
         let mut updated = schema.clone();
         updated.foreign_keys.push(fk);
         for row in self.scan_schema_rows(&schema)? {
@@ -1007,52 +1015,109 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    fn enforce_delete_foreign_keys(
+    fn plan_delete_actions(
         &self,
-        parent_table: &str,
+        table: &str,
         rows: &[Vec<Value>],
-    ) -> Result<(), SchemaError> {
-        if rows.is_empty() {
-            return Ok(());
+    ) -> Result<
+        (
+            BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>>,
+            BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>>,
+        ),
+        SchemaError,
+    > {
+        let schemas = self.all_schemas()?;
+        let schemas_by_name: BTreeMap<&str, &TableSchema> = schemas
+            .iter()
+            .map(|schema| (schema.name.as_str(), schema))
+            .collect();
+        let parent_schema = self.get_table(table)?;
+        let mut deletes: BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
+        let mut set_nulls: BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
+        let mut queue: Vec<(String, Vec<Value>)> = Vec::new();
+        for row in rows {
+            let pk = encode_key_value(&row[parent_schema.pk_idx]);
+            deletes.entry(table.to_string()).or_default().insert(pk, row.clone());
+            queue.push((table.to_string(), row.clone()));
         }
-        let parent_schema = self.get_table(parent_table)?;
-        for child in self.all_schemas()? {
-            for fk in &child.foreign_keys {
-                if fk.ref_table != parent_table {
-                    continue;
-                }
-                let Some(parent_idx) = parent_schema.column_index(&fk.ref_column) else {
-                    return Err(SchemaError::CorruptCatalog(format!(
-                        "foreign key \"{}\" references missing column",
-                        fk.name
-                    )));
-                };
-                let Some(child_idx) = child.column_index(&fk.column) else {
-                    return Err(SchemaError::CorruptCatalog(format!(
-                        "foreign key \"{}\" references missing child column",
-                        fk.name
-                    )));
-                };
-                let deleted_values: BTreeSet<Value> = rows
-                    .iter()
-                    .map(|row| row[parent_idx].clone())
-                    .filter(|v| !v.is_null())
-                    .collect();
-                if deleted_values.is_empty() {
-                    continue;
-                }
-                for child_row in self.scan_schema_rows(&child)? {
-                    let child_val = &child_row[child_idx];
-                    if !child_val.is_null() && deleted_values.contains(child_val) {
-                        return Err(SchemaError::ForeignKeyViolation {
-                            table: child.name.clone(),
-                            constraint: fk.name.clone(),
-                        });
+        let mut processed: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+        while let Some((deleted_table, deleted_row)) = queue.pop() {
+            let deleted_schema = schemas_by_name.get(deleted_table.as_str()).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "table \"{deleted_table}\" missing during cascade planning"
+                ))
+            })?;
+            let deleted_pk = encode_key_value(&deleted_row[deleted_schema.pk_idx]);
+            if !processed.insert((deleted_table.clone(), deleted_pk)) {
+                continue;
+            }
+            for child in &schemas {
+                for fk in &child.foreign_keys {
+                    if fk.ref_table != deleted_table {
+                        continue;
+                    }
+                    let Some(parent_idx) = deleted_schema.column_index(&fk.ref_column) else {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "foreign key \"{}\" references missing column",
+                            fk.name
+                        )));
+                    };
+                    let parent_val = &deleted_row[parent_idx];
+                    if parent_val.is_null() {
+                        continue;
+                    }
+                    let Some(child_idx) = child.column_index(&fk.column) else {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "foreign key \"{}\" references missing child column",
+                            fk.name
+                        )));
+                    };
+                    for child_row in self.scan_schema_rows(child)? {
+                        let child_val = &child_row[child_idx];
+                        if child_val.is_null()
+                            || cmp_value(child_val, parent_val) != std::cmp::Ordering::Equal
+                        {
+                            continue;
+                        }
+                        let child_pk = encode_key_value(&child_row[child.pk_idx]);
+                        if deletes
+                            .get(&child.name)
+                            .is_some_and(|map| map.contains_key(&child_pk))
+                        {
+                            continue;
+                        }
+                        match fk.on_delete {
+                            FkAction::Restrict => {
+                                return Err(SchemaError::ForeignKeyViolation {
+                                    table: child.name.clone(),
+                                    constraint: fk.name.clone(),
+                                });
+                            }
+                            FkAction::Cascade => {
+                                deletes
+                                    .entry(child.name.clone())
+                                    .or_default()
+                                    .insert(child_pk, child_row.clone());
+                                queue.push((child.name.clone(), child_row.clone()));
+                            }
+                            FkAction::SetNull => {
+                                let mut updated = set_nulls
+                                    .get(&child.name)
+                                    .and_then(|map| map.get(&child_pk))
+                                    .cloned()
+                                    .unwrap_or_else(|| child_row.clone());
+                                updated[child_idx] = Value::Null;
+                                set_nulls
+                                    .entry(child.name.clone())
+                                    .or_default()
+                                    .insert(child_pk, updated);
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(())
+        Ok((deletes, set_nulls))
     }
 
     fn enforce_update_foreign_keys(
@@ -1532,10 +1597,46 @@ impl<E: Environment> TableEngine<E> {
         if rows.is_empty() {
             return Ok(0);
         }
-        let schema = self.get_table(table)?;
-        self.enforce_delete_foreign_keys(table, rows)?;
-        let mut batch = WriteBatch::new();
+        let _ = self.get_table(table)?;
+        let (deletes, set_nulls) = self.plan_delete_actions(table, rows)?;
+        for (child_table, updates) in set_nulls {
+            let child_schema = self.get_table(&child_table)?;
+            let mut pending = Vec::new();
+            for (pk, new_row) in updates {
+                if deletes
+                    .get(&child_table)
+                    .is_some_and(|map| map.contains_key(&pk))
+                {
+                    continue;
+                }
+                if let Some(old_row) =
+                    self.get_by_pk(&child_table, &new_row[child_schema.pk_idx])?
+                {
+                    pending.push((old_row, new_row));
+                }
+            }
+            if !pending.is_empty() {
+                self.update_rows_by_pk(&child_table, pending)?;
+            }
+        }
+        let requested_count = rows.len();
+        for (del_table, map) in deletes {
+            let del_rows: Vec<Vec<Value>> = map.into_values().collect();
+            self.delete_rows_unchecked(&del_table, &del_rows)?;
+        }
+        Ok(requested_count)
+    }
 
+    fn delete_rows_unchecked(
+        &mut self,
+        table: &str,
+        rows: &[Vec<Value>],
+    ) -> Result<usize, SchemaError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let schema = self.get_table(table)?;
+        let mut batch = WriteBatch::new();
         for row in rows {
             let encoded_pk = encode_key_value(&row[schema.pk_idx]);
             batch.delete(row_key(schema.id, &encoded_pk));
@@ -1556,7 +1657,6 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
         }
-
         let current = self.table_row_count(&schema.name)?;
         let updated = current.saturating_sub(rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());

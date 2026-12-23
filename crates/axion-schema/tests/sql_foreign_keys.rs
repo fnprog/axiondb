@@ -115,7 +115,8 @@ fn foreign_key_definition_errors_and_reopen_persistence() {
         "CREATE TABLE c3 (id INT PRIMARY KEY, code TEXT REFERENCES p(code));",
         "CREATE TABLE c4 (id INT PRIMARY KEY, code INT REFERENCES p(code));",
         "CREATE TABLE c5 (id INT PRIMARY KEY, pid INT REFERENCES c5(id));",
-        "CREATE TABLE c6 (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE);",
+        "CREATE TABLE c6 (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p(id) ON DELETE SET NULL);",
+        "CREATE TABLE c7 (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE BANANA);",
     ] {
         let err = engine.execute_sql(sql).unwrap_err();
         assert!(
@@ -149,4 +150,76 @@ fn foreign_key_definition_errors_and_reopen_persistence() {
         .execute_sql("SELECT COUNT(*) FROM child;")
         .unwrap();
     assert_eq!(rows(&ok[0]), &vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn on_delete_cascade_and_set_null_apply_recursively() {
+    let mut env = SimEnv::new(2214, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_fk_actions").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE parent (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO parent VALUES (1, 'one'), (2, 'two');
+             CREATE TABLE child_cascade (
+                id INT PRIMARY KEY,
+                pid INT REFERENCES parent(id) ON DELETE CASCADE
+             );
+             INSERT INTO child_cascade VALUES (10, 1), (11, 2);
+             CREATE TABLE grandchild (
+                id INT PRIMARY KEY,
+                cid INT REFERENCES child_cascade(id) ON DELETE CASCADE
+             );
+             INSERT INTO grandchild VALUES (20, 10), (21, 11);
+             CREATE TABLE child_set_null (
+                id INT PRIMARY KEY,
+                pid INT REFERENCES parent(id) ON DELETE SET NULL
+             );
+             INSERT INTO child_set_null VALUES (30, 1), (31, 2);",
+        )
+        .unwrap();
+
+    engine.execute_sql("DELETE FROM parent WHERE id = 1;").unwrap();
+    let parents = engine.execute_sql("SELECT id FROM parent ORDER BY id;").unwrap();
+    assert_eq!(rows(&parents[0]), &vec![vec![Value::Int(2)]]);
+    let cascaded = engine
+        .execute_sql("SELECT id FROM child_cascade ORDER BY id;")
+        .unwrap();
+    assert_eq!(rows(&cascaded[0]), &vec![vec![Value::Int(11)]]);
+    let grandchildren = engine
+        .execute_sql("SELECT id FROM grandchild ORDER BY id;")
+        .unwrap();
+    assert_eq!(rows(&grandchildren[0]), &vec![vec![Value::Int(21)]]);
+    let set_null = engine
+        .execute_sql("SELECT id, pid FROM child_set_null ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&set_null[0]),
+        &vec![
+            vec![Value::Int(30), Value::Null],
+            vec![Value::Int(31), Value::Int(2)],
+        ]
+    );
+
+    // Schema definitions survive reopen and cascades still work.
+    drop(engine);
+    let mut reopened = TableEngine::open(&mut env, "sql_fk_actions").unwrap();
+    reopened.execute_sql("DELETE FROM parent WHERE id = 2;").unwrap();
+    let all = reopened
+        .execute_sql("SELECT COUNT(*) FROM child_cascade;")
+        .unwrap();
+    assert_eq!(rows(&all[0]), &vec![vec![Value::Int(0)]]);
+    let all_gc = reopened
+        .execute_sql("SELECT COUNT(*) FROM grandchild;")
+        .unwrap();
+    assert_eq!(rows(&all_gc[0]), &vec![vec![Value::Int(0)]]);
+    let set_null = reopened
+        .execute_sql("SELECT id, pid FROM child_set_null ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&set_null[0]),
+        &vec![
+            vec![Value::Int(30), Value::Null],
+            vec![Value::Int(31), Value::Null],
+        ]
+    );
 }
