@@ -1,7 +1,7 @@
 //! SQL tokenizer, recursive-descent parser, index-aware planner, and executor.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::Environment;
 
@@ -429,8 +429,10 @@ enum Stmt {
         predicates: Vec<Predicate>,
         group_by: Vec<String>,
         having: Vec<HavingPred>,
+        distinct: bool,
         order_by: Vec<(String, bool)>, // (col, asc)
         limit: Option<usize>,
+        offset: Option<usize>,
     },
     Update {
         table: String,
@@ -946,6 +948,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let distinct = self.eat_ident("distinct");
         let projection = if self.eat(&Token::Star) {
             Projection::All
         } else {
@@ -1067,18 +1070,41 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let limit = if self.eat_ident("limit") {
-            match self.next() {
-                Some(Token::Int(n)) if *n >= 0 => Some(*n as usize),
-                other => {
-                    return Err(SchemaError::ParseError(format!(
-                        "expected non-negative LIMIT integer, got {other:?}"
-                    )))
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if self.eat_ident("limit") {
+                if limit.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "duplicate LIMIT clause".to_string(),
+                    ));
                 }
+                limit = match self.next() {
+                    Some(Token::Int(n)) if *n >= 0 => Some(*n as usize),
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "expected non-negative LIMIT integer, got {other:?}"
+                        )))
+                    }
+                };
+            } else if self.eat_ident("offset") {
+                if offset.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "duplicate OFFSET clause".to_string(),
+                    ));
+                }
+                offset = match self.next() {
+                    Some(Token::Int(n)) if *n >= 0 => Some(*n as usize),
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "expected non-negative OFFSET integer, got {other:?}"
+                        )))
+                    }
+                };
+            } else {
+                break;
             }
-        } else {
-            None
-        };
+        }
 
         Ok(Stmt::Select {
             projection,
@@ -1088,8 +1114,10 @@ impl<'a> Parser<'a> {
             predicates,
             group_by,
             having,
+            distinct,
             order_by,
             limit,
+            offset,
         })
     }
 
@@ -1528,6 +1556,31 @@ pub(crate) fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> b
         pi += 1;
     }
     pi == tokens.len()
+}
+
+fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
+    rows.into_iter()
+        .filter(|row| seen.insert(row.clone()))
+        .collect()
+}
+
+fn apply_offset_limit(
+    mut rows: Vec<Vec<Value>>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Vec<Vec<Value>> {
+    if let Some(off) = offset {
+        if off >= rows.len() {
+            rows.clear();
+        } else if off > 0 {
+            rows.drain(..off);
+        }
+    }
+    if let Some(lim) = limit {
+        rows.truncate(lim);
+    }
+    rows
 }
 
 fn op_matches(op: &CmpOp, ord: Ordering) -> bool {
@@ -2126,8 +2179,10 @@ impl<E: Environment> TableEngine<E> {
                 predicates,
                 group_by,
                 having,
+                distinct,
                 order_by,
                 limit,
+                offset,
             } => {
                 let result = self.exec_select_joined(
                     projection.clone(),
@@ -2137,8 +2192,10 @@ impl<E: Environment> TableEngine<E> {
                     predicates,
                     group_by.as_slice(),
                     having.as_slice(),
+                    *distinct,
                     order_by.as_slice(),
                     *limit,
+                    *offset,
                     ctes,
                     filters,
                     outer,
@@ -2338,8 +2395,10 @@ impl<E: Environment> TableEngine<E> {
         predicates: &[Predicate],
         group_by: &[String],
         having: &[HavingPred],
+        distinct: bool,
         order_by: &[(String, bool)],
         limit: Option<usize>,
+        offset: Option<usize>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
         outer: Option<(&[JoinedColumn], &[Value])>,
@@ -2434,8 +2493,10 @@ impl<E: Environment> TableEngine<E> {
                 &matched,
                 group_by,
                 having,
+                distinct,
                 order_by,
                 limit,
+                offset,
                 !joins.is_empty(),
             );
         }
@@ -2472,9 +2533,6 @@ impl<E: Environment> TableEngine<E> {
                     }
                     Ordering::Equal
                 });
-            }
-            if let Some(lim) = limit {
-                order_indices.truncate(lim);
             }
             let mut out_columns = Vec::with_capacity(items.len());
             for item in &items {
@@ -2525,6 +2583,10 @@ impl<E: Environment> TableEngine<E> {
                 }
                 projected_rows.push(out_row);
             }
+            if distinct {
+                projected_rows = dedup_rows(projected_rows);
+            }
+            let projected_rows = apply_offset_limit(projected_rows, offset, limit);
             return Ok(QueryResult::Rows {
                 columns: out_columns,
                 rows: projected_rows,
@@ -2534,10 +2596,6 @@ impl<E: Environment> TableEngine<E> {
                     ScanPlan::JoinScan
                 },
             });
-        }
-
-        if let Some(lim) = limit {
-            matched.truncate(lim);
         }
 
         let (proj_indices, out_columns): (Vec<usize>, Vec<(String, ColumnType)>) =
@@ -2561,10 +2619,14 @@ impl<E: Environment> TableEngine<E> {
                 }
                 Projection::Items(_) => unreachable!("window projection handled above"),
             };
-        let projected_rows = matched
+        let mut projected_rows: Vec<Vec<Value>> = matched
             .into_iter()
             .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
             .collect();
+        if distinct {
+            projected_rows = dedup_rows(projected_rows);
+        }
+        let projected_rows = apply_offset_limit(projected_rows, offset, limit);
         Ok(QueryResult::Rows {
             columns: out_columns,
             rows: projected_rows,
@@ -2754,8 +2816,10 @@ impl<E: Environment> TableEngine<E> {
         matched: &[Vec<Value>],
         group_by: &[String],
         having: &[HavingPred],
+        distinct: bool,
         order_by: &[(String, bool)],
         limit: Option<usize>,
+        offset: Option<usize>,
         joined: bool,
     ) -> Result<QueryResult, SchemaError> {
         let items = match projection {
@@ -2863,6 +2927,9 @@ impl<E: Environment> TableEngine<E> {
             out_rows.push(out_row);
         }
 
+        if distinct {
+            out_rows = dedup_rows(out_rows);
+        }
         if !order_by.is_empty() {
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (order_col, asc) in order_by {
@@ -2890,9 +2957,7 @@ impl<E: Environment> TableEngine<E> {
                 Ordering::Equal
             });
         }
-        if let Some(lim) = limit {
-            out_rows.truncate(lim);
-        }
+        let out_rows = apply_offset_limit(out_rows, offset, limit);
 
         Ok(QueryResult::Rows {
             columns: out_columns,
@@ -2986,8 +3051,10 @@ impl<E: Environment> TableEngine<E> {
                 predicates,
                 group_by,
                 having,
+                distinct,
                 order_by,
                 limit,
+                offset,
             } => {
                 let has_subquery = predicates
                     .iter()
@@ -3009,8 +3076,10 @@ impl<E: Environment> TableEngine<E> {
                         &predicates,
                         group_by.as_slice(),
                         having.as_slice(),
+                        distinct,
                         order_by.as_slice(),
                         limit,
+                        offset,
                         &ctes,
                         filters,
                         None,
@@ -3046,10 +3115,6 @@ impl<E: Environment> TableEngine<E> {
                     });
                 }
 
-                if let Some(lim) = limit {
-                    matched.truncate(lim);
-                }
-
                 let (proj_indices, columns): (Vec<usize>, Vec<(String, ColumnType)>) =
                     match projection {
                         Projection::All => (
@@ -3078,10 +3143,14 @@ impl<E: Environment> TableEngine<E> {
                         }
                     };
 
-                let projected_rows = matched
+                let mut projected_rows: Vec<Vec<Value>> = matched
                     .into_iter()
                     .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
                     .collect();
+                if distinct {
+                    projected_rows = dedup_rows(projected_rows);
+                }
+                let projected_rows = apply_offset_limit(projected_rows, offset, limit);
 
                 Ok(QueryResult::Rows {
                     columns,
@@ -3167,8 +3236,10 @@ impl<E: Environment> TableEngine<E> {
                         predicates,
                         group_by,
                         having,
+                        distinct,
                         order_by,
                         limit,
+                        offset,
                     } => self.exec_select_joined(
                         projection,
                         &table,
@@ -3177,8 +3248,10 @@ impl<E: Environment> TableEngine<E> {
                         &predicates,
                         group_by.as_slice(),
                         having.as_slice(),
+                        distinct,
                         order_by.as_slice(),
                         limit,
+                        offset,
                         &cte_map,
                         filters,
                         None,
