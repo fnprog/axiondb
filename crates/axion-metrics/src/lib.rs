@@ -7,7 +7,11 @@ use std::sync::Mutex;
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
 
 pub mod http;
+pub mod quota;
 pub use http::{spawn_metrics_http_server, MetricsHttpServer};
+pub use quota::{
+    QuotaExceeded, QuotaLimits, QuotaRegistry, QuotaResource, QuotaSnapshot, QuotaUsage,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetricKind {

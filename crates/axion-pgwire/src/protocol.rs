@@ -5,15 +5,15 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use axion_hal::{Environment, IoError};
-use axion_metrics::Metrics;
+use axion_metrics::{Metrics, QuotaUsage};
 use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
 
 use crate::audit::AuditLog;
 use crate::auth::{
-    check_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
-    scram_server_start, scram_verify_server_final, PgAuthConfig, PgRole, PgServerConfig,
-    SCRAM_SHA_256,
+    check_session_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
+    scram_server_start, scram_verify_server_final, ApiKeyError, PgAuthConfig, PgRole, PgSession,
+    PgServerConfig, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
 };
 
 const SSL_REQUEST_CODE: i32 = 80_877_103;
@@ -309,7 +309,7 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     config: &PgServerConfig,
 ) -> io::Result<()> {
     let audit = AuditLog::new();
-    serve_stream_config_with(stream, config, &audit, |sql, filters| {
+    serve_stream_config_with(stream, config, &audit, None, |sql, filters| {
         let mut guard = engine.lock().map_err(|_| {
             SchemaError::Io(IoError::Other("TableEngine mutex poisoned".to_string()))
         })?;
@@ -322,8 +322,9 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
     committer: &GroupCommitter,
     config: &PgServerConfig,
     audit: &AuditLog,
+    metrics: &Arc<Metrics>,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, audit, |sql, filters| {
+    serve_stream_config_with(stream, config, audit, Some(metrics), |sql, filters| {
         committer.execute(sql, filters)
     })
 }
@@ -491,6 +492,7 @@ fn serve_stream_config_with<S, F>(
     mut stream: S,
     config: &PgServerConfig,
     audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
     execute_sql: F,
 ) -> io::Result<()>
 where
@@ -507,7 +509,7 @@ where
                     let connector = rustls::ServerConnection::new(Arc::clone(tls))
                         .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))?;
                     let tls_stream = rustls::StreamOwned::new(connector, stream);
-                    return serve_after_startup(tls_stream, config, audit, execute_sql, None, true);
+                    return serve_after_startup(tls_stream, config, audit, metrics, execute_sql, None, true);
                 }
                 stream.write_all(b"N")?;
                 stream.flush()?;
@@ -523,7 +525,7 @@ where
                     stream.flush()?;
                     return Ok(());
                 }
-                return serve_after_startup(stream, config, audit, execute_sql, Some(params), false);
+                return serve_after_startup(stream, config, audit, metrics, execute_sql, Some(params), false);
             }
         }
     }
@@ -886,10 +888,198 @@ fn is_row_returning_sql(sql: &str) -> bool {
     matches!(upper.as_str(), "SELECT" | "SHOW")
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn result_row_and_byte_counts(results: &[QueryResult]) -> (u64, u64) {
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    for result in results {
+        match result {
+            QueryResult::Rows { columns, rows, .. } => {
+                for (name, _) in columns {
+                    total_bytes = total_bytes.saturating_add(name.len() as u64);
+                }
+                total_rows = total_rows.saturating_add(rows.len() as u64);
+                for row in rows {
+                    for value in row {
+                        if let Some(text) = value.format_pg_text() {
+                            total_bytes = total_bytes.saturating_add(text.len() as u64);
+                        }
+                    }
+                }
+            }
+            QueryResult::Command { tag } => {
+                total_bytes = total_bytes.saturating_add(tag.len() as u64);
+            }
+        }
+    }
+    (total_rows, total_bytes)
+}
+
+fn charge_quota(
+    config: &PgServerConfig,
+    session: &PgSession,
+    delta: QuotaUsage,
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+    sql: &str,
+) -> Result<(), axion_metrics::QuotaExceeded> {
+    let subject = session.quota_subject();
+    match config.quotas.consume(
+        &subject,
+        session.tenant.as_deref(),
+        session.role.as_str(),
+        delta,
+    ) {
+        Ok(()) => Ok(()),
+        Err(exceeded) => {
+            if let Some(metrics) = metrics {
+                metrics.inc(
+                    "pgwire_quota_rejections_total",
+                    &[
+                        ("subject", subject.as_str()),
+                        ("resource", exceeded.resource.as_str()),
+                    ],
+                    1,
+                );
+            }
+            audit.record(
+                &session.user,
+                session.role,
+                sql,
+                false,
+                format!("{SQLSTATE_QUOTA_EXCEEDED}: {exceeded}"),
+            );
+            Err(exceeded)
+        }
+    }
+}
+
+fn show_introspection(
+    sql: &str,
+    session: &PgSession,
+    config: &PgServerConfig,
+) -> Option<Result<(Vec<String>, Vec<Vec<Option<String>>>), (String, String)>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut parts = trimmed.split_whitespace().map(|part| part.to_ascii_uppercase());
+    let first = parts.next()?;
+    if first != "SHOW" {
+        return None;
+    }
+    let second = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    match second.as_str() {
+        "API_KEYS" => {
+            if session.role != PgRole::Admin {
+                return Some(Err((
+                    "42501".to_string(),
+                    "permission denied: API key introspection requires admin role".to_string(),
+                )));
+            }
+            let columns = vec![
+                "id".to_string(),
+                "user".to_string(),
+                "role".to_string(),
+                "tenant".to_string(),
+                "tables".to_string(),
+                "indexes".to_string(),
+                "claims".to_string(),
+                "created_at".to_string(),
+                "expires_at".to_string(),
+                "revoked".to_string(),
+            ];
+            let rows = config
+                .api_keys
+                .list()
+                .into_iter()
+                .map(|meta| {
+                    let claims = meta
+                        .claims
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    vec![
+                        Some(meta.id),
+                        Some(meta.user),
+                        Some(meta.role.as_str().to_string()),
+                        meta.tenant,
+                        Some(meta.tables.join(",")),
+                        Some(meta.indexes.join(",")),
+                        Some(claims),
+                        Some(meta.created_at.to_string()),
+                        meta.expires_at.map(|ts| ts.to_string()),
+                        Some(meta.revoked.to_string()),
+                    ]
+                })
+                .collect();
+            Some(Ok((columns, rows)))
+        }
+        "QUOTAS" => {
+            let columns = vec![
+                "subject".to_string(),
+                "queries".to_string(),
+                "rows".to_string(),
+                "bytes".to_string(),
+                "max_queries".to_string(),
+                "max_rows".to_string(),
+                "max_bytes".to_string(),
+            ];
+            let opt = |value: Option<u64>| value.map(|v| v.to_string());
+            if session.role == PgRole::Admin {
+                let rows = config
+                    .quotas
+                    .snapshot()
+                    .into_iter()
+                    .map(|snapshot| {
+                        vec![
+                            Some(snapshot.subject),
+                            Some(snapshot.usage.queries.to_string()),
+                            Some(snapshot.usage.rows.to_string()),
+                            Some(snapshot.usage.bytes.to_string()),
+                            opt(snapshot.limits.max_queries),
+                            opt(snapshot.limits.max_rows),
+                            opt(snapshot.limits.max_bytes),
+                        ]
+                    })
+                    .collect();
+                Some(Ok((columns, rows)))
+            } else {
+                let subject = session.quota_subject();
+                let usage = config.quotas.usage(&subject);
+                let limits = config.quotas.limits_for(
+                    &subject,
+                    session.tenant.as_deref(),
+                    session.role.as_str(),
+                );
+                let rows = vec![vec![
+                    Some(subject),
+                    Some(usage.queries.to_string()),
+                    Some(usage.rows.to_string()),
+                    Some(usage.bytes.to_string()),
+                    opt(limits.max_queries),
+                    opt(limits.max_rows),
+                    opt(limits.max_bytes),
+                ]];
+                Some(Ok((columns, rows)))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn serve_after_startup<S, F>(
     mut stream: S,
     config: &PgServerConfig,
     audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
     mut execute_sql: F,
     mut first_startup: Option<Vec<u8>>,
     tls_active: bool,
@@ -926,20 +1116,86 @@ where
     let params = parse_startup_params(&params_bytes)?;
     let user = params.get("user").cloned().unwrap_or_default();
 
-    let role = if let Some(auth) = &config.auth {
+    let key_param = params
+        .get("api_key")
+        .map(|value| (value.as_str(), false))
+        .or_else(|| params.get("tenant_token").map(|value| (value.as_str(), true)));
+    let session = if let Some((token, is_tenant_token)) = key_param {
+        match config.api_keys.authenticate(token, unix_now_secs()) {
+            Ok(metadata) => {
+                if is_tenant_token && metadata.tenant.is_none() {
+                    if let Some(metrics) = metrics {
+                        metrics.inc("pgwire_auth_failures_total", &[("method", "tenant_token")], 1);
+                    }
+                    audit.record(
+                        &user,
+                        PgRole::ReadOnly,
+                        "<authenticate>",
+                        false,
+                        "28000: invalid tenant token",
+                    );
+                    reject_auth(&mut stream, "28000", "invalid tenant token")?;
+                    return Ok(());
+                }
+                if let Some(metrics) = metrics {
+                    metrics.inc("pgwire_auth_success_total", &[("method", "api_key")], 1);
+                }
+                PgSession::from_api_key(&metadata)
+            }
+            Err(err) => {
+                if let Some(metrics) = metrics {
+                    metrics.inc("pgwire_auth_failures_total", &[("method", "api_key")], 1);
+                }
+                let detail = match err {
+                    ApiKeyError::Expired => "28000: API key expired",
+                    ApiKeyError::Revoked => "28000: API key revoked",
+                    _ => "28000: invalid API key",
+                };
+                audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, detail);
+                reject_auth(&mut stream, "28000", detail)?;
+                return Ok(());
+            }
+        }
+    } else if let Some(auth) = &config.auth {
         if !authenticate_scram(&mut stream, auth, &user)? {
             return Ok(());
         }
-        auth.role_for(&user).unwrap_or(PgRole::ReadOnly)
+        PgSession {
+            user: user.clone(),
+            role: auth.role_for(&user).unwrap_or(PgRole::ReadOnly),
+            tenant: None,
+            claims: BTreeMap::new(),
+            table_scopes: Vec::new(),
+            index_scopes: Vec::new(),
+            key_id: None,
+        }
+    } else if config.auth_required() {
+        if let Some(metrics) = metrics {
+            metrics.inc("pgwire_auth_failures_total", &[("method", "missing")], 1);
+        }
+        audit.record(
+            &user,
+            PgRole::ReadOnly,
+            "<authenticate>",
+            false,
+            "28000: authentication required",
+        );
+        reject_auth(&mut stream, "28000", "authentication required")?;
+        return Ok(());
     } else {
-        send_auth_ok(&mut stream)?;
-        PgRole::Admin
+        PgSession {
+            user: user.clone(),
+            role: PgRole::Admin,
+            tenant: None,
+            claims: BTreeMap::new(),
+            table_scopes: Vec::new(),
+            index_scopes: Vec::new(),
+            key_id: None,
+        }
     };
-    let row_filters = config
-        .row_policies
-        .get(&user)
-        .cloned()
-        .unwrap_or_default();
+    if key_param.is_some() || !config.auth_required() {
+        send_auth_ok(&mut stream)?;
+    }
     send_param_status(&mut stream, "server_version", "16.0 (AxionDB)")?;
     send_param_status(&mut stream, "client_encoding", "UTF8")?;
     send_param_status(&mut stream, "standard_conforming_strings", "on")?;
@@ -973,17 +1229,97 @@ where
                     }
                 };
 
-                if let Err(message) = check_sql_permission(role, &sql) {
-                    audit.record(&user, role, &sql, false, format!("42501: {message}"));
-                    send_error_response(&mut stream, "42501", &message)?;
+                if let Some(introspection) = show_introspection(&sql, &session, config) {
+                    match introspection {
+                        Ok((columns, rows)) => {
+                            audit.record(&session.user, session.role, &sql, true, "ok");
+                            let col_defs: Vec<(String, ColumnType)> = columns
+                                .iter()
+                                .map(|name| (name.clone(), ColumnType::Text))
+                                .collect();
+                            send_row_description(&mut stream, &col_defs)?;
+                            for row in &rows {
+                                send_data_row(&mut stream, row)?;
+                            }
+                            send_command_complete(
+                                &mut stream,
+                                &format!("SELECT {}", rows.len()),
+                            )?;
+                        }
+                        Err((sqlstate, message)) => {
+                            audit.record(
+                                &session.user,
+                                session.role,
+                                &sql,
+                                false,
+                                format!("{sqlstate}: {message}"),
+                            );
+                            send_error_response(&mut stream, &sqlstate, &message)?;
+                        }
+                    }
                     send_ready_for_query(&mut stream, b'I')?;
                     stream.flush()?;
                     continue;
                 }
 
+                if let Err(message) = check_session_sql_permission(&session, &sql) {
+                    audit.record(&session.user, session.role, &sql, false, format!("42501: {message}"));
+                    send_error_response(&mut stream, "42501", &message)?;
+                    send_ready_for_query(&mut stream, b'I')?;
+                    stream.flush()?;
+                    continue;
+                }
+                if let Err(ex) = charge_quota(
+                    config,
+                    &session,
+                    QuotaUsage { queries: 1, ..Default::default() },
+                    audit,
+                    metrics,
+                    &sql,
+                ) {
+                    send_error_response(&mut stream, SQLSTATE_QUOTA_EXCEEDED, &ex.to_string())?;
+                    send_ready_for_query(&mut stream, b'I')?;
+                    stream.flush()?;
+                    continue;
+                }
+                let row_filters = match config.resolve_row_filters(&session, &sql) {
+                    Ok(filters) => filters,
+                    Err(message) => {
+                        audit.record(
+                            &session.user,
+                            session.role,
+                            &sql,
+                            false,
+                            format!("42501: {message}"),
+                        );
+                        send_error_response(&mut stream, "42501", &message)?;
+                        send_ready_for_query(&mut stream, b'I')?;
+                        stream.flush()?;
+                        continue;
+                    }
+                };
+
                 match execute_sql(&sql, &row_filters) {
                     Ok(results) => {
-                        audit.record(&user, role, &sql, true, "ok");
+                        let (rows, bytes) = result_row_and_byte_counts(&results);
+                        if let Err(ex) = charge_quota(
+                            config,
+                            &session,
+                            QuotaUsage { rows, bytes, ..Default::default() },
+                            audit,
+                            metrics,
+                            &sql,
+                        ) {
+                            send_error_response(
+                                &mut stream,
+                                SQLSTATE_QUOTA_EXCEEDED,
+                                &ex.to_string(),
+                            )?;
+                            send_ready_for_query(&mut stream, b'I')?;
+                            stream.flush()?;
+                            continue;
+                        }
+                        audit.record(&session.user, session.role, &sql, true, "ok");
                         if results.is_empty() {
                             send_empty_query(&mut stream)?;
                         } else {
@@ -1013,8 +1349,8 @@ where
                     }
                     Err(err) => {
                         audit.record(
-                            &user,
-                            role,
+                            &session.user,
+                            session.role,
                             &sql,
                             false,
                             format!("{}: {err}", err.sqlstate()),
@@ -1197,18 +1533,43 @@ where
                         send_parameter_description(&mut stream, &stmt.param_oids)?;
                         if is_row_returning_sql(&stmt.sql) {
                             let dummy = vec!["NULL".to_string(); stmt.param_oids.len()];
-                            match substitute_parameters(&stmt.sql, &dummy)
-                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
-                            {
-                                Ok(results) => {
-                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
-                                        send_row_description(&mut stream, columns)?;
-                                    } else {
-                                        send_no_data(&mut stream)?;
+                            match substitute_parameters(&stmt.sql, &dummy) {
+                                Ok(sql) => {
+                                    if let Err(message) =
+                                        check_session_sql_permission(&session, &sql)
+                                    {
+                                        send_error_response(&mut stream, "42501", &message)?;
+                                        in_extended_error = true;
+                                        continue;
+                                    }
+                                    let filters = match config.resolve_row_filters(&session, &sql) {
+                                        Ok(filters) => filters,
+                                        Err(message) => {
+                                            send_error_response(&mut stream, "42501", &message)?;
+                                            in_extended_error = true;
+                                            continue;
+                                        }
+                                    };
+                                    match execute_sql(&sql, &filters) {
+                                        Ok(results) => {
+                                            if let Some(QueryResult::Rows { columns, .. }) = results.first() {
+                                                send_row_description(&mut stream, columns)?;
+                                            } else {
+                                                send_no_data(&mut stream)?;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            send_error_response(
+                                                &mut stream,
+                                                err.sqlstate(),
+                                                &err.to_string(),
+                                            )?;
+                                            in_extended_error = true;
+                                        }
                                     }
                                 }
                                 Err(err) => {
-                                    send_error_response(&mut stream, "42601", &err)?;
+                                    send_error_response(&mut stream, "08P01", &err)?;
                                     in_extended_error = true;
                                 }
                             }
@@ -1223,18 +1584,43 @@ where
                             continue;
                         };
                         if is_row_returning_sql(&portal.sql) {
-                            match substitute_parameters(&portal.sql, &portal.literals)
-                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
-                            {
-                                Ok(results) => {
-                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
-                                        send_row_description(&mut stream, columns)?;
-                                    } else {
-                                        send_no_data(&mut stream)?;
+                            match substitute_parameters(&portal.sql, &portal.literals) {
+                                Ok(sql) => {
+                                    if let Err(message) =
+                                        check_session_sql_permission(&session, &sql)
+                                    {
+                                        send_error_response(&mut stream, "42501", &message)?;
+                                        in_extended_error = true;
+                                        continue;
+                                    }
+                                    let filters = match config.resolve_row_filters(&session, &sql) {
+                                        Ok(filters) => filters,
+                                        Err(message) => {
+                                            send_error_response(&mut stream, "42501", &message)?;
+                                            in_extended_error = true;
+                                            continue;
+                                        }
+                                    };
+                                    match execute_sql(&sql, &filters) {
+                                        Ok(results) => {
+                                            if let Some(QueryResult::Rows { columns, .. }) = results.first() {
+                                                send_row_description(&mut stream, columns)?;
+                                            } else {
+                                                send_no_data(&mut stream)?;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            send_error_response(
+                                                &mut stream,
+                                                err.sqlstate(),
+                                                &err.to_string(),
+                                            )?;
+                                            in_extended_error = true;
+                                        }
                                     }
                                 }
                                 Err(err) => {
-                                    send_error_response(&mut stream, "42601", &err)?;
+                                    send_error_response(&mut stream, "08P01", &err)?;
                                     in_extended_error = true;
                                 }
                             }
@@ -1285,10 +1671,10 @@ where
                                     continue;
                                 }
                             };
-                            if let Err(message) = check_sql_permission(role, &sql) {
+                            if let Err(message) = check_session_sql_permission(&session, &sql) {
                                 audit.record(
-                                    &user,
-                                    role,
+                                    &session.user,
+                                    session.role,
                                     &sql,
                                     false,
                                     format!("42501: {message}"),
@@ -1297,15 +1683,63 @@ where
                                 in_extended_error = true;
                                 continue;
                             }
-                            match execute_sql(&sql, &row_filters) {
+                            if let Err(ex) = charge_quota(
+                                config,
+                                &session,
+                                QuotaUsage { queries: 1, ..Default::default() },
+                                audit,
+                                metrics,
+                                &sql,
+                            ) {
+                                send_error_response(
+                                    &mut stream,
+                                    SQLSTATE_QUOTA_EXCEEDED,
+                                    &ex.to_string(),
+                                )?;
+                                in_extended_error = true;
+                                continue;
+                            }
+                            let filters = match config.resolve_row_filters(&session, &sql) {
+                                Ok(filters) => filters,
+                                Err(message) => {
+                                    audit.record(
+                                        &session.user,
+                                        session.role,
+                                        &sql,
+                                        false,
+                                        format!("42501: {message}"),
+                                    );
+                                    send_error_response(&mut stream, "42501", &message)?;
+                                    in_extended_error = true;
+                                    continue;
+                                }
+                            };
+                            match execute_sql(&sql, &filters) {
                                 Ok(results) => {
-                                    audit.record(&user, role, &sql, true, "ok");
+                                    let (rows, bytes) = result_row_and_byte_counts(&results);
+                                    if let Err(ex) = charge_quota(
+                                        config,
+                                        &session,
+                                        QuotaUsage { rows, bytes, ..Default::default() },
+                                        audit,
+                                        metrics,
+                                        &sql,
+                                    ) {
+                                        send_error_response(
+                                            &mut stream,
+                                            SQLSTATE_QUOTA_EXCEEDED,
+                                            &ex.to_string(),
+                                        )?;
+                                        in_extended_error = true;
+                                        continue;
+                                    }
+                                    audit.record(&session.user, session.role, &sql, true, "ok");
                                     portal.result = Some(results);
                                 }
                                 Err(err) => {
                                     audit.record(
-                                        &user,
-                                        role,
+                                        &session.user,
+                                        session.role,
                                         &sql,
                                         false,
                                         format!("{}: {err}", err.sqlstate()),
@@ -1445,6 +1879,7 @@ fn start_session<S: Read + Write>(
     user: &str,
     database: &str,
     password: Option<&str>,
+    extra: &[(&str, &str)],
 ) -> io::Result<PgClient<S>> {
     let mut params = Vec::new();
     params.extend_from_slice(b"user\0");
@@ -1453,6 +1888,12 @@ fn start_session<S: Read + Write>(
     params.extend_from_slice(b"database\0");
     params.extend_from_slice(database.as_bytes());
     params.push(0);
+    for (key, value) in extra {
+        params.extend_from_slice(key.as_bytes());
+        params.push(0);
+        params.extend_from_slice(value.as_bytes());
+        params.push(0);
+    }
     params.push(0);
 
     let total_len = (8 + params.len()) as i32;
@@ -1604,7 +2045,66 @@ impl<S: Read + Write> PgClient<S> {
                 ));
             }
         }
-        start_session(stream, user, database, password)
+        start_session(stream, user, database, password, &[])
+    }
+
+    /// Connects using a scoped API key presented as the `api_key` startup parameter.
+    pub fn connect_with_api_key(
+        mut stream: S,
+        user: &str,
+        database: &str,
+        api_key: &str,
+        try_ssl: bool,
+    ) -> io::Result<Self> {
+        if try_ssl {
+            let mut ssl_pkt = Vec::with_capacity(8);
+            ssl_pkt.extend_from_slice(&8i32.to_be_bytes());
+            ssl_pkt.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+            stream.write_all(&ssl_pkt)?;
+            stream.flush()?;
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply)?;
+            if reply[0] != b'N' {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    if reply[0] == b'S' {
+                        "server requires TLS; use connect_tls".to_string()
+                    } else {
+                        format!("unexpected SSL reply: {}", reply[0])
+                    },
+                ));
+            }
+        }
+        start_session(stream, user, database, None, &[("api_key", api_key)])
+    }
+
+    /// Connects using a tenant token presented as the `tenant_token` startup parameter.
+    pub fn connect_with_tenant_token(
+        mut stream: S,
+        database: &str,
+        tenant_token: &str,
+        try_ssl: bool,
+    ) -> io::Result<Self> {
+        if try_ssl {
+            let mut ssl_pkt = Vec::with_capacity(8);
+            ssl_pkt.extend_from_slice(&8i32.to_be_bytes());
+            ssl_pkt.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+            stream.write_all(&ssl_pkt)?;
+            stream.flush()?;
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply)?;
+            if reply[0] != b'N' {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    if reply[0] == b'S' {
+                        "server requires TLS; use connect_tls".to_string()
+                    } else {
+                        format!("unexpected SSL reply: {}", reply[0])
+                    },
+                ));
+            }
+        }
+        start_session(stream, "tenant", database, None, &[("tenant_token", tenant_token)])
     }
 
     /// Performs SSLRequest, wraps the stream in rustls TLS, then runs startup/SCRAM.
@@ -1634,7 +2134,7 @@ impl<S: Read + Write> PgClient<S> {
         let conn = rustls::ClientConnection::new(tls_config, server_name)
             .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))?;
         let tls_stream = rustls::StreamOwned::new(conn, stream);
-        start_session(tls_stream, user, database, password)
+        start_session(tls_stream, user, database, password, &[])
     }
 
     pub fn query(&mut self, sql: &str) -> io::Result<PgQueryOutput> {

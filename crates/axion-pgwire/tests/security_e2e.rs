@@ -28,6 +28,7 @@ fn test_pgwire_scram_auth_tcp() {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
@@ -175,6 +176,7 @@ fn test_pgwire_row_level_security_policies() {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     }
     .with_row_policy("alice", "docs", "owner", Value::Text("alice".to_string()))
     .with_row_policy("bob", "docs", "owner", Value::Text("bob".to_string()));
@@ -299,6 +301,7 @@ fn test_pgwire_audit_log_records_simple_extended_and_denials() {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
@@ -426,6 +429,7 @@ fn test_pgwire_rbac_roles_tcp() {
         tls: None,
         require_tls: false,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
@@ -517,6 +521,7 @@ fn test_pgwire_tls_and_scram_tcp() {
         tls: Some(load_tls_config(cert_pem, key_pem).unwrap()),
         require_tls: true,
         row_policies: BTreeMap::new(),
+        ..PgServerConfig::default()
     };
     let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
     let addr = server.local_addr().unwrap();
