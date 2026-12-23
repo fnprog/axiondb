@@ -480,6 +480,15 @@ enum InsertSource {
 }
 
 #[derive(Debug, Clone)]
+enum OnConflict {
+    DoNothing,
+    DoUpdate {
+        target: Option<String>,
+        assignments: Vec<(String, Value)>,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct JoinClause {
     table: String,
     alias: Option<String>,
@@ -507,6 +516,7 @@ enum Stmt {
         table: String,
         columns: Option<Vec<String>>,
         source: InsertSource,
+        on_conflict: Option<OnConflict>,
     },
     Select {
         projection: Projection,
@@ -1125,10 +1135,49 @@ impl<'a> Parser<'a> {
             ));
         };
 
+        let on_conflict = if self.eat_ident("on") {
+            self.expect_kw("conflict")?;
+            let target = if self.eat(&Token::LParen) {
+                let col = self.expect_ident()?;
+                self.expect(&Token::RParen)?;
+                Some(col)
+            } else {
+                None
+            };
+            self.expect_kw("do")?;
+            if self.eat_ident("nothing") {
+                Some(OnConflict::DoNothing)
+            } else if self.eat_ident("update") {
+                self.expect_kw("set")?;
+                let mut assignments = Vec::new();
+                loop {
+                    let col = self.expect_ident()?;
+                    self.expect(&Token::Eq)?;
+                    let val = self.parse_value()?;
+                    assignments.push((col, val));
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+                Some(OnConflict::DoUpdate {
+                    target,
+                    assignments,
+                })
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected NOTHING or UPDATE after ON CONFLICT DO".to_string(),
+                ));
+            }
+        } else {
+            None
+        };
+
         Ok(Stmt::Insert {
             table,
             columns,
             source,
+            on_conflict,
         })
     }
 
@@ -4740,6 +4789,7 @@ impl<E: Environment> TableEngine<E> {
                 table,
                 columns,
                 source,
+                on_conflict,
             } => {
                 let schema = self.get_table(&table)?;
                 let rows = match source {
@@ -4786,6 +4836,79 @@ impl<E: Environment> TableEngine<E> {
                             "new row violates row-level security policy for table \"{table}\""
                         )));
                     }
+                }
+                if let Some(conflict) = on_conflict {
+                    let schema = self.get_table(&table)?;
+                    let mut affected = 0usize;
+                    for row in mapped_rows {
+                        match self.insert_rows(&table, vec![row.clone()]) {
+                            Ok(()) => affected += 1,
+                            Err(SchemaError::PrimaryKeyViolation { .. })
+                            | Err(SchemaError::UniqueViolation { .. }) => match &conflict {
+                                OnConflict::DoNothing => {}
+                                OnConflict::DoUpdate {
+                                    target,
+                                    assignments,
+                                } => {
+                                    let target_col = target.as_deref().unwrap_or(
+                                        &schema.columns[schema.pk_idx].name,
+                                    );
+                                    let target_idx = schema
+                                        .column_index(target_col)
+                                        .ok_or_else(|| {
+                                            SchemaError::ColumnNotFound(target_col.to_string())
+                                        })?;
+                                    let existing = if target_idx == schema.pk_idx {
+                                        self.get_by_pk(&table, &row[target_idx])?
+                                    } else {
+                                        let idx = schema
+                                            .index_for_column(target_idx)
+                                            .ok_or_else(|| {
+                                                SchemaError::ParseError(format!(
+                                                    "ON CONFLICT target \"{target_col}\" is not a primary key or unique index"
+                                                ))
+                                            })?;
+                                        self.lookup_by_index(&table, idx.id, &row[target_idx])?
+                                            .into_iter()
+                                            .next()
+                                    };
+                                    let Some(mut new_row) = existing else {
+                                        return Err(SchemaError::PrimaryKeyViolation {
+                                            table: table.clone(),
+                                        });
+                                    };
+                                    for (col, val) in assignments {
+                                        let idx = schema
+                                            .column_index(col)
+                                            .ok_or_else(|| {
+                                                SchemaError::ColumnNotFound(col.clone())
+                                            })?;
+                                        new_row[idx] =
+                                            val.coerce_for_column(schema.columns[idx].col_type)?;
+                                    }
+                                    if !row_satisfies_filters(&table, &schema, &new_row, filters)? {
+                                        return Err(SchemaError::PermissionDenied(format!(
+                                            "updated row violates row-level security policy for table \"{table}\""
+                                        )));
+                                    }
+                                    let old_row = self
+                                        .get_by_pk(&table, &new_row[schema.pk_idx])?
+                                        .ok_or_else(|| SchemaError::PrimaryKeyViolation {
+                                            table: table.clone(),
+                                        })?;
+                                    self.update_rows_by_pk(
+                                        &table,
+                                        vec![(old_row, new_row)],
+                                    )?;
+                                    affected += 1;
+                                }
+                            },
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("INSERT 0 {affected}"),
+                    });
                 }
                 let count = mapped_rows.len();
                 self.insert_rows(&table, mapped_rows)?;
