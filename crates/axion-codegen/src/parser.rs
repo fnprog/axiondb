@@ -137,6 +137,8 @@ fn parse_field(line_num: usize, line: &str) -> Result<FieldDef, CodegenError> {
         "bool" => FieldType::Bool,
         "text" => FieldType::Text,
         "blob" => FieldType::Blob,
+        "date" => FieldType::Date,
+        "timestamp" => FieldType::Timestamp,
         other => {
             return Err(CodegenError::ParseError(format!(
                 "line {line_num}: unknown field type `{other}`"

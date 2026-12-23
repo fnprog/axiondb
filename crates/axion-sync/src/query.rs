@@ -605,6 +605,14 @@ fn put_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
             buf.extend_from_slice(v);
         }
+        Value::Date(v) => {
+            buf.push(6);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Timestamp(v) => {
+            buf.push(7);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 

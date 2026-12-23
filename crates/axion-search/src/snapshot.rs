@@ -42,6 +42,14 @@ fn push_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             buf.extend_from_slice(bytes);
         }
+        Value::Date(days) => {
+            buf.push(6);
+            buf.extend_from_slice(&days.to_le_bytes());
+        }
+        Value::Timestamp(micros) => {
+            buf.push(7);
+            buf.extend_from_slice(&micros.to_le_bytes());
+        }
     }
 }
 
@@ -172,6 +180,12 @@ impl<'a> Reader<'a> {
                 let len = self.read_u32()? as usize;
                 Ok(Value::Blob(self.read_exact(len)?.to_vec()))
             }
+            6 => Ok(Value::Date(i32::from_le_bytes(
+                self.read_exact(4)?.try_into().unwrap(),
+            ))),
+            7 => Ok(Value::Timestamp(i64::from_le_bytes(
+                self.read_exact(8)?.try_into().unwrap(),
+            ))),
             tag => Err(SearchError::CorruptSnapshot(format!(
                 "unknown value tag {tag}"
             ))),

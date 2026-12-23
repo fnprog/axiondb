@@ -8,8 +8,8 @@ use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
 use crate::types::{
-    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, RowFilter,
-    SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
+    cmp_value, parse_date, parse_timestamp, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction,
+    ForeignKeyDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1126,6 +1126,8 @@ impl<'a> Parser<'a> {
                 ColumnType::Text
             }
             "blob" | "bytea" => ColumnType::Blob,
+            "date" => ColumnType::Date,
+            "timestamp" => ColumnType::Timestamp,
             other => {
                 return Err(SchemaError::ParseError(format!(
                     "unsupported column type '{other}'"
@@ -1174,6 +1176,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Value, SchemaError> {
+        if let Some(Token::Ident(kw)) = self.peek().cloned() {
+            if kw == "date" || kw == "timestamp" {
+                self.pos += 1;
+                let Some(Token::Str(s)) = self.next().cloned() else {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected string literal after {kw}"
+                    )));
+                };
+                return if kw == "date" {
+                    parse_date(&s).map(Value::Date).ok_or_else(|| {
+                        SchemaError::ParseError(format!("invalid DATE literal '{s}'"))
+                    })
+                } else {
+                    parse_timestamp(&s).map(Value::Timestamp).ok_or_else(|| {
+                        SchemaError::ParseError(format!("invalid TIMESTAMP literal '{s}'"))
+                    })
+                };
+            }
+        }
         match self.next().cloned() {
             Some(Token::Int(v)) => Ok(Value::Int(v)),
             Some(Token::Float(v)) => Ok(Value::Float(v)),
@@ -1347,6 +1368,12 @@ impl<'a> Parser<'a> {
     fn parse_scalar_arg(&mut self) -> Result<ScalarArg, SchemaError> {
         match self.peek().cloned() {
             Some(Token::Ident(ref s)) if matches!(s.as_str(), "null" | "true" | "false") => {
+                Ok(ScalarArg::Literal(self.parse_value()?))
+            }
+            Some(Token::Ident(ref s))
+                if matches!(s.as_str(), "date" | "timestamp")
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_))) =>
+            {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
             Some(Token::Str(_)) | Some(Token::Int(_)) | Some(Token::Float(_)) => {
@@ -2310,7 +2337,9 @@ impl<'a> Parser<'a> {
             });
         }
         if let Some(Token::Ident(right)) = self.peek().cloned() {
-            if matches!(right.as_str(), "null" | "true" | "false") {
+            let is_temporal_literal = matches!(right.as_str(), "date" | "timestamp")
+                && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_)));
+            if matches!(right.as_str(), "null" | "true" | "false") || is_temporal_literal {
                 let val = self.parse_value()?;
                 return Ok(Predicate::Cmp { col, op, val });
             }
@@ -3146,6 +3175,8 @@ fn scalar_arg_type(
             Value::Bool(_) => Some(ColumnType::Bool),
             Value::Text(_) => Some(ColumnType::Text),
             Value::Blob(_) => Some(ColumnType::Blob),
+            Value::Date(_) => Some(ColumnType::Date),
+            Value::Timestamp(_) => Some(ColumnType::Timestamp),
         },
         BoundScalarArg::Scalar { func, args } => {
             scalar_output_type(*func, args, columns).ok()

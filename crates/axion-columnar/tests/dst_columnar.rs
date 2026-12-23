@@ -147,3 +147,48 @@ fn test_columnar_segment_bit_flip_detected() {
     let err = read_segment(&mut env, "t.axcol").unwrap_err();
     assert!(matches!(err, IoError::InvalidInput(_)), "got {err:?}");
 }
+
+#[test]
+fn test_temporal_columns_pivot_and_segment_roundtrip() {
+    let mut env = SimEnv::new(304, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "col_temporal").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE visits (
+                id INT PRIMARY KEY,
+                day DATE NOT NULL,
+                at TIMESTAMP
+             );
+             INSERT INTO visits VALUES
+                (1, DATE '2024-01-02', TIMESTAMP '2024-01-02 08:30:00'),
+                (2, DATE '2024-03-04', NULL);",
+        )
+        .unwrap();
+
+    let batch = engine.export_table_batch("visits", Some(&["day", "at"])).unwrap();
+    assert_eq!(
+        batch.schema,
+        vec![
+            ("day".to_string(), ColumnType::Date),
+            ("at".to_string(), ColumnType::Timestamp)
+        ]
+    );
+    assert_eq!(
+        batch.get_value(0, 0),
+        Value::Date(axion_schema::types::parse_date("2024-01-02").unwrap())
+    );
+    assert_eq!(batch.get_value(1, 1), Value::Null);
+
+    write_segment(&mut env, "visits.axcol", &batch).unwrap();
+    let decoded = read_segment(&mut env, "visits.axcol").unwrap();
+    assert_eq!(decoded, batch);
+
+    let filtered = filter_batch(
+        &decoded,
+        &[ColumnPredicate::Gt(
+            1,
+            Value::Timestamp(axion_schema::types::parse_timestamp("2024-01-02 08:30:00").unwrap()),
+        )],
+    );
+    assert!(filtered.is_empty());
+}

@@ -9,6 +9,8 @@ pub enum FieldType {
     Bool,
     Text,
     Blob,
+    Date,
+    Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

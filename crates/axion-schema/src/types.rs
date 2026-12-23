@@ -47,16 +47,20 @@ pub enum ColumnType {
     Bool,
     Text,
     Blob,
+    Date,
+    Timestamp,
 }
 
 impl ColumnType {
     pub fn pg_oid(self) -> i32 {
         match self {
-            ColumnType::Int => 20,   // int8
-            ColumnType::Float => 701, // float8
-            ColumnType::Bool => 16,  // bool
-            ColumnType::Text => 25,  // text
-            ColumnType::Blob => 17,  // bytea
+            ColumnType::Int => 20,       // int8
+            ColumnType::Float => 701,    // float8
+            ColumnType::Bool => 16,      // bool
+            ColumnType::Text => 25,      // text
+            ColumnType::Blob => 17,      // bytea
+            ColumnType::Date => 1082,    // date
+            ColumnType::Timestamp => 1114, // timestamp without time zone
         }
     }
 
@@ -67,6 +71,8 @@ impl ColumnType {
             ColumnType::Bool => 1,
             ColumnType::Text => -1,
             ColumnType::Blob => -1,
+            ColumnType::Date => 4,
+            ColumnType::Timestamp => 8,
         }
     }
 
@@ -77,6 +83,8 @@ impl ColumnType {
             ColumnType::Bool => 3,
             ColumnType::Text => 4,
             ColumnType::Blob => 5,
+            ColumnType::Date => 6,
+            ColumnType::Timestamp => 7,
         }
     }
 
@@ -87,11 +95,153 @@ impl ColumnType {
             3 => Ok(ColumnType::Bool),
             4 => Ok(ColumnType::Text),
             5 => Ok(ColumnType::Blob),
+            6 => Ok(ColumnType::Date),
+            7 => Ok(ColumnType::Timestamp),
             _ => Err(SchemaError::CorruptCatalog(format!(
                 "unknown ColumnType tag: {tag}"
             ))),
         }
     }
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Parses `YYYY-MM-DD` into days since 1970-01-01.
+pub fn parse_date(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes
+            .iter()
+            .enumerate()
+            .any(|(i, b)| i != 4 && i != 7 && !b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = text[0..4].parse().ok()?;
+    let month: u32 = text[5..7].parse().ok()?;
+    let day: u32 = text[8..10].parse().ok()?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+/// Formats days since 1970-01-01 as canonical `YYYY-MM-DD`.
+pub fn format_date(days: i32) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Parses `YYYY-MM-DD HH:MM:SS[.ffffff]` into microseconds since the Unix epoch.
+pub fn parse_timestamp(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.len() < 19 {
+        return None;
+    }
+    let sep = text.as_bytes()[10];
+    if sep != b' ' && sep != b'T' {
+        return None;
+    }
+    let days = parse_date(&text[..10])?;
+    let time = &text[11..];
+    let bytes = time.as_bytes();
+    if bytes.len() < 8 || bytes[2] != b':' || bytes[5] != b':' {
+        return None;
+    }
+    if [0, 1, 3, 4, 6, 7].iter().any(|&i| !bytes[i].is_ascii_digit()) {
+        return None;
+    }
+    let hour: u32 = time[0..2].parse().ok()?;
+    let minute: u32 = time[3..5].parse().ok()?;
+    let second: u32 = time[6..8].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut micros = 0i64;
+    if bytes.len() > 8 {
+        if bytes[8] != b'.' {
+            return None;
+        }
+        let frac = &time[9..];
+        if frac.is_empty()
+            || frac.len() > 6
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut value: i64 = frac.parse().ok()?;
+        for _ in frac.len()..6 {
+            value *= 10;
+        }
+        micros = value;
+    }
+    let seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    Some(i64::from(days) * MICROS_PER_DAY + seconds * 1_000_000 + micros)
+}
+
+/// Formats microseconds since the Unix epoch as canonical `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+pub fn format_timestamp(micros: i64) -> String {
+    let days = micros.div_euclid(MICROS_PER_DAY) as i32;
+    let rem = micros.rem_euclid(MICROS_PER_DAY);
+    let secs = rem / 1_000_000;
+    let frac = rem % 1_000_000;
+    let hour = secs / 3600;
+    let minute = (secs % 3600) / 60;
+    let second = secs % 60;
+    let mut out = format!(
+        "{} {hour:02}:{minute:02}:{second:02}",
+        format_date(days)
+    );
+    if frac != 0 {
+        let frac = format!("{frac:06}");
+        out.push('.');
+        out.push_str(frac.trim_end_matches('0'));
+    }
+    out
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i32 - 719_468
+}
+
+fn civil_from_days(days: i32) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i32 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +252,8 @@ pub enum Value {
     Bool(bool),
     Text(String),
     Blob(Vec<u8>),
+    Date(i32),
+    Timestamp(i64),
 }
 
 impl Value {
@@ -118,6 +270,8 @@ impl Value {
                 | (Value::Bool(_), ColumnType::Bool)
                 | (Value::Text(_), ColumnType::Text)
                 | (Value::Blob(_), ColumnType::Blob)
+                | (Value::Date(_), ColumnType::Date)
+                | (Value::Timestamp(_), ColumnType::Timestamp)
         )
     }
 
@@ -125,6 +279,20 @@ impl Value {
         match (self, col_type) {
             (Value::Null, _) => Ok(Value::Null),
             (Value::Int(i), ColumnType::Float) => Ok(Value::Float(*i as f64)),
+            (Value::Text(s), ColumnType::Date) => parse_date(s).map(Value::Date).ok_or_else(|| {
+                SchemaError::TypeMismatch {
+                    expected: ColumnType::Date,
+                    got: format!("{self:?}"),
+                }
+            }),
+            (Value::Text(s), ColumnType::Timestamp) => {
+                parse_timestamp(s).map(Value::Timestamp).ok_or_else(|| {
+                    SchemaError::TypeMismatch {
+                        expected: ColumnType::Timestamp,
+                        got: format!("{self:?}"),
+                    }
+                })
+            }
             (v, expected) if v.matches_type(expected) => Ok(v.clone()),
             (v, expected) => Err(SchemaError::TypeMismatch {
                 expected,
@@ -151,6 +319,8 @@ impl Value {
                 }
                 Some(s)
             }
+            Value::Date(days) => Some(format_date(*days)),
+            Value::Timestamp(micros) => Some(format_timestamp(*micros)),
         }
     }
 }
@@ -176,6 +346,8 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
         (Value::Float(x), Value::Int(y)) => norm_f64(*x).total_cmp(&norm_f64(*y as f64)),
         (Value::Text(x), Value::Text(y)) => x.cmp(y),
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         _ => variant_rank(a).cmp(&variant_rank(b)),
     }
 }
@@ -188,6 +360,8 @@ fn variant_rank(v: &Value) -> u8 {
         Value::Float(_) => 3,
         Value::Text(_) => 4,
         Value::Blob(_) => 5,
+        Value::Date(_) => 6,
+        Value::Timestamp(_) => 7,
     }
 }
 
