@@ -529,6 +529,56 @@ impl<E: Environment> TableEngine<E> {
         Ok(count)
     }
 
+    pub fn drop_table(&mut self, table: &str, if_exists: bool) -> Result<(), SchemaError> {
+        let schema = match self.get_table(table) {
+            Ok(schema) => schema,
+            Err(SchemaError::TableNotFound(_)) if if_exists => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let rows = self.scan_table(table)?;
+        let mut batch = WriteBatch::new();
+        for row in &rows {
+            let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+            batch.delete(row_key(schema.id, &encoded_pk));
+            for idx in &schema.indexes {
+                let col_val = &row[idx.column_idx];
+                let enc_col = encode_key_value(col_val);
+                if idx.unique {
+                    if !col_val.is_null() {
+                        batch.delete(unique_index_key(schema.id, idx.id, &enc_col));
+                    }
+                } else {
+                    batch.delete(non_unique_index_key(
+                        schema.id,
+                        idx.id,
+                        &enc_col,
+                        &encoded_pk,
+                    ));
+                }
+            }
+        }
+        batch.delete(table_stats_key(schema.id));
+        batch.delete(catalog_table_key(table));
+        let remaining: Vec<TableSchema> = self
+            .all_schemas()?
+            .into_iter()
+            .filter(|s| s.name != table)
+            .collect();
+        let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
+        let schema_version = previous.checked_add(1).ok_or_else(|| {
+            SchemaError::CorruptCatalog("schema version overflow".to_string())
+        })?;
+        let meta = CatalogInfo {
+            format_version: CATALOG_FORMAT_VERSION,
+            schema_version,
+            fingerprint: schema_fingerprint(&remaining),
+        };
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
     pub fn create_index(
         &mut self,
         table: &str,

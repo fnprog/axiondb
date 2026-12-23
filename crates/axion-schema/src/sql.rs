@@ -475,6 +475,10 @@ enum Stmt {
         name: String,
         if_exists: bool,
     },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
     SelectLiteral {
         name: String,
         col_type: ColumnType,
@@ -1417,7 +1421,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
-        self.expect_kw("view")?;
+        let is_view = self.eat_ident("view");
+        if !is_view && !self.eat_ident("table") {
+            return Err(SchemaError::ParseError(
+                "expected TABLE or VIEW after DROP".to_string(),
+            ));
+        }
         let if_exists = if self.eat_ident("if") {
             self.expect_kw("exists")?;
             true
@@ -1425,7 +1434,11 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
-        Ok(Stmt::DropView { name, if_exists })
+        if is_view {
+            Ok(Stmt::DropView { name, if_exists })
+        } else {
+            Ok(Stmt::DropTable { name, if_exists })
+        }
     }
 
     fn parse_subquery(&mut self) -> Result<Box<Stmt>, SchemaError> {
@@ -3791,6 +3804,12 @@ impl<E: Environment> TableEngine<E> {
                 self.drop_view(&name, if_exists)?;
                 Ok(QueryResult::Command {
                     tag: "DROP VIEW".to_string(),
+                })
+            }
+            Stmt::DropTable { name, if_exists } => {
+                self.drop_table(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP TABLE".to_string(),
                 })
             }
             Stmt::ShowTables => {

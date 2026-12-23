@@ -149,7 +149,7 @@ fn test_todo_security_audit() {
 
     // Malicious SQL statements rejected cleanly
     let bad_sqls = [
-        "DROP TABLE todo_user;",
+        "DROP TABLE nonexistent;",
         "SELECT * FROM nonexistent;",
         "INSERT INTO todo_user VALUES ('not-an-int', 'x@y.z', 'Bad');",
         "INSERT INTO todo_user VALUES (10, NULL, 'NullEmail');",

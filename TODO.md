@@ -122,6 +122,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] Persisted SQL views (`CREATE [OR REPLACE] VIEW`, `IF NOT EXISTS`, `DROP VIEW [IF EXISTS]`, nested views, joins/CTEs/set-operation bodies, cycle protection, WAL reopen persistence)
 - [x] SQL `INSERT ... SELECT`/`WITH` sources, `ALTER TABLE ... ADD [COLUMN]` nullable schema evolution, and `TRUNCATE [TABLE]`
 - [x] SQL alias-based `ORDER BY` for projection/window/grouped outputs and deterministic hash-index join execution
+- [x] `DROP TABLE [IF EXISTS]` with row/index/stats/catalog cleanup, schema version bump, and recreate support
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
