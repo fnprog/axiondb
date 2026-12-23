@@ -8,8 +8,8 @@ use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
 use crate::types::{
-    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, RowFilter, SchemaError, TableSchema,
-    Value,
+    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, RowFilter,
+    SchemaError, TableSchema, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +423,7 @@ enum Stmt {
         name: String,
         columns: Vec<ColumnDef>,
         checks: Vec<CheckDef>,
+        foreign_keys: Vec<ForeignKeyDef>,
         if_not_exists: bool,
     },
     CreateIndex {
@@ -716,13 +717,29 @@ impl<'a> Parser<'a> {
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
             let mut checks = Vec::new();
+            let mut foreign_keys = Vec::new();
             loop {
                 if self.eat_ident("check") {
                     checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                } else if self.eat_ident("foreign") {
+                    self.expect_kw("key")?;
+                    let column = self.parse_fk_column(&name, foreign_keys.len() + 1)?;
+                    foreign_keys.push(column);
                 } else {
                     columns.push(self.parse_column_def()?);
-                    while self.eat_ident("check") {
-                        checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                    let current_column = columns.last().unwrap().name.clone();
+                    loop {
+                        if self.eat_ident("check") {
+                            checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                        } else if self.eat_ident("references") {
+                            foreign_keys.push(self.parse_references(
+                                &name,
+                                &current_column,
+                                foreign_keys.len() + 1,
+                            )?);
+                        } else {
+                            break;
+                        }
                     }
                 }
                 if self.eat(&Token::Comma) {
@@ -735,6 +752,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns,
                 checks,
+                foreign_keys,
                 if_not_exists,
             });
         }
@@ -770,6 +788,65 @@ impl<'a> Parser<'a> {
         } else {
             Ok(false)
         }
+    }
+
+    fn parse_fk_action(&mut self) -> Result<FkAction, SchemaError> {
+        if self.eat_ident("on") {
+            self.expect_kw("delete")?;
+            if self.eat_ident("restrict") {
+                Ok(FkAction::Restrict)
+            } else if matches!(self.peek(), Some(Token::Ident(s)) if s == "no") {
+                self.pos += 1;
+                self.expect_kw("action")?;
+                Ok(FkAction::Restrict)
+            } else if self.eat_ident("cascade") {
+                Err(SchemaError::ParseError(
+                    "ON DELETE CASCADE is not supported".to_string(),
+                ))
+            } else if self.eat_ident("set") {
+                Err(SchemaError::ParseError(
+                    "ON DELETE SET NULL is not supported".to_string(),
+                ))
+            } else {
+                Err(SchemaError::ParseError(
+                    "expected RESTRICT or NO ACTION after ON DELETE".to_string(),
+                ))
+            }
+        } else {
+            Ok(FkAction::Restrict)
+        }
+    }
+
+    fn parse_references(
+        &mut self,
+        table: &str,
+        column: &str,
+        ordinal: usize,
+    ) -> Result<ForeignKeyDef, SchemaError> {
+        let ref_table = self.expect_ident()?;
+        self.expect(&Token::LParen)?;
+        let ref_column = self.expect_ident()?;
+        self.expect(&Token::RParen)?;
+        let on_delete = self.parse_fk_action()?;
+        Ok(ForeignKeyDef {
+            name: format!("{table}_fk_{ordinal}"),
+            column: column.to_string(),
+            ref_table,
+            ref_column,
+            on_delete,
+        })
+    }
+
+    fn parse_fk_column(
+        &mut self,
+        table: &str,
+        ordinal: usize,
+    ) -> Result<ForeignKeyDef, SchemaError> {
+        self.expect(&Token::LParen)?;
+        let column = self.expect_ident()?;
+        self.expect(&Token::RParen)?;
+        self.expect_kw("references")?;
+        self.parse_references(table, &column, ordinal)
     }
 
     fn parse_check_clause(
@@ -2436,6 +2513,7 @@ impl<E: Environment> TableEngine<E> {
                 indexes: Vec::new(),
                 next_index_id: 1,
                 checks: Vec::new(),
+                foreign_keys: Vec::new(),
             };
             Ok((schema, cte.rows.clone()))
         } else if let Some(query_sql) = self.get_view_sql(name)? {
@@ -2475,6 +2553,7 @@ impl<E: Environment> TableEngine<E> {
                     indexes: Vec::new(),
                     next_index_id: 1,
                     checks: Vec::new(),
+                    foreign_keys: Vec::new(),
                 };
                 Ok((schema, rows))
             })();
@@ -3543,9 +3622,16 @@ impl<E: Environment> TableEngine<E> {
                 name,
                 columns,
                 checks,
+                foreign_keys,
                 if_not_exists,
             } => {
-                self.create_table_with_checks(&name, columns, checks, if_not_exists)?;
+                self.create_table_with_constraints(
+                    &name,
+                    columns,
+                    checks,
+                    foreign_keys,
+                    if_not_exists,
+                )?;
                 Ok(QueryResult::Command {
                     tag: "CREATE TABLE".to_string(),
                 })

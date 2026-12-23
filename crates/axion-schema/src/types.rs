@@ -257,6 +257,37 @@ pub struct CheckDef {
     pub value: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkAction {
+    Restrict,
+}
+
+impl FkAction {
+    fn tag(self) -> u8 {
+        match self {
+            FkAction::Restrict => 1,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, SchemaError> {
+        match tag {
+            1 => Ok(FkAction::Restrict),
+            other => Err(SchemaError::CorruptCatalog(format!(
+                "unknown foreign-key action tag {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyDef {
+    pub name: String,
+    pub column: String,
+    pub ref_table: String,
+    pub ref_column: String,
+    pub on_delete: FkAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     pub id: u32,
@@ -266,11 +297,13 @@ pub struct TableSchema {
     pub indexes: Vec<IndexDef>,
     pub next_index_id: u16,
     pub checks: Vec<CheckDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 2;
+const SCHEMA_VERSION: u8 = 3;
 const SCHEMA_VERSION_V1: u8 = 1;
+const SCHEMA_VERSION_V2: u8 = 2;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -317,6 +350,15 @@ impl TableSchema {
             buf.extend_from_slice(&encoded);
         }
 
+        buf.extend_from_slice(&(self.foreign_keys.len() as u32).to_le_bytes());
+        for fk in &self.foreign_keys {
+            write_str(&mut buf, &fk.name);
+            write_str(&mut buf, &fk.column);
+            write_str(&mut buf, &fk.ref_table);
+            write_str(&mut buf, &fk.ref_column);
+            buf.push(fk.on_delete.tag());
+        }
+
         buf
     }
 
@@ -324,7 +366,11 @@ impl TableSchema {
         let mut r = BytesReader { bytes, pos: 0 };
         let magic = r.read_u32()?;
         let version = r.read_u8()?;
-        if magic != SCHEMA_MAGIC || (version != SCHEMA_VERSION && version != SCHEMA_VERSION_V1) {
+        if magic != SCHEMA_MAGIC
+            || (version != SCHEMA_VERSION
+                && version != SCHEMA_VERSION_V2
+                && version != SCHEMA_VERSION_V1)
+        {
             return Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             ));
@@ -367,7 +413,7 @@ impl TableSchema {
         }
 
         let mut checks = Vec::new();
-        if version >= SCHEMA_VERSION {
+        if version >= SCHEMA_VERSION_V2 {
             let check_count = r.read_u32()? as usize;
             for _ in 0..check_count.min(256) {
                 let check_name = r.read_str()?;
@@ -395,6 +441,25 @@ impl TableSchema {
             }
         }
 
+        let mut foreign_keys = Vec::new();
+        if version >= SCHEMA_VERSION {
+            let fk_count = r.read_u32()? as usize;
+            if fk_count > 256 {
+                return Err(SchemaError::CorruptCatalog(
+                    "too many foreign keys in schema".to_string(),
+                ));
+            }
+            for _ in 0..fk_count {
+                foreign_keys.push(ForeignKeyDef {
+                    name: r.read_str()?,
+                    column: r.read_str()?,
+                    ref_table: r.read_str()?,
+                    ref_column: r.read_str()?,
+                    on_delete: FkAction::from_tag(r.read_u8()?)?,
+                });
+            }
+        }
+
         if r.pos != bytes.len() {
             return Err(SchemaError::CorruptCatalog(
                 "trailing bytes in TableSchema".to_string(),
@@ -409,6 +474,7 @@ impl TableSchema {
             indexes,
             next_index_id,
             checks,
+            foreign_keys,
         })
     }
 }
@@ -475,6 +541,7 @@ pub enum SchemaError {
     PrimaryKeyViolation { table: String },
     UniqueViolation { table: String, index: String },
     CheckViolation { table: String, constraint: String },
+    ForeignKeyViolation { table: String, constraint: String },
     PermissionDenied(String),
     ParseError(String),
     CorruptCatalog(String),
@@ -496,6 +563,7 @@ impl SchemaError {
                 "23505"
             }
             SchemaError::CheckViolation { .. } => "23514",
+            SchemaError::ForeignKeyViolation { .. } => "23503",
             SchemaError::PermissionDenied(_) => "42501",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
@@ -534,6 +602,12 @@ impl fmt::Display for SchemaError {
                 write!(
                     f,
                     "new row for relation \"{table}\" violates check constraint \"{constraint}\""
+                )
+            }
+            SchemaError::ForeignKeyViolation { table, constraint } => {
+                write!(
+                    f,
+                    "insert or update on table \"{table}\" violates foreign key constraint \"{constraint}\""
                 )
             }
             SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),

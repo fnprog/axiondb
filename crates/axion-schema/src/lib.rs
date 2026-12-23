@@ -8,8 +8,8 @@ pub mod types;
 pub use catalog::{CatalogInfo, TableEngine};
 pub use sql::{QueryResult, ScanPlan};
 pub use types::{
-    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, IndexDef, RowFilter, SchemaError,
-    TableSchema, Value,
+    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef,
+    RowFilter, SchemaError, TableSchema, Value,
 };
 
 

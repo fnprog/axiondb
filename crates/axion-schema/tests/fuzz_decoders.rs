@@ -45,6 +45,7 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
         indexes: Vec::new(),
         next_index_id: 1,
         checks: Vec::new(),
+        foreign_keys: Vec::new(),
     };
     let valid_schema = schema.encode();
 

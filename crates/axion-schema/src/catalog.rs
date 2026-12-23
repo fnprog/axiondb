@@ -12,7 +12,8 @@ use crate::codec::{
     row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::types::{
-    cmp_value, CheckDef, ColumnDef, IndexDef, RowFilter, SchemaError, TableSchema, Value,
+    cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, RowFilter,
+    SchemaError, TableSchema, Value,
 };
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
@@ -365,8 +366,19 @@ impl<E: Environment> TableEngine<E> {
     pub fn create_table_with_checks(
         &mut self,
         name: &str,
+        columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        self.create_table_with_constraints(name, columns, checks, Vec::new(), if_not_exists)
+    }
+
+    pub fn create_table_with_constraints(
+        &mut self,
+        name: &str,
         mut columns: Vec<ColumnDef>,
         checks: Vec<CheckDef>,
+        foreign_keys: Vec<ForeignKeyDef>,
         if_not_exists: bool,
     ) -> Result<TableSchema, SchemaError> {
         if self.store.get(&catalog_table_key(name))?.is_some() {
@@ -425,6 +437,57 @@ impl<E: Environment> TableEngine<E> {
                 ..check
             });
         }
+        let mut seen_fk_names = BTreeSet::new();
+        let mut normalized_fks = Vec::with_capacity(foreign_keys.len());
+        for fk in foreign_keys {
+            if !seen_fk_names.insert(fk.name.clone()) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate foreign key constraint name \"{}\"",
+                    fk.name
+                )));
+            }
+            if fk.ref_table == name {
+                return Err(SchemaError::ParseError(
+                    "self-referential foreign keys are not supported".to_string(),
+                ));
+            }
+            let Some(child_idx) = columns.iter().position(|c| c.name == fk.column) else {
+                return Err(SchemaError::ColumnNotFound(fk.column));
+            };
+            let parent = self.get_table(&fk.ref_table)?;
+            let Some(parent_idx) = parent.column_index(&fk.ref_column) else {
+                return Err(SchemaError::ColumnNotFound(fk.ref_column));
+            };
+            let parent_unique = parent_idx == parent.pk_idx
+                || parent
+                    .indexes
+                    .iter()
+                    .any(|idx| idx.column_idx == parent_idx && idx.unique);
+            if !parent_unique {
+                return Err(SchemaError::ParseError(format!(
+                    "foreign key reference \"{}.{}\" must be PRIMARY KEY or UNIQUE",
+                    fk.ref_table, fk.ref_column
+                )));
+            }
+            let child_type = columns[child_idx].col_type;
+            let parent_type = parent.columns[parent_idx].col_type;
+            let compatible = child_type == parent_type
+                || matches!(
+                    (child_type, parent_type),
+                    (ColumnType::Int, ColumnType::Float)
+                        | (ColumnType::Float, ColumnType::Int)
+                );
+            if !compatible {
+                return Err(SchemaError::ParseError(format!(
+                    "foreign key column type mismatch: \"{}.{}\" {child_type:?} vs \"{}.{}\" {parent_type:?}",
+                    name, fk.column, fk.ref_table, fk.ref_column
+                )));
+            }
+            normalized_fks.push(ForeignKeyDef {
+                on_delete: FkAction::Restrict,
+                ..fk
+            });
+        }
         let table_id = self.next_table_id()?;
 
         let mut indexes = Vec::new();
@@ -449,6 +512,7 @@ impl<E: Environment> TableEngine<E> {
             indexes,
             next_index_id,
             checks: normalized_checks,
+            foreign_keys: normalized_fks,
         };
 
         let meta = self.next_catalog_info(schema.clone())?;
@@ -572,6 +636,16 @@ impl<E: Environment> TableEngine<E> {
             Err(SchemaError::TableNotFound(_)) if if_exists => return Ok(()),
             Err(err) => return Err(err),
         };
+        for child in self.all_schemas()? {
+            for fk in &child.foreign_keys {
+                if fk.ref_table == table {
+                    return Err(SchemaError::ForeignKeyViolation {
+                        table: child.name.clone(),
+                        constraint: fk.name.clone(),
+                    });
+                }
+            }
+        }
         let rows = self.scan_table(table)?;
         let mut batch = WriteBatch::new();
         for row in &rows {
@@ -686,6 +760,128 @@ impl<E: Environment> TableEngine<E> {
         Ok(idx_def)
     }
 
+    fn foreign_key_parent_exists(
+        &self,
+        fk: &ForeignKeyDef,
+        value: &Value,
+    ) -> Result<bool, SchemaError> {
+        let parent = self.get_table(&fk.ref_table)?;
+        let parent_idx = parent.column_index(&fk.ref_column).ok_or_else(|| {
+            SchemaError::CorruptCatalog(format!(
+                "foreign key \"{}\" references missing parent column",
+                fk.name
+            ))
+        })?;
+        let coerced = value.coerce_for_column(parent.columns[parent_idx].col_type)?;
+        if parent_idx == parent.pk_idx {
+            Ok(self.get_by_pk(&parent.name, &coerced)?.is_some())
+        } else {
+            let idx = parent.index_for_column(parent_idx).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "foreign key \"{}\" parent column is not indexed",
+                    fk.name
+                ))
+            })?;
+            Ok(!self.lookup_by_index(&parent.name, idx.id, &coerced)?.is_empty())
+        }
+    }
+
+    fn enforce_delete_foreign_keys(
+        &self,
+        parent_table: &str,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let parent_schema = self.get_table(parent_table)?;
+        for child in self.all_schemas()? {
+            for fk in &child.foreign_keys {
+                if fk.ref_table != parent_table {
+                    continue;
+                }
+                let Some(parent_idx) = parent_schema.column_index(&fk.ref_column) else {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "foreign key \"{}\" references missing column",
+                        fk.name
+                    )));
+                };
+                let Some(child_idx) = child.column_index(&fk.column) else {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "foreign key \"{}\" references missing child column",
+                        fk.name
+                    )));
+                };
+                let deleted_values: BTreeSet<Value> = rows
+                    .iter()
+                    .map(|row| row[parent_idx].clone())
+                    .filter(|v| !v.is_null())
+                    .collect();
+                if deleted_values.is_empty() {
+                    continue;
+                }
+                for child_row in self.scan_schema_rows(&child)? {
+                    let child_val = &child_row[child_idx];
+                    if !child_val.is_null() && deleted_values.contains(child_val) {
+                        return Err(SchemaError::ForeignKeyViolation {
+                            table: child.name.clone(),
+                            constraint: fk.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_update_foreign_keys(
+        &self,
+        parent_schema: &TableSchema,
+        validated: &[(Vec<Value>, Vec<Value>)],
+    ) -> Result<(), SchemaError> {
+        for child in self.all_schemas()? {
+            for fk in &child.foreign_keys {
+                if fk.ref_table != parent_schema.name {
+                    continue;
+                }
+                let Some(parent_idx) = parent_schema.column_index(&fk.ref_column) else {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "foreign key \"{}\" references missing column",
+                        fk.name
+                    )));
+                };
+                let Some(child_idx) = child.column_index(&fk.column) else {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "foreign key \"{}\" references missing child column",
+                        fk.name
+                    )));
+                };
+                let changed_old_values: BTreeSet<Value> = validated
+                    .iter()
+                    .filter(|(old, new)| {
+                        !old[parent_idx].is_null()
+                            && cmp_value(&old[parent_idx], &new[parent_idx])
+                                != std::cmp::Ordering::Equal
+                    })
+                    .map(|(old, _)| old[parent_idx].clone())
+                    .collect();
+                if changed_old_values.is_empty() {
+                    continue;
+                }
+                for child_row in self.scan_schema_rows(&child)? {
+                    let child_val = &child_row[child_idx];
+                    if !child_val.is_null() && changed_old_values.contains(child_val) {
+                        return Err(SchemaError::ForeignKeyViolation {
+                            table: child.name.clone(),
+                            constraint: fk.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_and_coerce_row(
         &self,
         schema: &TableSchema,
@@ -726,6 +922,24 @@ impl<E: Environment> TableEngine<E> {
                 return Err(SchemaError::CheckViolation {
                     table: schema.name.clone(),
                     constraint: check.name.clone(),
+                });
+            }
+        }
+        for fk in &schema.foreign_keys {
+            let idx = schema.column_index(&fk.column).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "foreign key \"{}\" references missing column \"{}\"",
+                    fk.name, fk.column
+                ))
+            })?;
+            let cell = &coerced[idx];
+            if cell.is_null() {
+                continue;
+            }
+            if !self.foreign_key_parent_exists(fk, cell)? {
+                return Err(SchemaError::ForeignKeyViolation {
+                    table: schema.name.clone(),
+                    constraint: fk.name.clone(),
                 });
             }
         }
@@ -990,6 +1204,7 @@ impl<E: Environment> TableEngine<E> {
             validated.push((old_row, new_row));
         }
 
+        self.enforce_update_foreign_keys(&schema, &validated)?;
         let old_pks: BTreeSet<Vec<u8>> = validated
             .iter()
             .map(|(old_r, _)| encode_key_value(&old_r[schema.pk_idx]))
@@ -1097,6 +1312,7 @@ impl<E: Environment> TableEngine<E> {
             return Ok(0);
         }
         let schema = self.get_table(table)?;
+        self.enforce_delete_foreign_keys(table, rows)?;
         let mut batch = WriteBatch::new();
 
         for row in rows {
