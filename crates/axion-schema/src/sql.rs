@@ -21,6 +21,8 @@ pub enum ScanPlan {
     IndexRangeScan(String),
     FullTableScan,
     JoinScan,
+    IndexJoinScan,
+    NestedLoopJoinScan,
     Literal,
     Insert,
     InsertSelect,
@@ -3384,6 +3386,216 @@ fn scalar_args_grouped(args: &[BoundScalarArg], group_keys: &[BoundGroupKey]) ->
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AggKind {
+    CountStar,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AggSpec {
+    kind: AggKind,
+    arg_idx: Option<usize>,
+}
+
+fn resolve_agg_spec(
+    func: &WindowFunc,
+    columns: &[JoinedColumn],
+) -> Result<AggSpec, SchemaError> {
+    let kind = match func {
+        WindowFunc::CountStar => AggKind::CountStar,
+        WindowFunc::Count(_) => AggKind::Count,
+        WindowFunc::Sum(_) => AggKind::Sum,
+        WindowFunc::Min(_) => AggKind::Min,
+        WindowFunc::Max(_) => AggKind::Max,
+        WindowFunc::Avg(_) => AggKind::Avg,
+        WindowFunc::RowNumber | WindowFunc::Rank => {
+            return Err(SchemaError::ParseError(
+                "row_number/rank are not aggregate functions".to_string(),
+            ))
+        }
+    };
+    let arg_idx = match func.arg() {
+        Some(arg) => Some(resolve_joined_column(columns, arg)?),
+        None => None,
+    };
+    Ok(AggSpec { kind, arg_idx })
+}
+
+#[derive(Debug, Clone)]
+enum AggAcc {
+    CountStar(i64),
+    Count(i64),
+    Sum {
+        count: usize,
+        all_int: bool,
+        int_sum: i64,
+        float_sum: f64,
+    },
+    Min(Option<Value>),
+    Max(Option<Value>),
+    Avg {
+        count: usize,
+        sum: f64,
+    },
+}
+
+impl AggAcc {
+    fn new(spec: AggSpec) -> Self {
+        match spec.kind {
+            AggKind::CountStar => AggAcc::CountStar(0),
+            AggKind::Count => AggAcc::Count(0),
+            AggKind::Sum => AggAcc::Sum {
+                count: 0,
+                all_int: true,
+                int_sum: 0,
+                float_sum: 0.0,
+            },
+            AggKind::Min => AggAcc::Min(None),
+            AggKind::Max => AggAcc::Max(None),
+            AggKind::Avg => AggAcc::Avg {
+                count: 0,
+                sum: 0.0,
+            },
+        }
+    }
+
+    fn update(&mut self, value: Option<&Value>) {
+        match self {
+            AggAcc::CountStar(count) => *count += 1,
+            AggAcc::Count(count) => {
+                if value.is_some_and(|v| !v.is_null()) {
+                    *count += 1;
+                }
+            }
+            AggAcc::Sum {
+                count,
+                all_int,
+                int_sum,
+                float_sum,
+            } => {
+                if let Some(value) = value {
+                    if !value.is_null() {
+                        *count += 1;
+                        match value {
+                            Value::Int(x) => {
+                                *int_sum += *x;
+                                *float_sum += *x as f64;
+                            }
+                            Value::Float(x) => {
+                                *all_int = false;
+                                *float_sum += *x;
+                            }
+                            _ => *all_int = false,
+                        }
+                    }
+                }
+            }
+            AggAcc::Min(best) => {
+                if let Some(value) = value {
+                    if !value.is_null() {
+                        match best {
+                            None => *best = Some(value.clone()),
+                            Some(current) => {
+                                if cmp_value(value, current) == Ordering::Less {
+                                    *best = Some(value.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AggAcc::Max(best) => {
+                if let Some(value) = value {
+                    if !value.is_null() {
+                        match best {
+                            None => *best = Some(value.clone()),
+                            Some(current) => {
+                                if cmp_value(value, current) == Ordering::Greater {
+                                    *best = Some(value.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AggAcc::Avg { count, sum } => {
+                if let Some(value) = value {
+                    match value {
+                        Value::Int(x) => {
+                            *count += 1;
+                            *sum += *x as f64;
+                        }
+                        Value::Float(x) => {
+                            *count += 1;
+                            *sum += *x;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> Value {
+        match self {
+            AggAcc::CountStar(count) | AggAcc::Count(count) => Value::Int(*count),
+            AggAcc::Sum {
+                count,
+                all_int,
+                int_sum,
+                float_sum,
+            } => {
+                if *count == 0 {
+                    Value::Null
+                } else if *all_int {
+                    Value::Int(*int_sum)
+                } else {
+                    Value::Float(*float_sum)
+                }
+            }
+            AggAcc::Min(best) | AggAcc::Max(best) => {
+                best.clone().unwrap_or(Value::Null)
+            }
+            AggAcc::Avg { count, sum } => {
+                if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(*sum / *count as f64)
+                }
+            }
+        }
+    }
+}
+
+struct GroupData {
+    rep_idx: Option<usize>,
+    accs: Vec<AggAcc>,
+}
+
+impl GroupData {
+    fn new(rep_idx: Option<usize>, specs: &[AggSpec]) -> Self {
+        Self {
+            rep_idx,
+            accs: specs.iter().map(|spec| AggAcc::new(*spec)).collect(),
+        }
+    }
+
+    fn update(&mut self, specs: &[AggSpec], row: &[Value]) {
+        for (acc, spec) in self.accs.iter_mut().zip(specs) {
+            acc.update(spec.arg_idx.map(|idx| &row[idx]));
+        }
+    }
+
+    fn finish(&self) -> Vec<Value> {
+        self.accs.iter().map(AggAcc::finish).collect()
+    }
+}
+
 fn scalar_arg_type(
     arg: &BoundScalarArg,
     columns: &[JoinedColumn],
@@ -4641,6 +4853,17 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    fn base_table_schema(
+        &self,
+        name: &str,
+        ctes: &BTreeMap<String, CteTable>,
+    ) -> Result<Option<TableSchema>, SchemaError> {
+        if ctes.contains_key(name) || self.get_view_sql(name)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(self.get_table(name)?))
+    }
+
     fn load_source(
         &self,
         name: &str,
@@ -5332,8 +5555,20 @@ impl<E: Environment> TableEngine<E> {
         let left_qualifier = alias.unwrap_or(table).to_string();
         let mut columns = join_columns_from_schema(&left_schema, &left_qualifier);
 
+        let mut used_index_join = false;
+        let mut used_nested_loop_join = false;
+
         for join in joins {
-            let (right_schema, right_rows) = self.load_source(&join.table, ctes, filters)?;
+            // Base tables expose schema/index metadata without scanning rows, so an
+            // index-lookup join can avoid materializing the inner side entirely.
+            let base_schema = self.base_table_schema(&join.table, ctes)?;
+            let (right_schema, loaded_right_rows) = match &base_schema {
+                Some(schema) => (schema.clone(), None),
+                None => {
+                    let (schema, rows) = self.load_source(&join.table, ctes, filters)?;
+                    (schema, Some(rows))
+                }
+            };
             let right_qualifier = join
                 .alias
                 .clone()
@@ -5360,54 +5595,206 @@ impl<E: Environment> TableEngine<E> {
                 on_pairs.push(pair);
             }
 
-            let mut right_index: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
-            for (right_idx, right_row) in right_rows.iter().enumerate() {
-                let mut key = Vec::with_capacity(on_pairs.len());
-                let mut has_null = false;
-                for &(_, ri) in &on_pairs {
-                    let rv = &right_row[ri - right_start];
-                    if rv.is_null() {
-                        has_null = true;
-                        break;
-                    }
-                    key.push(rv.clone());
-                }
-                if !has_null {
-                    right_index.entry(key).or_default().push(right_idx);
-                }
+            #[derive(Clone, Copy)]
+            enum IndexJoinTarget {
+                Pk,
+                Index(u16),
             }
-            let mut combined = Vec::new();
-            for left_row in &rows {
-                let mut key = Vec::with_capacity(on_pairs.len());
-                let mut has_null = false;
-                for &(li, _) in &on_pairs {
-                    let lv = &left_row[li];
-                    if lv.is_null() {
-                        has_null = true;
-                        break;
+            #[derive(Clone, Copy)]
+            enum JoinStrategy {
+                Hash,
+                NestedLoop,
+                IndexLookup {
+                    left_col: usize,
+                    target: IndexJoinTarget,
+                },
+            }
+
+            let mut index_candidate: Option<(IndexJoinTarget, f64, usize)> = None;
+            if let Some(schema) = &base_schema {
+                for &(li, ri) in &on_pairs {
+                    let right_col_idx = ri - right_start;
+                    if columns[li].col_type != schema.columns[right_col_idx].col_type {
+                        continue;
                     }
-                    key.push(lv.clone());
-                }
-                let mut matched = false;
-                if !has_null {
-                    if let Some(indices) = right_index.get(&key) {
-                        for &right_idx in indices {
-                            let right_row = &right_rows[right_idx];
-                            let mut row = left_row.clone();
-                            row.extend(right_row.iter().cloned());
-                            combined.push(row);
-                            matched = true;
+                    let candidate = if right_col_idx == schema.pk_idx {
+                        Some((IndexJoinTarget::Pk, 1.0))
+                    } else if let Some(idx) = schema.index_for_column(right_col_idx) {
+                        Some((
+                            IndexJoinTarget::Index(idx.id),
+                            if idx.unique { 1.0 } else { 1.5 },
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((target, cost)) = candidate {
+                        if index_candidate.map_or(true, |(_, c, _)| cost < c) {
+                            index_candidate = Some((target, cost, li));
                         }
                     }
                 }
-                if !matched && join.join_type == JoinType::Left {
-                    let mut row = left_row.clone();
-                    row.extend(std::iter::repeat(Value::Null).take(right_col_count));
-                    combined.push(row);
+            }
+
+            let outer_rows = rows.len() as f64;
+            let inner_estimate = match &loaded_right_rows {
+                Some(rows) => rows.len() as f64,
+                None => self.table_row_count(&join.table)? as f64,
+            };
+            // Deterministic planner cost model: hash build/probe vs nested-loop
+            // comparisons vs point lookups against the inner index.
+            let hash_cost = inner_estimate * 2.0 + outer_rows + 1.0;
+            let nested_cost = outer_rows * inner_estimate * 1.5;
+            let index_cost = index_candidate.map(|(_, cost, _)| outer_rows * cost + 1.0);
+            let strategy = match index_candidate {
+                Some((target, _, left_col))
+                    if index_cost.is_some_and(|cost| cost <= hash_cost && cost <= nested_cost) =>
+                {
+                    JoinStrategy::IndexLookup { left_col, target }
+                }
+                _ if nested_cost < hash_cost => JoinStrategy::NestedLoop,
+                _ => JoinStrategy::Hash,
+            };
+            let mut combined = Vec::new();
+            match strategy {
+                JoinStrategy::IndexLookup { left_col, target } => {
+                    used_index_join = true;
+                    for left_row in &rows {
+                        let mut matched = false;
+                        if !on_pairs.iter().any(|&(li, _)| left_row[li].is_null()) {
+                            let lookup_val = &left_row[left_col];
+                            let right_matches = match target {
+                                IndexJoinTarget::Pk => self
+                                    .get_by_pk(&join.table, lookup_val)?
+                                    .into_iter()
+                                    .collect::<Vec<_>>(),
+                                IndexJoinTarget::Index(index_id) => {
+                                    self.lookup_by_index(&join.table, index_id, lookup_val)?
+                                }
+                            };
+                            for right_row in right_matches {
+                                if !row_satisfies_filters(
+                                    &join.table,
+                                    &right_schema,
+                                    &right_row,
+                                    filters,
+                                )? {
+                                    continue;
+                                }
+                                let keys_match = on_pairs.iter().all(|&(li, ri)| {
+                                    let lv = &left_row[li];
+                                    let rv = &right_row[ri - right_start];
+                                    !lv.is_null()
+                                        && !rv.is_null()
+                                        && cmp_value(lv, rv) == Ordering::Equal
+                                });
+                                if keys_match {
+                                    let mut row = left_row.clone();
+                                    row.extend(right_row);
+                                    combined.push(row);
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if !matched && join.join_type == JoinType::Left {
+                            let mut row = left_row.clone();
+                            row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                            combined.push(row);
+                        }
+                    }
+                }
+                JoinStrategy::NestedLoop => {
+                    used_nested_loop_join = true;
+                    let right_rows = match loaded_right_rows {
+                        Some(rows) => rows,
+                        None => self.load_source(&join.table, ctes, filters)?.1,
+                    };
+                    for left_row in &rows {
+                        let mut matched = false;
+                        for right_row in &right_rows {
+                            let keys_match = on_pairs.iter().all(|&(li, ri)| {
+                                let lv = &left_row[li];
+                                let rv = &right_row[ri - right_start];
+                                !lv.is_null()
+                                    && !rv.is_null()
+                                    && cmp_value(lv, rv) == Ordering::Equal
+                            });
+                            if keys_match {
+                                let mut row = left_row.clone();
+                                row.extend(right_row.iter().cloned());
+                                combined.push(row);
+                                matched = true;
+                            }
+                        }
+                        if !matched && join.join_type == JoinType::Left {
+                            let mut row = left_row.clone();
+                            row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                            combined.push(row);
+                        }
+                    }
+                }
+                JoinStrategy::Hash => {
+                    let right_rows = match loaded_right_rows {
+                        Some(rows) => rows,
+                        None => self.load_source(&join.table, ctes, filters)?.1,
+                    };
+                    let mut right_index: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
+                    for (right_idx, right_row) in right_rows.iter().enumerate() {
+                        let mut key = Vec::with_capacity(on_pairs.len());
+                        let mut has_null = false;
+                        for &(_, ri) in &on_pairs {
+                            let rv = &right_row[ri - right_start];
+                            if rv.is_null() {
+                                has_null = true;
+                                break;
+                            }
+                            key.push(rv.clone());
+                        }
+                        if !has_null {
+                            right_index.entry(key).or_default().push(right_idx);
+                        }
+                    }
+                    for left_row in &rows {
+                        let mut key = Vec::with_capacity(on_pairs.len());
+                        let mut has_null = false;
+                        for &(li, _) in &on_pairs {
+                            let lv = &left_row[li];
+                            if lv.is_null() {
+                                has_null = true;
+                                break;
+                            }
+                            key.push(lv.clone());
+                        }
+                        let mut matched = false;
+                        if !has_null {
+                            if let Some(indices) = right_index.get(&key) {
+                                for &right_idx in indices {
+                                    let right_row = &right_rows[right_idx];
+                                    let mut row = left_row.clone();
+                                    row.extend(right_row.iter().cloned());
+                                    combined.push(row);
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if !matched && join.join_type == JoinType::Left {
+                            let mut row = left_row.clone();
+                            row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                            combined.push(row);
+                        }
+                    }
                 }
             }
             rows = combined;
         }
+        let join_plan = if joins.is_empty() {
+            ScanPlan::FullTableScan
+        } else if used_nested_loop_join {
+            ScanPlan::NestedLoopJoinScan
+        } else if used_index_join {
+            ScanPlan::IndexJoinScan
+        } else {
+            ScanPlan::JoinScan
+        };
 
         let bindable_preds: Vec<Predicate> = predicates
             .iter()
@@ -5454,7 +5841,7 @@ impl<E: Environment> TableEngine<E> {
                 order_by,
                 limit,
                 offset,
-                !joins.is_empty(),
+                join_plan,
                 &funcs,
             );
         }
@@ -5674,11 +6061,7 @@ impl<E: Environment> TableEngine<E> {
             return Ok(QueryResult::Rows {
                 columns: out_columns,
                 rows: projected_rows,
-                plan: if joins.is_empty() {
-                    ScanPlan::FullTableScan
-                } else {
-                    ScanPlan::JoinScan
-                },
+                plan: join_plan.clone(),
             });
         }
 
@@ -5714,113 +6097,37 @@ impl<E: Environment> TableEngine<E> {
         Ok(QueryResult::Rows {
             columns: out_columns,
             rows: projected_rows,
-            plan: if joins.is_empty() {
-                ScanPlan::FullTableScan
-            } else {
-                ScanPlan::JoinScan
-            },
+            plan: join_plan,
         })
     }
 
-    fn aggregate_value(
+    fn aggregate_result_precomputed(
+        &self,
         func: &WindowFunc,
-        arg_idx: Option<usize>,
-        rows: &[Vec<Value>],
-        row_indices: &[usize],
-    ) -> Value {
-        match func {
-            WindowFunc::CountStar => Value::Int(row_indices.len() as i64),
-            WindowFunc::Count(_) => Value::Int(
-                row_indices
-                    .iter()
-                    .filter(|&&idx| arg_idx.is_some_and(|a| !rows[idx][a].is_null()))
-                    .count() as i64,
-            ),
-            WindowFunc::Sum(_) => {
-                let non_null: Vec<&Value> = row_indices
-                    .iter()
-                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
-                    .filter(|v| !v.is_null())
-                    .collect();
-                if non_null.is_empty() {
-                    Value::Null
-                } else if non_null.iter().all(|v| matches!(v, Value::Int(_))) {
-                    let sum: i64 = non_null
-                        .iter()
-                        .map(|v| match v {
-                            Value::Int(x) => *x,
-                            _ => 0,
-                        })
-                        .sum();
-                    Value::Int(sum)
-                } else {
-                    let sum: f64 = non_null
-                        .iter()
-                        .map(|v| match v {
-                            Value::Int(x) => *x as f64,
-                            Value::Float(x) => *x,
-                            _ => 0.0,
-                        })
-                        .sum();
-                    Value::Float(sum)
-                }
-            }
-            WindowFunc::Min(_) | WindowFunc::Max(_) => {
-                let non_null: Vec<&Value> = row_indices
-                    .iter()
-                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
-                    .filter(|v| !v.is_null())
-                    .collect();
-                if non_null.is_empty() {
-                    Value::Null
-                } else {
-                    let want_min = matches!(func, WindowFunc::Min(_));
-                    let mut best = non_null[0].clone();
-                    for v in non_null.into_iter().skip(1) {
-                        let ord = cmp_value(v, &best);
-                        if (want_min && ord == Ordering::Less)
-                            || (!want_min && ord == Ordering::Greater)
-                        {
-                            best = v.clone();
-                        }
-                    }
-                    best
-                }
-            }
-            WindowFunc::Avg(_) => {
-                let vals: Vec<f64> = row_indices
-                    .iter()
-                    .filter_map(|&idx| arg_idx.map(|a| &rows[idx][a]))
-                    .filter_map(|v| match v {
-                        Value::Int(x) => Some(*x as f64),
-                        Value::Float(x) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                if vals.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Float(vals.iter().sum::<f64>() / vals.len() as f64)
-                }
-            }
-            WindowFunc::RowNumber | WindowFunc::Rank => Value::Null,
-        }
+        columns: &[JoinedColumn],
+        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_results: &[Value],
+    ) -> Result<Value, SchemaError> {
+        let spec = resolve_agg_spec(func, columns)?;
+        Ok(agg_index
+            .get(&spec)
+            .and_then(|&idx| agg_results.get(idx))
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn having_column_value(
         &self,
         col: &str,
         columns: &[JoinedColumn],
         items: &[SelectItem],
-        matched: &[Vec<Value>],
-        row_indices: &[usize],
+        rep: &[Value],
         group_keys: &[BoundGroupKey],
+        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_results: &[Value],
         funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<Value, SchemaError> {
-        let rep: &[Value] = row_indices
-            .first()
-            .map(|&idx| matched[idx].as_slice())
-            .unwrap_or(&[]);
         match resolve_joined_column(columns, col) {
             Ok(idx) => {
                 if !is_grouped_column(group_keys, idx) {
@@ -5859,13 +6166,12 @@ impl<E: Environment> TableEngine<E> {
                         }
                         Ok(rep[idx].clone())
                     }
-                    SelectItem::Aggregate { func, .. } => {
-                        let arg_idx = match func.arg() {
-                            Some(arg) => Some(resolve_joined_column(columns, arg)?),
-                            None => None,
-                        };
-                        Ok(Self::aggregate_value(func, arg_idx, matched, row_indices))
-                    }
+                    SelectItem::Aggregate { func, .. } => self.aggregate_result_precomputed(
+                        func,
+                        columns,
+                        agg_index,
+                        agg_results,
+                    ),
                     SelectItem::Scalar { func, args, .. } => {
                         let bound = bind_scalar_args(args, columns)?;
                         eval_scalar(func, &bound, rep, funcs, 0)
@@ -5879,24 +6185,27 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn having_matches(
         &self,
         having: &[HavingPred],
         columns: &[JoinedColumn],
         items: &[SelectItem],
-        matched: &[Vec<Value>],
-        row_indices: &[usize],
+        rep: &[Value],
         group_keys: &[BoundGroupKey],
+        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_results: &[Value],
         funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<bool, SchemaError> {
         for pred in having {
             match pred {
                 HavingPred::AggCmp { func, op, val } => {
-                    let arg_idx = match func.arg() {
-                        Some(arg) => Some(resolve_joined_column(columns, arg)?),
-                        None => None,
-                    };
-                    let agg = Self::aggregate_value(func, arg_idx, matched, row_indices);
+                    let agg = self.aggregate_result_precomputed(
+                        func,
+                        columns,
+                        agg_index,
+                        agg_results,
+                    )?;
                     if agg.is_null() || val.is_null() {
                         return Ok(false);
                     }
@@ -5905,11 +6214,12 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 HavingPred::AggIsNull { func, negated } => {
-                    let arg_idx = match func.arg() {
-                        Some(arg) => Some(resolve_joined_column(columns, arg)?),
-                        None => None,
-                    };
-                    let agg = Self::aggregate_value(func, arg_idx, matched, row_indices);
+                    let agg = self.aggregate_result_precomputed(
+                        func,
+                        columns,
+                        agg_index,
+                        agg_results,
+                    )?;
                     let is_null = agg.is_null();
                     if *negated == is_null {
                         return Ok(false);
@@ -5920,9 +6230,10 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
-                        matched,
-                        row_indices,
+                        rep,
                         group_keys,
+                        agg_index,
+                        agg_results,
                         funcs,
                     )?;
                     if cell.is_null() || val.is_null() {
@@ -5937,9 +6248,10 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
-                        matched,
-                        row_indices,
+                        rep,
                         group_keys,
+                        agg_index,
+                        agg_results,
                         funcs,
                     )?;
                     let is_null = cell.is_null();
@@ -5957,9 +6269,10 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
-                        matched,
-                        row_indices,
+                        rep,
                         group_keys,
+                        agg_index,
+                        agg_results,
                         funcs,
                     )?;
                     let Value::Text(text) = &cell else {
@@ -5986,7 +6299,7 @@ impl<E: Environment> TableEngine<E> {
         order_by: &[(KeyExpr, bool)],
         limit: Option<usize>,
         offset: Option<usize>,
-        joined: bool,
+        plan: ScanPlan,
         funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<QueryResult, SchemaError> {
         let projection_is_all = matches!(projection, Projection::All);
@@ -6090,19 +6403,6 @@ impl<E: Environment> TableEngine<E> {
                 }
             };
             group_keys.push(resolved);
-        }
-
-        let mut groups: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
-        if group_keys.is_empty() {
-            groups.insert(Vec::new(), (0..matched.len()).collect());
-        } else {
-            for (row_idx, row) in matched.iter().enumerate() {
-                let mut key = Vec::with_capacity(group_keys.len());
-                for group_key in &group_keys {
-                    key.push(group_key.eval(row, funcs)?);
-                }
-                groups.entry(key).or_default().push(row_idx);
-            }
         }
 
         let mut out_columns = Vec::with_capacity(items.len());
@@ -6219,24 +6519,74 @@ impl<E: Environment> TableEngine<E> {
             order_spec.push((target, *asc));
         }
 
+        // Collect every aggregate needed by projection and HAVING, then accumulate
+        // each group in a single pass over the matched rows (instead of retaining
+        // per-group row-index lists and re-scanning them for every aggregate).
+        let mut agg_specs: Vec<AggSpec> = Vec::new();
+        let mut agg_index: BTreeMap<AggSpec, usize> = BTreeMap::new();
+        let mut register_agg = |func: &WindowFunc| -> Result<(), SchemaError> {
+            let spec = resolve_agg_spec(func, columns)?;
+            if !agg_index.contains_key(&spec) {
+                agg_index.insert(spec, agg_specs.len());
+                agg_specs.push(spec);
+            }
+            Ok(())
+        };
+        for item in &items {
+            if let SelectItem::Aggregate { func, .. } = item {
+                register_agg(func)?;
+            }
+        }
+        for pred in having {
+            match pred {
+                HavingPred::AggCmp { func, .. } | HavingPred::AggIsNull { func, .. } => {
+                    register_agg(func)?;
+                }
+                _ => {}
+            }
+        }
+
+        let mut groups: BTreeMap<Vec<Value>, GroupData> = BTreeMap::new();
+        if group_keys.is_empty() {
+            let rep_idx = if matched.is_empty() { None } else { Some(0) };
+            groups.insert(Vec::new(), GroupData::new(rep_idx, &agg_specs));
+        }
+        for (row_idx, row) in matched.iter().enumerate() {
+            let key = if group_keys.is_empty() {
+                Vec::new()
+            } else {
+                let mut key = Vec::with_capacity(group_keys.len());
+                for group_key in &group_keys {
+                    key.push(group_key.eval(row, funcs)?);
+                }
+                key
+            };
+            let group = groups
+                .entry(key)
+                .or_insert_with(|| GroupData::new(Some(row_idx), &agg_specs));
+            group.update(&agg_specs, row);
+        }
+
         let mut keyed_rows: Vec<(Vec<Value>, Vec<Value>)> =
             Vec::with_capacity(groups.len());
-        for row_indices in groups.values() {
+        for group in groups.values() {
+            let rep: &[Value] = group
+                .rep_idx
+                .map(|idx| matched[idx].as_slice())
+                .unwrap_or(&[]);
+            let agg_results = group.finish();
             if !self.having_matches(
                 having,
                 columns,
                 &items,
-                matched,
-                row_indices,
+                rep,
                 &group_keys,
+                &agg_index,
+                &agg_results,
                 funcs,
             )? {
                 continue;
             }
-            let rep: &[Value] = row_indices
-                .first()
-                .map(|&idx| matched[idx].as_slice())
-                .unwrap_or(&[]);
             let mut out_row = Vec::with_capacity(items.len());
             for (item_idx, item) in items.iter().enumerate() {
                 match item {
@@ -6245,16 +6595,12 @@ impl<E: Environment> TableEngine<E> {
                         out_row.push(rep[idx].clone());
                     }
                     SelectItem::Aggregate { func, .. } => {
-                        let arg_idx = match func.arg() {
-                            Some(arg) => Some(resolve_joined_column(columns, arg)?),
-                            None => None,
-                        };
-                        out_row.push(Self::aggregate_value(
+                        out_row.push(self.aggregate_result_precomputed(
                             func,
-                            arg_idx,
-                            matched,
-                            row_indices,
-                        ));
+                            columns,
+                            &agg_index,
+                            &agg_results,
+                        )?);
                     }
                     SelectItem::Scalar { func, .. } => {
                         let bound = item_scalar_bounds[item_idx].as_ref().unwrap();
@@ -6298,11 +6644,7 @@ impl<E: Environment> TableEngine<E> {
         Ok(QueryResult::Rows {
             columns: out_columns,
             rows: out_rows,
-            plan: if joined {
-                ScanPlan::JoinScan
-            } else {
-                ScanPlan::FullTableScan
-            },
+            plan,
         })
     }
 
