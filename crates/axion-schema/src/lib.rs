@@ -1,6 +1,7 @@
 //! Durable schema catalog, typed rows, secondary indexes, and SQL engine (`axion-schema`).
 
 pub mod catalog;
+pub mod cdc;
 pub mod codec;
 pub mod optimizer;
 pub mod sql;
@@ -8,6 +9,10 @@ pub mod stats;
 pub mod types;
 
 pub use catalog::{CatalogInfo, TableEngine, MAX_TRIGGER_DEPTH};
+pub use cdc::{
+    CdcMeta, ChangeBatch, ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef, JsonlSink,
+    MemorySink,
+};
 pub use optimizer::{OptimizationReport, OptimizerConfig};
 pub use sql::{QueryResult, ScanPlan};
 pub use stats::{

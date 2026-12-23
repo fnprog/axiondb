@@ -77,6 +77,35 @@ pub fn catalog_function_bounds() -> (Vec<u8>, Vec<u8>) {
     (b"__cat:func:".to_vec(), b"__cat:func;".to_vec())
 }
 
+pub fn cdc_log_key(seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + 8);
+    out.extend_from_slice(b"__cdc:log:");
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
+}
+
+pub fn cdc_log_bounds() -> (Vec<u8>, Vec<u8>) {
+    (b"__cdc:log:".to_vec(), b"__cdc:log;".to_vec())
+}
+
+pub fn cdc_meta_key() -> Vec<u8> {
+    b"__cat:cdc:meta".to_vec()
+}
+
+pub fn catalog_changefeed_key(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19 + name.len());
+    out.extend_from_slice(b"__cat:changefeed:");
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn catalog_changefeed_bounds() -> (Vec<u8>, Vec<u8>) {
+    (
+        b"__cat:changefeed:".to_vec(),
+        b"__cat:changefeed;".to_vec(),
+    )
+}
+
 pub fn row_key(table_id: u32, encoded_pk: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + encoded_pk.len());
     out.push(b'r');
