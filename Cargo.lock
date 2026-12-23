@@ -348,6 +348,7 @@ dependencies = [
  "axion-hal",
  "axion-pgwire",
  "axion-schema",
+ "axion-search",
  "axion-storage",
  "axion-wal",
 ]
@@ -431,6 +432,7 @@ dependencies = [
  "axion-hal",
  "axion-metrics",
  "axion-schema",
+ "axion-search",
  "axion-storage",
  "base64 0.22.1",
  "ring",
@@ -453,6 +455,7 @@ version = "0.1.0"
 dependencies = [
  "axion-hal",
  "axion-schema",
+ "axion-storage",
 ]
 
 [[package]]
@@ -520,6 +523,8 @@ name = "axion-sync-server"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-schema",
+ "axion-search",
  "axion-sync",
 ]
 

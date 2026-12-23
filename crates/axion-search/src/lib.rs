@@ -9,6 +9,7 @@ pub mod filter_index;
 pub mod graph;
 pub mod index;
 pub mod snapshot;
+pub mod sql;
 pub mod tokenize;
 pub mod types;
 pub mod vector;

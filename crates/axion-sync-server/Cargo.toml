@@ -10,4 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-search = { path = "../axion-search" }
 axion-sync = { path = "../axion-sync" }

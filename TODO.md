@@ -155,6 +155,6 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] Vectorized columnar execution (`axion-columnar`: 64-bit selection bitmaps, 3VL filters, scalar expression/projection engine, multi-key sort/top-K, typed hash aggregation/equi-join, `vcol_bench`)
 - [x] Deterministic parallel execution edge crate (`axion-parallel`: bounded scoped-thread work splitting, ordered row/columnar ops, hash/index join probes, top-K, Environment row table, `axion-parallel-bench`)
 - [x] Deterministic TPC-H-style SQL benchmark harness (`axion-tpch-bench`: scalable schema/data generation, checksums, adapted analytical queries, CLI + tests)
-- [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
+- [x] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap) — system-time history + `AS OF <seq>` query surface landed in `axion-schema` (see `docs/bitemporal.md`); valid-time columns, retention, and external-source/CDC remain
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and DataFusion/lakehouse connector expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

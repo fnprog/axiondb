@@ -7,3 +7,4 @@ description = "Optional deterministic full-text, vector, and hybrid search index
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
+axion-storage = { path = "../axion-storage" }

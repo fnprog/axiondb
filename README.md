@@ -19,25 +19,25 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
 | `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, query includes/aggregates, shared client groups, and shape coverage/eviction policy, and versioned wire framing over `RowStore`. |
-| `axion-sync-server` | Std-only HTTP sync authority adapter for local-first examples: `POST /sync` length-prefixed `SyncMessage` batches, `/sync/chunked` streaming pokes, `/ws` WebSocket transport, `/sync/sse` event streaming, `/health`, and static file serving with configurable data dir. |
+| `axion-sync-server` | Std-only HTTP sync authority adapter for local-first examples: `POST /sync` length-prefixed `SyncMessage` batches, `/sync/chunked` streaming pokes, `/ws` WebSocket transport, `/sync/sse` event streaming, `/health`, `/search/*` persisted search endpoints, and static file serving with configurable data dir. |
 | `axion-sync-ffi` | Std-only C ABI / WASM-compatible bindings over `axion-sync` wire codec and in-memory authority handle; optional `napi` feature exports a Node-API addon surface. |
 | `axion-sync-e2ee` | Field-level end-to-end encryption helpers for `axion-sync` cells using `axion-crypto` XChaCha20-Poly1305 authenticated envelopes, with keyed blind-index equality tokens and Paillier server-side encrypted sum aggregates. |
 | `axion-sync-sharded` | Deterministic table-sharded multi-authority routing wrapper around `axion-sync` with fan-in reads and metadata fan-out. |
 | `axion-sync-relay` | Std-only HTTP relay tier proxying sync batches to an upstream authority. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
-| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`). |
+| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with optional SCRAM-SHA-256 authentication and rustls TLS (`PgServerConfig`), plus `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, and deterministic JSON responses with SQLSTATE errors. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
 | `axion-lakehouse` | Std-only local object-store lakehouse: memory/`OsEnv`/`SimEnv` object stores with CAS, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
-| `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, and checksummed HAL snapshots. |
+| `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
 | `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels and deterministic sorted JSON rendering. |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`, `axion backup ...`, `axion restore ...`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`). |
 
 ## Quickstart
 
@@ -88,6 +88,84 @@ cargo test -p axion-wal --test dst_crash_recovery
 | `examples/field-service-sync` | Offline technician job sync | Two offline devices, counter + three-way text merge, RLS claims, maintained aggregate views, encrypted customer notes |
 | `examples/warehouse-inventory` | Sharded warehouse stock transfers | Multi-Raft shards, cross-shard 2PC transfers, insufficient-stock rejection, leader failover |
 | `examples/sync-notes` | Local-first browser notes | HTTP sync server, TypeScript client, query subscriptions, `AccessLost`, reconnect/resume |
+
+## Search SQL, CLI, and HTTP
+
+`axion-search` is wired into PGWire SQL, the CLI, and the sync HTTP server without adding
+dependencies to kernel crates. Search index snapshots are checksummed `axion-search` snapshots;
+SQL-created indexes are stored under reserved `__cat:search:index:*` keys in the shared
+`TableEngine` WAL/LSM store, while CLI/HTTP snapshots live under the configured data directory.
+
+### PGWire SQL
+
+```sql
+CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, embedding TEXT, lang TEXT, price INT);
+INSERT INTO docs VALUES
+  (1, 'quick brown walrus', '[1.0, 0.0]', 'en', 10),
+  (2, 'walrus walrus walrus', '[0.0, 1.0]', 'fr', 20),
+  (3, 'slow turtle', '[0.9, 0.1]', 'en', 30);
+
+CREATE SEARCH INDEX docs_idx ON docs TEXT body VECTOR embedding
+  METADATA lang, price
+  WITH (metric = 'cosine', k1 = 1.2, b = 0.75);
+
+-- BM25 text with metadata AND/OR/NOT/IN/comparison filters
+SEARCH docs_idx TEXT 'walrus' FILTER lang = 'en' AND price >= 10 LIMIT 5;
+
+-- exact or IVF vector search (configure clusters/nprobe/rerank with WITH (...))
+SEARCH docs_idx VECTOR '[1.0, 0.0]' FILTER lang != 'fr' LIMIT 2;
+
+-- hybrid RRF or weighted fusion
+SEARCH docs_idx TEXT 'walrus' VECTOR '[1.0, 0.0]'
+  HYBRID RRF K 60 LIMIT 3;
+SEARCH docs_idx TEXT 'walrus' VECTOR '[1.0, 0.0]'
+  HYBRID WEIGHTED 0.5 0.5 LIMIT 3;
+
+SEARCH REFRESH docs_idx;   -- rebuild after table writes (table indexes are explicit-refresh)
+SHOW SEARCH INDEXES;
+DROP SEARCH INDEX docs_idx;
+```
+
+Search result columns are `id, score, vector_score, text_score, text`. `CREATE/DROP SEARCH INDEX`
+are Admin DDL; `SEARCH` queries are read-only; `SEARCH REFRESH` is a write. For table-bound
+indexes, PGWire equality row-level security filters are re-applied at query time so restricted
+rows never leak in hits. Metadata filter values support strings, numbers, booleans, NULL,
+`DATE '...'`, and `TIMESTAMP '...'`. Supported `WITH` options: `metric` (`cosine`/`dot`/`l2`),
+`k1`/`bm25_k1`, `b`/`bm25_b`, `clusters`/`ivf_clusters` (`none` for exact, `0` for auto IVF),
+`nprobe`/`ivf_nprobe`, `rerank`/`ivf_rerank`. Vector columns are `TEXT` containing `[x, y, ...]`.
+
+### CLI
+
+```sh
+axion search init --data-dir ./search_data --index docs --metric cosine
+axion search upsert --data-dir ./search_data --index docs --id 1 \
+  --text "quick brown walrus" --vector "[1.0, 0.0]" --attr lang=en --attr price=10
+axion search query --data-dir ./search_data --index docs \
+  --text walrus --filter "lang = 'en' AND price >= 10" --limit 5
+axion search query --data-dir ./search_data --index docs \
+  --text walrus --vector "[1.0, 0.0]" --hybrid rrf --limit 3
+axion search delete --data-dir ./search_data --index docs --id 1
+axion search show --data-dir ./search_data --index docs
+axion search list --data-dir ./search_data
+```
+
+CLI snapshots are written atomically as `search_<name>.snap` in `--data-dir` and reload on every
+invocation; `--clusters auto|none|<n>`, `--nprobe`, `--rerank none|<n>`, `--k1`, and `--b`
+configure the deterministic BM25/vector index.
+
+### HTTP (`axion-sync-server`)
+
+- `POST /search/index`: `{"index":"docs","metric":"cosine"}` (optional `k1`, `b`, `clusters`, `nprobe`, `rerank`)
+- `POST /search/upsert`: `{"index":"docs","id":"1","text":"...","vector":[1,0],"attributes":{"lang":"en","price":10}}`
+- `POST /search/delete`: `{"index":"docs","id":"1"}`
+- `POST /search/query`: `{"index":"docs","text":"walrus","vector":[1,0],"filter":"lang = 'en'","hybrid":{"method":"rrf","k":60},"limit":5}`
+- `GET /search/indexes`: `{"indexes":["docs"]}`
+
+Limitations: table-bound SQL indexes are rebuilt explicitly with `SEARCH REFRESH` (no automatic
+trigger/index maintenance); direct CLI/HTTP snapshots are independent of SQL table indexes; SQL
+search statements cannot be mixed with normal statements in one multi-statement query; vector
+columns in SQL tables are text-encoded arrays. SQL and HTTP metadata filters are pushed into the
+deterministic `axion-search` filter evaluator over declared metadata attributes.
 
 ## Local-First Web Example & TypeScript Client
 

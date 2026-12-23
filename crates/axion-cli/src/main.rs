@@ -1,3 +1,5 @@
+mod search;
+
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,7 @@ fn print_usage() {
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental] [--key <hex64>]\n\
          \taxion backup list|verify|prune --repo <dir> [--backup-id <id>] [--keep <n>] [--key <hex64>]\n\
          \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
+         \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \n\
          \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
          \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
@@ -674,12 +677,18 @@ fn main() {
             };
             run_compile(&schema_path, out_path.as_deref());
         }
-            other => {
-                eprintln!("Unknown subcommand: {other}");
-                print_usage();
+        "search" => {
+            if let Err(err) = search::run(&args[1..]) {
+                eprintln!("Error: {err}");
                 process::exit(2);
             }
         }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_usage();
+            process::exit(2);
+        }
+    }
 }
 
 fn parse_serve_args(args: &[String]) -> Result<(String, PathBuf, u64), String> {

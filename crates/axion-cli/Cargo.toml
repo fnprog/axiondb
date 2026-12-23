@@ -15,5 +15,6 @@ axion-consensus = { path = "../axion-consensus" }
 axion-hal = { path = "../axion-hal" }
 axion-pgwire = { path = "../axion-pgwire" }
 axion-schema = { path = "../axion-schema" }
+axion-search = { path = "../axion-search" }
 axion-storage = { path = "../axion-storage" }
 axion-wal = { path = "../axion-wal" }

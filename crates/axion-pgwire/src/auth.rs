@@ -116,6 +116,36 @@ enum SqlStatementKind {
     Unknown,
 }
 
+fn peek_next_keyword(sql: &str, mut i: usize) -> String {
+    let bytes = sql.as_bytes();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    sql[start..i].to_ascii_uppercase()
+}
+
 fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
     let bytes = sql.as_bytes();
     let mut kinds = Vec::new();
@@ -212,7 +242,21 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                     | "ROLLBACK"
                     | "SAVEPOINT"
                     | "RELEASE" => SqlStatementKind::Read,
+                    "SHOW" => {
+                        if peek_next_keyword(sql, i) == "SEARCH" {
+                            SqlStatementKind::Read
+                        } else {
+                            SqlStatementKind::Unknown
+                        }
+                    }
                     "INSERT" | "UPDATE" | "DELETE" => SqlStatementKind::Write,
+                    "SEARCH" => {
+                        if peek_next_keyword(sql, i) == "REFRESH" {
+                            SqlStatementKind::Write
+                        } else {
+                            SqlStatementKind::Read
+                        }
+                    }
                     "CREATE" | "DROP" | "ALTER" | "TRUNCATE" => SqlStatementKind::Ddl,
                     _ => SqlStatementKind::Unknown,
                 });

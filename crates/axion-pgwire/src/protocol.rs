@@ -8,6 +8,7 @@ use axion_hal::{Environment, IoError};
 use axion_metrics::Metrics;
 use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
+use axion_search::sql::{execute_search_sql, is_search_sql};
 
 use crate::audit::AuditLog;
 use crate::auth::{
@@ -15,6 +16,18 @@ use crate::auth::{
     scram_server_start, scram_verify_server_final, PgAuthConfig, PgRole, PgServerConfig,
     SCRAM_SHA_256,
 };
+
+fn execute_sql_routed<E: Environment>(
+    engine: &mut TableEngine<E>,
+    sql: &str,
+    filters: &[RowFilter],
+) -> Result<Vec<QueryResult>, SchemaError> {
+    if is_search_sql(sql) {
+        execute_search_sql(engine, sql, filters)
+    } else {
+        engine.execute_sql_with_row_filters(sql, filters)
+    }
+}
 
 const SSL_REQUEST_CODE: i32 = 80_877_103;
 const CANCEL_REQUEST_CODE: i32 = 80_877_102;
@@ -266,12 +279,25 @@ fn committer_loop<E>(
         metrics.inc("group_commit_batches_total", &[], 1);
         metrics.inc("group_commit_jobs_total", &[], jobs.len() as u64);
 
-        let requests: Vec<(&str, &[RowFilter])> = jobs
-            .iter()
-            .map(|job| (job.sql.as_str(), job.filters.as_slice()))
-            .collect();
+        let any_search = jobs.iter().any(|job| is_search_sql(&job.sql));
         let outcome = match engine.lock() {
-            Ok(mut guard) => guard.execute_sql_group_with_status(&requests),
+            Ok(mut guard) => {
+                if any_search {
+                    let mut per_job = Vec::with_capacity(jobs.len());
+                    let mut statuses = Vec::with_capacity(jobs.len());
+                    for job in &jobs {
+                        per_job.push(execute_sql_routed(&mut guard, &job.sql, &job.filters));
+                        statuses.push(guard.transaction_status());
+                    }
+                    Ok((per_job, statuses))
+                } else {
+                    let requests: Vec<(&str, &[RowFilter])> = jobs
+                        .iter()
+                        .map(|job| (job.sql.as_str(), job.filters.as_slice()))
+                        .collect();
+                    guard.execute_sql_group_with_status(&requests)
+                }
+            }
             Err(_) => Err(SchemaError::Io(IoError::Other(
                 "TableEngine mutex poisoned".to_string(),
             ))),
@@ -327,7 +353,7 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
                 )
             }
         };
-        let result = guard.execute_sql_with_row_filters(sql, filters);
+        let result = execute_sql_routed(&mut guard, sql, filters);
         let status = guard.transaction_status();
         (result, status)
     })
@@ -899,6 +925,14 @@ fn is_row_returning_sql(sql: &str) -> bool {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect::<String>()
         .to_ascii_uppercase();
+    if upper == "SEARCH" {
+        let rest = trimmed[upper.len()..].trim_start();
+        let next: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        return !next.eq_ignore_ascii_case("refresh");
+    }
     matches!(upper.as_str(), "SELECT" | "SHOW")
 }
 
