@@ -26,6 +26,13 @@ pub fn table_stats_key(table_id: u32) -> Vec<u8> {
     out
 }
 
+pub fn column_stats_key(table_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(21);
+    out.extend_from_slice(b"__cat:cstat:");
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out
+}
+
 pub fn catalog_table_key(name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + name.len());
     out.extend_from_slice(b"__cat:tbl:");

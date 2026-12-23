@@ -11,6 +11,7 @@ use crate::optimizer::{
     make_source_node, optimize_select_plan, simplify_filter_predicates, JoinNode, LogicalPlan,
     OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
 };
+use crate::stats::{like_shape, LikeShape};
 use crate::types::{
     cmp_value, format_date, format_timestamp, parse_date, parse_timestamp, CheckDef, CheckOp,
     ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, RowFilter, SchemaError,
@@ -593,6 +594,12 @@ pub(crate) enum Stmt {
     ShowIndexes {
         table: Option<String>,
     },
+    ShowStats {
+        table: Option<String>,
+    },
+    AnalyzeTable {
+        table: String,
+    },
     AlterTableAddColumn {
         table: String,
         column: ColumnDef,
@@ -824,6 +831,11 @@ impl<'a> Parser<'a> {
             "alter" => self.parse_alter(),
             "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
+            "analyze" => {
+                let _ = self.eat_ident("table");
+                let table = self.expect_ident()?;
+                Ok(Stmt::AnalyzeTable { table })
+            }
             "explain" => {
                 let verbose = self.eat_ident("verbose");
                 let inner = self.parse_stmt()?;
@@ -849,9 +861,20 @@ impl<'a> Parser<'a> {
                         None
                     };
                     Ok(Stmt::ShowIndexes { table })
+                } else if self.eat_ident("stats") || self.eat_ident("statistics") {
+                    let table = if self.eat_ident("from")
+                        || self.eat_ident("on")
+                        || self.eat_ident("for")
+                    {
+                        Some(self.expect_ident()?)
+                    } else {
+                        None
+                    };
+                    Ok(Stmt::ShowStats { table })
                 } else {
                     Err(SchemaError::ParseError(
-                        "expected TABLES, VIEWS, TRIGGERS, FUNCTIONS, or INDEXES after SHOW".to_string(),
+                        "expected TABLES, VIEWS, TRIGGERS, FUNCTIONS, INDEXES, or STATS after SHOW"
+                            .to_string(),
                     ))
                 }
             }
@@ -4596,51 +4619,91 @@ impl<E: Environment> TableEngine<E> {
             eq: Option<Value>,
             lower: Option<(Value, bool)>,
             upper: Option<(Value, bool)>,
+            in_values: Option<Vec<Value>>,
         }
-        let mut bounds: BTreeMap<usize, ColBounds> = BTreeMap::new();
-        for p in bound {
-            match &p.kind {
+
+        fn add_lower(entry: &mut ColBounds, val: &Value, inclusive: bool) {
+            if entry
+                .lower
+                .as_ref()
+                .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
+            {
+                entry.lower = Some((val.clone(), inclusive));
+            }
+        }
+
+        fn add_upper(entry: &mut ColBounds, val: &Value, inclusive: bool) {
+            if entry
+                .upper
+                .as_ref()
+                .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
+            {
+                entry.upper = Some((val.clone(), inclusive));
+            }
+        }
+
+        fn collect_narrowing(
+            pred: &BoundPred,
+            bounds: &mut BTreeMap<usize, ColBounds>,
+        ) {
+            match &pred.kind {
                 BoundPredKind::Cmp(CmpOp::Eq, val) => {
-                    bounds.entry(p.col_idx).or_default().eq = Some(val.clone());
+                    bounds.entry(pred.col_idx).or_default().eq = Some(val.clone());
                 }
                 BoundPredKind::Cmp(CmpOp::Lt, val) => {
-                    let entry = bounds.entry(p.col_idx).or_default();
-                    if entry
-                        .upper
-                        .as_ref()
-                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
-                    {
-                        entry.upper = Some((val.clone(), false));
-                    }
+                    add_upper(bounds.entry(pred.col_idx).or_default(), val, false);
                 }
                 BoundPredKind::Cmp(CmpOp::Le, val) => {
-                    let entry = bounds.entry(p.col_idx).or_default();
-                    if entry
-                        .upper
-                        .as_ref()
-                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
-                    {
-                        entry.upper = Some((val.clone(), true));
-                    }
+                    add_upper(bounds.entry(pred.col_idx).or_default(), val, true);
                 }
                 BoundPredKind::Cmp(CmpOp::Gt, val) => {
-                    let entry = bounds.entry(p.col_idx).or_default();
-                    if entry
-                        .lower
-                        .as_ref()
-                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
-                    {
-                        entry.lower = Some((val.clone(), false));
-                    }
+                    add_lower(bounds.entry(pred.col_idx).or_default(), val, false);
                 }
                 BoundPredKind::Cmp(CmpOp::Ge, val) => {
-                    let entry = bounds.entry(p.col_idx).or_default();
-                    if entry
-                        .lower
-                        .as_ref()
-                        .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
-                    {
-                        entry.lower = Some((val.clone(), true));
+                    add_lower(bounds.entry(pred.col_idx).or_default(), val, true);
+                }
+                BoundPredKind::InList {
+                    values,
+                    negated: false,
+                } => {
+                    bounds
+                        .entry(pred.col_idx)
+                        .or_default()
+                        .in_values
+                        .get_or_insert_with(|| values.clone());
+                }
+                BoundPredKind::Between {
+                    low,
+                    high,
+                    negated: false,
+                } => {
+                    if cmp_value(low, high) != Ordering::Greater {
+                        let entry = bounds.entry(pred.col_idx).or_default();
+                        add_lower(entry, low, true);
+                        add_upper(entry, high, true);
+                    }
+                }
+                BoundPredKind::Like {
+                    pattern,
+                    case_insensitive: false,
+                    negated: false,
+                } => match like_shape(pattern) {
+                    LikeShape::Exact(text) => {
+                        bounds.entry(pred.col_idx).or_default().eq =
+                            Some(Value::Text(text));
+                    }
+                    LikeShape::Prefix { lower, upper } => {
+                        let entry = bounds.entry(pred.col_idx).or_default();
+                        add_lower(entry, &Value::Text(lower), true);
+                        if let Some(upper) = upper {
+                            add_upper(entry, &Value::Text(upper), false);
+                        }
+                    }
+                    LikeShape::Unbounded => {}
+                },
+                BoundPredKind::And(subs) => {
+                    for sub in subs {
+                        collect_narrowing(sub, bounds);
                     }
                 }
                 BoundPredKind::Const(_)
@@ -4651,10 +4714,14 @@ impl<E: Environment> TableEngine<E> {
                 | BoundPredKind::InList { .. }
                 | BoundPredKind::Between { .. }
                 | BoundPredKind::ScalarCmp { .. }
-                | BoundPredKind::And(_)
                 | BoundPredKind::Or(_)
                 | BoundPredKind::Not(_) => {}
             }
+        }
+
+        let mut bounds: BTreeMap<usize, ColBounds> = BTreeMap::new();
+        for p in bound {
+            collect_narrowing(p, &mut bounds);
         }
 
         #[derive(Debug)]
@@ -4677,11 +4744,13 @@ impl<E: Environment> TableEngine<E> {
         }
 
         let total_rows = self.table_row_count(&schema.name)? as f64;
+        let stats = self.load_table_stats(&schema.name)?;
         let full_cost = total_rows;
         let mut best: (f64, AccessPath) = (full_cost, AccessPath::FullScan);
         let index_batch_cost = 1.5;
 
         for (&col_idx, col) in &bounds {
+            let col_name = &schema.columns[col_idx].name;
             if let Some(val) = &col.eq {
                 if val.is_null() {
                     continue;
@@ -4695,7 +4764,13 @@ impl<E: Environment> TableEngine<E> {
                     let est_rows = if idx.unique {
                         1.0
                     } else {
-                        (total_rows * 0.1).max(1.0)
+                        match stats
+                            .as_ref()
+                            .and_then(|s| s.estimate_eq_rows(col_name, val))
+                        {
+                            Some(rows) => rows.max(0.0),
+                            None => (total_rows * 0.1).max(1.0),
+                        }
                     };
                     let cost = 1.0 + est_rows * index_batch_cost;
                     if cost < best.0 {
@@ -4708,13 +4783,85 @@ impl<E: Environment> TableEngine<E> {
                         );
                     }
                 }
+            } else if let Some(in_values) = &col.in_values {
+                let non_null: Vec<&Value> =
+                    in_values.iter().filter(|v| !v.is_null()).collect();
+                if non_null.is_empty() {
+                    continue;
+                }
+                let mut min_val = non_null[0].clone();
+                let mut max_val = non_null[0].clone();
+                for value in non_null.iter().skip(1) {
+                    if cmp_value(value, &min_val) == Ordering::Less {
+                        min_val = (*value).clone();
+                    }
+                    if cmp_value(value, &max_val) == Ordering::Greater {
+                        max_val = (*value).clone();
+                    }
+                }
+                let lower = Some((min_val, true));
+                let upper = Some((max_val, true));
+                let stats_rows = stats
+                    .as_ref()
+                    .and_then(|s| s.estimate_in_rows(col_name, in_values));
+                if col_idx == schema.pk_idx {
+                    let est_rows = stats_rows
+                        .unwrap_or_else(|| {
+                            ((total_rows * 0.1) * non_null.len() as f64)
+                                .min(total_rows)
+                                .max(1.0)
+                        })
+                        .max(0.0);
+                    let cost = 1.0 + est_rows * 0.6;
+                    if cost < best.0 {
+                        best = (
+                            cost,
+                            AccessPath::PkRange { lower, upper },
+                        );
+                    }
+                } else if let Some(idx) = schema.index_for_column(col_idx) {
+                    let est_rows = if idx.unique {
+                        stats_rows
+                            .map(|rows| rows.min(non_null.len() as f64))
+                            .unwrap_or(non_null.len() as f64)
+                    } else {
+                        stats_rows
+                            .unwrap_or_else(|| {
+                                ((total_rows * 0.1) * non_null.len() as f64)
+                                    .min(total_rows)
+                                    .max(1.0)
+                            })
+                            .max(0.0)
+                    };
+                    let cost = 1.0 + est_rows * index_batch_cost;
+                    if cost < best.0 {
+                        best = (
+                            cost,
+                            AccessPath::IndexRange {
+                                col_idx,
+                                lower,
+                                upper,
+                            },
+                        );
+                    }
+                }
             } else if col.lower.is_some() || col.upper.is_some() {
-                let selectivity = if col.lower.is_some() && col.upper.is_some() {
-                    0.1
-                } else {
-                    0.33
-                };
-                let est_rows = (total_rows * selectivity).max(1.0);
+                let stats_rows = stats.as_ref().and_then(|s| {
+                    s.estimate_range_rows(
+                        col_name,
+                        col.lower.as_ref().map(|(v, inc)| (v, *inc)),
+                        col.upper.as_ref().map(|(v, inc)| (v, *inc)),
+                    )
+                });
+                let est_rows = stats_rows.unwrap_or_else(|| {
+                    let selectivity = if col.lower.is_some() && col.upper.is_some() {
+                        0.1
+                    } else {
+                        0.33
+                    };
+                    (total_rows * selectivity).max(1.0)
+                });
+                let est_rows = est_rows.max(0.0);
                 if col_idx == schema.pk_idx {
                     // Row keys are already ordered by primary key; approximate a
                     // sequential range scan cost.
@@ -7361,6 +7508,12 @@ impl<E: Environment> TableEngine<E> {
                     tag: "TRUNCATE TABLE".to_string(),
                 })
             }
+            Stmt::AnalyzeTable { table } => {
+                self.analyze_table(&table)?;
+                Ok(QueryResult::Command {
+                    tag: "ANALYZE TABLE".to_string(),
+                })
+            }
             Stmt::CreateView {
                 name,
                 query_sql,
@@ -7627,6 +7780,55 @@ impl<E: Environment> TableEngine<E> {
                         ("index_name".to_string(), ColumnType::Text),
                         ("column_name".to_string(), ColumnType::Text),
                         ("is_unique".to_string(), ColumnType::Bool),
+                    ],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowStats { table } => {
+                let stats = match table {
+                    Some(table) => self.load_table_stats(&table)?.into_iter().collect(),
+                    None => self.list_table_stats()?,
+                };
+                let mut rows = Vec::new();
+                for table_stats in stats {
+                    for col in table_stats.columns.values() {
+                        let min_text = col
+                            .min
+                            .as_ref()
+                            .and_then(Value::format_pg_text)
+                            .unwrap_or_else(|| "NULL".to_string());
+                        let max_text = col
+                            .max
+                            .as_ref()
+                            .and_then(Value::format_pg_text)
+                            .unwrap_or_else(|| "NULL".to_string());
+                        rows.push(vec![
+                            Value::Text(table_stats.table.clone()),
+                            Value::Int(table_stats.row_count as i64),
+                            Value::Text(col.column.clone()),
+                            Value::Text(format!("{:?}", col.col_type)),
+                            Value::Int(col.null_count as i64),
+                            Value::Int(col.distinct_count as i64),
+                            Value::Text(min_text),
+                            Value::Text(max_text),
+                            Value::Float(col.avg_width),
+                            Value::Int(col.histogram.len() as i64),
+                        ]);
+                    }
+                }
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("table_name".to_string(), ColumnType::Text),
+                        ("row_count".to_string(), ColumnType::Int),
+                        ("column_name".to_string(), ColumnType::Text),
+                        ("column_type".to_string(), ColumnType::Text),
+                        ("null_count".to_string(), ColumnType::Int),
+                        ("distinct_count".to_string(), ColumnType::Int),
+                        ("min_value".to_string(), ColumnType::Text),
+                        ("max_value".to_string(), ColumnType::Text),
+                        ("avg_width".to_string(), ColumnType::Float),
+                        ("histogram_buckets".to_string(), ColumnType::Int),
                     ],
                     rows,
                     plan: ScanPlan::Literal,

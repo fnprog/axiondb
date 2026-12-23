@@ -8,12 +8,14 @@ use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
 use crate::codec::{
     catalog_function_bounds, catalog_function_key, catalog_meta_key, catalog_next_id_key,
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
-    catalog_view_bounds, catalog_view_key, decode_row, encode_key_value, encode_row,
-    encoded_value_len, index_scan_bounds, non_unique_index_key, non_unique_index_prefix_bounds,
-    prefix_end, row_key, row_scan_bounds, table_stats_key, unique_index_key,
+    catalog_view_bounds, catalog_view_key, column_stats_key, decode_row, encode_key_value,
+    encode_row, encoded_value_len, index_scan_bounds, non_unique_index_key,
+    non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
+    unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
+use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
     RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
@@ -737,6 +739,7 @@ impl<E: Environment> TableEngine<E> {
         batch.put(catalog_next_id_key(), (table_id + 1).to_be_bytes());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         batch.put(table_stats_key(table_id), 0u64.to_le_bytes().to_vec());
+        batch.delete(column_stats_key(table_id));
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(schema)
@@ -1336,6 +1339,10 @@ impl<E: Environment> TableEngine<E> {
             let encoded_pk = encode_key_value(&new_row[updated.pk_idx]);
             batch.put(row_key(updated.id, &encoded_pk), encode_row(&new_row));
         }
+        if let Some(mut stats) = self.load_table_stats_by_schema(&schema)? {
+            stats.columns.remove(column_name);
+            batch.put(column_stats_key(schema.id), stats.encode());
+        }
         let meta = self.next_catalog_info(updated.clone())?;
         batch.put(catalog_table_key(&updated.name), updated.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
@@ -1426,6 +1433,13 @@ impl<E: Environment> TableEngine<E> {
                 batch.put(catalog_table_key(&schema.name), schema.encode());
             }
         }
+        if let Some(mut stats) = self.load_table_stats_by_schema(&original)? {
+            if let Some(mut col_stats) = stats.columns.remove(old_name) {
+                col_stats.column = new_name.to_string();
+                stats.columns.insert(new_name.to_string(), col_stats);
+            }
+            batch.put(column_stats_key(original.id), stats.encode());
+        }
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
@@ -1439,6 +1453,7 @@ impl<E: Environment> TableEngine<E> {
         if rows.is_empty() {
             let mut batch = WriteBatch::new();
             batch.put(table_stats_key(schema.id), 0u64.to_le_bytes().to_vec());
+            batch.delete(column_stats_key(schema.id));
             self.store.apply_batch(&batch)?;
             self.finish_write()?;
         } else {
@@ -1485,6 +1500,7 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         batch.delete(table_stats_key(schema.id));
+        batch.delete(column_stats_key(schema.id));
         batch.delete(catalog_table_key(table));
         for trigger in self.list_triggers()? {
             if trigger.table == table {
@@ -2186,6 +2202,7 @@ impl<E: Environment> TableEngine<E> {
         let current = self.table_row_count(&schema.name)?;
         let updated = current.saturating_add(coerced_rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
+        batch.delete(column_stats_key(schema.id));
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for row in &coerced_rows {
@@ -2265,6 +2282,76 @@ impl<E: Environment> TableEngine<E> {
             ))),
             None => Ok(self.scan_schema_rows(&schema)?.len() as u64),
         }
+    }
+
+    fn load_table_stats_by_schema(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<Option<TableStats>, SchemaError> {
+        let Some(bytes) = self.store.get(&column_stats_key(schema.id))? else {
+            return Ok(None);
+        };
+        let stats = TableStats::decode(&bytes)?;
+        if stats.table_id != schema.id || stats.table != schema.name {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "table stats identity mismatch for table \"{}\"",
+                schema.name
+            )));
+        }
+        Ok(Some(stats))
+    }
+
+    /// Loads persisted per-column statistics for `table`, if analyzed and not invalidated.
+    pub fn load_table_stats(&self, table: &str) -> Result<Option<TableStats>, SchemaError> {
+        let schema = self.get_table(table)?;
+        self.load_table_stats_by_schema(&schema)
+    }
+
+    /// Computes fresh per-column statistics from the current rows without persisting them.
+    pub fn compute_table_stats(&self, table: &str) -> Result<TableStats, SchemaError> {
+        let schema = self.get_table(table)?;
+        let rows = self.scan_schema_rows(&schema)?;
+        Ok(compute_stats_snapshot(&schema, &rows))
+    }
+
+    /// Computes and atomically persists table/column statistics through the WAL.
+    pub fn analyze_table(&mut self, table: &str) -> Result<TableStats, SchemaError> {
+        let schema = self.get_table(table)?;
+        let rows = self.scan_schema_rows(&schema)?;
+        let stats = compute_stats_snapshot(&schema, &rows);
+        let mut batch = WriteBatch::new();
+        batch.put(
+            table_stats_key(schema.id),
+            stats.row_count.to_le_bytes().to_vec(),
+        );
+        batch.put(column_stats_key(schema.id), stats.encode());
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(stats)
+    }
+
+    /// Deletes persisted statistics for `table` atomically. Returns whether stats existed.
+    pub fn delete_table_stats(&mut self, table: &str) -> Result<bool, SchemaError> {
+        let schema = self.get_table(table)?;
+        let had = self.store.get(&column_stats_key(schema.id))?.is_some()
+            || self.store.get(&table_stats_key(schema.id))?.is_some();
+        let mut batch = WriteBatch::new();
+        batch.delete(table_stats_key(schema.id));
+        batch.delete(column_stats_key(schema.id));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(had)
+    }
+
+    /// Loads all currently persisted table statistics in deterministic table order.
+    pub fn list_table_stats(&self) -> Result<Vec<TableStats>, SchemaError> {
+        let mut out = Vec::new();
+        for name in self.list_tables()? {
+            if let Some(stats) = self.load_table_stats(&name)? {
+                out.push(stats);
+            }
+        }
+        Ok(out)
     }
 
     pub fn lookup_by_pk_range(
@@ -2393,6 +2480,9 @@ impl<E: Environment> TableEngine<E> {
         }
 
         let mut batch = WriteBatch::new();
+        for schema in schemas.values() {
+            batch.delete(column_stats_key(schema.id));
+        }
         for ((planned_table, _), (old_row, _)) in &plan {
             let schema = &schemas[planned_table];
             let old_pk = encode_key_value(&old_row[schema.pk_idx]);
@@ -2511,6 +2601,7 @@ impl<E: Environment> TableEngine<E> {
         let current = self.table_row_count(&schema.name)?;
         let updated = current.saturating_sub(rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
+        batch.delete(column_stats_key(schema.id));
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for row in rows {
