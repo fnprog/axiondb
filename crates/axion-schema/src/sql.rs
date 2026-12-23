@@ -394,6 +394,13 @@ enum JoinType {
     Left,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
 #[derive(Debug, Clone)]
 struct JoinClause {
     table: String,
@@ -452,6 +459,15 @@ enum Stmt {
     With {
         ctes: Vec<(String, Stmt)>,
         body: Box<Stmt>,
+    },
+    SetOp {
+        op: SetOpKind,
+        all: bool,
+        left: Box<Stmt>,
+        right: Box<Stmt>,
+        order_by: Vec<(String, bool)>,
+        limit: Option<usize>,
+        offset: Option<usize>,
     },
     NoOpCommand(String),
 }
@@ -904,6 +920,8 @@ impl<'a> Parser<'a> {
                     | "having"
                     | "offset"
                     | "union"
+                    | "intersect"
+                    | "except"
             ) {
                 None
             } else {
@@ -915,7 +933,7 @@ impl<'a> Parser<'a> {
         Ok((table, alias))
     }
 
-    fn parse_select(&mut self) -> Result<Stmt, SchemaError> {
+    fn parse_select_core(&mut self) -> Result<Stmt, SchemaError> {
         // Handle common driver/client handshake queries without a FROM clause.
         if let Some(Token::Int(v)) = self.peek().cloned() {
             if self.tokens.get(self.pos + 1).is_none_or(|t| *t == Token::Semicolon) {
@@ -1051,6 +1069,126 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        Ok(Stmt::Select {
+            projection,
+            table,
+            alias,
+            joins,
+            predicates,
+            group_by,
+            having,
+            distinct,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        })
+    }
+
+    fn parse_select(&mut self) -> Result<Stmt, SchemaError> {
+        let stmt = self.parse_set_union_expr()?;
+        let order_by = self.parse_order_by_clause()?;
+        let (limit, offset) = self.parse_limit_offset_clause()?;
+        Ok(match stmt {
+            Stmt::Select {
+                projection,
+                table,
+                alias,
+                joins,
+                predicates,
+                group_by,
+                having,
+                distinct,
+                ..
+            } => Stmt::Select {
+                projection,
+                table,
+                alias,
+                joins,
+                predicates,
+                group_by,
+                having,
+                distinct,
+                order_by,
+                limit,
+                offset,
+            },
+            Stmt::SetOp {
+                op, all, left, right, ..
+            } => Stmt::SetOp {
+                op,
+                all,
+                left,
+                right,
+                order_by,
+                limit,
+                offset,
+            },
+            other => other,
+        })
+    }
+
+    fn parse_set_union_expr(&mut self) -> Result<Stmt, SchemaError> {
+        let mut left = self.parse_set_intersect_expr()?;
+        loop {
+            let (op, all) = if self.eat_ident("union") {
+                let all = if self.eat_ident("all") {
+                    true
+                } else {
+                    let _ = self.eat_ident("distinct");
+                    false
+                };
+                (SetOpKind::Union, all)
+            } else if self.eat_ident("except") {
+                let all = if self.eat_ident("all") {
+                    true
+                } else {
+                    let _ = self.eat_ident("distinct");
+                    false
+                };
+                (SetOpKind::Except, all)
+            } else {
+                break;
+            };
+            self.expect_kw("select")?;
+            let right = self.parse_set_intersect_expr()?;
+            left = Stmt::SetOp {
+                op,
+                all,
+                left: Box::new(left),
+                right: Box::new(right),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_set_intersect_expr(&mut self) -> Result<Stmt, SchemaError> {
+        let mut left = self.parse_select_core()?;
+        while self.eat_ident("intersect") {
+            let all = if self.eat_ident("all") {
+                true
+            } else {
+                let _ = self.eat_ident("distinct");
+                false
+            };
+            self.expect_kw("select")?;
+            let right = self.parse_select_core()?;
+            left = Stmt::SetOp {
+                op: SetOpKind::Intersect,
+                all,
+                left: Box::new(left),
+                right: Box::new(right),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_order_by_clause(&mut self) -> Result<Vec<(String, bool)>, SchemaError> {
         let mut order_by = Vec::new();
         if self.eat_ident("order") {
             self.expect_kw("by")?;
@@ -1069,7 +1207,10 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        Ok(order_by)
+    }
 
+    fn parse_limit_offset_clause(&mut self) -> Result<(Option<usize>, Option<usize>), SchemaError> {
         let mut limit = None;
         let mut offset = None;
         loop {
@@ -1105,20 +1246,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
-        Ok(Stmt::Select {
-            projection,
-            table,
-            alias,
-            joins,
-            predicates,
-            group_by,
-            having,
-            distinct,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((limit, offset))
     }
 
     fn parse_update(&mut self) -> Result<Stmt, SchemaError> {
@@ -1556,6 +1684,74 @@ pub(crate) fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> b
         pi += 1;
     }
     pi == tokens.len()
+}
+
+fn combine_set_rows(
+    op: SetOpKind,
+    all: bool,
+    left: Vec<Vec<Value>>,
+    right: Vec<Vec<Value>>,
+) -> Vec<Vec<Value>> {
+    match op {
+        SetOpKind::Union => {
+            let combined: Vec<Vec<Value>> = left.into_iter().chain(right).collect();
+            if all {
+                combined
+            } else {
+                dedup_rows(combined)
+            }
+        }
+        SetOpKind::Intersect => {
+            let mut right_counts: BTreeMap<Vec<Value>, usize> = BTreeMap::new();
+            for row in right {
+                *right_counts.entry(row).or_insert(0) += 1;
+            }
+            let mut out = Vec::new();
+            if all {
+                for row in left {
+                    if let Some(count) = right_counts.get_mut(&row) {
+                        if *count > 0 {
+                            *count -= 1;
+                            out.push(row);
+                        }
+                    }
+                }
+            } else {
+                let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
+                for row in left {
+                    if right_counts.contains_key(&row) && seen.insert(row.clone()) {
+                        out.push(row);
+                    }
+                }
+            }
+            out
+        }
+        SetOpKind::Except => {
+            if all {
+                let mut right_counts: BTreeMap<Vec<Value>, usize> = BTreeMap::new();
+                for row in right {
+                    *right_counts.entry(row).or_insert(0) += 1;
+                }
+                let mut out = Vec::new();
+                for row in left {
+                    if let Some(count) = right_counts.get_mut(&row) {
+                        if *count > 0 {
+                            *count -= 1;
+                            continue;
+                        }
+                    }
+                    out.push(row);
+                }
+                out
+            } else {
+                let right_set: BTreeSet<Vec<Value>> = right.into_iter().collect();
+                let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
+                left.into_iter()
+                    .filter(|row| !right_set.contains(row) && seen.insert(row.clone()))
+                    .collect()
+            }
+        }
+    }
 }
 
 fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
@@ -2208,6 +2404,63 @@ impl<E: Environment> TableEngine<E> {
                         "subquery must be a SELECT returning rows".to_string(),
                     )),
                 }
+            }
+            Stmt::SetOp {
+                op,
+                all,
+                left,
+                right,
+                order_by,
+                limit,
+                offset,
+            } => {
+                let (left_cols, left_rows) =
+                    self.eval_subquery(left, ctes, outer, filters)?;
+                let (right_cols, right_rows) =
+                    self.eval_subquery(right, ctes, outer, filters)?;
+                if left_cols.len() != right_cols.len() {
+                    return Err(SchemaError::ParseError(format!(
+                        "set operation column count mismatch: left has {}, right has {}",
+                        left_cols.len(),
+                        right_cols.len()
+                    )));
+                }
+                for ((_, left_type), (_, right_type)) in left_cols.iter().zip(&right_cols) {
+                    if left_type != right_type
+                        && !matches!(
+                            (left_type, right_type),
+                            (ColumnType::Int, ColumnType::Float)
+                                | (ColumnType::Float, ColumnType::Int)
+                        )
+                    {
+                        return Err(SchemaError::ParseError(format!(
+                            "set operation column type mismatch: {left_type:?} vs {right_type:?}"
+                        )));
+                    }
+                }
+                let mut rows = combine_set_rows(*op, *all, left_rows, right_rows);
+                if !order_by.is_empty() {
+                    let mut order_spec = Vec::with_capacity(order_by.len());
+                    for (order_col, asc) in order_by {
+                        let unqualified = order_col.rsplit('.').next().unwrap_or(order_col);
+                        let idx = left_cols
+                            .iter()
+                            .position(|(name, _)| name == order_col || name == unqualified)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(order_col.clone()))?;
+                        order_spec.push((idx, *asc));
+                    }
+                    rows.sort_by(|a, b| {
+                        for &(idx, asc) in &order_spec {
+                            let ord = cmp_value(&a[idx], &b[idx]);
+                            if ord != Ordering::Equal {
+                                return if asc { ord } else { ord.reverse() };
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
+                let rows = apply_offset_limit(rows, *offset, *limit);
+                Ok((left_cols, rows))
             }
             Stmt::SelectLiteral {
                 name,
@@ -3212,6 +3465,32 @@ impl<E: Environment> TableEngine<E> {
                     tag: format!("DELETE {deleted}"),
                 })
             }
+            Stmt::SetOp {
+                op,
+                all,
+                left,
+                right,
+                order_by,
+                limit,
+                offset,
+            } => {
+                let stmt = Stmt::SetOp {
+                    op,
+                    all,
+                    left,
+                    right,
+                    order_by,
+                    limit,
+                    offset,
+                };
+                let ctes = BTreeMap::new();
+                let (columns, rows) = self.eval_subquery(&stmt, &ctes, None, filters)?;
+                Ok(QueryResult::Rows {
+                    columns,
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
             Stmt::ShowTables => {
                 let names = self.list_tables()?;
                 let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
@@ -3256,6 +3535,32 @@ impl<E: Environment> TableEngine<E> {
                         filters,
                         None,
                     ),
+                    Stmt::SetOp {
+                        op,
+                        all,
+                        left,
+                        right,
+                        order_by,
+                        limit,
+                        offset,
+                    } => {
+                        let stmt = Stmt::SetOp {
+                            op,
+                            all,
+                            left,
+                            right,
+                            order_by,
+                            limit,
+                            offset,
+                        };
+                        let (columns, rows) =
+                            self.eval_subquery(&stmt, &cte_map, None, filters)?;
+                        Ok(QueryResult::Rows {
+                            columns,
+                            rows,
+                            plan: ScanPlan::Literal,
+                        })
+                    }
                     other => Err(SchemaError::ParseError(format!(
                         "WITH body must be a SELECT, got {other:?}"
                     ))),

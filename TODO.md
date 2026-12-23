@@ -118,6 +118,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL `GROUP BY` and aggregate SELECT items (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) with aliases, ordering, `LIMIT`, joins/CTEs/subqueries, and empty-input semantics
 - [x] SQL `HAVING` filters over aggregate comparisons/`IS [NOT] NULL`, grouped columns, and LIKE/ILIKE predicates
 - [x] SQL `SELECT DISTINCT` and `LIMIT`/`OFFSET` pagination across scan, join, grouped, window, CTE, and subquery paths
+- [x] SQL set operations (`UNION`/`UNION ALL`, `INTERSECT`/`INTERSECT ALL`, `EXCEPT`/`EXCEPT ALL`) with precedence, compatibility checks, ordering/pagination, CTE/subquery support, and multiset ALL semantics
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
