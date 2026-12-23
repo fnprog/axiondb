@@ -1,0 +1,10 @@
+[package]
+name = "axion-parallel"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic std-only parallel query execution helpers for AxionDB edge workloads"
+
+[dependencies]
+axion-columnar = { path = "../axion-columnar" }
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
