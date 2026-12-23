@@ -29,6 +29,13 @@ impl NullBitmap {
         Self { bytes, len }
     }
 
+    pub fn new_all_null(len: usize) -> Self {
+        Self {
+            bytes: vec![0u8; len.div_ceil(8)],
+            len,
+        }
+    }
+
     pub fn from_bytes(bytes: Vec<u8>, len: usize) -> IoResult<Self> {
         let expected = len.div_ceil(8);
         if bytes.len() != expected {
@@ -199,6 +206,187 @@ impl ColumnArray {
             _ => None,
         }
     }
+    pub fn take(&self, rows: &[usize]) -> IoResult<Self> {
+        gather_column(self, rows.len(), |i| Some(rows[i]))
+    }
+}
+
+pub(crate) fn push_offset(offsets: &mut Vec<u32>, data_len: usize) -> IoResult<()> {
+    let off = u32::try_from(data_len).map_err(|_| {
+        IoError::InvalidInput("columnar string/binary buffer exceeds u32 offsets".to_string())
+    })?;
+    offsets.push(off);
+    Ok(())
+}
+
+pub(crate) fn gather_column<F: Fn(usize) -> Option<usize>>(
+    col: &ColumnArray,
+    out_len: usize,
+    row_at: F,
+) -> IoResult<ColumnArray> {
+    let resolve = |out_row: usize| -> IoResult<Option<usize>> {
+        match row_at(out_row) {
+            None => Ok(None),
+            Some(idx) => {
+                if idx >= col.len() {
+                    return Err(IoError::InvalidInput(format!(
+                        "row index {idx} out of bounds for column of {} rows",
+                        col.len()
+                    )));
+                }
+                Ok(Some(idx))
+            }
+        }
+    };
+
+    match col {
+        ColumnArray::Int64 {
+            values: src,
+            validity: src_valid,
+        } => {
+            let mut values = Vec::with_capacity(out_len);
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        values.push(src[idx]);
+                    }
+                    _ => {
+                        validity.push(false);
+                        values.push(0);
+                    }
+                }
+            }
+            Ok(ColumnArray::Int64 { values, validity })
+        }
+        ColumnArray::Float64 {
+            values: src,
+            validity: src_valid,
+        } => {
+            let mut values = Vec::with_capacity(out_len);
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        values.push(src[idx]);
+                    }
+                    _ => {
+                        validity.push(false);
+                        values.push(0.0);
+                    }
+                }
+            }
+            Ok(ColumnArray::Float64 { values, validity })
+        }
+        ColumnArray::Bool {
+            values: src,
+            validity: src_valid,
+        } => {
+            let mut values = Vec::with_capacity(out_len);
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        values.push(src[idx]);
+                    }
+                    _ => {
+                        validity.push(false);
+                        values.push(false);
+                    }
+                }
+            }
+            Ok(ColumnArray::Bool { values, validity })
+        }
+        ColumnArray::Utf8 {
+            offsets: src_offsets,
+            data: src_data,
+            validity: src_valid,
+        }
+        | ColumnArray::Binary {
+            offsets: src_offsets,
+            data: src_data,
+            validity: src_valid,
+        } => {
+            let is_utf8 = matches!(col, ColumnArray::Utf8 { .. });
+            let mut offsets = Vec::with_capacity(out_len + 1);
+            offsets.push(0);
+            let mut data = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        let start = src_offsets[idx] as usize;
+                        let end = src_offsets[idx + 1] as usize;
+                        if start > end || end > src_data.len() {
+                            return Err(IoError::InvalidInput(
+                                "invalid string/binary offsets during gather".to_string(),
+                            ));
+                        }
+                        data.extend_from_slice(&src_data[start..end]);
+                    }
+                    _ => validity.push(false),
+                }
+                push_offset(&mut offsets, data.len())?;
+            }
+            if is_utf8 {
+                Ok(ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                })
+            } else {
+                Ok(ColumnArray::Binary {
+                    offsets,
+                    data,
+                    validity,
+                })
+            }
+        }
+        ColumnArray::Date32 {
+            values: src,
+            validity: src_valid,
+        } => {
+            let mut values = Vec::with_capacity(out_len);
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        values.push(src[idx]);
+                    }
+                    _ => {
+                        validity.push(false);
+                        values.push(0);
+                    }
+                }
+            }
+            Ok(ColumnArray::Date32 { values, validity })
+        }
+        ColumnArray::Timestamp64 {
+            values: src,
+            validity: src_valid,
+        } => {
+            let mut values = Vec::with_capacity(out_len);
+            let mut validity = NullBitmap::new_empty();
+            for i in 0..out_len {
+                match resolve(i)? {
+                    Some(idx) if src_valid.is_valid(idx) => {
+                        validity.push(true);
+                        values.push(src[idx]);
+                    }
+                    _ => {
+                        validity.push(false);
+                        values.push(0);
+                    }
+                }
+            }
+            Ok(ColumnArray::Timestamp64 { values, validity })
+        }
+    }
 }
 
 /// Columnar batch mirroring Apache Arrow's `RecordBatch` structure.
@@ -210,7 +398,11 @@ pub struct ColumnBatch {
 }
 
 impl ColumnBatch {
-    pub fn new(schema: Vec<(String, ColumnType)>, columns: Vec<ColumnArray>, num_rows: usize) -> Self {
+    pub fn new(
+        schema: Vec<(String, ColumnType)>,
+        columns: Vec<ColumnArray>,
+        num_rows: usize,
+    ) -> Self {
         assert_eq!(schema.len(), columns.len());
         for col in &columns {
             assert_eq!(col.len(), num_rows);

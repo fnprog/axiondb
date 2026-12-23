@@ -3,9 +3,23 @@
 pub mod array;
 pub mod exec;
 pub mod export;
+pub mod expr;
+pub mod join;
 pub mod segment;
+pub mod selection;
+pub mod sort;
 
 pub use array::{ColumnArray, ColumnBatch, NullBitmap};
-pub use exec::{aggregate, filter_batch, group_by_aggregate, AggFunc, ColumnPredicate};
+pub use exec::{
+    aggregate, filter_batch, filter_batch_expr, filter_bitmap, filter_bitmap_expr,
+    group_by_aggregate, hash_group_by_aggregate, AggFunc, ColumnPredicate, FilterExpr,
+};
 pub use export::{pivot_rows_to_batch, TableColumnarExport};
+pub use expr::{
+    eval_expr, project_batch, project_batch_named, project_batch_selected, BinaryOp, ScalarExpr,
+    ScalarFunc,
+};
+pub use join::{hash_join, hash_join_batch, hash_join_indices, JoinResult, JoinType};
 pub use segment::{read_segment, read_segment_projected, write_segment};
+pub use selection::SelectionBitmap;
+pub use sort::{sort_batch, sort_indices, sort_selection, take_batch, top_k, top_k_batch, SortKey};

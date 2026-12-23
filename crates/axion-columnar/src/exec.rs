@@ -1,4 +1,4 @@
-//! Vectorized filter and aggregation kernels over `ColumnBatch`.
+//! Vectorized filter, projection glue, aggregation, and hash grouping kernels.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use axion_schema::{cmp_value, Value};
 
 use crate::array::{ColumnArray, ColumnBatch};
+use crate::selection::SelectionBitmap;
 
 #[derive(Debug, Clone)]
 pub enum ColumnPredicate {
@@ -16,6 +17,34 @@ pub enum ColumnPredicate {
     Gt(usize, Value),
     Ge(usize, Value),
     IsNotNull(usize),
+    IsNull(usize),
+}
+
+/// Boolean predicate tree with SQL three-valued NULL semantics (`AND`/`OR`/`NOT`).
+#[derive(Debug, Clone)]
+pub enum FilterExpr {
+    Pred(ColumnPredicate),
+    And(Vec<FilterExpr>),
+    Or(Vec<FilterExpr>),
+    Not(Box<FilterExpr>),
+}
+
+impl FilterExpr {
+    pub fn pred(pred: ColumnPredicate) -> Self {
+        FilterExpr::Pred(pred)
+    }
+
+    pub fn and(exprs: Vec<FilterExpr>) -> Self {
+        FilterExpr::And(exprs)
+    }
+
+    pub fn or(exprs: Vec<FilterExpr>) -> Self {
+        FilterExpr::Or(exprs)
+    }
+
+    pub fn not(expr: FilterExpr) -> Self {
+        FilterExpr::Not(Box::new(expr))
+    }
 }
 
 fn eval_cmp(ord: Ordering, pred: &ColumnPredicate) -> bool {
@@ -26,116 +55,345 @@ fn eval_cmp(ord: Ordering, pred: &ColumnPredicate) -> bool {
         ColumnPredicate::Le(_, _) => ord != Ordering::Greater,
         ColumnPredicate::Gt(_, _) => ord == Ordering::Greater,
         ColumnPredicate::Ge(_, _) => ord != Ordering::Less,
-        ColumnPredicate::IsNotNull(_) => true,
+        ColumnPredicate::IsNotNull(_) | ColumnPredicate::IsNull(_) => true,
     }
 }
 
-fn eval_predicate_on_col(arr: &ColumnArray, pred: &ColumnPredicate, mask: &mut [bool]) {
-    match (arr, pred) {
-        (_, ColumnPredicate::IsNotNull(_)) => {
-            let validity = arr.validity();
-            for (row, keep) in mask.iter_mut().enumerate() {
-                if *keep && !validity.is_valid(row) {
-                    *keep = false;
-                }
-            }
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn cell_bytes<'a>(offsets: &'a [u32], data: &'a [u8], row: usize) -> Option<&'a [u8]> {
+    let end_idx = row.checked_add(1)?;
+    if end_idx >= offsets.len() {
+        return None;
+    }
+    let start = offsets[row] as usize;
+    let end = offsets[end_idx] as usize;
+    if start > end || end > data.len() {
+        None
+    } else {
+        Some(&data[start..end])
+    }
+}
+
+struct TruthMask {
+    t: SelectionBitmap,
+    f: SelectionBitmap,
+}
+
+impl TruthMask {
+    fn new(len: usize) -> Self {
+        Self {
+            t: SelectionBitmap::new_none(len),
+            f: SelectionBitmap::new_none(len),
         }
-        (ColumnArray::Int64 { values, validity }, p) => {
-            let rhs = match p {
-                ColumnPredicate::Eq(_, v)
-                | ColumnPredicate::Neq(_, v)
-                | ColumnPredicate::Lt(_, v)
-                | ColumnPredicate::Le(_, v)
-                | ColumnPredicate::Gt(_, v)
-                | ColumnPredicate::Ge(_, v) => match v {
-                    Value::Int(x) => *x,
-                    _ => {
-                        mask.fill(false);
-                        return;
-                    }
-                },
-                ColumnPredicate::IsNotNull(_) => unreachable!(),
-            };
-            for (row, keep) in mask.iter_mut().enumerate() {
-                if *keep && (!validity.is_valid(row) || !eval_cmp(values[row].cmp(&rhs), p)) {
-                    *keep = false;
-                }
-            }
-        }
-        (ColumnArray::Float64 { values, validity }, p) => {
-            let rhs = match p {
-                ColumnPredicate::Eq(_, v)
-                | ColumnPredicate::Neq(_, v)
-                | ColumnPredicate::Lt(_, v)
-                | ColumnPredicate::Le(_, v)
-                | ColumnPredicate::Gt(_, v)
-                | ColumnPredicate::Ge(_, v) => match v {
-                    Value::Float(x) => *x,
-                    Value::Int(x) => *x as f64,
-                    _ => {
-                        mask.fill(false);
-                        return;
-                    }
-                },
-                ColumnPredicate::IsNotNull(_) => unreachable!(),
-            };
-            for (row, keep) in mask.iter_mut().enumerate() {
-                if *keep
-                    && (!validity.is_valid(row) || !eval_cmp(values[row].total_cmp(&rhs), p))
-                {
-                    *keep = false;
-                }
-            }
-        }
-        (_, p) => {
-            let rhs = match p {
-                ColumnPredicate::Eq(_, v)
-                | ColumnPredicate::Neq(_, v)
-                | ColumnPredicate::Lt(_, v)
-                | ColumnPredicate::Le(_, v)
-                | ColumnPredicate::Gt(_, v)
-                | ColumnPredicate::Ge(_, v) => v,
-                ColumnPredicate::IsNotNull(_) => unreachable!(),
-            };
-            if rhs.is_null() {
-                mask.fill(false);
-                return;
-            }
-            for (row, keep) in mask.iter_mut().enumerate() {
-                if *keep {
-                    let v = arr.get_value(row);
-                    if v.is_null() || !eval_cmp(cmp_value(&v, rhs), p) {
-                        *keep = false;
-                    }
-                }
+    }
+
+    fn mark_true(&mut self, row: usize) {
+        self.t.set(row, true);
+    }
+
+    fn mark_false(&mut self, row: usize) {
+        self.f.set(row, true);
+    }
+
+    fn mark_cmp(&mut self, row: usize, ord: Option<Ordering>, pred: &ColumnPredicate) {
+        if let Some(ord) = ord {
+            if eval_cmp(ord, pred) {
+                self.t.set(row, true);
+            } else {
+                self.f.set(row, true);
             }
         }
     }
+}
+
+fn for_each_row<F: FnMut(usize)>(len: usize, universe: Option<&[usize]>, mut f: F) {
+    match universe {
+        Some(rows) => {
+            for &row in rows {
+                if row < len {
+                    f(row);
+                }
+            }
+        }
+        None => {
+            for row in 0..len {
+                f(row);
+            }
+        }
+    }
+}
+
+fn eval_predicate_mask(
+    batch: &ColumnBatch,
+    pred: &ColumnPredicate,
+    universe: Option<&[usize]>,
+) -> TruthMask {
+    let len = batch.num_rows;
+    let mut out = TruthMask::new(len);
+    let col_idx = match pred {
+        ColumnPredicate::Eq(c, _)
+        | ColumnPredicate::Neq(c, _)
+        | ColumnPredicate::Lt(c, _)
+        | ColumnPredicate::Le(c, _)
+        | ColumnPredicate::Gt(c, _)
+        | ColumnPredicate::Ge(c, _)
+        | ColumnPredicate::IsNotNull(c)
+        | ColumnPredicate::IsNull(c) => *c,
+    };
+    let arr = &batch.columns[col_idx];
+    let validity = arr.validity();
+
+    match pred {
+        ColumnPredicate::IsNotNull(_) => {
+            for_each_row(len, universe, |row| {
+                if validity.is_valid(row) {
+                    out.mark_true(row);
+                } else {
+                    out.mark_false(row);
+                }
+            });
+            return out;
+        }
+        ColumnPredicate::IsNull(_) => {
+            for_each_row(len, universe, |row| {
+                if validity.is_valid(row) {
+                    out.mark_false(row);
+                } else {
+                    out.mark_true(row);
+                }
+            });
+            return out;
+        }
+        _ => {}
+    }
+
+    let rhs = match pred {
+        ColumnPredicate::Eq(_, v)
+        | ColumnPredicate::Neq(_, v)
+        | ColumnPredicate::Lt(_, v)
+        | ColumnPredicate::Le(_, v)
+        | ColumnPredicate::Gt(_, v)
+        | ColumnPredicate::Ge(_, v) => v,
+        _ => unreachable!(),
+    };
+
+    if rhs.is_null() {
+        // Comparisons with NULL are UNKNOWN for every row.
+        return out;
+    }
+
+    match arr {
+        ColumnArray::Int64 {
+            values,
+            validity: valid,
+        } => match rhs {
+            Value::Int(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        out.mark_cmp(row, Some(values[row].cmp(rhs)), pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+        ColumnArray::Float64 {
+            values,
+            validity: valid,
+        } => {
+            let rhs_opt = match rhs {
+                Value::Float(v) => Some(*v),
+                Value::Int(v) => Some(*v as f64),
+                _ => None,
+            };
+            match rhs_opt {
+                Some(rhs) => {
+                    let rhs = norm_f64(rhs);
+                    for_each_row(len, universe, |row| {
+                        if valid.is_valid(row) {
+                            let ord = norm_f64(values[row]).total_cmp(&rhs);
+                            out.mark_cmp(row, Some(ord), pred);
+                        }
+                    });
+                }
+                None => for_each_row(len, universe, |row| out.mark_false(row)),
+            }
+        }
+        ColumnArray::Bool {
+            values,
+            validity: valid,
+        } => match rhs {
+            Value::Bool(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        out.mark_cmp(row, Some(values[row].cmp(rhs)), pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+        ColumnArray::Utf8 {
+            offsets,
+            data,
+            validity: valid,
+        } => match rhs {
+            Value::Text(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        let ord =
+                            cell_bytes(offsets, data, row).map(|bytes| bytes.cmp(rhs.as_bytes()));
+                        out.mark_cmp(row, ord, pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+        ColumnArray::Binary {
+            offsets,
+            data,
+            validity: valid,
+        } => match rhs {
+            Value::Blob(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        let ord =
+                            cell_bytes(offsets, data, row).map(|bytes| bytes.cmp(rhs.as_slice()));
+                        out.mark_cmp(row, ord, pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+        ColumnArray::Date32 {
+            values,
+            validity: valid,
+        } => match rhs {
+            Value::Date(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        out.mark_cmp(row, Some(values[row].cmp(rhs)), pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+        ColumnArray::Timestamp64 {
+            values,
+            validity: valid,
+        } => match rhs {
+            Value::Timestamp(rhs) => {
+                for_each_row(len, universe, |row| {
+                    if valid.is_valid(row) {
+                        out.mark_cmp(row, Some(values[row].cmp(rhs)), pred);
+                    }
+                });
+            }
+            _ => for_each_row(len, universe, |row| out.mark_false(row)),
+        },
+    }
+    out
+}
+
+fn combine_and(mut left: TruthMask, right: TruthMask) -> TruthMask {
+    left.t.and_assign(&right.t);
+    left.f.or_assign(&right.f);
+    left
+}
+
+fn combine_or(mut left: TruthMask, right: TruthMask) -> TruthMask {
+    left.t.or_assign(&right.t);
+    left.f.and_assign(&right.f);
+    left
+}
+
+fn universe_truth(len: usize, universe: Option<&[usize]>, true_value: bool) -> TruthMask {
+    let mut out = TruthMask::new(len);
+    for_each_row(len, universe, |row| {
+        if true_value {
+            out.t.set(row, true);
+        } else {
+            out.f.set(row, true);
+        }
+    });
+    out
+}
+
+fn eval_filter_expr(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    universe: Option<&[usize]>,
+) -> TruthMask {
+    let len = batch.num_rows;
+    match expr {
+        FilterExpr::Pred(pred) => eval_predicate_mask(batch, pred, universe),
+        FilterExpr::Not(inner) => {
+            let mut mask = eval_filter_expr(batch, inner, universe);
+            std::mem::swap(&mut mask.t, &mut mask.f);
+            mask
+        }
+        FilterExpr::And(children) => {
+            if children.is_empty() {
+                return universe_truth(len, universe, true);
+            }
+            let mut iter = children.iter();
+            let first = iter.next().unwrap();
+            let mut acc = eval_filter_expr(batch, first, universe);
+            for child in iter {
+                let rhs = eval_filter_expr(batch, child, universe);
+                acc = combine_and(acc, rhs);
+            }
+            acc
+        }
+        FilterExpr::Or(children) => {
+            if children.is_empty() {
+                return universe_truth(len, universe, false);
+            }
+            let mut iter = children.iter();
+            let first = iter.next().unwrap();
+            let mut acc = eval_filter_expr(batch, first, universe);
+            for child in iter {
+                let rhs = eval_filter_expr(batch, child, universe);
+                acc = combine_or(acc, rhs);
+            }
+            acc
+        }
+    }
+}
+
+/// Evaluates predicates as a conjunction and returns the matching-row bitmap.
+pub fn filter_bitmap(batch: &ColumnBatch, preds: &[ColumnPredicate]) -> SelectionBitmap {
+    if preds.is_empty() {
+        return SelectionBitmap::new_all(batch.num_rows);
+    }
+    let expr = FilterExpr::And(preds.iter().cloned().map(FilterExpr::Pred).collect());
+    eval_filter_expr(batch, &expr, None).t
+}
+
+/// Evaluates a three-valued predicate tree over `batch`, restricted to `selection`.
+pub fn filter_bitmap_expr(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    selection: Option<&SelectionBitmap>,
+) -> SelectionBitmap {
+    let indices = selection.map(|s| s.indices());
+    let universe = indices.as_deref();
+    eval_filter_expr(batch, expr, universe).t
+}
+
+/// Evaluates a three-valued predicate tree and returns matching row indices in ascending order.
+pub fn filter_batch_expr(batch: &ColumnBatch, expr: &FilterExpr) -> Vec<usize> {
+    eval_filter_expr(batch, expr, None).t.indices()
 }
 
 /// Evaluates column predicates across `batch` and returns matching row indices.
 pub fn filter_batch(batch: &ColumnBatch, preds: &[ColumnPredicate]) -> Vec<usize> {
-    let mut mask = vec![true; batch.num_rows];
-    for p in preds {
-        let col_idx = match p {
-            ColumnPredicate::Eq(c, _)
-            | ColumnPredicate::Neq(c, _)
-            | ColumnPredicate::Lt(c, _)
-            | ColumnPredicate::Le(c, _)
-            | ColumnPredicate::Gt(c, _)
-            | ColumnPredicate::Ge(c, _)
-            | ColumnPredicate::IsNotNull(c) => *c,
-        };
-        eval_predicate_on_col(&batch.columns[col_idx], p, &mut mask);
-    }
-
-    let mut out = Vec::new();
-    for (row, keep) in mask.into_iter().enumerate() {
-        if keep {
-            out.push(row);
-        }
-    }
-    out
+    filter_bitmap(batch, preds).indices()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +407,66 @@ pub enum AggFunc {
 
 enum AggAccum {
     Count(i64),
-    Sum { int_sum: i64, float_sum: f64, is_float: bool, count: usize },
+    Sum {
+        int_sum: i64,
+        float_sum: f64,
+        is_float: bool,
+        count: usize,
+    },
     Min(Option<Value>),
     Max(Option<Value>),
-    Avg { sum: f64, count: usize },
+    Avg {
+        sum: f64,
+        count: usize,
+    },
+}
+
+fn cmp_cell_to_value(col: &ColumnArray, row: usize, other: &Value) -> Ordering {
+    match (col, other) {
+        (ColumnArray::Int64 { values, .. }, Value::Int(v)) => values[row].cmp(v),
+        (ColumnArray::Float64 { values, .. }, Value::Float(v)) => {
+            norm_f64(values[row]).total_cmp(&norm_f64(*v))
+        }
+        (ColumnArray::Bool { values, .. }, Value::Bool(v)) => values[row].cmp(v),
+        (ColumnArray::Utf8 { offsets, data, .. }, Value::Text(s)) => {
+            match cell_bytes(offsets, data, row) {
+                Some(bytes) => bytes.cmp(s.as_bytes()),
+                None => Ordering::Less,
+            }
+        }
+        (ColumnArray::Binary { offsets, data, .. }, Value::Blob(b)) => {
+            match cell_bytes(offsets, data, row) {
+                Some(bytes) => bytes.cmp(b.as_slice()),
+                None => Ordering::Less,
+            }
+        }
+        (ColumnArray::Date32 { values, .. }, Value::Date(v)) => values[row].cmp(v),
+        (ColumnArray::Timestamp64 { values, .. }, Value::Timestamp(v)) => values[row].cmp(v),
+        _ => cmp_value(&col.get_value(row), other),
+    }
+}
+
+fn update_value_from_cell(col: &ColumnArray, row: usize, dst: &mut Value) {
+    match (col, dst) {
+        (ColumnArray::Int64 { values, .. }, Value::Int(v)) => *v = values[row],
+        (ColumnArray::Float64 { values, .. }, Value::Float(v)) => *v = values[row],
+        (ColumnArray::Bool { values, .. }, Value::Bool(v)) => *v = values[row],
+        (ColumnArray::Utf8 { offsets, data, .. }, Value::Text(s)) => {
+            s.clear();
+            if let Some(bytes) = cell_bytes(offsets, data, row) {
+                s.push_str(&String::from_utf8_lossy(bytes));
+            }
+        }
+        (ColumnArray::Binary { offsets, data, .. }, Value::Blob(b)) => {
+            b.clear();
+            if let Some(bytes) = cell_bytes(offsets, data, row) {
+                b.extend_from_slice(bytes);
+            }
+        }
+        (ColumnArray::Date32 { values, .. }, Value::Date(v)) => *v = values[row],
+        (ColumnArray::Timestamp64 { values, .. }, Value::Timestamp(v)) => *v = values[row],
+        (_, dst) => *dst = col.get_value(row),
+    }
 }
 
 impl AggAccum {
@@ -174,7 +488,6 @@ impl AggAccum {
     fn feed(&mut self, batch: &ColumnBatch, func: AggFunc, row: usize) {
         match (self, func) {
             (AggAccum::Count(c), AggFunc::Count) => {
-                let _ = (batch, row);
                 *c += 1;
             }
             (
@@ -185,55 +498,73 @@ impl AggAccum {
                     count,
                 },
                 AggFunc::Sum(col),
-            ) => match batch.get_value(col, row) {
-                Value::Int(i) => {
-                    *int_sum += i;
-                    *count += 1;
+            ) => {
+                let arr = &batch.columns[col];
+                if arr.is_null(row) {
+                    return;
                 }
-                Value::Float(f) => {
-                    *is_float = true;
-                    *float_sum += f;
-                    *count += 1;
+                match arr {
+                    ColumnArray::Int64 { values, .. } => {
+                        *int_sum += values[row];
+                        *count += 1;
+                    }
+                    ColumnArray::Float64 { values, .. } => {
+                        *is_float = true;
+                        *float_sum += values[row];
+                        *count += 1;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
+            (AggAccum::Avg { sum, count }, AggFunc::Avg(col)) => {
+                let arr = &batch.columns[col];
+                if arr.is_null(row) {
+                    return;
+                }
+                match arr {
+                    ColumnArray::Int64 { values, .. } => {
+                        *sum += values[row] as f64;
+                        *count += 1;
+                    }
+                    ColumnArray::Float64 { values, .. } => {
+                        *sum += values[row];
+                        *count += 1;
+                    }
+                    _ => {}
+                }
+            }
             (AggAccum::Min(cur), AggFunc::Min(col)) => {
-                let v = batch.get_value(col, row);
-                if !v.is_null() {
+                let arr = &batch.columns[col];
+                if arr.is_null(row) {
+                    return;
+                }
+                let replace = match cur {
+                    None => true,
+                    Some(existing) => cmp_cell_to_value(arr, row, existing) == Ordering::Less,
+                };
+                if replace {
                     match cur {
-                        None => *cur = Some(v),
-                        Some(existing) => {
-                            if cmp_value(&v, existing) == Ordering::Less {
-                                *existing = v;
-                            }
-                        }
+                        None => *cur = Some(arr.get_value(row)),
+                        Some(existing) => update_value_from_cell(arr, row, existing),
                     }
                 }
             }
             (AggAccum::Max(cur), AggFunc::Max(col)) => {
-                let v = batch.get_value(col, row);
-                if !v.is_null() {
+                let arr = &batch.columns[col];
+                if arr.is_null(row) {
+                    return;
+                }
+                let replace = match cur {
+                    None => true,
+                    Some(existing) => cmp_cell_to_value(arr, row, existing) == Ordering::Greater,
+                };
+                if replace {
                     match cur {
-                        None => *cur = Some(v),
-                        Some(existing) => {
-                            if cmp_value(&v, existing) == Ordering::Greater {
-                                *existing = v;
-                            }
-                        }
+                        None => *cur = Some(arr.get_value(row)),
+                        Some(existing) => update_value_from_cell(arr, row, existing),
                     }
                 }
             }
-            (AggAccum::Avg { sum, count }, AggFunc::Avg(col)) => match batch.get_value(col, row) {
-                Value::Int(i) => {
-                    *sum += i as f64;
-                    *count += 1;
-                }
-                Value::Float(f) => {
-                    *sum += f;
-                    *count += 1;
-                }
-                _ => {}
-            },
             _ => unreachable!(),
         }
     }
@@ -268,11 +599,7 @@ impl AggAccum {
 }
 
 /// Computes global aggregations over `batch` (optionally restricted to `selection` row indices).
-pub fn aggregate(
-    batch: &ColumnBatch,
-    selection: Option<&[usize]>,
-    aggs: &[AggFunc],
-) -> Vec<Value> {
+pub fn aggregate(batch: &ColumnBatch, selection: Option<&[usize]>, aggs: &[AggFunc]) -> Vec<Value> {
     let mut accums: Vec<AggAccum> = aggs.iter().copied().map(AggAccum::new).collect();
     match selection {
         Some(rows) => {
@@ -293,24 +620,183 @@ pub fn aggregate(
     accums.into_iter().map(AggAccum::finish).collect()
 }
 
-/// Computes grouped aggregations keyed by `group_col` values in deterministic `BTreeMap` order.
-pub fn group_by_aggregate(
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const NO_ENTRY: u32 = u32::MAX;
+
+#[inline]
+fn hash_mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    hash = hash_mix(hash, bytes.len() as u64);
+    for &b in bytes {
+        hash = (hash ^ b as u64).wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hash_cell(col: &ColumnArray, row: usize, hash: u64) -> u64 {
+    match col {
+        ColumnArray::Int64 { values, .. } => hash_mix(hash, values[row] as u64),
+        ColumnArray::Float64 { values, .. } => hash_mix(hash, norm_f64(values[row]).to_bits()),
+        ColumnArray::Bool { values, .. } => hash_mix(hash, u64::from(values[row])),
+        ColumnArray::Utf8 { offsets, data, .. } => match cell_bytes(offsets, data, row) {
+            Some(bytes) => hash_bytes(hash, bytes),
+            None => hash_mix(hash, 0xdead_beef),
+        },
+        ColumnArray::Binary { offsets, data, .. } => match cell_bytes(offsets, data, row) {
+            Some(bytes) => hash_bytes(hash, bytes),
+            None => hash_mix(hash, 0xdead_beef),
+        },
+        ColumnArray::Date32 { values, .. } => hash_mix(hash, values[row] as u32 as u64),
+        ColumnArray::Timestamp64 { values, .. } => hash_mix(hash, values[row] as u64),
+    }
+}
+
+fn hash_row_cols(batch: &ColumnBatch, row: usize, cols: &[usize]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for &col_idx in cols {
+        let col = &batch.columns[col_idx];
+        if col.is_null(row) {
+            hash = hash_mix(hash, 0x9e37_79b9_7f4a_7c15);
+        } else {
+            hash = hash_cell(col, row, hash);
+        }
+    }
+    hash
+}
+
+fn cells_equal(col: &ColumnArray, a: usize, b: usize) -> bool {
+    match col {
+        ColumnArray::Int64 { values, .. } => values[a] == values[b],
+        ColumnArray::Float64 { values, .. } => {
+            norm_f64(values[a]).to_bits() == norm_f64(values[b]).to_bits()
+        }
+        ColumnArray::Bool { values, .. } => values[a] == values[b],
+        ColumnArray::Utf8 { offsets, data, .. } => {
+            cell_bytes(offsets, data, a) == cell_bytes(offsets, data, b)
+        }
+        ColumnArray::Binary { offsets, data, .. } => {
+            cell_bytes(offsets, data, a) == cell_bytes(offsets, data, b)
+        }
+        ColumnArray::Date32 { values, .. } => values[a] == values[b],
+        ColumnArray::Timestamp64 { values, .. } => values[a] == values[b],
+    }
+}
+
+fn rows_equal_on_cols(batch: &ColumnBatch, a: usize, b: usize, cols: &[usize]) -> bool {
+    for &col_idx in cols {
+        let col = &batch.columns[col_idx];
+        let a_valid = !col.is_null(a);
+        let b_valid = !col.is_null(b);
+        if a_valid != b_valid {
+            return false;
+        }
+        if a_valid && !cells_equal(col, a, b) {
+            return false;
+        }
+    }
+    true
+}
+
+struct GroupEntry {
+    rep_row: usize,
+    hash: u64,
+    next: u32,
+    accums: Vec<AggAccum>,
+}
+
+struct HashGroupTable {
+    buckets: Vec<u32>,
+    entries: Vec<GroupEntry>,
+}
+
+impl HashGroupTable {
+    fn new() -> Self {
+        Self {
+            buckets: vec![NO_ENTRY; 16],
+            entries: Vec::new(),
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        let mask = new_len - 1;
+        let mut buckets = vec![NO_ENTRY; new_len];
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            let b = (entry.hash as usize) & mask;
+            entry.next = buckets[b];
+            buckets[b] = idx as u32;
+        }
+        self.buckets = buckets;
+    }
+
+    fn find_or_insert<F: Fn(usize) -> bool>(
+        &mut self,
+        hash: u64,
+        rep_row: usize,
+        aggs: &[AggFunc],
+        eq: F,
+    ) -> usize {
+        let mask = self.buckets.len() - 1;
+        let b = (hash as usize) & mask;
+        let mut idx = self.buckets[b];
+        while idx != NO_ENTRY {
+            let entry = &self.entries[idx as usize];
+            if entry.hash == hash && eq(entry.rep_row) {
+                return idx as usize;
+            }
+            idx = entry.next;
+        }
+        let new_idx = self.entries.len();
+        let next = self.buckets[b];
+        self.entries.push(GroupEntry {
+            rep_row,
+            hash,
+            next,
+            accums: aggs.iter().copied().map(AggAccum::new).collect(),
+        });
+        self.buckets[b] = new_idx as u32;
+        if self.entries.len() * 4 >= self.buckets.len() * 3 {
+            self.grow();
+        }
+        new_idx
+    }
+}
+
+/// Vectorized hash grouping with deterministic lexicographic key output order.
+///
+/// Supports multi-column keys (including NULL keys), duplicate keys, and selection vectors.
+/// Aggregates skip NULLs (COUNT counts rows, matching `aggregate`/`group_by_aggregate`).
+pub fn hash_group_by_aggregate(
     batch: &ColumnBatch,
-    group_col: usize,
+    group_cols: &[usize],
     selection: Option<&[usize]>,
     aggs: &[AggFunc],
-) -> BTreeMap<Value, Vec<Value>> {
-    let mut groups: BTreeMap<Value, Vec<AggAccum>> = BTreeMap::new();
+) -> Vec<(Vec<Value>, Vec<Value>)> {
+    assert!(
+        !group_cols.is_empty(),
+        "hash grouping requires at least one key column"
+    );
+    for &col in group_cols {
+        assert!(
+            col < batch.columns.len(),
+            "group column index out of bounds"
+        );
+    }
+    let mut table = HashGroupTable::new();
     let mut feed_row = |row: usize| {
-        let key = batch.get_value(group_col, row);
-        let accums = groups
-            .entry(key)
-            .or_insert_with(|| aggs.iter().copied().map(AggAccum::new).collect());
-        for (acc, &func) in accums.iter_mut().zip(aggs) {
+        let hash = hash_row_cols(batch, row, group_cols);
+        let entry_idx = table.find_or_insert(hash, row, aggs, |rep| {
+            rows_equal_on_cols(batch, rep, row, group_cols)
+        });
+        for (acc, &func) in table.entries[entry_idx].accums.iter_mut().zip(aggs) {
             acc.feed(batch, func, row);
         }
     };
-
     match selection {
         Some(rows) => {
             for &row in rows {
@@ -324,8 +810,42 @@ pub fn group_by_aggregate(
         }
     }
 
-    groups
+    let mut out: Vec<(Vec<Value>, Vec<Value>)> = table
+        .entries
         .into_iter()
-        .map(|(k, accs)| (k, accs.into_iter().map(AggAccum::finish).collect()))
-        .collect()
+        .map(|entry| {
+            let key = group_cols
+                .iter()
+                .map(|&col| batch.get_value(col, entry.rep_row))
+                .collect();
+            let values = entry.accums.into_iter().map(AggAccum::finish).collect();
+            (key, values)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        for (x, y) in a.0.iter().zip(&b.0) {
+            let ord = cmp_value(x, y);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.0.len().cmp(&b.0.len())
+    });
+    out
+}
+
+/// Computes grouped aggregations keyed by `group_col` values in deterministic `BTreeMap` order.
+pub fn group_by_aggregate(
+    batch: &ColumnBatch,
+    group_col: usize,
+    selection: Option<&[usize]>,
+    aggs: &[AggFunc],
+) -> BTreeMap<Value, Vec<Value>> {
+    let rows = hash_group_by_aggregate(batch, &[group_col], selection, aggs);
+    let mut groups = BTreeMap::new();
+    for (mut key, values) in rows {
+        let key = key.pop().expect("single group key");
+        groups.insert(key, values);
+    }
+    groups
 }

@@ -121,7 +121,10 @@ Columnar / analytical integrations live behind the separate, optional `ColumnarE
 - **Columnar Engine (`axion-columnar`)**:
   - `TableColumnarExport` pivots rows from `TableEngine` into Arrow-compatible contiguous buffers (`NullBitmap` LSB validity mask, `Int64`/`Float64`/`Bool` slices, and `Utf8`/`Binary` offset+data buffers).
   - Immutable `.axcol` segments store a 20-byte header (`magic: 0x4158434C`), per-column directory offsets (enabling `read_segment_projected` column pruning), contiguous column payloads, and a trailing CRC32C checksum.
-  - `exec` provides vectorized predicate filtering (`filter_batch`) and aggregations (`Count`, `Sum`, `Min`, `Max`, `Avg`, `group_by_aggregate`).
+  - `exec` provides vectorized predicate filtering (`filter_batch`, 64-bit `SelectionBitmap` masks, three-valued `FilterExpr` `AND`/`OR`/`NOT` with NULL semantics) and aggregations (`Count`, `Sum`, `Min`, `Max`, `Avg`, `aggregate`, multi-column `hash_group_by_aggregate` with deterministic key ordering, and `group_by_aggregate`).
+  - `expr` provides multi-column projections (`project_batch*`) and deterministic columnar scalar expressions: arithmetic (`Add`/`Sub`/`Mul`/`Div`/`Mod`, negation), numeric/text functions (`abs`, `round`, `lower`, `upper`, `length`, `trim`/`ltrim`/`rtrim`, `concat`, `substr`, `coalesce`), NULL propagation, and typed buffer fast paths.
+  - `sort` provides multi-key deterministic sorting (`sort_indices`/`sort_batch`), stable selection sorting, bounded top-K (`top_k`/`top_k_batch`), and row gathering (`take_batch`). `join` provides deterministic hash equi-joins (`hash_join_indices`/`hash_join_batch`/`hash_join`) for inner and left joins over multi-column keys with SQL NULL non-matching semantics and left-then-right-ascending output order.
+  - `axion-columnar` also ships a dependency-free microbenchmark binary (`cargo run -p axion-columnar --bin vcol_bench -- --rows 100000`).
 - **Schema Codegen (`axion-codegen`)**:
   - `parse_schema` parses declarative `.axion` models (`@pk`, `@unique`, `@index`, nullable `?` types) and validates constraints.
   - `generate_rust` (and `axion compile <schema.axion>`) emits typed Rust structs (`to_values`, `from_values`) and a `GeneratedDb<E>` wrapper over `TableEngine<E>` with typed `insert_*`, `get_*`, `list_*`, `delete_*`, and `find_*_by_*` methods.
