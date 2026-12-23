@@ -935,28 +935,53 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_fk_action(&mut self) -> Result<FkAction, SchemaError> {
-        if self.eat_ident("on") {
-            self.expect_kw("delete")?;
-            if self.eat_ident("restrict") {
-                Ok(FkAction::Restrict)
-            } else if matches!(self.peek(), Some(Token::Ident(s)) if s == "no") {
-                self.pos += 1;
-                self.expect_kw("action")?;
-                Ok(FkAction::Restrict)
-            } else if self.eat_ident("cascade") {
-                Ok(FkAction::Cascade)
-            } else if self.eat_ident("set") {
-                self.expect_kw("null")?;
-                Ok(FkAction::SetNull)
-            } else {
-                Err(SchemaError::ParseError(
-                    "expected RESTRICT, NO ACTION, CASCADE, or SET NULL after ON DELETE".to_string(),
-                ))
-            }
-        } else {
+    fn parse_fk_action_kind(&mut self, clause: &str) -> Result<FkAction, SchemaError> {
+        if self.eat_ident("restrict") {
             Ok(FkAction::Restrict)
+        } else if matches!(self.peek(), Some(Token::Ident(s)) if s == "no") {
+            self.pos += 1;
+            self.expect_kw("action")?;
+            Ok(FkAction::Restrict)
+        } else if self.eat_ident("cascade") {
+            Ok(FkAction::Cascade)
+        } else if self.eat_ident("set") {
+            self.expect_kw("null")?;
+            Ok(FkAction::SetNull)
+        } else {
+            Err(SchemaError::ParseError(format!(
+                "expected RESTRICT, NO ACTION, CASCADE, or SET NULL after {clause}"
+            )))
         }
+    }
+
+    fn parse_fk_actions(&mut self) -> Result<(FkAction, FkAction), SchemaError> {
+        let mut on_delete = None;
+        let mut on_update = None;
+        while self.eat_ident("on") {
+            if self.eat_ident("delete") {
+                if on_delete.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "duplicate ON DELETE clause".to_string(),
+                    ));
+                }
+                on_delete = Some(self.parse_fk_action_kind("ON DELETE")?);
+            } else if self.eat_ident("update") {
+                if on_update.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "duplicate ON UPDATE clause".to_string(),
+                    ));
+                }
+                on_update = Some(self.parse_fk_action_kind("ON UPDATE")?);
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected DELETE or UPDATE after ON".to_string(),
+                ));
+            }
+        }
+        Ok((
+            on_delete.unwrap_or(FkAction::Restrict),
+            on_update.unwrap_or(FkAction::Restrict),
+        ))
     }
 
     fn parse_references_named(
@@ -970,13 +995,14 @@ impl<'a> Parser<'a> {
         self.expect(&Token::LParen)?;
         let ref_column = self.expect_ident()?;
         self.expect(&Token::RParen)?;
-        let on_delete = self.parse_fk_action()?;
+        let (on_delete, on_update) = self.parse_fk_actions()?;
         Ok(ForeignKeyDef {
             name: name_override.unwrap_or_else(|| format!("{table}_fk_{ordinal}")),
             column: column.to_string(),
             ref_table,
             ref_column,
             on_delete,
+            on_update,
         })
     }
 

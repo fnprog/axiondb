@@ -293,6 +293,7 @@ pub struct ForeignKeyDef {
     pub ref_table: String,
     pub ref_column: String,
     pub on_delete: FkAction,
+    pub on_update: FkAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,10 +309,11 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 4;
+const SCHEMA_VERSION: u8 = 5;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
+const SCHEMA_VERSION_V4: u8 = 4;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -374,6 +376,7 @@ impl TableSchema {
             write_str(&mut buf, &fk.ref_table);
             write_str(&mut buf, &fk.ref_column);
             buf.push(fk.on_delete.tag());
+            buf.push(fk.on_update.tag());
         }
 
         buf
@@ -385,6 +388,7 @@ impl TableSchema {
         let version = r.read_u8()?;
         if magic != SCHEMA_MAGIC
             || (version != SCHEMA_VERSION
+                && version != SCHEMA_VERSION_V4
                 && version != SCHEMA_VERSION_V3
                 && version != SCHEMA_VERSION_V2
                 && version != SCHEMA_VERSION_V1)
@@ -406,7 +410,7 @@ impl TableSchema {
             let nullable = r.read_u8()? != 0;
             let primary_key = r.read_u8()? != 0;
             let unique = r.read_u8()? != 0;
-            let default = if version >= SCHEMA_VERSION {
+            let default = if version >= SCHEMA_VERSION_V4 {
                 match r.read_u8()? {
                     0 => None,
                     1 => {
@@ -484,7 +488,7 @@ impl TableSchema {
         }
 
         let mut foreign_keys = Vec::new();
-        if version >= SCHEMA_VERSION {
+        if version >= SCHEMA_VERSION_V3 {
             let fk_count = r.read_u32()? as usize;
             if fk_count > 256 {
                 return Err(SchemaError::CorruptCatalog(
@@ -498,6 +502,11 @@ impl TableSchema {
                     ref_table: r.read_str()?,
                     ref_column: r.read_str()?,
                     on_delete: FkAction::from_tag(r.read_u8()?)?,
+                    on_update: if version >= SCHEMA_VERSION {
+                        FkAction::from_tag(r.read_u8()?)?
+                    } else {
+                        FkAction::Restrict
+                    },
                 });
             }
         }

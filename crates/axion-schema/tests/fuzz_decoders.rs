@@ -1,6 +1,6 @@
 use axion_hal::DeterministicRng;
 use axion_schema::codec::{encode_row, decode_row};
-use axion_schema::{ColumnDef, ColumnType, TableSchema, Value};
+use axion_schema::{ColumnDef, ColumnType, FkAction, ForeignKeyDef, TableSchema, Value};
 
 #[test]
 fn test_row_and_schema_decoders_fuzz_never_panic() {
@@ -47,7 +47,14 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
         indexes: Vec::new(),
         next_index_id: 1,
         checks: Vec::new(),
-        foreign_keys: Vec::new(),
+        foreign_keys: vec![ForeignKeyDef {
+            name: "fuzz_table_name_fk".to_string(),
+            column: "name".to_string(),
+            ref_table: "fuzz_parent".to_string(),
+            ref_column: "name".to_string(),
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::SetNull,
+        }],
     };
     let valid_schema = schema.encode();
 
