@@ -665,7 +665,9 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    pub(crate) fn mark_transaction_error(&mut self) {
+    /// Marks the active transaction as aborted after a failed statement so subsequent
+    /// statements fail with SQLSTATE `25P02` until rollback or savepoint recovery.
+    pub fn mark_transaction_error(&mut self) {
         if self.store.transaction_active() {
             self.txn_aborted = true;
         }

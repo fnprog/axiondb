@@ -290,3 +290,67 @@ fn search_sql_respects_pgwire_rbac_and_rls() {
     accept.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn search_sql_participates_in_transactions_and_aborted_state() {
+    let dir = temp_dir("txn");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(
+        TableEngine::open(&mut env, "search_txn").unwrap(),
+    ));
+    let server = Arc::new(PgServer::bind("127.0.0.1:0", engine).unwrap());
+    let addr = server.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let accept = thread::spawn(move || srv.accept_one().unwrap());
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(addr).unwrap(),
+        "postgres",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    assert!(client
+        .query("CREATE TABLE docs (id INT PRIMARY KEY, body TEXT); INSERT INTO docs VALUES (1, 'walrus');")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(client.query("BEGIN;").unwrap().error.is_none());
+    let created = client
+        .query("CREATE SEARCH INDEX rolled_back ON docs TEXT body;")
+        .unwrap();
+    assert!(created.error.is_none(), "error: {:?}", created.error);
+    assert!(client
+        .query("SEARCH rolled_back TEXT 'walrus';")
+        .unwrap()
+        .error
+        .is_none());
+    assert_eq!(client.query("ROLLBACK;").unwrap().commands, vec!["ROLLBACK"]);
+    assert_eq!(
+        client.query("SEARCH rolled_back TEXT 'walrus';").unwrap().error.unwrap().0,
+        "42704"
+    );
+
+    assert!(client.query("BEGIN;").unwrap().error.is_none());
+    let bad = client
+        .query("CREATE SEARCH INDEX broken ON missing TEXT body;")
+        .unwrap();
+    assert!(bad.error.is_some());
+    let aborted = client.query("SEARCH rolled_back TEXT 'walrus';").unwrap();
+    assert_eq!(aborted.error.unwrap().0, "25P02");
+    assert_eq!(client.query("ROLLBACK;").unwrap().commands, vec!["ROLLBACK"]);
+
+    assert!(client.query("BEGIN;").unwrap().error.is_none());
+    assert!(client
+        .query("CREATE SEARCH INDEX kept ON docs TEXT body;")
+        .unwrap()
+        .error
+        .is_none());
+    assert_eq!(client.query("COMMIT;").unwrap().commands, vec!["COMMIT"]);
+    let kept = client.query("SEARCH kept TEXT 'walrus';").unwrap();
+    assert!(kept.error.is_none(), "error: {:?}", kept.error);
+    assert_eq!(kept.rows.len(), 1);
+    client.close().unwrap();
+    accept.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

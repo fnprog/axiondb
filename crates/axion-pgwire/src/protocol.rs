@@ -23,7 +23,14 @@ fn execute_sql_routed<E: Environment>(
     filters: &[RowFilter],
 ) -> Result<Vec<QueryResult>, SchemaError> {
     if is_search_sql(sql) {
-        execute_search_sql(engine, sql, filters)
+        if engine.transaction_aborted() {
+            return Err(SchemaError::TransactionAborted);
+        }
+        let result = execute_search_sql(engine, sql, filters);
+        if result.is_err() {
+            engine.mark_transaction_error();
+        }
+        result
     } else {
         engine.execute_sql_with_row_filters(sql, filters)
     }

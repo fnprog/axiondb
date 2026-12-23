@@ -972,6 +972,11 @@ pub fn backup_table_engine<S: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
+    if engine.in_transaction() {
+        return Err(BackupError::InvalidArgument(
+            "cannot create a backup while a transaction is active".to_string(),
+        ));
+    }
     engine.store_mut().flush()?;
     let checkpoint_lsn = engine.store().checkpoint_lsn();
     let backup_lsn = engine.store().latest_lsn();
