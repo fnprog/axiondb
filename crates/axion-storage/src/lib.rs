@@ -6,10 +6,12 @@ use std::fmt;
 use std::ops::Bound;
 
 use axion_hal::{crc32c, Environment, IoError, IoResult, StorageFile};
-use axion_wal::Wal;
+use axion_wal::{inspect_wal, Wal};
 
 mod lsm;
-pub use lsm::LsmStore;
+pub use lsm::{
+    repair_lsm_store, verify_lsm_store, CompactionStrategy, LsmConfig, LsmStore, SyncPolicy,
+};
 
 pub(crate) const OP_PUT: u8 = 0x01;
 pub(crate) const OP_DELETE: u8 = 0x02;
@@ -71,6 +73,54 @@ pub struct CheckpointStats {
     pub checkpoint_lsn: u64,
     pub wal_generation: u64,
     pub entries_written: usize,
+}
+
+/// A single problem reported by scrub/verify tooling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyIssue {
+    pub file: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Non-mutating verification summary for an LSM or RowStore prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorageVerifyReport {
+    pub manifest_ok: bool,
+    pub active_ssts: usize,
+    pub checked_ssts: usize,
+    pub checked_wal_records: usize,
+    pub checked_snapshots: usize,
+    pub issues: Vec<VerifyIssue>,
+}
+
+impl StorageVerifyReport {
+    pub fn is_ok(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+/// Options for best-effort repair tooling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RepairOptions {
+    /// Drop SST tables whose header/footer/index/block checksums fail instead of
+    /// failing the repair with a clear error. Dropping tables loses their data.
+    pub salvage_corrupt_ssts: bool,
+    /// Remove unreferenced SST/snapshot/tmp files not protected by the primary or
+    /// backup manifest.
+    pub remove_orphans: bool,
+}
+
+/// Summary returned by repair tooling.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepairReport {
+    pub manifest_recovered_from_backup: bool,
+    pub removed_tmp_files: usize,
+    pub truncated_wal_bytes: u64,
+    pub wal_corruption_detected: bool,
+    pub removed_orphan_files: usize,
+    pub dropped_corrupt_ssts: Vec<u64>,
+    pub remaining_issues: Vec<VerifyIssue>,
 }
 
 /// Token pinning an MVCC read snapshot at `read_ts` until released.
@@ -1317,6 +1367,324 @@ impl<E: Environment> ColumnarExport for RowStore<E> {
             vals.push(value);
         }
         (keys, vals)
+    }
+}
+
+/// Non-mutating scrub/verify for a `RowStore` prefix: manifest CRC, active
+/// snapshot header/body CRC, active WAL frames, and orphan/tmp files.
+pub fn verify_row_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+) -> IoResult<StorageVerifyReport> {
+    let mut report = StorageVerifyReport::default();
+    let mut issues: Vec<VerifyIssue> = Vec::new();
+    let m_path = manifest_path(prefix);
+    let mut allowed_snapshots: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    let state = if env.file_exists(&m_path) {
+        match read_manifest(env, &m_path) {
+            Ok((checkpoint_lsn, wal_generation)) => {
+                report.manifest_ok = true;
+                Some((checkpoint_lsn, wal_generation))
+            }
+            Err(err) => {
+                issues.push(VerifyIssue {
+                    file: m_path.clone(),
+                    kind: "manifest_corrupt".to_string(),
+                    detail: err.to_string(),
+                });
+                None
+            }
+        }
+    } else {
+        let has_store_files = env.list_files().into_iter().any(|path| {
+            path.starts_with(&format!("{prefix}.wal."))
+                || path.starts_with(&format!("{prefix}.snap."))
+        });
+        report.manifest_ok = true;
+        if has_store_files {
+            Some((0, 1))
+        } else {
+            None
+        }
+    };
+
+    if let Some((checkpoint_lsn, wal_generation)) = state {
+        if checkpoint_lsn > 0 {
+            let s_path = snapshot_path(prefix, checkpoint_lsn);
+            allowed_snapshots.insert(s_path.clone());
+            if !env.file_exists(&s_path) {
+                issues.push(VerifyIssue {
+                    file: s_path,
+                    kind: "snapshot_missing".to_string(),
+                    detail: format!(
+                        "snapshot for checkpoint_lsn {checkpoint_lsn} is missing"
+                    ),
+                });
+            } else {
+                match read_manifest_bytes_generic(env, &s_path)
+                    .and_then(|bytes| decode_snapshot_bytes(&bytes, Some(checkpoint_lsn)))
+                {
+                    Ok(_) => report.checked_snapshots += 1,
+                    Err(err) => issues.push(VerifyIssue {
+                        file: s_path,
+                        kind: "snapshot_corrupt".to_string(),
+                        detail: err.to_string(),
+                    }),
+                }
+            }
+        }
+        match checkpoint_lsn.checked_add(1) {
+            Some(start_lsn) => {
+                let w_path = wal_segment_path(prefix, wal_generation);
+                match inspect_wal(env, &w_path, start_lsn) {
+                    Ok(inspection) => {
+                        report.checked_wal_records += inspection.records;
+                        if !inspection.file_exists {
+                            issues.push(VerifyIssue {
+                                file: w_path,
+                                kind: "wal_missing".to_string(),
+                                detail: "active WAL segment is missing".to_string(),
+                            });
+                        } else {
+                            if !inspection.header_valid {
+                                issues.push(VerifyIssue {
+                                    file: w_path.clone(),
+                                    kind: "wal_header".to_string(),
+                                    detail: "invalid WAL file header".to_string(),
+                                });
+                            }
+                            if inspection.corruption_detected {
+                                issues.push(VerifyIssue {
+                                    file: w_path.clone(),
+                                    kind: "wal_corrupt".to_string(),
+                                    detail: format!(
+                                        "WAL frame corruption detected after {} valid bytes",
+                                        inspection.valid_bytes
+                                    ),
+                                });
+                            }
+                            if inspection.torn_bytes > 0 {
+                                issues.push(VerifyIssue {
+                                    file: w_path,
+                                    kind: "wal_torn_tail".to_string(),
+                                    detail: format!(
+                                        "{} trailing bytes beyond the last valid WAL frame",
+                                        inspection.torn_bytes
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => issues.push(VerifyIssue {
+                        file: w_path,
+                        kind: "wal_corrupt".to_string(),
+                        detail: err.to_string(),
+                    }),
+                }
+            }
+            None => issues.push(VerifyIssue {
+                file: m_path.clone(),
+                kind: "manifest".to_string(),
+                detail: "checkpoint_lsn overflow".to_string(),
+            }),
+        }
+    }
+
+    let snap_prefix = format!("{prefix}.snap.");
+    for path in env.list_files() {
+        if path.starts_with(&format!("{prefix}.")) && path.ends_with(".tmp") {
+            issues.push(VerifyIssue {
+                file: path,
+                kind: "tmp_file".to_string(),
+                detail: "stale temporary file".to_string(),
+            });
+        } else if path.starts_with(&snap_prefix) && !allowed_snapshots.contains(&path) {
+            issues.push(VerifyIssue {
+                file: path,
+                kind: "orphan_snapshot".to_string(),
+                detail: "snapshot file not referenced by manifest".to_string(),
+            });
+        }
+    }
+    report.issues = issues;
+    Ok(report)
+}
+
+fn read_manifest_bytes_generic<E: Environment>(env: &mut E, path: &str) -> IoResult<Vec<u8>> {
+    let file = env.open_file(path)?;
+    let len = file.len()?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| IoError::InvalidInput("file too large".to_string()))?;
+    let mut buf = vec![0u8; len_usize];
+    if len_usize > 0 {
+        file.read_exact_at(0, &mut buf)?;
+    }
+    Ok(buf)
+}
+
+/// Repairs a `RowStore` prefix: removes `.tmp` files, verifies the active
+/// snapshot (failing with a clear error if corrupt/missing), truncates a torn
+/// or corrupt active WAL tail, and optionally removes orphaned snapshots.
+pub fn repair_row_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    options: RepairOptions,
+) -> IoResult<RepairReport> {
+    let mut report = RepairReport::default();
+    for path in env.list_files() {
+        if path.starts_with(&format!("{prefix}."))
+            && path.ends_with(".tmp")
+            && env.remove_file(&path).is_ok()
+        {
+            report.removed_tmp_files += 1;
+        }
+    }
+    let m_path = manifest_path(prefix);
+    if !env.file_exists(&m_path) {
+        let has_store_files = env.list_files().into_iter().any(|path| {
+            path.starts_with(&format!("{prefix}.wal."))
+                || path.starts_with(&format!("{prefix}.snap."))
+        });
+        if !has_store_files {
+            return Ok(RepairReport {
+                removed_tmp_files: report.removed_tmp_files,
+                ..RepairReport::default()
+            });
+        }
+    }
+    let (checkpoint_lsn, wal_generation) = if env.file_exists(&m_path) {
+        read_manifest(env, &m_path).map_err(|err| {
+            IoError::InvalidInput(format!("RowStore manifest corrupt and unrecoverable: {err}"))
+        })?
+    } else {
+        (0, 1)
+    };
+    if checkpoint_lsn > 0 {
+        let s_path = snapshot_path(prefix, checkpoint_lsn);
+        if !env.file_exists(&s_path) {
+            return Err(IoError::InvalidInput(format!(
+                "RowStore snapshot {s_path} is missing; cannot repair"
+            )));
+        }
+        let bytes = read_manifest_bytes_generic(env, &s_path)?;
+        decode_snapshot_bytes(&bytes, Some(checkpoint_lsn)).map_err(|err| {
+            IoError::InvalidInput(format!(
+                "RowStore snapshot {s_path} is corrupt and unrecoverable: {err}"
+            ))
+        })?;
+    }
+    let start_lsn = checkpoint_lsn
+        .checked_add(1)
+        .ok_or_else(|| IoError::InvalidInput("checkpoint_lsn overflow".to_string()))?;
+    let w_path = wal_segment_path(prefix, wal_generation);
+    if env.file_exists(&w_path) {
+        let inspection = inspect_wal(env, &w_path, start_lsn)?;
+        report.wal_corruption_detected |= inspection.corruption_detected;
+        let (_wal, _records, stats) = Wal::open_from(env, &w_path, start_lsn)?;
+        report.truncated_wal_bytes = stats.truncated_bytes;
+        report.wal_corruption_detected |= stats.corruption_detected;
+    } else {
+        let (_wal, _records, _stats) = Wal::open_from(env, &w_path, start_lsn)?;
+    }
+    if options.remove_orphans {
+        let active = if checkpoint_lsn > 0 {
+            Some(snapshot_path(prefix, checkpoint_lsn))
+        } else {
+            None
+        };
+        let snap_prefix = format!("{prefix}.snap.");
+        for path in env.list_files() {
+            if path.starts_with(&snap_prefix)
+                && !path.ends_with(".tmp")
+                && active.as_deref() != Some(path.as_str())
+                && env.remove_file(&path).is_ok()
+            {
+                report.removed_orphan_files += 1;
+            }
+        }
+    }
+    report.remaining_issues = verify_row_store(env, prefix)?.issues;
+    Ok(report)
+}
+
+fn read_file_bytes<E: Environment>(env: &mut E, path: &str) -> IoResult<Vec<u8>> {
+    let file = env.open_file(path)?;
+    let len = file.len()?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| IoError::InvalidInput("file too large".to_string()))?;
+    let mut buf = vec![0u8; len_usize];
+    if len_usize > 0 {
+        file.read_exact_at(0, &mut buf)?;
+    }
+    Ok(buf)
+}
+
+/// Auto-detects whether a prefix belongs to an `LsmStore` or `RowStore` and
+/// runs the corresponding non-mutating verifier.
+pub fn verify_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+) -> IoResult<StorageVerifyReport> {
+    let m_path = manifest_path(prefix);
+    if env.file_exists(&m_path) {
+        let bytes = read_file_bytes(env, &m_path)?;
+        if bytes.len() >= 4 {
+            let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            if magic == lsm::LSM_MANIFEST_MAGIC {
+                return lsm::verify_lsm_store(env, prefix);
+            }
+            if magic == MANIFEST_MAGIC {
+                return verify_row_store(env, prefix);
+            }
+        }
+        let mut report = StorageVerifyReport::default();
+        report.issues.push(VerifyIssue {
+            file: m_path,
+            kind: "manifest_corrupt".to_string(),
+            detail: "unknown manifest magic or truncated manifest".to_string(),
+        });
+        return Ok(report);
+    }
+    let has_sst = env
+        .list_files()
+        .into_iter()
+        .any(|path| path.starts_with(&format!("{prefix}.sst.")));
+    if has_sst || env.file_exists(&format!("{prefix}.manifest.bak")) {
+        lsm::verify_lsm_store(env, prefix)
+    } else {
+        verify_row_store(env, prefix)
+    }
+}
+
+/// Auto-detects the store kind and runs the corresponding repair routine.
+pub fn repair_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    options: RepairOptions,
+) -> IoResult<RepairReport> {
+    let m_path = manifest_path(prefix);
+    if env.file_exists(&m_path) {
+        let bytes = read_file_bytes(env, &m_path)?;
+        if bytes.len() >= 4 {
+            let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            if magic == lsm::LSM_MANIFEST_MAGIC {
+                return lsm::repair_lsm_store(env, prefix, options);
+            }
+            if magic == MANIFEST_MAGIC {
+                return repair_row_store(env, prefix, options);
+            }
+        }
+    }
+    let has_sst = env
+        .list_files()
+        .into_iter()
+        .any(|path| path.starts_with(&format!("{prefix}.sst.")));
+    if has_sst || env.file_exists(&format!("{prefix}.manifest.bak")) {
+        lsm::repair_lsm_store(env, prefix, options)
+    } else {
+        repair_row_store(env, prefix, options)
     }
 }
 

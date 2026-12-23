@@ -70,6 +70,94 @@ fn compute_frame_crc(magic: u32, lsn: u64, len: u32, payload: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+/// Non-mutating inspection summary for a WAL segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalInspection {
+    pub file_exists: bool,
+    pub file_len: u64,
+    pub valid_bytes: u64,
+    pub torn_bytes: u64,
+    pub records: usize,
+    pub last_lsn: Option<u64>,
+    pub corruption_detected: bool,
+    pub header_valid: bool,
+}
+
+/// Scans a WAL segment without truncating or modifying it, reporting valid prefix,
+/// torn tail bytes, and header/frame corruption for scrub/repair tooling.
+pub fn inspect_wal<E: Environment>(
+    env: &mut E,
+    path: &str,
+    start_lsn: u64,
+) -> IoResult<WalInspection> {
+    if start_lsn == 0 {
+        return Err(IoError::InvalidInput(
+            "WAL start_lsn must be >= 1".to_string(),
+        ));
+    }
+    if !env.file_exists(path) {
+        return Ok(WalInspection::default());
+    }
+    let file = env.open_file(path)?;
+    let file_len = file.len()?;
+    let mut inspection = WalInspection {
+        file_exists: true,
+        file_len,
+        header_valid: false,
+        ..WalInspection::default()
+    };
+    if file_len < FILE_HEADER_SIZE as u64 {
+        inspection.torn_bytes = file_len;
+        inspection.corruption_detected = file_len > 0;
+        return Ok(inspection);
+    }
+    let mut file_header = [0u8; FILE_HEADER_SIZE];
+    file.read_exact_at(0, &mut file_header)?;
+    let magic = u32::from_le_bytes(file_header[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(file_header[4..8].try_into().unwrap());
+    if magic != WAL_FILE_MAGIC || version != WAL_FILE_VERSION {
+        inspection.corruption_detected = true;
+        inspection.torn_bytes = file_len;
+        return Ok(inspection);
+    }
+    inspection.header_valid = true;
+
+    let mut valid_offset = FILE_HEADER_SIZE as u64;
+    let mut expected_lsn = start_lsn;
+    let mut header_buf = [0u8; HEADER_SIZE];
+    while valid_offset + (HEADER_SIZE as u64) <= file_len {
+        file.read_exact_at(valid_offset, &mut header_buf)?;
+        let frame_magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
+        let lsn = u64::from_le_bytes(header_buf[4..12].try_into().unwrap());
+        let len = u32::from_le_bytes(header_buf[12..16].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(header_buf[16..20].try_into().unwrap());
+        if frame_magic != WAL_MAGIC || lsn != expected_lsn {
+            inspection.corruption_detected = true;
+            break;
+        }
+        let payload_offset = valid_offset + (HEADER_SIZE as u64);
+        let frame_end = match payload_offset.checked_add(len as u64) {
+            Some(end) if end <= file_len => end,
+            _ => break,
+        };
+        let mut payload = vec![0u8; len as usize];
+        if !payload.is_empty() {
+            file.read_exact_at(payload_offset, &mut payload)?;
+        }
+        if stored_crc != compute_frame_crc(frame_magic, lsn, len, &payload) {
+            inspection.corruption_detected = true;
+            break;
+        }
+        inspection.records += 1;
+        inspection.last_lsn = Some(lsn);
+        valid_offset = frame_end;
+        expected_lsn = lsn.saturating_add(1);
+    }
+    inspection.valid_bytes = valid_offset;
+    inspection.torn_bytes = file_len.saturating_sub(valid_offset);
+    Ok(inspection)
+}
+
 impl<E: Environment> Wal<E> {
     /// Opens an existing WAL or creates a new one expecting LSNs starting at `1`,
     /// recovering valid records and truncating any torn or corrupted tail.

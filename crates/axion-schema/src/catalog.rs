@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::{crc32c, Environment};
-use axion_storage::{CheckpointStats, LsmStore, StorageEngine, WriteBatch};
+use axion_storage::{CheckpointStats, LsmConfig, LsmStore, StorageEngine, WriteBatch};
 
 use crate::codec::{
     catalog_function_bounds, catalog_function_key, catalog_meta_key, catalog_next_id_key,
@@ -301,6 +301,29 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Self, SchemaError> {
         let mut store = LsmStore::open(&mut env, prefix)?;
         store.set_auto_flush_threshold(Some(auto_flush_threshold_bytes.max(1)));
+        let engine = Self {
+            store,
+            defer_flush: false,
+            pending_flush: false,
+            owned_env: Some(env),
+            trigger_depth: 0,
+            active_row_filters: Vec::new(),
+            optimizer_config: OptimizerConfig::default(),
+        };
+        engine.validate_catalog()?;
+        Ok(engine)
+    }
+
+    /// Opens an owned-environment engine with an explicit deterministic `LsmConfig`
+    /// (compaction strategy, sync policy, manifest backup, checksum verification).
+    pub fn open_owned_with_lsm_config(
+        mut env: E,
+        prefix: &str,
+        config: LsmConfig,
+    ) -> Result<Self, SchemaError> {
+        let threshold = LsmStore::<E>::default_auto_flush_threshold();
+        let mut store = LsmStore::open_with_config(&mut env, prefix, config)?;
+        store.set_auto_flush_threshold(Some(threshold.max(1)));
         let engine = Self {
             store,
             defer_flush: false,

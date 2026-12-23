@@ -9,7 +9,9 @@ use axion_consensus::run_cluster_simulation;
 use axion_hal::OsEnv;
 use axion_pgwire::PgServer;
 use axion_schema::TableEngine;
-use axion_storage::{RowStore, StorageEngine, WriteBatch};
+use axion_storage::{
+    repair_store, verify_store, RepairOptions, RowStore, StorageEngine, WriteBatch,
+};
 use axion_wal::run_wal_crash_simulation;
 
 fn print_usage() {
@@ -21,6 +23,7 @@ fn print_usage() {
          \taxion cluster-sim [--nodes <usize>] [--ticks <u64>] [--seed <u64>]\n\
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
          \taxion serve [--addr <host:port>] [--data-dir <path>] [--maintenance-interval-ms <u64>]\n\
+         \taxion verify [--data-dir <path>] [--prefix <name>] [--repair] [--salvage]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
          \n\
          OPTIONS (sim):\n\
@@ -40,6 +43,12 @@ fn print_usage() {
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
+         \n\
+         OPTIONS (verify):\n\
+         \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
+         \t--prefix <name>      Store prefix (default: axion)\n\
+         \t--repair             Repair torn WAL tails, stale tmp files, and corrupt manifests from backup\n\
+         \t--salvage            With --repair, drop corrupt SST tables (reports lost table ids)\n\
          \n\
          OPTIONS (compile):\n\
          \t--out <file.rs>      Write generated Rust to file instead of stdout\n\
@@ -382,6 +391,16 @@ fn main() {
             };
             run_serve(&addr, data_dir, maintenance_interval_ms);
         }
+        "verify" => {
+            let parsed = match parse_verify_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            run_verify(parsed);
+        }
         "compile" => {
             let (schema_path, out_path) = match parse_compile_args(&args[1..]) {
                 Ok(parsed) => parsed,
@@ -477,6 +496,124 @@ fn run_serve(addr: &str, data_dir: PathBuf, maintenance_interval_ms: u64) {
     if let Err(e) = server.serve_forever() {
         eprintln!("Server error: {e}");
         process::exit(1);
+    }
+}
+
+struct VerifyArgs {
+    data_dir: PathBuf,
+    prefix: String,
+    repair: bool,
+    salvage: bool,
+}
+
+fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
+    let mut data_dir = PathBuf::from("./axion_data");
+    let mut prefix = "axion".to_string();
+    let mut repair = false;
+    let mut salvage = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                data_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-dir".to_string())?,
+                );
+            }
+            "--prefix" => {
+                i += 1;
+                prefix = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --prefix".to_string())?
+                    .clone();
+            }
+            "--repair" => repair = true,
+            "--salvage" => salvage = true,
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(VerifyArgs {
+        data_dir,
+        prefix,
+        repair,
+        salvage,
+    })
+}
+
+fn print_verify_issues(issues: &[axion_storage::VerifyIssue]) {
+    for issue in issues {
+        println!("  [{}] {}: {}", issue.kind, issue.file, issue.detail);
+    }
+}
+
+fn run_verify(args: VerifyArgs) {
+    let mut env = OsEnv::new(args.data_dir.clone()).unwrap_or_else(|e| {
+        eprintln!("Failed to open data directory {}: {e}", args.data_dir.display());
+        process::exit(1);
+    });
+    if args.repair {
+        let options = RepairOptions {
+            salvage_corrupt_ssts: args.salvage,
+            remove_orphans: true,
+        };
+        match repair_store(&mut env, &args.prefix, options) {
+            Ok(report) => {
+                println!(
+                    "repair prefix={} recovered_from_backup={} removed_tmp={} truncated_wal_bytes={} wal_corruption={} removed_orphans={} dropped_ssts={:?}",
+                    args.prefix,
+                    report.manifest_recovered_from_backup,
+                    report.removed_tmp_files,
+                    report.truncated_wal_bytes,
+                    report.wal_corruption_detected,
+                    report.removed_orphan_files,
+                    report.dropped_corrupt_ssts
+                );
+                print_verify_issues(&report.remaining_issues);
+                if report.remaining_issues.is_empty() {
+                    println!("verify prefix={}: OK", args.prefix);
+                } else {
+                    eprintln!(
+                        "verify prefix={}: {} remaining issue(s)",
+                        args.prefix,
+                        report.remaining_issues.len()
+                    );
+                    process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("repair failed: {err}");
+                process::exit(1);
+            }
+        }
+    } else {
+        match verify_store(&mut env, &args.prefix) {
+            Ok(report) => {
+                println!(
+                    "verify prefix={} ok={} manifest_ok={} active_ssts={} checked_ssts={} wal_records={} snapshots={}",
+                    args.prefix,
+                    report.is_ok(),
+                    report.manifest_ok,
+                    report.active_ssts,
+                    report.checked_ssts,
+                    report.checked_wal_records,
+                    report.checked_snapshots
+                );
+                print_verify_issues(&report.issues);
+                if !report.is_ok() {
+                    process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("verify failed: {err}");
+                process::exit(1);
+            }
+        }
     }
 }
 
