@@ -527,6 +527,14 @@ enum Stmt {
         table: String,
         column: ColumnDef,
     },
+    AlterTableAddCheck {
+        table: String,
+        check: CheckDef,
+    },
+    AlterTableAddForeignKey {
+        table: String,
+        fk: ForeignKeyDef,
+    },
     TruncateTable {
         table: String,
     },
@@ -884,11 +892,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_references(
+    fn parse_references_named(
         &mut self,
         table: &str,
         column: &str,
         ordinal: usize,
+        name_override: Option<String>,
     ) -> Result<ForeignKeyDef, SchemaError> {
         let ref_table = self.expect_ident()?;
         self.expect(&Token::LParen)?;
@@ -896,7 +905,7 @@ impl<'a> Parser<'a> {
         self.expect(&Token::RParen)?;
         let on_delete = self.parse_fk_action()?;
         Ok(ForeignKeyDef {
-            name: format!("{table}_fk_{ordinal}"),
+            name: name_override.unwrap_or_else(|| format!("{table}_fk_{ordinal}")),
             column: column.to_string(),
             ref_table,
             ref_column,
@@ -904,22 +913,41 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fk_column(
+    fn parse_references(
+        &mut self,
+        table: &str,
+        column: &str,
+        ordinal: usize,
+    ) -> Result<ForeignKeyDef, SchemaError> {
+        self.parse_references_named(table, column, ordinal, None)
+    }
+
+    fn parse_fk_column_named(
         &mut self,
         table: &str,
         ordinal: usize,
+        name_override: Option<String>,
     ) -> Result<ForeignKeyDef, SchemaError> {
         self.expect(&Token::LParen)?;
         let column = self.expect_ident()?;
         self.expect(&Token::RParen)?;
         self.expect_kw("references")?;
-        self.parse_references(table, &column, ordinal)
+        self.parse_references_named(table, &column, ordinal, name_override)
     }
 
-    fn parse_check_clause(
+    fn parse_fk_column(
         &mut self,
         table: &str,
         ordinal: usize,
+    ) -> Result<ForeignKeyDef, SchemaError> {
+        self.parse_fk_column_named(table, ordinal, None)
+    }
+
+    fn parse_check_clause_named(
+        &mut self,
+        table: &str,
+        ordinal: usize,
+        name_override: Option<String>,
     ) -> Result<CheckDef, SchemaError> {
         self.expect(&Token::LParen)?;
         let column = self.expect_ident()?;
@@ -934,11 +962,19 @@ impl<'a> Parser<'a> {
         let value = self.parse_value()?;
         self.expect(&Token::RParen)?;
         Ok(CheckDef {
-            name: format!("{table}_check_{ordinal}"),
+            name: name_override.unwrap_or_else(|| format!("{table}_check_{ordinal}")),
             column,
             op,
             value,
         })
+    }
+
+    fn parse_check_clause(
+        &mut self,
+        table: &str,
+        ordinal: usize,
+    ) -> Result<CheckDef, SchemaError> {
+        self.parse_check_clause_named(table, ordinal, None)
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDef, SchemaError> {
@@ -1660,6 +1696,30 @@ impl<'a> Parser<'a> {
         self.expect_kw("table")?;
         let table = self.expect_ident()?;
         self.expect_kw("add")?;
+        if self.eat_ident("constraint") {
+            let name = self.expect_ident()?;
+            if self.eat_ident("check") {
+                let check = self.parse_check_clause_named(&table, 0, Some(name))?;
+                return Ok(Stmt::AlterTableAddCheck { table, check });
+            }
+            if self.eat_ident("foreign") {
+                self.expect_kw("key")?;
+                let fk = self.parse_fk_column_named(&table, 0, Some(name))?;
+                return Ok(Stmt::AlterTableAddForeignKey { table, fk });
+            }
+            return Err(SchemaError::ParseError(
+                "expected CHECK or FOREIGN KEY after ADD CONSTRAINT".to_string(),
+            ));
+        }
+        if self.eat_ident("check") {
+            let check = self.parse_check_clause_named(&table, 0, Some(String::new()))?;
+            return Ok(Stmt::AlterTableAddCheck { table, check });
+        }
+        if self.eat_ident("foreign") {
+            self.expect_kw("key")?;
+            let fk = self.parse_fk_column_named(&table, 0, Some(String::new()))?;
+            return Ok(Stmt::AlterTableAddForeignKey { table, fk });
+        }
         let _ = self.eat_ident("column");
         let column = self.parse_column_def()?;
         Ok(Stmt::AlterTableAddColumn { table, column })
@@ -4653,6 +4713,18 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::AlterTableAddColumn { table, column } => {
                 self.alter_table_add_column(&table, column)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::AlterTableAddCheck { table, check } => {
+                self.alter_table_add_check(&table, check)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::AlterTableAddForeignKey { table, fk } => {
+                self.alter_table_add_foreign_key(&table, fk)?;
                 Ok(QueryResult::Command {
                     tag: "ALTER TABLE".to_string(),
                 })

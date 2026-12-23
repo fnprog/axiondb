@@ -129,6 +129,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] `DROP INDEX [IF EXISTS] name [ON table]` removing index entries and catalog definitions
 - [x] SQL scalar projection functions (`LOWER`, `UPPER`, `LENGTH`, `ABS`, `ROUND`, `COALESCE`) with nested calls, aliases, nulls, grouped columns, and validation
 - [x] Scalar functions in `WHERE` predicates (scans/joins/CTEs/UPDATE/DELETE) with type/arity validation
+- [x] `ALTER TABLE ... ADD [CONSTRAINT] CHECK (...) / FOREIGN KEY (...) REFERENCES ...` with existing-row validation and persistence
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

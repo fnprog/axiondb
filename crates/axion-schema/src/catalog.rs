@@ -615,6 +615,126 @@ impl<E: Environment> TableEngine<E> {
         Ok(schema)
     }
 
+    pub fn alter_table_add_check(
+        &mut self,
+        table: &str,
+        mut check: CheckDef,
+    ) -> Result<TableSchema, SchemaError> {
+        let schema = self.get_table(table)?;
+        if check.name.is_empty() {
+            let mut ordinal = schema.checks.len() + 1;
+            loop {
+                let candidate = format!("{table}_check_{ordinal}");
+                if !schema.checks.iter().any(|c| c.name == candidate) {
+                    check.name = candidate;
+                    break;
+                }
+                ordinal += 1;
+            }
+        } else if schema.checks.iter().any(|c| c.name == check.name) {
+            return Err(SchemaError::ParseError(format!(
+                "duplicate CHECK constraint name \"{}\"",
+                check.name
+            )));
+        }
+        let Some(col_idx) = schema.column_index(&check.column) else {
+            return Err(SchemaError::ColumnNotFound(check.column));
+        };
+        let coerced = check.value.coerce_for_column(schema.columns[col_idx].col_type)?;
+        if coerced.is_null() {
+            return Err(SchemaError::ParseError(format!(
+                "CHECK constraint \"{}\" comparison value must not be NULL",
+                check.name
+            )));
+        }
+        check.value = coerced;
+        let mut updated = schema.clone();
+        updated.checks.push(check);
+        for row in self.scan_schema_rows(&schema)? {
+            self.validate_and_coerce_row(&updated, row)?;
+        }
+        let meta = self.next_catalog_info(updated.clone())?;
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key(&updated.name), updated.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(updated)
+    }
+
+    pub fn alter_table_add_foreign_key(
+        &mut self,
+        table: &str,
+        mut fk: ForeignKeyDef,
+    ) -> Result<TableSchema, SchemaError> {
+        let schema = self.get_table(table)?;
+        if fk.name.is_empty() {
+            let mut ordinal = schema.foreign_keys.len() + 1;
+            loop {
+                let candidate = format!("{table}_fk_{ordinal}");
+                if !schema.foreign_keys.iter().any(|f| f.name == candidate) {
+                    fk.name = candidate;
+                    break;
+                }
+                ordinal += 1;
+            }
+        } else if schema.foreign_keys.iter().any(|f| f.name == fk.name) {
+            return Err(SchemaError::ParseError(format!(
+                "duplicate foreign key constraint name \"{}\"",
+                fk.name
+            )));
+        }
+        if fk.ref_table == table {
+            return Err(SchemaError::ParseError(
+                "self-referential foreign keys are not supported".to_string(),
+            ));
+        }
+        let Some(child_idx) = schema.column_index(&fk.column) else {
+            return Err(SchemaError::ColumnNotFound(fk.column));
+        };
+        let parent = self.get_table(&fk.ref_table)?;
+        let Some(parent_idx) = parent.column_index(&fk.ref_column) else {
+            return Err(SchemaError::ColumnNotFound(fk.ref_column));
+        };
+        let parent_unique = parent_idx == parent.pk_idx
+            || parent
+                .indexes
+                .iter()
+                .any(|idx| idx.column_idx == parent_idx && idx.unique);
+        if !parent_unique {
+            return Err(SchemaError::ParseError(format!(
+                "foreign key reference \"{}.{}\" must be PRIMARY KEY or UNIQUE",
+                fk.ref_table, fk.ref_column
+            )));
+        }
+        let child_type = schema.columns[child_idx].col_type;
+        let parent_type = parent.columns[parent_idx].col_type;
+        if child_type != parent_type
+            && !matches!(
+                (child_type, parent_type),
+                (ColumnType::Int, ColumnType::Float) | (ColumnType::Float, ColumnType::Int)
+            )
+        {
+            return Err(SchemaError::ParseError(format!(
+                "foreign key column type mismatch: \"{}.{}\" {child_type:?} vs \"{}.{}\" {parent_type:?}",
+                table, fk.column, fk.ref_table, fk.ref_column
+            )));
+        }
+        fk.on_delete = FkAction::Restrict;
+        let mut updated = schema.clone();
+        updated.foreign_keys.push(fk);
+        for row in self.scan_schema_rows(&schema)? {
+            self.validate_and_coerce_row(&updated, row)?;
+        }
+        let meta = self.next_catalog_info(updated.clone())?;
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key(&updated.name), updated.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(updated)
+    }
+
     pub fn truncate_table(&mut self, table: &str) -> Result<u64, SchemaError> {
         let schema = self.get_table(table)?;
         let rows = self.scan_table(table)?;
