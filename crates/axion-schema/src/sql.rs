@@ -403,6 +403,12 @@ enum SetOpKind {
 }
 
 #[derive(Debug, Clone)]
+enum InsertSource {
+    Values(Vec<Vec<Value>>),
+    Select(Box<Stmt>),
+}
+
+#[derive(Debug, Clone)]
 struct JoinClause {
     table: String,
     alias: Option<String>,
@@ -427,7 +433,7 @@ enum Stmt {
     Insert {
         table: String,
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Value>>,
+        source: InsertSource,
     },
     Select {
         projection: Projection,
@@ -452,6 +458,13 @@ enum Stmt {
         predicates: Vec<Predicate>,
     },
     ShowTables,
+    AlterTableAddColumn {
+        table: String,
+        column: ColumnDef,
+    },
+    TruncateTable {
+        table: String,
+    },
     CreateView {
         name: String,
         query_sql: String,
@@ -618,6 +631,8 @@ impl<'a> Parser<'a> {
             "with" => self.parse_with(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
+            "alter" => self.parse_alter(),
+            "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
             "show" => {
                 self.expect_kw("tables")?;
@@ -828,30 +843,40 @@ impl<'a> Parser<'a> {
             None
         };
 
-        self.expect_kw("values")?;
-        let mut rows = Vec::new();
-        loop {
-            self.expect(&Token::LParen)?;
-            let mut vals = Vec::new();
+        let source = if self.eat_ident("values") {
+            let mut rows = Vec::new();
             loop {
-                vals.push(self.parse_value()?);
+                self.expect(&Token::LParen)?;
+                let mut vals = Vec::new();
+                loop {
+                    vals.push(self.parse_value()?);
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(&Token::RParen)?;
+                rows.push(vals);
                 if self.eat(&Token::Comma) {
                     continue;
                 }
                 break;
             }
-            self.expect(&Token::RParen)?;
-            rows.push(vals);
-            if self.eat(&Token::Comma) {
-                continue;
-            }
-            break;
-        }
+            InsertSource::Values(rows)
+        } else if self.eat_ident("select") {
+            InsertSource::Select(Box::new(self.parse_select()?))
+        } else if self.eat_ident("with") {
+            InsertSource::Select(Box::new(self.parse_with()?))
+        } else {
+            return Err(SchemaError::ParseError(
+                "expected VALUES, SELECT, or WITH after INSERT INTO table".to_string(),
+            ));
+        };
 
         Ok(Stmt::Insert {
             table,
             columns,
-            rows,
+            source,
         })
     }
 
@@ -1374,6 +1399,21 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         Ok(Stmt::Delete { table, predicates })
+    }
+
+    fn parse_alter(&mut self) -> Result<Stmt, SchemaError> {
+        self.expect_kw("table")?;
+        let table = self.expect_ident()?;
+        self.expect_kw("add")?;
+        let _ = self.eat_ident("column");
+        let column = self.parse_column_def()?;
+        Ok(Stmt::AlterTableAddColumn { table, column })
+    }
+
+    fn parse_truncate(&mut self) -> Result<Stmt, SchemaError> {
+        let _ = self.eat_ident("table");
+        let table = self.expect_ident()?;
+        Ok(Stmt::TruncateTable { table })
     }
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
@@ -3423,9 +3463,17 @@ impl<E: Environment> TableEngine<E> {
             Stmt::Insert {
                 table,
                 columns,
-                rows,
+                source,
             } => {
                 let schema = self.get_table(&table)?;
+                let rows = match source {
+                    InsertSource::Values(rows) => rows,
+                    InsertSource::Select(stmt) => {
+                        let ctes = BTreeMap::new();
+                        let (_, rows) = self.eval_subquery(&stmt, &ctes, None, filters)?;
+                        rows
+                    }
+                };
                 let mapped_rows = if let Some(col_names) = columns {
                     let mut col_indices = Vec::with_capacity(col_names.len());
                     for cname in &col_names {
@@ -3664,6 +3712,18 @@ impl<E: Environment> TableEngine<E> {
                     columns,
                     rows,
                     plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::AlterTableAddColumn { table, column } => {
+                self.alter_table_add_column(&table, column)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::TruncateTable { table } => {
+                self.truncate_table(&table)?;
+                Ok(QueryResult::Command {
+                    tag: "TRUNCATE TABLE".to_string(),
                 })
             }
             Stmt::CreateView {

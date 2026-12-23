@@ -208,7 +208,7 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                 kinds.push(match keyword.as_str() {
                     "SELECT" => SqlStatementKind::Read,
                     "INSERT" | "UPDATE" | "DELETE" => SqlStatementKind::Write,
-                    "CREATE" | "DROP" | "ALTER" => SqlStatementKind::Ddl,
+                    "CREATE" | "DROP" | "ALTER" | "TRUNCATE" => SqlStatementKind::Ddl,
                     _ => SqlStatementKind::Unknown,
                 });
             } else {

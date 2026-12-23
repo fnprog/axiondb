@@ -93,6 +93,23 @@ fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
     hash
 }
 
+fn decode_row_for_schema(
+    schema: &TableSchema,
+    bytes: &[u8],
+) -> Result<Vec<Value>, SchemaError> {
+    let mut values = decode_row(bytes)?;
+    if values.len() > schema.columns.len() {
+        return Err(SchemaError::CorruptCatalog(format!(
+            "row has {} columns but table \"{}\" has {}",
+            values.len(),
+            schema.name,
+            schema.columns.len()
+        )));
+    }
+    values.resize(schema.columns.len(), Value::Null);
+    Ok(values)
+}
+
 pub struct TableEngine<E: Environment> {
     store: LsmStore<E>,
     defer_flush: bool,
@@ -473,6 +490,45 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
+    pub fn alter_table_add_column(
+        &mut self,
+        table: &str,
+        column: ColumnDef,
+    ) -> Result<TableSchema, SchemaError> {
+        let mut schema = self.get_table(table)?;
+        if !column.nullable || column.primary_key || column.unique {
+            return Err(SchemaError::ParseError(format!(
+                "ALTER TABLE ADD COLUMN only supports nullable columns without PRIMARY KEY or UNIQUE on \"{table}\""
+            )));
+        }
+        if schema.column_index(&column.name).is_some() {
+            return Err(SchemaError::DuplicateColumn(column.name));
+        }
+        schema.columns.push(column);
+        let meta = self.next_catalog_info(schema.clone())?;
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key(&schema.name), schema.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(schema)
+    }
+
+    pub fn truncate_table(&mut self, table: &str) -> Result<u64, SchemaError> {
+        let schema = self.get_table(table)?;
+        let rows = self.scan_table(table)?;
+        let count = rows.len() as u64;
+        if rows.is_empty() {
+            let mut batch = WriteBatch::new();
+            batch.put(table_stats_key(schema.id), 0u64.to_le_bytes().to_vec());
+            self.store.apply_batch(&batch)?;
+            self.finish_write()?;
+        } else {
+            self.delete_rows(table, &rows)?;
+        }
+        Ok(count)
+    }
+
     pub fn create_index(
         &mut self,
         table: &str,
@@ -638,7 +694,7 @@ impl<E: Environment> TableEngine<E> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_key_value(&coerced);
         match self.store.get(&row_key(schema.id, &encoded_pk))? {
-            Some(bytes) => Ok(Some(decode_row(&bytes)?)),
+            Some(bytes) => Ok(Some(decode_row_for_schema(&schema, &bytes)?)),
             None => Ok(None),
         }
     }
@@ -672,7 +728,7 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            return Ok(vec![decode_row(&row_bytes)?]);
+            return Ok(vec![decode_row_for_schema(&schema, &row_bytes)?]);
         }
 
         let (start, end) = non_unique_index_prefix_bounds(schema.id, idx.id, &encoded_col);
@@ -687,7 +743,7 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            rows.push(decode_row(&row_bytes)?);
+            rows.push(decode_row_for_schema(&schema, &row_bytes)?);
         }
         Ok(rows)
     }
@@ -735,7 +791,7 @@ impl<E: Environment> TableEngine<E> {
         let pairs = self.store.scan(&start, &end)?;
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            rows.push(decode_row(&raw)?);
+            rows.push(decode_row_for_schema(&schema, &raw)?);
         }
         Ok(rows)
     }
@@ -793,7 +849,7 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            rows.push(decode_row(&row_bytes)?);
+            rows.push(decode_row_for_schema(&schema, &row_bytes)?);
         }
         Ok(rows)
     }
@@ -808,7 +864,7 @@ impl<E: Environment> TableEngine<E> {
         let pairs = self.store.scan(&start, &end)?;
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            rows.push(decode_row(&raw)?);
+            rows.push(decode_row_for_schema(&schema, &raw)?);
         }
         Ok(rows)
     }
