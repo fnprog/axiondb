@@ -705,6 +705,12 @@ pub(crate) enum Stmt {
         limit: Option<usize>,
         offset: Option<usize>,
     },
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+    ReleaseSavepoint(String),
     NoOpCommand(String),
 }
 
@@ -945,16 +951,26 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::NoOpCommand("SET".to_string()))
             }
             "begin" => {
-                let _ = self.eat_ident("transaction");
-                Ok(Stmt::NoOpCommand("BEGIN".to_string()))
+                let _ = self.eat_ident("transaction") || self.eat_ident("work");
+                Ok(Stmt::Begin)
             }
             "commit" => {
-                let _ = self.eat_ident("transaction");
-                Ok(Stmt::NoOpCommand("COMMIT".to_string()))
+                let _ = self.eat_ident("transaction") || self.eat_ident("work");
+                Ok(Stmt::Commit)
             }
             "rollback" => {
-                let _ = self.eat_ident("transaction");
-                Ok(Stmt::NoOpCommand("ROLLBACK".to_string()))
+                let _ = self.eat_ident("transaction") || self.eat_ident("work");
+                if self.eat_ident("to") {
+                    let _ = self.eat_ident("savepoint");
+                    Ok(Stmt::RollbackToSavepoint(self.expect_ident()?))
+                } else {
+                    Ok(Stmt::Rollback)
+                }
+            }
+            "savepoint" => Ok(Stmt::Savepoint(self.expect_ident()?)),
+            "release" => {
+                let _ = self.eat_ident("savepoint");
+                Ok(Stmt::ReleaseSavepoint(self.expect_ident()?))
             }
             other => Err(SchemaError::ParseError(format!(
                 "unsupported SQL statement starting with '{other}'"
@@ -4879,16 +4895,42 @@ impl<E: Environment> TableEngine<E> {
             row_filters.to_vec(),
         );
         let result = (|| {
-            let tokens = tokenize(sql)?;
+            let tokens = match tokenize(sql) {
+                Ok(tokens) => tokens,
+                Err(err) => {
+                    self.mark_transaction_error();
+                    return Err(err);
+                }
+            };
             let mut parser = Parser {
                 tokens: &tokens,
                 pos: 0,
             };
-            let stmts = parser.parse_all()?;
+            let stmts = match parser.parse_all() {
+                Ok(stmts) => stmts,
+                Err(err) => {
+                    self.mark_transaction_error();
+                    return Err(err);
+                }
+            };
             let mut results = Vec::with_capacity(stmts.len());
 
             for stmt in stmts {
-                results.push(self.exec_stmt(stmt, row_filters)?);
+                if self.transaction_aborted()
+                    && !matches!(
+                        stmt,
+                        Stmt::Commit | Stmt::Rollback | Stmt::RollbackToSavepoint(_)
+                    )
+                {
+                    return Err(SchemaError::TransactionAborted);
+                }
+                match self.exec_stmt(stmt, row_filters) {
+                    Ok(result) => results.push(result),
+                    Err(err) => {
+                        self.mark_transaction_error();
+                        return Err(err);
+                    }
+                }
             }
             Ok(results)
         })();
@@ -8457,6 +8499,43 @@ impl<E: Environment> TableEngine<E> {
                 rows: vec![vec![val]],
                 plan: ScanPlan::Literal,
             }),
+            Stmt::Begin => {
+                self.begin_transaction()?;
+                Ok(QueryResult::Command {
+                    tag: "BEGIN".to_string(),
+                })
+            }
+            Stmt::Commit => {
+                let aborted = self.transaction_aborted();
+                self.commit_transaction()?;
+                Ok(QueryResult::Command {
+                    tag: if aborted { "ROLLBACK" } else { "COMMIT" }.to_string(),
+                })
+            }
+            Stmt::Rollback => {
+                self.rollback_transaction()?;
+                Ok(QueryResult::Command {
+                    tag: "ROLLBACK".to_string(),
+                })
+            }
+            Stmt::Savepoint(name) => {
+                self.savepoint(&name)?;
+                Ok(QueryResult::Command {
+                    tag: "SAVEPOINT".to_string(),
+                })
+            }
+            Stmt::RollbackToSavepoint(name) => {
+                self.rollback_to_savepoint(&name)?;
+                Ok(QueryResult::Command {
+                    tag: "ROLLBACK".to_string(),
+                })
+            }
+            Stmt::ReleaseSavepoint(name) => {
+                self.release_savepoint(&name)?;
+                Ok(QueryResult::Command {
+                    tag: "RELEASE".to_string(),
+                })
+            }
             Stmt::NoOpCommand(tag) => Ok(QueryResult::Command { tag }),
         }
     }

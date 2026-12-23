@@ -132,10 +132,12 @@ fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()
     write_msg(w, b'D', &body)
 }
 
+type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
+
 struct CommitJob {
     sql: String,
     filters: Vec<RowFilter>,
-    reply: mpsc::SyncSender<Result<Vec<QueryResult>, SchemaError>>,
+    reply: mpsc::SyncSender<ExecOutcome>,
 }
 
 struct CommitQueue {
@@ -200,11 +202,7 @@ impl GroupCommitter {
         }
     }
 
-    pub(crate) fn execute(
-        &self,
-        sql: &str,
-        filters: &[RowFilter],
-    ) -> Result<Vec<QueryResult>, SchemaError> {
+    pub(crate) fn execute(&self, sql: &str, filters: &[RowFilter]) -> ExecOutcome {
         self.metrics.inc("pgwire_queries_total", &[], 1);
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -215,9 +213,12 @@ impl GroupCommitter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if queue.closed {
-                return Err(SchemaError::Io(IoError::Other(
-                    "group committer closed".to_string(),
-                )));
+                return (
+                    Err(SchemaError::Io(IoError::Other(
+                        "group committer closed".to_string(),
+                    ))),
+                    b'I',
+                );
             }
             queue.jobs.push_back(CommitJob {
                 sql: sql.to_string(),
@@ -227,9 +228,12 @@ impl GroupCommitter {
             self.control.shared.cv.notify_one();
         }
         rx.recv().unwrap_or_else(|_| {
-            Err(SchemaError::Io(IoError::Other(
-                "group committer stopped".to_string(),
-            )))
+            (
+                Err(SchemaError::Io(IoError::Other(
+                    "group committer stopped".to_string(),
+                ))),
+                b'I',
+            )
         })
     }
 }
@@ -267,26 +271,28 @@ fn committer_loop<E>(
             .map(|job| (job.sql.as_str(), job.filters.as_slice()))
             .collect();
         let outcome = match engine.lock() {
-            Ok(mut guard) => guard.execute_sql_group_with_row_filters(&requests),
+            Ok(mut guard) => guard.execute_sql_group_with_status(&requests),
             Err(_) => Err(SchemaError::Io(IoError::Other(
                 "TableEngine mutex poisoned".to_string(),
             ))),
         };
 
         match outcome {
-            Ok(per_job) => {
-                for (job, result) in jobs.into_iter().zip(per_job) {
+            Ok((per_job, statuses)) => {
+                for (job, (result, status)) in
+                    jobs.into_iter().zip(per_job.into_iter().zip(statuses))
+                {
                     if result.is_err() {
                         metrics.inc("pgwire_query_errors_total", &[], 1);
                     }
-                    let _ = job.reply.send(result);
+                    let _ = job.reply.send((result, status));
                 }
             }
             Err(err) => {
                 metrics.inc("group_commit_batches_failed_total", &[], 1);
                 metrics.inc("pgwire_query_errors_total", &[], jobs.len() as u64);
                 for job in jobs {
-                    let _ = job.reply.send(Err(err.clone()));
+                    let _ = job.reply.send((Err(err.clone()), b'I'));
                 }
             }
         }
@@ -310,10 +316,20 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
 ) -> io::Result<()> {
     let audit = AuditLog::new();
     serve_stream_config_with(stream, config, &audit, |sql, filters| {
-        let mut guard = engine.lock().map_err(|_| {
-            SchemaError::Io(IoError::Other("TableEngine mutex poisoned".to_string()))
-        })?;
-        guard.execute_sql_with_row_filters(sql, filters)
+        let mut guard = match engine.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return (
+                    Err(SchemaError::Io(IoError::Other(
+                        "TableEngine mutex poisoned".to_string(),
+                    ))),
+                    b'I',
+                )
+            }
+        };
+        let result = guard.execute_sql_with_row_filters(sql, filters);
+        let status = guard.transaction_status();
+        (result, status)
     })
 }
 
@@ -495,7 +511,7 @@ fn serve_stream_config_with<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter]) -> Result<Vec<QueryResult>, SchemaError>,
+    F: FnMut(&str, &[RowFilter]) -> ExecOutcome,
 {
     loop {
         match read_startup_packet(&mut stream)? {
@@ -896,7 +912,7 @@ fn serve_after_startup<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter]) -> Result<Vec<QueryResult>, SchemaError>,
+    F: FnMut(&str, &[RowFilter]) -> ExecOutcome,
 {
     let params_bytes = loop {
         if let Some(params) = first_startup.take() {
@@ -951,13 +967,19 @@ where
     let mut prepared: BTreeMap<String, PreparedStatement> = BTreeMap::new();
     let mut portals: BTreeMap<String, Portal> = BTreeMap::new();
     let mut in_extended_error = false;
+    let mut txn_status = b'I';
 
     while let Some((tag, mut payload)) = read_frontend_message(&mut stream)? {
         if in_extended_error && tag != b'S' && tag != b'X' {
             continue;
         }
         match tag {
-            b'X' => return Ok(()),
+            b'X' => {
+                if txn_status != b'I' {
+                    let _ = execute_sql("ROLLBACK", &row_filters);
+                }
+                return Ok(());
+            }
             b'Q' => {
                 in_extended_error = false;
                 if payload.last() == Some(&0) {
@@ -967,7 +989,7 @@ where
                     Ok(s) => s,
                     Err(e) => {
                         send_error_response(&mut stream, "22021", &format!("invalid UTF-8: {e}"))?;
-                        send_ready_for_query(&mut stream, b'I')?;
+                        send_ready_for_query(&mut stream, txn_status)?;
                         stream.flush()?;
                         continue;
                     }
@@ -976,12 +998,14 @@ where
                 if let Err(message) = check_sql_permission(role, &sql) {
                     audit.record(&user, role, &sql, false, format!("42501: {message}"));
                     send_error_response(&mut stream, "42501", &message)?;
-                    send_ready_for_query(&mut stream, b'I')?;
+                    send_ready_for_query(&mut stream, txn_status)?;
                     stream.flush()?;
                     continue;
                 }
 
-                match execute_sql(&sql, &row_filters) {
+                let (exec_result, status) = execute_sql(&sql, &row_filters);
+                txn_status = status;
+                match exec_result {
                     Ok(results) => {
                         audit.record(&user, role, &sql, true, "ok");
                         if results.is_empty() {
@@ -1022,7 +1046,7 @@ where
                         send_error_response(&mut stream, err.sqlstate(), &err.to_string())?;
                     }
                 }
-                send_ready_for_query(&mut stream, b'I')?;
+                send_ready_for_query(&mut stream, txn_status)?;
                 stream.flush()?;
             }
             b'P' => {
@@ -1197,14 +1221,28 @@ where
                         send_parameter_description(&mut stream, &stmt.param_oids)?;
                         if is_row_returning_sql(&stmt.sql) {
                             let dummy = vec!["NULL".to_string(); stmt.param_oids.len()];
-                            match substitute_parameters(&stmt.sql, &dummy)
-                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
-                            {
-                                Ok(results) => {
-                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
-                                        send_row_description(&mut stream, columns)?;
-                                    } else {
-                                        send_no_data(&mut stream)?;
+                            match substitute_parameters(&stmt.sql, &dummy) {
+                                Ok(sql) => {
+                                    let (res, status) = execute_sql(&sql, &row_filters);
+                                    txn_status = status;
+                                    match res {
+                                        Ok(results) => {
+                                            if let Some(QueryResult::Rows { columns, .. }) =
+                                                results.first()
+                                            {
+                                                send_row_description(&mut stream, columns)?;
+                                            } else {
+                                                send_no_data(&mut stream)?;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            send_error_response(
+                                                &mut stream,
+                                                err.sqlstate(),
+                                                &err.to_string(),
+                                            )?;
+                                            in_extended_error = true;
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -1223,14 +1261,28 @@ where
                             continue;
                         };
                         if is_row_returning_sql(&portal.sql) {
-                            match substitute_parameters(&portal.sql, &portal.literals)
-                                .and_then(|sql| execute_sql(&sql, &row_filters).map_err(|e| e.to_string()))
-                            {
-                                Ok(results) => {
-                                    if let Some(QueryResult::Rows { columns, .. }) = results.first() {
-                                        send_row_description(&mut stream, columns)?;
-                                    } else {
-                                        send_no_data(&mut stream)?;
+                            match substitute_parameters(&portal.sql, &portal.literals) {
+                                Ok(sql) => {
+                                    let (res, status) = execute_sql(&sql, &row_filters);
+                                    txn_status = status;
+                                    match res {
+                                        Ok(results) => {
+                                            if let Some(QueryResult::Rows { columns, .. }) =
+                                                results.first()
+                                            {
+                                                send_row_description(&mut stream, columns)?;
+                                            } else {
+                                                send_no_data(&mut stream)?;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            send_error_response(
+                                                &mut stream,
+                                                err.sqlstate(),
+                                                &err.to_string(),
+                                            )?;
+                                            in_extended_error = true;
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -1297,7 +1349,9 @@ where
                                 in_extended_error = true;
                                 continue;
                             }
-                            match execute_sql(&sql, &row_filters) {
+                            let (exec_result, status) = execute_sql(&sql, &row_filters);
+                            txn_status = status;
+                            match exec_result {
                                 Ok(results) => {
                                     audit.record(&user, role, &sql, true, "ok");
                                     portal.result = Some(results);
@@ -1408,7 +1462,7 @@ where
             }
             b'S' => {
                 in_extended_error = false;
-                send_ready_for_query(&mut stream, b'I')?;
+                send_ready_for_query(&mut stream, txn_status)?;
                 stream.flush()?;
             }
             _ => {
@@ -1417,10 +1471,13 @@ where
                     "0A000",
                     &format!("unsupported frontend message '{}'", tag as char),
                 )?;
-                send_ready_for_query(&mut stream, b'I')?;
+                send_ready_for_query(&mut stream, txn_status)?;
                 stream.flush()?;
             }
         }
+    }
+    if txn_status != b'I' {
+        let _ = execute_sql("ROLLBACK", &row_filters);
     }
 
     Ok(())

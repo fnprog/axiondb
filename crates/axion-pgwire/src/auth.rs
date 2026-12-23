@@ -206,7 +206,12 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                 }
                 let keyword = sql[start..i].to_ascii_uppercase();
                 kinds.push(match keyword.as_str() {
-                    "SELECT" => SqlStatementKind::Read,
+                    "SELECT"
+                    | "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "SAVEPOINT"
+                    | "RELEASE" => SqlStatementKind::Read,
                     "INSERT" | "UPDATE" | "DELETE" => SqlStatementKind::Write,
                     "CREATE" | "DROP" | "ALTER" | "TRUNCATE" => SqlStatementKind::Ddl,
                     _ => SqlStatementKind::Unknown,
