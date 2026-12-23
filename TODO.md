@@ -142,6 +142,13 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL `GROUP BY` projection aliases and positional ordinals
 - [x] SQL string scalar functions (`CONCAT`, `SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`) in projections and predicates
 - [x] SQL scalar expressions in `ORDER BY`/`GROUP BY`, `HAVING` projection/aggregate aliases, and non-executing `EXPLAIN` plans for `INSERT`/`UPDATE`/`DELETE`
+- [x] SQL `DATE`/`TIMESTAMP` temporal column types with deterministic parsing/formatting, ordering, codecs, PGWire OIDs, columnar/Arrow mapping, sync/search/E2EE wire support, defaults/constraints, and reopen persistence
+- [x] Composite `UNIQUE (cols...)` constraints and multi-column `FOREIGN KEY (...) REFERENCES parent(...)` enforcement (RESTRICT/CASCADE/SET NULL, NULL-skip semantics, DDL/drop/truncate, persistence)
+- [x] SQL foreign-key `ON UPDATE` actions (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`) with recursive planned updates, generated-column and composite-FK integration
+- [x] Catalog-persisted SQL AFTER row triggers (`CREATE [OR REPLACE] TRIGGER [IF NOT EXISTS]`, `DROP TRIGGER`, `SHOW TRIGGERS`, `:NEW`/`:OLD` substitution, RLS propagation, deterministic order, recursion guard) and direct-engine DML firing
+- [x] Catalog-persisted SQL scalar UDFs (`CREATE/DROP FUNCTION`, `SHOW FUNCTIONS`, `$n`/named parameters, recursion guard, type/arity validation) and stored generated columns (`GENERATED ALWAYS AS (...) STORED`) with SQL write rejection and ALTER support
+- [x] Unified schema encoding v7 (v1-v6 decode + legacy fingerprint compatibility across composite/FK/generated/default/check layouts)
+- [x] SQL conformance/differential oracle suite and fault-injected SimEnv SQL recovery DST tests
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)
