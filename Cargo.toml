@@ -19,6 +19,7 @@ members = [
     "crates/axion-search",
     "crates/axion-pgwire",
     "crates/axion-columnar",
+    "crates/axion-lakehouse",
     "crates/axion-parallel",
     "crates/axion-arrow",
     "crates/axion-codegen",

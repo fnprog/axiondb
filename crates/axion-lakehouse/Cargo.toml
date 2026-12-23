@@ -1,0 +1,10 @@
+[package]
+name = "axion-lakehouse"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only local object-store columnar lakehouse layer for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-columnar = { path = "../axion-columnar" }
