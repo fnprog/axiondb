@@ -1,0 +1,17 @@
+[package]
+name = "axion-sql-http"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only JSON-over-HTTP SQL API over axion-schema TableEngine"
+
+[lib]
+name = "axion_sql_http"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axion-sql-http"
+path = "src/main.rs"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }

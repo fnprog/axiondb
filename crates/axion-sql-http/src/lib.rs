@@ -1,0 +1,1300 @@
+//! Std-only JSON-over-HTTP SQL API over `axion_schema::TableEngine`.
+//!
+//! Endpoints:
+//! - `POST /query`: JSON body `{ "sql": "...", "params": [...], "max_rows": N }`.
+//! - `GET /health`: liveness/configuration status.
+//! - `GET /tables`: sorted table names.
+//! - `GET /schema`: full catalog schema JSON for all tables.
+//!
+//! SQL positional placeholders `$1..$n` are bound from `params` in the HTTP layer
+//! (outside string literals, quoted identifiers, and comments) using deterministic
+//! SQL literal rendering. Responses and errors are emitted with fixed field order,
+//! deterministic escaping, and PostgreSQL-style `sqlstate` codes.
+
+pub mod json;
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use axion_hal::Environment;
+use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine, Value};
+use json::{json_escape_into, parse_json, JsonValue};
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 100;
+const MAX_PARAMS: usize = 1024;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limits and access controls enforced by the HTTP SQL server.
+#[derive(Debug, Clone)]
+pub struct SqlHttpConfig {
+    /// Optional bearer token or `X-API-Key` required for all endpoints except `/health`.
+    pub auth_token: Option<String>,
+    /// When true, only read-only statements (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, no-op txn/set) run.
+    pub read_only: bool,
+    /// Maximum HTTP request body size in bytes.
+    pub max_request_bytes: usize,
+    /// Maximum SQL text length in bytes.
+    pub max_sql_bytes: usize,
+    /// Maximum rows returned per result set (also the default for absent `max_rows`).
+    pub max_result_rows: usize,
+    /// Maximum serialized success response size in bytes.
+    pub max_response_bytes: usize,
+    /// Maximum number of semicolon-separated statements accepted in one request.
+    pub max_statements: usize,
+}
+
+impl Default for SqlHttpConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            read_only: false,
+            max_request_bytes: 1024 * 1024,
+            max_sql_bytes: 64 * 1024,
+            max_result_rows: 1000,
+            max_response_bytes: 1024 * 1024,
+            max_statements: 16,
+        }
+    }
+}
+
+struct ServerState<E: Environment> {
+    engine: Mutex<TableEngine<E>>,
+    config: SqlHttpConfig,
+}
+
+/// Background threaded HTTP SQL server handle. Dropping it stops the accept loop.
+pub struct SqlHttpServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SqlHttpServer {
+    /// Binds `addr` (use port 0 for an ephemeral port) and starts the accept thread.
+    pub fn bind<E>(addr: &str, engine: TableEngine<E>, config: SqlHttpConfig) -> io::Result<Self>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+        let state = Arc::new(ServerState {
+            engine: Mutex::new(engine),
+            config,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let accept_thread = thread::Builder::new()
+            .name("axion-sql-http".to_string())
+            .spawn(move || accept_loop(listener, state, thread_stop))?;
+        Ok(Self {
+            addr: local_addr,
+            stop,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for SqlHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn accept_loop<E: Environment + Send + 'static>(
+    listener: TcpListener,
+    state: Arc<ServerState<E>>,
+    stop: Arc<AtomicBool>,
+) where
+    E::File: Send,
+{
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let state = Arc::clone(&state);
+                let _ = thread::Builder::new()
+                    .name("axion-sql-http-conn".to_string())
+                    .spawn(move || handle_connection(stream, state));
+            }
+            Err(_) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct QueryRequest {
+    sql: String,
+    params: Vec<JsonValue>,
+    max_rows: Option<usize>,
+}
+
+struct ApiError {
+    status: &'static str,
+    sqlstate: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: &'static str, sqlstate: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            sqlstate,
+            message: message.into(),
+        }
+    }
+}
+
+fn handle_connection<E: Environment + Send + 'static>(
+    mut stream: TcpStream,
+    state: Arc<ServerState<E>>,
+) {
+    let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return,
+    };
+    let mut remaining = MAX_HEADER_BYTES;
+    let request_line = match read_line_limited(&mut reader, &mut remaining) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(_) => {
+            respond_error(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "54000",
+                "request headers exceed maximum size",
+            );
+            return;
+        }
+    };
+    let request_line = match String::from_utf8(request_line) {
+        Ok(line) => line,
+        Err(_) => {
+            respond_error(
+                &mut stream,
+                "400 Bad Request",
+                "08P01",
+                "request line is not valid UTF-8",
+            );
+            return;
+        }
+    };
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        respond_error(
+            &mut stream,
+            "400 Bad Request",
+            "08P01",
+            "malformed HTTP request line",
+        );
+        return;
+    };
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        respond_error(
+            &mut stream,
+            "400 Bad Request",
+            "08P01",
+            "unsupported HTTP request line",
+        );
+        return;
+    }
+    let method = method.to_string();
+    let target = target.to_string();
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let line = match read_line_limited(&mut reader, &mut remaining) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                respond_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "08P01",
+                    "unexpected EOF while reading headers",
+                );
+                return;
+            }
+            Err(_) => {
+                respond_error(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "54000",
+                    "request headers exceed maximum size",
+                );
+                return;
+            }
+        };
+        let line = match String::from_utf8(line) {
+            Ok(line) => line,
+            Err(_) => {
+                respond_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "08P01",
+                    "header line is not valid UTF-8",
+                );
+                return;
+            }
+        };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            respond_error(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "54000",
+                "too many request headers",
+            );
+            return;
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            respond_error(
+                &mut stream,
+                "400 Bad Request",
+                "08P01",
+                "malformed HTTP header",
+            );
+            return;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name.eq_ignore_ascii_case("content-length") {
+            if let Some(previous) = headers.get("content-length") {
+                if previous != &value {
+                    respond_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "08P01",
+                        "conflicting Content-Length headers",
+                    );
+                    return;
+                }
+            }
+        }
+        headers.insert(name, value);
+    }
+
+    if let Some(encoding) = headers.get("transfer-encoding") {
+        if !encoding.eq_ignore_ascii_case("identity") {
+            respond_error(
+                &mut stream,
+                "400 Bad Request",
+                "0A000",
+                "Transfer-Encoding is not supported; send Content-Length",
+            );
+            return;
+        }
+    }
+
+    let content_length = match headers.get("content-length") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(len) => len,
+            Err(_) => {
+                respond_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "08P01",
+                    "invalid Content-Length header",
+                );
+                return;
+            }
+        },
+        None => 0,
+    };
+    if content_length > state.config.max_request_bytes {
+        respond_error(
+            &mut stream,
+            "413 Payload Too Large",
+            "54000",
+            format!(
+                "request body exceeds maximum of {} bytes",
+                state.config.max_request_bytes
+            ),
+        );
+        return;
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        if reader.read_exact(&mut body).is_err() {
+            respond_error(
+                &mut stream,
+                "400 Bad Request",
+                "08P01",
+                "incomplete HTTP request body",
+            );
+            return;
+        }
+    }
+
+    let path = target.split('?').next().unwrap_or("/");
+    if method == "OPTIONS" {
+        respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
+        return;
+    }
+
+    let known_path = matches!(path, "/query" | "/health" | "/tables" | "/schema");
+    if !known_path {
+        respond_error(
+            &mut stream,
+            "404 Not Found",
+            "0A000",
+            format!("unknown endpoint '{path}'"),
+        );
+        return;
+    }
+
+    if path != "/health" {
+        if let Some(expected) = &state.config.auth_token {
+            if !is_authorized(&headers, expected) {
+                respond_error_with_headers(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "28000",
+                    "missing or invalid authentication token",
+                    &[("WWW-Authenticate", "Bearer")],
+                );
+                return;
+            }
+        }
+    }
+
+    match (method.as_str(), path) {
+        ("POST", "/query") => handle_query(&mut stream, &state, &body),
+        ("GET", "/health") => {
+            let body = format!(
+                "{{\"ok\":true,\"status\":\"ok\",\"read_only\":{}}}",
+                state.config.read_only
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                &[],
+            );
+        }
+        ("GET", "/tables") => handle_tables(&mut stream, &state),
+        ("GET", "/schema") => handle_schema(&mut stream, &state),
+        _ => respond_error_with_headers(
+            &mut stream,
+            "405 Method Not Allowed",
+            "0A000",
+            "method not allowed for endpoint",
+            &[("Allow", "GET, POST, OPTIONS")],
+        ),
+    }
+}
+
+fn is_authorized(headers: &BTreeMap<String, String>, expected: &str) -> bool {
+    if let Some(api_key) = headers.get("x-api-key") {
+        if constant_time_eq(api_key.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(auth) = headers.get("authorization") {
+        let trimmed = auth.trim();
+        if let Some((scheme, token)) = trimmed.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let x = a.get(idx).copied().unwrap_or(0);
+        let y = b.get(idx).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    remaining: &mut usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if let Some(pos) = buf.iter().position(|&byte| byte == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > *remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "header line exceeds limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            *remaining -= take;
+            return Ok(Some(out));
+        }
+        let take = buf.len();
+        if out.len() + take > *remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header line exceeds limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+        *remaining -= take;
+    }
+}
+
+fn respond_error(
+    stream: &mut TcpStream,
+    status: &'static str,
+    sqlstate: &str,
+    message: impl AsRef<str>,
+) {
+    respond_error_with_headers(stream, status, sqlstate, message, &[]);
+}
+
+fn respond_error_with_headers(
+    stream: &mut TcpStream,
+    status: &'static str,
+    sqlstate: &str,
+    message: impl AsRef<str>,
+    extra: &[(&str, &str)],
+) {
+    let mut body = String::from("{\"ok\":false,\"error\":");
+    json_escape_into(&mut body, message.as_ref());
+    body.push_str(",\"sqlstate\":");
+    json_escape_into(&mut body, sqlstate);
+    body.push('}');
+    respond(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        extra,
+    );
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization, x-api-key\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn parse_query_request(body: &[u8]) -> Result<QueryRequest, ApiError> {
+    let text = std::str::from_utf8(body).map_err(|_| {
+        ApiError::new(
+            "400 Bad Request",
+            "22P02",
+            "request body is not valid UTF-8",
+        )
+    })?;
+    let value = parse_json(text).map_err(|err| {
+        ApiError::new(
+            "400 Bad Request",
+            "22P02",
+            format!("invalid JSON request body: {err}"),
+        )
+    })?;
+    let fields = value.as_object().ok_or_else(|| {
+        ApiError::new(
+            "400 Bad Request",
+            "22P02",
+            "request body must be a JSON object",
+        )
+    })?;
+    let mut sql: Option<String> = None;
+    let mut params: Option<Vec<JsonValue>> = None;
+    let mut max_rows: Option<usize> = None;
+    for (key, field_value) in fields {
+        match key.as_str() {
+            "sql" => {
+                let Some(text) = field_value.as_str() else {
+                    return Err(ApiError::new(
+                        "400 Bad Request",
+                        "22P02",
+                        "'sql' must be a string",
+                    ));
+                };
+                sql = Some(text.to_string());
+            }
+            "params" => {
+                let items = field_value.as_array().ok_or_else(|| {
+                    ApiError::new("400 Bad Request", "22P02", "'params' must be an array")
+                })?;
+                if items.len() > MAX_PARAMS {
+                    return Err(ApiError::new(
+                        "400 Bad Request",
+                        "54000",
+                        format!("too many parameters (maximum {MAX_PARAMS})"),
+                    ));
+                }
+                for item in items {
+                    if !matches!(
+                        item,
+                        JsonValue::Null
+                            | JsonValue::Bool(_)
+                            | JsonValue::Int(_)
+                            | JsonValue::Float(_)
+                            | JsonValue::String(_)
+                    ) {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            "parameters must be scalar JSON values",
+                        ));
+                    }
+                }
+                params = Some(items.to_vec());
+            }
+            "max_rows" => {
+                let n = field_value.as_i64().ok_or_else(|| {
+                    ApiError::new("400 Bad Request", "22P02", "'max_rows' must be an integer")
+                })?;
+                if n < 0 {
+                    return Err(ApiError::new(
+                        "400 Bad Request",
+                        "22023",
+                        "'max_rows' must be non-negative",
+                    ));
+                }
+                max_rows = Some(usize::try_from(n).map_err(|_| {
+                    ApiError::new("400 Bad Request", "22023", "'max_rows' is too large")
+                })?);
+            }
+            other => {
+                return Err(ApiError::new(
+                    "400 Bad Request",
+                    "22023",
+                    format!("unknown request field '{other}'"),
+                ));
+            }
+        }
+    }
+    let sql = sql
+        .ok_or_else(|| ApiError::new("400 Bad Request", "42601", "missing required field 'sql'"))?;
+    Ok(QueryRequest {
+        sql,
+        params: params.unwrap_or_default(),
+        max_rows,
+    })
+}
+
+fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
+    let request = match parse_query_request(body) {
+        Ok(request) => request,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    if request.sql.trim().is_empty() {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "42601",
+            "SQL text must not be empty",
+        );
+        return;
+    }
+    if request.sql.len() > state.config.max_sql_bytes {
+        respond_error(
+            stream,
+            "413 Payload Too Large",
+            "54000",
+            format!(
+                "SQL text exceeds maximum of {} bytes",
+                state.config.max_sql_bytes
+            ),
+        );
+        return;
+    }
+    let sql = match substitute_params(&request.sql, &request.params) {
+        Ok(sql) => sql,
+        Err(err) => {
+            respond_error(stream, "400 Bad Request", "42P02", err);
+            return;
+        }
+    };
+    let statements = split_statements(&sql);
+    if statements.is_empty() {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "42601",
+            "SQL text contains no statements",
+        );
+        return;
+    }
+    if statements.len() > state.config.max_statements {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            format!(
+                "too many SQL statements in one request (maximum {})",
+                state.config.max_statements
+            ),
+        );
+        return;
+    }
+    if state.config.read_only {
+        for statement in &statements {
+            let keyword = leading_keyword(statement).unwrap_or_default();
+            if !matches!(
+                keyword.as_str(),
+                "select" | "with" | "show" | "explain" | "begin" | "commit" | "rollback" | "set"
+            ) {
+                respond_error(
+                    stream,
+                    "403 Forbidden",
+                    "42501",
+                    format!("read-only mode denies statement starting with '{keyword}'"),
+                );
+                return;
+            }
+        }
+    }
+
+    let mut engine = match state.engine.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            respond_error(
+                stream,
+                "500 Internal Server Error",
+                "XX000",
+                "engine lock poisoned",
+            );
+            return;
+        }
+    };
+    let execution = engine.execute_sql_group(&[sql.as_str()]);
+    drop(engine);
+    let results = match execution {
+        Ok(mut grouped) => match grouped.pop() {
+            Some(Ok(results)) => results,
+            Some(Err(err)) => {
+                respond_engine_error(stream, &err);
+                return;
+            }
+            None => Vec::new(),
+        },
+        Err(err) => {
+            respond_engine_error(stream, &err);
+            return;
+        }
+    };
+    let max_rows = request
+        .max_rows
+        .unwrap_or(state.config.max_result_rows)
+        .min(state.config.max_result_rows);
+    let body = match success_json(&results, max_rows) {
+        Ok(body) => body,
+        Err(err) => {
+            respond_error(stream, "400 Bad Request", "54000", err);
+            return;
+        }
+    };
+    if body.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            format!(
+                "response exceeds maximum of {} bytes",
+                state.config.max_response_bytes
+            ),
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn respond_engine_error(stream: &mut TcpStream, err: &SchemaError) {
+    let status = match err {
+        SchemaError::PermissionDenied(_) => "403 Forbidden",
+        _ => "400 Bad Request",
+    };
+    respond_error(stream, status, err.sqlstate(), err.to_string());
+}
+
+fn success_json(results: &[QueryResult], max_rows: usize) -> Result<String, String> {
+    let mut out = String::from("{\"ok\":true,\"results\":[");
+    for (idx, result) in results.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match result {
+            QueryResult::Rows {
+                columns,
+                rows,
+                plan,
+            } => {
+                out.push_str("{\"kind\":\"rows\",\"columns\":[");
+                for (col_idx, (name, col_type)) in columns.iter().enumerate() {
+                    if col_idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"name\":");
+                    json_escape_into(&mut out, name);
+                    out.push_str(",\"type\":");
+                    json_escape_into(&mut out, column_type_name(*col_type));
+                    out.push('}');
+                }
+                out.push_str("],\"rows\":[");
+                let returned = rows.len().min(max_rows);
+                for (row_idx, row) in rows.iter().take(returned).enumerate() {
+                    if row_idx > 0 {
+                        out.push(',');
+                    }
+                    out.push('[');
+                    for (value_idx, value) in row.iter().enumerate() {
+                        if value_idx > 0 {
+                            out.push(',');
+                        }
+                        json_value_into(&mut out, value);
+                    }
+                    out.push(']');
+                }
+                out.push_str("],\"plan\":");
+                json_escape_into(&mut out, &format!("{plan:?}"));
+                out.push_str(",\"row_count\":");
+                out.push_str(&returned.to_string());
+                out.push_str(",\"truncated\":");
+                out.push_str(if rows.len() > returned {
+                    "true"
+                } else {
+                    "false"
+                });
+                out.push('}');
+            }
+            QueryResult::Command { tag } => {
+                out.push_str("{\"kind\":\"command\",\"command\":");
+                json_escape_into(&mut out, tag);
+                out.push('}');
+            }
+        }
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn json_value_into(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Int(v) => out.push_str(&v.to_string()),
+        Value::Float(v) => {
+            if !v.is_finite() {
+                json_escape_into(out, &format!("{v}"));
+            } else {
+                let normalized = if *v == 0.0 { 0.0 } else { *v };
+                let mut rendered = format!("{normalized}");
+                if !rendered.contains('.') && !rendered.contains('e') && !rendered.contains('E') {
+                    rendered.push_str(".0");
+                }
+                out.push_str(&rendered);
+            }
+        }
+        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Value::Text(v) => json_escape_into(out, v),
+        Value::Blob(_) | Value::Date(_) | Value::Timestamp(_) => {
+            json_escape_into(out, &value.format_pg_text().unwrap_or_default());
+        }
+    }
+}
+
+fn column_type_name(col_type: ColumnType) -> &'static str {
+    match col_type {
+        ColumnType::Int => "int",
+        ColumnType::Float => "float",
+        ColumnType::Bool => "bool",
+        ColumnType::Text => "text",
+        ColumnType::Blob => "blob",
+        ColumnType::Date => "date",
+        ColumnType::Timestamp => "timestamp",
+    }
+}
+
+fn handle_tables<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+    let engine = match state.engine.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            respond_error(
+                stream,
+                "500 Internal Server Error",
+                "XX000",
+                "engine lock poisoned",
+            );
+            return;
+        }
+    };
+    let mut names = match engine.list_tables() {
+        Ok(names) => names,
+        Err(err) => {
+            drop(engine);
+            respond_engine_error(stream, &err);
+            return;
+        }
+    };
+    drop(engine);
+    names.sort();
+    let mut body = String::from("{\"ok\":true,\"tables\":[");
+    for (idx, name) in names.iter().enumerate() {
+        if idx > 0 {
+            body.push(',');
+        }
+        json_escape_into(&mut body, name);
+    }
+    body.push_str("]}");
+    if body.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            "response exceeds maximum size",
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn handle_schema<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+    let engine = match state.engine.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            respond_error(
+                stream,
+                "500 Internal Server Error",
+                "XX000",
+                "engine lock poisoned",
+            );
+            return;
+        }
+    };
+    let body = match schema_json(&engine) {
+        Ok(body) => body,
+        Err(err) => {
+            drop(engine);
+            respond_engine_error(stream, &err);
+            return;
+        }
+    };
+    drop(engine);
+    if body.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            "response exceeds maximum size",
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn schema_json<E: Environment>(engine: &TableEngine<E>) -> Result<String, SchemaError> {
+    let mut tables = engine.list_tables()?;
+    tables.sort();
+    let mut out = String::from("{\"ok\":true,\"tables\":[");
+    for (table_idx, table_name) in tables.iter().enumerate() {
+        if table_idx > 0 {
+            out.push(',');
+        }
+        let schema = engine.get_table(table_name)?;
+        out.push_str("{\"name\":");
+        json_escape_into(&mut out, &schema.name);
+        out.push_str(",\"primary_key\":");
+        json_escape_into(&mut out, &schema.columns[schema.pk_idx].name);
+        out.push_str(",\"columns\":[");
+        for (col_idx, col) in schema.columns.iter().enumerate() {
+            if col_idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            json_escape_into(&mut out, &col.name);
+            out.push_str(",\"type\":");
+            json_escape_into(&mut out, column_type_name(col.col_type));
+            out.push_str(",\"nullable\":");
+            out.push_str(if col.nullable { "true" } else { "false" });
+            out.push_str(",\"primary_key\":");
+            out.push_str(if col_idx == schema.pk_idx {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"unique\":");
+            out.push_str(if col.unique { "true" } else { "false" });
+            out.push_str(",\"default\":");
+            match &col.default {
+                Some(value) => json_value_into(&mut out, value),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"generated\":");
+            match &col.generated {
+                Some(expr) => json_escape_into(&mut out, expr),
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        out.push_str("],\"indexes\":[");
+        for (idx_idx, index) in schema.indexes.iter().enumerate() {
+            if idx_idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            json_escape_into(&mut out, &index.name);
+            out.push_str(",\"columns\":[");
+            for (col_pos, col_idx) in index.all_column_indices().enumerate() {
+                if col_pos > 0 {
+                    out.push(',');
+                }
+                json_escape_into(&mut out, &schema.columns[col_idx].name);
+            }
+            out.push_str("],\"unique\":");
+            out.push_str(if index.unique { "true" } else { "false" });
+            out.push('}');
+        }
+        out.push_str("],\"foreign_keys\":[");
+        for (fk_idx, fk) in schema.foreign_keys.iter().enumerate() {
+            if fk_idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"columns\":[");
+            for (col_pos, col) in fk.all_columns().enumerate() {
+                if col_pos > 0 {
+                    out.push(',');
+                }
+                json_escape_into(&mut out, col);
+            }
+            out.push_str("],\"references_table\":");
+            json_escape_into(&mut out, &fk.ref_table);
+            out.push_str(",\"references_columns\":[");
+            for (col_pos, col) in fk.all_ref_columns().enumerate() {
+                if col_pos > 0 {
+                    out.push(',');
+                }
+                json_escape_into(&mut out, col);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn sql_literal_from_json(value: &JsonValue) -> Result<String, String> {
+    match value {
+        JsonValue::Null => Ok("NULL".to_string()),
+        JsonValue::Bool(true) => Ok("TRUE".to_string()),
+        JsonValue::Bool(false) => Ok("FALSE".to_string()),
+        JsonValue::Int(v) => Ok(v.to_string()),
+        JsonValue::Float(v) => {
+            if !v.is_finite() {
+                return Err("parameter FLOAT must be finite".to_string());
+            }
+            let normalized = if *v == 0.0 { 0.0 } else { *v };
+            let mut rendered = format!("{normalized}");
+            if !rendered.contains('.') && !rendered.contains('e') && !rendered.contains('E') {
+                rendered.push_str(".0");
+            }
+            Ok(rendered)
+        }
+        JsonValue::String(text) => {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('\'');
+            for ch in text.chars() {
+                if ch == '\'' {
+                    out.push('\'');
+                }
+                out.push(ch);
+            }
+            out.push('\'');
+            Ok(out)
+        }
+        _ => Err("parameters must be scalar JSON values".to_string()),
+    }
+}
+
+/// Replaces positional `$n` placeholders outside SQL strings/identifiers/comments.
+fn substitute_params(sql: &str, params: &[JsonValue]) -> Result<String, String> {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                out.push(b'\'');
+                i += 1;
+                while i < bytes.len() {
+                    out.push(bytes[i]);
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            out.push(b'\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+                while i < bytes.len() {
+                    out.push(bytes[i]);
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            out.push(b'"');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                while i < bytes.len() {
+                    out.push(bytes[i]);
+                    let newline = bytes[i] == b'\n';
+                    i += 1;
+                    if newline {
+                        break;
+                    }
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                out.push(b'/');
+                out.push(b'*');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        out.push(b'*');
+                        out.push(b'/');
+                        i += 2;
+                        break;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let n = sql[start..end]
+                    .parse::<usize>()
+                    .map_err(|_| "invalid parameter number".to_string())?;
+                if n == 0 || n > params.len() {
+                    return Err(format!(
+                        "parameter ${n} is not provided (params length is {})",
+                        params.len()
+                    ));
+                }
+                let literal = sql_literal_from_json(&params[n - 1])?;
+                out.extend_from_slice(literal.as_bytes());
+                i = end;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "parameter substitution produced invalid UTF-8".to_string())
+}
+
+/// Splits semicolon-separated SQL statements while ignoring strings, quoted
+/// identifiers, and comments. Comment-only fragments are omitted.
+fn split_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            b';' => {
+                let fragment = sql[start..i].trim();
+                if !fragment.is_empty() && leading_keyword(fragment).is_some() {
+                    statements.push(fragment);
+                }
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() && leading_keyword(tail).is_some() {
+        statements.push(tail);
+    }
+    statements
+}
+
+fn leading_keyword(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if i < bytes.len() && bytes[i] == b'(' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let start = i;
+    if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return Some(format!("{}", bytes[i] as char));
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some(sql[start..i].to_ascii_lowercase())
+}
