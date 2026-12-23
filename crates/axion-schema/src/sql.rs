@@ -278,6 +278,17 @@ enum Predicate {
         case_insensitive: bool,
         negated: bool,
     },
+    InList {
+        col: String,
+        negated: bool,
+        values: Vec<Value>,
+    },
+    Between {
+        col: String,
+        negated: bool,
+        low: Value,
+        high: Value,
+    },
     InSubquery {
         col: String,
         negated: bool,
@@ -1657,6 +1668,44 @@ impl<'a> Parser<'a> {
         Ok(preds)
     }
 
+    fn parse_value_list(&mut self) -> Result<Vec<Value>, SchemaError> {
+        let mut values = Vec::new();
+        if self.peek() == Some(&Token::RParen) {
+            return Ok(values);
+        }
+        loop {
+            values.push(self.parse_value()?);
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+        Ok(values)
+    }
+
+    fn parse_in_predicate(&mut self, col: String, negated: bool) -> Result<Predicate, SchemaError> {
+        if self.peek() == Some(&Token::LParen)
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s == "select")
+        {
+            let stmt = self.parse_subquery()?;
+            Ok(Predicate::InSubquery { col, negated, stmt })
+        } else {
+            self.expect(&Token::LParen)?;
+            let values = self.parse_value_list()?;
+            self.expect(&Token::RParen)?;
+            if values.is_empty() {
+                return Err(SchemaError::ParseError(
+                    "IN list must not be empty".to_string(),
+                ));
+            }
+            Ok(Predicate::InList {
+                col,
+                negated,
+                values,
+            })
+        }
+    }
+
     fn parse_predicates(&mut self) -> Result<Vec<Predicate>, SchemaError> {
         let mut preds = Vec::new();
         loop {
@@ -1694,61 +1743,74 @@ impl<'a> Parser<'a> {
                         case_insensitive,
                         negated,
                     });
-                } else {
-                    let in_negated = if self.eat_ident("in") {
-                        Some(false)
-                    } else if self.eat_ident("not") {
-                        self.expect_kw("in")?;
-                        Some(true)
-                    } else {
-                        None
-                    };
-                    if let Some(negated) = in_negated {
-                        let stmt = self.parse_subquery()?;
-                        preds.push(Predicate::InSubquery {
+                } else if self.eat_ident("between") {
+                    let low = self.parse_value()?;
+                    self.expect_kw("and")?;
+                    let high = self.parse_value()?;
+                    preds.push(Predicate::Between {
+                        col,
+                        negated: false,
+                        low,
+                        high,
+                    });
+                } else if self.eat_ident("in") {
+                    preds.push(self.parse_in_predicate(col, false)?);
+                } else if self.eat_ident("not") {
+                    if self.eat_ident("between") {
+                        let low = self.parse_value()?;
+                        self.expect_kw("and")?;
+                        let high = self.parse_value()?;
+                        preds.push(Predicate::Between {
                             col,
-                            negated,
-                            stmt,
+                            negated: true,
+                            low,
+                            high,
                         });
+                    } else if self.eat_ident("in") {
+                        preds.push(self.parse_in_predicate(col, true)?);
                     } else {
-                        let op = match self.next() {
-                            Some(Token::Eq) => CmpOp::Eq,
-                            Some(Token::Neq) => CmpOp::Neq,
-                            Some(Token::Lt) => CmpOp::Lt,
-                            Some(Token::Le) => CmpOp::Le,
-                            Some(Token::Gt) => CmpOp::Gt,
-                            Some(Token::Ge) => CmpOp::Ge,
-                            other => {
-                                return Err(SchemaError::ParseError(format!(
-                                    "expected comparison operator, got {other:?}"
-                                )))
-                            }
-                        };
-                        if self.eat(&Token::LParen) {
-                            self.expect_kw("select")?;
-                            let stmt = self.parse_select()?;
-                            self.expect(&Token::RParen)?;
-                            preds.push(Predicate::CmpSubquery {
-                                col,
-                                op,
-                                stmt: Box::new(stmt),
-                            });
-                        } else if let Some(Token::Ident(right)) = self.peek().cloned() {
-                            if matches!(right.as_str(), "null" | "true" | "false") {
-                                let val = self.parse_value()?;
-                                preds.push(Predicate::Cmp { col, op, val });
-                            } else {
-                                let right = self.expect_ident()?;
-                                preds.push(Predicate::CmpColumn {
-                                    left: col,
-                                    op,
-                                    right,
-                                });
-                            }
-                        } else {
+                        return Err(SchemaError::ParseError(
+                            "expected IN or BETWEEN after NOT".to_string(),
+                        ));
+                    }
+                } else {
+                    let op = match self.next() {
+                        Some(Token::Eq) => CmpOp::Eq,
+                        Some(Token::Neq) => CmpOp::Neq,
+                        Some(Token::Lt) => CmpOp::Lt,
+                        Some(Token::Le) => CmpOp::Le,
+                        Some(Token::Gt) => CmpOp::Gt,
+                        Some(Token::Ge) => CmpOp::Ge,
+                        other => {
+                            return Err(SchemaError::ParseError(format!(
+                                "expected comparison operator, got {other:?}"
+                            )))
+                        }
+                    };
+                    if self.eat(&Token::LParen) {
+                        self.expect_kw("select")?;
+                        let stmt = self.parse_select()?;
+                        self.expect(&Token::RParen)?;
+                        preds.push(Predicate::CmpSubquery {
+                            col,
+                            op,
+                            stmt: Box::new(stmt),
+                        });
+                    } else if let Some(Token::Ident(right)) = self.peek().cloned() {
+                        if matches!(right.as_str(), "null" | "true" | "false") {
                             let val = self.parse_value()?;
                             preds.push(Predicate::Cmp { col, op, val });
+                        } else {
+                            let right = self.expect_ident()?;
+                            preds.push(Predicate::CmpColumn {
+                                left: col,
+                                op,
+                                right,
+                            });
                         }
+                    } else {
+                        let val = self.parse_value()?;
+                        preds.push(Predicate::Cmp { col, op, val });
                     }
                 }
             }
@@ -1774,6 +1836,15 @@ enum BoundPredKind {
     Like {
         pattern: String,
         case_insensitive: bool,
+        negated: bool,
+    },
+    InList {
+        values: Vec<Value>,
+        negated: bool,
+    },
+    Between {
+        low: Value,
+        high: Value,
         negated: bool,
     },
 }
@@ -1827,6 +1898,45 @@ fn bind_predicates(
                     },
                 });
             }
+            Predicate::InList {
+                col,
+                negated,
+                values,
+            } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                let mut coerced = Vec::with_capacity(values.len());
+                for value in values {
+                    coerced.push(value.coerce_for_column(schema.columns[col_idx].col_type)?);
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::InList {
+                        values: coerced,
+                        negated: *negated,
+                    },
+                });
+            }
+            Predicate::Between {
+                col,
+                negated,
+                low,
+                high,
+            } => {
+                let col_idx = schema
+                    .column_index(col)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
+                let col_type = schema.columns[col_idx].col_type;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Between {
+                        low: low.coerce_for_column(col_type)?,
+                        high: high.coerce_for_column(col_type)?,
+                        negated: *negated,
+                    },
+                });
+            }
             Predicate::CmpColumn { .. }
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
@@ -1842,9 +1952,11 @@ fn bind_predicates(
 
 fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
     match pred {
-        Predicate::Cmp { col, .. } | Predicate::IsNull { col, .. } | Predicate::Like { col, .. } => {
-            resolve_joined_column(columns, col).is_ok()
-        }
+        Predicate::Cmp { col, .. }
+        | Predicate::IsNull { col, .. }
+        | Predicate::Like { col, .. }
+        | Predicate::InList { col, .. }
+        | Predicate::Between { col, .. } => resolve_joined_column(columns, col).is_ok(),
         _ => false,
     }
 }
@@ -2133,6 +2245,39 @@ fn row_matches(row: &[Value], preds: &[BoundPred]) -> bool {
                     return false;
                 }
             }
+            BoundPredKind::InList { values, negated } => {
+                if cell.is_null() {
+                    return false;
+                }
+                let has_null = values.iter().any(|v| v.is_null());
+                let found = values
+                    .iter()
+                    .any(|v| !v.is_null() && cmp_value(cell, v) == Ordering::Equal);
+                let ok = if found {
+                    !*negated
+                } else if has_null {
+                    false
+                } else {
+                    *negated
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BoundPredKind::Between {
+                low,
+                high,
+                negated,
+            } => {
+                if cell.is_null() || low.is_null() || high.is_null() {
+                    return false;
+                }
+                let in_range = cmp_value(cell, low) != Ordering::Less
+                    && cmp_value(cell, high) != Ordering::Greater;
+                if in_range == *negated {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -2216,6 +2361,42 @@ fn bind_predicates_joined(
                 col_idx: resolve_joined_column(columns, col)?,
                 kind: BoundPredKind::Cmp(op.clone(), val.clone()),
             }),
+            Predicate::InList {
+                col,
+                negated,
+                values,
+            } => {
+                let col_idx = resolve_joined_column(columns, col)?;
+                let col_type = columns[col_idx].col_type;
+                let mut coerced = Vec::with_capacity(values.len());
+                for value in values {
+                    coerced.push(value.coerce_for_column(col_type)?);
+                }
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::InList {
+                        values: coerced,
+                        negated: *negated,
+                    },
+                });
+            }
+            Predicate::Between {
+                col,
+                negated,
+                low,
+                high,
+            } => {
+                let col_idx = resolve_joined_column(columns, col)?;
+                let col_type = columns[col_idx].col_type;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Between {
+                        low: low.coerce_for_column(col_type)?,
+                        high: high.coerce_for_column(col_type)?,
+                        negated: *negated,
+                    },
+                });
+            }
             Predicate::CmpColumn { .. }
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
@@ -2350,7 +2531,9 @@ impl<E: Environment> TableEngine<E> {
                 }
                 BoundPredKind::Cmp(CmpOp::Neq, _)
                 | BoundPredKind::IsNull(_)
-                | BoundPredKind::Like { .. } => {}
+                | BoundPredKind::Like { .. }
+                | BoundPredKind::InList { .. }
+                | BoundPredKind::Between { .. } => {}
             }
         }
 
@@ -2628,6 +2811,55 @@ impl<E: Environment> TableEngine<E> {
                         return Ok(false);
                     }
                     if !op_matches(op, cmp_value(&lv, &rv)) {
+                        return Ok(false);
+                    }
+                }
+                Predicate::InList {
+                    col,
+                    negated,
+                    values,
+                } => {
+                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                    if cell.is_null() {
+                        return Ok(false);
+                    }
+                    let mut found = false;
+                    let mut has_null = false;
+                    for value in values {
+                        let coerced = value.coerce_for_column(col_type)?;
+                        if coerced.is_null() {
+                            has_null = true;
+                        } else if cmp_value(&cell, &coerced) == Ordering::Equal {
+                            found = true;
+                            break;
+                        }
+                    }
+                    let ok = if found {
+                        !*negated
+                    } else if has_null {
+                        false
+                    } else {
+                        *negated
+                    };
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Predicate::Between {
+                    col,
+                    negated,
+                    low,
+                    high,
+                } => {
+                    let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                    let low = low.coerce_for_column(col_type)?;
+                    let high = high.coerce_for_column(col_type)?;
+                    if cell.is_null() || low.is_null() || high.is_null() {
+                        return Ok(false);
+                    }
+                    let in_range = cmp_value(&cell, &low) != Ordering::Less
+                        && cmp_value(&cell, &high) != Ordering::Greater;
+                    if in_range == *negated {
                         return Ok(false);
                     }
                 }
