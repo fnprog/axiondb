@@ -328,9 +328,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-backup"
+version = "0.1.0"
+dependencies = [
+ "axion-crypto",
+ "axion-hal",
+ "axion-schema",
+ "axion-storage",
+ "axion-wal",
+]
+
+[[package]]
 name = "axion-cli"
 version = "0.1.0"
 dependencies = [
+ "axion-backup",
  "axion-codegen",
  "axion-consensus",
  "axion-hal",

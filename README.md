@@ -15,6 +15,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-hal` | Hardware Abstraction Layer (`Environment`, `StorageFile`, `AsyncStorageFile`, `Scheduler`, `Network`), `SimEnv` fault-injecting simulator with async buffer-ownership checks, `OsEnv` filesystem + Linux `io_uring` prototype backend, Castagnoli CRC32C, and Xoshiro256++ `DeterministicRng`. |
 | `axion-wal` | Write-Ahead Log with 20-byte CRC32C-framed records, torn-tail truncation recovery, and the DST crash-recovery harness. |
 | `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
+| `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, and optional `axion-crypto` envelope encryption. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
 | `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, query includes/aggregates, shared client groups, and shape coverage/eviction policy, and versioned wire framing over `RowStore`. |
@@ -34,7 +35,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels and deterministic sorted JSON rendering. |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve`, `axion compile`, `axion backup ...`, `axion restore ...`). |
 
 ## Quickstart
 
@@ -56,6 +57,17 @@ Run the optional Arrow / DataFusion bridge tests (external crates only compile w
 cargo test -p axion-arrow --features arrow
 cargo test -p axion-arrow --features datafusion
 ```
+
+Back up, verify, restore, and prune a data directory from the CLI:
+
+```sh
+cargo run -p axion-cli -- backup create --data-dir ./axion_data --repo ./axion_backup
+cargo run -p axion-cli -- backup verify --repo ./axion_backup
+cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./axion_restored
+cargo run -p axion-cli -- backup prune --repo ./axion_backup --keep 3
+```
+
+See `docs/backup.md` for repository layout, library APIs, PITR, encryption, and limitations.
 
 Reproduce a specific failure seed in the test suite:
 

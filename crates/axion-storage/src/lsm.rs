@@ -990,6 +990,20 @@ impl<E: Environment> LsmStore<E> {
         self.wal_generation
     }
 
+    /// Latest LSN written to the active WAL segment (equals `checkpoint_lsn` when empty).
+    pub fn latest_lsn(&self) -> u64 {
+        self.wal_ref().last_lsn()
+    }
+
+    pub fn storage_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Ids of the active SSTables in oldest-to-newest order.
+    pub fn active_sst_ids(&self) -> Vec<u64> {
+        self.tables.iter().map(|table| table.id).collect()
+    }
+
     pub fn memtable_len(&self) -> usize {
         self.memtable.len()
     }
