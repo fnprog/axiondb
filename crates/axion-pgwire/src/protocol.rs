@@ -6,6 +6,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use axion_hal::{Environment, IoError};
 use axion_metrics::Metrics;
+use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
 
 use crate::audit::AuditLog;
@@ -639,6 +640,12 @@ fn literal_for_text(oid: i32, text: &str) -> Result<String, String> {
             _ => Err(format!("invalid bool parameter: {text}")),
         },
         25 | 1043 | 19 => quote_sql_string(text),
+        1082 => parse_date(text)
+            .map(|d| format!("DATE '{}'", format_date(d)))
+            .ok_or_else(|| format!("invalid date parameter: {text}")),
+        1114 => parse_timestamp(text)
+            .map(|t| format!("TIMESTAMP '{}'", format_timestamp(t)))
+            .ok_or_else(|| format!("invalid timestamp parameter: {text}")),
         0 => {
             let trimmed = text.trim();
             if let Ok(v) = trimmed.parse::<i64>() {
@@ -692,6 +699,16 @@ fn literal_for_binary(oid: i32, bytes: &[u8]) -> Result<String, String> {
             let text = std::str::from_utf8(bytes)
                 .map_err(|_| "invalid UTF-8 text parameter".to_string())?;
             quote_sql_string(text)
+        }
+        1082 if bytes.len() == 4 => {
+            let days = i32::from_be_bytes(bytes.try_into().unwrap()) + 10_957;
+            Ok(format!("DATE '{}'", format_date(days)))
+        }
+        1114 if bytes.len() == 8 => {
+            let micros = i64::from_be_bytes(bytes.try_into().unwrap())
+                .checked_add(10_957 * 86_400_000_000)
+                .ok_or_else(|| "timestamp parameter overflow".to_string())?;
+            Ok(format!("TIMESTAMP '{}'", format_timestamp(micros)))
         }
         other => Err(format!(
             "unsupported binary parameter format for OID {other} ({} bytes)",
@@ -1791,4 +1808,61 @@ fn decode_error_response(body: &[u8]) -> (String, String) {
         }
     }
     (code, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporal_parameter_literals_and_oids() {
+        assert_eq!(ColumnType::Date.pg_oid(), 1082);
+        assert_eq!(ColumnType::Date.type_size(), 4);
+        assert_eq!(ColumnType::Timestamp.pg_oid(), 1114);
+        assert_eq!(ColumnType::Timestamp.type_size(), 8);
+
+        assert_eq!(
+            literal_for_text(1082, " 2024-02-29 ").unwrap(),
+            "DATE '2024-02-29'"
+        );
+        assert!(literal_for_text(1082, "2023-02-29").is_err());
+        assert_eq!(
+            literal_for_text(1114, "2024-01-02 03:04:05.500000").unwrap(),
+            "TIMESTAMP '2024-01-02 03:04:05.5'"
+        );
+        assert!(literal_for_text(1114, "2024-01-02 24:00:00").is_err());
+
+        // PostgreSQL binary epochs start at 2000-01-01 (10957 days after Unix epoch).
+        assert_eq!(
+            literal_for_binary(1082, &0i32.to_be_bytes()).unwrap(),
+            "DATE '2000-01-01'"
+        );
+        assert_eq!(
+            literal_for_binary(1114, &0i64.to_be_bytes()).unwrap(),
+            "TIMESTAMP '2000-01-01 00:00:00'"
+        );
+    }
+
+    #[test]
+    fn row_description_writes_temporal_oids_and_sizes() {
+        let columns = vec![
+            ("d".to_string(), ColumnType::Date),
+            ("ts".to_string(), ColumnType::Timestamp),
+        ];
+        let mut out = Vec::new();
+        send_row_description(&mut out, &columns).unwrap();
+        assert_eq!(out[0], b'T');
+        let body = &out[5..];
+        assert_eq!(i16::from_be_bytes(body[0..2].try_into().unwrap()), 2);
+        let mut pos = 2usize;
+        for expected in [(1082i32, 4i16), (1114, 8)] {
+            let nul = body[pos..].iter().position(|&b| b == 0).unwrap();
+            pos += nul + 1 + 4 + 2;
+            let oid = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            let size = i16::from_be_bytes(body[pos + 4..pos + 6].try_into().unwrap());
+            assert_eq!((oid, size), expected);
+            pos += 4 + 2 + 4 + 2;
+        }
+        assert_eq!(pos, body.len());
+    }
 }

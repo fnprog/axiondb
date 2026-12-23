@@ -26,6 +26,8 @@ fn rust_base_type(ft: FieldType) -> &'static str {
         FieldType::Bool => "bool",
         FieldType::Text => "String",
         FieldType::Blob => "Vec<u8>",
+        FieldType::Date => "i32",
+        FieldType::Timestamp => "i64",
     }
 }
 
@@ -36,6 +38,8 @@ fn rust_arg_type(ft: FieldType) -> &'static str {
         FieldType::Bool => "bool",
         FieldType::Text => "&str",
         FieldType::Blob => "&[u8]",
+        FieldType::Date => "i32",
+        FieldType::Timestamp => "i64",
     }
 }
 
@@ -55,6 +59,8 @@ fn schema_col_type(ft: FieldType) -> &'static str {
         FieldType::Bool => "ColumnType::Bool",
         FieldType::Text => "ColumnType::Text",
         FieldType::Blob => "ColumnType::Blob",
+        FieldType::Date => "ColumnType::Date",
+        FieldType::Timestamp => "ColumnType::Timestamp",
     }
 }
 
@@ -66,6 +72,8 @@ fn value_from_field_expr(f: &FieldDef) -> String {
             FieldType::Bool => "Value::Bool(*v)",
             FieldType::Text => "Value::Text(v.clone())",
             FieldType::Blob => "Value::Blob(v.clone())",
+            FieldType::Date => "Value::Date(*v)",
+            FieldType::Timestamp => "Value::Timestamp(*v)",
         };
         format!(
             "match &self.{} {{ Some(v) => {inner}, None => Value::Null }}",
@@ -78,6 +86,8 @@ fn value_from_field_expr(f: &FieldDef) -> String {
             FieldType::Bool => format!("Value::Bool(self.{})", f.name),
             FieldType::Text => format!("Value::Text(self.{}.clone())", f.name),
             FieldType::Blob => format!("Value::Blob(self.{}.clone())", f.name),
+            FieldType::Date => format!("Value::Date(self.{})", f.name),
+            FieldType::Timestamp => format!("Value::Timestamp(self.{})", f.name),
         }
     }
 }
@@ -89,6 +99,8 @@ fn value_from_arg_expr(ft: FieldType, arg_name: &str) -> String {
         FieldType::Bool => format!("Value::Bool({arg_name})"),
         FieldType::Text => format!("Value::Text({arg_name}.to_string())"),
         FieldType::Blob => format!("Value::Blob({arg_name}.to_vec())"),
+        FieldType::Date => format!("Value::Date({arg_name})"),
+        FieldType::Timestamp => format!("Value::Timestamp({arg_name})"),
     }
 }
 
@@ -101,6 +113,8 @@ fn decode_field_expr(f: &FieldDef, idx: usize) -> String {
             FieldType::Bool => "Value::Bool(v) => Some(*v)",
             FieldType::Text => "Value::Text(v) => Some(v.clone())",
             FieldType::Blob => "Value::Blob(v) => Some(v.clone())",
+            FieldType::Date => "Value::Date(v) => Some(*v)",
+            FieldType::Timestamp => "Value::Timestamp(v) => Some(*v)",
         };
         format!(
             "match &vals[{idx}] {{ Value::Null => None, {some_variant}, other => return Err(SchemaError::TypeMismatch {{ expected: {expected}, got: format!(\"{{other:?}}\") }}) }}"
@@ -112,6 +126,8 @@ fn decode_field_expr(f: &FieldDef, idx: usize) -> String {
             FieldType::Bool => "Value::Bool(v) => *v",
             FieldType::Text => "Value::Text(v) => v.clone()",
             FieldType::Blob => "Value::Blob(v) => v.clone()",
+            FieldType::Date => "Value::Date(v) => *v",
+            FieldType::Timestamp => "Value::Timestamp(v) => *v",
         };
         format!(
             "match &vals[{idx}] {{ {variant}, other => return Err(SchemaError::TypeMismatch {{ expected: {expected}, got: format!(\"{{other:?}}\") }}) }}"

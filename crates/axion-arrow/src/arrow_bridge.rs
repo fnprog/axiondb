@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+    StringArray, TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use axion_columnar::{ColumnArray, ColumnBatch, TableColumnarExport};
 use axion_hal::{Environment, IoError, IoResult};
 use axion_schema::{ColumnType, SchemaError, TableEngine};
@@ -18,6 +19,8 @@ fn arrow_datatype(ty: ColumnType) -> DataType {
         ColumnType::Bool => DataType::Boolean,
         ColumnType::Text => DataType::Utf8,
         ColumnType::Blob => DataType::Binary,
+        ColumnType::Date => DataType::Date32,
+        ColumnType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
     }
 }
 
@@ -81,6 +84,18 @@ fn column_to_arrow(col: &ColumnArray) -> IoResult<ArrayRef> {
                 }
             }
             Arc::new(BinaryArray::from(values))
+        }
+        ColumnArray::Date32 { values, .. } => {
+            let data: Vec<Option<i32>> = (0..len)
+                .map(|i| validity.is_valid(i).then(|| values[i]))
+                .collect();
+            Arc::new(Date32Array::from(data))
+        }
+        ColumnArray::Timestamp64 { values, .. } => {
+            let data: Vec<Option<i64>> = (0..len)
+                .map(|i| validity.is_valid(i).then(|| values[i]))
+                .collect();
+            Arc::new(TimestampMicrosecondArray::from(data))
         }
     };
     Ok(arr)

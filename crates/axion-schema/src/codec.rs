@@ -8,6 +8,8 @@ const KEY_INT: u8 = 0x02;
 const KEY_FLOAT: u8 = 0x03;
 const KEY_TEXT: u8 = 0x04;
 const KEY_BLOB: u8 = 0x05;
+const KEY_DATE: u8 = 0x06;
+const KEY_TIMESTAMP: u8 = 0x07;
 
 pub fn catalog_next_id_key() -> Vec<u8> {
     b"__cat:next_id".to_vec()
@@ -178,6 +180,16 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
             out.push(KEY_BLOB);
             push_escaped_bytes(&mut out, bytes);
         }
+        Value::Date(days) => {
+            out.push(KEY_DATE);
+            let ordered = (*days as u32) ^ (1u32 << 31);
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        Value::Timestamp(micros) => {
+            out.push(KEY_TIMESTAMP);
+            let ordered = (*micros as u64) ^ (1u64 << 63);
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
     }
     out
 }
@@ -195,11 +207,17 @@ pub fn encoded_value_len(bytes: &[u8]) -> Result<usize, SchemaError> {
             }
             Ok(2)
         }
-        KEY_INT | KEY_FLOAT => {
+        KEY_INT | KEY_FLOAT | KEY_TIMESTAMP => {
             if bytes.len() < 9 {
                 return Err(SchemaError::CorruptCatalog("truncated numeric key".to_string()));
             }
             Ok(9)
+        }
+        KEY_DATE => {
+            if bytes.len() < 5 {
+                return Err(SchemaError::CorruptCatalog("truncated date key".to_string()));
+            }
+            Ok(5)
         }
         KEY_TEXT | KEY_BLOB => {
             let mut i = 1usize;
@@ -262,6 +280,14 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 buf.extend_from_slice(bytes);
             }
+            Value::Date(days) => {
+                buf.push(KEY_DATE);
+                buf.extend_from_slice(&days.to_le_bytes());
+            }
+            Value::Timestamp(micros) => {
+                buf.push(KEY_TIMESTAMP);
+                buf.extend_from_slice(&micros.to_le_bytes());
+            }
         }
     }
     buf
@@ -293,6 +319,12 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SchemaError> {
                 let b_bytes = take(bytes, &mut pos, len)?;
                 Value::Blob(b_bytes.to_vec())
             }
+            KEY_DATE => {
+                Value::Date(i32::from_le_bytes(take(bytes, &mut pos, 4)?.try_into().unwrap()))
+            }
+            KEY_TIMESTAMP => Value::Timestamp(i64::from_le_bytes(
+                take(bytes, &mut pos, 8)?.try_into().unwrap(),
+            )),
             other => {
                 return Err(SchemaError::CorruptCatalog(format!(
                     "unknown row value tag: {other}"

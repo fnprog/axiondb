@@ -145,6 +145,14 @@ pub(crate) fn put_policy_value(buf: &mut Vec<u8>, value: &Value) {
             put_u32(buf, v.len() as u32);
             buf.extend_from_slice(v);
         }
+        Value::Date(v) => {
+            buf.push(6);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Timestamp(v) => {
+            buf.push(7);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -221,6 +229,8 @@ impl<'a> PolicyReader<'a> {
                 let len = self.u32()? as usize;
                 Ok(Value::Blob(self.bytes(len)?.to_vec()))
             }
+            6 => Ok(Value::Date(self.u32()? as i32)),
+            7 => Ok(Value::Timestamp(self.i64()?)),
             other => Err(SyncError::Codec(format!(
                 "unknown policy value tag {other}"
             ))),

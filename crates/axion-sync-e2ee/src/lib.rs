@@ -431,6 +431,14 @@ fn encode_value(value: &Value) -> Vec<u8> {
             buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
             buf.extend_from_slice(v);
         }
+        Value::Date(v) => {
+            buf.push(6);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Timestamp(v) => {
+            buf.push(7);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
     buf
 }
@@ -477,6 +485,12 @@ fn decode_value(bytes: &[u8]) -> IoResult<Value> {
             let len = read_u32(bytes, &mut pos)? as usize;
             Value::Blob(read(bytes, &mut pos, len)?.to_vec())
         }
+        6 => Value::Date(i32::from_le_bytes(
+            read(bytes, &mut pos, 4)?.try_into().unwrap(),
+        )),
+        7 => Value::Timestamp(i64::from_le_bytes(
+            read(bytes, &mut pos, 8)?.try_into().unwrap(),
+        )),
         other => {
             return Err(IoError::InvalidInput(format!(
                 "unknown encrypted value tag {other}"

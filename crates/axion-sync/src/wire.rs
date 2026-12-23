@@ -36,6 +36,8 @@ const VAL_INT: u8 = 2;
 const VAL_FLOAT: u8 = 3;
 const VAL_TEXT: u8 = 4;
 const VAL_BLOB: u8 = 5;
+const VAL_DATE: u8 = 6;
+const VAL_TIMESTAMP: u8 = 7;
 
 const FATE_PENDING: u8 = 0;
 const FATE_ACCEPTED: u8 = 1;
@@ -94,6 +96,14 @@ fn put_value(buf: &mut Vec<u8>, value: &Value) {
         Value::Blob(v) => {
             buf.push(VAL_BLOB);
             put_bytes(buf, v);
+        }
+        Value::Date(v) => {
+            buf.push(VAL_DATE);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Timestamp(v) => {
+            buf.push(VAL_TIMESTAMP);
+            put_i64(buf, *v);
         }
     }
 }
@@ -824,6 +834,8 @@ impl<'a> Reader<'a> {
             VAL_FLOAT => Ok(Value::Float(f64::from_bits(self.read_u64()?))),
             VAL_TEXT => Ok(Value::Text(self.read_str()?)),
             VAL_BLOB => Ok(Value::Blob(self.read_bytes()?)),
+            VAL_DATE => Ok(Value::Date(self.read_u32()? as i32)),
+            VAL_TIMESTAMP => Ok(Value::Timestamp(self.read_i64()?)),
             other => Err(SyncError::Codec(format!(
                 "unknown sync value tag {other}"
             ))),

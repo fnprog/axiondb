@@ -118,6 +118,40 @@ pub fn pivot_rows_to_batch(
                     validity,
                 }
             }
+            ColumnType::Date => {
+                let mut values = Vec::with_capacity(num_rows);
+                for row in rows {
+                    match &row[col_idx] {
+                        Value::Null => {
+                            validity.push(false);
+                            values.push(0);
+                        }
+                        Value::Date(v) => {
+                            validity.push(true);
+                            values.push(*v);
+                        }
+                        other => panic!("unexpected value {other:?} for Date column"),
+                    }
+                }
+                ColumnArray::Date32 { values, validity }
+            }
+            ColumnType::Timestamp => {
+                let mut values = Vec::with_capacity(num_rows);
+                for row in rows {
+                    match &row[col_idx] {
+                        Value::Null => {
+                            validity.push(false);
+                            values.push(0);
+                        }
+                        Value::Timestamp(v) => {
+                            validity.push(true);
+                            values.push(*v);
+                        }
+                        other => panic!("unexpected value {other:?} for Timestamp column"),
+                    }
+                }
+                ColumnArray::Timestamp64 { values, validity }
+            }
         };
         columns.push(array);
     }

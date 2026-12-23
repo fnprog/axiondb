@@ -49,6 +49,18 @@ fn encode_column_payload(col: &ColumnArray) -> Vec<u8> {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(data);
         }
+        ColumnArray::Date32 { values, .. } => {
+            out.reserve(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        ColumnArray::Timestamp64 { values, .. } => {
+            out.reserve(values.len() * 8);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
     }
     out
 }
@@ -105,6 +117,22 @@ fn decode_column_payload(
                     validity,
                 }
             }
+        }
+        ColumnType::Date => {
+            let mut values = Vec::with_capacity(num_rows);
+            for _ in 0..num_rows {
+                let raw = take(slice, &mut pos, 4)?;
+                values.push(i32::from_le_bytes(raw.try_into().unwrap()));
+            }
+            ColumnArray::Date32 { values, validity }
+        }
+        ColumnType::Timestamp => {
+            let mut values = Vec::with_capacity(num_rows);
+            for _ in 0..num_rows {
+                let raw = take(slice, &mut pos, 8)?;
+                values.push(i64::from_le_bytes(raw.try_into().unwrap()));
+            }
+            ColumnArray::Timestamp64 { values, validity }
         }
     };
 

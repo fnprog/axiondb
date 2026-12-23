@@ -100,6 +100,14 @@ pub enum ColumnArray {
         data: Vec<u8>,
         validity: NullBitmap,
     },
+    Date32 {
+        values: Vec<i32>,
+        validity: NullBitmap,
+    },
+    Timestamp64 {
+        values: Vec<i64>,
+        validity: NullBitmap,
+    },
 }
 
 impl ColumnArray {
@@ -110,6 +118,8 @@ impl ColumnArray {
             ColumnArray::Bool { .. } => ColumnType::Bool,
             ColumnArray::Utf8 { .. } => ColumnType::Text,
             ColumnArray::Binary { .. } => ColumnType::Blob,
+            ColumnArray::Date32 { .. } => ColumnType::Date,
+            ColumnArray::Timestamp64 { .. } => ColumnType::Timestamp,
         }
     }
 
@@ -119,7 +129,9 @@ impl ColumnArray {
             | ColumnArray::Float64 { validity, .. }
             | ColumnArray::Bool { validity, .. }
             | ColumnArray::Utf8 { validity, .. }
-            | ColumnArray::Binary { validity, .. } => validity.len(),
+            | ColumnArray::Binary { validity, .. }
+            | ColumnArray::Date32 { validity, .. }
+            | ColumnArray::Timestamp64 { validity, .. } => validity.len(),
         }
     }
 
@@ -133,7 +145,9 @@ impl ColumnArray {
             | ColumnArray::Float64 { validity, .. }
             | ColumnArray::Bool { validity, .. }
             | ColumnArray::Utf8 { validity, .. }
-            | ColumnArray::Binary { validity, .. } => validity,
+            | ColumnArray::Binary { validity, .. }
+            | ColumnArray::Date32 { validity, .. }
+            | ColumnArray::Timestamp64 { validity, .. } => validity,
         }
     }
 
@@ -160,6 +174,8 @@ impl ColumnArray {
                 let end = offsets[row + 1] as usize;
                 Value::Blob(data[start..end].to_vec())
             }
+            ColumnArray::Date32 { values, .. } => Value::Date(values[row]),
+            ColumnArray::Timestamp64 { values, .. } => Value::Timestamp(values[row]),
         }
     }
 
