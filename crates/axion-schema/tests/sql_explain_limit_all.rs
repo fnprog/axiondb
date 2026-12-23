@@ -23,7 +23,7 @@ fn seeded_engine() -> TableEngine<SimEnv> {
 }
 
 #[test]
-fn explain_reports_plans_and_rejects_dml() {
+fn explain_reports_plans_and_dml_summaries() {
     let mut engine = seeded_engine();
     let pk = engine
         .execute_sql("EXPLAIN SELECT id FROM a WHERE id = 1;")
@@ -51,10 +51,24 @@ fn explain_reports_plans_and_rejects_dml() {
         &vec![vec![Value::Text("Literal".into())]]
     );
 
-    let err = engine
+    let insert = engine
         .execute_sql("EXPLAIN INSERT INTO a VALUES (9, 90);")
-        .unwrap_err();
-    assert!(matches!(err, SchemaError::ParseError(_)));
+        .unwrap();
+    assert_eq!(
+        rows(&insert[0]),
+        &vec![vec![Value::Text("Insert".into())]]
+    );
+    let unchanged = engine
+        .execute_sql("SELECT id FROM a ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        rows(&unchanged[0]),
+        &vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)],
+        ]
+    );
 }
 
 #[test]
