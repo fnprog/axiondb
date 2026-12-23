@@ -42,7 +42,7 @@ fn explain_reports_plans_and_dml_summaries() {
         .unwrap();
     assert_eq!(
         rows(&join[0]),
-        &vec![vec![Value::Text("JoinScan".into())]]
+        &vec![vec![Value::Text("IndexJoinScan".into())]]
     );
 
     let literal = engine.execute_sql("EXPLAIN SELECT 42;").unwrap();

@@ -26,7 +26,7 @@ fn test_sql_joins_inner_left_aliases_and_qualified_columns() {
         .unwrap();
     match &inner[0] {
         QueryResult::Rows { rows, plan, columns } => {
-            assert_eq!(*plan, ScanPlan::JoinScan);
+            assert_eq!(*plan, ScanPlan::IndexJoinScan);
             assert_eq!(
                 columns,
                 &vec![

@@ -377,7 +377,7 @@ fn optimizer_is_deterministic_and_explain_verbose_reports_rewrites() {
                 ("optimization".to_string(), ColumnType::Text)
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0][0], Value::Text("JoinScan".to_string()));
+            assert_eq!(rows[0][0], Value::Text("IndexJoinScan".to_string()));
             let Value::Text(summary) = &rows[0][1] else {
                 panic!("expected text optimization summary");
             };
