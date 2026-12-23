@@ -113,6 +113,52 @@ fn decode_row_for_schema(
     Ok(values)
 }
 
+fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for col_idx in idx.all_column_indices() {
+        out.extend_from_slice(&encode_key_value(&row[col_idx]));
+    }
+    out
+}
+
+fn unique_key_for_row(table_id: u32, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
+    if idx.all_column_indices().any(|col_idx| row[col_idx].is_null()) {
+        None
+    } else {
+        Some(unique_index_key(table_id, idx.id, &index_key_bytes(idx, row)))
+    }
+}
+
+fn resolve_fk_columns(
+    schema: &TableSchema,
+    names: impl Iterator<Item = impl AsRef<str>>,
+    corrupt: bool,
+) -> Result<Vec<usize>, SchemaError> {
+    let mut indices = Vec::new();
+    for name in names {
+        let name = name.as_ref();
+        let Some(idx) = schema.column_index(name) else {
+            return Err(if corrupt {
+                SchemaError::CorruptCatalog(format!(
+                    "missing column \"{name}\" on table \"{}\"",
+                    schema.name
+                ))
+            } else {
+                SchemaError::ColumnNotFound(name.to_string())
+            });
+        };
+        indices.push(idx);
+    }
+    Ok(indices)
+}
+
+fn tuples_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| cmp_value(x, y) == std::cmp::Ordering::Equal)
+}
+
 pub struct TableEngine<E: Environment> {
     store: LsmStore<E>,
     defer_flush: bool,
@@ -376,8 +422,27 @@ impl<E: Environment> TableEngine<E> {
     pub fn create_table_with_constraints(
         &mut self,
         name: &str,
+        columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
+        foreign_keys: Vec<ForeignKeyDef>,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        self.create_table_with_unique_constraints(
+            name,
+            columns,
+            checks,
+            Vec::new(),
+            foreign_keys,
+            if_not_exists,
+        )
+    }
+
+    pub fn create_table_with_unique_constraints(
+        &mut self,
+        name: &str,
         mut columns: Vec<ColumnDef>,
         checks: Vec<CheckDef>,
+        unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         if_not_exists: bool,
     ) -> Result<TableSchema, SchemaError> {
@@ -455,65 +520,71 @@ impl<E: Environment> TableEngine<E> {
                     fk.name
                 )));
             }
-            if fk.ref_table == name {
-                return Err(SchemaError::ParseError(
-                    "self-referential foreign keys are not supported".to_string(),
-                ));
-            }
-            let Some(child_idx) = columns.iter().position(|c| c.name == fk.column) else {
-                return Err(SchemaError::ColumnNotFound(fk.column));
-            };
-            let parent = self.get_table(&fk.ref_table)?;
-            let Some(parent_idx) = parent.column_index(&fk.ref_column) else {
-                return Err(SchemaError::ColumnNotFound(fk.ref_column));
-            };
-            let parent_unique = parent_idx == parent.pk_idx
-                || parent
-                    .indexes
-                    .iter()
-                    .any(|idx| idx.column_idx == parent_idx && idx.unique);
-            if !parent_unique {
-                return Err(SchemaError::ParseError(format!(
-                    "foreign key reference \"{}.{}\" must be PRIMARY KEY or UNIQUE",
-                    fk.ref_table, fk.ref_column
-                )));
-            }
-            let child_type = columns[child_idx].col_type;
-            let parent_type = parent.columns[parent_idx].col_type;
-            let compatible = child_type == parent_type
-                || matches!(
-                    (child_type, parent_type),
-                    (ColumnType::Int, ColumnType::Float)
-                        | (ColumnType::Float, ColumnType::Int)
-                );
-            if !compatible {
-                return Err(SchemaError::ParseError(format!(
-                    "foreign key column type mismatch: \"{}.{}\" {child_type:?} vs \"{}.{}\" {parent_type:?}",
-                    name, fk.column, fk.ref_table, fk.ref_column
-                )));
-            }
-            if fk.on_delete == FkAction::SetNull && !columns[child_idx].nullable {
-                return Err(SchemaError::ParseError(format!(
-                    "ON DELETE SET NULL requires nullable column \"{}.{}\"",
-                    name, fk.column
-                )));
-            }
+            self.validate_foreign_key(name, &columns, &fk)?;
             normalized_fks.push(fk);
         }
         let table_id = self.next_table_id()?;
 
         let mut indexes = Vec::new();
         let mut next_index_id = 1u16;
+        let mut seen_unique_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
         for (i, col) in columns.iter().enumerate() {
             if col.unique && i != pk_idx {
+                let mut key_cols = vec![i];
+                key_cols.sort_unstable();
+                seen_unique_sets.insert(key_cols);
                 indexes.push(IndexDef {
                     id: next_index_id,
                     name: format!("__uniq_{name}_{}", col.name),
                     column_idx: i,
+                    extra_column_indices: Vec::new(),
                     unique: true,
                 });
                 next_index_id += 1;
             }
+        }
+        for constraint_cols in unique_constraints {
+            if constraint_cols.is_empty() {
+                return Err(SchemaError::ParseError(format!(
+                    "UNIQUE constraint on \"{name}\" must include at least one column"
+                )));
+            }
+            let mut col_indices = Vec::with_capacity(constraint_cols.len());
+            let mut seen_cols = BTreeSet::new();
+            for col_name in &constraint_cols {
+                if !seen_cols.insert(col_name.clone()) {
+                    return Err(SchemaError::ParseError(format!(
+                        "duplicate column \"{col_name}\" in UNIQUE constraint on \"{name}\""
+                    )));
+                }
+                let Some(col_idx) = columns.iter().position(|c| c.name == *col_name) else {
+                    return Err(SchemaError::ColumnNotFound(col_name.clone()));
+                };
+                col_indices.push(col_idx);
+            }
+            let mut key_cols = col_indices.clone();
+            key_cols.sort_unstable();
+            if !seen_unique_sets.insert(key_cols) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate UNIQUE constraint on \"{}\" for ({})",
+                    name,
+                    constraint_cols.join(", ")
+                )));
+            }
+            let idx_name = format!("__uniq_{name}_{}", constraint_cols.join("_"));
+            if indexes.iter().any(|idx| idx.name == idx_name) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate UNIQUE constraint name \"{idx_name}\""
+                )));
+            }
+            indexes.push(IndexDef {
+                id: next_index_id,
+                name: idx_name,
+                column_idx: col_indices[0],
+                extra_column_indices: col_indices[1..].to_vec(),
+                unique: true,
+            });
+            next_index_id += 1;
         }
 
         let schema = TableSchema {
@@ -699,6 +770,109 @@ impl<E: Environment> TableEngine<E> {
         Ok(updated)
     }
 
+    fn validate_foreign_key(
+        &self,
+        table: &str,
+        columns: &[ColumnDef],
+        fk: &ForeignKeyDef,
+    ) -> Result<(), SchemaError> {
+        let child_names: Vec<&str> = fk.all_columns().collect();
+        let ref_names: Vec<&str> = fk.all_ref_columns().collect();
+        if child_names.is_empty() || ref_names.is_empty() || child_names.len() != ref_names.len()
+        {
+            return Err(SchemaError::ParseError(format!(
+                "foreign key column count mismatch on \"{table}\": {} referencing columns vs {} referenced columns",
+                child_names.len(),
+                ref_names.len()
+            )));
+        }
+        let mut seen_child = BTreeSet::new();
+        for name in &child_names {
+            if !seen_child.insert(*name) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate column \"{name}\" in foreign key on \"{table}\""
+                )));
+            }
+        }
+        let mut seen_ref = BTreeSet::new();
+        for name in &ref_names {
+            if !seen_ref.insert(*name) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate referenced column \"{name}\" in foreign key on \"{table}\""
+                )));
+            }
+        }
+        if fk.ref_table == table {
+            return Err(SchemaError::ParseError(
+                "self-referential foreign keys are not supported".to_string(),
+            ));
+        }
+        let child_indices: Vec<usize> = child_names
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .position(|c| c.name == *name)
+                    .ok_or_else(|| SchemaError::ColumnNotFound((*name).to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        let parent = self.get_table(&fk.ref_table)?;
+        let parent_indices: Vec<usize> = ref_names
+            .iter()
+            .map(|name| {
+                parent
+                    .column_index(name)
+                    .ok_or_else(|| SchemaError::ColumnNotFound((*name).to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut sorted_parent_cols = parent_indices.clone();
+        sorted_parent_cols.sort_unstable();
+        let parent_unique = (parent_indices.len() == 1
+            && parent_indices[0] == parent.pk_idx)
+            || parent.indexes.iter().any(|idx| {
+                if !idx.unique {
+                    return false;
+                }
+                let mut idx_cols: Vec<usize> = idx.all_column_indices().collect();
+                idx_cols.sort_unstable();
+                idx_cols == sorted_parent_cols
+            });
+        if !parent_unique {
+            return Err(SchemaError::ParseError(format!(
+                "foreign key reference \"{}.({})\" must be PRIMARY KEY or UNIQUE",
+                fk.ref_table,
+                ref_names.join(", ")
+            )));
+        }
+        for (&child_idx, &parent_idx) in child_indices.iter().zip(&parent_indices) {
+            let child_type = columns[child_idx].col_type;
+            let parent_type = parent.columns[parent_idx].col_type;
+            let compatible = child_type == parent_type
+                || matches!(
+                    (child_type, parent_type),
+                    (ColumnType::Int, ColumnType::Float)
+                        | (ColumnType::Float, ColumnType::Int)
+                );
+            if !compatible {
+                return Err(SchemaError::ParseError(format!(
+                    "foreign key column type mismatch: \"{}.{}\" {child_type:?} vs \"{}.{}\" {parent_type:?}",
+                    table, columns[child_idx].name, fk.ref_table, parent.columns[parent_idx].name
+                )));
+            }
+        }
+        if fk.on_delete == FkAction::SetNull {
+            for &child_idx in &child_indices {
+                if !columns[child_idx].nullable {
+                    return Err(SchemaError::ParseError(format!(
+                        "ON DELETE SET NULL requires nullable column \"{}.{}\"",
+                        table, columns[child_idx].name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn alter_table_add_foreign_key(
         &mut self,
         table: &str,
@@ -721,48 +895,7 @@ impl<E: Environment> TableEngine<E> {
                 fk.name
             )));
         }
-        if fk.ref_table == table {
-            return Err(SchemaError::ParseError(
-                "self-referential foreign keys are not supported".to_string(),
-            ));
-        }
-        let Some(child_idx) = schema.column_index(&fk.column) else {
-            return Err(SchemaError::ColumnNotFound(fk.column));
-        };
-        let parent = self.get_table(&fk.ref_table)?;
-        let Some(parent_idx) = parent.column_index(&fk.ref_column) else {
-            return Err(SchemaError::ColumnNotFound(fk.ref_column));
-        };
-        let parent_unique = parent_idx == parent.pk_idx
-            || parent
-                .indexes
-                .iter()
-                .any(|idx| idx.column_idx == parent_idx && idx.unique);
-        if !parent_unique {
-            return Err(SchemaError::ParseError(format!(
-                "foreign key reference \"{}.{}\" must be PRIMARY KEY or UNIQUE",
-                fk.ref_table, fk.ref_column
-            )));
-        }
-        let child_type = schema.columns[child_idx].col_type;
-        let parent_type = parent.columns[parent_idx].col_type;
-        if child_type != parent_type
-            && !matches!(
-                (child_type, parent_type),
-                (ColumnType::Int, ColumnType::Float) | (ColumnType::Float, ColumnType::Int)
-            )
-        {
-            return Err(SchemaError::ParseError(format!(
-                "foreign key column type mismatch: \"{}.{}\" {child_type:?} vs \"{}.{}\" {parent_type:?}",
-                table, fk.column, fk.ref_table, fk.ref_column
-            )));
-        }
-        if fk.on_delete == FkAction::SetNull && !schema.columns[child_idx].nullable {
-            return Err(SchemaError::ParseError(format!(
-                "ON DELETE SET NULL requires nullable column \"{}.{}\"",
-                table, fk.column
-            )));
-        }
+        self.validate_foreign_key(table, &schema.columns, &fk)?;
         let mut updated = schema.clone();
         updated.foreign_keys.push(fk);
         for row in self.scan_schema_rows(&schema)? {
@@ -792,17 +925,21 @@ impl<E: Environment> TableEngine<E> {
                 "cannot drop column \"{column_name}\": referenced by CHECK constraint"
             )));
         }
-        if schema.foreign_keys.iter().any(|fk| fk.column == column_name) {
+        if schema
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.all_columns().any(|c| c == column_name))
+        {
             return Err(SchemaError::ParseError(format!(
                 "cannot drop column \"{column_name}\": referenced by foreign key"
             )));
         }
         for other in self.all_schemas()? {
             if other.name != table
-                && other
-                    .foreign_keys
-                    .iter()
-                    .any(|fk| fk.ref_table == table && fk.ref_column == column_name)
+                && other.foreign_keys.iter().any(|fk| {
+                    fk.ref_table == table
+                        && fk.all_ref_columns().any(|c| c == column_name)
+                })
             {
                 return Err(SchemaError::ParseError(format!(
                     "cannot drop column \"{column_name}\": referenced by foreign key on \"{}\"",
@@ -816,7 +953,7 @@ impl<E: Environment> TableEngine<E> {
         let dropped_indexes: Vec<IndexDef> = updated
             .indexes
             .iter()
-            .filter(|idx| idx.column_idx == col_idx)
+            .filter(|idx| idx.contains_column(col_idx))
             .cloned()
             .collect();
         for idx in &dropped_indexes {
@@ -825,10 +962,15 @@ impl<E: Environment> TableEngine<E> {
                 batch.delete(key);
             }
         }
-        updated.indexes.retain(|idx| idx.column_idx != col_idx);
+        updated.indexes.retain(|idx| !idx.contains_column(col_idx));
         for idx in &mut updated.indexes {
             if idx.column_idx > col_idx {
                 idx.column_idx -= 1;
+            }
+            for c in &mut idx.extra_column_indices {
+                if *c > col_idx {
+                    *c -= 1;
+                }
             }
         }
         updated.columns.remove(col_idx);
@@ -880,15 +1022,29 @@ impl<E: Environment> TableEngine<E> {
                     if fk.column == old_name {
                         fk.column = new_name.to_string();
                     }
+                    for col in &mut fk.extra_columns {
+                        if col == old_name {
+                            *col = new_name.to_string();
+                        }
+                    }
                 }
                 changed_names.insert(schema.name.clone());
                 updated_table = Some(schema.clone());
             } else {
                 let mut changed = false;
                 for fk in &mut schema.foreign_keys {
-                    if fk.ref_table == table && fk.ref_column == old_name {
+                    if fk.ref_table != table {
+                        continue;
+                    }
+                    if fk.ref_column == old_name {
                         fk.ref_column = new_name.to_string();
                         changed = true;
+                    }
+                    for col in &mut fk.extra_ref_columns {
+                        if col == old_name {
+                            *col = new_name.to_string();
+                            changed = true;
+                        }
                     }
                 }
                 if changed {
@@ -955,13 +1111,12 @@ impl<E: Environment> TableEngine<E> {
             let encoded_pk = encode_key_value(&row[schema.pk_idx]);
             batch.delete(row_key(schema.id, &encoded_pk));
             for idx in &schema.indexes {
-                let col_val = &row[idx.column_idx];
-                let enc_col = encode_key_value(col_val);
                 if idx.unique {
-                    if !col_val.is_null() {
-                        batch.delete(unique_index_key(schema.id, idx.id, &enc_col));
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
+                        batch.delete(uk);
                     }
                 } else {
+                    let enc_col = index_key_bytes(idx, row);
                     batch.delete(non_unique_index_key(
                         schema.id,
                         idx.id,
@@ -1017,6 +1172,7 @@ impl<E: Environment> TableEngine<E> {
             id: schema.next_index_id,
             name: index_name.to_string(),
             column_idx: col_idx,
+            extra_column_indices: Vec::new(),
             unique,
         };
         schema.next_index_id = schema
@@ -1029,24 +1185,21 @@ impl<E: Environment> TableEngine<E> {
         let mut seen_unique = BTreeSet::new();
 
         for row in existing_rows {
-            let col_val = &row[idx_def.column_idx];
-            let encoded_col = encode_key_value(col_val);
             if idx_def.unique {
-                if !col_val.is_null() {
-                    if !seen_unique.insert(encoded_col.clone()) {
+                if let Some(uk) = unique_key_for_row(schema.id, &idx_def, &row) {
+                    let key_bytes = index_key_bytes(&idx_def, &row);
+                    if !seen_unique.insert(key_bytes) {
                         return Err(SchemaError::UniqueViolation {
                             table: schema.name.clone(),
                             index: idx_def.name.clone(),
                         });
                     }
                     let encoded_pk = encode_key_value(&row[schema.pk_idx]);
-                    batch.put(
-                        unique_index_key(schema.id, idx_def.id, &encoded_col),
-                        encoded_pk,
-                    );
+                    batch.put(uk, encoded_pk);
                 }
             } else {
                 let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+                let encoded_col = index_key_bytes(&idx_def, &row);
                 batch.put(
                     non_unique_index_key(schema.id, idx_def.id, &encoded_col, &encoded_pk),
                     Vec::new(),
@@ -1098,27 +1251,43 @@ impl<E: Environment> TableEngine<E> {
     fn foreign_key_parent_exists(
         &self,
         fk: &ForeignKeyDef,
-        value: &Value,
+        values: &[Value],
     ) -> Result<bool, SchemaError> {
         let parent = self.get_table(&fk.ref_table)?;
-        let parent_idx = parent.column_index(&fk.ref_column).ok_or_else(|| {
-            SchemaError::CorruptCatalog(format!(
-                "foreign key \"{}\" references missing parent column",
+        let parent_indices =
+            resolve_fk_columns(&parent, fk.all_ref_columns(), true)?;
+        if parent_indices.len() != values.len() {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "foreign key \"{}\" value count mismatch",
                 fk.name
-            ))
-        })?;
-        let coerced = value.coerce_for_column(parent.columns[parent_idx].col_type)?;
-        if parent_idx == parent.pk_idx {
-            Ok(self.get_by_pk(&parent.name, &coerced)?.is_some())
-        } else {
-            let idx = parent.index_for_column(parent_idx).ok_or_else(|| {
-                SchemaError::CorruptCatalog(format!(
-                    "foreign key \"{}\" parent column is not indexed",
-                    fk.name
-                ))
-            })?;
-            Ok(!self.lookup_by_index(&parent.name, idx.id, &coerced)?.is_empty())
+            )));
         }
+        let mut coerced = Vec::with_capacity(values.len());
+        for (value, &parent_idx) in values.iter().zip(&parent_indices) {
+            coerced.push(value.coerce_for_column(parent.columns[parent_idx].col_type)?);
+        }
+        if parent_indices.len() == 1 {
+            let parent_idx = parent_indices[0];
+            let value = &coerced[0];
+            if parent_idx == parent.pk_idx {
+                return Ok(self.get_by_pk(&parent.name, value)?.is_some());
+            }
+            if let Some(idx) = parent.index_for_column(parent_idx) {
+                if idx.unique {
+                    return Ok(!self.lookup_by_index(&parent.name, idx.id, value)?.is_empty());
+                }
+            }
+        }
+        for row in self.scan_schema_rows(&parent)? {
+            let tuple: Vec<Value> = parent_indices
+                .iter()
+                .map(|&idx| row[idx].clone())
+                .collect();
+            if tuples_equal(&tuple, &coerced) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn plan_delete_actions(
@@ -1162,26 +1331,24 @@ impl<E: Environment> TableEngine<E> {
                     if fk.ref_table != deleted_table {
                         continue;
                     }
-                    let Some(parent_idx) = deleted_schema.column_index(&fk.ref_column) else {
-                        return Err(SchemaError::CorruptCatalog(format!(
-                            "foreign key \"{}\" references missing column",
-                            fk.name
-                        )));
-                    };
-                    let parent_val = &deleted_row[parent_idx];
-                    if parent_val.is_null() {
+                    let parent_indices =
+                        resolve_fk_columns(deleted_schema, fk.all_ref_columns(), true)?;
+                    let parent_tuple: Vec<Value> = parent_indices
+                        .iter()
+                        .map(|&idx| deleted_row[idx].clone())
+                        .collect();
+                    if parent_tuple.iter().any(Value::is_null) {
                         continue;
                     }
-                    let Some(child_idx) = child.column_index(&fk.column) else {
-                        return Err(SchemaError::CorruptCatalog(format!(
-                            "foreign key \"{}\" references missing child column",
-                            fk.name
-                        )));
-                    };
+                    let child_indices =
+                        resolve_fk_columns(child, fk.all_columns(), true)?;
                     for child_row in self.scan_schema_rows(child)? {
-                        let child_val = &child_row[child_idx];
-                        if child_val.is_null()
-                            || cmp_value(child_val, parent_val) != std::cmp::Ordering::Equal
+                        let child_tuple: Vec<Value> = child_indices
+                            .iter()
+                            .map(|&idx| child_row[idx].clone())
+                            .collect();
+                        if child_tuple.iter().any(Value::is_null)
+                            || !tuples_equal(&child_tuple, &parent_tuple)
                         {
                             continue;
                         }
@@ -1212,7 +1379,9 @@ impl<E: Environment> TableEngine<E> {
                                     .and_then(|map| map.get(&child_pk))
                                     .cloned()
                                     .unwrap_or_else(|| child_row.clone());
-                                updated[child_idx] = Value::Null;
+                                for &child_idx in &child_indices {
+                                    updated[child_idx] = Value::Null;
+                                }
                                 set_nulls
                                     .entry(child.name.clone())
                                     .or_default()
@@ -1236,33 +1405,41 @@ impl<E: Environment> TableEngine<E> {
                 if fk.ref_table != parent_schema.name {
                     continue;
                 }
-                let Some(parent_idx) = parent_schema.column_index(&fk.ref_column) else {
-                    return Err(SchemaError::CorruptCatalog(format!(
-                        "foreign key \"{}\" references missing column",
-                        fk.name
-                    )));
-                };
-                let Some(child_idx) = child.column_index(&fk.column) else {
-                    return Err(SchemaError::CorruptCatalog(format!(
-                        "foreign key \"{}\" references missing child column",
-                        fk.name
-                    )));
-                };
-                let changed_old_values: BTreeSet<Value> = validated
-                    .iter()
-                    .filter(|(old, new)| {
-                        !old[parent_idx].is_null()
-                            && cmp_value(&old[parent_idx], &new[parent_idx])
-                                != std::cmp::Ordering::Equal
-                    })
-                    .map(|(old, _)| old[parent_idx].clone())
-                    .collect();
-                if changed_old_values.is_empty() {
+                let parent_indices =
+                    resolve_fk_columns(parent_schema, fk.all_ref_columns(), true)?;
+                let child_indices = resolve_fk_columns(&child, fk.all_columns(), true)?;
+                let mut changed_old_tuples: Vec<Vec<Value>> = Vec::new();
+                for (old, new) in validated {
+                    let old_tuple: Vec<Value> = parent_indices
+                        .iter()
+                        .map(|&idx| old[idx].clone())
+                        .collect();
+                    if old_tuple.iter().any(Value::is_null) {
+                        continue;
+                    }
+                    let new_tuple: Vec<Value> = parent_indices
+                        .iter()
+                        .map(|&idx| new[idx].clone())
+                        .collect();
+                    if !tuples_equal(&old_tuple, &new_tuple) {
+                        changed_old_tuples.push(old_tuple);
+                    }
+                }
+                if changed_old_tuples.is_empty() {
                     continue;
                 }
                 for child_row in self.scan_schema_rows(&child)? {
-                    let child_val = &child_row[child_idx];
-                    if !child_val.is_null() && changed_old_values.contains(child_val) {
+                    let child_tuple: Vec<Value> = child_indices
+                        .iter()
+                        .map(|&idx| child_row[idx].clone())
+                        .collect();
+                    if child_tuple.iter().any(Value::is_null) {
+                        continue;
+                    }
+                    if changed_old_tuples
+                        .iter()
+                        .any(|old_tuple| tuples_equal(old_tuple, &child_tuple))
+                    {
                         return Err(SchemaError::ForeignKeyViolation {
                             table: child.name.clone(),
                             constraint: fk.name.clone(),
@@ -1318,17 +1495,15 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         for fk in &schema.foreign_keys {
-            let idx = schema.column_index(&fk.column).ok_or_else(|| {
-                SchemaError::CorruptCatalog(format!(
-                    "foreign key \"{}\" references missing column \"{}\"",
-                    fk.name, fk.column
-                ))
-            })?;
-            let cell = &coerced[idx];
-            if cell.is_null() {
+            let child_indices = resolve_fk_columns(schema, fk.all_columns(), true)?;
+            let child_tuple: Vec<Value> = child_indices
+                .iter()
+                .map(|&idx| coerced[idx].clone())
+                .collect();
+            if child_tuple.iter().any(Value::is_null) {
                 continue;
             }
-            if !self.foreign_key_parent_exists(fk, cell)? {
+            if !self.foreign_key_parent_exists(fk, &child_tuple)? {
                 return Err(SchemaError::ForeignKeyViolation {
                     table: schema.name.clone(),
                     constraint: fk.name.clone(),
@@ -1367,11 +1542,8 @@ impl<E: Environment> TableEngine<E> {
             }
 
             for (pos, idx) in schema.indexes.iter().enumerate() {
-                let col_val = &row[idx.column_idx];
-                let encoded_col = encode_key_value(col_val);
                 if idx.unique {
-                    if !col_val.is_null() {
-                        let uk = unique_index_key(schema.id, idx.id, &encoded_col);
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
                         if !batch_unique_keys[pos].insert(uk.clone())
                             || self.store.get(&uk)?.is_some()
                         {
@@ -1383,6 +1555,7 @@ impl<E: Environment> TableEngine<E> {
                         batch.put(uk, encoded_pk.clone());
                     }
                 } else {
+                    let encoded_col = index_key_bytes(idx, row);
                     batch.put(
                         non_unique_index_key(schema.id, idx.id, &encoded_col, &encoded_pk),
                         Vec::new(),
@@ -1623,22 +1796,13 @@ impl<E: Environment> TableEngine<E> {
             }
             let old_uks: BTreeSet<Vec<u8>> = validated
                 .iter()
-                .filter_map(|(old_r, _)| {
-                    let v = &old_r[idx.column_idx];
-                    if v.is_null() {
-                        None
-                    } else {
-                        Some(unique_index_key(schema.id, idx.id, &encode_key_value(v)))
-                    }
-                })
+                .filter_map(|(old_r, _)| unique_key_for_row(schema.id, idx, old_r))
                 .collect();
             let mut new_uks_seen = BTreeSet::new();
             for (_, new_r) in &validated {
-                let v = &new_r[idx.column_idx];
-                if v.is_null() {
+                let Some(uk) = unique_key_for_row(schema.id, idx, new_r) else {
                     continue;
-                }
-                let uk = unique_index_key(schema.id, idx.id, &encode_key_value(v));
+                };
                 if !new_uks_seen.insert(uk.clone()) {
                     return Err(SchemaError::UniqueViolation {
                         table: schema.name.clone(),
@@ -1659,13 +1823,12 @@ impl<E: Environment> TableEngine<E> {
             let old_pk = encode_key_value(&old_r[schema.pk_idx]);
             batch.delete(row_key(schema.id, &old_pk));
             for idx in &schema.indexes {
-                let old_val = &old_r[idx.column_idx];
-                let enc_col = encode_key_value(old_val);
                 if idx.unique {
-                    if !old_val.is_null() {
-                        batch.delete(unique_index_key(schema.id, idx.id, &enc_col));
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, old_r) {
+                        batch.delete(uk);
                     }
                 } else {
+                    let enc_col = index_key_bytes(idx, old_r);
                     batch.delete(non_unique_index_key(schema.id, idx.id, &enc_col, &old_pk));
                 }
             }
@@ -1675,16 +1838,12 @@ impl<E: Environment> TableEngine<E> {
             let new_pk = encode_key_value(&new_r[schema.pk_idx]);
             batch.put(row_key(schema.id, &new_pk), encode_row(new_r));
             for idx in &schema.indexes {
-                let new_val = &new_r[idx.column_idx];
-                let enc_col = encode_key_value(new_val);
                 if idx.unique {
-                    if !new_val.is_null() {
-                        batch.put(
-                            unique_index_key(schema.id, idx.id, &enc_col),
-                            new_pk.clone(),
-                        );
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, new_r) {
+                        batch.put(uk, new_pk.clone());
                     }
                 } else {
+                    let enc_col = index_key_bytes(idx, new_r);
                     batch.put(
                         non_unique_index_key(schema.id, idx.id, &enc_col, &new_pk),
                         Vec::new(),
@@ -1747,13 +1906,12 @@ impl<E: Environment> TableEngine<E> {
             let encoded_pk = encode_key_value(&row[schema.pk_idx]);
             batch.delete(row_key(schema.id, &encoded_pk));
             for idx in &schema.indexes {
-                let col_val = &row[idx.column_idx];
-                let enc_col = encode_key_value(col_val);
                 if idx.unique {
-                    if !col_val.is_null() {
-                        batch.delete(unique_index_key(schema.id, idx.id, &enc_col));
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
+                        batch.delete(uk);
                     }
                 } else {
+                    let enc_col = index_key_bytes(idx, row);
                     batch.delete(non_unique_index_key(
                         schema.id,
                         idx.id,

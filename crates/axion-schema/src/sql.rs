@@ -522,6 +522,7 @@ enum Stmt {
         name: String,
         columns: Vec<ColumnDef>,
         checks: Vec<CheckDef>,
+        unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         if_not_exists: bool,
     },
@@ -862,14 +863,20 @@ impl<'a> Parser<'a> {
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
             let mut checks = Vec::new();
+            let mut unique_constraints = Vec::new();
             let mut foreign_keys = Vec::new();
             loop {
                 if self.eat_ident("check") {
                     checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                } else if matches!(self.peek(), Some(Token::Ident(s)) if s == "unique")
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+                {
+                    self.pos += 1;
+                    unique_constraints.push(self.parse_ident_list()?);
                 } else if self.eat_ident("foreign") {
                     self.expect_kw("key")?;
-                    let column = self.parse_fk_column(&name, foreign_keys.len() + 1)?;
-                    foreign_keys.push(column);
+                    let fk = self.parse_fk_column(&name, foreign_keys.len() + 1)?;
+                    foreign_keys.push(fk);
                 } else {
                     columns.push(self.parse_column_def()?);
                     let current_column = columns.last().unwrap().name.clone();
@@ -897,6 +904,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns,
                 checks,
+                unique_constraints,
                 foreign_keys,
                 if_not_exists,
             });
@@ -959,23 +967,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_ident_list(&mut self) -> Result<Vec<String>, SchemaError> {
+        self.expect(&Token::LParen)?;
+        let mut names = Vec::new();
+        loop {
+            names.push(self.expect_ident()?);
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+        self.expect(&Token::RParen)?;
+        Ok(names)
+    }
+
     fn parse_references_named(
         &mut self,
         table: &str,
-        column: &str,
+        columns: &[String],
         ordinal: usize,
         name_override: Option<String>,
     ) -> Result<ForeignKeyDef, SchemaError> {
         let ref_table = self.expect_ident()?;
-        self.expect(&Token::LParen)?;
-        let ref_column = self.expect_ident()?;
-        self.expect(&Token::RParen)?;
+        let ref_columns = self.parse_ident_list()?;
+        if columns.len() != ref_columns.len() {
+            return Err(SchemaError::ParseError(format!(
+                "foreign key column count mismatch on \"{table}\": {} referencing columns vs {} referenced columns",
+                columns.len(),
+                ref_columns.len()
+            )));
+        }
         let on_delete = self.parse_fk_action()?;
         Ok(ForeignKeyDef {
             name: name_override.unwrap_or_else(|| format!("{table}_fk_{ordinal}")),
-            column: column.to_string(),
+            column: columns[0].clone(),
+            extra_columns: columns[1..].to_vec(),
             ref_table,
-            ref_column,
+            ref_column: ref_columns[0].clone(),
+            extra_ref_columns: ref_columns[1..].to_vec(),
             on_delete,
         })
     }
@@ -986,7 +1015,7 @@ impl<'a> Parser<'a> {
         column: &str,
         ordinal: usize,
     ) -> Result<ForeignKeyDef, SchemaError> {
-        self.parse_references_named(table, column, ordinal, None)
+        self.parse_references_named(table, &[column.to_string()], ordinal, None)
     }
 
     fn parse_fk_column_named(
@@ -995,11 +1024,9 @@ impl<'a> Parser<'a> {
         ordinal: usize,
         name_override: Option<String>,
     ) -> Result<ForeignKeyDef, SchemaError> {
-        self.expect(&Token::LParen)?;
-        let column = self.expect_ident()?;
-        self.expect(&Token::RParen)?;
+        let columns = self.parse_ident_list()?;
         self.expect_kw("references")?;
-        self.parse_references_named(table, &column, ordinal, name_override)
+        self.parse_references_named(table, &columns, ordinal, name_override)
     }
 
     fn parse_fk_column(
@@ -5067,13 +5094,15 @@ impl<E: Environment> TableEngine<E> {
                 name,
                 columns,
                 checks,
+                unique_constraints,
                 foreign_keys,
                 if_not_exists,
             } => {
-                self.create_table_with_constraints(
+                self.create_table_with_unique_constraints(
                     &name,
                     columns,
                     checks,
+                    unique_constraints,
                     foreign_keys,
                     if_not_exists,
                 )?;
