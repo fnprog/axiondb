@@ -22,7 +22,7 @@ fn eval_cmp(ord: Ordering, pred: &ColumnPredicate) -> bool {
         ColumnPredicate::Le(_, _) => ord != Ordering::Greater,
         ColumnPredicate::Gt(_, _) => ord == Ordering::Greater,
         ColumnPredicate::Ge(_, _) => ord != Ordering::Less,
-        ColumnPredicate::IsNotNull(_) => true,
+        ColumnPredicate::IsNotNull(_) | ColumnPredicate::IsNull(_) => true,
     }
 }
 
@@ -34,7 +34,8 @@ fn predicate_col(pred: &ColumnPredicate) -> usize {
         | ColumnPredicate::Le(col, _)
         | ColumnPredicate::Gt(col, _)
         | ColumnPredicate::Ge(col, _)
-        | ColumnPredicate::IsNotNull(col) => *col,
+        | ColumnPredicate::IsNotNull(col)
+        | ColumnPredicate::IsNull(col) => *col,
     }
 }
 
@@ -44,6 +45,7 @@ fn eval_predicate_row(batch: &ColumnBatch, row: usize, pred: &ColumnPredicate) -
     };
     match pred {
         ColumnPredicate::IsNotNull(_) => !arr.is_null(row),
+        ColumnPredicate::IsNull(_) => arr.is_null(row),
         ColumnPredicate::Eq(_, rhs)
         | ColumnPredicate::Neq(_, rhs)
         | ColumnPredicate::Lt(_, rhs)
