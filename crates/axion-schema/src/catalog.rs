@@ -269,6 +269,7 @@ pub struct TableEngine<E: Environment> {
     pub(crate) trigger_depth: usize,
     pub(crate) active_row_filters: Vec<RowFilter>,
     pub(crate) optimizer_config: OptimizerConfig,
+    txn_aborted: bool,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -282,6 +283,7 @@ impl<E: Environment> TableEngine<E> {
             trigger_depth: 0,
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
+            txn_aborted: false,
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -309,6 +311,7 @@ impl<E: Environment> TableEngine<E> {
             trigger_depth: 0,
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
+            txn_aborted: false,
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -433,6 +436,9 @@ impl<E: Environment> TableEngine<E> {
     }
 
     fn finish_write(&mut self) -> Result<(), SchemaError> {
+        if self.store.transaction_active() {
+            return Ok(());
+        }
         if self.defer_flush {
             self.pending_flush = true;
             Ok(())
@@ -442,6 +448,110 @@ impl<E: Environment> TableEngine<E> {
             self.maybe_auto_flush()?;
             Ok(())
         }
+    }
+
+    /// Starts an explicit transaction; writes are buffered until commit or rollback.
+    pub fn begin_transaction(&mut self) -> Result<(), SchemaError> {
+        if self.store.transaction_active() {
+            return Ok(());
+        }
+        self.store.begin_transaction()?;
+        self.txn_aborted = false;
+        Ok(())
+    }
+
+    /// Commits the active transaction as one atomic WAL batch. Committing an aborted
+    /// transaction rolls it back instead.
+    pub fn commit_transaction(&mut self) -> Result<(), SchemaError> {
+        if !self.store.transaction_active() {
+            self.txn_aborted = false;
+            return Ok(());
+        }
+        if self.txn_aborted {
+            self.store.rollback_transaction();
+            self.txn_aborted = false;
+            return Ok(());
+        }
+        self.store.commit_transaction()?;
+        self.txn_aborted = false;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn rollback_transaction(&mut self) -> Result<(), SchemaError> {
+        self.store.rollback_transaction();
+        self.txn_aborted = false;
+        Ok(())
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.store.transaction_active()
+    }
+
+    pub fn transaction_aborted(&self) -> bool {
+        self.txn_aborted
+    }
+
+    /// PostgreSQL-style ReadyForQuery transaction status byte: `I`, `T`, or `E`.
+    pub fn transaction_status(&self) -> u8 {
+        if self.txn_aborted {
+            b'E'
+        } else if self.store.transaction_active() {
+            b'T'
+        } else {
+            b'I'
+        }
+    }
+
+    pub(crate) fn mark_transaction_error(&mut self) {
+        if self.store.transaction_active() {
+            self.txn_aborted = true;
+        }
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
+        if !self.store.transaction_active() {
+            return Err(SchemaError::NoActiveTransaction(
+                "SAVEPOINT can only be used in a transaction block".to_string(),
+            ));
+        }
+        if self.txn_aborted {
+            return Err(SchemaError::TransactionAborted);
+        }
+        if !self.store.create_savepoint(name) {
+            return Err(SchemaError::NoActiveTransaction(
+                "SAVEPOINT can only be used in a transaction block".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
+        if !self.store.transaction_active() {
+            return Err(SchemaError::NoActiveTransaction(
+                "ROLLBACK TO SAVEPOINT can only be used in a transaction block".to_string(),
+            ));
+        }
+        if !self.store.rollback_to_savepoint(name) {
+            return Err(SchemaError::SavepointNotFound(name.to_string()));
+        }
+        self.txn_aborted = false;
+        Ok(())
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
+        if !self.store.transaction_active() {
+            return Err(SchemaError::NoActiveTransaction(
+                "RELEASE SAVEPOINT can only be used in a transaction block".to_string(),
+            ));
+        }
+        if self.txn_aborted {
+            return Err(SchemaError::TransactionAborted);
+        }
+        if !self.store.release_savepoint(name) {
+            return Err(SchemaError::SavepointNotFound(name.to_string()));
+        }
+        Ok(())
     }
 
     /// Executes multiple SQL strings and flushes all resulting writes with a single WAL sync.
@@ -459,15 +569,26 @@ impl<E: Environment> TableEngine<E> {
         &mut self,
         requests: &[(&str, &[RowFilter])],
     ) -> Result<Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, SchemaError> {
+        let (results, _) = self.execute_sql_group_with_status(requests)?;
+        Ok(results)
+    }
+
+    /// Group execution that also returns the transaction status (`I`/`T`/`E`) after each job.
+    pub fn execute_sql_group_with_status(
+        &mut self,
+        requests: &[(&str, &[RowFilter])],
+    ) -> Result<(Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, Vec<u8>), SchemaError> {
         let previous = self.defer_flush;
         self.defer_flush = true;
         let mut results = Vec::with_capacity(requests.len());
+        let mut statuses = Vec::with_capacity(requests.len());
         for (sql, filters) in requests {
             results.push(self.execute_sql_with_row_filters(sql, filters));
+            statuses.push(self.transaction_status());
         }
         self.defer_flush = previous;
         if previous {
-            return Ok(results);
+            return Ok((results, statuses));
         }
         if self.pending_flush {
             if let Err(err) = self.store.flush() {
@@ -476,7 +597,7 @@ impl<E: Environment> TableEngine<E> {
             self.pending_flush = false;
             self.maybe_auto_flush()?;
         }
-        Ok(results)
+        Ok((results, statuses))
     }
 
     pub fn store(&self) -> &LsmStore<E> {

@@ -799,6 +799,39 @@ fn compact_sstables<E: Environment>(
     Ok((Some(table), written))
 }
 
+#[derive(Debug, Default)]
+struct StoreTxn {
+    ops: Vec<BatchOp>,
+    overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    savepoints: Vec<(String, usize)>,
+}
+
+fn txn_apply_op(txn: &mut StoreTxn, op: BatchOp) {
+    match &op {
+        BatchOp::Put { key, value } => {
+            txn.overlay.insert(key.clone(), Some(value.clone()));
+        }
+        BatchOp::Delete { key } => {
+            txn.overlay.insert(key.clone(), None);
+        }
+    }
+    txn.ops.push(op);
+}
+
+fn rebuild_txn_overlay(txn: &mut StoreTxn) {
+    txn.overlay.clear();
+    for op in &txn.ops {
+        match op {
+            BatchOp::Put { key, value } => {
+                txn.overlay.insert(key.clone(), Some(value.clone()));
+            }
+            BatchOp::Delete { key } => {
+                txn.overlay.insert(key.clone(), None);
+            }
+        }
+    }
+}
+
 pub struct LsmStore<E: Environment> {
     prefix: String,
     checkpoint_lsn: u64,
@@ -810,6 +843,7 @@ pub struct LsmStore<E: Environment> {
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     tables: Vec<SstTable<E>>, // oldest -> newest
     wal: Option<Wal<E>>,
+    txn: Option<StoreTxn>,
 }
 
 impl<E: Environment> std::fmt::Debug for LsmStore<E> {
@@ -971,7 +1005,90 @@ impl<E: Environment> LsmStore<E> {
             memtable,
             tables,
             wal: Some(wal),
+            txn: None,
         })
+    }
+
+    /// Starts buffering writes in memory until commit or rollback.
+    pub fn begin_transaction(&mut self) -> IoResult<()> {
+        if self.txn.is_none() {
+            self.txn = Some(StoreTxn::default());
+        }
+        Ok(())
+    }
+
+    pub fn transaction_active(&self) -> bool {
+        self.txn.is_some()
+    }
+
+    /// Atomically applies all buffered writes as one WAL batch frame.
+    pub fn commit_transaction(&mut self) -> IoResult<()> {
+        let Some(txn) = self.txn.take() else {
+            return Ok(());
+        };
+        if txn.overlay.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        for (key, value) in &txn.overlay {
+            match value {
+                Some(value) => batch.put(key.clone(), value.clone()),
+                None => batch.delete(key.clone()),
+            }
+        }
+        if let Err(err) = <Self as StorageEngine>::apply_batch(self, &batch) {
+            self.txn = Some(txn);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Discards all buffered writes and savepoints.
+    pub fn rollback_transaction(&mut self) {
+        self.txn = None;
+    }
+
+    pub fn create_savepoint(&mut self, name: &str) -> bool {
+        let Some(txn) = self.txn.as_mut() else {
+            return false;
+        };
+        txn.savepoints.push((name.to_string(), txn.ops.len()));
+        true
+    }
+
+    /// Rolls back to the most recent savepoint with `name`, keeping that savepoint active.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> bool {
+        let Some(txn) = self.txn.as_mut() else {
+            return false;
+        };
+        let Some(pos) = txn
+            .savepoints
+            .iter()
+            .rposition(|(savepoint, _)| savepoint == name)
+        else {
+            return false;
+        };
+        let op_len = txn.savepoints[pos].1;
+        txn.ops.truncate(op_len);
+        txn.savepoints.truncate(pos + 1);
+        rebuild_txn_overlay(txn);
+        true
+    }
+
+    /// Releases the most recent `name` savepoint and every savepoint created after it.
+    pub fn release_savepoint(&mut self, name: &str) -> bool {
+        let Some(txn) = self.txn.as_mut() else {
+            return false;
+        };
+        let Some(pos) = txn
+            .savepoints
+            .iter()
+            .rposition(|(savepoint, _)| savepoint == name)
+        else {
+            return false;
+        };
+        txn.savepoints.truncate(pos);
+        true
     }
 
     fn wal_ref(&self) -> &Wal<E> {
@@ -1135,6 +1252,11 @@ impl<E: Environment> LsmStore<E> {
 
 impl<E: Environment> StorageEngine for LsmStore<E> {
     fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+        if let Some(txn) = &self.txn {
+            if let Some(value) = txn.overlay.get(key) {
+                return Ok(value.clone());
+            }
+        }
         if let Some(value) = self.memtable.get(key) {
             return Ok(value.clone());
         }
@@ -1147,6 +1269,16 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
+        if let Some(txn) = self.txn.as_mut() {
+            txn_apply_op(
+                txn,
+                BatchOp::Put {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                },
+            );
+            return Ok(());
+        }
         let mut frame = Vec::with_capacity(9 + key.len() + value.len());
         encode_put_into(&mut frame, key, value)?;
         self.wal_mut().append(&frame)?;
@@ -1160,6 +1292,15 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     }
 
     fn delete(&mut self, key: &[u8]) -> IoResult<()> {
+        if let Some(txn) = self.txn.as_mut() {
+            txn_apply_op(
+                txn,
+                BatchOp::Delete {
+                    key: key.to_vec(),
+                },
+            );
+            return Ok(());
+        }
         let mut frame = Vec::with_capacity(5 + key.len());
         encode_delete_into(&mut frame, key)?;
         self.wal_mut().append(&frame)?;
@@ -1174,6 +1315,12 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
 
     fn apply_batch(&mut self, batch: &WriteBatch) -> IoResult<()> {
         if batch.is_empty() {
+            return Ok(());
+        }
+        if let Some(txn) = self.txn.as_mut() {
+            for op in batch.ops() {
+                txn_apply_op(txn, op.clone());
+            }
             return Ok(());
         }
         let frame = encode_batch(batch)?;
@@ -1216,6 +1363,14 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
         {
             merged.insert(key.clone(), value.clone());
+        }
+        if let Some(txn) = &self.txn {
+            for (key, value) in txn
+                .overlay
+                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            {
+                merged.insert(key.clone(), value.clone());
+            }
         }
         Ok(merged
             .into_iter()

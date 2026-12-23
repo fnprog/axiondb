@@ -1157,6 +1157,9 @@ pub enum SchemaError {
     UniqueViolation { table: String, index: String },
     CheckViolation { table: String, constraint: String },
     ForeignKeyViolation { table: String, constraint: String },
+    NoActiveTransaction(String),
+    TransactionAborted,
+    SavepointNotFound(String),
     PermissionDenied(String),
     ParseError(String),
     CorruptCatalog(String),
@@ -1185,6 +1188,9 @@ impl SchemaError {
             }
             SchemaError::CheckViolation { .. } => "23514",
             SchemaError::ForeignKeyViolation { .. } => "23503",
+            SchemaError::NoActiveTransaction(_) => "25P01",
+            SchemaError::TransactionAborted => "25P02",
+            SchemaError::SavepointNotFound(_) => "3B001",
             SchemaError::PermissionDenied(_) => "42501",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
@@ -1241,6 +1247,14 @@ impl fmt::Display for SchemaError {
                     f,
                     "insert or update on table \"{table}\" violates foreign key constraint \"{constraint}\""
                 )
+            }
+            SchemaError::NoActiveTransaction(msg) => write!(f, "{msg}"),
+            SchemaError::TransactionAborted => write!(
+                f,
+                "current transaction is aborted, commands ignored until end of transaction block"
+            ),
+            SchemaError::SavepointNotFound(name) => {
+                write!(f, "savepoint \"{name}\" does not exist")
             }
             SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             SchemaError::ParseError(msg) => write!(f, "syntax error: {msg}"),
