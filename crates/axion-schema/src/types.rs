@@ -400,7 +400,23 @@ pub struct IndexDef {
     pub id: u16,
     pub name: String,
     pub column_idx: usize,
+    /// Additional key columns after `column_idx` (empty for single-column indexes).
+    pub extra_column_indices: Vec<usize>,
     pub unique: bool,
+}
+
+impl IndexDef {
+    pub fn all_column_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.column_idx).chain(self.extra_column_indices.iter().copied())
+    }
+
+    pub fn column_count(&self) -> usize {
+        1 + self.extra_column_indices.len()
+    }
+
+    pub fn contains_column(&self, column_idx: usize) -> bool {
+        self.column_idx == column_idx || self.extra_column_indices.contains(&column_idx)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,10 +506,32 @@ impl FkAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyDef {
     pub name: String,
+    /// First child column.
     pub column: String,
+    /// Additional child columns after `column` (empty for single-column FKs).
+    pub extra_columns: Vec<String>,
     pub ref_table: String,
+    /// First referenced parent column.
     pub ref_column: String,
+    /// Additional referenced parent columns after `ref_column`.
+    pub extra_ref_columns: Vec<String>,
     pub on_delete: FkAction,
+}
+
+impl ForeignKeyDef {
+    pub fn all_columns(&self) -> impl Iterator<Item = &str> + '_ {
+        std::iter::once(self.column.as_str())
+            .chain(self.extra_columns.iter().map(String::as_str))
+    }
+
+    pub fn all_ref_columns(&self) -> impl Iterator<Item = &str> + '_ {
+        std::iter::once(self.ref_column.as_str())
+            .chain(self.extra_ref_columns.iter().map(String::as_str))
+    }
+
+    pub fn column_count(&self) -> usize {
+        1 + self.extra_columns.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,18 +547,21 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 4;
+const SCHEMA_VERSION: u8 = 5;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
-const SCHEMA_VERSION_V3: u8 = 3;
+const SCHEMA_VERSION_V4: u8 = 4;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
 
+    /// Finds a single-column index on `column_idx` usable for point/range lookups.
     pub fn index_for_column(&self, column_idx: usize) -> Option<&IndexDef> {
-        self.indexes.iter().find(|idx| idx.column_idx == column_idx)
+        self.indexes
+            .iter()
+            .find(|idx| idx.extra_column_indices.is_empty() && idx.column_idx == column_idx)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -554,7 +595,10 @@ impl TableSchema {
         for idx in &self.indexes {
             buf.extend_from_slice(&idx.id.to_le_bytes());
             write_str(&mut buf, &idx.name);
-            buf.extend_from_slice(&(idx.column_idx as u32).to_le_bytes());
+            buf.extend_from_slice(&(idx.column_count() as u32).to_le_bytes());
+            for col_idx in idx.all_column_indices() {
+                buf.extend_from_slice(&(col_idx as u32).to_le_bytes());
+            }
             buf.push(u8::from(idx.unique));
         }
 
@@ -571,9 +615,16 @@ impl TableSchema {
         buf.extend_from_slice(&(self.foreign_keys.len() as u32).to_le_bytes());
         for fk in &self.foreign_keys {
             write_str(&mut buf, &fk.name);
-            write_str(&mut buf, &fk.column);
+            buf.extend_from_slice(&(fk.column_count() as u32).to_le_bytes());
+            for col in fk.all_columns() {
+                write_str(&mut buf, col);
+            }
             write_str(&mut buf, &fk.ref_table);
-            write_str(&mut buf, &fk.ref_column);
+            let ref_count = 1 + fk.extra_ref_columns.len();
+            buf.extend_from_slice(&(ref_count as u32).to_le_bytes());
+            for col in fk.all_ref_columns() {
+                write_str(&mut buf, col);
+            }
             buf.push(fk.on_delete.tag());
         }
 
@@ -584,12 +635,7 @@ impl TableSchema {
         let mut r = BytesReader { bytes, pos: 0 };
         let magic = r.read_u32()?;
         let version = r.read_u8()?;
-        if magic != SCHEMA_MAGIC
-            || (version != SCHEMA_VERSION
-                && version != SCHEMA_VERSION_V3
-                && version != SCHEMA_VERSION_V2
-                && version != SCHEMA_VERSION_V1)
-        {
+        if magic != SCHEMA_MAGIC || !(SCHEMA_VERSION_V1..=SCHEMA_VERSION).contains(&version) {
             return Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             ));
@@ -607,7 +653,7 @@ impl TableSchema {
             let nullable = r.read_u8()? != 0;
             let primary_key = r.read_u8()? != 0;
             let unique = r.read_u8()? != 0;
-            let default = if version >= SCHEMA_VERSION {
+            let default = if version >= SCHEMA_VERSION_V4 {
                 match r.read_u8()? {
                     0 => None,
                     1 => {
@@ -645,12 +691,27 @@ impl TableSchema {
         for _ in 0..idx_count {
             let idx_id = r.read_u16()?;
             let idx_name = r.read_str()?;
-            let column_idx = r.read_u32()? as usize;
+            let (column_idx, extra_column_indices) = if version >= SCHEMA_VERSION {
+                let col_count = r.read_u32()? as usize;
+                if col_count == 0 || col_count > 256 {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "invalid index column count {col_count}"
+                    )));
+                }
+                let mut cols = Vec::with_capacity(col_count);
+                for _ in 0..col_count {
+                    cols.push(r.read_u32()? as usize);
+                }
+                (cols[0], cols[1..].to_vec())
+            } else {
+                (r.read_u32()? as usize, Vec::new())
+            };
             let unique = r.read_u8()? != 0;
             indexes.push(IndexDef {
                 id: idx_id,
                 name: idx_name,
                 column_idx,
+                extra_column_indices,
                 unique,
             });
         }
@@ -685,7 +746,7 @@ impl TableSchema {
         }
 
         let mut foreign_keys = Vec::new();
-        if version >= SCHEMA_VERSION {
+        if version >= SCHEMA_VERSION_V4 {
             let fk_count = r.read_u32()? as usize;
             if fk_count > 256 {
                 return Err(SchemaError::CorruptCatalog(
@@ -693,11 +754,53 @@ impl TableSchema {
                 ));
             }
             for _ in 0..fk_count {
+                let name = r.read_str()?;
+                let (column, extra_columns, ref_table, ref_column, extra_ref_columns) =
+                    if version >= SCHEMA_VERSION {
+                        let col_count = r.read_u32()? as usize;
+                        if col_count == 0 || col_count > 256 {
+                            return Err(SchemaError::CorruptCatalog(format!(
+                                "invalid foreign key column count {col_count}"
+                            )));
+                        }
+                        let mut cols = Vec::with_capacity(col_count);
+                        for _ in 0..col_count {
+                            cols.push(r.read_str()?);
+                        }
+                        let ref_table = r.read_str()?;
+                        let ref_count = r.read_u32()? as usize;
+                        if ref_count != col_count {
+                            return Err(SchemaError::CorruptCatalog(format!(
+                                "foreign key column count mismatch: {col_count} vs {ref_count}"
+                            )));
+                        }
+                        let mut ref_cols = Vec::with_capacity(ref_count);
+                        for _ in 0..ref_count {
+                            ref_cols.push(r.read_str()?);
+                        }
+                        (
+                            cols[0].clone(),
+                            cols[1..].to_vec(),
+                            ref_table,
+                            ref_cols[0].clone(),
+                            ref_cols[1..].to_vec(),
+                        )
+                    } else {
+                        (
+                            r.read_str()?,
+                            Vec::new(),
+                            r.read_str()?,
+                            r.read_str()?,
+                            Vec::new(),
+                        )
+                    };
                 foreign_keys.push(ForeignKeyDef {
-                    name: r.read_str()?,
-                    column: r.read_str()?,
-                    ref_table: r.read_str()?,
-                    ref_column: r.read_str()?,
+                    name,
+                    column,
+                    extra_columns,
+                    ref_table,
+                    ref_column,
+                    extra_ref_columns,
                     on_delete: FkAction::from_tag(r.read_u8()?)?,
                 });
             }
