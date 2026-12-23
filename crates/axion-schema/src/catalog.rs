@@ -116,7 +116,7 @@ fn schema_fingerprint_v5_layout(
 }
 
 fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
-    schema_fingerprint_version(schemas, 6)
+    schema_fingerprint_version(schemas, 7)
 }
 
 fn push_len_str(out: &mut Vec<u8>, value: &str) {
@@ -359,7 +359,7 @@ impl<E: Environment> TableEngine<E> {
             Some(info) => {
                 let current = schema_fingerprint(&schemas);
                 let legacy_match = info.fingerprint != current
-                    && ((1..=4u8)
+                    && ((1..=6u8)
                         .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v))
                         || [
                             crate::types::LegacyV5Layout::Composite,
@@ -1204,6 +1204,16 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
         }
+        if fk.on_update == FkAction::SetNull {
+            for &child_idx in &child_indices {
+                if !columns[child_idx].nullable {
+                    return Err(SchemaError::ParseError(format!(
+                        "ON UPDATE SET NULL requires nullable column \"{}.{}\"",
+                        table, columns[child_idx].name
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1744,63 +1754,300 @@ impl<E: Environment> TableEngine<E> {
         Ok((deletes, set_nulls))
     }
 
-    fn enforce_update_foreign_keys(
+    fn effective_rows_with_plan(
         &self,
-        parent_schema: &TableSchema,
-        validated: &[(Vec<Value>, Vec<Value>)],
+        schema: &TableSchema,
+        plan: &BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)>,
+    ) -> Result<Vec<(Vec<u8>, Vec<Value>)>, SchemaError> {
+        let rows = self.scan_schema_rows(schema)?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let pk = encode_key_value(&row[schema.pk_idx]);
+            seen.insert(pk.clone());
+            let row = plan
+                .get(&(schema.name.clone(), pk.clone()))
+                .map(|(_, new_row)| new_row.clone())
+                .unwrap_or(row);
+            out.push((pk, row));
+        }
+        for ((table, pk), (_, new_row)) in plan {
+            if table == &schema.name && !seen.contains(pk) {
+                out.push((pk.clone(), new_row.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn apply_planned_update(
+        &self,
+        schema: &TableSchema,
+        orig_pk: &[u8],
+        current_row: &[Value],
+        assignments: &[(usize, Value)],
+        plan: &mut BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)>,
+        transitions: &mut Vec<(String, Vec<Value>, Vec<Value>)>,
     ) -> Result<(), SchemaError> {
-        for child in self.all_schemas()? {
-            for fk in &child.foreign_keys {
-                if fk.ref_table != parent_schema.name {
-                    continue;
-                }
-                let parent_indices =
-                    resolve_fk_columns(parent_schema, fk.all_ref_columns(), true)?;
-                let child_indices = resolve_fk_columns(&child, fk.all_columns(), true)?;
-                let mut changed_old_tuples: Vec<Vec<Value>> = Vec::new();
-                for (old, new) in validated {
-                    let old_tuple: Vec<Value> = parent_indices
-                        .iter()
-                        .map(|&idx| old[idx].clone())
-                        .collect();
-                    if old_tuple.iter().any(Value::is_null) {
+        let key = (schema.name.clone(), orig_pk.to_vec());
+        let old_row = plan
+            .get(&key)
+            .map(|(old, _)| old.clone())
+            .unwrap_or_else(|| current_row.to_vec());
+        let mut candidate = current_row.to_vec();
+        for (col_idx, value) in assignments {
+            candidate[*col_idx] = value.clone();
+        }
+        let new_row = self.validate_row_constraints(schema, candidate)?;
+        let unchanged = current_row
+            .iter()
+            .zip(&new_row)
+            .all(|(before, after)| cmp_value(before, after) == std::cmp::Ordering::Equal);
+        if unchanged {
+            return Ok(());
+        }
+        plan.insert(key, (old_row, new_row.clone()));
+        transitions.push((schema.name.clone(), current_row.to_vec(), new_row));
+        Ok(())
+    }
+
+    fn plan_update_actions(
+        &self,
+        table: &str,
+        updates: Vec<(Vec<Value>, Vec<Value>)>,
+    ) -> Result<BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)>, SchemaError> {
+        let schemas = self.all_schemas()?;
+        let schemas_by_name: BTreeMap<String, TableSchema> = schemas
+            .into_iter()
+            .map(|schema| (schema.name.clone(), schema))
+            .collect();
+        let root_schema = schemas_by_name
+            .get(table)
+            .ok_or_else(|| SchemaError::TableNotFound(table.to_string()))?;
+        let mut plan: BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)> = BTreeMap::new();
+        let mut transitions: Vec<(String, Vec<Value>, Vec<Value>)> = Vec::new();
+        for (old_row, new_raw) in updates {
+            let new_row = self.validate_row_constraints(root_schema, new_raw)?;
+            let old_pk = encode_key_value(&old_row[root_schema.pk_idx]);
+            plan.insert((table.to_string(), old_pk), (old_row.clone(), new_row.clone()));
+            transitions.push((table.to_string(), old_row, new_row));
+        }
+
+        let mut restrict_checks: Vec<(String, Vec<usize>, Vec<Value>, String)> = Vec::new();
+        let mut seen_transitions: BTreeSet<(String, Vec<u8>, Vec<u8>)> = BTreeSet::new();
+        while let Some((changed_table, before, after)) = transitions.pop() {
+            let transition_key = (
+                changed_table.clone(),
+                encode_row(&before),
+                encode_row(&after),
+            );
+            if !seen_transitions.insert(transition_key) {
+                continue;
+            }
+            let parent_schema = schemas_by_name.get(&changed_table).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "table \"{changed_table}\" missing during update planning"
+                ))
+            })?;
+            for child_schema in schemas_by_name.values() {
+                for fk in &child_schema.foreign_keys {
+                    if fk.ref_table != changed_table {
                         continue;
                     }
-                    let new_tuple: Vec<Value> = parent_indices
+                    let parent_indices =
+                        resolve_fk_columns(parent_schema, fk.all_ref_columns(), true)?;
+                    let child_indices =
+                        resolve_fk_columns(child_schema, fk.all_columns(), true)?;
+                    let old_parent_tuple: Vec<Value> = parent_indices
                         .iter()
-                        .map(|&idx| new[idx].clone())
+                        .map(|&idx| before[idx].clone())
                         .collect();
-                    if !tuples_equal(&old_tuple, &new_tuple) {
-                        changed_old_tuples.push(old_tuple);
-                    }
-                }
-                if changed_old_tuples.is_empty() {
-                    continue;
-                }
-                for child_row in self.scan_schema_rows(&child)? {
-                    let child_tuple: Vec<Value> = child_indices
-                        .iter()
-                        .map(|&idx| child_row[idx].clone())
-                        .collect();
-                    if child_tuple.iter().any(Value::is_null) {
+                    if old_parent_tuple.iter().any(Value::is_null) {
                         continue;
                     }
-                    if changed_old_tuples
+                    let new_parent_tuple: Vec<Value> = parent_indices
                         .iter()
-                        .any(|old_tuple| tuples_equal(old_tuple, &child_tuple))
-                    {
-                        return Err(SchemaError::ForeignKeyViolation {
-                            table: child.name.clone(),
-                            constraint: fk.name.clone(),
-                        });
+                        .map(|&idx| after[idx].clone())
+                        .collect();
+                    if tuples_equal(&old_parent_tuple, &new_parent_tuple) {
+                        continue;
+                    }
+                    let child_rows = self.effective_rows_with_plan(child_schema, &plan)?;
+                    for (child_pk, child_row) in child_rows {
+                        let child_tuple: Vec<Value> = child_indices
+                            .iter()
+                            .map(|&idx| child_row[idx].clone())
+                            .collect();
+                        if child_tuple.iter().any(Value::is_null)
+                            || !tuples_equal(&child_tuple, &old_parent_tuple)
+                        {
+                            continue;
+                        }
+                        match fk.on_update {
+                            FkAction::Restrict => {
+                                restrict_checks.push((
+                                    child_schema.name.clone(),
+                                    child_indices.clone(),
+                                    old_parent_tuple.clone(),
+                                    fk.name.clone(),
+                                ));
+                            }
+                            FkAction::Cascade => {
+                                let mut assignments = Vec::with_capacity(child_indices.len());
+                                for (&child_idx, new_value) in
+                                    child_indices.iter().zip(&new_parent_tuple)
+                                {
+                                    let target = new_value.coerce_for_column(
+                                        child_schema.columns[child_idx].col_type,
+                                    )?;
+                                    assignments.push((child_idx, target));
+                                }
+                                self.apply_planned_update(
+                                    child_schema,
+                                    &child_pk,
+                                    &child_row,
+                                    &assignments,
+                                    &mut plan,
+                                    &mut transitions,
+                                )?;
+                            }
+                            FkAction::SetNull => {
+                                let assignments: Vec<(usize, Value)> = child_indices
+                                    .iter()
+                                    .map(|&idx| (idx, Value::Null))
+                                    .collect();
+                                self.apply_planned_update(
+                                    child_schema,
+                                    &child_pk,
+                                    &child_row,
+                                    &assignments,
+                                    &mut plan,
+                                    &mut transitions,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(())
+
+        for (child_table, child_indices, old_tuple, constraint) in restrict_checks {
+            let child_schema = schemas_by_name.get(&child_table).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "table \"{child_table}\" missing during update planning"
+                ))
+            })?;
+            for (_, child_row) in self.effective_rows_with_plan(child_schema, &plan)? {
+                let child_tuple: Vec<Value> = child_indices
+                    .iter()
+                    .map(|&idx| child_row[idx].clone())
+                    .collect();
+                if !child_tuple.iter().any(Value::is_null)
+                    && tuples_equal(&child_tuple, &old_tuple)
+                {
+                    return Err(SchemaError::ForeignKeyViolation {
+                        table: child_table.clone(),
+                        constraint,
+                    });
+                }
+            }
+        }
+
+        let mut final_rows_cache: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+        for schema in schemas_by_name.values() {
+            if !plan.keys().any(|(planned_table, _)| planned_table == &schema.name) {
+                continue;
+            }
+            let final_rows: Vec<Vec<Value>> = self
+                .effective_rows_with_plan(schema, &plan)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect();
+            let mut pks = BTreeSet::new();
+            for row in &final_rows {
+                let pk = encode_key_value(&row[schema.pk_idx]);
+                if !pks.insert(pk) {
+                    return Err(SchemaError::PrimaryKeyViolation {
+                        table: schema.name.clone(),
+                    });
+                }
+            }
+            for idx in &schema.indexes {
+                if !idx.unique {
+                    continue;
+                }
+                let mut seen_keys = BTreeSet::new();
+                for row in &final_rows {
+                    if let Some(key) = unique_key_for_row(schema.id, idx, row) {
+                        if !seen_keys.insert(key) {
+                            return Err(SchemaError::UniqueViolation {
+                                table: schema.name.clone(),
+                                index: idx.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            final_rows_cache.insert(schema.name.clone(), final_rows);
+        }
+
+        let planned_new_rows: Vec<(String, Vec<Value>)> = plan
+            .iter()
+            .map(|((planned_table, _), (_, new_row))| (planned_table.clone(), new_row.clone()))
+            .collect();
+        for (table_name, new_row) in planned_new_rows {
+            let schema = schemas_by_name.get(&table_name).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "table \"{table_name}\" missing during update planning"
+                ))
+            })?;
+            for fk in &schema.foreign_keys {
+                let child_indices = resolve_fk_columns(schema, fk.all_columns(), true)?;
+                let child_tuple: Vec<Value> = child_indices
+                    .iter()
+                    .map(|&idx| new_row[idx].clone())
+                    .collect();
+                if child_tuple.iter().any(Value::is_null) {
+                    continue;
+                }
+                let parent = schemas_by_name.get(&fk.ref_table).ok_or_else(|| {
+                    SchemaError::TableNotFound(fk.ref_table.clone())
+                })?;
+                let parent_indices = resolve_fk_columns(parent, fk.all_ref_columns(), true)?;
+                let coerced_tuple: Vec<Value> = child_tuple
+                    .iter()
+                    .zip(&parent_indices)
+                    .map(|(value, &parent_idx)| {
+                        value.coerce_for_column(parent.columns[parent_idx].col_type)
+                    })
+                    .collect::<Result<_, _>>()?;
+                if !final_rows_cache.contains_key(&parent.name) {
+                    let rows: Vec<Vec<Value>> = self
+                        .effective_rows_with_plan(parent, &plan)?
+                        .into_iter()
+                        .map(|(_, row)| row)
+                        .collect();
+                    final_rows_cache.insert(parent.name.clone(), rows);
+                }
+                let parent_rows = final_rows_cache.get(&parent.name).unwrap();
+                let exists = parent_rows.iter().any(|row| {
+                    let parent_tuple: Vec<Value> = parent_indices
+                        .iter()
+                        .map(|&idx| row[idx].clone())
+                        .collect();
+                    tuples_equal(&parent_tuple, &coerced_tuple)
+                });
+                if !exists {
+                    return Err(SchemaError::ForeignKeyViolation {
+                        table: table_name.clone(),
+                        constraint: fk.name.clone(),
+                    });
+                }
+            }
+        }
+        Ok(plan)
     }
 
-    fn validate_and_coerce_row(
+    fn validate_row_constraints(
         &self,
         schema: &TableSchema,
         values: Vec<Value>,
@@ -1851,6 +2098,15 @@ impl<E: Environment> TableEngine<E> {
                 });
             }
         }
+        Ok(coerced)
+    }
+
+    fn validate_and_coerce_row(
+        &self,
+        schema: &TableSchema,
+        values: Vec<Value>,
+    ) -> Result<Vec<Value>, SchemaError> {
+        let coerced = self.validate_row_constraints(schema, values)?;
         for fk in &schema.foreign_keys {
             let child_indices = resolve_fk_columns(schema, fk.all_columns(), true)?;
             let child_tuple: Vec<Value> = child_indices
@@ -2122,88 +2378,48 @@ impl<E: Environment> TableEngine<E> {
         if updates.is_empty() {
             return Ok(0);
         }
-        let schema = self.get_table(table)?;
-        let mut validated = Vec::with_capacity(updates.len());
-        for (old_row, new_raw) in updates {
-            let new_row = self.validate_and_coerce_row(&schema, new_raw)?;
-            validated.push((old_row, new_row));
-        }
-
-        self.enforce_update_foreign_keys(&schema, &validated)?;
-        let old_pks: BTreeSet<Vec<u8>> = validated
-            .iter()
-            .map(|(old_r, _)| encode_key_value(&old_r[schema.pk_idx]))
-            .collect();
-        let mut new_pks_seen = BTreeSet::new();
-        for (_, new_r) in &validated {
-            let new_pk = encode_key_value(&new_r[schema.pk_idx]);
-            if !new_pks_seen.insert(new_pk.clone()) {
-                return Err(SchemaError::PrimaryKeyViolation {
-                    table: schema.name.clone(),
-                });
-            }
-            if !old_pks.contains(&new_pk) && self.store.get(&row_key(schema.id, &new_pk))?.is_some()
-            {
-                return Err(SchemaError::PrimaryKeyViolation {
-                    table: schema.name.clone(),
-                });
-            }
-        }
-
-        for idx in &schema.indexes {
-            if !idx.unique {
-                continue;
-            }
-            let old_uks: BTreeSet<Vec<u8>> = validated
-                .iter()
-                .filter_map(|(old_r, _)| unique_key_for_row(schema.id, idx, old_r))
-                .collect();
-            let mut new_uks_seen = BTreeSet::new();
-            for (_, new_r) in &validated {
-                let Some(uk) = unique_key_for_row(schema.id, idx, new_r) else {
-                    continue;
-                };
-                if !new_uks_seen.insert(uk.clone()) {
-                    return Err(SchemaError::UniqueViolation {
-                        table: schema.name.clone(),
-                        index: idx.name.clone(),
-                    });
-                }
-                if !old_uks.contains(&uk) && self.store.get(&uk)?.is_some() {
-                    return Err(SchemaError::UniqueViolation {
-                        table: schema.name.clone(),
-                        index: idx.name.clone(),
-                    });
-                }
+        let _ = self.get_table(table)?;
+        let count = updates.len();
+        let plan = self.plan_update_actions(table, updates)?;
+        let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
+        for (planned_table, _) in plan.keys() {
+            if !schemas.contains_key(planned_table) {
+                schemas.insert(planned_table.clone(), self.get_table(planned_table)?);
             }
         }
 
         let mut batch = WriteBatch::new();
-        for (old_r, _) in &validated {
-            let old_pk = encode_key_value(&old_r[schema.pk_idx]);
+        for ((planned_table, _), (old_row, _)) in &plan {
+            let schema = &schemas[planned_table];
+            let old_pk = encode_key_value(&old_row[schema.pk_idx]);
             batch.delete(row_key(schema.id, &old_pk));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, old_r) {
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, old_row) {
                         batch.delete(uk);
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, old_r);
-                    batch.delete(non_unique_index_key(schema.id, idx.id, &enc_col, &old_pk));
+                    let enc_col = index_key_bytes(idx, old_row);
+                    batch.delete(non_unique_index_key(
+                        schema.id,
+                        idx.id,
+                        &enc_col,
+                        &old_pk,
+                    ));
                 }
             }
         }
-
-        for (_, new_r) in &validated {
-            let new_pk = encode_key_value(&new_r[schema.pk_idx]);
-            batch.put(row_key(schema.id, &new_pk), encode_row(new_r));
+        for ((planned_table, _), (_, new_row)) in &plan {
+            let schema = &schemas[planned_table];
+            let new_pk = encode_key_value(&new_row[schema.pk_idx]);
+            batch.put(row_key(schema.id, &new_pk), encode_row(new_row));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, new_r) {
+                    if let Some(uk) = unique_key_for_row(schema.id, idx, new_row) {
                         batch.put(uk, new_pk.clone());
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, new_r);
+                    let enc_col = index_key_bytes(idx, new_row);
                     batch.put(
                         non_unique_index_key(schema.id, idx.id, &enc_col, &new_pk),
                         Vec::new(),
@@ -2212,12 +2428,11 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
-        let count = validated.len();
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
-        for (old_row, new_row) in &validated {
+        for ((planned_table, _), (old_row, new_row)) in &plan {
             self.fire_triggers(
-                table,
+                planned_table,
                 TriggerEvent::Update,
                 Some(old_row),
                 Some(new_row),

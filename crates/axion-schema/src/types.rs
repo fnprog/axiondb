@@ -582,6 +582,7 @@ pub struct ForeignKeyDef {
     /// Additional referenced parent columns after `ref_column`.
     pub extra_ref_columns: Vec<String>,
     pub on_delete: FkAction,
+    pub on_update: FkAction,
 }
 
 impl ForeignKeyDef {
@@ -613,12 +614,13 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 6;
+const SCHEMA_VERSION: u8 = 7;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
 const SCHEMA_VERSION_V4: u8 = 4;
 const SCHEMA_VERSION_V5: u8 = 5;
+const SCHEMA_VERSION_V6: u8 = 6;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyV5Layout {
@@ -636,6 +638,13 @@ struct SchemaLayout {
 }
 
 const CURRENT_LAYOUT: SchemaLayout = SchemaLayout {
+    generated: true,
+    composite_indexes: true,
+    composite_fks: true,
+    fk_on_update: true,
+};
+
+const V6_LAYOUT: SchemaLayout = SchemaLayout {
     generated: true,
     composite_indexes: true,
     composite_fks: true,
@@ -672,6 +681,7 @@ impl TableSchema {
                 composite_fks: true,
                 fk_on_update: false,
             },
+            6 => V6_LAYOUT,
             _ => CURRENT_LAYOUT,
         };
         self.encode_with_layout(version, layout)
@@ -782,13 +792,16 @@ impl TableSchema {
                         write_str(&mut buf, col);
                     }
                     buf.push(fk.on_delete.tag());
+                    if layout.fk_on_update {
+                        buf.push(fk.on_update.tag());
+                    }
                 } else {
                     write_str(&mut buf, &fk.column);
                     write_str(&mut buf, &fk.ref_table);
                     write_str(&mut buf, &fk.ref_column);
                     buf.push(fk.on_delete.tag());
                     if layout.fk_on_update {
-                        buf.push(FkAction::Restrict.tag());
+                        buf.push(fk.on_update.tag());
                     }
                 }
             }
@@ -851,6 +864,7 @@ impl TableSchema {
                     SchemaError::CorruptCatalog("invalid legacy v5 TableSchema".to_string())
                 }))
             }
+            SCHEMA_VERSION_V6 => Self::decode_with_layout(bytes, V6_LAYOUT),
             SCHEMA_VERSION => Self::decode_with_layout(bytes, CURRENT_LAYOUT),
             _ => Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
@@ -1037,9 +1051,11 @@ impl TableSchema {
                         )
                     };
                 let on_delete = FkAction::from_tag(r.read_u8()?)?;
-                if layout.fk_on_update {
-                    let _ = FkAction::from_tag(r.read_u8()?)?;
-                }
+                let on_update = if layout.fk_on_update {
+                    FkAction::from_tag(r.read_u8()?)?
+                } else {
+                    FkAction::Restrict
+                };
                 foreign_keys.push(ForeignKeyDef {
                     name,
                     column,
@@ -1048,6 +1064,7 @@ impl TableSchema {
                     ref_column,
                     extra_ref_columns,
                     on_delete,
+                    on_update,
                 });
             }
         }
@@ -1238,5 +1255,91 @@ impl std::error::Error for SchemaError {}
 impl From<IoError> for SchemaError {
     fn from(err: IoError) -> Self {
         SchemaError::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema() -> TableSchema {
+        TableSchema {
+            id: 3,
+            name: "t".to_string(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_string(),
+                    col_type: ColumnType::Int,
+                    nullable: false,
+                    primary_key: true,
+                    unique: true,
+                    default: None,
+                    generated: None,
+                },
+                ColumnDef {
+                    name: "name".to_string(),
+                    col_type: ColumnType::Text,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                    default: Some(Value::Text("x".to_string())),
+                    generated: None,
+                },
+            ],
+            pk_idx: 0,
+            indexes: vec![IndexDef {
+                id: 1,
+                name: "idx".to_string(),
+                column_idx: 0,
+                extra_column_indices: Vec::new(),
+                unique: true,
+            }],
+            next_index_id: 2,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decodes_legacy_v5_layouts_and_v6() {
+        let base = sample_schema();
+        for layout in [
+            LegacyV5Layout::Composite,
+            LegacyV5Layout::Generated,
+            LegacyV5Layout::OnUpdate,
+        ] {
+            let encoded = base.encode_legacy_v5(layout);
+            let decoded = TableSchema::decode(&encoded).unwrap();
+            assert_eq!(decoded, base);
+        }
+
+        let mut generated = base.clone();
+        generated.columns[1].generated = Some("abs(id)".to_string());
+        let decoded = TableSchema::decode(&generated.encode_legacy_v5(LegacyV5Layout::Generated))
+            .unwrap();
+        assert_eq!(decoded, generated);
+
+        let mut with_fk = base;
+        with_fk.foreign_keys.push(ForeignKeyDef {
+            name: "fk".to_string(),
+            column: "id".to_string(),
+            extra_columns: vec!["name".to_string()],
+            ref_table: "p".to_string(),
+            ref_column: "id".to_string(),
+            extra_ref_columns: vec!["name".to_string()],
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::SetNull,
+        });
+        let decoded_v6 = TableSchema::decode(&with_fk.encode_version(6)).unwrap();
+        assert_eq!(decoded_v6.foreign_keys[0].on_update, FkAction::Restrict);
+        assert_eq!(decoded_v6.foreign_keys[0].extra_columns, vec!["name"]);
+        let decoded_v7 = TableSchema::decode(&with_fk.encode()).unwrap();
+        assert_eq!(decoded_v7, with_fk);
+
+        let mut composite_v5 = with_fk.clone();
+        composite_v5.foreign_keys[0].on_update = FkAction::Restrict;
+        composite_v5.indexes[0].extra_column_indices = vec![1];
+        let decoded = TableSchema::decode(&composite_v5.encode_version(5)).unwrap();
+        assert_eq!(decoded, composite_v5);
     }
 }

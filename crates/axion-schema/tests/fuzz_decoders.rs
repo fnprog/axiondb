@@ -60,7 +60,8 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
             ref_table: "parent".to_string(),
             ref_column: "id".to_string(),
             extra_ref_columns: vec!["code".to_string()],
-            on_delete: FkAction::Restrict,
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::SetNull,
         }],
     };
     let valid_schema = schema.encode();
