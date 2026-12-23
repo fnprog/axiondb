@@ -5,15 +5,18 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
-use axion_wal::Wal;
+use axion_wal::{inspect_wal, Wal};
 
 use crate::{
     encode_batch, encode_delete_into, encode_put_into, parse_single_op, BatchOp, CheckpointStats,
-    StorageEngine, WriteBatch, OP_BATCH, OP_DELETE, OP_PUT,
+    RepairOptions, RepairReport, StorageEngine, StorageVerifyReport, VerifyIssue, WriteBatch,
+    OP_BATCH, OP_DELETE, OP_PUT,
 };
 
-const MANIFEST_MAGIC: u32 = 0x4158_4C4D; // "AXLM"
-const MANIFEST_VERSION: u32 = 2;
+pub(crate) const LSM_MANIFEST_MAGIC: u32 = 0x4158_4C4D; // "AXLM"
+const MANIFEST_MAGIC: u32 = LSM_MANIFEST_MAGIC;
+const MANIFEST_VERSION_V2: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
 const MANIFEST_FIXED_SIZE: usize = 8 + 8 + 8 + 8 + 4; // magic/version/gen/ckpt/next_id/count
 const MANIFEST_CRC_SIZE: usize = 4;
 
@@ -28,12 +31,124 @@ const BLOCK_TARGET_BYTES: usize = 4096;
 const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
 const DEFAULT_AUTO_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
+
+/// Deterministic compaction policy for `LsmStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionStrategy {
+    /// Legacy full merge: once active SST count exceeds `max_tables`, merge all
+    /// active tables into one live-only table.
+    SizeTiered { max_tables: usize },
+    /// Keep up to `l0_max_tables` newest tables uncompacted as L0 and merge the
+    /// older base window once it exceeds `base_max_tables`, splitting output by
+    /// `target_sst_bytes` (0 = single output) into disjoint key-range tables.
+    Leveled {
+        l0_max_tables: usize,
+        base_max_tables: usize,
+        target_sst_bytes: usize,
+    },
+    /// Merge only the oldest `merge_tables` tables at a time when the active table
+    /// count exceeds `max_tables`, leaving newer tables untouched.
+    Incremental {
+        max_tables: usize,
+        merge_tables: usize,
+    },
+}
+
+/// WAL commit durability policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPolicy {
+    /// Legacy default: mutations only append to the WAL; `flush()` / `checkpoint()`
+    /// call `sync_all()`. A crash may lose un-synced writes (torn tail truncated).
+    OnFlush,
+    /// Sync after every mutation frame (`put`, `delete`, `apply_batch`).
+    Always,
+    /// Sync once every `frames` mutation frames (1 == Always); `flush()` always syncs.
+    EveryN { frames: u64 },
+}
+
+/// Deterministic configuration for `LsmStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LsmConfig {
+    pub compaction: CompactionStrategy,
+    /// Keep the previous manifest + its SSTs/WAL as `{prefix}.manifest.bak` for
+    /// repair fallback. Default false preserves legacy single-manifest cleanup.
+    pub manifest_backup: bool,
+    pub sync_policy: SyncPolicy,
+    /// Verify every SST block checksum when opening (default loads metadata only,
+    /// checking block CRCs lazily on read).
+    pub verify_blocks_on_open: bool,
+}
+
+impl Default for LsmConfig {
+    fn default() -> Self {
+        Self {
+            compaction: CompactionStrategy::SizeTiered {
+                max_tables: DEFAULT_COMPACTION_THRESHOLD,
+            },
+            manifest_backup: false,
+            sync_policy: SyncPolicy::OnFlush,
+            verify_blocks_on_open: false,
+        }
+    }
+}
+
+impl LsmConfig {
+    fn validate(&self) -> IoResult<()> {
+        match self.compaction {
+            CompactionStrategy::SizeTiered { max_tables } => {
+                if max_tables == 0 {
+                    return Err(IoError::InvalidInput(
+                        "compaction max_tables must be >= 1".to_string(),
+                    ));
+                }
+            }
+            CompactionStrategy::Leveled {
+                l0_max_tables,
+                base_max_tables,
+                ..
+            } => {
+                if l0_max_tables == 0 || base_max_tables == 0 {
+                    return Err(IoError::InvalidInput(
+                        "leveled l0_max_tables and base_max_tables must be >= 1".to_string(),
+                    ));
+                }
+            }
+            CompactionStrategy::Incremental {
+                max_tables,
+                merge_tables,
+            } => {
+                if max_tables == 0 || merge_tables == 0 {
+                    return Err(IoError::InvalidInput(
+                        "incremental max_tables and merge_tables must be >= 1".to_string(),
+                    ));
+                }
+            }
+        }
+        if let SyncPolicy::EveryN { frames } = self.sync_policy {
+            if frames == 0 {
+                return Err(IoError::InvalidInput(
+                    "sync policy EveryN frames must be >= 1".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn manifest_path(prefix: &str) -> String {
     format!("{prefix}.manifest")
 }
 
 fn manifest_tmp_path(prefix: &str) -> String {
     format!("{prefix}.manifest.tmp")
+}
+
+fn manifest_backup_path(prefix: &str) -> String {
+    format!("{prefix}.manifest.bak")
+}
+
+fn manifest_backup_tmp_path(prefix: &str) -> String {
+    format!("{prefix}.manifest.bak.tmp")
 }
 
 fn wal_segment_path(prefix: &str, generation: u64) -> String {
@@ -98,9 +213,9 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
             "invalid LSM manifest magic".to_string(),
         ));
     }
-    if version != MANIFEST_VERSION {
+    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_V2 {
         return Err(IoError::InvalidInput(format!(
-            "unsupported LSM manifest version {version}, expected {MANIFEST_VERSION}"
+            "unsupported LSM manifest version {version}, expected {MANIFEST_VERSION} or {MANIFEST_VERSION_V2}"
         )));
     }
     if wal_generation == 0 || next_sst_id == 0 {
@@ -119,6 +234,7 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
         ));
     }
     let mut active_ssts = Vec::with_capacity(count.min(1024));
+    let mut seen = std::collections::BTreeSet::new();
     let mut pos = MANIFEST_FIXED_SIZE;
     for _ in 0..count {
         let id = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
@@ -128,11 +244,18 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
                 "LSM manifest SST id must be in 1..next_sst_id".to_string(),
             ));
         }
-        if let Some(prev) = active_ssts.last() {
-            if *prev >= id {
-                return Err(IoError::InvalidInput(
-                    "LSM manifest active SST ids must be strictly increasing".to_string(),
-                ));
+        if !seen.insert(id) {
+            return Err(IoError::InvalidInput(
+                "LSM manifest contains duplicate SST ids".to_string(),
+            ));
+        }
+        if version == MANIFEST_VERSION_V2 {
+            if let Some(prev) = active_ssts.last() {
+                if *prev >= id {
+                    return Err(IoError::InvalidInput(
+                        "LSM manifest active SST ids must be strictly increasing".to_string(),
+                    ));
+                }
             }
         }
         active_ssts.push(id);
@@ -145,7 +268,7 @@ fn decode_manifest(buf: &[u8]) -> IoResult<Manifest> {
     })
 }
 
-fn read_manifest<E: Environment>(env: &mut E, path: &str) -> IoResult<Manifest> {
+fn read_manifest_bytes<E: Environment>(env: &mut E, path: &str) -> IoResult<Vec<u8>> {
     let file = env.open_file(path)?;
     let len = file.len()?;
     if len > 16 * 1024 * 1024 {
@@ -159,7 +282,11 @@ fn read_manifest<E: Environment>(env: &mut E, path: &str) -> IoResult<Manifest> 
     if len_usize > 0 {
         file.read_exact_at(0, &mut buf)?;
     }
-    decode_manifest(&buf)
+    Ok(buf)
+}
+
+fn read_manifest<E: Environment>(env: &mut E, path: &str) -> IoResult<Manifest> {
+    decode_manifest(&read_manifest_bytes(env, path)?)
 }
 
 fn write_and_sync_file<E: Environment>(env: &mut E, path: &str, bytes: &[u8]) -> IoResult<()> {
@@ -170,16 +297,36 @@ fn write_and_sync_file<E: Environment>(env: &mut E, path: &str, bytes: &[u8]) ->
     Ok(())
 }
 
+fn write_bytes_atomic<E: Environment>(
+    env: &mut E,
+    tmp_path: &str,
+    final_path: &str,
+    bytes: &[u8],
+) -> IoResult<()> {
+    write_and_sync_file(env, tmp_path, bytes)?;
+    env.rename_file(tmp_path, final_path)?;
+    Ok(())
+}
+
 fn write_manifest_atomic<E: Environment>(
     env: &mut E,
     prefix: &str,
     manifest: &Manifest,
+    manifest_backup: bool,
 ) -> IoResult<()> {
     let tmp = manifest_tmp_path(prefix);
     let final_path = manifest_path(prefix);
-    write_and_sync_file(env, &tmp, &encode_manifest(manifest))?;
-    env.rename_file(&tmp, &final_path)?;
-    Ok(())
+    let encoded = encode_manifest(manifest);
+    if manifest_backup && env.file_exists(&final_path) {
+        let previous = read_manifest_bytes(env, &final_path)?;
+        write_bytes_atomic(
+            env,
+            &manifest_backup_tmp_path(prefix),
+            &manifest_backup_path(prefix),
+            &previous,
+        )?;
+    }
+    write_bytes_atomic(env, &tmp, &final_path, &encoded)
 }
 
 fn hash64(bytes: &[u8], seed: u64) -> u64 {
@@ -540,6 +687,36 @@ impl<E: Environment> SstTable<E> {
         }
         Ok(out)
     }
+
+    /// Verifies every block checksum, block key range metadata, and entry count.
+    fn verify_all(&self) -> IoResult<u64> {
+        let mut total = 0u64;
+        for (idx, meta) in self.blocks.iter().enumerate() {
+            let entries = self.read_block(idx)?;
+            if entries.is_empty() {
+                return Err(IoError::InvalidInput(format!(
+                    "empty SST block {idx} in table {}",
+                    self.id
+                )));
+            }
+            if entries.first().map(|(k, _)| k) != Some(&meta.first_key)
+                || entries.last().map(|(k, _)| k) != Some(&meta.last_key)
+            {
+                return Err(IoError::InvalidInput(format!(
+                    "SST block key range mismatch in table {} (block {idx})",
+                    self.id
+                )));
+            }
+            total += entries.len() as u64;
+        }
+        if total != self.entry_count {
+            return Err(IoError::InvalidInput(format!(
+                "SST entry count mismatch in table {}: footer {} != blocks {}",
+                self.id, self.entry_count, total
+            )));
+        }
+        Ok(total)
+    }
 }
 
 struct SstWriter<F: StorageFile> {
@@ -641,6 +818,14 @@ impl<F: StorageFile> SstWriter<F> {
         Ok(())
     }
 
+    fn added_entry_count(&self) -> u64 {
+        self.entry_count
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.offset + self.block_buf.len() as u64
+    }
+
     fn finish(mut self) -> IoResult<u64> {
         self.flush_block()?;
         let bloom_offset = self.offset;
@@ -736,25 +921,42 @@ fn write_flush_sst<E: Environment>(
     Ok((table, written))
 }
 
-fn compact_sstables<E: Environment>(
+fn finish_sst_writer<E: Environment>(
     env: &mut E,
     prefix: &str,
     id: u64,
-    tables: &[&SstTable<E>],
-) -> IoResult<(Option<SstTable<E>>, u64)> {
+    writer: SstWriter<E::File>,
+) -> IoResult<(SstTable<E>, u64)> {
     let tmp = sst_tmp_path(prefix, id);
     let final_path = sst_path(prefix, id);
-    let file = env.open_file(&tmp)?;
-    let upper_entries: u64 = tables.iter().map(|t| t.entry_count).sum();
-    let mut writer = SstWriter::new(file, upper_entries)?;
+    let total_entries = writer.finish()?;
+    env.rename_file(&tmp, &final_path)?;
+    let table = SstTable::load(env, id, final_path)?;
+    Ok((table, total_entries))
+}
 
+/// Merges a contiguous range of SSTs (ordered oldest -> newest) into one or more
+/// live/tombstone-preserving output tables. `drop_tombstones` must only be true when
+/// the merged range starts at the oldest active table.
+fn merge_sstables<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    next_id: &mut u64,
+    tables: &[&SstTable<E>],
+    drop_tombstones: bool,
+    max_output_bytes: Option<u64>,
+) -> IoResult<(Vec<SstTable<E>>, u64)> {
+    let upper_entries: u64 = tables.iter().map(|t| t.entry_count).sum();
     let mut iters: Vec<SstIter<'_, E>> = tables.iter().copied().map(SstIter::new).collect();
     let mut current: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>> = Vec::with_capacity(iters.len());
     for iter in &mut iters {
         current.push(iter.next_entry()?);
     }
 
+    let mut outputs: Vec<SstTable<E>> = Vec::new();
+    let mut writer: Option<(u64, SstWriter<E::File>)> = None;
     let mut written = 0u64;
+
     loop {
         let min_key = current
             .iter()
@@ -781,22 +983,43 @@ fn compact_sstables<E: Environment>(
                 current[idx] = iters[idx].next_entry()?;
             }
         }
-        if let Some(value) = newest_value.flatten() {
-            writer.add_entry(&min_key, Some(&value))?;
-            written += 1;
+        let value = newest_value.flatten();
+        if value.is_none() && drop_tombstones {
+            continue;
         }
+        if let Some((_, active_writer)) = &writer {
+            if max_output_bytes.is_some_and(|max| {
+                max > 0
+                    && active_writer.added_entry_count() > 0
+                    && active_writer.estimated_bytes() >= max
+            }) {
+                let (id, finished) = writer.take().expect("active SST writer present");
+                let (table, count) = finish_sst_writer(env, prefix, id, finished)?;
+                assert_eq!(count, table.entry_count);
+                outputs.push(table);
+            }
+        }
+        if writer.is_none() {
+            let id = *next_id;
+            *next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
+            let tmp = sst_tmp_path(prefix, id);
+            let file = env.open_file(&tmp)?;
+            writer = Some((id, SstWriter::new(file, upper_entries)?));
+        }
+        let active_writer = &mut writer.as_mut().expect("SST writer initialized").1;
+        active_writer.add_entry(&min_key, value.as_deref())?;
+        written += 1;
     }
 
-    let total_entries = writer.finish()?;
-    assert!(total_entries <= upper_entries);
-    assert_eq!(total_entries, written);
-    if written == 0 {
-        let _ = env.remove_file(&tmp);
-        return Ok((None, 0));
+    if let Some((id, finished)) = writer.take() {
+        let (table, count) = finish_sst_writer(env, prefix, id, finished)?;
+        assert_eq!(count, table.entry_count);
+        outputs.push(table);
     }
-    env.rename_file(&tmp, &final_path)?;
-    let table = SstTable::load(env, id, final_path)?;
-    Ok((Some(table), written))
+    assert!(written <= upper_entries);
+    Ok((outputs, written))
 }
 
 pub struct LsmStore<E: Environment> {
@@ -804,7 +1027,8 @@ pub struct LsmStore<E: Environment> {
     checkpoint_lsn: u64,
     wal_generation: u64,
     next_sst_id: u64,
-    compaction_threshold: usize,
+    config: LsmConfig,
+    unsynced_frames: u64,
     auto_flush_threshold_bytes: Option<usize>,
     memtable_bytes: usize,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
@@ -899,7 +1123,7 @@ fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &
 
 impl<E: Environment> LsmStore<E> {
     pub fn open(env: &mut E, prefix: &str) -> IoResult<Self> {
-        Self::open_with_compaction_threshold(env, prefix, DEFAULT_COMPACTION_THRESHOLD)
+        Self::open_with_config(env, prefix, LsmConfig::default())
     }
 
     pub fn open_with_compaction_threshold(
@@ -911,6 +1135,17 @@ impl<E: Environment> LsmStore<E> {
             compaction_threshold >= 1,
             "LSM compaction threshold must be >= 1"
         );
+        let config = LsmConfig {
+            compaction: CompactionStrategy::SizeTiered {
+                max_tables: compaction_threshold,
+            },
+            ..LsmConfig::default()
+        };
+        Self::open_with_config(env, prefix, config)
+    }
+
+    pub fn open_with_config(env: &mut E, prefix: &str, config: LsmConfig) -> IoResult<Self> {
+        config.validate()?;
         let tmp_prefix = format!("{prefix}.");
         for path in env.list_files() {
             if path.starts_with(&tmp_prefix) && path.ends_with(".tmp") {
@@ -929,20 +1164,50 @@ impl<E: Environment> LsmStore<E> {
                 next_sst_id: 1,
             }
         };
+        let backup_manifest = if config.manifest_backup
+            && env.file_exists(&manifest_backup_path(prefix))
+        {
+            read_manifest(env, &manifest_backup_path(prefix)).ok()
+        } else {
+            None
+        };
 
         let mut tables = Vec::with_capacity(manifest.active_ssts.len());
         for id in &manifest.active_ssts {
-            tables.push(SstTable::load(env, *id, sst_path(prefix, *id))?);
+            let table = SstTable::load(env, *id, sst_path(prefix, *id))?;
+            if config.verify_blocks_on_open {
+                table.verify_all()?;
+            }
+            tables.push(table);
         }
 
-        let active_paths: std::collections::BTreeSet<String> = tables
-            .iter()
-            .map(|t| t.path.clone())
-            .collect();
+        let mut active_paths: std::collections::BTreeSet<String> =
+            tables.iter().map(|t| t.path.clone()).collect();
+        let mut protected_wal_gens = std::collections::BTreeSet::new();
+        protected_wal_gens.insert(manifest.wal_generation);
+        if let Some(backup) = &backup_manifest {
+            for id in &backup.active_ssts {
+                active_paths.insert(sst_path(prefix, *id));
+            }
+            protected_wal_gens.insert(backup.wal_generation);
+        }
         let sst_prefix = format!("{prefix}.sst.");
         for path in env.list_files() {
             if path.starts_with(&sst_prefix) && !active_paths.contains(&path) {
                 let _ = env.remove_file(&path);
+            }
+        }
+        if config.manifest_backup {
+            let wal_prefix = format!("{prefix}.wal.");
+            for path in env.list_files() {
+                if let Some(suffix) = path.strip_prefix(&wal_prefix) {
+                    let keep = suffix
+                        .parse::<u64>()
+                        .is_ok_and(|gen| protected_wal_gens.contains(&gen));
+                    if !keep {
+                        let _ = env.remove_file(&path);
+                    }
+                }
             }
         }
 
@@ -965,7 +1230,8 @@ impl<E: Environment> LsmStore<E> {
             checkpoint_lsn: manifest.checkpoint_lsn,
             wal_generation: manifest.wal_generation,
             next_sst_id: manifest.next_sst_id,
-            compaction_threshold,
+            config,
+            unsynced_frames: 0,
             auto_flush_threshold_bytes: None,
             memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k, v)).sum(),
             memtable,
@@ -980,6 +1246,25 @@ impl<E: Environment> LsmStore<E> {
 
     fn wal_mut(&mut self) -> &mut Wal<E> {
         self.wal.as_mut().expect("LsmStore WAL handle missing")
+    }
+
+    pub fn config(&self) -> LsmConfig {
+        self.config
+    }
+
+    fn append_wal_frame(&mut self, frame: &[u8]) -> IoResult<()> {
+        self.wal_mut().append(frame)?;
+        self.unsynced_frames = self.unsynced_frames.saturating_add(1);
+        let should_sync = match self.config.sync_policy {
+            SyncPolicy::OnFlush => false,
+            SyncPolicy::Always => true,
+            SyncPolicy::EveryN { frames } => self.unsynced_frames >= frames,
+        };
+        if should_sync {
+            self.wal_mut().sync()?;
+            self.unsynced_frames = 0;
+        }
+        Ok(())
     }
 
     pub fn checkpoint_lsn(&self) -> u64 {
@@ -1039,6 +1324,7 @@ impl<E: Environment> LsmStore<E> {
     /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {
         self.wal_mut().sync()?;
+        self.unsynced_frames = 0;
         let ckpt_lsn = self.wal_ref().last_lsn();
         if self.memtable.is_empty() && self.checkpoint_lsn == ckpt_lsn {
             return Ok(CheckpointStats {
@@ -1059,10 +1345,10 @@ impl<E: Environment> LsmStore<E> {
             .ok_or_else(|| IoError::InvalidInput("LSM wal_generation overflow".to_string()))?;
         assert_eq!(new_gen, self.wal_generation + 1);
 
+        let old_gen = self.wal_generation;
+        let old_table_paths: Vec<String> = self.tables.iter().map(|t| t.path.clone()).collect();
         let mut next_sst_id = self.next_sst_id;
         assert!(next_sst_id >= 1);
-        let mut active_ids: Vec<u64> = self.tables.iter().map(|table| table.id).collect();
-        let mut created_paths: Vec<String> = Vec::new();
         let mut entries_written = 0usize;
 
         let mut new_flushed_table: Option<SstTable<E>> = None;
@@ -1072,33 +1358,69 @@ impl<E: Environment> LsmStore<E> {
                 .checked_add(1)
                 .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
             let (table, written) = write_flush_sst(env, &self.prefix, id, &self.memtable)?;
-            created_paths.push(table.path.clone());
-            active_ids.push(id);
             new_flushed_table = Some(table);
             entries_written = written as usize;
         }
 
-        let should_compact = active_ids.len() > self.compaction_threshold;
-        let mut compacted_table: Option<Option<SstTable<E>>> = None;
-        if should_compact {
-            let id = next_sst_id;
-            next_sst_id = next_sst_id
-                .checked_add(1)
-                .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
-            let mut refs: Vec<&SstTable<E>> = self.tables.iter().collect();
-            if let Some(table) = &new_flushed_table {
-                refs.push(table);
+        let total_tables = self.tables.len() + usize::from(new_flushed_table.is_some());
+        let compaction_plan: Option<(usize, Option<u64>)> = match self.config.compaction {
+            CompactionStrategy::SizeTiered { max_tables } => {
+                (total_tables > max_tables).then_some((total_tables, None))
             }
-            let (table_opt, written) = compact_sstables(env, &self.prefix, id, &refs)?;
-            if let Some(table) = &table_opt {
-                created_paths.push(table.path.clone());
-                active_ids = vec![table.id];
-            } else {
-                active_ids = Vec::new();
-            }
+            CompactionStrategy::Incremental {
+                max_tables,
+                merge_tables,
+            } => (total_tables > max_tables)
+                .then(|| (merge_tables.min(total_tables), None)),
+            CompactionStrategy::Leveled {
+                l0_max_tables,
+                base_max_tables,
+                target_sst_bytes,
+            } => (total_tables > l0_max_tables + base_max_tables).then(|| {
+                (
+                    total_tables - l0_max_tables,
+                    (target_sst_bytes > 0).then_some(target_sst_bytes as u64),
+                )
+            }),
+        };
+
+        let mut compacted_outputs: Option<(usize, Vec<SstTable<E>>)> = None;
+        if let Some((merge_end, max_output_bytes)) = compaction_plan {
+            let (outputs, written) = {
+                let mut refs: Vec<&SstTable<E>> = self.tables.iter().collect();
+                if let Some(table) = &new_flushed_table {
+                    refs.push(table);
+                }
+                merge_sstables(
+                    env,
+                    &self.prefix,
+                    &mut next_sst_id,
+                    &refs[..merge_end],
+                    true,
+                    max_output_bytes,
+                )?
+            };
             entries_written = written as usize;
-            compacted_table = Some(table_opt);
+            compacted_outputs = Some((merge_end, outputs));
         }
+
+        let active_ids: Vec<u64> = if let Some((merge_end, outputs)) = &compacted_outputs {
+            let mut ids: Vec<u64> = outputs.iter().map(|table| table.id).collect();
+            let n = self.tables.len();
+            if *merge_end <= n {
+                ids.extend(self.tables[*merge_end..].iter().map(|table| table.id));
+                if let Some(table) = &new_flushed_table {
+                    ids.push(table.id);
+                }
+            }
+            ids
+        } else {
+            let mut ids: Vec<u64> = self.tables.iter().map(|table| table.id).collect();
+            if let Some(table) = &new_flushed_table {
+                ids.push(table.id);
+            }
+            ids
+        };
 
         let manifest = Manifest {
             wal_generation: new_gen,
@@ -1106,22 +1428,28 @@ impl<E: Environment> LsmStore<E> {
             active_ssts: active_ids,
             next_sst_id,
         };
-        write_manifest_atomic(env, &self.prefix, &manifest)?;
+        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
 
         let new_wal_path = wal_segment_path(&self.prefix, new_gen);
         let (new_wal, existing, _) = Wal::open_from(env, &new_wal_path, ckpt_lsn + 1)?;
         debug_assert!(existing.is_empty());
 
-        let old_gen = self.wal_generation;
-        let old_paths: Vec<String> = self.tables.iter().map(|t| t.path.clone()).collect();
-
         self.wal = Some(new_wal);
         self.wal_generation = new_gen;
         self.checkpoint_lsn = ckpt_lsn;
         self.next_sst_id = next_sst_id;
-        if let Some(table_opt) = compacted_table {
-            self.tables = table_opt.into_iter().collect();
-        } else if let Some(table) = new_flushed_table {
+        if let Some((merge_end, outputs)) = compacted_outputs {
+            let mut old_tables = std::mem::take(&mut self.tables);
+            let n = old_tables.len();
+            let mut final_tables = outputs;
+            if merge_end <= n {
+                final_tables.extend(old_tables.split_off(merge_end));
+                if let Some(table) = new_flushed_table.take() {
+                    final_tables.push(table);
+                }
+            }
+            self.tables = final_tables;
+        } else if let Some(table) = new_flushed_table.take() {
             self.tables.push(table);
         }
         self.memtable.clear();
@@ -1132,12 +1460,30 @@ impl<E: Environment> LsmStore<E> {
             .iter()
             .map(|table| table.path.clone())
             .collect();
-        for path in old_paths.into_iter().chain(created_paths) {
-            if !active_paths.contains(&path) {
+        let mut protected_paths = active_paths;
+        if self.config.manifest_backup {
+            protected_paths.extend(old_table_paths.into_iter());
+        }
+        let sst_prefix = format!("{}.sst.", self.prefix);
+        for path in env.list_files() {
+            if path.starts_with(&sst_prefix) && !protected_paths.contains(&path) {
                 let _ = env.remove_file(&path);
             }
         }
-        let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
+        if self.config.manifest_backup {
+            let wal_prefix = format!("{}.wal.", self.prefix);
+            for path in env.list_files() {
+                if path.starts_with(&wal_prefix) {
+                    let keep = path == wal_segment_path(&self.prefix, new_gen)
+                        || path == wal_segment_path(&self.prefix, old_gen);
+                    if !keep {
+                        let _ = env.remove_file(&path);
+                    }
+                }
+            }
+        } else {
+            let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
+        }
 
         Ok(CheckpointStats {
             checkpoint_lsn: ckpt_lsn,
@@ -1163,7 +1509,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
         let mut frame = Vec::with_capacity(9 + key.len() + value.len());
         encode_put_into(&mut frame, key, value)?;
-        self.wal_mut().append(&frame)?;
+        self.append_wal_frame(&frame)?;
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
@@ -1176,7 +1522,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     fn delete(&mut self, key: &[u8]) -> IoResult<()> {
         let mut frame = Vec::with_capacity(5 + key.len());
         encode_delete_into(&mut frame, key)?;
-        self.wal_mut().append(&frame)?;
+        self.append_wal_frame(&frame)?;
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
@@ -1191,7 +1537,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             return Ok(());
         }
         let frame = encode_batch(batch)?;
-        self.wal_mut().append(&frame)?;
+        self.append_wal_frame(&frame)?;
         for op in batch.ops() {
             match op {
                 BatchOp::Put { key, value } => {
@@ -1238,8 +1584,385 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        self.wal_mut().sync()
+        self.wal_mut().sync()?;
+        self.unsynced_frames = 0;
+        Ok(())
     }
+}
+
+fn verify_manifest_ssts<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    manifest: &Manifest,
+) -> Result<(), (u64, String)> {
+    for id in &manifest.active_ssts {
+        let path = sst_path(prefix, *id);
+        if !env.file_exists(&path) {
+            return Err((*id, "file missing".to_string()));
+        }
+        match SstTable::load(env, *id, path) {
+            Ok(table) => {
+                if let Err(err) = table.verify_all() {
+                    return Err((*id, err.to_string()));
+                }
+            }
+            Err(err) => return Err((*id, err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn sst_file_prefix(prefix: &str) -> String {
+    format!("{prefix}.sst.")
+}
+
+fn tmp_file_matches(prefix: &str, path: &str) -> bool {
+    path.starts_with(&format!("{prefix}.")) && path.ends_with(".tmp")
+}
+
+/// Non-mutating scrub/verify for an `LsmStore` prefix: manifest, active SST
+/// header/footer/metadata/block CRCs, active WAL frames, and orphan/tmp files.
+pub fn verify_lsm_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    ) -> IoResult<StorageVerifyReport> {
+    let mut report = StorageVerifyReport::default();
+    let mut issues: Vec<VerifyIssue> = Vec::new();
+    let m_path = manifest_path(prefix);
+    let mut allowed_sst_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let sst_files_present = env
+        .list_files()
+        .into_iter()
+        .any(|path| path.starts_with(&sst_file_prefix(prefix)));
+    let manifest = if env.file_exists(&m_path) {
+        match read_manifest(env, &m_path) {
+            Ok(manifest) => {
+                report.manifest_ok = true;
+                Some(manifest)
+            }
+            Err(err) => {
+                issues.push(VerifyIssue {
+                    file: m_path.clone(),
+                    kind: "manifest_corrupt".to_string(),
+                    detail: err.to_string(),
+                });
+                None
+            }
+        }
+    } else if sst_files_present {
+        issues.push(VerifyIssue {
+            file: m_path.clone(),
+            kind: "manifest_missing".to_string(),
+            detail: "SST files exist without a manifest".to_string(),
+        });
+        None
+    } else if env
+        .list_files()
+        .into_iter()
+        .any(|path| path.starts_with(&format!("{prefix}.wal.")))
+    {
+        report.manifest_ok = true;
+        Some(Manifest {
+            wal_generation: 1,
+            checkpoint_lsn: 0,
+            active_ssts: Vec::new(),
+            next_sst_id: 1,
+        })
+    } else {
+        report.manifest_ok = true;
+        None
+    };
+
+    if let Some(manifest) = manifest {
+        report.active_ssts = manifest.active_ssts.len();
+        for id in &manifest.active_ssts {
+            let path = sst_path(prefix, *id);
+            allowed_sst_paths.insert(path.clone());
+            if !env.file_exists(&path) {
+                issues.push(VerifyIssue {
+                    file: path,
+                    kind: "sst_missing".to_string(),
+                    detail: format!("active SST table {id} is missing"),
+                });
+                continue;
+            }
+            match SstTable::load(env, *id, path.clone()) {
+                Ok(table) => {
+                    report.checked_ssts += 1;
+                    if let Err(err) = table.verify_all() {
+                        issues.push(VerifyIssue {
+                            file: path,
+                            kind: "sst_corrupt".to_string(),
+                            detail: err.to_string(),
+                        });
+                    }
+                }
+                Err(err) => issues.push(VerifyIssue {
+                    file: path,
+                    kind: "sst_corrupt".to_string(),
+                    detail: err.to_string(),
+                }),
+            }
+        }
+        let start_lsn = manifest
+            .checkpoint_lsn
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("LSM checkpoint_lsn overflow".to_string()));
+        match start_lsn {
+            Ok(start_lsn) => {
+                let w_path = wal_segment_path(prefix, manifest.wal_generation);
+                match inspect_wal(env, &w_path, start_lsn) {
+                    Ok(inspection) => {
+                        report.checked_wal_records += inspection.records;
+                        if !inspection.file_exists {
+                            issues.push(VerifyIssue {
+                                file: w_path,
+                                kind: "wal_missing".to_string(),
+                                detail: "active WAL segment is missing".to_string(),
+                            });
+                        } else {
+                            if !inspection.header_valid {
+                                issues.push(VerifyIssue {
+                                    file: w_path.clone(),
+                                    kind: "wal_header".to_string(),
+                                    detail: "invalid WAL file header".to_string(),
+                                });
+                            }
+                            if inspection.corruption_detected {
+                                issues.push(VerifyIssue {
+                                    file: w_path.clone(),
+                                    kind: "wal_corrupt".to_string(),
+                                    detail: format!(
+                                        "WAL frame corruption detected after {} valid bytes",
+                                        inspection.valid_bytes
+                                    ),
+                                });
+                            }
+                            if inspection.torn_bytes > 0 {
+                                issues.push(VerifyIssue {
+                                    file: w_path,
+                                    kind: "wal_torn_tail".to_string(),
+                                    detail: format!(
+                                        "{} trailing bytes beyond the last valid WAL frame",
+                                        inspection.torn_bytes
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => issues.push(VerifyIssue {
+                        file: w_path,
+                        kind: "wal_corrupt".to_string(),
+                        detail: err.to_string(),
+                    }),
+                }
+            }
+            Err(err) => issues.push(VerifyIssue {
+                file: m_path.clone(),
+                kind: "manifest".to_string(),
+                detail: err.to_string(),
+            }),
+        }
+    }
+
+    let backup = if env.file_exists(&manifest_backup_path(prefix)) {
+        read_manifest(env, &manifest_backup_path(prefix)).ok()
+    } else {
+        None
+    };
+    if let Some(backup) = backup {
+        for id in &backup.active_ssts {
+            allowed_sst_paths.insert(sst_path(prefix, *id));
+        }
+    }
+    let sst_prefix = sst_file_prefix(prefix);
+    for path in env.list_files() {
+        if tmp_file_matches(prefix, &path) {
+            issues.push(VerifyIssue {
+                file: path,
+                kind: "tmp_file".to_string(),
+                detail: "stale temporary file".to_string(),
+            });
+        } else if path.starts_with(&sst_prefix) && !allowed_sst_paths.contains(&path) {
+            issues.push(VerifyIssue {
+                file: path,
+                kind: "orphan_sst".to_string(),
+                detail: "SST file not referenced by manifest or backup".to_string(),
+            });
+        }
+    }
+    report.issues = issues;
+    Ok(report)
+}
+
+/// Repairs an `LsmStore` prefix: removes `.tmp` files, falls back to the backup
+/// manifest if the primary manifest is corrupt, optionally drops corrupt SSTs
+/// (`salvage_corrupt_ssts`), truncates a torn/corrupt active WAL tail, and
+/// optionally removes orphaned files. Returns a clear error when corruption
+/// cannot be repaired safely.
+pub fn repair_lsm_store<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    options: RepairOptions,
+) -> IoResult<RepairReport> {
+    let mut report = RepairReport::default();
+    for path in env.list_files() {
+        if tmp_file_matches(prefix, &path) && env.remove_file(&path).is_ok() {
+            report.removed_tmp_files += 1;
+        }
+    }
+
+    let m_path = manifest_path(prefix);
+    let b_path = manifest_backup_path(prefix);
+    let primary: Option<Result<Manifest, String>> = if env.file_exists(&m_path) {
+        Some(read_manifest(env, &m_path).map_err(|err| err.to_string()))
+    } else {
+        None
+    };
+    let backup: Option<Result<Manifest, String>> = if env.file_exists(&b_path) {
+        Some(read_manifest(env, &b_path).map_err(|err| err.to_string()))
+    } else {
+        None
+    };
+
+    let primary_ok = matches!(
+        &primary,
+        Some(Ok(manifest)) if verify_manifest_ssts(env, prefix, manifest).is_ok()
+    );
+    let backup_ok = matches!(
+        &backup,
+        Some(Ok(manifest)) if verify_manifest_ssts(env, prefix, manifest).is_ok()
+    );
+
+    let manifest = if primary_ok {
+        match &primary {
+            Some(Ok(manifest)) => manifest.clone(),
+            _ => unreachable!("primary manifest checked above"),
+        }
+    } else if backup_ok {
+        match &backup {
+            Some(Ok(manifest)) => {
+                report.manifest_recovered_from_backup = true;
+                manifest.clone()
+            }
+            _ => unreachable!("backup manifest checked above"),
+        }
+    } else if let Some(Ok(manifest)) = &primary {
+        if !options.salvage_corrupt_ssts {
+            let (id, detail) = verify_manifest_ssts(env, prefix, manifest)
+                .expect_err("primary manifest SST verification failed");
+            return Err(IoError::InvalidInput(format!(
+                "LSM SST table {id} is corrupt ({detail}); enable salvage_corrupt_ssts to drop it"
+            )));
+        }
+        // Salvage: drop tables that fail full verification.
+        let mut kept = Vec::new();
+        for id in &manifest.active_ssts {
+            let path = sst_path(prefix, *id);
+            let ok = env.file_exists(&path)
+                && SstTable::load(env, *id, path)
+                    .and_then(|table| table.verify_all())
+                    .is_ok();
+            if ok {
+                kept.push(*id);
+            } else {
+                report.dropped_corrupt_ssts.push(*id);
+            }
+        }
+        let mut salvaged = manifest.clone();
+        salvaged.active_ssts = kept;
+        salvaged
+    } else {
+        let files = env.list_files();
+        let sst_files: Vec<String> = files
+            .iter()
+            .filter(|path| path.starts_with(&sst_file_prefix(prefix)))
+            .cloned()
+            .collect();
+        if primary.is_none() && sst_files.is_empty() {
+            let has_wal = files
+                .iter()
+                .any(|path| path.starts_with(&format!("{prefix}.wal.")));
+            if !has_wal {
+                return Ok(RepairReport {
+                    removed_tmp_files: report.removed_tmp_files,
+                    ..RepairReport::default()
+                });
+            }
+            Manifest {
+                wal_generation: 1,
+                checkpoint_lsn: 0,
+                active_ssts: Vec::new(),
+                next_sst_id: 1,
+            }
+        } else {
+            let primary_err = match &primary {
+                Some(Err(err)) => err.clone(),
+                Some(Ok(_)) => String::from("manifest SST verification failed"),
+                None => "primary manifest missing".to_string(),
+            };
+            if let Some(Err(err)) = &backup {
+                return Err(IoError::InvalidInput(format!(
+                    "LSM manifest unrecoverable: primary: {primary_err}; backup: {err}"
+                )));
+            }
+            if primary.is_none() {
+                return Err(IoError::InvalidInput(
+                    "LSM manifest missing with orphan SST files; cannot safely recover".to_string(),
+                ));
+            }
+            return Err(IoError::InvalidInput(format!(
+                "LSM manifest unrecoverable: {primary_err}"
+            )));
+        }
+    };
+
+    let start_lsn = manifest
+        .checkpoint_lsn
+        .checked_add(1)
+        .ok_or_else(|| IoError::InvalidInput("LSM checkpoint_lsn overflow".to_string()))?;
+    let w_path = wal_segment_path(prefix, manifest.wal_generation);
+    if env.file_exists(&w_path) {
+        let inspection = inspect_wal(env, &w_path, start_lsn)?;
+        report.wal_corruption_detected |= inspection.corruption_detected;
+        let (_wal, _records, stats) = Wal::open_from(env, &w_path, start_lsn)?;
+        report.truncated_wal_bytes = stats.truncated_bytes;
+        report.wal_corruption_detected |= stats.corruption_detected;
+    } else {
+        let (_wal, _records, _stats) = Wal::open_from(env, &w_path, start_lsn)?;
+    }
+
+    if report.manifest_recovered_from_backup || !report.dropped_corrupt_ssts.is_empty() {
+        let encoded = encode_manifest(&manifest);
+        write_bytes_atomic(env, &manifest_tmp_path(prefix), &m_path, &encoded)?;
+    }
+
+    if options.remove_orphans {
+        let mut protected: std::collections::BTreeSet<String> = manifest
+            .active_ssts
+            .iter()
+            .map(|id| sst_path(prefix, *id))
+            .collect();
+        if let Some(Ok(backup)) = backup {
+            for id in &backup.active_ssts {
+                protected.insert(sst_path(prefix, *id));
+            }
+        }
+        let sst_prefix = sst_file_prefix(prefix);
+        for path in env.list_files() {
+            if path.starts_with(&sst_prefix)
+                && !path.ends_with(".tmp")
+                && !protected.contains(&path)
+                && env.remove_file(&path).is_ok()
+            {
+                report.removed_orphan_files += 1;
+            }
+        }
+    }
+
+    report.remaining_issues = verify_lsm_store(env, prefix)?.issues;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1273,6 +1996,41 @@ mod tests {
             }
             let _ = decode_manifest(&mutated);
         }
+    }
+
+    #[test]
+    fn test_lsm_manifest_v2_and_v3_compatibility() {
+        let manifest = Manifest {
+            wal_generation: 5,
+            checkpoint_lsn: 120,
+            active_ssts: vec![7, 2, 9], // v3 allows compaction outputs out of id order
+            next_sst_id: 10,
+        };
+        let encoded = encode_manifest(&manifest);
+        assert_eq!(decode_manifest(&encoded).unwrap(), manifest);
+
+        let encode_v2 = |active: &[u64]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+            buf.extend_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&50u64.to_le_bytes());
+            buf.extend_from_slice(&10u64.to_le_bytes());
+            buf.extend_from_slice(&(active.len() as u32).to_le_bytes());
+            for id in active {
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+            let crc = crc32c(&buf);
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf
+        };
+        let v2 = encode_v2(&[1, 2, 3]);
+        let decoded = decode_manifest(&v2).unwrap();
+        assert_eq!(decoded.active_ssts, vec![1, 2, 3]);
+        assert_eq!(decoded.wal_generation, 4);
+        assert_eq!(decoded.checkpoint_lsn, 50);
+        assert_eq!(decoded.next_sst_id, 10);
+        assert!(decode_manifest(&encode_v2(&[2, 1, 3])).is_err());
     }
 
     #[test]
