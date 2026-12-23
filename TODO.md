@@ -123,6 +123,7 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] SQL `INSERT ... SELECT`/`WITH` sources, `ALTER TABLE ... ADD [COLUMN]` nullable schema evolution, and `TRUNCATE [TABLE]`
 - [x] SQL alias-based `ORDER BY` for projection/window/grouped outputs and deterministic hash-index join execution
 - [x] `DROP TABLE [IF EXISTS]` with row/index/stats/catalog cleanup, schema version bump, and recreate support
+- [x] SQL `CHECK` constraints (column/table-level, schema v2 encoding with v1 decode, insert/update enforcement, SQLSTATE 23514)
 - [ ] SQL/query integration for search (vector/text/hybrid functions or search index DDL) and full-text/vector query surface over PGWire/HTTP
 - [ ] Bitemporal history/time-travel queries and external-source/CDC support (XTDB/Cockroach/QuestDB roadmap)
 - [ ] Columnar/object-store lakehouse tier, Parquet partitions, and datafusion/optimizer/vectorized execution expansion (LanceDB/DuckDB/QuestDB/Cockroach roadmap)

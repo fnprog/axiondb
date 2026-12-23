@@ -8,7 +8,8 @@ use axion_hal::Environment;
 
 use crate::catalog::TableEngine;
 use crate::types::{
-    cmp_value, ColumnDef, ColumnType, RowFilter, SchemaError, TableSchema, Value,
+    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, RowFilter, SchemaError, TableSchema,
+    Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +422,7 @@ enum Stmt {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
         if_not_exists: bool,
     },
     CreateIndex {
@@ -713,8 +715,16 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
+            let mut checks = Vec::new();
             loop {
-                columns.push(self.parse_column_def()?);
+                if self.eat_ident("check") {
+                    checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                } else {
+                    columns.push(self.parse_column_def()?);
+                    while self.eat_ident("check") {
+                        checks.push(self.parse_check_clause(&name, checks.len() + 1)?);
+                    }
+                }
                 if self.eat(&Token::Comma) {
                     continue;
                 }
@@ -724,6 +734,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateTable {
                 name,
                 columns,
+                checks,
                 if_not_exists,
             });
         }
@@ -759,6 +770,31 @@ impl<'a> Parser<'a> {
         } else {
             Ok(false)
         }
+    }
+
+    fn parse_check_clause(
+        &mut self,
+        table: &str,
+        ordinal: usize,
+    ) -> Result<CheckDef, SchemaError> {
+        self.expect(&Token::LParen)?;
+        let column = self.expect_ident()?;
+        let op = match self.parse_cmp_op()? {
+            CmpOp::Eq => CheckOp::Eq,
+            CmpOp::Neq => CheckOp::Neq,
+            CmpOp::Lt => CheckOp::Lt,
+            CmpOp::Le => CheckOp::Le,
+            CmpOp::Gt => CheckOp::Gt,
+            CmpOp::Ge => CheckOp::Ge,
+        };
+        let value = self.parse_value()?;
+        self.expect(&Token::RParen)?;
+        Ok(CheckDef {
+            name: format!("{table}_check_{ordinal}"),
+            column,
+            op,
+            value,
+        })
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDef, SchemaError> {
@@ -2399,6 +2435,7 @@ impl<E: Environment> TableEngine<E> {
                 pk_idx: 0,
                 indexes: Vec::new(),
                 next_index_id: 1,
+                checks: Vec::new(),
             };
             Ok((schema, cte.rows.clone()))
         } else if let Some(query_sql) = self.get_view_sql(name)? {
@@ -2437,6 +2474,7 @@ impl<E: Environment> TableEngine<E> {
                     pk_idx: 0,
                     indexes: Vec::new(),
                     next_index_id: 1,
+                    checks: Vec::new(),
                 };
                 Ok((schema, rows))
             })();
@@ -3504,9 +3542,10 @@ impl<E: Environment> TableEngine<E> {
             Stmt::CreateTable {
                 name,
                 columns,
+                checks,
                 if_not_exists,
             } => {
-                self.create_table(&name, columns, if_not_exists)?;
+                self.create_table_with_checks(&name, columns, checks, if_not_exists)?;
                 Ok(QueryResult::Command {
                     tag: "CREATE TABLE".to_string(),
                 })

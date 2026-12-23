@@ -201,6 +201,62 @@ pub struct IndexDef {
     pub unique: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CheckOp {
+    fn tag(self) -> u8 {
+        match self {
+            CheckOp::Eq => 1,
+            CheckOp::Neq => 2,
+            CheckOp::Lt => 3,
+            CheckOp::Le => 4,
+            CheckOp::Gt => 5,
+            CheckOp::Ge => 6,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, SchemaError> {
+        match tag {
+            1 => Ok(CheckOp::Eq),
+            2 => Ok(CheckOp::Neq),
+            3 => Ok(CheckOp::Lt),
+            4 => Ok(CheckOp::Le),
+            5 => Ok(CheckOp::Gt),
+            6 => Ok(CheckOp::Ge),
+            other => Err(SchemaError::CorruptCatalog(format!(
+                "unknown CHECK operator tag {other}"
+            ))),
+        }
+    }
+
+    pub fn matches(self, ord: Ordering) -> bool {
+        match self {
+            CheckOp::Eq => ord == Ordering::Equal,
+            CheckOp::Neq => ord != Ordering::Equal,
+            CheckOp::Lt => ord == Ordering::Less,
+            CheckOp::Le => ord != Ordering::Greater,
+            CheckOp::Gt => ord == Ordering::Greater,
+            CheckOp::Ge => ord != Ordering::Less,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDef {
+    pub name: String,
+    pub column: String,
+    pub op: CheckOp,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     pub id: u32,
@@ -209,10 +265,12 @@ pub struct TableSchema {
     pub pk_idx: usize,
     pub indexes: Vec<IndexDef>,
     pub next_index_id: u16,
+    pub checks: Vec<CheckDef>,
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
+const SCHEMA_VERSION_V1: u8 = 1;
 
 impl TableSchema {
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -249,6 +307,16 @@ impl TableSchema {
             buf.push(u8::from(idx.unique));
         }
 
+        buf.extend_from_slice(&(self.checks.len() as u32).to_le_bytes());
+        for check in &self.checks {
+            write_str(&mut buf, &check.name);
+            write_str(&mut buf, &check.column);
+            buf.push(check.op.tag());
+            let encoded = crate::codec::encode_row(std::slice::from_ref(&check.value));
+            buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&encoded);
+        }
+
         buf
     }
 
@@ -256,7 +324,7 @@ impl TableSchema {
         let mut r = BytesReader { bytes, pos: 0 };
         let magic = r.read_u32()?;
         let version = r.read_u8()?;
-        if magic != SCHEMA_MAGIC || version != SCHEMA_VERSION {
+        if magic != SCHEMA_MAGIC || (version != SCHEMA_VERSION && version != SCHEMA_VERSION_V1) {
             return Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             ));
@@ -298,6 +366,35 @@ impl TableSchema {
             });
         }
 
+        let mut checks = Vec::new();
+        if version >= SCHEMA_VERSION {
+            let check_count = r.read_u32()? as usize;
+            for _ in 0..check_count.min(256) {
+                let check_name = r.read_str()?;
+                let column = r.read_str()?;
+                let op = CheckOp::from_tag(r.read_u8()?)?;
+                let value_len = r.read_u32()? as usize;
+                let raw_value = r.take(value_len)?;
+                let mut values = crate::codec::decode_row(raw_value)?;
+                if values.len() != 1 {
+                    return Err(SchemaError::CorruptCatalog(
+                        "CHECK value must contain exactly one value".to_string(),
+                    ));
+                }
+                checks.push(CheckDef {
+                    name: check_name,
+                    column,
+                    op,
+                    value: values.pop().unwrap(),
+                });
+            }
+            if check_count > 256 {
+                return Err(SchemaError::CorruptCatalog(
+                    "too many CHECK constraints in schema".to_string(),
+                ));
+            }
+        }
+
         if r.pos != bytes.len() {
             return Err(SchemaError::CorruptCatalog(
                 "trailing bytes in TableSchema".to_string(),
@@ -311,6 +408,7 @@ impl TableSchema {
             pk_idx,
             indexes,
             next_index_id,
+            checks,
         })
     }
 }
@@ -376,6 +474,7 @@ pub enum SchemaError {
     NotNullViolation { column: String },
     PrimaryKeyViolation { table: String },
     UniqueViolation { table: String, index: String },
+    CheckViolation { table: String, constraint: String },
     PermissionDenied(String),
     ParseError(String),
     CorruptCatalog(String),
@@ -396,6 +495,7 @@ impl SchemaError {
             SchemaError::PrimaryKeyViolation { .. } | SchemaError::UniqueViolation { .. } => {
                 "23505"
             }
+            SchemaError::CheckViolation { .. } => "23514",
             SchemaError::PermissionDenied(_) => "42501",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
@@ -428,6 +528,12 @@ impl fmt::Display for SchemaError {
                 write!(
                     f,
                     "duplicate key value violates unique constraint \"{index}\" on \"{table}\""
+                )
+            }
+            SchemaError::CheckViolation { table, constraint } => {
+                write!(
+                    f,
+                    "new row for relation \"{table}\" violates check constraint \"{constraint}\""
                 )
             }
             SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),

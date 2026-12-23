@@ -11,7 +11,9 @@ use crate::codec::{
     encoded_value_len, non_unique_index_key, non_unique_index_prefix_bounds, prefix_end, row_key,
     row_scan_bounds, table_stats_key, unique_index_key,
 };
-use crate::types::{ColumnDef, IndexDef, RowFilter, SchemaError, TableSchema, Value};
+use crate::types::{
+    cmp_value, CheckDef, ColumnDef, IndexDef, RowFilter, SchemaError, TableSchema, Value,
+};
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
 const CATALOG_FORMAT_VERSION: u32 = 1;
@@ -354,7 +356,17 @@ impl<E: Environment> TableEngine<E> {
     pub fn create_table(
         &mut self,
         name: &str,
+        columns: Vec<ColumnDef>,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        self.create_table_with_checks(name, columns, Vec::new(), if_not_exists)
+    }
+
+    pub fn create_table_with_checks(
+        &mut self,
+        name: &str,
         mut columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
         if_not_exists: bool,
     ) -> Result<TableSchema, SchemaError> {
         if self.store.get(&catalog_table_key(name))?.is_some() {
@@ -389,6 +401,30 @@ impl<E: Environment> TableEngine<E> {
         }
 
         let pk_idx = pk_idx.ok_or_else(|| SchemaError::MissingPrimaryKey(name.to_string()))?;
+        let mut seen_check_names = BTreeSet::new();
+        let mut normalized_checks = Vec::with_capacity(checks.len());
+        for check in checks {
+            if !seen_check_names.insert(check.name.clone()) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate CHECK constraint name \"{}\"",
+                    check.name
+                )));
+            }
+            let Some(col_idx) = columns.iter().position(|c| c.name == check.column) else {
+                return Err(SchemaError::ColumnNotFound(check.column));
+            };
+            let coerced = check.value.coerce_for_column(columns[col_idx].col_type)?;
+            if coerced.is_null() {
+                return Err(SchemaError::ParseError(format!(
+                    "CHECK constraint \"{}\" comparison value must not be NULL",
+                    check.name
+                )));
+            }
+            normalized_checks.push(CheckDef {
+                value: coerced,
+                ..check
+            });
+        }
         let table_id = self.next_table_id()?;
 
         let mut indexes = Vec::new();
@@ -412,6 +448,7 @@ impl<E: Environment> TableEngine<E> {
             pk_idx,
             indexes,
             next_index_id,
+            checks: normalized_checks,
         };
 
         let meta = self.next_catalog_info(schema.clone())?;
@@ -672,6 +709,25 @@ impl<E: Environment> TableEngine<E> {
                 });
             }
             coerced.push(v);
+        }
+        for check in &schema.checks {
+            let idx = schema.column_index(&check.column).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "CHECK constraint \"{}\" references missing column \"{}\"",
+                    check.name, check.column
+                ))
+            })?;
+            let cell = &coerced[idx];
+            if cell.is_null() {
+                continue;
+            }
+            let rhs = check.value.coerce_for_column(schema.columns[idx].col_type)?;
+            if !check.op.matches(cmp_value(cell, &rhs)) {
+                return Err(SchemaError::CheckViolation {
+                    table: schema.name.clone(),
+                    constraint: check.name.clone(),
+                });
+            }
         }
         Ok(coerced)
     }
