@@ -25,13 +25,31 @@ dependency in `axion-crypto`.
   - Configuration: `.with_issuer(expected)` (required discovery `issuer` match),
     `.with_cache_ttl_secs(secs)`, `.with_min_refresh_interval_secs(secs)` (default 5),
     `.with_timeout(Duration)`, `.with_tls_config(Arc<ClientConfig>)`,
-    `.with_tls_ca_pem(pem)` (trusts PEM CA roots via `load_client_tls_config`), and
+    `.with_tls_ca_pem(pem)`, `.with_tls_ca_file(path)` (trusts PEM CA roots via
+    `load_client_tls_config`), `.with_tls_ca_pem_and_client_identity(ca, cert, key)` (mTLS
+    client certificate/key), `.with_system_roots()` and
+    `.with_system_roots_and_client_identity(cert, key)` (load `SSL_CERT_FILE` when set,
+    otherwise `/etc/ssl/certs/ca-certificates.crt` via std + `rustls-pemfile`; explicit
+    `with_tls_config`/`with_tls_ca_*` always wins), `.with_http_proxy(url)` /
+    `.with_https_proxy(url)` (explicit proxy override), `.with_max_redirects(n)` (default
+    5), `.with_background_refresh(interval)` (default disabled), and
     `.with_transport(Arc<dyn OidcHttpTransport>)` for deterministic/injected transports.
+    Standalone TLS loaders: `load_client_tls_config`, `load_client_tls_config_with_identity`,
+    `load_system_client_tls_config`, `load_system_client_tls_config_with_identity`.
   - Default `StdOidcHttpTransport` is a blocking std HTTP/1.1 client (`std::net::TcpStream`
     for `http://`, `rustls` for `https://`; no async runtime). HTTPS **requires** an
-    explicit `ClientConfig`/CA config (no implicit webpki root store); HTTP redirects,
-    proxies, and client certificates are not handled. HTTP GET adds `If-None-Match` when an
-    ETag is cached.
+    explicit `ClientConfig`, CA PEM/file, client identity, or system-roots config (no
+    implicit webpki root store); without one HTTPS fails closed before connecting.
+    - Redirects: follows 301/302/303/307/308 up to `max_redirects` (default 5; exceeding
+      fails closed), resolves absolute/relative `Location`, rejects HTTPS->HTTP downgrades,
+      strips `Authorization`/`Cookie`/`Proxy-Authorization` whenever scheme/host/port
+      authority changes, and preserves `If-None-Match`/`If-Modified-Since` only when the
+      target URL is identical.
+    - Proxies: `HTTP_PROXY`/`http_proxy` and `HTTPS_PROXY`/`https_proxy` env vars (or
+      explicit config, which overrides env; lowercase aliases and `NO_PROXY`/`no_proxy`
+      suffix/`host:port`/`*` bypass for env proxies) are supported as plain HTTP proxies:
+      `http://` targets use absolute-form GET, `https://` targets use `CONNECT` then TLS.
+      Proxy URLs must be `http://` (no HTTPS proxies or proxy authentication); no HTTP/2.
   - Deterministic cache/refresh (`JwtConfig::validate(token, now)` accepts caller Unix
     seconds; no wall clock inside the cache):
     - discovery/JWKS responses are cached until `expires_at = now + ttl`, where `ttl` is
@@ -47,7 +65,16 @@ dependency in `axion-crypto`.
       the new set); malformed JSON/JWKS, unsupported key types/curves, empty key sets,
       non-200/304 statuses, timeouts, and network/TLS errors return `JwtError::Oidc(...)`
       and **fail closed** (no stale keys are accepted past expiry, and an invalid JWKS never
-      replaces the previous key set).
+      replaces the previous key set);
+    - optional background refresh (`with_background_refresh(interval)`) spawns one
+      `axion-oidc-refresh` thread that wakes on the interval using edge wall-clock time,
+      performs conditional discovery/JWKS refreshes with the cache/HTTP lock not held across
+      network I/O (so validation of fresh cached keys is not blocked), rotates keys into the
+      cache, ignores failed refresh attempts (cache expiry still fails closed at validate),
+      and is cancelled/joined when the last `OidcRuntime`/`JwtConfig` clone is dropped.
+      `OidcRuntime::refresh_now(now_unix_secs)` exposes deterministic manual refresh for
+      tests/injected transports; worker shutdown joins any in-flight request (bounded by
+      transport timeout).
   - Claim validation (`JwtConfig::validate(token, now_unix_secs)`):
     - configurable `iss` exact match and `aud` string-or-array membership (configure
       `JwtConfig::with_issuer` for token `iss`; configure `OidcConfig::with_issuer` to
@@ -99,9 +126,26 @@ dependency in `axion-crypto`.
       `group_search_base` is non-empty, `.with_group_search(base, filter, attribute)`
       (filter templates `{dn}`/`{user}`/`{base_dn}` filter-escaped; serviced by the
       search account if configured, otherwise the user's bound session; `group_attribute`
-      default `cn`, or `dn` to use the group entry DN). Only simple equality
-      `(attr=value)` and present `(attr=*)` filters are supported; compound/complex
-      filters fail closed with a clear malformed error.
+      default `cn`, or `dn` to use the group entry DN).
+    - Filters (`encode_filter`/`escape_filter_value` public helpers): AND `(&...)`,
+      OR `(|...)`, NOT `(!...)`, equality `(attr=value)`, present `(attr=*)`,
+      substring `(attr=a*b)` (initial/any/final), `>=`, `<=`, and approximate `~=` are
+      encoded to BER; values support `\xx` escapes (injection-safe). Malformed filters,
+      unescaped `(`, too few/many compound children, nesting depth > 32, input > 16 KiB,
+      or encoded size > 64 KiB fail closed with `AuthError::Malformed`.
+    - RFC 2696 paged results (`1.2.840.113556.1.4.319`): `.with_page_size(n)` enables
+      paging (default 0/disabled) with the paged-results control on search; cookies are
+      followed across pages until empty, bounded by `.with_max_search_entries(n)` (default
+      1024 total entries) and `.with_max_search_pages(n)` (default 64; repeated cookies
+      also fail closed). Servers omitting the response control end paging.
+    - Referrals (`SearchResultReference`): default `follow_referrals=false` parses but never
+      follows/connects (entries from the primary server are still used). When
+      `.with_follow_referrals(true)` is set, `ldap://`/`ldaps://` referral URLs are parsed
+      (percent-decoded base/attributes/scope/filter), limited to 8 per search response, and
+      followed with a fresh connection that always binds anonymously (credentials are
+      stripped across all referral hops); TLS->plain downgrade is refused when the primary
+      mode is StartTLS/LDAPS, `ldaps://` requires `tls_client_config`, non-LDAP schemes are
+      denied, and nested referrals are not followed recursively.
     - group→role/tenant mapping uses `.with_group_role(group, role)` (highest mapped role
       wins, unknown groups ignored, `default_role` fallback), `.with_group_tenant(group,
       tenant)` (lexicographically first matching tenant), plus optional
@@ -173,18 +217,22 @@ dependency in `axion-crypto`.
 - JWT: HS256/RS256/ES256 (P-256 only; no ES384/ES512, EdDSA, PS256), no JWE/encrypted
   tokens, no `jti` replay cache. RS256 keys must be PKCS#1 DER or JWK `n`/`e`; ES256 JWKs
   must be `crv: "P-256"`; x5c/PEM JWKS entries are ignored/rejected.
-- OIDC: refreshes are synchronous on the validation path (no background refresh thread),
-  cache is in-process per `JwtConfig`/`OidcRuntime` (not distributed), and `validate`
-  blocks on HTTP/TLS up to the transport timeout while the cache lock is held. HTTPS
-  requires an explicit trusted `ClientConfig` (no bundled root CA store); HTTP redirects,
-  proxy configuration, HTTP/2, and HTTPS client certificates are not implemented. HTTP
-  discovery/JWKS documents are cached separately; discovery expiry alone does not force a
-  JWKS refresh while the cached JWKS is still fresh.
-- LDAP: no SASL, referrals (SearchResultReference is ignored/not followed), password
-  change, or complex/compound search filters; group search is a single-level equality/
-  present subset, no nested groups or paging controls. StartTLS/LDAPS require an explicit
-  rustls `ClientConfig` (no implicit system CA store); TLS client certificates are not
-  built-in (only via a custom `ClientConfig`/verifier hook).
+- OIDC: cache is in-process per `JwtConfig`/`OidcRuntime` (not distributed); synchronous
+  cold/expired refreshes on the validation path block up to the transport timeout (fresh
+  cached keys are not blocked by background HTTP I/O), and a background refresh failure is
+  retried on the next interval (stale keys are never served past expiry). Background
+  refresh uses wall-clock time while `validate(token, now)` uses caller time. Proxy support
+  is plain HTTP only (`CONNECT` for HTTPS), with no HTTPS proxy endpoints, proxy auth, or
+  HTTP/2. System roots read `SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt` (other
+  OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
+  documents are cached separately; discovery expiry alone does not force a JWKS refresh
+  while the cached JWKS is still fresh.
+- LDAP: no SASL (EXTERNAL/PLAIN etc.), password change, or recursive referral chasing;
+  referrals require opting in and always use anonymous binds on the referral connection.
+  Paged search does not reuse the paging cookie across reconnect; search scope is fixed to
+  wholeSubtree for primary searches (referral URLs may specify base/one/sub). StartTLS/LDAPS
+  require an explicit rustls `ClientConfig` (no implicit system CA store; client certs only
+  via `load_client_tls_config_with_identity`/custom config); no nested groups.
 - KMS: envelope keys are XChaCha20-Poly1305 (not FIPS approved); no HSM/KMS network client;
   file/env providers reload only on explicit `reload()`. Backup repository rewrap is a manual
   resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.

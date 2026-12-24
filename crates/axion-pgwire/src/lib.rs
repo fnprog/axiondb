@@ -28,9 +28,10 @@ use axion_schema::TableEngine;
 
 pub use auth::{
     check_session_sql_permission, check_sql_permission, extract_index_refs, extract_table_refs,
-    load_client_tls_config, load_tls_config, ApiKeyError, ApiKeyMetadata, ApiKeySpec, ApiKeyStore,
-    ClaimRowPolicy, CreatedApiKey, PgAuthConfig, PgRole, PgServerConfig, PgSession, SCRAM_SHA_256,
-    SQLSTATE_QUOTA_EXCEEDED,
+    load_client_tls_config, load_client_tls_config_with_identity, load_system_client_tls_config,
+    load_system_client_tls_config_with_identity, load_tls_config, ApiKeyError, ApiKeyMetadata,
+    ApiKeySpec, ApiKeyStore, ClaimRowPolicy, CreatedApiKey, PgAuthConfig, PgRole, PgServerConfig,
+    PgSession, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
 };
 pub use axion_metrics::{
     timeout_exceeded, CancellationToken, MetricKind, MetricSample, Metrics as StructuredMetrics,

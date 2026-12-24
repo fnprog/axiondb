@@ -18,8 +18,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::jwt::{parse_jwks, JwkKeys, JwtError};
 
@@ -40,10 +41,23 @@ pub trait OidcHttpTransport: Send + Sync {
 }
 
 /// Blocking std HTTP(S) transport. HTTPS requires `tls_config` (trusted CA roots).
+///
+/// Supports bounded HTTP redirects (301/302/303/307/308), rejects HTTPS->HTTP
+/// downgrades, strips `Authorization`/`Cookie`/`Proxy-Authorization` across
+/// authority changes and conditional headers when the URL changes, and supports
+/// plain HTTP proxies for `http://` (absolute-form) and `https://` (CONNECT).
 #[derive(Clone, Debug)]
 pub struct StdOidcHttpTransport {
     pub timeout: Duration,
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Explicit proxy URL override; `None` uses `HTTP_PROXY`/`http_proxy` from the env.
+    pub http_proxy: Option<String>,
+    /// Explicit proxy URL override; `None` uses `HTTPS_PROXY`/`https_proxy` from the env.
+    pub https_proxy: Option<String>,
+    /// Maximum redirect hops followed (default 5).
+    pub max_redirects: usize,
+    /// When true (default), read proxy settings from the environment for unset fields.
+    pub use_env_proxy: bool,
 }
 
 impl StdOidcHttpTransport {
@@ -51,27 +65,256 @@ impl StdOidcHttpTransport {
         Self {
             timeout,
             tls_config,
+            http_proxy: None,
+            https_proxy: None,
+            max_redirects: 5,
+            use_env_proxy: true,
         }
     }
+
+    /// Sets explicit proxy URLs (empty string disables that proxy).
+    pub fn with_proxy(mut self, http_proxy: Option<String>, https_proxy: Option<String>) -> Self {
+        self.http_proxy = http_proxy;
+        self.https_proxy = https_proxy;
+        self
+    }
+
+    pub fn with_max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    pub fn with_env_proxy(mut self, enabled: bool) -> Self {
+        self.use_env_proxy = enabled;
+        self
+    }
+
+    fn proxy_for(&self, https: bool, host: &str, port: u16) -> Option<String> {
+        let explicit = if https {
+            &self.https_proxy
+        } else {
+            &self.http_proxy
+        };
+        if let Some(value) = explicit {
+            return normalize_proxy(value);
+        }
+        if !self.use_env_proxy || no_proxy_matches(host, port) {
+            return None;
+        }
+        let raw = if https {
+            std::env::var_os("HTTPS_PROXY")
+                .or_else(|| std::env::var_os("https_proxy"))
+        } else {
+            std::env::var_os("HTTP_PROXY")
+                .or_else(|| std::env::var_os("http_proxy"))
+        }?;
+        normalize_proxy(&raw.to_string_lossy())
+    }
+}
+
+fn normalize_proxy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn no_proxy_matches(host: &str, port: u16) -> bool {
+    let Some(raw) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy")) else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    for entry in raw.to_string_lossy().split(',') {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, tail)) => (
+                    h.to_string(),
+                    tail.strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok()),
+                ),
+                None => (entry.clone(), None),
+            }
+        } else if entry.matches(':').count() == 1 {
+            let (h, p) = entry.split_once(':').unwrap();
+            match p.parse::<u16>() {
+                Ok(port) => (h.to_string(), Some(port)),
+                Err(_) => (entry.clone(), None),
+            }
+        } else {
+            (entry.clone(), None)
+        };
+        if let Some(expected_port) = entry_port {
+            if expected_port != port {
+                continue;
+            }
+        }
+        let entry_host = entry_host.trim_start_matches('.');
+        if host_lower == entry_host || host_lower.ends_with(&format!(".{entry_host}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_request_headers(headers: &[(String, String)]) -> Result<(), String> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || value.contains(['\r', '\n'])
+            || name.contains(['\r', '\n', ':'])
+            || name.chars().any(|c| !c.is_ascii_graphic())
+        {
+            return Err("invalid HTTP request header".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn header_is(name: &str, expected: &str) -> bool {
+    name.eq_ignore_ascii_case(expected)
+}
+
+fn filter_redirect_headers(
+    headers: &[(String, String)],
+    same_url: bool,
+    same_authority: bool,
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            let credential = header_is(name, "authorization")
+                || header_is(name, "cookie")
+                || header_is(name, "proxy-authorization");
+            let conditional =
+                header_is(name, "if-none-match") || header_is(name, "if-modified-since");
+            (same_authority || !credential) && (same_url || !conditional)
+        })
+        .cloned()
+        .collect()
 }
 
 impl OidcHttpTransport for StdOidcHttpTransport {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, String> {
-        let parsed = parse_http_url(url)?;
-        for (name, value) in headers {
-            if name.is_empty()
-                || value.contains(['\r', '\n'])
-                || name.contains(['\r', '\n', ':'])
-                || name.chars().any(|c| !c.is_ascii_graphic())
-            {
-                return Err("invalid HTTP request header".to_string());
+        validate_request_headers(headers)?;
+        let mut current_url = url.to_string();
+        let mut current_headers = headers.to_vec();
+        let mut hops = 0usize;
+        loop {
+            let parsed = parse_http_url(&current_url)?;
+            let response = self.request_once(&current_url, &parsed, &current_headers)?;
+            if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
             }
+            let location = response
+                .headers
+                .get("location")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "HTTP {} redirect from {current_url} missing Location header",
+                        response.status
+                    )
+                })?;
+            let next_url = resolve_redirect_url(&parsed, location)?;
+            let next_parsed = parse_http_url(&next_url)?;
+            if parsed.https && !next_parsed.https {
+                return Err(format!(
+                    "refusing HTTPS to HTTP redirect downgrade from {current_url} to {next_url}"
+                ));
+            }
+            hops += 1;
+            if hops > self.max_redirects {
+                return Err(format!(
+                    "too many HTTP redirects (max {}) fetching {url}",
+                    self.max_redirects
+                ));
+            }
+            let same_url = next_url == current_url;
+            let same_authority = parsed.https == next_parsed.https
+                && parsed.port == next_parsed.port
+                && parsed.host.eq_ignore_ascii_case(&next_parsed.host);
+            current_headers = filter_redirect_headers(&current_headers, same_url, same_authority);
+            current_url = next_url;
         }
+    }
+}
+
+impl StdOidcHttpTransport {
+    fn request_once(
+        &self,
+        url: &str,
+        parsed: &ParsedUrl,
+        headers: &[(String, String)],
+    ) -> Result<HttpResponse, String> {
+        if parsed.https && self.tls_config.is_none() {
+            return Err(
+                "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string(),
+            );
+        }
+        let proxy = self.proxy_for(parsed.https, &parsed.host, parsed.port);
+        let (tcp, target_request_path, through_proxy) = if let Some(proxy_url) = proxy {
+            let proxy = parse_http_url(&proxy_url)
+                .map_err(|e| format!("invalid proxy URL {proxy_url:?}: {e}"))?;
+            if proxy.https {
+                return Err(
+                    "HTTPS proxy URLs are not supported (plain HTTP proxy with CONNECT only)"
+                        .to_string(),
+                );
+            }
+            let tcp = connect_tcp(&proxy.host, proxy.port, self.timeout)
+                .map_err(|e| format!("connect proxy {}:{}: {e}", proxy.host, proxy.port))?;
+            if parsed.https {
+                let authority = parsed.connect_authority();
+                let connect = format!(
+                    "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+                );
+                let mut stream = tcp;
+                stream
+                    .write_all(connect.as_bytes())
+                    .map_err(|e| format!("proxy CONNECT write: {e}"))?;
+                stream
+                    .flush()
+                    .map_err(|e| format!("proxy CONNECT flush: {e}"))?;
+                let (status, _) = read_response_head(&mut stream)
+                    .map_err(|e| format!("proxy CONNECT response: {e}"))?;
+                if !(200..=299).contains(&status) {
+                    return Err(format!("proxy CONNECT to {authority} failed with HTTP {status}"));
+                }
+                (stream, parsed.path.clone(), false)
+            } else {
+                let absolute = url.to_string();
+                (tcp, absolute, true)
+            }
+        } else {
+            let tcp = connect_tcp(&parsed.host, parsed.port, self.timeout)
+                .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?;
+            (tcp, parsed.path.clone(), false)
+        };
+        let tcp = tcp;
+        let _ = tcp.set_read_timeout(Some(self.timeout));
+        let _ = tcp.set_write_timeout(Some(self.timeout));
+
         let mut request = String::new();
         request.push_str(&format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: axion-pgwire-oidc/1\r\nConnection: close\r\n",
-            parsed.path, parsed.host_header
+            "GET {target_request_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: axion-pgwire-oidc/1\r\nConnection: close\r\n",
+            parsed.host_header
         ));
+        if through_proxy {
+            request.push_str("Proxy-Connection: close\r\n");
+        }
         for (name, value) in headers {
             request.push_str(name);
             request.push_str(": ");
@@ -80,43 +323,10 @@ impl OidcHttpTransport for StdOidcHttpTransport {
         }
         request.push_str("\r\n");
 
-        let tls_config = if parsed.https {
-            Some(self.tls_config.as_ref().ok_or_else(|| {
-                "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string()
-            })?)
-        } else {
-            None
-        };
-
-        let addrs = (parsed.host.as_str(), parsed.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {}: {e}", parsed.host))?;
-        let mut tcp = None;
-        let mut last_err = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.timeout) {
-                Ok(stream) => {
-                    tcp = Some(stream);
-                    break;
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        let tcp = tcp.ok_or_else(|| {
-            format!(
-                "connect {}:{}: {}",
-                parsed.host,
-                parsed.port,
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "no addresses".to_string())
-            )
-        })?;
-        let _ = tcp.set_read_timeout(Some(self.timeout));
-        let _ = tcp.set_write_timeout(Some(self.timeout));
-
         if parsed.https {
-            let tls_config = tls_config.expect("checked above");
+            let tls_config = self.tls_config.as_ref().ok_or_else(|| {
+                "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string()
+            })?;
             let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
                 .map_err(|e| format!("invalid TLS server name {}: {e}", parsed.host))?;
             let conn = rustls::ClientConnection::new(Arc::clone(tls_config), server_name)
@@ -131,12 +341,71 @@ impl OidcHttpTransport for StdOidcHttpTransport {
     }
 }
 
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}: {e}"))?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "no addresses".to_string()))
+}
+
 struct ParsedUrl {
     https: bool,
     host: String,
     port: u16,
     host_header: String,
     path: String,
+}
+
+impl ParsedUrl {
+    fn connect_authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("empty redirect Location".to_string());
+    }
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    if location.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err("invalid URL characters in redirect Location".to_string());
+    }
+    let scheme = if base.https { "https" } else { "http" };
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{scheme}://{}{}", base.host_header, location));
+    }
+    // Relative path (or query-only) against the current path's directory.
+    if let Some(query) = location.strip_prefix('?') {
+        let path_without_query = base.path.split('?').next().unwrap_or("/");
+        return Ok(format!(
+            "{scheme}://{}{}?{}",
+            base.host_header, path_without_query, query
+        ));
+    }
+    let base_path = base.path.split('?').next().unwrap_or("/");
+    let dir_end = base_path.rfind('/').map(|i| i + 1).unwrap_or(1);
+    let dir = &base_path[..dir_end];
+    Ok(format!("{scheme}://{}{}{}", base.host_header, dir, location))
 }
 
 fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
@@ -230,9 +499,10 @@ fn read_line_crlf(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, String>
     }
 }
 
-fn read_http_response(reader: &mut impl Read) -> Result<HttpResponse, String> {
+fn read_response_head(
+    reader: &mut impl Read,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     let mut head = Vec::new();
-    let mut prev3 = [0u8; 3];
     loop {
         let mut byte = [0u8; 1];
         reader
@@ -243,14 +513,14 @@ fn read_http_response(reader: &mut impl Read) -> Result<HttpResponse, String> {
             return Err("HTTP headers too large".to_string());
         }
         let len = head.len();
-        if len >= 4 {
-            prev3[0] = head[len - 4];
-            prev3[1] = head[len - 3];
-            prev3[2] = head[len - 2];
-            if prev3 == [b'\r', b'\n', b'\r'] && byte[0] == b'\n' {
-                head.truncate(len - 4);
-                break;
-            }
+        if len >= 4
+            && head[len - 4] == b'\r'
+            && head[len - 3] == b'\n'
+            && head[len - 2] == b'\r'
+            && byte[0] == b'\n'
+        {
+            head.truncate(len - 4);
+            break;
         }
     }
     let head_text = std::str::from_utf8(&head).map_err(|_| "HTTP headers not UTF-8".to_string())?;
@@ -278,7 +548,11 @@ fn read_http_response(reader: &mut impl Read) -> Result<HttpResponse, String> {
             .ok_or_else(|| "malformed HTTP response header".to_string())?;
         headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
     }
+    Ok((status, headers))
+}
 
+fn read_http_response(reader: &mut impl Read) -> Result<HttpResponse, String> {
+    let (status, headers) = read_response_head(reader)?;
     let body = if status == 204 || status == 304 {
         Vec::new()
     } else if headers
@@ -371,8 +645,16 @@ pub struct OidcConfig {
     pub min_refresh_interval_secs: u64,
     /// Default transport timeout for connect/read/write.
     pub timeout: Duration,
-    /// rustls client config for HTTPS (trusted roots and optional custom verifier hook).
+    /// rustls client config for HTTPS (trusted roots and optional client certificate).
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Explicit HTTP proxy URL for `http://` OIDC/JWKS requests.
+    pub http_proxy: Option<String>,
+    /// Explicit HTTP proxy URL (absolute-form) for `https://` via CONNECT.
+    pub https_proxy: Option<String>,
+    /// Maximum HTTP redirect hops (default 5).
+    pub max_redirects: usize,
+    /// Optional background refresh interval; `None`/zero disables the worker thread.
+    pub background_refresh: Option<Duration>,
     /// Injectable transport; when `None` the blocking std transport is used.
     pub transport: Option<Arc<dyn OidcHttpTransport>>,
 }
@@ -387,6 +669,10 @@ impl Default for OidcConfig {
             min_refresh_interval_secs: 5,
             timeout: Duration::from_secs(5),
             tls_config: None,
+            http_proxy: None,
+            https_proxy: None,
+            max_redirects: 5,
+            background_refresh: None,
             transport: None,
         }
     }
@@ -402,6 +688,10 @@ impl std::fmt::Debug for OidcConfig {
             .field("min_refresh_interval_secs", &self.min_refresh_interval_secs)
             .field("timeout", &self.timeout)
             .field("tls_configured", &self.tls_config.is_some())
+            .field("http_proxy", &self.http_proxy)
+            .field("https_proxy", &self.https_proxy)
+            .field("max_redirects", &self.max_redirects)
+            .field("background_refresh", &self.background_refresh)
             .field("custom_transport", &self.transport.is_some())
             .finish()
     }
@@ -467,9 +757,100 @@ impl OidcConfig {
         Ok(self)
     }
 
+    /// Reads a PEM CA bundle file for HTTPS OIDC/JWKS endpoints.
+    pub fn with_tls_ca_file(self, path: impl AsRef<std::path::Path>) -> Result<Self, JwtError> {
+        let path = path.as_ref();
+        let pem = std::fs::read(path).map_err(|e| {
+            JwtError::Oidc(format!("failed to read OIDC TLS CA file {}: {e}", path.display()))
+        })?;
+        self.with_tls_ca_pem(&pem)
+    }
+
+    /// Trusts PEM CA roots and presents a PEM client certificate/key (mTLS).
+    pub fn with_tls_ca_pem_and_client_identity(
+        mut self,
+        root_cert_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+    ) -> Result<Self, JwtError> {
+        let config = crate::auth::load_client_tls_config_with_identity(
+            root_cert_pem,
+            client_cert_pem,
+            client_key_pem,
+        )
+        .map_err(|e| JwtError::Oidc(format!("invalid OIDC TLS client identity config: {e}")))?;
+        self.tls_config = Some(config);
+        Ok(self)
+    }
+
+    /// Loads the system CA bundle (`SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt`).
+    /// Explicit `with_tls_config`/`with_tls_ca_*` configuration always wins.
+    pub fn with_system_roots(mut self) -> Result<Self, JwtError> {
+        if self.tls_config.is_none() {
+            let config = crate::auth::load_system_client_tls_config()
+                .map_err(|e| JwtError::Oidc(format!("invalid system CA roots: {e}")))?;
+            self.tls_config = Some(config);
+        }
+        Ok(self)
+    }
+
+    /// Loads system CA roots and presents a PEM client certificate/key (mTLS).
+    /// Explicit TLS configuration always wins.
+    pub fn with_system_roots_and_client_identity(
+        mut self,
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+    ) -> Result<Self, JwtError> {
+        if self.tls_config.is_none() {
+            let config =
+                crate::auth::load_system_client_tls_config_with_identity(Some((
+                    client_cert_pem,
+                    client_key_pem,
+                )))
+                .map_err(|e| JwtError::Oidc(format!("invalid system CA roots: {e}")))?;
+            self.tls_config = Some(config);
+        }
+        Ok(self)
+    }
+
+    pub fn with_http_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.http_proxy = Some(proxy.into());
+        self
+    }
+
+    pub fn with_https_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.https_proxy = Some(proxy.into());
+        self
+    }
+
+    pub fn with_max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Enables a background worker that refreshes discovery/JWKS every `interval`
+    /// using wall-clock time. Zero disables it.
+    pub fn with_background_refresh(mut self, interval: Duration) -> Self {
+        self.background_refresh = Some(interval);
+        self
+    }
+
     pub fn with_transport(mut self, transport: Arc<dyn OidcHttpTransport>) -> Self {
         self.transport = Some(transport);
         self
+    }
+
+    fn std_transport(&self) -> StdOidcHttpTransport {
+        let mut transport = StdOidcHttpTransport::new(self.timeout, self.tls_config.clone());
+        // Explicit config wins over HTTP_PROXY/HTTPS_PROXY (including "" to disable).
+        if let Some(proxy) = &self.http_proxy {
+            transport.http_proxy = Some(proxy.clone());
+        }
+        if let Some(proxy) = &self.https_proxy {
+            transport.https_proxy = Some(proxy.clone());
+        }
+        transport.max_redirects = self.max_redirects;
+        transport
     }
 }
 
@@ -478,6 +859,8 @@ impl OidcConfig {
 pub struct OidcRuntime {
     config: Arc<OidcConfig>,
     state: Arc<Mutex<CacheState>>,
+    refresh_lock: Arc<Mutex<()>>,
+    _worker: Option<Arc<RefreshWorker>>,
 }
 
 impl std::fmt::Debug for OidcRuntime {
@@ -485,6 +868,26 @@ impl std::fmt::Debug for OidcRuntime {
         f.debug_struct("OidcRuntime")
             .field("config", &self.config)
             .finish()
+    }
+}
+
+struct RefreshWorker {
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for RefreshWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shutdown;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -519,11 +922,67 @@ struct CachedJwks {
     next_update: Option<u64>,
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 impl OidcRuntime {
     pub fn new(config: OidcConfig) -> Self {
+        let config = Arc::new(config);
+        let state = Arc::new(Mutex::new(CacheState::default()));
+        let refresh_lock = Arc::new(Mutex::new(()));
+        let worker = config
+            .background_refresh
+            .filter(|interval| !interval.is_zero())
+            .and_then(|interval| {
+                let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+                let thread_config = Arc::clone(&config);
+                let thread_state = Arc::clone(&state);
+                let thread_refresh_lock = Arc::clone(&refresh_lock);
+                let thread_shutdown = Arc::clone(&shutdown);
+                let handle = std::thread::Builder::new()
+                    .name("axion-oidc-refresh".to_string())
+                    .spawn(move || {
+                        let (lock, cvar) = &*thread_shutdown;
+                        loop {
+                            let guard = match lock.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            let (guard, _) = match cvar.wait_timeout(guard, interval) {
+                                Ok(result) => result,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if *guard {
+                                break;
+                            }
+                            drop(guard);
+                            let now = current_unix_secs();
+                            let _ = refresh_once(
+                                &thread_config,
+                                &thread_state,
+                                &thread_refresh_lock,
+                                now,
+                                false,
+                                true,
+                                true,
+                            );
+                        }
+                    })
+                    .ok()?;
+                Some(Arc::new(RefreshWorker {
+                    shutdown,
+                    handle: Mutex::new(Some(handle)),
+                }))
+            });
         Self {
-            config: Arc::new(config),
-            state: Arc::new(Mutex::new(CacheState::default())),
+            config,
+            state,
+            refresh_lock,
+            _worker: worker,
         }
     }
 
@@ -544,20 +1003,10 @@ impl OidcRuntime {
             .map_err(|_| JwtError::Oidc("OIDC cache lock poisoned".to_string()))
     }
 
-    fn transport(&self) -> Arc<dyn OidcHttpTransport> {
-        match &self.config.transport {
-            Some(transport) => Arc::clone(transport),
-            None => Arc::new(StdOidcHttpTransport::new(
-                self.config.timeout,
-                self.config.tls_config.clone(),
-            )),
-        }
-    }
-
-    fn http_get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, JwtError> {
-        self.transport()
-            .get(url, headers)
-            .map_err(|err| JwtError::Oidc(format!("request {url} failed: {err}")))
+    fn lock_refresh(&self) -> Result<std::sync::MutexGuard<'_, ()>, JwtError> {
+        self.refresh_lock
+            .lock()
+            .map_err(|_| JwtError::Oidc("OIDC refresh lock poisoned".to_string()))
     }
 
     fn target_jwks_url(&self, state: &CacheState) -> Option<String> {
@@ -583,158 +1032,259 @@ impl OidcRuntime {
     /// Returns the cached key set, fetching/refreshing when missing or expired.
     /// The boolean is `true` when a network refresh occurred during this call.
     pub(crate) fn fresh_keys(&self, now: u64) -> Result<(JwkKeys, bool), JwtError> {
-        let mut state = self.lock()?;
-        if self.cached_jwks_fresh(&state, now) {
-            return Ok((state.jwks.as_ref().unwrap().keys.clone(), false));
+        {
+            let state = self.lock()?;
+            if self.cached_jwks_fresh(&state, now) {
+                return Ok((state.jwks.as_ref().unwrap().keys.clone(), false));
+            }
         }
-        let keys = self.refresh_locked(&mut state, now)?;
+        let _refresh_guard = self.lock_refresh()?;
+        {
+            let state = self.lock()?;
+            if self.cached_jwks_fresh(&state, now) {
+                return Ok((state.jwks.as_ref().unwrap().keys.clone(), false));
+            }
+        }
+        let keys = refresh_once_locked(
+            &self.config,
+            &self.state,
+            now,
+            false,
+            false,
+            false,
+        )?;
+        let keys = keys.ok_or_else(|| {
+            JwtError::Oidc("OIDC refresh produced no key set".to_string())
+        })?;
         Ok((keys, true))
     }
 
     /// Attempts a forced refresh (unknown `kid` / rotation), rate-limited by
     /// `min_refresh_interval_secs`. Returns `Ok(None)` when rate-limited.
     pub(crate) fn refresh_keys(&self, now: u64) -> Result<Option<JwkKeys>, JwtError> {
-        let mut state = self.lock()?;
-        if let Some(last) = state.last_refresh_attempt {
-            if now < last.saturating_add(self.config.min_refresh_interval_secs) {
-                return Ok(None);
+        refresh_once(
+            &self.config,
+            &self.state,
+            &self.refresh_lock,
+            now,
+            true,
+            true,
+            false,
+        )
+    }
+
+    /// Unconditionally refreshes discovery/JWKS at the supplied `now` (deterministic
+    /// tests and manual refresh hooks). Discovery/JWKS conditional headers are used.
+    pub fn refresh_now(&self, now: u64) -> Result<(), JwtError> {
+        refresh_once(
+            &self.config,
+            &self.state,
+            &self.refresh_lock,
+            now,
+            false,
+            true,
+            true,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Performs one refresh serialized by `refresh_lock`. The cache state lock is only
+/// held for snapshots/commits, never across HTTP/TLS I/O, so fresh-cache validation
+/// is not blocked by background refreshes.
+#[allow(clippy::too_many_arguments)]
+fn refresh_once(
+    config: &OidcConfig,
+    state: &Mutex<CacheState>,
+    refresh_lock: &Mutex<()>,
+    now: u64,
+    respect_rate_limit: bool,
+    force_jwks: bool,
+    force_discovery: bool,
+) -> Result<Option<JwkKeys>, JwtError> {
+    let _guard = refresh_lock
+        .lock()
+        .map_err(|_| JwtError::Oidc("OIDC refresh lock poisoned".to_string()))?;
+    refresh_once_locked(
+        config,
+        state,
+        now,
+        respect_rate_limit,
+        force_jwks,
+        force_discovery,
+    )
+}
+
+fn refresh_once_locked(
+    config: &OidcConfig,
+    state: &Mutex<CacheState>,
+    now: u64,
+    respect_rate_limit: bool,
+    force_jwks: bool,
+    force_discovery: bool,
+) -> Result<Option<JwkKeys>, JwtError> {
+    // JWKS is always fetched here; callers gate whether that is needed via freshness.
+    let _ = force_jwks;
+    let lock_state = || {
+        state
+            .lock()
+            .map_err(|_| JwtError::Oidc("OIDC cache lock poisoned".to_string()))
+    };
+    let transport: Arc<dyn OidcHttpTransport> = match &config.transport {
+        Some(transport) => Arc::clone(transport),
+        None => Arc::new(config.std_transport()),
+    };
+    let http_get = |url: &str, headers: &[(String, String)]| -> Result<HttpResponse, JwtError> {
+        transport
+            .get(url, headers)
+            .map_err(|err| JwtError::Oidc(format!("request {url} failed: {err}")))
+    };
+
+    let (discovery_url, cached_discovery) = {
+        let mut state = lock_state()?;
+        if respect_rate_limit {
+            if let Some(last) = state.last_refresh_attempt {
+                if now < last.saturating_add(config.min_refresh_interval_secs) {
+                    return Ok(None);
+                }
             }
         }
-        let keys = self.refresh_locked(&mut state, now)?;
-        Ok(Some(keys))
-    }
-
-    fn refresh_locked(&self, state: &mut CacheState, now: u64) -> Result<JwkKeys, JwtError> {
         state.last_refresh_attempt = Some(now);
-        let discovery = match &self.config.discovery_url {
-            Some(url) => Some(self.ensure_discovery(state, url, now)?),
-            None => None,
-        };
-        let jwks_url = match (&self.config.jwks_url, &discovery) {
-            (Some(url), _) => url.clone(),
-            (None, Some(doc)) => doc.jwks_uri.clone(),
-            (None, None) => {
-                return Err(JwtError::Oidc(
-                    "no OIDC discovery_url or jwks_url configured".to_string(),
-                ))
-            }
-        };
-        let keys = self.fetch_jwks(state, &jwks_url, now)?;
-        Ok(keys)
-    }
+        (config.discovery_url.clone(), state.discovery.clone())
+    };
 
-    fn ensure_discovery(
-        &self,
-        state: &mut CacheState,
-        url: &str,
-        now: u64,
-    ) -> Result<DiscoveryDoc, JwtError> {
-        if let Some(cached) = &state.discovery {
-            if cached.url == url
+    let mut discovery_doc: Option<DiscoveryDoc> = None;
+    let mut discovery_update: Option<CachedDiscovery> = None;
+    if let Some(url) = &discovery_url {
+        let cached_same = cached_discovery
+            .as_ref()
+            .filter(|cached| cached.url == *url);
+        let fresh = cached_same.filter(|cached| {
+            !force_discovery
                 && now < cached.expires_at
                 && cached.next_update.map_or(true, |next| now < next)
-            {
-                return Ok(cached.doc.clone());
-            }
-        }
-        let mut headers = Vec::new();
-        if let Some(cached) = &state.discovery {
-            if cached.url == url {
+        });
+        if let Some(cached) = fresh {
+            discovery_doc = Some(cached.doc.clone());
+        } else {
+            let mut headers = Vec::new();
+            if let Some(cached) = cached_same {
                 if let Some(etag) = &cached.etag {
                     headers.push(("If-None-Match".to_string(), etag.clone()));
                 }
             }
-        }
-        let response = self.http_get(url, &headers)?;
-        if response.status == 304 {
-            let Some(cached) = state.discovery.as_mut().filter(|c| c.url == url) else {
+            let response = http_get(url, &headers)?;
+            if response.status == 304 {
+                let Some(cached) = cached_same else {
+                    return Err(JwtError::Oidc(format!(
+                        "discovery {url} returned 304 without a cached document"
+                    )));
+                };
+                let mut updated = cached.clone();
+                let ttl = response_ttl(&response.headers, config.cache_ttl_secs);
+                updated.expires_at = now.saturating_add(ttl);
+                updated.next_update = next_update_from_response(&response.headers);
+                if let Some(etag) = response.headers.get("etag") {
+                    updated.etag = Some(etag.clone());
+                }
+                discovery_doc = Some(updated.doc.clone());
+                discovery_update = Some(updated);
+            } else if response.status != 200 {
                 return Err(JwtError::Oidc(format!(
-                    "discovery {url} returned 304 without a cached document"
+                    "discovery endpoint {url} returned HTTP {}",
+                    response.status
                 )));
-            };
-            let ttl = response_ttl(&response.headers, self.config.cache_ttl_secs);
-            cached.expires_at = now.saturating_add(ttl);
-            cached.next_update = next_update_from_response(&response.headers);
-            if let Some(etag) = response.headers.get("etag") {
-                cached.etag = Some(etag.clone());
+            } else {
+                let body = std::str::from_utf8(&response.body)
+                    .map_err(|_| JwtError::Oidc("discovery response is not UTF-8".to_string()))?;
+                let value = crate::jwt::parse_json(body)
+                    .map_err(|e| JwtError::Oidc(format!("invalid discovery JSON from {url}: {e}")))?;
+                let doc = parse_discovery_document(&value, config.issuer.as_deref())?;
+                let ttl = response_ttl(&response.headers, config.cache_ttl_secs);
+                let next_update = doc
+                    .next_update
+                    .or_else(|| next_update_from_response(&response.headers));
+                let cached = CachedDiscovery {
+                    url: url.to_string(),
+                    doc: doc.clone(),
+                    etag: response.headers.get("etag").cloned(),
+                    expires_at: now.saturating_add(ttl),
+                    next_update,
+                };
+                discovery_doc = Some(doc);
+                discovery_update = Some(cached);
             }
-            return Ok(cached.doc.clone());
         }
-        if response.status != 200 {
-            return Err(JwtError::Oidc(format!(
-                "discovery endpoint {url} returned HTTP {}",
-                response.status
-            )));
-        }
-        let body = std::str::from_utf8(&response.body)
-            .map_err(|_| JwtError::Oidc("discovery response is not UTF-8".to_string()))?;
-        let value = crate::jwt::parse_json(body)
-            .map_err(|e| JwtError::Oidc(format!("invalid discovery JSON from {url}: {e}")))?;
-        let doc = parse_discovery_document(&value, self.config.issuer.as_deref())?;
-        let ttl = response_ttl(&response.headers, self.config.cache_ttl_secs);
-        let next_update = doc
-            .next_update
-            .or_else(|| next_update_from_response(&response.headers));
-        state.discovery = Some(CachedDiscovery {
-            url: url.to_string(),
-            doc: doc.clone(),
-            etag: response.headers.get("etag").cloned(),
-            expires_at: now.saturating_add(ttl),
-            next_update,
-        });
-        Ok(doc)
+    }
+    if let Some(updated) = discovery_update {
+        lock_state()?.discovery = Some(updated);
     }
 
-    fn fetch_jwks(&self, state: &mut CacheState, url: &str, now: u64) -> Result<JwkKeys, JwtError> {
-        let mut headers = Vec::new();
-        if let Some(cached) = &state.jwks {
-            if cached.url == url {
-                if let Some(etag) = &cached.etag {
-                    headers.push(("If-None-Match".to_string(), etag.clone()));
-                }
-            }
+    let jwks_url = match (&config.jwks_url, &discovery_doc) {
+        (Some(url), _) => url.clone(),
+        (None, Some(doc)) => doc.jwks_uri.clone(),
+        (None, None) => {
+            return Err(JwtError::Oidc(
+                "no OIDC discovery_url or jwks_url configured".to_string(),
+            ))
         }
-        let response = self.http_get(url, &headers)?;
-        if response.status == 304 {
-            let Some(cached) = state.jwks.as_mut().filter(|c| c.url == url) else {
+    };
+    let cached_jwks = lock_state()?.jwks.clone();
+    let cached_same = cached_jwks
+        .as_ref()
+        .filter(|cached| cached.url == jwks_url);
+    let mut headers = Vec::new();
+    if let Some(cached) = cached_same {
+        if let Some(etag) = &cached.etag {
+            headers.push(("If-None-Match".to_string(), etag.clone()));
+        }
+    }
+    let response = http_get(&jwks_url, &headers)?;
+    match response.status {
+        304 => {
+            let Some(cached) = cached_same else {
                 return Err(JwtError::Oidc(format!(
-                    "JWKS endpoint {url} returned 304 without cached keys"
+                    "JWKS endpoint {jwks_url} returned 304 without cached keys"
                 )));
             };
-            let ttl = response_ttl(&response.headers, self.config.cache_ttl_secs);
-            cached.expires_at = now.saturating_add(ttl);
-            cached.next_update = next_update_from_response(&response.headers);
+            let mut updated = cached.clone();
+            let ttl = response_ttl(&response.headers, config.cache_ttl_secs);
+            updated.expires_at = now.saturating_add(ttl);
+            updated.next_update = next_update_from_response(&response.headers);
             if let Some(etag) = response.headers.get("etag") {
-                cached.etag = Some(etag.clone());
+                updated.etag = Some(etag.clone());
             }
-            return Ok(cached.keys.clone());
+            let keys = updated.keys.clone();
+            lock_state()?.jwks = Some(updated);
+            Ok(Some(keys))
         }
-        if response.status != 200 {
-            return Err(JwtError::Oidc(format!(
-                "JWKS endpoint {url} returned HTTP {}",
-                response.status
-            )));
+        200 => {
+            let body = std::str::from_utf8(&response.body)
+                .map_err(|_| JwtError::Oidc("JWKS response is not UTF-8".to_string()))?;
+            let keys = parse_jwks(body)
+                .map_err(|e| JwtError::Oidc(format!("invalid JWKS from {jwks_url}: {e}")))?;
+            if keys.is_empty() {
+                return Err(JwtError::Oidc(format!(
+                    "JWKS from {jwks_url} contained no usable keys"
+                )));
+            }
+            let doc_next_update = jwks_next_update(body)?;
+            let ttl = response_ttl(&response.headers, config.cache_ttl_secs);
+            let next_update =
+                doc_next_update.or_else(|| next_update_from_response(&response.headers));
+            let cached = CachedJwks {
+                url: jwks_url.clone(),
+                keys: keys.clone(),
+                etag: response.headers.get("etag").cloned(),
+                expires_at: now.saturating_add(ttl),
+                next_update,
+            };
+            lock_state()?.jwks = Some(cached);
+            Ok(Some(keys))
         }
-        let body = std::str::from_utf8(&response.body)
-            .map_err(|_| JwtError::Oidc("JWKS response is not UTF-8".to_string()))?;
-        let keys = parse_jwks(body)
-            .map_err(|e| JwtError::Oidc(format!("invalid JWKS from {url}: {e}")))?;
-        if keys.is_empty() {
-            return Err(JwtError::Oidc(format!(
-                "JWKS from {url} contained no usable keys"
-            )));
-        }
-        let doc_next_update = jwks_next_update(body)?;
-        let ttl = response_ttl(&response.headers, self.config.cache_ttl_secs);
-        let next_update = doc_next_update.or_else(|| next_update_from_response(&response.headers));
-        state.jwks = Some(CachedJwks {
-            url: url.to_string(),
-            keys: keys.clone(),
-            etag: response.headers.get("etag").cloned(),
-            expires_at: now.saturating_add(ttl),
-            next_update,
-        });
-        Ok(keys)
+        status => Err(JwtError::Oidc(format!(
+            "JWKS endpoint {jwks_url} returned HTTP {status}"
+        ))),
     }
 }
 
