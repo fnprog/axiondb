@@ -108,7 +108,9 @@ counters, per-client connection times, setup/prewarm time, and Linux `/proc/self
 ### Modes and workloads
 
 - **Embedded** (default, no `--addr`): creates a fresh temporary `OsEnv`, opens an owned
-  `TableEngine<OsEnv>`, starts `PgServer` on `127.0.0.1:0`, creates `--table` (default
+  `TableEngine<OsEnv>`, starts `PgServer` on `127.0.0.1:0` running `serve_with_shutdown`
+  (a shutdown flag stops acceptance, drains handlers, and flushes state; no dummy connects),
+  creates `--table` (default
   `loadtest_items(id INT PRIMARY KEY, val INT NOT NULL, tag TEXT NOT NULL)`), prewarms ids
   `1..=--rows-prewarm` (default `1000`), and removes the temp data dir at exit. Passing
   `--user` + `--password` configures server-side SCRAM-SHA-256 and connects clients with it;
@@ -188,7 +190,7 @@ SOAK_LOOPS=10 SOAK_REPORT_DIR=/tmp/axion-soak scripts/soak.sh -- --clients 2 --o
   `retried_conflicts_by_sqlstate` but do not fail the run when all transactions succeed.
 - Limitations: plaintext loopback/TCP only (no TLS client flag; use an unauthenticated or
   SCRAM/API-key remote endpoint), fixed schema, SQL via simple-query protocol (no prepared
-  statement reuse), one process per embedded server with no graceful `PgServer` shutdown API
-  (accept threads are unblocked via dummy connects), `SUM(id)`/`SUM(val)` rely on i64 aggregate
-  range (very large key/rows combinations can overflow SQL `SUM`), and no Prometheus/CSV output
-  or coordinated multi-host load generation.
+  statement reuse), embedded mode uses one `PgServer` task with `serve_with_shutdown` and
+  default 5 s drain grace, `SUM(id)`/`SUM(val)` rely on i64 aggregate range (very large
+  key/rows combinations can overflow SQL `SUM`), and no Prometheus/CSV output or coordinated
+  multi-host load generation.

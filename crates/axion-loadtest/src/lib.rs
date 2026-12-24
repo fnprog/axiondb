@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -444,9 +444,8 @@ fn connect_one(config: &LoadConfig, addr: SocketAddr) -> io::Result<PgClient<Tcp
 
 struct EmbeddedServer {
     addr: SocketAddr,
-    server: Arc<PgServer<OsEnv>>,
-    handles: Vec<thread::JoinHandle<io::Result<()>>>,
-    pending: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    server_thread: Option<thread::JoinHandle<io::Result<()>>>,
     data_dir: std::path::PathBuf,
 }
 
@@ -477,44 +476,22 @@ impl EmbeddedServer {
         let addr = server
             .local_addr()
             .map_err(|e| format!("failed to read embedded PgServer addr: {e}"))?;
-        let total_accepts = config.clients + 2; // setup + clients + verification
-        let pending = Arc::new(AtomicUsize::new(total_accepts));
-        let mut handles = Vec::with_capacity(total_accepts);
-        for _ in 0..total_accepts {
-            let srv = Arc::clone(&server);
-            let pending = Arc::clone(&pending);
-            handles.push(thread::spawn(move || {
-                let result = srv.accept_one();
-                pending.fetch_sub(1, Ordering::SeqCst);
-                result
-            }));
-        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown);
+        let server_thread = thread::spawn(move || server.serve_with_shutdown(shutdown_flag));
         Ok(Self {
             addr,
-            server,
-            handles,
-            pending,
+            shutdown,
+            server_thread: Some(server_thread),
             data_dir,
         })
     }
 
     fn shutdown(mut self) {
-        // Give accept threads a moment to return after their connections closed, then
-        // unblock any still waiting with dummy connects so shutdown cannot hang.
-        let wait_start = Instant::now();
-        while self.pending.load(Ordering::SeqCst) > 0
-            && wait_start.elapsed() < Duration::from_millis(50)
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let remaining = self.pending.load(Ordering::SeqCst);
-        for _ in 0..remaining {
-            let _ = TcpStream::connect(self.addr);
-        }
-        for handle in self.handles.drain(..) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.server_thread.take() {
             let _ = handle.join();
         }
-        drop(self.server);
         let _ = std::fs::remove_dir_all(&self.data_dir);
     }
 }
