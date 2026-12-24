@@ -820,6 +820,60 @@ pub fn load_tls_config(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<Server
 /// Builds a rustls client configuration trusting the supplied PEM root certificate(s).
 #[allow(deprecated)]
 pub fn load_client_tls_config(root_cert_pem: &[u8]) -> io::Result<Arc<ClientConfig>> {
+    build_client_tls_config(root_cert_pem, None)
+}
+
+/// Builds a rustls client configuration trusting the supplied PEM CA root(s) and
+/// presenting a PEM client certificate chain + private key (mTLS).
+#[allow(deprecated)]
+pub fn load_client_tls_config_with_identity(
+    root_cert_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> io::Result<Arc<ClientConfig>> {
+    build_client_tls_config(root_cert_pem, Some((client_cert_pem, client_key_pem)))
+}
+
+/// Loads system CA roots from `SSL_CERT_FILE` when set, otherwise the standard
+/// `/etc/ssl/certs/ca-certificates.crt` bundle, and builds a rustls client config.
+pub fn load_system_client_tls_config() -> io::Result<Arc<ClientConfig>> {
+    load_system_client_tls_config_with_identity(None)
+}
+
+/// Like `load_system_client_tls_config`, optionally presenting a PEM client
+/// certificate chain + private key.
+pub fn load_system_client_tls_config_with_identity(
+    identity: Option<(&[u8], &[u8])>,
+) -> io::Result<Arc<ClientConfig>> {
+    let path = std::env::var_os("SSL_CERT_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/ssl/certs/ca-certificates.crt"));
+    let pem = fs::read(&path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("read system CA bundle {}: {e}", path.display()),
+        )
+    })?;
+    let root_pem = std::str::from_utf8(&pem).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("system CA bundle {} is not UTF-8 PEM", path.display()),
+        )
+    })?;
+    match identity {
+        Some((cert_pem, key_pem)) => {
+            build_client_tls_config(root_pem.as_bytes(), Some((cert_pem, key_pem)))
+        }
+        None => build_client_tls_config(root_pem.as_bytes(), None),
+    }
+}
+
+#[allow(deprecated)]
+fn build_client_tls_config(
+    root_cert_pem: &[u8],
+    identity: Option<(&[u8], &[u8])>,
+) -> io::Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &root_cert_pem[..])
         .collect::<Result<Vec<_>, _>>()
@@ -838,11 +892,46 @@ pub fn load_client_tls_config(root_cert_pem: &[u8]) -> io::Result<Arc<ClientConf
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = if let Some((client_cert_pem, client_key_pem)) = identity {
+        let client_certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut &client_cert_pem[..])
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid client cert PEM: {e}"),
+                    )
+                })?;
+        if client_certs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no client certificates found in PEM",
+            ));
+        }
+        let client_key: PrivateKeyDer<'static> =
+            rustls_pemfile::private_key(&mut &client_key_pem[..])
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid client key PEM: {e}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "no client private key found in PEM",
+                    )
+                })?;
+        builder
+            .with_client_auth_cert(client_certs, client_key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+    } else {
+        builder.with_no_client_auth()
+    };
     Ok(Arc::new(config))
 }
 

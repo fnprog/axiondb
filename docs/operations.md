@@ -86,3 +86,21 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 See `docs/enterprise.md` for JWT/OIDC static key or discovery/JWKS authentication,
 pluggable/LDAP simple-bind/StartTLS/LDAPS/search authenticators, KMS key providers + envelope
 encryption/rotation + FIPS policy hooks, and QoS service classes/concurrency/timeout/cancellation controls.
+
+OIDC transport now supports bounded HTTP redirects (301/302/303/307/308, max hops default 5,
+HTTPS->HTTP downgrade rejection, credential stripping across authority, conditional headers
+only on the same URL), plain-HTTP proxy env/config (`HTTP_PROXY`/`HTTPS_PROXY` with
+`NO_PROXY` for env proxies; absolute-form for HTTP and `CONNECT` for HTTPS), CA-file/system
+roots (`with_tls_ca_file`, `with_system_roots` reading `SSL_CERT_FILE` or
+`/etc/ssl/certs/ca-certificates.crt`; explicit TLS config wins), mTLS client identity via
+`load_client_tls_config_with_identity`/`with_tls_ca_pem_and_client_identity`, and optional
+background refresh (`with_background_refresh(interval)` using wall clock, stopped/joined on
+drop) plus deterministic `OidcRuntime::refresh_now(now)`. Limits: no HTTPS proxy endpoints,
+proxy authentication, HTTP/2, or certificate revocation checks; in-process cache only.
+
+LDAP now supports RFC 2696 paged results (`with_page_size`, cookie following with
+`max_search_entries` default 1024 and `max_search_pages` default 64), compound BER filters
+(AND/OR/NOT, equality/present/substring/>=/<=/~=, escaped values, depth <= 32, input <= 16 KiB),
+and optional `SearchResultReference` referral following (`with_follow_referrals(true)`,
+`ldap://`/`ldaps://`, max 8, anonymous bind with credentials stripped, TLS downgrade refused,
+no recursion; disabled/ignored by default). SASL remains unimplemented.
