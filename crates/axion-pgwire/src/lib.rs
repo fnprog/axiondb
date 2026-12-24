@@ -6,6 +6,7 @@ pub mod auth;
 mod copy;
 pub mod jwt;
 pub mod ldap;
+pub mod oidc;
 pub mod protocol;
 
 use std::io;
@@ -34,8 +35,9 @@ pub use axion_metrics::{
 pub use jwt::{JwtAlgorithm, JwtConfig, JwtError, JwtIdentity};
 pub use ldap::{
     resolve_group_role, AuthError, AuthenticatedIdentity, LdapAuthenticator, LdapConfig,
-    PasswordAuthenticator, StaticAuthenticator,
+    LdapTlsMode, PasswordAuthenticator, StaticAuthenticator,
 };
+pub use oidc::{HttpResponse, OidcConfig, OidcHttpTransport, OidcRuntime, StdOidcHttpTransport};
 pub use protocol::{
     serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
 };
