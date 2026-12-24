@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod audit;
 pub mod auth;
+mod copy;
 pub mod jwt;
 pub mod ldap;
 pub mod protocol;
@@ -35,7 +36,9 @@ pub use ldap::{
     resolve_group_role, AuthError, AuthenticatedIdentity, LdapAuthenticator, LdapConfig,
     PasswordAuthenticator, StaticAuthenticator,
 };
-pub use protocol::{serve_stream, serve_stream_with_config, PgClient, PgQueryOutput};
+pub use protocol::{
+    serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
+};
 use protocol::{serve_stream_with_committer_config, GroupCommitter};
 
 pub struct PgServer<E: Environment + Send + 'static> {
