@@ -1,4 +1,4 @@
-use axion_hal::{crc32c, Environment, FaultConfig, SimEnv, StorageFile};
+use axion_hal::{crc32c, Environment, FaultConfig, IoError, SimEnv, StorageFile};
 use axion_wal::{
     inspect_wal, Wal, FILE_HEADER_SIZE, WAL_FILE_MAGIC, WAL_FILE_VERSION, WAL_MAGIC,
 };
@@ -84,4 +84,49 @@ fn test_wal_format_version_one_legacy_frames_and_new_payload_tag_recover() {
     assert_eq!(stats.truncated_bytes, 9);
     assert_eq!(records[2].payload, new_range_payload);
     assert_eq!(wal.append(b"after").unwrap(), 4);
+}
+
+
+#[test]
+fn test_wal_append_with_matches_append_and_preserves_state_on_error() {
+    let mut env_a = SimEnv::new(35002, FaultConfig::lossless());
+    let mut env_b = SimEnv::new(35002, FaultConfig::lossless());
+    let (mut wal_a, _, _) = Wal::open(&mut env_a, "direct.wal").unwrap();
+    let (mut wal_b, _, _) = Wal::open(&mut env_b, "encoded.wal").unwrap();
+
+    let payload = b"payload-bytes";
+    assert_eq!(wal_a.append(payload).unwrap(), 1);
+    assert_eq!(
+        wal_b
+            .append_with(payload.len(), |frame| {
+                frame.extend_from_slice(payload);
+                Ok(())
+            })
+            .unwrap(),
+        1
+    );
+    wal_a.sync().unwrap();
+    wal_b.sync().unwrap();
+
+    let read_all = |env: &mut SimEnv, path: &str| -> Vec<u8> {
+        let file = env.open_file(path).unwrap();
+        let len = file.len().unwrap() as usize;
+        let mut buf = vec![0u8; len];
+        file.read_exact_at(0, &mut buf).unwrap();
+        buf
+    };
+    assert_eq!(
+        read_all(&mut env_a, "direct.wal"),
+        read_all(&mut env_b, "encoded.wal")
+    );
+
+    // An encode error must not advance WAL state.
+    let err = wal_b.append_with(4, |frame| {
+        frame.extend_from_slice(b"torn");
+        Err(IoError::InvalidInput("encode failed".to_string()))
+    });
+    assert!(err.is_err());
+    assert_eq!(wal_b.last_lsn(), 1);
+    assert_eq!(wal_b.next_lsn(), 2);
+    assert_eq!(wal_b.append(b"next").unwrap(), 2);
 }

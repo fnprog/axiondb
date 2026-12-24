@@ -327,6 +327,18 @@ impl<E: Environment> Wal<E> {
 
     /// Appends a framed record to the WAL without calling `sync_all`.
     pub fn append(&mut self, payload: &[u8]) -> IoResult<u64> {
+        self.append_with(payload.len(), |frame| {
+            frame.extend_from_slice(payload);
+            Ok(())
+        })
+    }
+
+    /// Appends a framed record whose payload is encoded directly into the frame buffer,
+    /// avoiding a separate payload allocation. The closure appends payload bytes to `frame`.
+    pub fn append_with<F>(&mut self, payload_capacity: usize, encode_payload: F) -> IoResult<u64>
+    where
+        F: FnOnce(&mut Vec<u8>) -> IoResult<()>,
+    {
         assert_eq!(
             self.offset,
             self.record_end_offsets
@@ -344,17 +356,18 @@ impl<E: Environment> Wal<E> {
             self.file.set_len(self.offset)?;
             self.deferred_tail = false;
         }
-        let len = u32::try_from(payload.len())
-            .map_err(|_| IoError::InvalidInput("payload exceeds u32::MAX".to_string()))?;
         let lsn = self.next_lsn;
-        let crc = compute_frame_crc(WAL_MAGIC, lsn, len, payload);
-
-        let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+        let mut frame = Vec::with_capacity(HEADER_SIZE.saturating_add(payload_capacity));
         frame.extend_from_slice(&WAL_MAGIC.to_le_bytes());
         frame.extend_from_slice(&lsn.to_le_bytes());
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        encode_payload(&mut frame)?;
+        let len = u32::try_from(frame.len() - HEADER_SIZE)
+            .map_err(|_| IoError::InvalidInput("payload exceeds u32::MAX".to_string()))?;
+        frame[12..16].copy_from_slice(&len.to_le_bytes());
+        let crc = compute_frame_crc(WAL_MAGIC, lsn, len, &frame[HEADER_SIZE..]);
+        frame[16..20].copy_from_slice(&crc.to_le_bytes());
 
         self.file.write_all_at(self.offset, &frame)?;
         self.offset += frame.len() as u64;

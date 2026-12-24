@@ -361,20 +361,29 @@ pub(crate) fn encode_delete_range_into(buf: &mut Vec<u8>, start: &[u8], end: &[u
     Ok(())
 }
 
-pub(crate) fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
+pub(crate) fn batch_payload_len(batch: &WriteBatch) -> usize {
+    batch.ops.iter().fold(5usize, |acc, op| {
+        acc.saturating_add(match op {
+            BatchOp::Put { key, value } => 9 + key.len() + value.len(),
+            BatchOp::Delete { key } => 5 + key.len(),
+            BatchOp::DeleteRange { start, end } => 9 + start.len() + end.len(),
+        })
+    })
+}
+
+pub(crate) fn encode_batch_into(buf: &mut Vec<u8>, batch: &WriteBatch) -> IoResult<()> {
     let count = u32::try_from(batch.ops.len())
         .map_err(|_| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
-    let mut buf = Vec::with_capacity(5 + batch.ops.len() * 16);
     buf.push(OP_BATCH);
     buf.extend_from_slice(&count.to_le_bytes());
     for op in &batch.ops {
         match op {
-            BatchOp::Put { key, value } => encode_put_into(&mut buf, key, value)?,
-            BatchOp::Delete { key } => encode_delete_into(&mut buf, key)?,
-            BatchOp::DeleteRange { start, end } => encode_delete_range_into(&mut buf, start, end)?,
+            BatchOp::Put { key, value } => encode_put_into(buf, key, value)?,
+            BatchOp::Delete { key } => encode_delete_into(buf, key)?,
+            BatchOp::DeleteRange { start, end } => encode_delete_range_into(buf, start, end)?,
         }
     }
-    Ok(buf)
+    Ok(())
 }
 
 pub(crate) fn parse_single_op(slice: &[u8]) -> IoResult<(BatchOp, usize)> {
@@ -1626,17 +1635,17 @@ impl<E: Environment> StorageEngine for RowStore<E> {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
-        let mut frame = Vec::with_capacity(9 + key.len() + value.len());
-        encode_put_into(&mut frame, key, value)?;
-        let lsn = self.wal_mut().append(&frame)?;
+        let lsn = self
+            .wal_mut()
+            .append_with(9 + key.len() + value.len(), |buf| encode_put_into(buf, key, value))?;
         insert_version(&mut self.versions, key.to_vec(), lsn, Some(value.to_vec()));
         Ok(())
     }
 
     fn delete(&mut self, key: &[u8]) -> IoResult<()> {
-        let mut frame = Vec::with_capacity(5 + key.len());
-        encode_delete_into(&mut frame, key)?;
-        let lsn = self.wal_mut().append(&frame)?;
+        let lsn = self
+            .wal_mut()
+            .append_with(5 + key.len(), |buf| encode_delete_into(buf, key))?;
         insert_version(&mut self.versions, key.to_vec(), lsn, None);
         Ok(())
     }
@@ -1645,8 +1654,9 @@ impl<E: Environment> StorageEngine for RowStore<E> {
         if batch.is_empty() {
             return Ok(());
         }
-        let frame = encode_batch(batch)?;
-        let lsn = self.wal_mut().append(&frame)?;
+        let lsn = self
+            .wal_mut()
+            .append_with(batch_payload_len(batch), |buf| encode_batch_into(buf, batch))?;
         let cold_index = self.cold.as_ref().map(|snapshot| &snapshot.index);
         for op in &batch.ops {
             apply_op_versioned(&mut self.versions, cold_index, lsn, op.clone());

@@ -8,9 +8,9 @@ use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
 use axion_wal::{inspect_wal, Wal};
 
 use crate::{
-    encode_batch, encode_delete_into, encode_put_into, parse_single_op, BatchOp, CheckpointStats,
-    RepairOptions, RepairReport, StorageEngine, StorageVerifyReport, VerifyIssue, WriteBatch,
-    OP_BATCH, OP_DELETE, OP_DELETE_RANGE, OP_PUT,
+    batch_payload_len, encode_batch_into, encode_delete_into, encode_put_into, parse_single_op,
+    BatchOp, CheckpointStats, RepairOptions, RepairReport, StorageEngine, StorageVerifyReport,
+    VerifyIssue, WriteBatch, OP_BATCH, OP_DELETE, OP_DELETE_RANGE, OP_PUT,
 };
 
 pub(crate) const LSM_MANIFEST_MAGIC: u32 = 0x4158_4C4D; // "AXLM"
@@ -569,21 +569,35 @@ impl<E: Environment> SstTable<E> {
         })
     }
 
-    fn read_block(&self, idx: usize) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    fn read_block_into(&self, idx: usize, buf: &mut Vec<u8>) -> IoResult<()> {
         let meta = self
             .blocks
             .get(idx)
             .ok_or_else(|| IoError::InvalidInput("SST block index out of range".to_string()))?;
-        let mut buf = vec![0u8; meta.len as usize];
-        self.file.read_exact_at(meta.offset, &mut buf)?;
-        if crc32c(&buf) != meta.crc {
+        buf.resize(meta.len as usize, 0);
+        self.file.read_exact_at(meta.offset, buf)?;
+        if crc32c(buf) != meta.crc {
             return Err(IoError::InvalidInput(format!(
                 "SST block CRC32C mismatch in table {} (block {idx})",
                 self.id
             )));
         }
-        let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        Ok(())
+    }
+
+    fn read_block_buf(&self, idx: usize) -> IoResult<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_block_into(idx, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn parse_block_entries<F: FnMut(&[u8], Option<&[u8]>)>(
+        &self,
+        buf: &[u8],
+        mut on_entry: F,
+    ) -> IoResult<()> {
         let mut pos = 0usize;
+        let mut prev_key: Option<&[u8]> = None;
         while pos < buf.len() {
             if pos + 9 > buf.len() {
                 return Err(IoError::InvalidInput(format!(
@@ -607,9 +621,9 @@ impl<E: Environment> SstTable<E> {
                     self.id
                 )));
             }
-            let key = buf[pos..key_end].to_vec();
+            let key = &buf[pos..key_end];
             let value = match kind {
-                SST_ENTRY_PUT => Some(buf[key_end..val_end].to_vec()),
+                SST_ENTRY_PUT => Some(&buf[key_end..val_end]),
                 SST_ENTRY_TOMBSTONE => {
                     if val_len != 0 {
                         return Err(IoError::InvalidInput(format!(
@@ -627,17 +641,40 @@ impl<E: Environment> SstTable<E> {
                 }
             };
             pos = val_end;
-            if let Some((prev_key, _)) = entries.last() {
-                if key <= *prev_key {
+            if let Some(prev_key) = prev_key {
+                if key <= prev_key {
                     return Err(IoError::InvalidInput(format!(
                         "unsorted SST entries in table {}",
                         self.id
                     )));
                 }
             }
-            entries.push((key, value));
+            prev_key = Some(key);
+            on_entry(key, value);
         }
+        Ok(())
+    }
+
+    fn read_block(&self, idx: usize) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        let buf = self.read_block_buf(idx)?;
+        let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        self.parse_block_entries(&buf, |key, value| {
+            entries.push((key.to_vec(), value.map(|v| v.to_vec())));
+        })?;
         Ok(entries)
+    }
+
+    fn overlaps(&self, start: &[u8], end: &[u8]) -> bool {
+        if start >= end || self.blocks.is_empty() {
+            return false;
+        }
+        self.blocks
+            .last()
+            .is_some_and(|last| last.last_key.as_slice() >= start)
+            && self
+                .blocks
+                .first()
+                .is_some_and(|first| first.first_key.as_slice() < end)
     }
 
     /// Returns `None` when the key is absent from this table, or `Some(option)` where
@@ -656,11 +693,14 @@ impl<E: Environment> SstTable<E> {
         if key > meta.last_key.as_slice() {
             return Ok(None);
         }
-        let entries = self.read_block(idx - 1)?;
-        match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-            Ok(pos) => Ok(Some(entries[pos].1.clone())),
-            Err(_) => Ok(None),
-        }
+        let buf = self.read_block_buf(idx - 1)?;
+        let mut found = None;
+        self.parse_block_entries(&buf, |entry_key, value| {
+            if entry_key == key {
+                found = Some(value.map(|v| v.to_vec()));
+            }
+        })?;
+        Ok(found)
     }
 
     fn scan_range(
@@ -672,6 +712,7 @@ impl<E: Environment> SstTable<E> {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        let mut buf = Vec::new();
         for (idx, meta) in self.blocks.iter().enumerate() {
             if meta.last_key.as_slice() < start {
                 continue;
@@ -679,11 +720,12 @@ impl<E: Environment> SstTable<E> {
             if meta.first_key.as_slice() >= end {
                 break;
             }
-            for (key, value) in self.read_block(idx)? {
-                if key.as_slice() >= start && key.as_slice() < end {
-                    out.push((key, value));
+            self.read_block_into(idx, &mut buf)?;
+            self.parse_block_entries(&buf, |key, value| {
+                if key >= start && key < end {
+                    out.push((key.to_vec(), value.map(|v| v.to_vec())));
                 }
-            }
+            })?;
         }
         Ok(out)
     }
@@ -796,14 +838,21 @@ impl<F: StorageFile> SstWriter<F> {
         }
         if self.block_buf.is_empty() {
             self.block_first = Some(key.to_vec());
+            self.block_last = Some(key.to_vec());
+        } else {
+            if let Some(previous) = &self.block_last {
+                assert!(
+                    previous.as_slice() < key,
+                    "SST writer keys must be strictly increasing"
+                );
+            }
+            if let Some(last) = &mut self.block_last {
+                last.clear();
+                last.extend_from_slice(key);
+            } else {
+                self.block_last = Some(key.to_vec());
+            }
         }
-        if let Some(previous) = &self.block_last {
-            assert!(
-                previous.as_slice() < key,
-                "SST writer keys must be strictly increasing"
-            );
-        }
-        self.block_last = Some(key.to_vec());
         self.block_buf.push(if value.is_some() {
             SST_ENTRY_PUT
         } else {
@@ -1206,11 +1255,17 @@ fn memtable_set(
     key: Vec<u8>,
     value: Option<Vec<u8>>,
 ) {
-    if let Some(previous) = memtable.get(&key) {
-        *memtable_bytes = memtable_bytes.saturating_sub(entry_bytes(&key, previous));
+    match memtable.entry(key) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            *memtable_bytes = memtable_bytes.saturating_sub(entry_bytes(entry.key(), entry.get()));
+            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key(), &value));
+            *entry.get_mut() = value;
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key(), &value));
+            entry.insert(value);
+        }
     }
-    *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(&key, &value));
-    memtable.insert(key, value);
 }
 
 fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &mut usize, op: BatchOp) {
@@ -1414,14 +1469,55 @@ impl<E: Environment> LsmStore<E> {
 
     /// Scans committed live key/value pairs ignoring any active transaction overlay.
     pub fn scan_committed(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.base_scan_current_live(start, end)
+    }
+
+    fn memtable_scan_live(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (key, value) in self
+            .memtable
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+        {
+            if let Some(value) = value {
+                out.push((key.clone(), value.clone()));
+            }
+        }
+        out
+    }
+
+    fn base_scan_current_live(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
         if start >= end {
             return Ok(Vec::new());
         }
-        Ok(self
-            .base_scan_current(start, end)?
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .collect())
+        if !self.tables.iter().any(|table| table.overlaps(start, end)) {
+            return Ok(self.memtable_scan_live(start, end));
+        }
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for table in &self.tables {
+            if !table.overlaps(start, end) {
+                continue;
+            }
+            for (key, value) in table.scan_range(start, end)? {
+                merged.insert(key, value);
+            }
+        }
+        for (key, value) in self
+            .memtable
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+        {
+            merged.insert(key.clone(), value.clone());
+        }
+        let mut out = Vec::with_capacity(merged.len());
+        for (key, value) in merged {
+            if let Some(value) = value {
+                out.push((key, value));
+            }
+        }
+        Ok(out)
     }
 
     fn base_scan_current(
@@ -1431,6 +1527,9 @@ impl<E: Environment> LsmStore<E> {
     ) -> IoResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         for table in &self.tables {
+            if !table.overlaps(start, end) {
+                continue;
+            }
             for (key, value) in table.scan_range(start, end)? {
                 merged.insert(key, value);
             }
@@ -1620,10 +1719,14 @@ impl<E: Environment> LsmStore<E> {
         if batch.is_empty() {
             return Ok(());
         }
-        let old_values = self.capture_old_values(batch)?;
+        let track_history = !self.txns.is_empty();
+        let old_values = if track_history {
+            Some(self.capture_old_values(batch)?)
+        } else {
+            None
+        };
         let next_version = self.next_commit_version()?;
-        let frame = encode_batch(batch)?;
-        self.append_wal_frame(&frame)?;
+        self.append_wal_with(batch_payload_len(batch), |buf| encode_batch_into(buf, batch))?;
         for op in batch.ops() {
             match op {
                 BatchOp::Put { key, value } => {
@@ -1655,7 +1758,11 @@ impl<E: Environment> LsmStore<E> {
                 }
             }
         }
-        self.record_commit(old_values, next_version);
+        if let Some(old_values) = old_values {
+            self.record_commit(old_values, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
         Ok(())
     }
 
@@ -1940,8 +2047,11 @@ impl<E: Environment> LsmStore<E> {
         self.config
     }
 
-    fn append_wal_frame(&mut self, frame: &[u8]) -> IoResult<()> {
-        self.wal_mut().append(frame)?;
+    fn append_wal_with<F>(&mut self, payload_capacity: usize, encode: F) -> IoResult<()>
+    where
+        F: FnOnce(&mut Vec<u8>) -> IoResult<()>,
+    {
+        self.wal_mut().append_with(payload_capacity, encode)?;
         self.unsynced_frames = self.unsynced_frames.saturating_add(1);
         let should_sync = match self.config.sync_policy {
             SyncPolicy::OnFlush => false,
@@ -2205,20 +2315,29 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
                 },
             );
         }
-        let old = self.base_get_current(key)?;
+        let track_history = !self.txns.is_empty();
+        let old = if track_history {
+            Some(self.base_get_current(key)?)
+        } else {
+            None
+        };
         let next_version = self.next_commit_version()?;
-        let mut frame = Vec::with_capacity(9 + key.len() + value.len());
-        encode_put_into(&mut frame, key, value)?;
-        self.append_wal_frame(&frame)?;
+        self.append_wal_with(9 + key.len() + value.len(), |buf| {
+            encode_put_into(buf, key, value)
+        })?;
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
             key.to_vec(),
             Some(value.to_vec()),
         );
-        let mut changes = BTreeMap::new();
-        changes.insert(key.to_vec(), old);
-        self.record_commit(changes, next_version);
+        if let Some(old) = old {
+            let mut changes = BTreeMap::new();
+            changes.insert(key.to_vec(), old);
+            self.record_commit(changes, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
         Ok(())
     }
 
@@ -2232,20 +2351,27 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
                 },
             );
         }
-        let old = self.base_get_current(key)?;
+        let track_history = !self.txns.is_empty();
+        let old = if track_history {
+            Some(self.base_get_current(key)?)
+        } else {
+            None
+        };
         let next_version = self.next_commit_version()?;
-        let mut frame = Vec::with_capacity(5 + key.len());
-        encode_delete_into(&mut frame, key)?;
-        self.append_wal_frame(&frame)?;
+        self.append_wal_with(5 + key.len(), |buf| encode_delete_into(buf, key))?;
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
             key.to_vec(),
             None,
         );
-        let mut changes = BTreeMap::new();
-        changes.insert(key.to_vec(), old);
-        self.record_commit(changes, next_version);
+        if let Some(old) = old {
+            let mut changes = BTreeMap::new();
+            changes.insert(key.to_vec(), old);
+            self.record_commit(changes, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
         Ok(())
     }
 
@@ -2264,27 +2390,26 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         if start >= end {
             return Ok(Vec::new());
         }
-        let mut merged = match self.txns.get(&self.active_session) {
-            Some(txn) => {
-                let mut merged = if let Some(snapshot_version) = txn.snapshot_version {
-                    self.base_scan_at_snapshot(start, end, snapshot_version)?
-                } else {
-                    self.base_scan_current(start, end)?
-                };
-                for (key, value) in txn
-                    .overlay
-                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-                {
-                    merged.insert(key.clone(), value.clone());
-                }
-                merged
-            }
-            None => self.base_scan_current(start, end)?,
+        let Some(txn) = self.txns.get(&self.active_session) else {
+            return self.base_scan_current_live(start, end);
         };
-        let out = merged
-            .iter_mut()
-            .filter_map(|(k, v)| v.take().map(|v| (k.clone(), v)))
-            .collect();
+        let mut merged = if let Some(snapshot_version) = txn.snapshot_version {
+            self.base_scan_at_snapshot(start, end, snapshot_version)?
+        } else {
+            self.base_scan_current(start, end)?
+        };
+        for (key, value) in txn
+            .overlay
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+        {
+            merged.insert(key.clone(), value.clone());
+        }
+        let mut out = Vec::with_capacity(merged.len());
+        for (key, value) in merged {
+            if let Some(value) = value {
+                out.push((key, value));
+            }
+        }
         Ok(out)
     }
 
