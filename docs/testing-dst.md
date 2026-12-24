@@ -71,6 +71,37 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - **Cold-backed RowStore**: `dst_mvcc` verifies checkpointed values move to the cold snapshot index (`in_memory_version_keys() == 0`), reads/scans come from disk, active MVCC snapshots survive checkpoints that hydrate the old baseline, and reopen/recovery preserves MVCC state.
 - **At-rest encryption**: `axion-crypto` tests deterministic nonce derivation from `Environment::random_u64`, XChaCha20-Poly1305 file/snapshot roundtrips, tamper/wrong-key/truncation rejection, ciphertext non-disclosure, decoder fuzzing on random envelopes, and transparent `EncryptedEnv` random-access blocks, sparse holes, truncate/grow, RowStore/LsmStore checkpoints, and raw-file plaintext non-disclosure.
 
+## Differential SQL Correctness Against SQLite
+
+`scripts/sql_diff_sqlite.py` is a deterministic, stdlib-only differential SQL harness. It starts `axion serve` on an ephemeral loopback address with a temporary data directory, speaks to it with the minimal PGWire v3 client pattern from `scripts/bench_compare.py`, and runs the same SQL matrix against SQLite (`sqlite3`) on identical schema/data generated from `--seed` and `--rows`.
+
+```sh
+# Build an axion binary (or pass an existing path via --axion-bin)
+cargo build -p axion-cli
+
+python3 scripts/sql_diff_sqlite.py --axion-bin target/debug/axion \
+    --rows 32 --seed 42 --json-out sql-diff.json
+
+python3 scripts/sql_diff_sqlite.py --axion-bin target/debug/axion --json
+python3 scripts/sql_diff_sqlite.py --self-check
+```
+
+Coverage (99 cases / 146 executed statement checks at the default matrix; **non-exhaustive**):
+- NULL/three-valued-logic predicates, `IN`/`NOT IN` (including NULL), `BETWEEN`/`NOT BETWEEN`, boolean columns/predicates
+- `LIKE`/`NOT LIKE` (SQLite `PRAGMA case_sensitive_like=ON` aligns ASCII case sensitivity), `LOWER(name) LIKE` portable case-insensitive equivalent
+- inner/left joins, aggregates/`GROUP BY`/`HAVING`, global aggregates over empty input, `DISTINCT`, `ORDER BY`/`LIMIT`/`OFFSET`
+- `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `CASE`, `CAST`, checked NULL-propagating arithmetic, scalar functions
+- correlated/uncorrelated subqueries and non-recursive/chained CTEs
+- views, materialized views (`CREATE MATERIALIZED VIEW`/`REFRESH MATERIALIZED VIEW` on Axion; plain SQLite `VIEW` queried after each refresh)
+- transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), savepoint rollback, constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `FOREIGN KEY`) and `ON CONFLICT` upsert/do-nothing
+- `DATE`/`TIMESTAMP` basic comparisons/ordering via ISO string literals, window functions (`ROW_NUMBER`, `RANK`, `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` over partitions/running frames), ASCII bytewise collation
+
+Normalization/type handling: column names compare case-insensitively; Axion PGWire boolean `t`/`f` normalizes to SQLite `1`/`0`; numeric cells canonicalize through `Decimal` (`20 == 20.0`, no epsilon tolerance); text/date/timestamp values compare as exact strings; results without `ORDER BY` are sorted canonically before comparison while `ORDER BY` cases compare order exactly. Per-dept salary averages are constructed to be exact integers to avoid float formatting differences.
+
+Known dialect differences are explicitly skipped and reported: `ILIKE` (SQLite lacks it), raw boolean literal output (`t`/`f` vs `1`/`0`), typed `DATE '...'`/`TIMESTAMP '...'` literals, `INTERSECT ALL`/`EXCEPT ALL`, `COLLATE NOCASE`/Unicode collation, and scalar subqueries in the `SELECT` projection (rejected by Axion's parser; scalar subqueries in `WHERE` are covered). `axion serve` is run unauthenticated with default settings; SQLite uses in-memory DB with `PRAGMA foreign_keys=ON`.
+
+Verified locally at rows=12/32/64 across multiple seeds (e.g. `--rows 12 --seed 42`: **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**). `--json-out` writes full per-failure details, first differing query/result, and skipped-case reasons; exit code is non-zero on any mismatch. This matrix is a confidence aid, not a complete SQL conformance suite; non-ASCII/locale collation, recursive CTEs, `RIGHT`/`FULL` joins, `NULLS FIRST/LAST`, and broad type/dialect edge cases are not asserted.
+
 ## Formal Verification (Kani)
 
 Kani harnesses are compiled only under `#[cfg(kani)]`, so normal workspace builds and tests do not depend on Kani. Run them with Kani 0.68.0 (CBMC 6.11.0):
