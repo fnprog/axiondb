@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "axion.fullname" . }}-config
+  labels:
+    {{- include "axion.labels" . | nindent 4 }}
+data:
+  # Rendered by the init container: admin_token is substituted from the
+  # Secret at pod startup into a memory-backed emptyDir, never stored here.
+  axion.json.tmpl: |
+{{ include "axion.configJson" . | indent 4 }}

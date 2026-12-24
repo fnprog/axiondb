@@ -1,0 +1,250 @@
+{{- $secretItems := list -}}
+{{- if .Values.auth.usersFile.enabled -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.usersFile.secretKey "path" "users.txt") -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.enabled .Values.auth.jwt.hs256SecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.jwt.hs256SecretKey "path" "jwt-hs256-secret") -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.enabled .Values.auth.jwt.jwksSecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.jwt.jwksSecretKey "path" "jwks.json") -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.enabled .Values.auth.jwt.oidcTlsCaSecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.jwt.oidcTlsCaSecretKey "path" "oidc-ca.pem") -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.onlineBackup.keySecretKey "path" "online-backup.key") -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "axion.fullname" . }}
+  labels:
+    {{- include "axion.labels" . | nindent 4 }}
+spec:
+  # Single writer: never scale above one or use RollingUpdate on the RWO PVC.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "axion.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "axion.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "axion.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: render-config
+          image: {{ include "axion.initImage" . }}
+          imagePullPolicy: {{ .Values.initImage.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              set -eu
+              escaped=$(printf '%s' "$AXION_ADMIN_TOKEN" | sed 's/[\\&|]/\\&/g')
+              sed "s|__AXION_ADMIN_TOKEN__|${escaped}|g" /config-template/axion.json.tmpl > /etc/axion/axion.json
+              chmod 0600 /etc/axion/axion.json
+              {{ if .Values.auth.usersFile.enabled }}
+              cp /etc/axion-secret/users.txt {{ .Values.auth.usersFile.path }}
+              chmod 0600 {{ .Values.auth.usersFile.path }}
+              {{ end }}
+              {{ if and .Values.auth.jwt.enabled .Values.auth.jwt.hs256SecretKey }}
+              cp /etc/axion-secret/jwt-hs256-secret /etc/axion/jwt-hs256-secret
+              chmod 0600 /etc/axion/jwt-hs256-secret
+              {{ end }}
+              {{ if and .Values.auth.jwt.enabled .Values.auth.jwt.jwksSecretKey }}
+              cp /etc/axion-secret/jwks.json /etc/axion/jwks.json
+              chmod 0600 /etc/axion/jwks.json
+              {{ end }}
+              {{ if and .Values.auth.jwt.enabled .Values.auth.jwt.oidcTlsCaSecretKey }}
+              cp /etc/axion-secret/oidc-ca.pem /etc/axion/oidc-ca.pem
+              chmod 0644 /etc/axion/oidc-ca.pem
+              {{ end }}
+              {{ if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey }}
+              cp /etc/axion-secret/online-backup.key /etc/axion/online-backup.key
+              chmod 0600 /etc/axion/online-backup.key
+              {{ end }}
+          env:
+            - name: AXION_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: {{ .Values.secretKeys.adminToken }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config-template
+              mountPath: /config-template
+              readOnly: true
+            - name: config
+              mountPath: /etc/axion
+            {{- if $secretItems }}
+            - name: secret-files
+              mountPath: /etc/axion-secret
+              readOnly: true
+            {{- end }}
+      containers:
+        - name: axion
+          image: {{ include "axion.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/axion
+          args:
+            - serve
+            - --config
+            - /etc/axion/axion.json
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: pgwire
+              containerPort: {{ include "axion.pgPort" . }}
+              protocol: TCP
+          env:
+            {{- if .Values.config.dataKeyEnv }}
+            - name: {{ .Values.config.dataKeyEnv }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: {{ .Values.secretKeys.dataKey }}
+            {{- end }}
+            {{- if and .Values.onlineBackup.enabled .Values.onlineBackup.keyEnv }}
+            - name: {{ .Values.onlineBackup.keyEnv }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: {{ .Values.onlineBackup.keyEnvSecretKey }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.config.dataDir }}
+            - name: config
+              mountPath: /etc/axion
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: {{ .Values.tls.mountPath }}
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "axion.fullname" .)) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: config-template
+          configMap:
+            name: {{ include "axion.fullname" . }}-config
+        {{- if $secretItems }}
+        - name: secret-files
+          secret:
+            secretName: {{ .Values.existingSecret }}
+            defaultMode: 0440
+            items:
+              {{- range $secretItems }}
+              - key: {{ .key | quote }}
+                path: {{ .path | quote }}
+              {{- end }}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.tls.certKey | quote }}
+                path: {{ .Values.tls.certKey | quote }}
+              - key: {{ .Values.tls.privateKeyKey | quote }}
+                path: {{ .Values.tls.privateKeyKey | quote }}
+        {{- end }}
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

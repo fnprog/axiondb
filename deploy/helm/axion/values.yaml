@@ -1,0 +1,168 @@
+# Production Helm values for the single-node AxionDB chart.
+# The chart always runs exactly one replica: axion serve is single-writer.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: axiondb
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+initImage:
+  repository: busybox
+  tag: "1.37"
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Existing Secret containing admin-token, data-key, users.txt and optional
+# JWT/OIDC/online-backup material. Use examples/secret.example.yaml as a
+# starting point; never commit real Secret values.
+existingSecret: axion-secrets
+secretKeys:
+  adminToken: admin-token
+  dataKey: data-key
+
+tls:
+  enabled: true
+  # kubernetes.io/tls Secret with tls.crt/tls.key (or the keys below).
+  existingSecret: axion-tls
+  certKey: tls.crt
+  privateKeyKey: tls.key
+  mountPath: /etc/axion-tls
+
+auth:
+  requireAuth: true
+  usersFile:
+    # Copies users.txt from existingSecret into memory with mode 0600 before
+    # startup so the server's Unix user_file permission check passes.
+    enabled: true
+    secretKey: users.txt
+    path: /etc/axion/users.txt
+  jwt:
+    enabled: false
+    # Optional keys in existingSecret. File-mounted paths are rendered into
+    # jwt_hs256_secret_file / jwks_file / oidc_tls_ca_file so values stay out
+    # of the ConfigMap.
+    hs256SecretKey: jwt-hs256-secret
+    jwksSecretKey: ""
+    oidcTlsCaSecretKey: ""
+    oidcDiscoveryUrl: ""
+    issuer: ""
+    audience: ""
+
+config:
+  addr: "0.0.0.0:5432"
+  dataDir: "/var/lib/axion"
+  maintenanceIntervalMs: 1000
+  # Admin HTTP is plaintext; keep it loopback-only (never expose in Service).
+  adminAddr: "127.0.0.1:9090"
+  requireTls: true
+  # Env var containing the single 64-hex at-rest data key, injected from
+  # existingSecret/secretKeys.dataKey. Leave empty only for non-production.
+  dataKeyEnv: "AXION_DATA_KEY"
+  apiKeysFile: "/var/lib/axion/state/api_keys.json"
+  auditFile: "/var/lib/axion/state/audit.jsonl"
+  quotaFile: "/var/lib/axion/state/quotas.json"
+  metricsFile: "/var/lib/axion/state/metrics.json"
+  maxConnections: 128
+  readTimeoutMs: 30000
+  writeTimeoutMs: 30000
+  idleTimeoutMs: 600000
+  shutdownGraceMs: 5000
+  # Optional raw JSON keys merged into axion.json for forward compatibility
+  # with newer binaries. The server still rejects unknown/invalid keys.
+  extra: {}
+
+onlineBackup:
+  enabled: false
+  # Use a path on a mounted volume; defaults to the data PVC. Mount a separate
+  # PVC through extraVolumes/extraVolumeMounts for production backup isolation.
+  repo: "/var/lib/axion/backups"
+  prefix: axion
+  incremental: false
+  # File-mode key ring from existingSecret (rendered as online_backup_key_file).
+  keySecretKey: ""
+  # Env-mode key ring: env var name plus existingSecret key
+  # (rendered as online_backup_key_env).
+  keyEnv: ""
+  keyEnvSecretKey: ""
+
+extraArgs: []
+extraEnv: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 5432
+  annotations: {}
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  # Set a block/local SSD-backed StorageClass in production; empty uses the
+  # cluster default StorageClass.
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+  keep: true
+  annotations: {}
+  # Extra labels on the PVC.
+  labels: {}
+
+networkPolicy:
+  enabled: true
+  # Optional list of NetworkPolicyPeer entries restricting PGWire ingress.
+  from: []
+  # Optional egress rules. Empty leaves egress unrestricted (needed for
+  # OIDC/LDAP unless restricted explicitly).
+  egress: []
+
+podDisruptionBudget:
+  enabled: true
+  # Single replica: minAvailable 1 protects the volume from voluntary drains,
+  # but blocks node drains until you disable/delete the PDB for maintenance.
+  minAvailable: 1
+  maxUnavailable: null
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+terminationGracePeriodSeconds: 30
+# Keep this headroom above config.shutdownGraceMs so SIGTERM can drain/flush.
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+probes:
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 30
+  readiness:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+extraVolumes: []
+extraVolumeMounts: []

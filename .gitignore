@@ -8,3 +8,6 @@ Thumbs.db
 # Local sync example data
 /axion_sync_data
 node_modules/
+
+# Release packaging output
+/dist/

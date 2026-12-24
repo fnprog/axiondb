@@ -1,0 +1,33 @@
+AxionDB {{ .Chart.AppVersion }} installed as release {{ .Release.Name }}.
+
+This chart runs one non-root, read-only-root filesystem Pod against a
+ReadWriteOnce PVC. Do not scale it above one replica.
+
+Required secrets (create these before or immediately after install):
+  - Secret {{ .Values.existingSecret }} with keys:
+      {{ .Values.secretKeys.adminToken }}   : single-line admin bearer token (openssl rand -hex 32)
+      {{ .Values.secretKeys.dataKey }}      : 64-hex at-rest data key (openssl rand -hex 32)
+      {{ .Values.auth.usersFile.secretKey }} : user:role:password lines (roles read_only, read_write, admin)
+  {{- if .Values.tls.enabled }}
+  - TLS Secret {{ .Values.tls.existingSecret }} with {{ .Values.tls.certKey }} and {{ .Values.tls.privateKeyKey }} PEM data
+  {{- end }}
+See deploy/helm/axion/examples/secret.example.yaml and the chart README.
+
+Check rollout and logs:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "axion.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "axion.fullname" . }} -f
+
+Run a smoke query over TLS from a client Pod/host using the Service:
+  {{ include "axion.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Admin HTTP is loopback-only and plaintext; use exec probes or a debug container
+in the Pod network namespace. Restart the Pod after Secret/TLS/config changes.
+
+{{- if .Values.podDisruptionBudget.enabled }}
+The PodDisruptionBudget keeps minAvailable={{ .Values.podDisruptionBudget.minAvailable }}.
+For a single replica this blocks voluntary node drains; delete/disable the PDB
+during planned maintenance.
+{{- end }}
+{{- if .Values.persistence.keep }}
+The PVC carries helm.sh/resource-policy: keep so uninstall does not delete data.
+{{- end }}

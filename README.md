@@ -245,6 +245,13 @@ library/simulator-only; `axion serve` is the supported single-node deployment):
   encrypted incremental backup/verify/prune
 - [deploy/kubernetes/axion.yaml](deploy/kubernetes/axion.yaml) and
   [deploy/kubernetes/README.md](deploy/kubernetes/README.md) — single-node manifest
+- [deploy/helm/axion](deploy/helm/axion) — production Helm chart (Deployment,
+  Service, PVC, ServiceAccount, NetworkPolicy, PodDisruptionBudget, existingSecret
+  admin/data/users/JWT/TLS support, schema/validation notes)
+- [scripts/docker_smoke.sh](scripts/docker_smoke.sh) — Docker build + TLS/admin/psql
+  smoke test and `--dry-run` static checks
+- [scripts/package_release.sh](scripts/package_release.sh) — release tar.gz +
+  SHA-256 packaging for binary/config/docs/systemd/Kubernetes/Helm
 - [deploy/healthcheck.sh](deploy/healthcheck.sh) — dependency-free admin health probe
 
 ## Time Travel, CDC, Lakehouse & Transactions

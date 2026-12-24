@@ -1,0 +1,187 @@
+# AxionDB Helm Chart
+
+Production Helm chart for the supported **single-node** deployment of AxionDB:
+one `axion serve --config /etc/axion/axion.json` process, one replica,
+`ReadWriteOnce` data PVC, `Recreate` strategy, non-root uid/gid `10001`,
+read-only root filesystem, dropped capabilities, and loopback-only admin HTTP.
+
+`axion serve` is single-writer; there is no supported HA, leader election, or
+rolling upgrade with mixed versions on one data directory. Do not scale this
+chart above one replica.
+
+## Prerequisites
+
+- Kubernetes 1.25+ (PodDisruptionBudget `policy/v1`, NetworkPolicy `networking.k8s.io/v1`).
+- Helm 3.
+- An image built from this repository's `Dockerfile` (or compatible image) with
+  `/usr/local/bin/axion` and `/usr/local/bin/axion-healthcheck`. The chart sets
+  `command: /usr/local/bin/axion` and `args: serve --config /etc/axion/axion.json`.
+- A block/local SSD-backed StorageClass for the data PVC (NFS is not validated
+  for WAL/fsync correctness).
+- Secrets created before install (or immediately after, before the Pod starts):
+  - `existingSecret` (default `axion-secrets`) with keys:
+    - `admin-token` (`secretKeys.adminToken`): single-line bearer token for admin
+      HTTP except `/health`; generate with `openssl rand -hex 32`.
+    - `data-key` (`secretKeys.dataKey`): single 64-hex (32-byte)
+      XChaCha20-Poly1305 at-rest key, not a backup key ring; generate with
+      `openssl rand -hex 32`.
+    - `users.txt` (`auth.usersFile.secretKey`): SCRAM users as
+      `user:role:password` lines, roles `read_only`, `read_write`, or `admin`;
+      blank lines and `#` comments are skipped.
+    - Optional, when enabled in values: JWT HS256 secret, JWKS JSON, OIDC CA PEM,
+      or online-backup key ring.
+  - `tls.existingSecret` (default `axion-tls`, type `kubernetes.io/tls`) with
+    `tls.crt` and `tls.key` PEM data (or the keys configured in `tls.certKey` /
+    `tls.privateKeyKey`). A real cert is required because the chart listens on
+    `0.0.0.0:5432` with `require_tls: true`.
+
+[`examples/secret.example.yaml`](examples/secret.example.yaml) is a placeholder
+template; never commit real Secret values. Example:
+
+```sh
+kubectl create namespace axion
+printf 'app:read_write:%s\n' "$(openssl rand -hex 16)" > ./users.txt
+chmod 0600 ./users.txt
+kubectl -n axion create secret generic axion-secrets \
+  --from-literal=admin-token="$(openssl rand -hex 32)" \
+  --from-literal=data-key="$(openssl rand -hex 32)" \
+  --from-file=users.txt=./users.txt
+kubectl -n axion create secret tls axion-tls \
+  --cert=fullchain.pem --key=privkey.pem
+```
+
+Use `--from-literal` (or strip trailing newlines with `tr -d '\n'`) for
+`admin-token`: it must be a single line and the chart's init container
+substitutes it into JSON; a newline would produce an invalid config and fail
+startup closed.
+
+## Install and upgrade
+
+```sh
+helm upgrade --install axion deploy/helm/axion \
+  --namespace axion --create-namespace \
+  --set existingSecret=axion-secrets \
+  --set tls.existingSecret=axion-tls \
+  --set image.repository=your-registry/axiondb \
+  --set image.tag=VERSION \
+  --set persistence.storageClassName=fast-ssd \
+  --set persistence.size=20Gi
+
+kubectl -n axion rollout status deployment/axion
+kubectl -n axion logs deployment/axion -f
+```
+
+Take and verify an encrypted backup first, then apply upgrades in a maintenance
+window. `Recreate` stops the old Pod before starting the new one; keep the old
+image digest for rollback. Restart the Pod after changing secrets/config/TLS
+(`kubectl -n axion rollout restart deployment/axion`) because files are read at
+startup only (the ConfigMap has a checksum annotation, Secrets do not auto-restart
+Pods).
+
+Uninstall keeps the PVC when `persistence.keep=true` (default) via
+`helm.sh/resource-policy: keep`; delete the PVC manually only when you truly want
+to destroy data.
+
+## What the chart renders
+
+- **Secret handling**: `existingSecret` is referenced with `secretKeyRef` for
+  admin token/data key/env-key-ring and mounted read-only for user/JWT/OIDC/backup
+  files. The `render-config` init container renders the ConfigMap JSON template
+  into a memory-backed `emptyDir` at `/etc/axion/axion.json` (mode `0600`),
+  substituting `__AXION_ADMIN_TOKEN__` from the Secret so the admin token never
+  appears in the ConfigMap or values. It copies `users.txt` (and optional JWT/OIDC/
+  online-backup files) into the same memory volume; `users.txt` is mode `0600`
+  owned by uid `10001`, satisfying the server's Unix permission check (`mode &
+  0o077 == 0`). TLS cert/key are mounted read-only from `tls.existingSecret`
+  (mode `0440`, group-readable via `fsGroup: 10001`).
+  - `admin_token` is substituted with `sed`; use a single-line token containing
+    no `"` or newline (the documented 64-hex token format is safe).
+- **Deployment**: one replica, `Recreate`, `runAsNonRoot`, uid/gid `10001`,
+  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities:
+  drop: [ALL]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken:
+  false`, `/tmp` in-memory tmpfs, startup/readiness/liveness exec probes using
+  `/usr/local/bin/axion-healthcheck` against loopback `/health`, `terminationGracePeriodSeconds: 30`
+  (keep above `config.shutdownGraceMs`, default 5000 ms, so SIGTERM can drain and
+  flush state). `data_dir` is on the PVC; state files default under
+  `/var/lib/axion/state/`.
+- **Service**: `ClusterIP` publishing only PGWire (default port 5432). No admin
+  port, no Ingress, and no admin Service: admin HTTP is plaintext and must stay
+  loopback/private (use `kubectl exec` probes or a temporary debug container in
+  the Pod network namespace).
+- **PersistentVolumeClaim**: created unless `persistence.existingClaim` is set;
+  `ReadWriteOnce`, `helm.sh/resource-policy: keep` by default. Adjust
+  `storageClassName`/size for your workload (plan for live data + WAL + snapshots/
+  compaction headroom; see `docs/deployment.md`). Online backup repository defaults
+  to `/var/lib/axion/backups` on this PVC; for production isolation mount a
+  separate volume via `extraVolumes`/`extraVolumeMounts` and set
+  `onlineBackup.repo` to it.
+- **ServiceAccount**: created by default with no token automount; disable with
+  `serviceAccount.create=false` and set `serviceAccount.name`.
+- **NetworkPolicy**: default ingress allows only TCP on the configured PGWire
+  port; `networkPolicy.from` narrows clients by namespace/pod selector. Egress
+  is unrestricted unless `networkPolicy.egress` is set (needed for OIDC/LDAP
+  unless you restrict it).
+- **PodDisruptionBudget**: default `minAvailable: 1`. With one replica this blocks
+  voluntary node drains/evictions until disabled for maintenance; set
+  `podDisruptionBudget.enabled=false` or adjust during planned operations.
+
+## Values and config schema mapping
+
+The rendered `axion.json` uses the strict `axion serve --config` schema (see
+`docs/deployment.md` and the root `README.md`); unknown/duplicate/wrong-typed keys
+fail startup before binding or opening `data_dir`. Values map to the current
+schema as follows:
+
+| Chart values | `axion.json` key | Notes |
+| --- | --- | --- |
+| `config.addr` | `addr` | Default `0.0.0.0:5432`; non-loopback requires TLS with `require_tls`. |
+| `config.dataDir` | `data_dir` | Default `/var/lib/axion`; must match a writable mounted volume (PVC). |
+| `config.maintenanceIntervalMs` | `maintenance_interval_ms` | Default `1000`; `0` disables background maintenance. |
+| `config.adminAddr` | `admin_addr` | Default loopback `127.0.0.1:9090`; required by probes. |
+| `existingSecret` / `secretKeys.adminToken` | `admin_token` | Rendered at pod start from Secret via init container; placeholder never stored in ConfigMap. |
+| `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
+| `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
+| `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap. |
+| `config.dataKeyEnv` | `data_key_env` | Default `AXION_DATA_KEY`; env injected from `existingSecret/secretKeys.dataKey`. |
+| `auth.requireAuth` | `require_auth` | Default true; requires users file or JWT auth (validated by chart). |
+| `config.apiKeysFile` | `api_keys_file` | Default `/var/lib/axion/state/api_keys.json`; empty omits. |
+| `config.auditFile` | `audit_file` | Default `/var/lib/axion/state/audit.jsonl`; empty omits. |
+| `config.quotaFile` | `quota_file` | Default `/var/lib/axion/state/quotas.json`; empty omits. |
+| `config.metricsFile` | `metrics_file` | Default `/var/lib/axion/state/metrics.json`; empty omits. |
+| `config.maxConnections` | `max_connections` | Default `128`; must be `> 0` when set; null omits. |
+| `config.readTimeoutMs` / `writeTimeoutMs` / `idleTimeoutMs` | `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms` | Defaults 30000/30000/600000; must be `> 0` when set; null omits. |
+| `config.shutdownGraceMs` | `shutdown_grace_ms` | Default `5000`; `0` detaches immediately. Keep `terminationGracePeriodSeconds` above this. |
+| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env. |
+| `config.extra` | arbitrary keys | Merged into config JSON for forward compatibility; chart rejects overriding chart-managed keys, and the server strict parser still rejects unknown/invalid keys. `allow_insecure` is never rendered (CLI-only). |
+
+Deliberately not in values: `allow_insecure` (CLI-only escape hatch; never
+production), direct `users`/`jwt_hs256_secret`/`data_key_file`/`online_backup_key_*`
+inline values containing secrets (use Secret files or env modes above). If you
+need those schema keys, add them under `config.extra` only when the binary
+supports them and understand the secret may land in the ConfigMap.
+
+### Validation notes
+
+- The chart validates: non-empty `existingSecret`; non-empty loopback/configured
+  `config.adminAddr` (probes need it); `tls.enabled` when `config.requireTls` is
+  true and `tls.existingSecret` when TLS is enabled; data-key secret key when
+  `config.dataKeyEnv` is set; `auth.usersFile.path` under `/etc/axion/`;
+  authentication source present when `auth.requireAuth` is true; online backup
+  `repo` and key-env Secret key consistency. Values not passing fail `helm
+  template`/`install` before resources are applied.
+- The server performs the remaining strict validation at startup and fails closed
+  before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
+  TLS cert/key pairing and PEM load, non-loopback requirements, SCRAM user lines
+  and Unix `user_file` permissions (`mode & 0o077 == 0`), mutually exclusive key
+  sources, `max_connections > 0`, positive timeouts, state path uniqueness and
+  parent-file checks, online backup repo/key validation, and `require_auth`
+  without configured auth. Check `kubectl logs` for startup errors.
+- Admin HTTP has **no TLS listener** in the current schema and remains plaintext;
+  bind loopback and use an authenticating proxy if remote access is ever needed.
+  The chart never exposes port 9090 through the Service or Ingress. `/health` is
+  unauthenticated; all other routes need the bearer token.
+- Pods need the `users.txt` key in `existingSecret` whenever
+  `auth.usersFile.enabled=true` (default); otherwise the pod stays Pending with a
+  missing secret key error, which is fail-closed.
+- Values marked null in YAML can be removed from the rendered config (for optional
+  numeric/state fields); defaults shown above are production-oriented.

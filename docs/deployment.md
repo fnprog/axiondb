@@ -62,6 +62,144 @@ axion serve --config /etc/axion/axion.json
 No secrets are baked into the image. Mount the config, credentials, and TLS files at
 runtime. The image runs as uid/gid `10001:10001` with `/var/lib/axion` as the data volume.
 
+Static and Docker smoke validation for the packaged image:
+
+```sh
+scripts/docker_smoke.sh --dry-run   # static checks (no Docker daemon required)
+scripts/docker_smoke.sh             # build image + full container smoke test
+```
+
+A full run builds `axiondb:smoke` (override with `--image`/`AXION_SMOKE_IMAGE`,
+or use `--skip-build` for an existing image), generates an ephemeral admin token,
+data key, SCRAM user, and self-signed TLS cert/key, and starts the container with
+non-root/read-only-rootfs flags, a tmpfs `/tmp`, and a named data volume. It
+checks admin `/health` and authenticated `/config` via the in-image
+`axion-healthcheck`, runs `psql` `SELECT 42` over TLS, sends `SIGTERM`, requires
+exit code `0` within the grace period, and verifies the operational state files
+were flushed to the volume. It needs a reachable Docker daemon plus `openssl` and
+`psql`; if Docker is unavailable it exits with a clear error, so use `--dry-run`
+in environments without Docker.
+
+## Kubernetes with Helm
+
+The production chart lives in
+[`deploy/helm/axion/`](../deploy/helm/axion/) with full values/schema notes in
+[`deploy/helm/axion/README.md`](../deploy/helm/axion/README.md); the standalone
+raw manifest remains in [`deploy/kubernetes/axion.yaml`](../deploy/kubernetes/axion.yaml).
+The chart is single-node only (one replica, `Recreate`, `ReadWriteOnce` PVC,
+non-root uid/gid `10001`, read-only root filesystem, dropped capabilities,
+loopback-only admin HTTP).
+
+1. Create the required Secrets (never commit real values; see
+   [`deploy/helm/axion/examples/secret.example.yaml`](../deploy/helm/axion/examples/secret.example.yaml)):
+   - `existingSecret` (default `axion-secrets`): `admin-token` (single-line
+     admin bearer token, `openssl rand -hex 32`), `data-key` (single 64-hex
+     at-rest data key, `openssl rand -hex 32`), `users.txt` (`user:role:password`
+     lines; roles `read_only`, `read_write`, `admin`). Optional keys support JWT
+     HS256 secret (`jwt_hs256_secret_file`), JWKS (`jwks_file`), OIDC CA
+     (`oidc_tls_ca_file`), and online-backup key ring
+     (`online_backup_key_file`/`online_backup_key_env`). The `render-config` init
+     container renders `axion.json` and copies `users.txt` into a memory-backed
+     `emptyDir` (`/etc/axion`) with mode `0600`, so the server's Unix `user_file`
+     permission check passes and the admin token is never in a ConfigMap.
+   - `tls.existingSecret` (default `axion-tls`, `kubernetes.io/tls`):
+     `tls.crt` + `tls.key` PEM data, mounted read-only at `/etc/axion-tls`.
+2. Install or upgrade (set a real image registry/tag/digest, StorageClass, and
+   PVC size):
+
+```sh
+kubectl create namespace axion
+helm upgrade --install axion deploy/helm/axion \
+  --namespace axion \
+  --set existingSecret=axion-secrets \
+  --set tls.existingSecret=axion-tls \
+  --set image.repository=registry.example/axiondb \
+  --set image.tag=VERSION \
+  --set persistence.storageClassName=fast-ssd \
+  --set persistence.size=20Gi
+kubectl -n axion rollout status deployment/axion
+```
+
+The chart renders the current strict `axion serve --config` schema: `addr`,
+`data_dir`, `maintenance_interval_ms`, loopback `admin_addr`/`admin_token`, TLS
+cert/key + `require_tls`, `user_file`, optional JWT/OIDC (`jwt_hs256_secret_file`,
+`jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `jwt_issuer`,
+`jwt_audience`), `data_key_env`, `require_auth`, the four durable operational state
+files under `/var/lib/axion/state/`, connection cap/timeouts,
+`shutdown_grace_ms`, and the `online_backup_*` repository/prefix/incremental/key
+fields. Values marked null/empty are omitted; `config.extra` merges additional
+keys only for binaries that actually support them (the strict parser still
+rejects unknown keys). `allow_insecure` is never rendered. Chart validation fails
+early for missing `existingSecret`/TLS, TLS-disabled with `require_tls`, missing
+auth source with `require_auth`, invalid users-file path, and inconsistent online
+backup key settings; the server performs the remaining fail-closed startup
+validation (schema types, PEM parsing, credentials, state paths, online backup
+repo/key). Admin HTTP has no TLS listener and stays loopback-only in the current
+schema; the chart publishes only PGWire port 5432 through the Service, adds a
+NetworkPolicy allowing only that port ingress, a ServiceAccount with no token
+automount, and a PodDisruptionBudget (`minAvailable: 1`; disable for planned node
+drains). The PVC has `helm.sh/resource-policy: keep` by default.
+
+The chart's probes exec `/usr/local/bin/axion-healthcheck` against loopback
+`/health`; keep `terminationGracePeriodSeconds` (default 30s) above
+`shutdown_grace_ms` (default 5000ms) so SIGTERM drains and flushes operational
+state. Config/TLS/user/JWT changes are read at startup only: update the Secret
+and `kubectl -n axion rollout restart deployment/axion` (Helm's config checksum
+only rolls Pods for ConfigMap changes). Admin `/config`/`/metrics` checks require
+the bearer token and a debug container or `kubectl exec` against the loopback
+listener; never expose admin in a Service/Ingress. Take and verify an encrypted
+backup before upgrades; `Recreate` causes brief downtime and there is no rolling
+upgrade with mixed versions on one data directory.
+
+## Release Packaging
+
+Build a release tarball and SHA-256 checksum (default output `dist/`):
+
+```sh
+scripts/package_release.sh
+# explicit binary / no rebuild / custom output:
+scripts/package_release.sh --binary target/release/axion --out-dir dist --version 0.1.0
+scripts/package_release.sh --dry-run
+```
+
+It runs `cargo build --release --locked -p axion-cli --bin axion` unless
+`--skip-build`/`--binary` is supplied and writes
+`axion-<version>-linux-<arch>.tar.gz` plus `.sha256`. The archive contains:
+
+```text
+axion-<version>-linux-<arch>/
+  bin/axion                 # release CLI binary
+  bin/axion-healthcheck     # deploy/healthcheck.sh probe
+  etc/axion/axion.example.json
+  deploy/systemd/           # hardened units, env examples, backup script/timer
+  deploy/kubernetes/        # raw single-node manifest + README
+  deploy/helm/axion/        # production Helm chart + examples/README
+  deploy/docker-compose.yml
+  deploy/axion.example.json
+  deploy/healthcheck.sh
+  docs/                     # deployment, backup, operations, enterprise, ...
+  README.md
+```
+
+Install on a host (adapt paths to your policy):
+
+```sh
+version=0.1.0; arch=x86_64
+sha256sum -c "axion-${version}-linux-${arch}.tar.gz.sha256"
+tar -xzf "axion-${version}-linux-${arch}.tar.gz"
+cd "axion-${version}-linux-${arch}"
+sudo install -o root -g root -m 0755 bin/axion /usr/local/bin/axion
+sudo install -o root -g root -m 0755 bin/axion-healthcheck /usr/local/bin/axion-healthcheck
+sudo install -d -o root -g root -m 0755 /usr/share/doc/axiondb
+sudo cp -R docs/. /usr/share/doc/axiondb/
+sudo install -m 0644 etc/axion/axion.example.json /etc/axion/axion.example.json
+# then follow the systemd or Kubernetes/Helm steps using deploy/ from the archive
+```
+
+The package is unsigned (checksum detects corruption, not authenticity); verify the
+checksum against a separately published value and sign/attest artifacts in your
+release pipeline if required.
+
 ## Secure Config Generation
 
 Start from [`deploy/axion.example.json`](../deploy/axion.example.json). Production values
@@ -693,3 +831,5 @@ retry/reconnect behavior.
 - **Packaging limits**: the Dockerfile builds from source (needs registry/cargo network
   access at build time); no signed/published image, SBOM, or supply-chain attestations
   are produced by this repository. Pin/scan images in your registry before production.
+  `scripts/package_release.sh` produces unsigned tar.gz + SHA-256 checksums only; verify
+  checksums out of band or sign/attest in your release pipeline.
