@@ -12,10 +12,13 @@ use subtle::ConstantTimeEq;
 use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 
 use crate::audit::AuditLog;
-use crate::auth::{ApiKeyStore, PgServerConfig};
+use crate::auth::{ApiKeyError, ApiKeySpec, ApiKeyStore, PgRole, PgServerConfig};
+use crate::json::{parse_json, JsonValue};
 
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADMIN_CONNECTIONS: usize = 64;
+const MAX_ADMIN_HEADER_BYTES: usize = 8 * 1024;
+const MAX_ADMIN_BODY_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -109,15 +112,247 @@ fn token_matches(expected: &str, provided: &str) -> bool {
     expected.len() == provided.len() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
 }
 
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn read_request(
+    stream: &mut TcpStream,
+) -> Result<(String, Vec<u8>), (&'static str, &'static str)> {
+    let mut buf = Vec::with_capacity(1024);
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_ADMIN_HEADER_BYTES {
+            return Err((
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"request headers too large\"}",
+            ));
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => {
+                return Err(("400 Bad Request", "{\"error\":\"bad request\"}"));
+            }
+        }
+    };
+    if header_end > MAX_ADMIN_HEADER_BYTES {
+        return Err((
+            "431 Request Header Fields Too Large",
+            "{\"error\":\"request headers too large\"}",
+        ));
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut content_length = 0usize;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((
+                "400 Bad Request",
+                "{\"error\":\"unsupported transfer encoding\"}",
+            ));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| ("400 Bad Request", "{\"error\":\"invalid content-length\"}"))?;
+            if parsed > MAX_ADMIN_BODY_BYTES {
+                return Err((
+                    "413 Payload Too Large",
+                    "{\"error\":\"request body too large\"}",
+                ));
+            }
+            content_length = parsed;
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let mut chunk = vec![0u8; remaining.min(4096)];
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
+            _ => {
+                return Err(("400 Bad Request", "{\"error\":\"truncated request body\"}"));
+            }
+        }
+    }
+    Ok((head, body))
+}
+
+fn json_field_error(message: impl Into<String>) -> (String, String) {
+    let message = message.into();
+    (
+        "400 Bad Request".to_string(),
+        format!("{{\"error\":\"{}\"}}", json_escape(&message)),
+    )
+}
+
+fn optional_string(
+    obj: &std::collections::BTreeMap<String, JsonValue>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("field {field} must be a string or null")),
+    }
+}
+
+fn string_array(
+    obj: &std::collections::BTreeMap<String, JsonValue>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                JsonValue::String(value) => Ok(value.clone()),
+                _ => Err(format!("field {field} must be an array of strings")),
+            })
+            .collect(),
+        Some(_) => Err(format!("field {field} must be an array of strings")),
+    }
+}
+
+fn parse_create_key_spec(body: &[u8]) -> Result<ApiKeySpec, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "request body is not UTF-8".to_string())?;
+    let value = parse_json(text)?;
+    let obj = value.as_object()?;
+    const ALLOWED: [&str; 9] = [
+        "user",
+        "role",
+        "id",
+        "tenant",
+        "claims",
+        "tables",
+        "indexes",
+        "created_at",
+        "expires_at",
+    ];
+    if let Some(unknown) = obj.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
+        return Err(format!("unknown field {unknown}"));
+    }
+    let user = obj
+        .get("user")
+        .ok_or_else(|| "missing field user".to_string())?
+        .as_str()?
+        .to_string();
+    if user.is_empty() {
+        return Err("field user must not be empty".to_string());
+    }
+    let role = match obj
+        .get("role")
+        .ok_or_else(|| "missing field role".to_string())?
+        .as_str()?
+    {
+        "read_only" => PgRole::ReadOnly,
+        "read_write" => PgRole::ReadWrite,
+        "admin" => PgRole::Admin,
+        other => return Err(format!("invalid role {other}")),
+    };
+    let id = optional_string(obj, "id")?;
+    let tenant = optional_string(obj, "tenant")?;
+    let claims = match obj.get("claims") {
+        None | Some(JsonValue::Null) => std::collections::BTreeMap::new(),
+        Some(JsonValue::Object(map)) => {
+            let mut claims = std::collections::BTreeMap::new();
+            for (key, value) in map {
+                let JsonValue::String(value) = value else {
+                    return Err("field claims must map strings to strings".to_string());
+                };
+                claims.insert(key.clone(), value.clone());
+            }
+            claims
+        }
+        Some(_) => return Err("field claims must be an object".to_string()),
+    };
+    let tables = string_array(obj, "tables")?;
+    let indexes = string_array(obj, "indexes")?;
+    let created_at = match obj.get("created_at") {
+        None | Some(JsonValue::Null) => 0,
+        Some(value) => value.as_u64()?,
+    };
+    let expires_at = match obj.get("expires_at") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => Some(value.as_u64()?),
+    };
+    Ok(ApiKeySpec {
+        id,
+        user,
+        role,
+        tenant,
+        claims,
+        tables,
+        indexes,
+        created_at,
+        expires_at,
+    })
+}
+
+fn create_key_response(state: &AdminState, body: &[u8]) -> (String, String) {
+    let spec = match parse_create_key_spec(body) {
+        Ok(spec) => spec,
+        Err(message) => return json_field_error(message),
+    };
+    match state.api_keys.create(spec) {
+        Ok(created) => {
+            state.audit.record(
+                "admin",
+                PgRole::Admin,
+                "POST /keys",
+                true,
+                format!(
+                    "created API key id={} user={} role={}",
+                    created.id,
+                    created.metadata.user,
+                    created.metadata.role.as_str()
+                ),
+            );
+            state
+                .metrics
+                .inc("pgwire_admin_api_keys_created_total", &[], 1);
+            (
+                "201 Created".to_string(),
+                format!(
+                    "{{\"id\":\"{}\",\"api_key\":\"{}\",\"metadata\":{}}}",
+                    json_escape(&created.id),
+                    json_escape(&created.api_key),
+                    created.metadata.to_json()
+                ),
+            )
+        }
+        Err(ApiKeyError::Malformed(message)) => json_field_error(message),
+        Err(ApiKeyError::Duplicate(id)) => (
+            "409 Conflict".to_string(),
+            format!("{{\"error\":\"key id already exists\",\"id\":\"{}\"}}", json_escape(&id)),
+        ),
+        Err(err) => (
+            "500 Internal Server Error".to_string(),
+            format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string())),
+        ),
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
     let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
-    let mut request = [0u8; 8192];
-    let n = match stream.read(&mut request) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let (text, body) = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err((status, body)) => {
+            respond(&mut stream, status, "application/json", body);
+            return;
+        }
     };
-    let text = String::from_utf8_lossy(&request[..n]);
     let mut lines = text.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -173,6 +408,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             let body = state.metrics.to_json();
             respond(&mut stream, "200 OK", "application/json", &body);
         }
+        ("GET", "/metrics/prometheus") => {
+            let body = state.metrics.to_prometheus();
+            respond(&mut stream, "200 OK", "text/plain; version=0.0.4", &body);
+        }
         ("GET", "/audit") => {
             let body = state.audit.to_json();
             respond(&mut stream, "200 OK", "application/json", &body);
@@ -199,6 +438,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
         ("GET", "/keys") => {
             let body = state.api_keys.to_json();
             respond(&mut stream, "200 OK", "application/json", &body);
+        }
+        ("POST", "/keys") => {
+            let (status, body) = create_key_response(&state, &body);
+            respond(&mut stream, &status, "application/json", &body);
         }
         ("GET", "/quotas") => {
             let body = state.quotas.to_json();
@@ -375,7 +618,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             }
             if matches!(
                 path,
-                "/health" | "/metrics" | "/audit" | "/config" | "/keys" | "/quotas" | "/qos"
+                "/health"
+                    | "/metrics"
+                    | "/metrics/prometheus"
+                    | "/audit"
+                    | "/config"
+                    | "/keys"
+                    | "/quotas"
+                    | "/qos"
             ) {
                 respond(
                     &mut stream,

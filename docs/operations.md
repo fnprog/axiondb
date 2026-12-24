@@ -42,7 +42,7 @@ Persistence: `QuotaRegistry::persist_json(env, path)` / `load_json(env, path)` a
 
 Connection metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit` gauge (`0` means unlimited), `pgwire_connections_total` counter, and `pgwire_connections_rejected_total{reason="max_connections"}`.
 
-`PgServer::serve_with_shutdown(Arc<AtomicBool>)` polls a nonblocking listener (5 ms sleep when idle), stops accepting when the flag is set, drains active handlers up to `shutdown_grace` (default 5 s; handlers still blocked beyond the grace are detached), flushes operational state, and returns. `serve_forever()` keeps the legacy blocking behavior. The admin HTTP server sets 5 s read/write timeouts, bounds each request to 8 KiB, and caps concurrent admin connections at 64 (excess return `503`).
+`PgServer::serve_with_shutdown(Arc<AtomicBool>)` polls a nonblocking listener (5 ms sleep when idle), stops accepting when the flag is set, drains active handlers up to `shutdown_grace` (default 5 s; handlers still blocked beyond the grace are detached), flushes operational state, and returns. `serve_forever()` keeps the legacy blocking behavior. The admin HTTP server sets 5 s read/write timeouts, bounds request headers and `Content-Length` bodies to 8 KiB each, and caps concurrent admin connections at 64 (excess return `503`).
 
 ## Admin HTTP/JSON & SQL Introspection
 
@@ -51,16 +51,18 @@ Connection metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | `{"status":"ok"}` (always open) |
-| GET | `/metrics` | Structured metrics JSON (also includes Prometheus via `axion_metrics` exporter) |
+| GET | `/metrics` | Structured metrics JSON |
+| GET | `/metrics/prometheus` | Prometheus text exposition (`text/plain; version=0.0.4`) |
 | GET | `/config` | Safe config summary (no secrets) |
 | GET | `/audit` | `{"entries":[...]}` audit trail |
 | GET | `/keys` | API-key metadata list (no secrets/hashes) |
+| POST | `/keys` | Mint scoped API key from JSON (`201`; secret returned once, never audited) |
 | GET | `/quotas` | Quota usage and configured limits JSON |
 | POST | `/keys/{id}/revoke` | Revoke key (404 if missing) |
 | POST | `/quotas/reset` | Reset all counters |
 | POST | `/quotas/{subject}/reset` | Reset one subject (URL-decoded) |
 
-If `with_admin_token(token)` is set, all endpoints except `/health` require `Authorization: Bearer <token>`; missing/wrong token returns `401`. Malformed request lines return `400`; wrong methods `405`; unknown paths `404`.
+If `with_admin_token(token)` is set, all endpoints except `/health` require `Authorization: Bearer <token>`; missing/wrong token returns `401`. Malformed request lines/bodies/fields return `400` (duplicate id `409`, oversized body `413`, persistence failure `500`); wrong methods `405`; unknown paths `404`.
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
 
@@ -77,7 +79,7 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
-- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, an 8 KiB request buffer, a 64-connection concurrency cap, no TLS termination (terminate TLS in front of it), and no body/authz beyond optional bearer token.
+- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, no TLS termination (terminate TLS in front of it), and no authz beyond the optional admin bearer token.
 
 ## Second Enterprise Slice
 
