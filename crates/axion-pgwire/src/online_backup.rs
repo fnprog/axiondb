@@ -334,10 +334,14 @@ pub(crate) trait OnlineBackupHook: Send + Sync {
     fn create(&self, incremental: Option<bool>)
         -> Result<OnlineBackupSummary, OnlineBackupError>;
     fn list(&self) -> Result<Vec<BackupManifest>, OnlineBackupError>;
-    fn submit(&self, incremental: Option<bool>) -> Result<OnlineBackupJob, OnlineBackupError>;
+    fn submit(
+        &self,
+        incremental: Option<bool>,
+        actor: &str,
+    ) -> Result<OnlineBackupJob, OnlineBackupError>;
     fn jobs(&self) -> Vec<OnlineBackupJob>;
     fn job(&self, id: u64) -> Option<OnlineBackupJob>;
-    fn cancel(&self, id: u64) -> Result<OnlineBackupJob, OnlineBackupError>;
+    fn cancel(&self, id: u64, actor: &str) -> Result<OnlineBackupJob, OnlineBackupError>;
     fn async_default(&self) -> bool;
 }
 
@@ -909,6 +913,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
     job_id: u64,
     incremental: bool,
     cancel: Arc<AtomicBool>,
+    actor: String,
 ) where
     E::File: Send,
 {
@@ -1032,7 +1037,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
                 1,
             );
             audit.record(
-                "admin",
+                &actor,
                 PgRole::Admin,
                 "POST /backups",
                 true,
@@ -1054,7 +1059,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
                 1,
             );
             audit.record(
-                "admin",
+                &actor,
                 PgRole::Admin,
                 "POST /backups",
                 false,
@@ -1070,7 +1075,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
                 1,
             );
             audit.record(
-                "admin",
+                &actor,
                 PgRole::Admin,
                 "POST /backups",
                 false,
@@ -1115,7 +1120,11 @@ where
         })
     }
 
-    fn submit(&self, incremental: Option<bool>) -> Result<OnlineBackupJob, OnlineBackupError> {
+    fn submit(
+        &self,
+        incremental: Option<bool>,
+        actor: &str,
+    ) -> Result<OnlineBackupJob, OnlineBackupError> {
         let incremental = incremental.unwrap_or(self.config.incremental);
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1160,7 +1169,7 @@ where
         self.metrics
             .inc("pgwire_online_backup_jobs_created_total", &[], 1);
         self.audit.record(
-            "admin",
+            actor,
             PgRole::Admin,
             "POST /backups",
             true,
@@ -1176,6 +1185,7 @@ where
         let next_job_id = Arc::clone(&self.next_job_id);
         let metrics = Arc::clone(&self.metrics);
         let audit = Arc::clone(&self.audit);
+        let job_actor = actor.to_string();
         let spawned = thread::Builder::new()
             .name(format!("axion-backup-job-{job_id}"))
             .spawn(move || {
@@ -1189,6 +1199,7 @@ where
                     job_id,
                     incremental,
                     cancel,
+                    job_actor,
                 );
             });
         if spawned.is_err() {
@@ -1235,7 +1246,7 @@ where
             .and_then(|map| map.get(&id).map(|record| record.to_public(&location)))
     }
 
-    fn cancel(&self, id: u64) -> Result<OnlineBackupJob, OnlineBackupError> {
+    fn cancel(&self, id: u64, actor: &str) -> Result<OnlineBackupJob, OnlineBackupError> {
         let location = self.config.location();
         let job = {
             let mut map = self.jobs_lock()?;
@@ -1254,7 +1265,7 @@ where
             1,
         );
         self.audit.record(
-            "admin",
+            actor,
             PgRole::Admin,
             "POST /backups/jobs/cancel",
             true,

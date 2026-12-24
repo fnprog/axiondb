@@ -58,6 +58,10 @@ fn help_documents_serve_flags_and_config_schema() {
     for flag in [
         "--config",
         "--state-flush-interval-ms",
+        "--admin-token-file",
+        "--admin-token-env",
+        "--admin-tokens-file",
+        "--admin-readonly-token",
         "--admin-tls-cert",
         "--admin-tls-key",
         "--tls-cert",
@@ -352,6 +356,139 @@ fn sighup_reloads_user_file_preserves_existing_sessions_and_rejects_invalid_conf
     assert!(exit_status.success(), "status={exit_status:?} stderr={stderr}");
     assert!(stderr.contains("reloaded configuration"), "{stderr}");
     assert!(stderr.contains("keeping previous configuration"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_scoped_admin_tokens_from_config_and_file() {
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = TempDir::new("sighup_admin_tokens");
+    let data_dir = dir.path().join("data");
+    let tokens_file = dir.path().join("admin_tokens.json");
+    fs::write(
+        &tokens_file,
+        r#"[{"token":"ops-old","scopes":["ops"],"label":"operator"}]"#,
+    )
+    .unwrap();
+    let config_path = dir.path().join("serve.json");
+    let config_body = format!(
+        r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"admin_addr":"127.0.0.1:0","admin_tokens":[{{"token":"read-old","scopes":["read"],"label":"reader"}}],"admin_tokens_file":{}}}"#,
+        serde_string(data_dir.to_str().unwrap()),
+        serde_string(tokens_file.to_str().unwrap())
+    );
+    fs::write(&config_path, &config_body).unwrap();
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config_path)
+        .env("AXION_ADMIN_TEST_TOKEN", "unused")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut pg_line = String::new();
+    stdout.read_line(&mut pg_line).unwrap();
+    assert!(
+        pg_line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {pg_line:?}"
+    );
+    let mut admin_line = String::new();
+    stdout.read_line(&mut admin_line).unwrap();
+    let admin_addr = admin_line
+        .trim()
+        .strip_prefix("AxionDB admin HTTP listening on ")
+        .unwrap_or_else(|| panic!("unexpected admin line: {admin_line:?}"))
+        .to_string();
+
+    let get = |token: &str| {
+        tcp_http(
+            &admin_addr,
+            &format!(
+                "GET /metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+    };
+    let reset = |token: &str| {
+        tcp_http(
+            &admin_addr,
+            &format!(
+                "POST /quotas/reset HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+    };
+
+    assert!(get("read-old").starts_with("HTTP/1.1 200 OK"));
+    assert!(get("ops-old").starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(reset("ops-old").starts_with("HTTP/1.1 200 OK"));
+    assert!(reset("read-old").starts_with("HTTP/1.1 403 Forbidden"));
+
+    let new_config = format!(
+        r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"admin_addr":"127.0.0.1:0","admin_tokens":[{{"token":"read-new","scopes":["read"],"label":"reader"}}],"admin_tokens_file":{}}}"#,
+        serde_string(data_dir.to_str().unwrap()),
+        serde_string(tokens_file.to_str().unwrap())
+    );
+    fs::write(&config_path, new_config).unwrap();
+    fs::write(
+        &tokens_file,
+        r#"[{"token":"ops-new","scopes":["ops"],"label":"operator"}]"#,
+    )
+    .unwrap();
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGHUP");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if get("read-new").starts_with("HTTP/1.1 200 OK") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("SIGHUP did not reload scoped admin tokens");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(get("read-old").starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(get("ops-old").starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(get("read-new").starts_with("HTTP/1.1 200 OK"));
+    assert!(reset("ops-new").starts_with("HTTP/1.1 200 OK"));
+    assert!(reset("read-new").starts_with("HTTP/1.1 403 Forbidden"));
+
+    let audit = tcp_http(
+        &admin_addr,
+        "GET /audit HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer read-new\r\n\r\n",
+    );
+    assert!(audit.starts_with("HTTP/1.1 200 OK"), "{audit}");
+    assert!(audit.contains("\"user\":\"admin:operator\""), "{audit}");
+    assert!(audit.contains("forbidden: requires admin scope"), "{audit}");
+    for secret in ["read-old", "read-new", "ops-old", "ops-new"] {
+        assert!(!audit.contains(secret), "audit leaked token {secret}: {audit}");
+    }
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]

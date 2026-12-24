@@ -27,6 +27,13 @@ secretKeys:
   adminToken: admin-token
   dataKey: data-key
 
+# Optional scoped admin bearer tokens from existingSecret. Each item:
+#   { label: monitoring, secretKey: admin-read-token, scopes: [read] }
+# Scopes: read, ops, keys, backup, or full/admin. The init container copies
+# each key to /etc/axion/admin-token-<label> (mode 0600) and renders
+# admin_tokens entries with token_file; the token values stay out of ConfigMap.
+adminTokens: []
+
 tls:
   enabled: true
   # kubernetes.io/tls Secret with tls.crt/tls.key (or the keys below).

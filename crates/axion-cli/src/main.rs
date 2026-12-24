@@ -90,7 +90,11 @@ pub(crate) fn print_usage() {
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
-         \t--admin-token <token>             Optional bearer token required by admin endpoints except /health\n\
+         \t--admin-token <token>             Optional full-access bearer token for admin endpoints except /health\n\
+         \t--admin-token-file <path>         Read the full-access admin token from a file\n\
+         \t--admin-token-env <var>           Read the full-access admin token from an environment variable\n\
+         \t--admin-tokens-file <path>        JSON array of scoped admin tokens (token or token_env or token_file, scopes, label)\n\
+         \t--admin-readonly-token <token>    Additional admin bearer token with read-only scope\n\
          \t--admin-tls-cert <pem> --admin-tls-key <pem>  Optional HTTPS cert/key for admin_addr (must be paired)\n\
          \t--tls-cert <pem> --tls-key <pem>   TLS certificate chain + private key (must be paired)\n\
          \t--require-tls        Require TLS on all PGWire connections (default: true when TLS cert/key set)\n\
@@ -156,12 +160,12 @@ pub(crate) fn print_usage() {
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tAPI keys and audit appends are synchronous; quota/metrics can lose up to state_flush_interval_ms on hard crash. QoS/session state stays in memory.\n\
-         \tSIGHUP atomically reloads the same --config file and referenced TLS/user/JWT/LDAP files;\n\
-         \t  reloadable: TLS cert/key, admin TLS cert/key, users/user_file, JWT/OIDC, LDAP (URLs/credentials/TLS),\n\
-         \t  admin_token. Invalid reloads or immutable key changes log an error and keep the previous config.\n\
-         \tAuth precedence: API key/tenant token, then JWT startup token, then LDAP password auth,\n\
-         \t  then SCRAM password auth (LDAP shadows SCRAM for password logins when both are configured).\n\
-         \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
+         	SIGHUP atomically reloads the same --config file and referenced TLS/user/JWT/LDAP files;
+         	  reloadable: TLS cert/key, admin TLS cert/key, users/user_file, JWT/OIDC, LDAP (URLs/credentials/TLS),
+         	  admin_token/scoped admin tokens. Invalid reloads or immutable key changes log an error and keep the previous config.
+         	Auth precedence: API key/tenant token, then JWT startup token, then LDAP password auth,
+         	  then SCRAM password auth (LDAP shadows SCRAM for password logins when both are configured).
+         	Non-loopback admin_addr requires admin_token or admin_tokens; invalid configs exit before binding.
          \n\
          OPTIONS (verify):\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\

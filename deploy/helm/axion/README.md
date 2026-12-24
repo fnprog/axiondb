@@ -22,8 +22,12 @@ chart above one replica.
   for WAL/fsync correctness).
 - Secrets created before install (or immediately after, before the Pod starts):
   - `existingSecret` (default `axion-secrets`) with keys:
-    - `admin-token` (`secretKeys.adminToken`): single-line bearer token for admin
-      HTTP(S) except `/health`; generate with `openssl rand -hex 32`.
+    - `admin-token` (`secretKeys.adminToken`): single-line full-access bearer token for
+      admin HTTP(S) except `/health`; generate with `openssl rand -hex 32`.
+    - Optional scoped admin tokens (`adminTokens` values, each from a key in
+      `existingSecret`): copied to `/etc/axion/admin-token-<label>` mode `0600` and rendered
+      as `admin_tokens` entries with `token_file` and scopes `read`/`ops`/`keys`/`backup`/
+      `full`; see the example below.
     - Optional `adminTls.caSecretKey`: CA PEM used by the HTTPS exec probe when
       `adminTls.enabled=true` with a private certificate (mounted as
       `AXION_ADMIN_TLS_CA_FILE`).
@@ -147,7 +151,8 @@ schema as follows:
 | `config.maintenanceIntervalMs` | `maintenance_interval_ms` | Default `1000`; `0` disables background maintenance. |
 | `config.stateFlushIntervalMs` | `state_flush_interval_ms` | Default `5000`; periodic dirty quota/metrics flush; `0` disables, max `86400000`. |
 | `config.adminAddr` | `admin_addr` | Default loopback `127.0.0.1:9090`; required by probes. |
-| `existingSecret` / `secretKeys.adminToken` | `admin_token` | Rendered at pod start from Secret via init container; placeholder never stored in ConfigMap. |
+| `existingSecret` / `secretKeys.adminToken` | `admin_token` | Legacy full-access token rendered at pod start from Secret via init container; placeholder never stored in ConfigMap. |
+| `adminTokens[]` (`label`, `secretKey`, `scopes`) | `admin_tokens` | Optional scoped tokens: init container copies each Secret key to `/etc/axion/admin-token-<label>` mode `0600`; rendered entries use `token_file`, `scopes`, `label` (values never in ConfigMap; scopes are `read`, `ops`, `keys`, `backup`, or `full`/`admin`). |
 | `adminTls.enabled` / `adminTls.caSecretKey` | `admin_tls_cert`, `admin_tls_key` (+ probe env) | Optional HTTPS on loopback admin; reuses `tls.existingSecret` cert/key (requires `tls.enabled=true`); `caSecretKey` sets `AXION_ADMIN_TLS_CA_FILE` for probes. |
 | `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
 | `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
@@ -195,7 +200,10 @@ supports them and understand the secret may land in the ConfigMap.
   `adminTls.caSecretKey` for private-CA certs so the HTTPS exec probe verifies.
   Keep admin loopback/private and use an authenticating proxy if remote access is
   ever needed; the chart never exposes port 9090 through the Service or Ingress.
-  `/health` is unauthenticated; all other routes need the bearer token.
+  `/health` is unauthenticated; all other routes need a configured bearer token
+  (`401` missing/wrong, `403` insufficient scope). Use `adminTokens` for least-privilege
+  tokens when the full-access `admin_token` is not needed. Token values are never logged
+  or audited; audit records use the configured labels.
 - Online backups are opt-in via `onlineBackup.enabled`; sync and async jobs hold the engine
   lock only for snapshot staging (WAL sync, metadata/catalog capture, SST hardlink/copy,
   mutable manifest/WAL copy) and copy/commit blobs outside the lock so SQL continues

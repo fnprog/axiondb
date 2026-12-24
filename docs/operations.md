@@ -72,7 +72,28 @@ to wrap accepted admin streams with rustls and serve HTTPS):
 | POST | `/backups/jobs/{id}/cancel` | Cooperative cancel of queued/running backup job |
 | POST | `/qos/cancel/{id}`, `/qos/clear/{id}`, `/qos/cancel-all` | Cancel/clear QoS sessions |
 
-If `with_admin_token(token)` is set, all endpoints except `/health` require `Authorization: Bearer <token>`; missing/wrong token returns `401`. Malformed request lines/bodies/fields return `400` (duplicate id `409`, oversized body `413`, persistence failure `500`); wrong methods `405`; unknown paths `404`.
+Authentication is enabled when `with_admin_token(token)` (legacy full-access) or scoped `with_admin_token_scoped`/`with_admin_token_entry` entries are configured. All endpoints except `/health` then require `Authorization: Bearer <token>`; a missing or wrong token returns `401` JSON (`{"error":"unauthorized"}`), and a valid token lacking the route scope returns `403` JSON (`{"error":"forbidden"}`). All configured tokens are compared with constant-time equality in deterministic config order without early exit; duplicate tokens are rejected at bind/reload, and token values are never logged or audited. Malformed request lines/bodies/fields return `400` (duplicate id `409`, oversized body `413`, persistence failure `500`); wrong methods `405`; unknown paths `404`.
+
+Admin scopes (`AdminScopes` std-only bitflags; JSON names additive):
+
+| Scope | Routes |
+| --- | --- |
+| `read` | `GET /metrics`, `/metrics/prometheus`, `/config`, `/audit`, `/keys`, `/quotas`, `/qos`, `/backups`, `/backups/jobs`, `/backups/jobs/{id}` |
+| `keys` | `POST /keys`, `POST /keys/{id}/revoke` |
+| `ops` | `POST /quotas/reset`, `POST /quotas/{subject}/reset`, `POST /qos/cancel/{id}`, `POST /qos/clear/{id}`, `POST /qos/cancel-all` |
+| `backup` | `POST /backups`, `POST /backups/jobs/{id}/cancel` |
+| `full` / `admin` | all of the above (legacy `admin_token` is equivalent to full) |
+
+Scoped tokens can be supplied inline (`admin_tokens` JSON array with `token`, `scopes`, optional `label`), from a file (`admin_tokens_file` JSON array, or per-entry `token_file`), or from the environment (per-entry `token_env`; legacy `admin_token_file`/`admin_token_env` also work). Example:
+
+```json
+"admin_tokens": [
+  {"token": "READ_TOKEN_FROM_SECRET_MANAGER", "scopes": ["read"], "label": "monitoring"},
+  {"token_env": "AXION_KEYS_TOKEN", "scopes": ["keys"], "label": "key-ops"}
+]
+```
+
+CLI flags: `--admin-token`, `--admin-token-file`, `--admin-token-env`, `--admin-tokens-file`, and repeatable `--admin-readonly-token` (adds a `read`-scoped token). Each admin token entry must resolve to a non-empty token with at least one scope; unknown scopes, duplicates, and conflicting sources fail before bind. Audit records for admin mutations (key create/revoke, backup create/cancel, quota reset, QoS cancel/clear/cancel-all) and denials use `admin:<label>` as the audit user (default labels `legacy`/`token-N`, never the token), mark `success` true/false, and metrics count every admin response in `pgwire_admin_requests_total{route,status}` with normalized route templates and numeric HTTP status.
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
 
@@ -98,12 +119,13 @@ handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix
 rely on default process termination. On Unix `SIGHUP` re-reads the same config file and
 atomically reloads PGWire TLS (`tls_cert`/`tls_key`/`require_tls`), admin TLS
 (`admin_tls_cert`/`admin_tls_key`), SCRAM `users`/`user_file`, JWT/OIDC settings, all LDAP
-settings/credentials/TLS files, and `admin_token` for new connections/admin requests
-(`PgServer::reload_config` now swaps the authenticator slot); existing connections keep
-their old snapshot. Invalid reloads or changes to immutable keys (`addr`, `data_dir`,
-`admin_addr`, maintenance/state-flush/timeout settings, `max_connections`, state/backup
-paths, online-backup async/max-jobs/jobs-file/key settings, data key) log an error and
-keep the previous configuration active. See `README.md` and
+settings/credentials/TLS files, and `admin_token`/`admin_tokens` (including re-reading
+`admin_token_file`/`admin_token_env`/`admin_tokens_file` and per-entry token files/env)
+for new connections/admin requests (`PgServer::reload_config` now swaps the authenticator
+slot); existing connections keep their old snapshot. Invalid reloads or changes to
+immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout settings,
+`max_connections`, state/backup paths, online-backup async/max-jobs/jobs-file/key settings,
+data key) log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations (First Slice)
@@ -115,7 +137,7 @@ keep the previous configuration active. See `README.md` and
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
-- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and no authz beyond the optional admin bearer token. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
+- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and route-level scope authz (`read`/`ops`/`keys`/`backup`/`full`) for admin bearer tokens. There are no per-resource or per-key ACLs, and token labels are operator-supplied or default `token-N`; tokens are compared in constant time but length differences are not hidden. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
 
 ## Second Enterprise Slice
 
