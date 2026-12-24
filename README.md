@@ -27,14 +27,14 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, scoped salted-hash API keys and tenant tokens, RBAC/table/index scopes, claim and tenant-isolation RLS, deterministic quotas, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
-| `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, and deterministic JSON responses with SQLSTATE errors. |
+| `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `POST /query-arrow` (alias `/adbc`) deterministic Arrow IPC stream responses, `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, SQLSTATE errors, and a minimal `axion-sql-client` CLI. |
 | `axion-cdc-connectors` | Std-only external CDC sources and sinks: tailed NDJSON files with offset/dedupe checkpoints, HTTP cursor polling, rotating JSONL sink, retrying HTTP webhook sink, and checkpointed at-least-once `SinkDispatcher` over `ChangeSink`/`deliver_changes`/changefeeds. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
 | `axion-lakehouse` | Std-only local object-store lakehouse: memory/`OsEnv`/`SimEnv` object stores with CAS, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
 | `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
-| `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge (`arrow` and `datafusion` features; off by default, kernel remains dependency-free). |
+| `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` enables Apache Arrow `RecordBatch` and IPC stream reader/writer helpers (`record_batch_to_ipc_stream`, `ipc_stream_to_record_batches`), `--features datafusion` enables DataFusion registration. |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, and deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
@@ -60,6 +60,36 @@ Run the optional Arrow / DataFusion bridge tests (external crates only compile w
 cargo test -p axion-arrow --features arrow
 cargo test -p axion-arrow --features datafusion
 ```
+
+Test the HTTP Arrow IPC endpoint and protocol conformance matrices:
+
+```powershell
+cargo test -p axion-sql-http
+cargo test -p axion-sql-http -p axion-arrow --features arrow
+cargo test -p axion-pgwire --test protocol_conformance
+cargo test -p axion-schema --test sql_ecosystem_matrix
+```
+
+## Protocols, Arrow IPC & Clients
+
+- `axion-sql-http` serves deterministic JSON at `POST /query` and Arrow IPC stream bytes at
+  `POST /query-arrow` (alias `/adbc`), with `GET /schema-arrow?table=<name>` and
+  `GET /metadata` for ADBC-style schema/capability discovery. All endpoints share token/API-key
+  auth, read-only enforcement, and request/SQL/statement/row/response limits.
+- The Arrow IPC writer is std-only and deterministic by default; `--features arrow` enables
+  Apache Arrow reader/writer interop in `axion-arrow` for roundtrip tests without changing the
+  default build's dependency-free status.
+- `axion-sql-client` is a minimal CLI client (`--addr`, `--token`, `--api-key`, `--params`,
+  `--max-rows`, `--arrow`). Example:
+  ```sh
+  cargo run -p axion-sql-http --bin axion-sql-client -- \
+    --addr 127.0.0.1:8080 --params '[1]' "SELECT id FROM items WHERE id = $1"
+  ```
+- PGWire extended protocol edge cases (portal suspension, Describe/Close, binary parameters,
+  error/Sync recovery, unsupported COPY/result formats) and common SQL client flows are covered
+  by conformance tests. See [docs/protocols.md](docs/protocols.md) for endpoints, feature flags,
+  examples, and current limitations (IPC stream only, no Flight SQL/ADBC driver package, no
+  PGWire COPY or binary result format).
 
 Back up, verify, restore, and prune a data directory from the CLI:
 

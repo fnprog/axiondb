@@ -5,14 +5,21 @@
 //! `axion-schema`, `axion-columnar`, `axion-codegen`) stay dependency-free `std`-only.
 //!
 //! - `--features arrow`: convert Axion `ColumnBatch` / `ColumnarExport` data to Arrow
-//!   `RecordBatch` without touching kernel traits.
+//!   `RecordBatch` without touching kernel traits, and read/write Arrow IPC streams
+//!   with the Apache Arrow IPC implementation.
 //! - `--features datafusion`: additionally register exported batches with a DataFusion
 //!   `SessionContext` for external SQL/analytical execution.
+//!
+//! Without features, [`rows_to_ipc_stream`] provides a deterministic std-only Arrow IPC
+//! stream writer used by `axion-sql-http`.
 
 #[cfg(feature = "arrow")]
 mod arrow_bridge;
 #[cfg(feature = "datafusion")]
 mod datafusion_bridge;
+mod ipc;
+#[cfg(feature = "arrow")]
+mod ipc_arrow;
 
 #[cfg(feature = "arrow")]
 pub use arrow_bridge::{
@@ -23,6 +30,9 @@ pub use arrow_bridge::{
 pub use datafusion_bridge::{
     register_column_batch, register_columnar_export, register_table_engine,
 };
+pub use ipc::rows_to_ipc_stream;
+#[cfg(feature = "arrow")]
+pub use ipc_arrow::{ipc_stream_to_record_batches, record_batch_to_ipc_stream};
 
 pub const ARROW_BRIDGE_ENABLED: bool = cfg!(feature = "arrow");
 pub const DATAFUSION_BRIDGE_ENABLED: bool = cfg!(feature = "datafusion");

@@ -318,6 +318,7 @@ name = "axion-arrow"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-ipc",
  "arrow-schema",
  "axion-columnar",
  "axion-hal",
@@ -480,6 +481,7 @@ dependencies = [
 name = "axion-sql-http"
 version = "0.1.0"
 dependencies = [
+ "axion-arrow",
  "axion-hal",
  "axion-schema",
 ]
