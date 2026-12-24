@@ -339,6 +339,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-cdc-connectors"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,9 @@
+[package]
+name = "axion-cdc-connectors"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only external CDC source and durable sink connectors for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
