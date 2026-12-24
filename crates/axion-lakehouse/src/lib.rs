@@ -19,22 +19,28 @@ pub mod sigv4;
 mod wire;
 
 pub use error::{LakehouseError, StoreError};
-pub use http_store::{
-    HttpObjectStore, HttpRequest, HttpResponse, HttpTransport, MockHttpTransport, RequestSigner,
-};
 #[cfg(feature = "http-transport")]
 pub use http_store::TcpHttpTransport;
+#[cfg(feature = "http-tls")]
+pub use http_store::{
+    load_tls_client_config, load_tls_client_config_from_file,
+    load_tls_client_config_from_system_roots, load_tls_client_config_with_identity,
+};
+pub use http_store::{
+    parse_retry_after, HttpObjectStore, HttpRequest, HttpResponse, HttpTransport,
+    MockHttpTransport, MultipartConfig, RequestSigner, RetryConfig,
+};
 pub use manifest::{
     ColumnSpec, IndexEntry, IndexFile, IndexRef, Manifest, MutationKind, SegmentRef,
 };
 pub use object_store::{
     EnvObjectStore, LocalObjectStore, MemoryObjectStore, ObjectMeta, ObjectStore,
 };
+pub use segment::{batch_from_rows, decode_segment, encode_segment, rows_from_batch};
 pub use sigv4::{
     format_amz_timestamp, hex_encode, hmac_sha256, sha256, sha256_hex, AwsCredentials,
     AwsSigV4Signer, SigV4Signer,
 };
-pub use segment::{batch_from_rows, decode_segment, encode_segment, rows_from_batch};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -66,6 +66,8 @@ jobs:
         run: cargo test -p axion-arrow --features datafusion
       - name: HTTP object-store transport
         run: cargo test -p axion-lakehouse --features http-transport
+      - name: HTTPS object-store transport
+        run: cargo test -p axion-lakehouse --features http-tls
       - name: Lakehouse CLI
         run: cargo test -p axion-cli --features lakehouse-parquet,lakehouse-datafusion --test lakehouse_cli
 

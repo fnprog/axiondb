@@ -7,8 +7,12 @@ description = "Std-only local object-store columnar lakehouse layer for AxionDB"
 [features]
 default = []
 http-transport = []
+http-tls = ["http-transport", "dep:ring", "dep:rustls", "dep:rustls-pemfile"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-columnar = { path = "../axion-columnar" }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }

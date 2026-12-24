@@ -30,7 +30,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `POST /query-arrow` (alias `/adbc`) deterministic Arrow IPC stream responses, `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, SQLSTATE errors, and a minimal `axion-sql-client` CLI. |
 | `axion-cdc-connectors` | Std-only external CDC sources and sinks: tailed NDJSON files with offset/dedupe checkpoints, HTTP cursor polling, PostgreSQL logical-replication (`pgoutput`) and Kafka wire-protocol source/sink subsets, rotating JSONL sink, retrying HTTP webhook sink, and checkpointed at-least-once `SinkDispatcher` over `ChangeSink`/`deliver_changes`/changefeeds. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
-| `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, filter/projection/aggregate scans, and std-only AWS SigV4 signing. |
+| `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, filter/projection/aggregate scans, std-only AWS SigV4 signing, retrying/redirect-resigning HTTP object store with S3 multipart uploads, optional `http-transport` TCP and `http-tls` rustls HTTPS features. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
 | `axion-loadtest` | Std-only PGWire load/soak/benchmark edge crate: embedded (`TableEngine<OsEnv>` + `PgServer`) or remote client modes, deterministic per-client key ranges, mixed/insert/read/aggregate/contention workloads, bounded latency histograms, SQLSTATE counters, checksum invariants, JSON reports, and `scripts/soak.sh`. |
@@ -62,6 +62,7 @@ cargo test -p axion-arrow --features arrow
 cargo test -p axion-arrow --features parquet
 cargo test -p axion-arrow --features datafusion
 cargo test -p axion-lakehouse --features http-transport
+cargo test -p axion-lakehouse --features http-tls
 cargo test -p axion-cli --features lakehouse-parquet,lakehouse-datafusion --test lakehouse_cli
 ```
 
@@ -78,7 +79,7 @@ cargo test -p axion-schema --test sql_ecosystem_matrix
 
 GitHub Actions workflows live in `.github/workflows/`:
 
-- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), a `qa-tools` job (builds `axion-cli` and `axion-loadtest`, runs both Python harness self-checks, a 12-row SQL differential smoke, and a 2-client x 100-op embedded mixed loadtest smoke, uploading JSON reports as artifacts), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
+- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), a `qa-tools` job (builds `axion-cli` and `axion-loadtest`, runs both Python harness self-checks, a 12-row SQL differential smoke, and a 2-client x 100-op embedded mixed loadtest smoke, uploading JSON reports as artifacts), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`/`http-tls`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
 - `soak.yml` (nightly schedule + manual `workflow_dispatch`): runs the workspace tests, a lightweight multi-seed simulation matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`, plus a `qa-soak` job that runs both harness self-checks, the 64-row SQL differential matrix, a bounded release embedded mixed soak via `scripts/soak.sh` (8 clients x 2000 ops), and a small `scripts/bench_compare.py` run (PostgreSQL is skipped unless `--postgres-url` is passed; there is no separate `--skip-postgres` flag), uploading JSON/Markdown reports as artifacts.
 
 Local equivalents of the QA workflow commands:
