@@ -75,7 +75,9 @@ fn parse_args() -> Result<(String, PathBuf, String, SqlHttpConfig), String> {
                     "axion-sql-http [--addr <host:port>] [--data-dir <path>] [--prefix <name>]\n\
                      \x20               [--token <token>] [--read-only] [--max-request-bytes N]\n\
                      \x20               [--max-sql-bytes N] [--max-result-rows N]\n\
-                     \x20               [--max-response-bytes N] [--max-statements N]"
+                     \x20               [--max-response-bytes N] [--max-statements N]\n\
+                     \nEndpoints: POST /query, POST /query-arrow (alias /adbc), GET /schema-arrow?table=T,\n\
+                     GET /metadata, GET /health, GET /tables, GET /schema"
                 );
                 std::process::exit(0);
             }
@@ -116,7 +118,7 @@ fn main() {
         }
     };
     println!(
-        "Axion SQL HTTP server listening on http://{}/query (data: {})",
+        "Axion SQL HTTP server listening on http://{}/query and /query-arrow (data: {})",
         server.local_addr(),
         data_dir.display()
     );

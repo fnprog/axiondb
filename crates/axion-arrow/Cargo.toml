@@ -6,7 +6,7 @@ description = "Feature-gated Apache Arrow / DataFusion bridge for AxionDB (keeps
 
 [features]
 default = []
-arrow = ["dep:arrow-array", "dep:arrow-schema"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc"]
 datafusion = ["arrow", "dep:datafusion"]
 
 [dependencies]
@@ -16,6 +16,7 @@ axion-storage = { path = "../axion-storage" }
 axion-columnar = { path = "../axion-columnar" }
 arrow-array = { version = "60", optional = true, default-features = false }
 arrow-schema = { version = "60", optional = true, default-features = false }
+arrow-ipc = { version = "60", optional = true, default-features = false }
 datafusion = { version = "56", optional = true, default-features = false, features = ["sql"] }
 
 [dev-dependencies]

@@ -2,6 +2,11 @@
 //!
 //! Endpoints:
 //! - `POST /query`: JSON body `{ "sql": "...", "params": [...], "max_rows": N }`.
+//! - `POST /query-arrow` (alias `POST /adbc`): same JSON request, returns an Arrow IPC stream
+//!   (`application/vnd.apache.arrow.stream`) for a single row-returning statement.
+//! - `GET /schema-arrow?table=<name>`: Arrow IPC stream containing that table's schema and an
+//!   empty record batch.
+//! - `GET /metadata`: deterministic server capability/limits metadata JSON.
 //! - `GET /health`: liveness/configuration status.
 //! - `GET /tables`: sorted table names.
 //! - `GET /schema`: full catalog schema JSON for all tables.
@@ -10,6 +15,9 @@
 //! (outside string literals, quoted identifiers, and comments) using deterministic
 //! SQL literal rendering. Responses and errors are emitted with fixed field order,
 //! deterministic escaping, and PostgreSQL-style `sqlstate` codes.
+//!
+//! The Arrow IPC writer is deterministic and std-only by default. The optional
+//! `arrow` feature enables Apache Arrow interop in `axion-arrow` (used by tests).
 
 pub mod json;
 
@@ -21,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use axion_arrow::rows_to_ipc_stream;
 use axion_hal::Environment;
 use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine, Value};
 use json::{json_escape_into, parse_json, JsonValue};
@@ -352,13 +361,26 @@ fn handle_connection<E: Environment + Send + 'static>(
         }
     }
 
-    let path = target.split('?').next().unwrap_or("/");
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target.as_str(), ""),
+    };
     if method == "OPTIONS" {
         respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
         return;
     }
 
-    let known_path = matches!(path, "/query" | "/health" | "/tables" | "/schema");
+    let known_path = matches!(
+        path,
+        "/query"
+            | "/query-arrow"
+            | "/adbc"
+            | "/schema-arrow"
+            | "/metadata"
+            | "/health"
+            | "/tables"
+            | "/schema"
+    );
     if !known_path {
         respond_error(
             &mut stream,
@@ -386,6 +408,11 @@ fn handle_connection<E: Environment + Send + 'static>(
 
     match (method.as_str(), path) {
         ("POST", "/query") => handle_query(&mut stream, &state, &body),
+        ("POST", "/query-arrow") | ("POST", "/adbc") => {
+            handle_query_arrow(&mut stream, &state, &body)
+        }
+        ("GET", "/schema-arrow") => handle_schema_arrow(&mut stream, &state, query),
+        ("GET", "/metadata") => handle_metadata(&mut stream, &state),
         ("GET", "/health") => {
             let body = format!(
                 "{{\"ok\":true,\"status\":\"ok\",\"read_only\":{}}}",
@@ -634,63 +661,52 @@ fn parse_query_request(body: &[u8]) -> Result<QueryRequest, ApiError> {
     })
 }
 
-fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
-    let request = match parse_query_request(body) {
-        Ok(request) => request,
-        Err(err) => {
-            respond_error(stream, err.status, err.sqlstate, err.message);
-            return;
-        }
-    };
+struct PreparedRequest {
+    sql: String,
+    max_rows: usize,
+}
+
+fn prepare_request<E: Environment>(
+    state: &ServerState<E>,
+    body: &[u8],
+) -> Result<PreparedRequest, ApiError> {
+    let request = parse_query_request(body)?;
     if request.sql.trim().is_empty() {
-        respond_error(
-            stream,
+        return Err(ApiError::new(
             "400 Bad Request",
             "42601",
             "SQL text must not be empty",
-        );
-        return;
+        ));
     }
     if request.sql.len() > state.config.max_sql_bytes {
-        respond_error(
-            stream,
+        return Err(ApiError::new(
             "413 Payload Too Large",
             "54000",
             format!(
                 "SQL text exceeds maximum of {} bytes",
                 state.config.max_sql_bytes
             ),
-        );
-        return;
+        ));
     }
-    let sql = match substitute_params(&request.sql, &request.params) {
-        Ok(sql) => sql,
-        Err(err) => {
-            respond_error(stream, "400 Bad Request", "42P02", err);
-            return;
-        }
-    };
+    let sql = substitute_params(&request.sql, &request.params)
+        .map_err(|err| ApiError::new("400 Bad Request", "42P02", err))?;
     let statements = split_statements(&sql);
     if statements.is_empty() {
-        respond_error(
-            stream,
+        return Err(ApiError::new(
             "400 Bad Request",
             "42601",
             "SQL text contains no statements",
-        );
-        return;
+        ));
     }
     if statements.len() > state.config.max_statements {
-        respond_error(
-            stream,
+        return Err(ApiError::new(
             "400 Bad Request",
             "54000",
             format!(
                 "too many SQL statements in one request (maximum {})",
                 state.config.max_statements
             ),
-        );
-        return;
+        ));
     }
     if state.config.read_only {
         for statement in &statements {
@@ -699,50 +715,63 @@ fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, 
                 keyword.as_str(),
                 "select" | "with" | "show" | "explain" | "begin" | "commit" | "rollback" | "set"
             ) {
-                respond_error(
-                    stream,
+                return Err(ApiError::new(
                     "403 Forbidden",
                     "42501",
                     format!("read-only mode denies statement starting with '{keyword}'"),
-                );
-                return;
+                ));
             }
         }
     }
-
-    let mut engine = match state.engine.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            respond_error(
-                stream,
-                "500 Internal Server Error",
-                "XX000",
-                "engine lock poisoned",
-            );
-            return;
-        }
-    };
-    let execution = engine.execute_sql_group(&[sql.as_str()]);
-    drop(engine);
-    let results = match execution {
-        Ok(mut grouped) => match grouped.pop() {
-            Some(Ok(results)) => results,
-            Some(Err(err)) => {
-                respond_engine_error(stream, &err);
-                return;
-            }
-            None => Vec::new(),
-        },
-        Err(err) => {
-            respond_engine_error(stream, &err);
-            return;
-        }
-    };
     let max_rows = request
         .max_rows
         .unwrap_or(state.config.max_result_rows)
         .min(state.config.max_result_rows);
-    let body = match success_json(&results, max_rows) {
+    Ok(PreparedRequest { sql, max_rows })
+}
+
+fn api_error_from_schema(err: &SchemaError) -> ApiError {
+    let status = match err {
+        SchemaError::PermissionDenied(_) => "403 Forbidden",
+        _ => "400 Bad Request",
+    };
+    ApiError::new(status, err.sqlstate(), err.to_string())
+}
+
+fn execute_request<E: Environment>(
+    state: &ServerState<E>,
+    sql: &str,
+) -> Result<Vec<QueryResult>, ApiError> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| ApiError::new("500 Internal Server Error", "XX000", "engine lock poisoned"))?;
+    let execution = engine.execute_sql_group(&[sql]);
+    drop(engine);
+    let mut grouped = execution.map_err(|err| api_error_from_schema(&err))?;
+    match grouped.pop() {
+        Some(Ok(results)) => Ok(results),
+        Some(Err(err)) => Err(api_error_from_schema(&err)),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
+    let prepared = match prepare_request(state, body) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    let results = match execute_request(state, &prepared.sql) {
+        Ok(results) => results,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    let body = match success_json(&results, prepared.max_rows) {
         Ok(body) => body,
         Err(err) => {
             respond_error(stream, "400 Bad Request", "54000", err);
@@ -758,6 +787,236 @@ fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, 
                 "response exceeds maximum of {} bytes",
                 state.config.max_response_bytes
             ),
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn handle_query_arrow<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
+    let prepared = match prepare_request(state, body) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    let mut results = match execute_request(state, &prepared.sql) {
+        Ok(results) => results,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    if results.len() != 1 {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "0A000",
+            "Arrow query endpoint requires exactly one row-returning statement",
+        );
+        return;
+    }
+    let QueryResult::Rows { columns, rows, .. } = results.pop().unwrap() else {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "0A000",
+            "Arrow query endpoint requires a statement that returns rows",
+        );
+        return;
+    };
+    let returned = rows.len().min(prepared.max_rows);
+    let payload = match rows_to_ipc_stream(&columns, &rows[..returned]) {
+        Ok(payload) => payload,
+        Err(err) => {
+            respond_error(
+                stream,
+                "500 Internal Server Error",
+                "XX000",
+                format!("failed to encode Arrow IPC stream: {err}"),
+            );
+            return;
+        }
+    };
+    if payload.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            format!(
+                "response exceeds maximum of {} bytes",
+                state.config.max_response_bytes
+            ),
+        );
+        return;
+    }
+    let row_count = returned.to_string();
+    let truncated = if rows.len() > returned {
+        "true"
+    } else {
+        "false"
+    };
+    respond(
+        stream,
+        "200 OK",
+        "application/vnd.apache.arrow.stream",
+        &payload,
+        &[
+            ("X-Axion-IPC-Format", "stream"),
+            ("X-Axion-Row-Count", &row_count),
+            ("X-Axion-Truncated", truncated),
+        ],
+    );
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            b'%' if idx + 2 < bytes.len() => {
+                let hex = |byte: u8| -> Option<u8> {
+                    match byte {
+                        b'0'..=b'9' => Some(byte - b'0'),
+                        b'a'..=b'f' => Some(byte - b'a' + 10),
+                        b'A'..=b'F' => Some(byte - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[idx + 1]), hex(bytes[idx + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        idx += 3;
+                    }
+                    _ => {
+                        out.push(bytes[idx]);
+                        idx += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, wanted: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_query_component(key) == wanted {
+            return Some(decode_query_component(value));
+        }
+    }
+    None
+}
+
+fn handle_schema_arrow<E: Environment>(
+    stream: &mut TcpStream,
+    state: &ServerState<E>,
+    query: &str,
+) {
+    let Some(table) = query_param(query, "table").filter(|name| !name.is_empty()) else {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "42601",
+            "missing required query parameter 'table'",
+        );
+        return;
+    };
+    let columns: Vec<(String, ColumnType)> = {
+        let engine = match state.engine.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond_error(
+                    stream,
+                    "500 Internal Server Error",
+                    "XX000",
+                    "engine lock poisoned",
+                );
+                return;
+            }
+        };
+        match engine.get_table(&table) {
+            Ok(schema) => schema
+                .columns
+                .iter()
+                .map(|col| (col.name.clone(), col.col_type))
+                .collect(),
+            Err(err) => {
+                drop(engine);
+                respond_engine_error(stream, &err);
+                return;
+            }
+        }
+    };
+    let payload = match rows_to_ipc_stream(&columns, &[]) {
+        Ok(payload) => payload,
+        Err(err) => {
+            respond_error(
+                stream,
+                "500 Internal Server Error",
+                "XX000",
+                format!("failed to encode Arrow IPC schema: {err}"),
+            );
+            return;
+        }
+    };
+    if payload.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            format!(
+                "response exceeds maximum of {} bytes",
+                state.config.max_response_bytes
+            ),
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/vnd.apache.arrow.stream",
+        &payload,
+        &[("X-Axion-IPC-Format", "stream"), ("X-Axion-Row-Count", "0")],
+    );
+}
+
+fn handle_metadata<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+    let config = &state.config;
+    let body = format!(
+        "{{\"ok\":true,\"service\":\"axion-sql-http\",\"arrow_ipc\":true,\"arrow_feature_enabled\":{},\"endpoints\":[\"/query\",\"/query-arrow\",\"/adbc\",\"/schema-arrow\",\"/metadata\",\"/health\",\"/tables\",\"/schema\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{},\"max_statements\":{}}},\"auth_required\":{},\"read_only\":{}}}",
+        cfg!(feature = "arrow"),
+        config.max_request_bytes,
+        config.max_sql_bytes,
+        config.max_result_rows,
+        config.max_response_bytes,
+        config.max_statements,
+        config.auth_token.is_some(),
+        config.read_only,
+    );
+    if body.len() > config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            "response exceeds maximum size",
         );
         return;
     }
