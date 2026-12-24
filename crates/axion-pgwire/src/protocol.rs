@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use axion_metrics::{
 };
 use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine, Value};
-use axion_search::sql::{execute_search_sql, is_search_sql};
+use axion_search::sql::execute_search_sql;
 
 use crate::audit::AuditLog;
 use crate::copy::{
@@ -25,6 +25,66 @@ use crate::auth::{
     PgServerConfig, PgSession, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
 };
 use crate::ldap::PasswordAuthenticator;
+
+fn next_sql_word(sql: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+    if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    Some((&sql[i..j], j))
+}
+
+/// Allocation-free equivalent of `axion_search::sql::is_search_sql`.
+fn is_search_sql(sql: &str) -> bool {
+    let Some((first, end)) = next_sql_word(sql, 0) else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("search") {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("create")
+        || first.eq_ignore_ascii_case("drop")
+        || first.eq_ignore_ascii_case("show")
+    {
+        return next_sql_word(sql, end)
+            .is_some_and(|(word, _)| word.eq_ignore_ascii_case("search"));
+    }
+    false
+}
 
 fn execute_sql_routed<E: Environment>(
     engine: &mut TableEngine<E>,
@@ -91,11 +151,39 @@ fn write_msg<W: Write>(w: &mut W, tag: u8, body: &[u8]) -> io::Result<()> {
 struct OutBuf<S> {
     inner: S,
     buf: Vec<u8>,
+    rbuf: Vec<u8>,
+    rpos: usize,
+    rlen: usize,
 }
 
 impl<S: Read> Read for OutBuf<S> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf)
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.rpos < self.rlen {
+            let n = out.len().min(self.rlen - self.rpos);
+            out[..n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
+            self.rpos += n;
+            return Ok(n);
+        }
+        // Read a whole small frontend message (header + payload) in one recv.
+        const READ_BUF: usize = 16 * 1024;
+        if out.len() >= READ_BUF {
+            return self.inner.read(out);
+        }
+        if self.rbuf.len() < READ_BUF {
+            self.rbuf.resize(READ_BUF, 0);
+        }
+        let n = self.inner.read(&mut self.rbuf[..READ_BUF])?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let copy = out.len().min(n);
+        out[..copy].copy_from_slice(&self.rbuf[..copy]);
+        self.rpos = copy;
+        self.rlen = n;
+        Ok(copy)
     }
 }
 
@@ -128,6 +216,9 @@ impl<S: Write> OutBuf<S> {
         Self {
             inner,
             buf: Vec::with_capacity(8 * 1024),
+            rbuf: Vec::new(),
+            rpos: 0,
+            rlen: 0,
         }
     }
 
@@ -143,6 +234,63 @@ impl<S: Write> OutBuf<S> {
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "message too large"))?;
         self.buf[pos + 1..pos + 5].copy_from_slice(&len.to_be_bytes());
         Ok(())
+    }
+
+    fn write_ready_for_query(&mut self, status: u8) -> io::Result<()> {
+        let pos = self.start_msg(b'Z');
+        self.buf.push(status);
+        self.finish_msg(pos)
+    }
+
+    fn write_command_complete(&mut self, tag: &str) -> io::Result<()> {
+        let pos = self.start_msg(b'C');
+        self.buf.extend_from_slice(tag.as_bytes());
+        self.buf.push(0);
+        self.finish_msg(pos)
+    }
+
+    fn write_select_complete(&mut self, rows: usize) -> io::Result<()> {
+        let pos = self.start_msg(b'C');
+        self.buf.extend_from_slice(b"SELECT ");
+        let mut digits = [0u8; 20];
+        let mut idx = digits.len();
+        let mut value = rows as u64;
+        loop {
+            idx -= 1;
+            digits[idx] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.buf.extend_from_slice(&digits[idx..]);
+        self.buf.push(0);
+        self.finish_msg(pos)
+    }
+
+    fn write_row_description(
+        &mut self,
+        columns: &[(String, ColumnType)],
+        formats: Option<&[i16]>,
+    ) -> io::Result<()> {
+        let col_count = i16::try_from(columns.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
+        let pos = self.start_msg(b'T');
+        self.buf.extend_from_slice(&col_count.to_be_bytes());
+        for (idx, (name, col_type)) in columns.iter().enumerate() {
+            self.buf.extend_from_slice(name.as_bytes());
+            self.buf.push(0);
+            self.buf.extend_from_slice(&0i32.to_be_bytes());
+            self.buf.extend_from_slice(&0i16.to_be_bytes());
+            self.buf.extend_from_slice(&col_type.pg_oid().to_be_bytes());
+            self.buf.extend_from_slice(&col_type.type_size().to_be_bytes());
+            self.buf.extend_from_slice(&(-1i32).to_be_bytes());
+            let format = formats
+                .and_then(|values| values.get(idx).copied())
+                .unwrap_or(0);
+            self.buf.extend_from_slice(&format.to_be_bytes());
+        }
+        self.finish_msg(pos)
     }
 
     fn write_text_row(&mut self, row: &[Value]) -> io::Result<()> {
@@ -243,13 +391,30 @@ impl<S: Write> OutBuf<S> {
     }
 }
 
+fn append_pg_i64(out: &mut Vec<u8>, value: i64) {
+    let mut digits = [0u8; 20];
+    let mut idx = digits.len();
+    let negative = value < 0;
+    let mut remaining = value.unsigned_abs();
+    loop {
+        idx -= 1;
+        digits[idx] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if negative {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[idx..]);
+}
+
 fn append_pg_text_value(value: &Value, out: &mut Vec<u8>) {
     use std::io::Write as _;
     match value {
         Value::Null => {}
-        Value::Int(v) => {
-            let _ = write!(out, "{v}");
-        }
+        Value::Int(v) => append_pg_i64(out, *v),
         Value::Float(v) => {
             let norm = if *v == 0.0 { 0.0 } else { *v };
             let _ = write!(out, "{norm}");
@@ -502,6 +667,7 @@ struct CommitJob {
 struct CommitQueue {
     jobs: VecDeque<CommitJob>,
     closed: bool,
+    in_flight: bool,
 }
 
 struct CommitterShared {
@@ -525,39 +691,97 @@ impl Drop for CommitterControl {
     }
 }
 
-/// Serializes SQL execution through one committer thread so concurrent clients share a single
-/// WAL `sync_all()` per drained batch of queries.
-#[derive(Clone)]
-pub(crate) struct GroupCommitter {
-    control: Arc<CommitterControl>,
-    metrics: Arc<Metrics>,
+struct InFlightGuard {
+    shared: Arc<CommitterShared>,
 }
 
-impl GroupCommitter {
-    pub(crate) fn spawn_with_metrics<E>(
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.in_flight = false;
+        self.shared.cv.notify_all();
+    }
+}
+
+/// Serializes SQL execution through one committer thread so concurrent clients share a single
+/// WAL `sync_all()` per drained batch of queries. With a single active client connection the
+/// query runs directly on the connection thread under the same engine mutex, unless the
+/// queue or a committer batch is already active.
+pub(crate) struct GroupCommitter<E: Environment> {
+    control: Arc<CommitterControl>,
+    metrics: Arc<Metrics>,
+    engine: Arc<Mutex<TableEngine<E>>>,
+    active_connections: Arc<AtomicUsize>,
+}
+
+impl<E: Environment> Clone for GroupCommitter<E> {
+    fn clone(&self) -> Self {
+        Self {
+            control: Arc::clone(&self.control),
+            metrics: Arc::clone(&self.metrics),
+            engine: Arc::clone(&self.engine),
+            active_connections: Arc::clone(&self.active_connections),
+        }
+    }
+}
+
+impl<E> GroupCommitter<E>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    pub(crate) fn spawn_with_metrics(
         engine: Arc<Mutex<TableEngine<E>>>,
         metrics: Arc<Metrics>,
-    ) -> Self
-    where
-        E: Environment + Send + 'static,
-        E::File: Send,
-    {
+        active_connections: Arc<AtomicUsize>,
+    ) -> Self {
         let shared = Arc::new(CommitterShared {
             queue: Mutex::new(CommitQueue {
                 jobs: VecDeque::new(),
                 closed: false,
+                in_flight: false,
             }),
             cv: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let worker_metrics = Arc::clone(&metrics);
+        let worker_engine = Arc::clone(&engine);
         std::thread::Builder::new()
             .name("axion-group-commit".to_string())
-            .spawn(move || committer_loop(engine, worker_shared, worker_metrics))
+            .spawn(move || committer_loop(worker_engine, worker_shared, worker_metrics))
             .expect("failed to spawn group commit thread");
         Self {
             control: Arc::new(CommitterControl { shared }),
             metrics,
+            engine,
+            active_connections,
+        }
+    }
+
+    fn execute_single_locked(
+        engine: &mut TableEngine<E>,
+        session: u64,
+        sql: &str,
+        filters: &[RowFilter],
+    ) -> Result<(Result<Vec<QueryResult>, SchemaError>, u8), SchemaError> {
+        if is_search_sql(sql) {
+            Ok(engine.run_in_session(session, |engine| {
+                let result = execute_sql_routed(engine, sql, filters);
+                let status = engine.transaction_status();
+                (result, status)
+            }))
+        } else {
+            let requests = [(session, sql, filters)];
+            let (mut results, mut statuses) =
+                engine.execute_sql_group_with_sessions_and_status(&requests)?;
+            Ok((
+                results.pop().unwrap_or_else(|| Ok(Vec::new())),
+                statuses.pop().unwrap_or(b'I'),
+            ))
         }
     }
 
@@ -568,14 +792,11 @@ impl GroupCommitter {
         filters: &[RowFilter],
         class: ServiceClass,
     ) -> ExecOutcome {
-        self.metrics.inc("pgwire_queries_total", &[], 1);
-        self.metrics.inc(
-            "pgwire_queries_by_class_total",
-            &[("class", class.as_str())],
-            1,
-        );
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
+        enum Route {
+            Direct,
+            Queued(mpsc::Receiver<ExecOutcome>),
+        }
+        let route = {
             let mut queue = self
                 .control
                 .shared
@@ -583,6 +804,10 @@ impl GroupCommitter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if queue.closed {
+                self.metrics.inc_many(&[
+                    ("pgwire_queries_total", &[], 1),
+                    ("pgwire_queries_by_class_total", &[("class", class.as_str())], 1),
+                ]);
                 return (
                     Err(SchemaError::Io(IoError::Other(
                         "group committer closed".to_string(),
@@ -590,23 +815,73 @@ impl GroupCommitter {
                     b'I',
                 );
             }
-            queue.jobs.push_back(CommitJob {
-                session,
-                sql: sql.to_string(),
-                filters: filters.to_vec(),
-                class,
-                reply: tx,
-            });
-            self.control.shared.cv.notify_one();
+            if self.active_connections.load(Ordering::SeqCst) <= 1
+                && queue.jobs.is_empty()
+                && !queue.in_flight
+            {
+                queue.in_flight = true;
+                Route::Direct
+            } else {
+                let (tx, rx) = mpsc::sync_channel(1);
+                queue.jobs.push_back(CommitJob {
+                    session,
+                    sql: sql.to_string(),
+                    filters: filters.to_vec(),
+                    class,
+                    reply: tx,
+                });
+                self.control.shared.cv.notify_one();
+                Route::Queued(rx)
+            }
+        };
+        match route {
+            Route::Direct => {
+                self.metrics.inc_many(&[
+                    ("pgwire_queries_total", &[], 1),
+                    ("pgwire_queries_by_class_total", &[("class", class.as_str())], 1),
+                    ("group_commit_batches_total", &[], 1),
+                    ("group_commit_jobs_total", &[], 1),
+                ]);
+                let _flight = InFlightGuard {
+                    shared: Arc::clone(&self.control.shared),
+                };
+                let outcome = match self.engine.lock() {
+                    Ok(mut guard) => Self::execute_single_locked(&mut guard, session, sql, filters),
+                    Err(_) => Err(SchemaError::Io(IoError::Other(
+                        "TableEngine mutex poisoned".to_string(),
+                    ))),
+                };
+                match outcome {
+                    Ok((result, status)) => {
+                        if result.is_err() {
+                            self.metrics.inc("pgwire_query_errors_total", &[], 1);
+                        }
+                        (result, status)
+                    }
+                    Err(err) => {
+                        self.metrics.inc_many(&[
+                            ("group_commit_batches_failed_total", &[], 1),
+                            ("pgwire_query_errors_total", &[], 1),
+                        ]);
+                        (Err(err), b'I')
+                    }
+                }
+            }
+            Route::Queued(rx) => {
+                self.metrics.inc_many(&[
+                    ("pgwire_queries_total", &[], 1),
+                    ("pgwire_queries_by_class_total", &[("class", class.as_str())], 1),
+                ]);
+                rx.recv().unwrap_or_else(|_| {
+                    (
+                        Err(SchemaError::Io(IoError::Other(
+                            "group committer stopped".to_string(),
+                        ))),
+                        b'I',
+                    )
+                })
+            }
         }
-        rx.recv().unwrap_or_else(|_| {
-            (
-                Err(SchemaError::Io(IoError::Other(
-                    "group committer stopped".to_string(),
-                ))),
-                b'I',
-            )
-        })
     }
 }
 
@@ -624,22 +899,31 @@ fn committer_loop<E>(
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while queue.jobs.is_empty() && !queue.closed {
-                queue = shared
-                    .cv
-                    .wait(queue)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if queue.in_flight || queue.jobs.is_empty() {
+                    if queue.closed && queue.jobs.is_empty() && !queue.in_flight {
+                        return;
+                    }
+                    queue = shared
+                        .cv
+                        .wait(queue)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                let mut jobs: Vec<CommitJob> = queue.jobs.drain(..).collect();
+                // Higher service classes are executed first within each group-commit batch.
+                jobs.sort_by(|a, b| b.class.priority().cmp(&a.class.priority()));
+                queue.in_flight = true;
+                break jobs;
             }
-            if queue.jobs.is_empty() && queue.closed {
-                return;
-            }
-            let mut jobs: Vec<CommitJob> = queue.jobs.drain(..).collect();
-            // Higher service classes are executed first within each group-commit batch.
-            jobs.sort_by(|a, b| b.class.priority().cmp(&a.class.priority()));
-            jobs
         };
-        metrics.inc("group_commit_batches_total", &[], 1);
-        metrics.inc("group_commit_jobs_total", &[], jobs.len() as u64);
+        let _flight = InFlightGuard {
+            shared: Arc::clone(&shared),
+        };
+        metrics.inc_many(&[
+            ("group_commit_batches_total", &[], 1),
+            ("group_commit_jobs_total", &[], jobs.len() as u64),
+        ]);
 
         let any_search = jobs.iter().any(|job| is_search_sql(&job.sql));
         let outcome = match engine.lock() {
@@ -729,13 +1013,17 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     })
 }
 
-pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
+pub(crate) fn serve_stream_with_committer_config<S: Read + Write, E>(
     stream: S,
-    committer: &GroupCommitter,
+    committer: &GroupCommitter<E>,
     config: &PgServerConfig,
     audit: &AuditLog,
     metrics: &Arc<Metrics>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
     serve_stream_config_with(
         stream,
         config,
@@ -798,7 +1086,10 @@ fn parse_startup_params(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
     Ok(params)
 }
 
-fn read_frontend_message<R: Read>(stream: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
+fn read_frontend_message_into<R: Read>(
+    stream: &mut R,
+    payload: &mut Vec<u8>,
+) -> io::Result<Option<u8>> {
     let Some(tag) = read_u8_opt(stream)? else {
         return Ok(None);
     };
@@ -810,11 +1101,20 @@ fn read_frontend_message<R: Read>(stream: &mut R) -> io::Result<Option<(u8, Vec<
         ));
     }
     let payload_len = (len - 4) as usize;
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        stream.read_exact(&mut payload)?;
+    if payload.capacity() > (1 << 20) && payload_len < 64 * 1024 {
+        payload.shrink_to(64 * 1024);
     }
-    Ok(Some((tag, payload)))
+    payload.clear();
+    payload.resize(payload_len, 0);
+    if payload_len > 0 {
+        stream.read_exact(payload)?;
+    }
+    Ok(Some(tag))
+}
+
+fn read_frontend_message<R: Read>(stream: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut payload = Vec::new();
+    Ok(read_frontend_message_into(stream, &mut payload)?.map(|tag| (tag, payload)))
 }
 
 fn reject_auth<S: Write>(stream: &mut S, sqlstate: &str, msg: &str) -> io::Result<bool> {
@@ -949,7 +1249,7 @@ impl Drop for SessionQosGuard {
 struct QosQueryState {
     _lease: QosLease,
     limits: QosLimits,
-    started: Instant,
+    started: Option<Instant>,
 }
 
 fn record_qos_failure(
@@ -1039,7 +1339,7 @@ fn begin_qos(
     Ok(QosQueryState {
         _lease: lease,
         limits,
-        started: Instant::now(),
+        started: limits.query_timeout_ms.map(|_| Instant::now()),
     })
 }
 
@@ -1055,7 +1355,6 @@ fn finish_qos(
     audit: &AuditLog,
     metrics: Option<&Arc<Metrics>>,
 ) -> Result<(), (String, String)> {
-    let subject = session.quota_subject_cow();
     if cancel.is_cancelled() {
         return Err(record_qos_failure(
             audit,
@@ -1064,12 +1363,14 @@ fn finish_qos(
             sql,
             "57014",
             QosError::Cancelled {
-                subject: subject.into_owned(),
+                subject: session.quota_subject(),
             },
         ));
     }
     if let Some(limit) = state.limits.query_timeout_ms {
-        let elapsed_ms = state.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let elapsed_ms = state
+            .started
+            .map_or(0, |started| started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         if timeout_exceeded(elapsed_ms, limit) {
             return Err(record_qos_failure(
                 audit,
@@ -1078,7 +1379,7 @@ fn finish_qos(
                 sql,
                 "57014",
                 QosError::Timeout {
-                    subject: subject.into_owned(),
+                    subject: session.quota_subject(),
                     timeout_ms: limit,
                     elapsed_ms,
                 },
@@ -1094,7 +1395,7 @@ fn finish_qos(
                 sql,
                 "53400",
                 QosError::RowsLimit {
-                    subject: subject.into_owned(),
+                    subject: session.quota_subject(),
                     rows,
                     limit,
                 },
@@ -1110,7 +1411,7 @@ fn finish_qos(
                 sql,
                 "53400",
                 QosError::BytesLimit {
-                    subject: subject.into_owned(),
+                    subject: session.quota_subject(),
                     bytes,
                     limit,
                 },
@@ -1262,7 +1563,7 @@ where
             *txn_status,
         );
     };
-    audit.record(&session.user, session.role, original_sql, true, "ok");
+    audit.record_ok(&session.user, session.role, original_sql);
     let chunks = encode_copy_output(&columns, &rows, cmd.format, cmd.header);
     send_copy_out_response(stream, columns.len())?;
     for chunk in chunks {
@@ -1486,7 +1787,7 @@ where
         return send_ready_after_copy(stream, *txn_status);
     }
     if rows_count == 0 {
-        audit.record(&session.user, session.role, original_sql, true, "ok");
+        audit.record_ok(&session.user, session.role, original_sql);
         send_command_complete(stream, "COPY 0")?;
         return send_ready_after_copy(stream, *txn_status);
     }
@@ -1520,7 +1821,7 @@ where
                 send_error_response(stream, SQLSTATE_QUOTA_EXCEEDED, &ex.to_string())?;
                 return send_ready_after_copy(stream, *txn_status);
             }
-            audit.record(&session.user, session.role, original_sql, true, "ok");
+            audit.record_ok(&session.user, session.role, original_sql);
             send_command_complete(stream, &format!("COPY {rows_count}"))?;
         }
         Err(err) => {
@@ -1984,6 +2285,16 @@ fn result_row_and_byte_counts(results: &[QueryResult]) -> (u64, u64) {
                             Value::Null => 0,
                             Value::Text(text) => text.len(),
                             Value::Blob(bytes) => 2 + bytes.len() * 2,
+                            Value::Int(v) => {
+                                let mut n = v.unsigned_abs();
+                                let mut digits = 1usize;
+                                while n >= 10 {
+                                    n /= 10;
+                                    digits += 1;
+                                }
+                                digits + usize::from(*v < 0)
+                            }
+                            Value::Bool(_) => 1,
                             _ => {
                                 scratch.clear();
                                 append_pg_text_value(value, &mut scratch);
@@ -2047,18 +2358,16 @@ fn show_introspection(
     config: &PgServerConfig,
 ) -> Option<Result<(Vec<String>, Vec<Vec<Option<String>>>), (String, String)>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let mut parts = trimmed
-        .split_whitespace()
-        .map(|part| part.to_ascii_uppercase());
+    let mut parts = trimmed.split_whitespace();
     let first = parts.next()?;
-    if first != "SHOW" {
+    if !first.eq_ignore_ascii_case("SHOW") {
         return None;
     }
     let second = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
-    match second.as_str() {
+    match second.to_ascii_uppercase().as_str() {
         "API_KEYS" => {
             if session.role != PgRole::Admin {
                 return Some(Err((
@@ -2469,11 +2778,12 @@ where
 
     let loop_result = (|| -> io::Result<()> {
     let mut pending_flush = false;
+    let mut msg_buf: Vec<u8> = Vec::new();
     loop {
         if pending_flush {
             stream.flush()?;
         }
-        let Some((tag, mut payload)) = read_frontend_message(&mut stream)? else {
+        let Some(tag) = read_frontend_message_into(&mut stream, &mut msg_buf)? else {
             break;
         };
         pending_flush = true;
@@ -2486,10 +2796,9 @@ where
             }
             b'Q' => {
                 in_extended_error = false;
-                if payload.last() == Some(&0) {
-                    payload.pop();
-                }
-                let sql = match String::from_utf8(payload) {
+                let payload = &msg_buf[..];
+                let sql_bytes = payload.strip_suffix(&[0]).unwrap_or(payload);
+                let sql = match std::str::from_utf8(sql_bytes) {
                     Ok(s) => s,
                     Err(e) => {
                         send_error_response(&mut stream, "22021", &format!("invalid UTF-8: {e}"))?;
@@ -2502,7 +2811,7 @@ where
                 if let Some(introspection) = show_introspection(&sql, &session, config) {
                     match introspection {
                         Ok((columns, rows)) => {
-                            audit.record(&session.user, session.role, &sql, true, "ok");
+                            audit.record_ok(&session.user, session.role, &sql);
                             let col_defs: Vec<(String, ColumnType)> = columns
                                 .iter()
                                 .map(|name| (name.clone(), ColumnType::Text))
@@ -2699,25 +3008,22 @@ where
                             stream.flush()?;
                             continue;
                         }
-                        audit.record(&session.user, session.role, &sql, true, "ok");
+                        audit.record_ok(&session.user, session.role, &sql);
                         if results.is_empty() {
                             send_empty_query(&mut stream)?;
                         } else {
                             for res in results {
                                 match res {
                                     QueryResult::Rows { columns, rows, .. } => {
-                                        send_row_description(&mut stream, &columns)?;
+                                        stream.write_row_description(&columns, None)?;
                                         let row_count = rows.len();
                                         for row in rows {
                                             stream.write_text_row(&row)?;
                                         }
-                                        send_command_complete(
-                                            &mut stream,
-                                            &format!("SELECT {row_count}"),
-                                        )?;
+                                        stream.write_select_complete(row_count)?;
                                     }
                                     QueryResult::Command { tag } => {
-                                        send_command_complete(&mut stream, &tag)?;
+                                        stream.write_command_complete(&tag)?;
                                     }
                                 }
                             }
@@ -2734,11 +3040,11 @@ where
                         send_error_response(&mut stream, err.sqlstate(), &err.to_string())?;
                     }
                 }
-                send_ready_for_query(&mut stream, txn_status)?;
+                stream.write_ready_for_query(txn_status)?;
                 stream.flush()?;
             }
             b'P' => {
-                let mut cursor = MsgCursor::new(&payload);
+                let mut cursor = MsgCursor::new(&msg_buf);
                 let parsed = (|| -> Result<(String, String, Vec<i32>), String> {
                     let stmt_name = cursor.read_cstring()?;
                     let sql = cursor.read_cstring()?;
@@ -2777,7 +3083,7 @@ where
                 }
             }
             b'B' => {
-                let mut cursor = MsgCursor::new(&payload);
+                let mut cursor = MsgCursor::new(&msg_buf);
                 let parsed =
                     (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>, Vec<i16>), String> {
                         let portal_name = cursor.read_cstring()?;
@@ -2902,7 +3208,7 @@ where
                 }
             }
             b'D' => {
-                let mut cursor = MsgCursor::new(&payload);
+                let mut cursor = MsgCursor::new(&msg_buf);
                 let parsed = (|| -> Result<(u8, String), String> {
                     let target = cursor.read_u8()?;
                     let name = cursor.read_cstring()?;
@@ -3061,7 +3367,7 @@ where
                 }
             }
             b'E' => {
-                let mut cursor = MsgCursor::new(&payload);
+                let mut cursor = MsgCursor::new(&msg_buf);
                 let parsed = (|| -> Result<(String, i32), String> {
                     let portal_name = cursor.read_cstring()?;
                     let max_rows = cursor.read_i32()?;
@@ -3197,7 +3503,7 @@ where
                                         in_extended_error = true;
                                         continue;
                                     }
-                                    audit.record(&session.user, session.role, &sql, true, "ok");
+                                    audit.record_ok(&session.user, session.role, &sql);
                                     portal.result = Some(results);
                                 }
                                 Err(err) => {
@@ -3310,7 +3616,7 @@ where
                 }
             }
             b'C' => {
-                let mut cursor = MsgCursor::new(&payload);
+                let mut cursor = MsgCursor::new(&msg_buf);
                 let parsed = (|| -> Result<(u8, String), String> {
                     let target = cursor.read_u8()?;
                     let name = cursor.read_cstring()?;
@@ -4224,6 +4530,58 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    struct CountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        reads: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for CountingReader {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_input_coalesces_small_messages_into_one_read() {
+        let mut raw = Vec::new();
+        write_msg(&mut raw, b'Q', b"SELECT 1\0").unwrap();
+        write_msg(&mut raw, b'Q', b"SELECT 2\0").unwrap();
+        let reader = CountingReader {
+            data: raw,
+            pos: 0,
+            reads: 0,
+        };
+        let mut stream = OutBuf::new(reader);
+        let mut payload = Vec::new();
+        let tag = read_frontend_message_into(&mut stream, &mut payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(payload, b"SELECT 1\0");
+        assert_eq!(stream.inner.reads, 1);
+        let tag = read_frontend_message_into(&mut stream, &mut payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(payload, b"SELECT 2\0");
+        assert_eq!(stream.inner.reads, 1);
     }
 
     #[test]

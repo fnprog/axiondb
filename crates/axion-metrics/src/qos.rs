@@ -248,8 +248,8 @@ struct QosState {
     tenant_limits: BTreeMap<String, QosLimits>,
     subject_limits: BTreeMap<String, QosLimits>,
     class_limits: BTreeMap<ServiceClass, QosLimits>,
-    active_subjects: BTreeMap<String, u32>,
-    active_tenants: BTreeMap<String, u32>,
+    active_subjects: BTreeMap<Arc<str>, u32>,
+    active_tenants: BTreeMap<Arc<str>, u32>,
     sessions: BTreeMap<u64, SessionEntry>,
     next_session_id: u64,
 }
@@ -263,8 +263,8 @@ pub struct QosRegistry {
 /// RAII concurrency lease; dropping releases the acquired counter slots.
 pub struct QosLease {
     registry: QosRegistry,
-    subject_key: String,
-    tenant_key: Option<String>,
+    subject_key: Arc<str>,
+    tenant_key: Option<Arc<str>>,
 }
 
 impl fmt::Debug for QosLease {
@@ -279,17 +279,17 @@ impl fmt::Debug for QosLease {
 impl Drop for QosLease {
     fn drop(&mut self) {
         let mut state = self.registry.lock();
-        if let Some(count) = state.active_subjects.get_mut(&self.subject_key) {
+        if let Some(count) = state.active_subjects.get_mut(self.subject_key.as_ref()) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                state.active_subjects.remove(&self.subject_key);
+                state.active_subjects.remove(self.subject_key.as_ref());
             }
         }
         if let Some(tenant_key) = &self.tenant_key {
-            if let Some(count) = state.active_tenants.get_mut(tenant_key) {
+            if let Some(count) = state.active_tenants.get_mut(tenant_key.as_ref()) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    state.active_tenants.remove(tenant_key);
+                    state.active_tenants.remove(tenant_key.as_ref());
                 }
             }
         }
@@ -391,18 +391,19 @@ impl QosRegistry {
         class: ServiceClass,
     ) -> Result<(QosLease, QosLimits), QosError> {
         let mut state = self.lock();
-        let subject_limits = {
-            let mut limits = QosLimits::default();
-            if let Some(entry) = state.class_limits.get(&class) {
-                limits = limits.tighten(*entry);
-            }
-            if let Some(entry) = state.subject_limits.get(subject) {
-                limits = limits.tighten(*entry);
-            }
-            limits
-        };
-        let active_subject = state.active_subjects.get(subject).copied().unwrap_or(0);
-        if let Some(limit) = subject_limits.max_concurrent {
+        let mut effective = QosLimits::default();
+        if let Some(entry) = state.class_limits.get(&class) {
+            effective = effective.tighten(*entry);
+        }
+        if let Some(entry) = state.subject_limits.get(subject) {
+            effective = effective.tighten(*entry);
+        }
+        let active_subject = state
+            .active_subjects
+            .get(subject)
+            .copied()
+            .unwrap_or(0);
+        if let Some(limit) = effective.max_concurrent {
             if active_subject >= limit {
                 return Err(QosError::ConcurrencyExceeded {
                     subject: subject.to_string(),
@@ -413,41 +414,62 @@ impl QosRegistry {
             }
         }
         if let Some(tenant_name) = tenant {
-            let tenant_limit = state
-                .tenant_limits
-                .get(tenant_name)
-                .and_then(|l| l.max_concurrent);
-            let active_tenant = state.active_tenants.get(tenant_name).copied().unwrap_or(0);
-            if let Some(limit) = tenant_limit {
-                if active_tenant >= limit {
-                    return Err(QosError::ConcurrencyExceeded {
-                        subject: subject.to_string(),
-                        scope: "tenant",
-                        active: active_tenant,
-                        limit,
-                    });
+            if let Some(entry) = state.tenant_limits.get(tenant_name) {
+                if let Some(limit) = entry.max_concurrent {
+                    let active_tenant = state
+                        .active_tenants
+                        .get(tenant_name)
+                        .copied()
+                        .unwrap_or(0);
+                    if active_tenant >= limit {
+                        return Err(QosError::ConcurrencyExceeded {
+                            subject: subject.to_string(),
+                            scope: "tenant",
+                            active: active_tenant,
+                            limit,
+                        });
+                    }
+                }
+                effective = effective.tighten(*entry);
+            }
+        }
+        let subject_key: Arc<str> = match state.active_subjects.get_mut(subject) {
+            Some(count) => {
+                *count += 1;
+                state
+                    .active_subjects
+                    .get_key_value(subject)
+                    .map(|(key, _)| Arc::clone(key))
+                    .unwrap_or_else(|| Arc::from(subject))
+            }
+            None => {
+                let key: Arc<str> = Arc::from(subject);
+                state.active_subjects.insert(Arc::clone(&key), 1);
+                key
+            }
+        };
+        let tenant_key = tenant.map(|tenant_name| {
+            match state.active_tenants.get_mut(tenant_name) {
+                Some(count) => {
+                    *count += 1;
+                    state
+                        .active_tenants
+                        .get_key_value(tenant_name)
+                        .map(|(key, _)| Arc::clone(key))
+                        .unwrap_or_else(|| Arc::from(tenant_name))
+                }
+                None => {
+                    let key: Arc<str> = Arc::from(tenant_name);
+                    state.active_tenants.insert(Arc::clone(&key), 1);
+                    key
                 }
             }
-        }
-        let effective = self.effective_limits_locked(&state, subject, tenant, class);
-        if let Some(count) = state.active_subjects.get_mut(subject) {
-            *count += 1;
-        } else {
-            state.active_subjects.insert(subject.to_string(), 1);
-        }
-        if let Some(tenant_name) = tenant {
-            if let Some(count) = state.active_tenants.get_mut(tenant_name) {
-                *count += 1;
-            } else {
-                state.active_tenants.insert(tenant_name.to_string(), 1);
-            }
-        }
-        let tenant_key = tenant.map(str::to_string);
+        });
         drop(state);
         Ok((
             QosLease {
                 registry: self.clone(),
-                subject_key: subject.to_string(),
+                subject_key,
                 tenant_key,
             },
             effective,
@@ -504,7 +526,18 @@ impl QosRegistry {
 
     pub fn active_counts(&self) -> (BTreeMap<String, u32>, BTreeMap<String, u32>) {
         let state = self.lock();
-        (state.active_subjects.clone(), state.active_tenants.clone())
+        (
+            state
+                .active_subjects
+                .iter()
+                .map(|(key, value)| (key.to_string(), *value))
+                .collect(),
+            state
+                .active_tenants
+                .iter()
+                .map(|(key, value)| (key.to_string(), *value))
+                .collect(),
+        )
     }
 
     pub fn class_limits(&self) -> BTreeMap<ServiceClass, QosLimits> {
@@ -631,7 +664,7 @@ impl QosRegistry {
                 out.push(',');
             }
             out.push('"');
-            json_escape_into(&mut out, subject);
+            json_escape_into(&mut out, subject.as_ref());
             let _ = write!(out, "\":{count}");
         }
         out.push_str("},\"active_tenants\":{");
@@ -640,7 +673,7 @@ impl QosRegistry {
                 out.push(',');
             }
             out.push('"');
-            json_escape_into(&mut out, tenant);
+            json_escape_into(&mut out, tenant.as_ref());
             let _ = write!(out, "\":{count}");
         }
         out.push_str("},\"sessions\":[");

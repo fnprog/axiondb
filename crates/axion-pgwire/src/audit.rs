@@ -1,5 +1,6 @@
 //! Deterministic structured audit trail for SQL executions.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -22,9 +23,57 @@ pub struct AuditRecord {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredAuditRecord {
+    seq: u64,
+    user: String,
+    role: Cow<'static, str>,
+    sql: String,
+    success: bool,
+    detail: Cow<'static, str>,
+}
+
+impl StoredAuditRecord {
+    fn to_public(&self) -> AuditRecord {
+        AuditRecord {
+            seq: self.seq,
+            user: self.user.clone(),
+            role: self.role.to_string(),
+            sql: self.sql.clone(),
+            success: self.success,
+            detail: self.detail.to_string(),
+        }
+    }
+
+    fn json_line(&self) -> String {
+        format!(
+            "{{\"seq\":{},\"user\":\"{}\",\"role\":\"{}\",\"sql\":\"{}\",\"success\":{},\"detail\":\"{}\"}}",
+            self.seq,
+            escape_json(&self.user),
+            escape_json(&self.role),
+            escape_json(&self.sql),
+            self.success,
+            escape_json(&self.detail)
+        )
+    }
+}
+
+impl From<AuditRecord> for StoredAuditRecord {
+    fn from(record: AuditRecord) -> Self {
+        Self {
+            seq: record.seq,
+            user: record.user,
+            role: Cow::Owned(record.role),
+            sql: record.sql,
+            success: record.success,
+            detail: Cow::Owned(record.detail),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct AuditState {
-    entries: Vec<AuditRecord>,
+    entries: Vec<StoredAuditRecord>,
     file_path: Option<PathBuf>,
     dirty: bool,
 }
@@ -148,6 +197,28 @@ impl AuditLog {
         success: bool,
         detail: impl Into<String>,
     ) {
+        self.record_stored(
+            user,
+            role,
+            sql,
+            success,
+            Cow::Owned(detail.into()),
+        );
+    }
+
+    /// Records a successful statement with the common static `"ok"` detail.
+    pub fn record_ok(&self, user: &str, role: PgRole, sql: &str) {
+        self.record_stored(user, role, sql, true, Cow::Borrowed("ok"));
+    }
+
+    fn record_stored(
+        &self,
+        user: &str,
+        role: PgRole,
+        sql: &str,
+        success: bool,
+        detail: Cow<'static, str>,
+    ) {
         let mut state = self
             .state
             .lock()
@@ -156,18 +227,18 @@ impl AuditLog {
             .entries
             .last()
             .map_or(1, |record| record.seq.saturating_add(1));
-        let record = AuditRecord {
+        let record = StoredAuditRecord {
             seq,
             user: user.to_string(),
-            role: role.as_str().to_string(),
+            role: Cow::Borrowed(role.as_str()),
             sql: sql.to_string(),
             success,
-            detail: detail.into(),
+            detail,
         };
         let persisted = state
             .file_path
             .as_ref()
-            .map(|path| (path.clone(), format!("{}\n", record_json_line(&record))));
+            .map(|path| (path.clone(), format!("{}\n", record.json_line())));
         state.entries.push(record);
         if let Some((path, line)) = persisted {
             if persist::append_line_atomic(&path, &line).is_err() {
@@ -189,13 +260,21 @@ impl AuditLog {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
-            .clone()
+            .iter()
+            .map(StoredAuditRecord::to_public)
+            .collect()
     }
 
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
-        for record in self.entries() {
-            out.push_str(&record_json_line(&record));
+        for record in self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .iter()
+        {
+            out.push_str(&record.json_line());
             out.push('\n');
         }
         out
@@ -203,11 +282,18 @@ impl AuditLog {
 
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\"entries\":[");
-        for (idx, record) in self.entries().into_iter().enumerate() {
+        for (idx, record) in self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .iter()
+            .enumerate()
+        {
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str(&record_json_line(&record));
+            out.push_str(&record.json_line());
         }
         out.push_str("]}");
         out
@@ -221,7 +307,7 @@ impl AuditLog {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.entries = records;
+        state.entries = records.into_iter().map(StoredAuditRecord::from).collect();
         state.dirty = false;
         Ok(count)
     }
@@ -254,7 +340,7 @@ impl AuditLog {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.entries = records;
+        state.entries = records.into_iter().map(StoredAuditRecord::from).collect();
         state.file_path = Some(path.to_path_buf());
         state.dirty = false;
         Ok(count)
@@ -311,7 +397,7 @@ impl AuditLog {
         };
         let mut bytes = String::new();
         for record in &state.entries {
-            bytes.push_str(&record_json_line(record));
+            bytes.push_str(&record.json_line());
             bytes.push('\n');
         }
         // Keep the audit lock across the atomic rewrite so concurrent appends are
