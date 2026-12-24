@@ -68,6 +68,25 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if not .Values.secretKeys.adminToken -}}
 {{- fail "secretKeys.adminToken must name a key in existingSecret" -}}
 {{- end -}}
+{{- range .Values.adminTokens -}}
+{{- if not .label -}}
+{{- fail "adminTokens[].label is required" -}}
+{{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]+$" .label) -}}
+{{- fail (printf "adminTokens[].label %q must match [A-Za-z0-9._-]+" .label) -}}
+{{- end -}}
+{{- if not .secretKey -}}
+{{- fail (printf "adminTokens[].secretKey is required for label %q" .label) -}}
+{{- end -}}
+{{- if not .scopes -}}
+{{- fail (printf "adminTokens[].scopes is required for label %q" .label) -}}
+{{- end -}}
+{{- range .scopes -}}
+{{- if not (has . (list "read" "ops" "keys" "backup" "full" "admin")) -}}
+{{- fail (printf "adminTokens[].scopes has unknown scope %q" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.config.requireTls (not .Values.tls.enabled) -}}
 {{- fail "tls.enabled must be true when config.requireTls is true" -}}
 {{- end -}}
@@ -119,6 +138,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if .Values.config.adminAddr -}}
 {{- $_ := set $cfg "admin_addr" .Values.config.adminAddr -}}
 {{- $_ := set $cfg "admin_token" "__AXION_ADMIN_TOKEN__" -}}
+{{- end -}}
+{{- if .Values.adminTokens -}}
+{{- $adminTokens := list -}}
+{{- range .Values.adminTokens -}}
+{{- $adminTokens = append $adminTokens (dict "token_file" (printf "/etc/axion/admin-token-%s" .label) "scopes" .scopes "label" .label) -}}
+{{- end -}}
+{{- $_ := set $cfg "admin_tokens" $adminTokens -}}
 {{- end -}}
 {{- if .Values.tls.enabled -}}
 {{- $mount := trimSuffix "/" .Values.tls.mountPath -}}
@@ -226,7 +252,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 {{- range $key, $value := .Values.config.extra -}}
-{{- if or (eq $key "allow_insecure") (eq $key "admin_token") -}}
+{{- if or (eq $key "allow_insecure") (eq $key "admin_token") (eq $key "admin_tokens") -}}
 {{- fail (printf "config.extra key %q is not allowed; use chart secret/auth values" $key) -}}
 {{- end -}}
 {{- if hasKey $cfg $key -}}

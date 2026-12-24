@@ -213,7 +213,7 @@ curl -fsS -X POST http://127.0.0.1:9090/backups/jobs/1/cancel \
 ```
 
 All non-health admin routes, including the backup job endpoints, require the admin bearer
-token when `admin_token` is configured (`401 Unauthorized` otherwise).
+token when `admin_token` or scoped `admin_tokens` are configured (`401 Unauthorized` missing/wrong, `403 Forbidden` without `read` for GET `/backups*` or `backup` for POST `/backups*`).
 
 `axion serve` still holds the exclusive `.axion.lock` for its lifetime; online backups run
 inside the server process under the engine lock, so they do not try to reacquire that lock

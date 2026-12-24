@@ -124,8 +124,9 @@ kubectl -n axion rollout status deployment/axion
 
 The chart renders the current strict `axion serve --config` schema: `addr`,
 `data_dir`, `maintenance_interval_ms`, `state_flush_interval_ms`, loopback
-`admin_addr`/`admin_token`, optional admin TLS (`adminTls.enabled` reuses the TLS
-Secret cert/key as `admin_tls_cert`/`admin_tls_key` and switches the exec probe to
+`admin_addr`/`admin_token` plus optional scoped `admin_tokens` (`adminTokens` in Helm,
+Secret keys copied to memory at mode `0600`), optional admin TLS (`adminTls.enabled` reuses
+the TLS Secret cert/key as `admin_tls_cert`/`admin_tls_key` and switches the exec probe to
 HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` supplies
 `AXION_ADMIN_TLS_CA_FILE`), TLS cert/key + `require_tls`, `user_file`, optional
 JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
@@ -229,6 +230,7 @@ Example config shape:
   "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
   "admin_token": "REPLACE_WITH_ADMIN_TOKEN",
+  "admin_tokens_file": "/etc/axion/admin_tokens.json",
   "admin_tls_cert": "/etc/axion/tls/fullchain.pem",
   "admin_tls_key": "/etc/axion/tls/privkey.pem",
   "tls_cert": "/etc/axion/tls/fullchain.pem",
@@ -256,11 +258,19 @@ Example config shape:
   synchronous; a hard crash can lose up to roughly this interval of quota/metrics usage.
   QoS policy/session runtime state remains in memory.
 - `admin_addr` should be loopback (`127.0.0.1:9090`) on VMs, or a private pod/container
-  address that is never published. `admin_token` must be a long random secret; generate
-  with `openssl rand -hex 32`. The schema has no `admin_token_env` field, so treat the
-  config file or a rendered copy as secret material (mode `0640 root:axion`, or in
-  Kubernetes render it from a Secret as shown in `deploy/kubernetes/axion.yaml`). Never
-  commit a real config or mount it into a public ConfigMap. To serve admin over HTTPS,
+  address that is never published. `admin_token` is the legacy full-access secret; use
+  `admin_token_file` or `admin_token_env` to supply it from a secret file or environment
+  instead of inline JSON (mutually exclusive, `openssl rand -hex 32`). For least privilege,
+  add scoped `admin_tokens` inline or via `admin_tokens_file`:
+  `[{"token":"...","scopes":["read"],"label":"monitoring"}]`. Each entry accepts exactly one
+  of `token`, `token_env`, or `token_file`; `scopes` are additive from `read`, `ops`, `keys`,
+  `backup`, and `full`/`admin`. Scoped tokens are mutable on `SIGHUP` (files/env are
+  re-read); invalid/empty/duplicate/unknown-scope entries fail closed before bind or reload.
+  Treat token files/config as secret material (mode `0600`, or in Kubernetes render them
+  from a Secret as shown in `deploy/kubernetes/axion.yaml`). Never commit a real config or
+  mount it into a public ConfigMap. Tokens are never logged or audited; audit records use
+  the entry label (`admin:<label>`) and denials/successes update
+  `pgwire_admin_requests_total{route,status}`. To serve admin over HTTPS,
   add paired `admin_tls_cert` and `admin_tls_key` PEM paths (validated with
   `load_tls_config`; both required and `admin_addr` must be set); without them admin is
   plaintext HTTP as before. When enabling admin TLS, update health probes to
@@ -350,7 +360,8 @@ sudo install -d -o axion -g axion -m 0750 /var/backups/axion
 sudo install -d -o root -g root -m 0755 /usr/local/lib/axion
 
 # Secrets: generate, never paste into shell history on shared hosts or git.
-openssl rand -hex 32     # admin_token (put in axion.json)
+openssl rand -hex 32     # admin_token or admin_token_file/env secret
+openssl rand -hex 32     # optional scoped admin token (e.g. read-only monitoring)
 openssl rand -hex 32     # data_key for /etc/axion/axion.env (single 64-hex key)
 openssl rand -hex 32     # backup key id in /etc/axion/backup.env key ring
 ```
@@ -421,7 +432,9 @@ sudo awk -F: 'NF==0 || /^#/ {next} NF!=3 {bad=1} END {exit bad}' /etc/axion/user
   legacy behavior is unauthenticated plaintext. Existing authenticated sessions are not
   terminated when a key is revoked; revoke and reconnect.
 - **Admin HTTP/HTTPS**: `/health` is intentionally unauthenticated; all other admin routes
-  require `Authorization: Bearer <admin_token>` when `admin_token` is set. The admin
+  require a bearer token when `admin_token` or scoped `admin_tokens` are configured
+  (`401` missing/wrong, `403` insufficient scope; scopes `read`, `ops`, `keys`, `backup`,
+  `full`/`admin`). The admin
   server defaults to plaintext HTTP, handles one request per connection, and can be
   switched to TLS by configuring a paired `admin_tls_cert`/`admin_tls_key` PEM (same
   `load_tls_config` validation as PGWire; requires `admin_addr`). Prefer HTTPS for any
@@ -847,7 +860,11 @@ replica. There is no rolling upgrade with mixed versions on one data directory.
 
 Admin HTTP is served on `admin_addr` (loopback by default; HTTPS when paired
 `admin_tls_cert`/`admin_tls_key` PEM files are configured, otherwise plain HTTP). When
-`admin_token` is set, everything except `/health` requires `Authorization: Bearer <token>`:
+`admin_token` or scoped `admin_tokens` are set, everything except `/health` requires
+`Authorization: Bearer <token>`; missing/wrong tokens return `401`, a valid token lacking
+the route scope returns `403` JSON. Scope map: `read` = all GET routes below; `keys` =
+key create/revoke; `ops` = quota resets and QoS cancel/clear; `backup` = backup create and
+job cancel; `full`/`admin` = everything (legacy `admin_token` is full):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -856,6 +873,7 @@ Admin HTTP is served on `admin_addr` (loopback by default; HTTPS when paired
 | `GET` | `/config` | Safe config summary (flags/counts, no secrets) |
 | `GET` | `/audit` | Audit entries JSON (durably appended to `audit_file` when configured) |
 | `GET` | `/keys` | API-key metadata (never secrets/hashes) |
+| `POST` | `/keys` | Mint scoped API key from JSON (`201`; secret returned once, never audited) |
 | `GET` | `/quotas` | Quota usage/limits |
 | `GET` | `/qos` | QoS policies/active sessions |
 | `POST` | `/keys/{id}/revoke` | Revoke API key |
@@ -892,7 +910,8 @@ Admin `/metrics` is JSON and `/metrics/prometheus` serves Prometheus text exposi
 `SIGHUP` hot-reloads the same config file (and files it references) atomically for new
 connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
 `admin_tls_cert`/`admin_tls_key`, SCRAM `users`/`user_file`, JWT/OIDC settings, and
-`admin_token`. Existing connections keep their old TLS/auth snapshot. Invalid config/TLS/
+`admin_token`/`admin_tokens` (re-reading token files/env sources). Existing connections
+keep their old TLS/auth snapshot. Invalid config/TLS/
 credential files or changes to immutable keys (`addr`, `data_dir`, `admin_addr`,
 maintenance/timeout/shutdown settings, max_connections, state/backup paths, data key) log
 an error and keep the previous configuration active; `PgServer::reload_config` performs
@@ -924,7 +943,8 @@ connections without dropping the listener or data directory. Existing connection
 their old credentials/TLS session and remain valid; rejected/invalid reloads log an error
 and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_key`,
 `require_tls`, `users`/`user_file`, JWT/OIDC settings, `admin_tls_cert`/`admin_tls_key`,
-and `admin_token`; immutable fields (`addr`, `data_dir`, `admin_addr`, timeouts,
+and `admin_token`/`admin_tokens` (including token file/env sources); immutable fields (`addr`,
+`data_dir`, `admin_addr`, timeouts,
 `max_connections`, state/backup paths, data key, maintenance interval) fail the reload
 and require a restart. Online backups are available through the configured admin
 endpoint without restarting or stopping the server (they block SQL while the copy runs
@@ -945,7 +965,7 @@ test client retry/reconnect behavior.
 - **Lost data key / backup key**: encrypted data and backups cannot be recovered without
   the referenced key IDs. Keep off-host escrow copies of key rings; never store the only
   copy beside the data.
-- **Credential compromise**: rotate `admin_token`, SCRAM passwords/user file, JWT keys,
+- **Credential compromise**: rotate `admin_token`/scoped admin tokens, SCRAM passwords/user file, JWT keys,
   and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
   and verify; send `SIGHUP` (or `systemctl reload axion`) so new connections use updated
   credentials, and restart when you also need to terminate existing sessions. For a
@@ -967,9 +987,11 @@ test client retry/reconnect behavior.
       key `0640 root:axion` or Secret-mounted `0440`.
 - [ ] SCRAM users (least-privilege roles, strong passwords, file `0640 root:axion`) and/or
       JWT/OIDC with issuer/audience/expiry validation; no default/shared admin account.
-- [ ] `admin_token` is random (≥32 bytes), config/mounted file is not world-readable;
-      admin is loopback/private-only, and `admin_tls_cert`/`admin_tls_key` (or a TLS
-      proxy) are used for any non-loopback admin access.
+- [ ] `admin_token` or scoped `admin_tokens` are random (≥32 bytes), token config/files
+      are not world-readable (prefer `admin_token_file`/`admin_token_env`/`admin_tokens_file`),
+      scoped tokens use least-privilege scopes/labels, admin is loopback/private-only, and
+      `admin_tls_cert`/`admin_tls_key` (or a TLS proxy) are used for any non-loopback admin
+      access.
 - [ ] At-rest data key (single 64-hex for `serve`) and backup key ring are distinct,
       stored outside git/images with restricted permissions, and retired backup key IDs
       retained while old backups exist. Operational state files are protected and backed

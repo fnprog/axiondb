@@ -5,6 +5,9 @@
   "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
   "admin_token": "REPLACE_WITH_ADMIN_TOKEN_FROM_SECRET_MANAGER",
+  "admin_tokens": [
+    {"token": "REPLACE_WITH_READONLY_ADMIN_TOKEN", "scopes": ["read"], "label": "monitoring"}
+  ],
   "admin_tls_cert": "/etc/axion/tls/fullchain.pem",
   "admin_tls_key": "/etc/axion/tls/privkey.pem",
   "tls_cert": "/etc/axion/tls/fullchain.pem",

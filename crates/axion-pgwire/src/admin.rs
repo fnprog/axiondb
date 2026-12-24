@@ -7,11 +7,10 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use subtle::ConstantTimeEq;
-
 use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 
 use crate::audit::AuditLog;
+use crate::admin_auth::{match_admin_token, AdminScopes, AdminTokenEntry};
 use crate::auth::{ApiKeyError, ApiKeySpec, ApiKeyStore, PgRole, PgServerConfig};
 use crate::json::{parse_json, JsonValue};
 use crate::online_backup::{OnlineBackupError, OnlineBackupHook};
@@ -81,12 +80,12 @@ impl AdminState {
         }
     }
 
-    fn current_admin_token(&self) -> Option<String> {
-        self.shared_config
+    fn current_admin_auth(&self) -> (Option<String>, Vec<AdminTokenEntry>) {
+        let current = self
+            .shared_config
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admin_token
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (current.admin_token.clone(), current.admin_tokens.clone())
     }
 
     fn current_admin_tls(&self) -> Option<Arc<rustls::ServerConfig>> {
@@ -143,10 +142,6 @@ fn url_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
-}
-
-fn token_matches(expected: &str, provided: &str) -> bool {
-    expected.len() == provided.len() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -336,15 +331,24 @@ fn parse_create_key_spec(body: &[u8]) -> Result<ApiKeySpec, String> {
     })
 }
 
-fn create_key_response(state: &AdminState, body: &[u8]) -> (String, String) {
+fn create_key_response(state: &AdminState, body: &[u8], actor: &str) -> (String, String) {
     let spec = match parse_create_key_spec(body) {
         Ok(spec) => spec,
-        Err(message) => return json_field_error(message),
+        Err(message) => {
+            state.audit.record(
+                actor,
+                PgRole::Admin,
+                "POST /keys",
+                false,
+                format!("create API key failed: {message}"),
+            );
+            return json_field_error(message);
+        }
     };
     match state.api_keys.create(spec) {
         Ok(created) => {
             state.audit.record(
-                "admin",
+                actor,
                 PgRole::Admin,
                 "POST /keys",
                 true,
@@ -368,15 +372,42 @@ fn create_key_response(state: &AdminState, body: &[u8]) -> (String, String) {
                 ),
             )
         }
-        Err(ApiKeyError::Malformed(message)) => json_field_error(message),
-        Err(ApiKeyError::Duplicate(id)) => (
-            "409 Conflict".to_string(),
-            format!("{{\"error\":\"key id already exists\",\"id\":\"{}\"}}", json_escape(&id)),
-        ),
-        Err(err) => (
-            "500 Internal Server Error".to_string(),
-            format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string())),
-        ),
+        Err(ApiKeyError::Malformed(message)) => {
+            state.audit.record(
+                actor,
+                PgRole::Admin,
+                "POST /keys",
+                false,
+                format!("create API key failed: {message}"),
+            );
+            json_field_error(message)
+        }
+        Err(ApiKeyError::Duplicate(id)) => {
+            state.audit.record(
+                actor,
+                PgRole::Admin,
+                "POST /keys",
+                false,
+                format!("create API key failed: duplicate id {id}"),
+            );
+            (
+                "409 Conflict".to_string(),
+                format!("{{\"error\":\"key id already exists\",\"id\":\"{}\"}}", json_escape(&id)),
+            )
+        }
+        Err(err) => {
+            state.audit.record(
+                actor,
+                PgRole::Admin,
+                "POST /keys",
+                false,
+                format!("create API key failed: {err}"),
+            );
+            (
+                "500 Internal Server Error".to_string(),
+                format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string())),
+            )
+        }
     }
 }
 
@@ -450,6 +481,7 @@ fn online_backup_error_response(
     err: OnlineBackupError,
     action: &str,
     record_failure_metric: bool,
+    actor: &str,
 ) -> (String, String) {
     let status = match err {
         OnlineBackupError::NotConfigured => "400 Bad Request",
@@ -466,7 +498,7 @@ fn online_backup_error_response(
     }
     let message = err.to_string();
     state.audit.record(
-        "admin",
+        actor,
         PgRole::Admin,
         action,
         false,
@@ -478,7 +510,7 @@ fn online_backup_error_response(
     )
 }
 
-fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
+fn create_backup_response(state: &AdminState, body: &[u8], actor: &str) -> (String, String) {
     let Some(hook) = &state.online_backup else {
         return (
             "400 Bad Request".to_string(),
@@ -491,9 +523,9 @@ fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
     };
     let async_requested = request.async_requested.unwrap_or_else(|| hook.async_default());
     if async_requested {
-        return match hook.submit(request.incremental) {
+        return match hook.submit(request.incremental, actor) {
             Ok(job) => ("202 Accepted".to_string(), job.to_json()),
-            Err(err) => online_backup_error_response(state, err, "POST /backups", true),
+            Err(err) => online_backup_error_response(state, err, "POST /backups", true, actor),
         };
     }
     match hook.create(request.incremental) {
@@ -505,7 +537,7 @@ fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
                 1,
             );
             state.audit.record(
-                "admin",
+                actor,
                 PgRole::Admin,
                 "POST /backups",
                 true,
@@ -522,7 +554,7 @@ fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
             );
             ("201 Created".to_string(), summary.to_json())
         }
-        Err(err) => online_backup_error_response(state, err, "POST /backups", true),
+        Err(err) => online_backup_error_response(state, err, "POST /backups", true, actor),
     }
 }
 
@@ -574,7 +606,7 @@ fn list_backup_jobs_response(state: &AdminState) -> (String, String) {
     ("200 OK".to_string(), out)
 }
 
-fn backup_job_response(state: &AdminState, id: u64) -> (String, String) {
+fn backup_job_response(state: &AdminState, id: u64, actor: &str) -> (String, String) {
     let Some(hook) = &state.online_backup else {
         return (
             "404 Not Found".to_string(),
@@ -588,25 +620,105 @@ fn backup_job_response(state: &AdminState, id: u64) -> (String, String) {
             OnlineBackupError::JobNotFound(id),
             "GET /backups/jobs",
             false,
+            actor,
         ),
     }
 }
 
-fn cancel_backup_job_response(state: &AdminState, id: u64) -> (String, String) {
+fn cancel_backup_job_response(state: &AdminState, id: u64, actor: &str) -> (String, String) {
     let Some(hook) = &state.online_backup else {
         return (
             "400 Bad Request".to_string(),
             "{\"error\":\"online backup is not configured\"}".to_string(),
         );
     };
-    match hook.cancel(id) {
+    match hook.cancel(id, actor) {
         Ok(job) => ("200 OK".to_string(), job.to_json()),
         Err(err) => online_backup_error_response(
             state,
             err,
             "POST /backups/jobs/cancel",
             false,
+            actor,
         ),
+    }
+}
+
+fn status_code(status: &str) -> &str {
+    status.split(' ').next().unwrap_or("000")
+}
+
+struct AdminReply<'a, S: Write> {
+    stream: &'a mut S,
+    metrics: &'a Metrics,
+    route: &'static str,
+}
+
+impl<S: Write> AdminReply<'_, S> {
+    fn send(&mut self, status: &str, content_type: &str, body: &str) {
+        self.metrics.inc(
+            "pgwire_admin_requests_total",
+            &[("route", self.route), ("status", status_code(status))],
+            1,
+        );
+        respond(self.stream, status, content_type, body);
+    }
+}
+
+fn admin_route_label(method: &str, path: &str) -> &'static str {
+    match (method, path) {
+        ("GET", "/health") => "GET /health",
+        ("GET", "/metrics") => "GET /metrics",
+        ("GET", "/metrics/prometheus") => "GET /metrics/prometheus",
+        ("GET", "/audit") => "GET /audit",
+        ("GET", "/config") => "GET /config",
+        ("GET", "/keys") => "GET /keys",
+        ("POST", "/keys") => "POST /keys",
+        ("GET", "/backups") => "GET /backups",
+        ("POST", "/backups") => "POST /backups",
+        ("GET", "/backups/jobs") => "GET /backups/jobs",
+        ("GET", "/quotas") => "GET /quotas",
+        ("GET", "/qos") => "GET /qos",
+        ("POST", "/qos/cancel-all") => "POST /qos/cancel-all",
+        ("POST", "/quotas/reset") => "POST /quotas/reset",
+        ("POST", p) if p.starts_with("/backups/jobs/") && p.ends_with("/cancel") => {
+            "POST /backups/jobs/{id}/cancel"
+        }
+        ("GET", p) if p.starts_with("/backups/jobs/") => "GET /backups/jobs/{id}",
+        ("POST", p) if p.starts_with("/qos/cancel/") => "POST /qos/cancel/{id}",
+        ("POST", p) if p.starts_with("/qos/clear/") => "POST /qos/clear/{id}",
+        ("POST", p) if p.starts_with("/keys/") && p.ends_with("/revoke") => {
+            "POST /keys/{id}/revoke"
+        }
+        ("POST", p) if p.starts_with("/quotas/") && p.ends_with("/reset") => {
+            "POST /quotas/{subject}/reset"
+        }
+        _ => "unknown",
+    }
+}
+
+fn required_admin_scope(method: &str, path: &str) -> Option<AdminScopes> {
+    match (method, path) {
+        ("GET", "/metrics" | "/metrics/prometheus" | "/audit" | "/config" | "/keys" | "/quotas"
+        | "/qos" | "/backups" | "/backups/jobs") => Some(AdminScopes::READ),
+        ("GET", p) if p.starts_with("/backups/jobs/") => Some(AdminScopes::READ),
+        ("POST", "/keys") => Some(AdminScopes::KEYS),
+        ("POST", p) if p.starts_with("/keys/") && p.ends_with("/revoke") => {
+            Some(AdminScopes::KEYS)
+        }
+        ("POST", "/quotas/reset") => Some(AdminScopes::OPS),
+        ("POST", p) if p.starts_with("/quotas/") && p.ends_with("/reset") => {
+            Some(AdminScopes::OPS)
+        }
+        ("POST", "/qos/cancel-all") => Some(AdminScopes::OPS),
+        ("POST", p) if p.starts_with("/qos/cancel/") || p.starts_with("/qos/clear/") => {
+            Some(AdminScopes::OPS)
+        }
+        ("POST", "/backups") => Some(AdminScopes::BACKUP),
+        ("POST", p) if p.starts_with("/backups/jobs/") && p.ends_with("/cancel") => {
+            Some(AdminScopes::BACKUP)
+        }
+        _ => None,
     }
 }
 
@@ -614,7 +726,12 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
     let (text, body) = match read_request(&mut stream) {
         Ok(request) => request,
         Err((status, body)) => {
-            respond(&mut stream, status, "application/json", body);
+            let mut reply = AdminReply {
+                stream: &mut stream,
+                metrics: &state.metrics,
+                route: "invalid",
+            };
+            reply.send(status, "application/json", body);
             return;
         }
     };
@@ -625,8 +742,12 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
     let raw_path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     if method.is_empty() || !raw_path.starts_with('/') || !version.starts_with("HTTP/") {
-        respond(
-            &mut stream,
+        let mut reply = AdminReply {
+            stream: &mut stream,
+            metrics: &state.metrics,
+            route: "invalid",
+        };
+        reply.send(
             "400 Bad Request",
             "application/json",
             "{\"error\":\"bad request\"}",
@@ -634,6 +755,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
         return;
     }
     let (path, _query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let route = admin_route_label(method, path);
     let authorization = lines.find_map(|line| {
         let (name, value) = line.split_once(':')?;
         if name.trim().eq_ignore_ascii_case("authorization") {
@@ -643,44 +765,75 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
         }
     });
 
+    let mut reply = AdminReply {
+        stream: &mut stream,
+        metrics: &state.metrics,
+        route,
+    };
+    let mut actor = "admin".to_string();
     if path != "/health" {
-        let admin_token = state.current_admin_token();
-        if let Some(expected) = &admin_token {
-            let expected_header = format!("Bearer {expected}");
-            let ok = authorization
-                .as_deref()
-                .map(|provided| token_matches(&expected_header, provided))
-                .unwrap_or(false);
-            if !ok {
-                respond(
-                    &mut stream,
+        let (legacy_token, scoped_tokens) = state.current_admin_auth();
+        if legacy_token.is_some() || !scoped_tokens.is_empty() {
+            let Some(identity) = match_admin_token(
+                legacy_token.as_deref(),
+                &scoped_tokens,
+                authorization.as_deref(),
+            ) else {
+                state.audit.record(
+                    "admin:unauthenticated",
+                    PgRole::Admin,
+                    route,
+                    false,
+                    "unauthorized: missing or invalid admin bearer token",
+                );
+                reply.send(
                     "401 Unauthorized",
                     "application/json",
                     "{\"error\":\"unauthorized\"}",
                 );
                 return;
+            };
+            if let Some(required) = required_admin_scope(method, path) {
+                if !identity.scopes.contains(required) {
+                    state.audit.record(
+                        &identity.audit_user(),
+                        PgRole::Admin,
+                        route,
+                        false,
+                        format!(
+                            "forbidden: requires admin scope {}",
+                            required.labels()
+                        ),
+                    );
+                    reply.send(
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"forbidden\"}",
+                    );
+                    return;
+                }
             }
+            actor = identity.audit_user();
         }
     }
 
     match (method, path) {
-        ("GET", "/health") => respond(
-            &mut stream,
+        ("GET", "/health") => reply.send(
             "200 OK",
             "application/json",
             "{\"status\":\"ok\"}",
         ),
         ("GET", "/metrics") => {
             let body = state.metrics.to_json();
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("GET", "/metrics/prometheus") => {
             let body = state.metrics.to_prometheus();
-            respond(&mut stream, "200 OK", "text/plain; version=0.0.4", &body);
+            reply.send("200 OK", "text/plain; version=0.0.4", &body);
         }
         ("GET", "/audit") => {
             let body = state.audit.to_json();
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("GET", "/config") => {
             let auth_method = match state.authenticator_method {
@@ -699,59 +852,71 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 state.row_policy_users,
                 state.tenant_policy_count,
                 state.api_keys.len(),
-                current.admin_token.is_some(),
+                current.admin_token.is_some() || !current.admin_tokens.is_empty(),
                 state.jwt_enabled,
                 auth_method,
                 state.audit.is_dirty(),
                 state.quotas.is_dirty(),
                 state.metrics.is_dirty()
             );
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("GET", "/keys") => {
             let body = state.api_keys.to_json();
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("POST", "/keys") => {
-            let (status, body) = create_key_response(&state, &body);
-            respond(&mut stream, &status, "application/json", &body);
+            let (status, body) = create_key_response(&state, &body, &actor);
+            reply.send(&status, "application/json", &body);
         }
         ("GET", "/backups") => {
             let (status, body) = list_backups_response(&state);
-            respond(&mut stream, &status, "application/json", &body);
+            reply.send(&status, "application/json", &body);
         }
         ("POST", "/backups") => {
-            let (status, body) = create_backup_response(&state, &body);
-            respond(&mut stream, &status, "application/json", &body);
+            let (status, body) = create_backup_response(&state, &body, &actor);
+            reply.send(&status, "application/json", &body);
         }
         ("GET", "/backups/jobs") => {
             let (status, body) = list_backup_jobs_response(&state);
-            respond(&mut stream, &status, "application/json", &body);
+            reply.send(&status, "application/json", &body);
         }
         ("GET", "/quotas") => {
             let body = state.quotas.to_json();
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("GET", "/qos") => {
             let body = state.qos.to_json();
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("POST", "/qos/cancel-all") => {
             let cancelled = state.qos.cancel_all_sessions();
+            state.audit.record(
+                &actor,
+                PgRole::Admin,
+                "POST /qos/cancel-all",
+                true,
+                format!("cancelled {cancelled} QoS sessions"),
+            );
             let body = format!("{{\"cancelled\":{cancelled}}}");
-            respond(&mut stream, "200 OK", "application/json", &body);
+            reply.send("200 OK", "application/json", &body);
         }
         ("POST", "/quotas/reset") => {
             state.quotas.reset_all();
-            respond(
-                &mut stream,
+            state.audit.record(
+                &actor,
+                PgRole::Admin,
+                "POST /quotas/reset",
+                true,
+                "reset all quotas",
+            );
+            reply.send(
                 "200 OK",
                 "application/json",
                 "{\"reset\":\"all\"}",
             );
         }
-        ("POST", "/keys/reset") | ("POST", "/quotas") => respond(
-            &mut stream,
+        ("POST", "/keys/reset") | ("POST", "/quotas") => reply.send(
             "405 Method Not Allowed",
             "application/json",
             "{\"error\":\"method not allowed\"}",
@@ -760,8 +925,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
             if let Some(rest) = path.strip_prefix("/backups/jobs/") {
                 if let Some(id_encoded) = rest.strip_suffix("/cancel") {
                     if method != "POST" {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "405 Method Not Allowed",
                             "application/json",
                             "{\"error\":\"method not allowed\"}",
@@ -769,21 +933,19 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                         return;
                     }
                     let Ok(id) = id_encoded.parse::<u64>() else {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "400 Bad Request",
                             "application/json",
                             "{\"error\":\"invalid backup job id\"}",
                         );
                         return;
                     };
-                    let (status, body) = cancel_backup_job_response(&state, id);
-                    respond(&mut stream, &status, "application/json", &body);
+                    let (status, body) = cancel_backup_job_response(&state, id, &actor);
+                    reply.send(&status, "application/json", &body);
                     return;
                 }
                 if method != "GET" {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "405 Method Not Allowed",
                         "application/json",
                         "{\"error\":\"method not allowed\"}",
@@ -791,22 +953,20 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     return;
                 }
                 let Ok(id) = rest.parse::<u64>() else {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "400 Bad Request",
                         "application/json",
                         "{\"error\":\"invalid backup job id\"}",
                     );
                     return;
                 };
-                let (status, body) = backup_job_response(&state, id);
-                respond(&mut stream, &status, "application/json", &body);
+                let (status, body) = backup_job_response(&state, id, &actor);
+                reply.send(&status, "application/json", &body);
                 return;
             }
             if let Some(id_encoded) = path.strip_prefix("/qos/cancel/") {
                 if method != "POST" {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "405 Method Not Allowed",
                         "application/json",
                         "{\"error\":\"method not allowed\"}",
@@ -814,8 +974,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     return;
                 }
                 let Ok(id) = url_decode(id_encoded).parse::<u64>() else {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "400 Bad Request",
                         "application/json",
                         "{\"error\":\"invalid session id\"}",
@@ -823,11 +982,24 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     return;
                 };
                 if state.qos.cancel_session(id) {
+                    state.audit.record(
+                        &actor,
+                        PgRole::Admin,
+                        "POST /qos/cancel/{id}",
+                        true,
+                        format!("cancelled QoS session id={id}"),
+                    );
                     let body = format!("{{\"cancelled\":true,\"session_id\":{id}}}");
-                    respond(&mut stream, "200 OK", "application/json", &body);
+                    reply.send("200 OK", "application/json", &body);
                 } else {
-                    respond(
-                        &mut stream,
+                    state.audit.record(
+                        &actor,
+                        PgRole::Admin,
+                        "POST /qos/cancel/{id}",
+                        false,
+                        format!("cancel QoS session failed: id={id} not found"),
+                    );
+                    reply.send(
                         "404 Not Found",
                         "application/json",
                         "{\"error\":\"session not found\"}",
@@ -837,8 +1009,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
             }
             if let Some(id_encoded) = path.strip_prefix("/qos/clear/") {
                 if method != "POST" {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "405 Method Not Allowed",
                         "application/json",
                         "{\"error\":\"method not allowed\"}",
@@ -846,8 +1017,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     return;
                 }
                 let Ok(id) = url_decode(id_encoded).parse::<u64>() else {
-                    respond(
-                        &mut stream,
+                    reply.send(
                         "400 Bad Request",
                         "application/json",
                         "{\"error\":\"invalid session id\"}",
@@ -855,11 +1025,24 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     return;
                 };
                 if state.qos.clear_session_cancel(id) {
+                    state.audit.record(
+                        &actor,
+                        PgRole::Admin,
+                        "POST /qos/clear/{id}",
+                        true,
+                        format!("cleared QoS cancel for session id={id}"),
+                    );
                     let body = format!("{{\"cleared\":true,\"session_id\":{id}}}");
-                    respond(&mut stream, "200 OK", "application/json", &body);
+                    reply.send("200 OK", "application/json", &body);
                 } else {
-                    respond(
-                        &mut stream,
+                    state.audit.record(
+                        &actor,
+                        PgRole::Admin,
+                        "POST /qos/clear/{id}",
+                        false,
+                        format!("clear QoS cancel failed: id={id} not found"),
+                    );
+                    reply.send(
                         "404 Not Found",
                         "application/json",
                         "{\"error\":\"session not found\"}",
@@ -871,15 +1054,13 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 if let Some(id_encoded) = rest.strip_suffix("/revoke") {
                     let id = url_decode(id_encoded);
                     if method != "POST" {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "405 Method Not Allowed",
                             "application/json",
                             "{\"error\":\"method not allowed\"}",
                         );
                     } else if id.is_empty() || id.contains('/') {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "400 Bad Request",
                             "application/json",
                             "{\"error\":\"invalid key id\"}",
@@ -887,25 +1068,46 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     } else {
                         match state.api_keys.revoke_checked(&id) {
                             Ok(true) => {
+                                state.audit.record(
+                                    &actor,
+                                    PgRole::Admin,
+                                    "POST /keys/{id}/revoke",
+                                    true,
+                                    format!("revoked API key id={id}"),
+                                );
                                 let body = format!(
                                     "{{\"revoked\":true,\"id\":\"{}\"}}",
                                     json_escape(&id)
                                 );
-                                respond(&mut stream, "200 OK", "application/json", &body);
+                                reply.send("200 OK", "application/json", &body);
                             }
-                            Ok(false) => respond(
-                                &mut stream,
-                                "404 Not Found",
-                                "application/json",
-                                "{\"error\":\"key not found\"}",
-                            ),
+                            Ok(false) => {
+                                state.audit.record(
+                                    &actor,
+                                    PgRole::Admin,
+                                    "POST /keys/{id}/revoke",
+                                    false,
+                                    format!("revoke API key failed: id={id} not found"),
+                                );
+                                reply.send(
+                                    "404 Not Found",
+                                    "application/json",
+                                    "{\"error\":\"key not found\"}",
+                                );
+                            }
                             Err(err) => {
+                                state.audit.record(
+                                    &actor,
+                                    PgRole::Admin,
+                                    "POST /keys/{id}/revoke",
+                                    false,
+                                    format!("revoke API key failed: {err}"),
+                                );
                                 let body = format!(
                                     "{{\"error\":\"{}\"}}",
                                     json_escape(&err.to_string())
                                 );
-                                respond(
-                                    &mut stream,
+                                reply.send(
                                     "500 Internal Server Error",
                                     "application/json",
                                     &body,
@@ -919,8 +1121,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
             if let Some(rest) = path.strip_prefix("/quotas/") {
                 if let Some(subject_encoded) = rest.strip_suffix("/reset") {
                     if method != "POST" {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "405 Method Not Allowed",
                             "application/json",
                             "{\"error\":\"method not allowed\"}",
@@ -929,8 +1130,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     }
                     let subject = url_decode(subject_encoded);
                     if subject.is_empty() {
-                        respond(
-                            &mut stream,
+                        reply.send(
                             "400 Bad Request",
                             "application/json",
                             "{\"error\":\"missing subject\"}",
@@ -938,12 +1138,19 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                         return;
                     }
                     let existed = state.quotas.reset(&subject);
+                    state.audit.record(
+                        &actor,
+                        PgRole::Admin,
+                        "POST /quotas/{subject}/reset",
+                        true,
+                        format!("reset quotas for subject {subject} existed={existed}"),
+                    );
                     let body = format!(
                         "{{\"reset\":\"{}\",\"existed\":{}}}",
                         json_escape(&subject),
                         existed
                     );
-                    respond(&mut stream, "200 OK", "application/json", &body);
+                    reply.send("200 OK", "application/json", &body);
                     return;
                 }
             }
@@ -960,15 +1167,13 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                     | "/quotas"
                     | "/qos"
             ) {
-                respond(
-                    &mut stream,
+                reply.send(
                     "405 Method Not Allowed",
                     "application/json",
                     "{\"error\":\"method not allowed\"}",
                 );
             } else {
-                respond(
-                    &mut stream,
+                reply.send(
                     "404 Not Found",
                     "application/json",
                     "{\"error\":\"not found\"}",

@@ -15,12 +15,21 @@ use std::time::Duration;
 use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::{
-    load_tls_config, JwtConfig, OidcConfig, OnlineBackupConfig, PgAuthConfig, PgRole, PgServer,
-    PgServerConfig,
+    load_tls_config, validate_admin_auth, AdminScopes, AdminTokenEntry, JwtConfig, OidcConfig,
+    OnlineBackupConfig, PgAuthConfig, PgRole, PgServer, PgServerConfig,
 };
 use axion_schema::TableEngine;
 
 const MAX_STATE_FLUSH_INTERVAL_MS: u64 = 86_400_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeAdminTokenSpec {
+    pub token: Option<String>,
+    pub token_env: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub scopes: Vec<String>,
+    pub label: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeConfig {
@@ -30,6 +39,10 @@ pub struct ServeConfig {
     pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
     pub admin_token: Option<String>,
+    pub admin_token_file: Option<PathBuf>,
+    pub admin_token_env: Option<String>,
+    pub admin_tokens: Vec<ServeAdminTokenSpec>,
+    pub admin_tokens_file: Option<PathBuf>,
     pub admin_tls_cert: Option<PathBuf>,
     pub admin_tls_key: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
@@ -84,6 +97,10 @@ impl Default for ServeConfig {
             state_flush_interval_ms: 5_000,
             admin_addr: None,
             admin_token: None,
+            admin_token_file: None,
+            admin_token_env: None,
+            admin_tokens: Vec::new(),
+            admin_tokens_file: None,
             admin_tls_cert: None,
             admin_tls_key: None,
             tls_cert: None,
@@ -489,6 +506,72 @@ fn json_u64(value: &JsonValue, key: &str) -> Result<u64, String> {
     }
 }
 
+fn parse_admin_token_spec(
+    value: &JsonValue,
+    context: &str,
+) -> Result<ServeAdminTokenSpec, String> {
+    let JsonValue::Object(obj) = value else {
+        return Err(format!("{context} must be a JSON object"));
+    };
+    let mut spec = ServeAdminTokenSpec {
+        token: None,
+        token_env: None,
+        token_file: None,
+        scopes: Vec::new(),
+        label: None,
+    };
+    for (key, value) in obj {
+        match key.as_str() {
+            "token" => {
+                spec.token = Some(json_string(value, &format!("{context}.token"))?)
+            }
+            "token_env" => {
+                spec.token_env = Some(json_string(value, &format!("{context}.token_env"))?)
+            }
+            "token_file" => {
+                spec.token_file = Some(PathBuf::from(json_string(
+                    value,
+                    &format!("{context}.token_file"),
+                )?))
+            }
+            "scopes" => match value {
+                JsonValue::Array(items) => {
+                    for item in items {
+                        spec.scopes.push(json_string(
+                            item,
+                            &format!("{context}.scopes[]"),
+                        )?);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "{context}.scopes must be an array of strings"
+                    ))
+                }
+            },
+            "label" => spec.label = Some(json_string(value, &format!("{context}.label"))?),
+            other => return Err(format!("{context}: unknown field {other:?}")),
+        }
+    }
+    Ok(spec)
+}
+
+fn parse_admin_tokens_json(
+    value: &JsonValue,
+    context: &str,
+) -> Result<Vec<ServeAdminTokenSpec>, String> {
+    let JsonValue::Array(items) = value else {
+        return Err(format!("{context} must be an array of token objects"));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            parse_admin_token_spec(item, &format!("{context}[{idx}]"))
+        })
+        .collect()
+}
+
 fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
     let root = JsonParser::parse(text)?;
     let JsonValue::Object(map) = root else {
@@ -507,6 +590,14 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "admin_addr" => cfg.admin_addr = Some(json_string(&value, &key)?),
             "admin_token" => cfg.admin_token = Some(json_string(&value, &key)?),
+            "admin_token_file" => {
+                cfg.admin_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "admin_token_env" => cfg.admin_token_env = Some(json_string(&value, &key)?),
+            "admin_tokens" => cfg.admin_tokens = parse_admin_tokens_json(&value, "admin_tokens")?,
+            "admin_tokens_file" => {
+                cfg.admin_tokens_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "admin_tls_cert" => {
                 cfg.admin_tls_cert = Some(PathBuf::from(json_string(&value, &key)?))
             }
@@ -656,6 +747,33 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--admin-addr" => cfg.admin_addr = Some(require_value(args, &mut i, "--admin-addr")?),
             "--admin-token" => {
                 cfg.admin_token = Some(require_value(args, &mut i, "--admin-token")?)
+            }
+            "--admin-token-file" => {
+                cfg.admin_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--admin-token-file",
+                )?))
+            }
+            "--admin-token-env" => {
+                cfg.admin_token_env =
+                    Some(require_value(args, &mut i, "--admin-token-env")?)
+            }
+            "--admin-tokens-file" => {
+                cfg.admin_tokens_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--admin-tokens-file",
+                )?))
+            }
+            "--admin-readonly-token" => {
+                cfg.admin_tokens.push(ServeAdminTokenSpec {
+                    token: Some(require_value(args, &mut i, "--admin-readonly-token")?),
+                    token_env: None,
+                    token_file: None,
+                    scopes: vec!["read".to_string()],
+                    label: Some("readonly".to_string()),
+                });
             }
             "--admin-tls-cert" => {
                 cfg.admin_tls_cert = Some(PathBuf::from(require_value(
@@ -1374,6 +1492,154 @@ fn validate_and_apply_ops_config(
     Ok(pg)
 }
 
+fn resolve_admin_token_source(
+    token: &Option<String>,
+    token_env: &Option<String>,
+    token_file: &Option<PathBuf>,
+    context: &str,
+) -> Result<String, String> {
+    let sources = [
+        token.is_some(),
+        token_env.is_some(),
+        token_file.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if sources != 1 {
+        return Err(format!(
+            "{context}: specify exactly one of token, token_env, or token_file"
+        ));
+    }
+    if let Some(token) = token {
+        if token.is_empty() {
+            return Err(format!("{context}: token must not be empty"));
+        }
+        return Ok(token.clone());
+    }
+    if let Some(var) = token_env {
+        if var.is_empty() {
+            return Err(format!("{context}: token_env must not be empty"));
+        }
+        let raw = std::env::var(var).map_err(|_| {
+            format!("environment variable {var} for {context} is not set")
+        })?;
+        let token = raw.trim_end_matches(['\r', '\n']);
+        if token.is_empty() {
+            return Err(format!(
+                "environment variable {var} for {context} is empty"
+            ));
+        }
+        return Ok(token.to_string());
+    }
+    let path = token_file.as_ref().expect("source count checked");
+    if path.as_os_str().is_empty() {
+        return Err(format!("{context}: token_file must not be empty"));
+    }
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!("failed to read {context} token_file {}: {e}", path.display())
+    })?;
+    let token = raw.trim_end_matches(['\r', '\n']);
+    if token.is_empty() {
+        return Err(format!("{context} token_file {} is empty", path.display()));
+    }
+    Ok(token.to_string())
+}
+
+fn load_admin_tokens(
+    cfg: &ServeConfig,
+) -> Result<(Option<String>, Vec<AdminTokenEntry>), String> {
+    let legacy = match (
+        &cfg.admin_token,
+        &cfg.admin_token_file,
+        &cfg.admin_token_env,
+    ) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            return Err(
+                "specify only one of admin_token, admin_token_file, or admin_token_env"
+                    .to_string(),
+            )
+        }
+        (Some(token), None, None) => {
+            if token.is_empty() {
+                return Err("admin_token must not be empty".to_string());
+            }
+            Some(token.clone())
+        }
+        (None, Some(path), None) => {
+            let raw = fs::read_to_string(path).map_err(|e| {
+                format!("failed to read admin_token_file {}: {e}", path.display())
+            })?;
+            let token = raw.trim_end_matches(['\r', '\n']);
+            if token.is_empty() {
+                return Err(format!("admin_token_file {} is empty", path.display()));
+            }
+            Some(token.to_string())
+        }
+        (None, None, Some(var)) => {
+            if var.is_empty() {
+                return Err("admin_token_env must not be empty".to_string());
+            }
+            let raw = std::env::var(var).map_err(|_| {
+                format!("environment variable {var} for admin_token_env is not set")
+            })?;
+            let token = raw.trim_end_matches(['\r', '\n']);
+            if token.is_empty() {
+                return Err(format!(
+                    "environment variable {var} for admin_token_env is empty"
+                ));
+            }
+            Some(token.to_string())
+        }
+        (None, None, None) => None,
+    };
+
+    let mut specs = cfg.admin_tokens.clone();
+    if let Some(path) = &cfg.admin_tokens_file {
+        let text = fs::read_to_string(path).map_err(|e| {
+            format!("failed to read admin_tokens_file {}: {e}", path.display())
+        })?;
+        let value = JsonParser::parse(&text).map_err(|e| {
+            format!("invalid admin_tokens_file {}: {e}", path.display())
+        })?;
+        specs.extend(
+            parse_admin_tokens_json(&value, "admin_tokens_file")
+                .map_err(|e| format!("invalid admin_tokens_file {}: {e}", path.display()))?,
+        );
+    }
+
+    let mut entries = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let context = format!("admin_tokens[{idx}]");
+        let token = resolve_admin_token_source(
+            &spec.token,
+            &spec.token_env,
+            &spec.token_file,
+            &context,
+        )?;
+        if spec.scopes.is_empty() {
+            return Err(format!("{context}: scopes must not be empty"));
+        }
+        let mut scopes = AdminScopes::EMPTY;
+        for name in &spec.scopes {
+            let scope = AdminScopes::parse(name)
+                .map_err(|err| format!("{context}: {err}"))?;
+            scopes = scopes.union(scope);
+        }
+        let label = match &spec.label {
+            Some(label) if label.is_empty() => {
+                return Err(format!("{context}: label must not be empty"))
+            }
+            Some(label) => label.clone(),
+            None => format!("token-{}", idx + 1),
+        };
+        entries.push(AdminTokenEntry::new(token, scopes).with_label(label));
+    }
+    validate_admin_auth(&legacy, &entries)
+        .map_err(|err| format!("invalid admin token configuration: {err}"))?;
+    Ok((legacy, entries))
+}
+
 /// Validates and loads all configuration, failing closed before any bind or data-dir open.
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.state_flush_interval_ms > MAX_STATE_FLUSH_INTERVAL_MS {
@@ -1385,6 +1651,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         return Err("data_dir must not be empty".to_string());
     }
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
+    let (admin_token, admin_tokens) = load_admin_tokens(cfg)?;
 
     let mut pg = PgServerConfig::default();
 
@@ -1425,13 +1692,10 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
 
     if let Some(admin_addr) = &cfg.admin_addr {
         let admin_loopback = is_loopback_addr(admin_addr, "admin_addr")?;
-        let token_ok = cfg
-            .admin_token
-            .as_deref()
-            .is_some_and(|token| !token.is_empty());
+        let token_ok = admin_token.is_some() || !admin_tokens.is_empty();
         if !admin_loopback && !token_ok {
             return Err(format!(
-                "refusing to bind non-loopback admin_addr {admin_addr} without admin_token"
+                "refusing to bind non-loopback admin_addr {admin_addr} without admin_token or admin_tokens"
             ));
         }
     }
@@ -1459,12 +1723,8 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         return Err("admin_tls_cert and admin_tls_key require admin_addr".to_string());
     }
     pg.admin_tls = admin_tls;
-    if let Some(token) = &cfg.admin_token {
-        if token.is_empty() {
-            return Err("admin_token must not be empty".to_string());
-        }
-        pg = pg.with_admin_token(token.clone());
-    }
+    pg.admin_token = admin_token;
+    pg.admin_tokens = admin_tokens;
 
     if let Some(auth) = load_users(cfg)? {
         pg.auth = Some(auth);
@@ -1835,6 +2095,8 @@ mod tests {
             "state_flush_interval_ms":7500,
             "admin_addr":"127.0.0.1:9090",
             "admin_token":"tok",
+            "admin_tokens":[{"token":"read-tok","scopes":["read","keys"],"label":"ci"},{"token_env":"AXION_OPS_TOKEN","scopes":["ops"]}],
+            "admin_tokens_file":"/tmp/admin_tokens.json",
             "admin_tls_cert":"/tmp/admin-cert.pem",
             "admin_tls_key":"/tmp/admin-key.pem",
             "tls_cert":"/tmp/cert.pem",
@@ -2057,6 +2319,124 @@ mod tests {
         assert!(twice.unwrap_err().contains("only be specified once"));
         let unknown = parse_serve_args(&["--bogus".to_string()]);
         assert!(unknown.unwrap_err().contains("unknown argument"));
+    }
+
+    #[test]
+    fn admin_token_sources_resolve_scopes_files_env_and_reject_invalid() {
+        let dir = TempDir::new("admin_tokens");
+        let token_file = write_file(&dir, "token", b"legacy-file-token\n");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_token_file = Some(token_file);
+        cfg.admin_tokens = vec![
+            ServeAdminTokenSpec {
+                token: Some("read-direct".into()),
+                token_env: None,
+                token_file: None,
+                scopes: vec!["read".into(), "keys".into()],
+                label: Some("ci".into()),
+            },
+            ServeAdminTokenSpec {
+                token: None,
+                token_env: Some("AXION_CLI_TEST_ADMIN_TOKEN".into()),
+                token_file: None,
+                scopes: vec!["ops".into()],
+                label: None,
+            },
+        ];
+        let env_var = format!("AXION_CLI_TEST_ADMIN_TOKEN_{}", std::process::id());
+        cfg.admin_tokens[1].token_env = Some(env_var.clone());
+        std::env::set_var(&env_var, "ops-env-token\n");
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(
+            prepared.pg_config.admin_token.as_deref(),
+            Some("legacy-file-token")
+        );
+        assert_eq!(prepared.pg_config.admin_tokens.len(), 2);
+        assert_eq!(prepared.pg_config.admin_tokens[0].token, "read-direct");
+        assert_eq!(
+            prepared.pg_config.admin_tokens[0].scopes,
+            AdminScopes::READ | AdminScopes::KEYS
+        );
+        assert_eq!(prepared.pg_config.admin_tokens[0].label, "ci");
+        assert_eq!(prepared.pg_config.admin_tokens[1].token, "ops-env-token");
+        assert_eq!(prepared.pg_config.admin_tokens[1].scopes, AdminScopes::OPS);
+        assert_eq!(prepared.pg_config.admin_tokens[1].label, "token-2");
+        std::env::remove_var(&env_var);
+
+        // Scoped token file entries with per-entry token_file.
+        let scoped_token = write_file(&dir, "scoped", b"backup-file-token\r\n");
+        let scoped_file = write_file(
+            &dir,
+            "admin_tokens.json",
+            format!(
+                r#"[{{"token_file":{},"scopes":["backup"],"label":"backup"}}]"#,
+                serde_json_string(scoped_token.to_str().unwrap())
+            )
+            .as_bytes(),
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_tokens_file = Some(scoped_file);
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(prepared.pg_config.admin_tokens.len(), 1);
+        assert_eq!(prepared.pg_config.admin_tokens[0].token, "backup-file-token");
+        assert_eq!(
+            prepared.pg_config.admin_tokens[0].scopes,
+            AdminScopes::BACKUP
+        );
+        assert_eq!(prepared.pg_config.admin_tokens[0].label, "backup");
+
+        // Non-loopback admin accepts scoped tokens as auth.
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("0.0.0.0:9090".into());
+        cfg.admin_tokens.push(ServeAdminTokenSpec {
+            token: Some("read-only-token".into()),
+            token_env: None,
+            token_file: None,
+            scopes: vec!["read".into()],
+            label: None,
+        });
+        assert!(prepare_serve(&cfg).is_ok());
+
+        // Duplicate direct/file tokens and conflicting sources fail without leaking tokens.
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_token = Some("dup-secret-value".into());
+        cfg.admin_tokens.push(ServeAdminTokenSpec {
+            token: Some("dup-secret-value".into()),
+            token_env: None,
+            token_file: None,
+            scopes: vec!["read".into()],
+            label: Some("dup".into()),
+        });
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(!err.contains("dup-secret-value"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_token = Some("a".into());
+        cfg.admin_token_env = Some("SOME_VAR".into());
+        assert!(prepare_serve(&cfg).unwrap_err().contains("only one"));
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_tokens.push(ServeAdminTokenSpec {
+            token: Some("t".into()),
+            token_env: None,
+            token_file: None,
+            scopes: vec!["bogus".into()],
+            label: None,
+        });
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("unknown admin scope"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_tokens.push(ServeAdminTokenSpec {
+            token: Some("t".into()),
+            token_env: None,
+            token_file: None,
+            scopes: Vec::new(),
+            label: None,
+        });
+        assert!(prepare_serve(&cfg).unwrap_err().contains("scopes must not be empty"));
     }
 
     #[test]

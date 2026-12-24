@@ -1,6 +1,7 @@
 //! TCP server wrapper exposing `axion-schema` over PostgreSQL Wire Protocol v3 (`axion-pgwire`).
 
 pub mod admin;
+mod admin_auth;
 pub mod audit;
 pub mod auth;
 mod copy;
@@ -23,6 +24,9 @@ use axion_hal::Environment;
 use axion_metrics::Metrics;
 
 pub use admin::{spawn_admin_http_server, AdminHttpServer, AdminState};
+pub use admin_auth::{
+    match_admin_token, validate_admin_auth, AdminIdentity, AdminScopes, AdminTokenEntry,
+};
 pub use audit::{AuditLog, AuditRecord};
 use axion_schema::TableEngine;
 
@@ -183,6 +187,7 @@ fn validate_reload_config(
     if new.require_tls && new.tls.is_none() {
         return Err("cannot reload require_tls without tls configuration".to_string());
     }
+    crate::admin_auth::validate_admin_auth(&new.admin_token, &new.admin_tokens)?;
     Ok(())
 }
 
@@ -202,6 +207,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     where
         E::File: Send,
     {
+        crate::admin_auth::validate_admin_auth(&config.admin_token, &config.admin_tokens)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
         let listener = TcpListener::bind(addr)?;
         let metrics = Arc::new(Metrics::new());
 
@@ -319,7 +326,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     }
 
     /// Atomically swaps reloadable settings for new connections.
-    /// Reloadable fields: `auth`, `tls`, `require_tls`, `admin_tls`, `admin_token`, `jwt`.
+    /// Reloadable fields: `auth`, `tls`, `require_tls`, `admin_tls`, `admin_token`,
+    /// `admin_tokens`, `jwt`.
     /// All other fields keep their startup values; changes to comparable immutable fields
     /// (state file paths, timeouts, connection cap, online backup) are rejected with
     /// `InvalidInput`. Existing connections keep their old snapshot.
@@ -334,6 +342,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         guard.require_tls = new_config.require_tls;
         guard.admin_tls = new_config.admin_tls;
         guard.admin_token = new_config.admin_token;
+        guard.admin_tokens = new_config.admin_tokens;
         guard.jwt = new_config.jwt;
         Ok(())
     }

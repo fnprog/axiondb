@@ -17,6 +17,9 @@
 {{- if and .Values.adminTls.enabled .Values.adminTls.caSecretKey -}}
 {{- $secretItems = append $secretItems (dict "key" .Values.adminTls.caSecretKey "path" "admin-ca.pem") -}}
 {{- end -}}
+{{- range .Values.adminTokens -}}
+{{- $secretItems = append $secretItems (dict "key" .secretKey "path" (printf "admin-token-%s" .label)) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -90,6 +93,10 @@ spec:
               {{ if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey }}
               cp /etc/axion-secret/online-backup.key /etc/axion/online-backup.key
               chmod 0600 /etc/axion/online-backup.key
+              {{ end }}
+              {{ range .Values.adminTokens }}
+              cp /etc/axion-secret/admin-token-{{ .label }} /etc/axion/admin-token-{{ .label }}
+              chmod 0600 /etc/axion/admin-token-{{ .label }}
               {{ end }}
           env:
             - name: AXION_ADMIN_TOKEN

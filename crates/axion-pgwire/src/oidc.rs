@@ -952,6 +952,9 @@ impl OidcRuntime {
                                 Ok(guard) => guard,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
+                            if *guard {
+                                break;
+                            }
                             let (guard, _) = match cvar.wait_timeout(guard, interval) {
                                 Ok(result) => result,
                                 Err(poisoned) => poisoned.into_inner(),

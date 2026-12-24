@@ -484,8 +484,10 @@ pub struct PgServerConfig {
     pub claim_policies: BTreeMap<String, Vec<ClaimRowPolicy>>,
     /// Simple tenant isolation: table name (case-insensitive) -> tenant column.
     pub tenant_policies: BTreeMap<String, String>,
-    /// Optional bearer token required for the admin HTTP surface.
+    /// Optional legacy full-access bearer token required for the admin HTTP surface.
     pub admin_token: Option<String>,
+    /// Optional scoped admin HTTP bearer tokens (checked alongside `admin_token`).
+    pub admin_tokens: Vec<crate::AdminTokenEntry>,
     /// Static JWT/OIDC-style bearer token validation configuration.
     pub jwt: Option<JwtConfig>,
     /// Optional pluggable password authenticator (LDAP simple bind or static test backend).
@@ -606,6 +608,23 @@ impl PgServerConfig {
 
     pub fn with_admin_token(mut self, token: impl Into<String>) -> Self {
         self.admin_token = Some(token.into());
+        self
+    }
+
+    /// Adds a scoped admin HTTP bearer token (full access remains in `with_admin_token`).
+    pub fn with_admin_token_scoped(
+        mut self,
+        token: impl Into<String>,
+        scopes: crate::AdminScopes,
+    ) -> Self {
+        self.admin_tokens
+            .push(crate::AdminTokenEntry::new(token, scopes));
+        self
+    }
+
+    /// Adds a prebuilt scoped admin token entry with an explicit label.
+    pub fn with_admin_token_entry(mut self, entry: crate::AdminTokenEntry) -> Self {
+        self.admin_tokens.push(entry);
         self
     }
 
