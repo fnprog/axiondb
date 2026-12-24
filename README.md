@@ -33,6 +33,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, filter/projection/aggregate scans, and std-only AWS SigV4 signing. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
+| `axion-loadtest` | Std-only PGWire load/soak/benchmark edge crate: embedded (`TableEngine<OsEnv>` + `PgServer`) or remote client modes, deterministic per-client key ranges, mixed/insert/read/aggregate/contention workloads, bounded latency histograms, SQLSTATE counters, checksum invariants, JSON reports, and `scripts/soak.sh`. |
 | `axion-search` | Optional deterministic search module: BM25 with phrase/prefix/trigram boosts, deterministic HNSW vector index with quantization/incremental persistence, bitset filter planner, exact/IVF vectors with residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
 | `axion-arrow` | Feature-gated external Apache Arrow / Parquet / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` adds Arrow `RecordBatch` and IPC stream helpers, `--features parquet` adds flat-scalar SNAPPY/uncompressed Parquet export/import, `--features datafusion` adds `LakehouseTableProvider` with projection/filter/limit pushdown. |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes, transparent `EncryptedEnv` block encryption, and KMS-style key providers (`KeyProvider`, in-memory/env/file, rotation, envelope seal/open/rewrap, FIPS fail-closed policy), with deterministic Environment-sourced nonces. |
@@ -111,6 +112,33 @@ Reproduce a specific failure seed in the test suite:
 $env:AXION_SEED = "42"
 cargo test -p axion-wal --test dst_crash_recovery
 ```
+
+## Load, Soak & Benchmarks
+
+`axion-loadtest` is a std-only edge crate that drives AxionDB through PGWire with deterministic
+per-client key ranges and verifies table row-count/sum invariants at the end.
+
+```sh
+# embedded: fresh temp OsEnv + TableEngine + PgServer on ephemeral 127.0.0.1
+cargo run -p axion-loadtest -- --clients 4 --ops-per-client 200 --workload mixed \
+  --read-pct 70 --rows-prewarm 1000 --report-json /tmp/loadtest.json
+
+# optional embedded SCRAM auth
+cargo run -p axion-loadtest -- --user postgres --password secret --clients 2 --ops-per-client 100
+
+# remote PGWire server
+cargo run -p axion-loadtest -- --addr 127.0.0.1:5432 --user postgres --password secret \
+  --workload mixed --clients 8 --duration-secs 30 --table soak_items --report-json /tmp/remote.json
+
+# repeated soak with JSON reports, failing on non-zero exit or invariant/error problems
+scripts/soak.sh --runs 3 -- --clients 4 --ops-per-client 500 --workload mixed --fail-fast
+```
+
+Modes are `mixed`, `insert-only`, `read-only`, `aggregate`, and `transaction-contention`.
+Remote runs require a fresh empty table (`CREATE TABLE IF NOT EXISTS` is run, then setup refuses
+non-empty tables) so end-of-run checksums are verifiable. See
+[docs/benchmarks-and-status.md](docs/benchmarks-and-status.md) for flags, report fields, and Linux
+soak examples.
 
 ## Operations, Security & Multi-Tenancy
 

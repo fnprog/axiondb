@@ -426,6 +426,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-loadtest"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-pgwire",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-metrics"
 version = "0.1.0"
 dependencies = [

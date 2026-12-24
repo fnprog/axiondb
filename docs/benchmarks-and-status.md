@@ -39,3 +39,99 @@ This document captures an honest engineering assessment of where AxionDB stands 
 ### Interpretation
 - **Reads & columnar analytics** are already competitive with embedded in-memory/hybrid engines due to zero IPC/deserialization overhead on `RowStore` and contiguous `.axcol` buffers.
 - **Synced writes** (~`2.4k–3.5k` ops/s) match single-writer `fsync`-per-operation storage (~`300 us` p50 per `sync_all()`). Adding **group commit** and **`io_uring`** (Phase 4) is the primary lever for 10x+ synced write throughput, alongside **LSM/SSTable disk paging** for datasets larger than RAM.
+
+## 4. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
+
+`axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,
+`axion-schema`/`axion-storage`/`axion-hal::OsEnv` (`TableEngine<OsEnv>` + `PgServer`). It collects
+bounded log-linear latency histograms (p50/p95/p99/p99.9), throughput, rows, SQLSTATE error
+counters, per-client connection times, setup/prewarm time, and Linux `/proc/self/status`
+`VmRSS`/`VmHWM`, plus deterministic JSON reports and row-count/sum invariants.
+
+### Modes and workloads
+
+- **Embedded** (default, no `--addr`): creates a fresh temporary `OsEnv`, opens an owned
+  `TableEngine<OsEnv>`, starts `PgServer` on `127.0.0.1:0`, creates `--table` (default
+  `loadtest_items(id INT PRIMARY KEY, val INT NOT NULL, tag TEXT NOT NULL)`), prewarms ids
+  `1..=--rows-prewarm` (default `1000`), and removes the temp data dir at exit. Passing
+  `--user` + `--password` configures server-side SCRAM-SHA-256 and connects clients with it;
+  without `--password` the embedded server is unauthenticated.
+- **Remote** (`--addr host:port`): connects every client and the setup/verification client to an
+  existing PGWire server with optional `--user`, `--password` (SCRAM), or `--api-key` (remote
+  only, mutually exclusive with `--password`). Setup runs `CREATE TABLE IF NOT EXISTS` and then
+  **refuses a non-empty table** so `COUNT`/`SUM(id)`/`SUM(val)` checksums are unambiguous; use a
+  fresh `--table` name (or fresh server) for each remote soak run.
+- **Workloads** (`--workload`):
+  - `mixed` (default): configurable `--read-pct` (default `70`); reads cycle point select,
+    range select (`BETWEEN ... ORDER BY id LIMIT 128`), and table aggregate. Writes interleave
+    insert, update of a client-owned row, and a multi-statement transaction
+    (`BEGIN; INSERT; UPDATE; COMMIT;`) every 8th write.
+  - `insert-only`: one new row per op in the client's key range.
+  - `read-only`: point/range/aggregate reads with no writes (works with `--rows-prewarm 0`).
+  - `aggregate`: full-table `SELECT COUNT(*), SUM(val)` per op.
+  - `transaction-contention`: `REPEATABLE READ` read-modify-write transactions on shared hot
+    rows `1..=min(rows-prewarm, 16)`; concurrent commit conflicts (`40001`) are rolled back and
+    retried up to 256 times (counted in `retried_conflicts_by_sqlstate`), and every committed
+    transaction increments the expected `SUM(val)` by exactly 1.
+- **Determinism**: per-client RNG is SplitMix64 seeded from `--seed` and client id; writes use
+  disjoint key ranges `base = (client_id + 1) * 1_000_000_000` and sequential offsets (prewarm
+  ids stay below that base). `--ops-per-client` (default `100`) or `--duration-secs` selects
+  measured work; `--warmup-ops` per client runs unmeasured setup ops (state still affects final
+  invariants). `--fail-fast` stops clients after the first terminal operation failure (retried
+  `40001` conflicts are not terminal).
+
+### Run it
+
+```sh
+# embedded mixed smoke with a JSON report
+cargo run -p axion-loadtest -- --clients 2 --ops-per-client 50 --workload mixed \
+  --read-pct 50 --rows-prewarm 100 --seed 42 --report-json /tmp/loadtest.json
+
+# embedded SCRAM + transaction contention
+cargo run -p axion-loadtest -- --user loadtester --password knife \
+  --clients 4 --ops-per-client 100 --workload transaction-contention --rows-prewarm 16
+
+# remote soak against an existing PGWire server (fresh table required)
+cargo run -p axion-loadtest -- --addr 127.0.0.1:5432 --user postgres --password secret \
+  --clients 8 --duration-secs 60 --workload mixed --table soak_20261224 \
+  --report-json /tmp/remote-soak.json
+```
+
+`scripts/soak.sh` builds once and repeats runs, writing per-run JSON reports and failing on a
+non-zero exit, failed invariant, or (for non-contention workloads) any SQLSTATE error:
+
+```sh
+# repeated embedded soak, default release profile; pass loadtest args after --
+scripts/soak.sh --runs 3 -- --clients 4 --ops-per-client 500 --workload mixed --fail-fast
+
+# shorter dev-profile loop against a remote server
+CARGO_TARGET_DIR=/dev/shm/axion-t-build scripts/soak.sh --runs 2 --profile debug -- \
+  --addr 127.0.0.1:5432 --workload read-only --rows-prewarm 1000 --clients 2 --duration-secs 5
+
+# environment alternatives: SOAK_RUNS/SOAK_LOOPS, SOAK_REPORT_DIR, SOAK_PROFILE
+SOAK_LOOPS=10 SOAK_REPORT_DIR=/tmp/axion-soak scripts/soak.sh -- --clients 2 --ops-per-client 100
+```
+
+### Report semantics and limitations
+
+- Latency is measured per logical operation with `Instant::now()` around the full SQL
+  round-trip(s); histogram buckets are log-linear (32 sub-buckets per power of two), so
+  percentiles are conservative bucket upper bounds clamped to observed max. Memory stays bounded
+  regardless of soak length. Values are wall-clock latencies, not deterministic simulation
+  timings, so do not assert exact numbers in tests.
+- Report JSON keys are emitted in a fixed order; `ops` is sorted by op name, and SQLSTATE maps
+  are `BTreeMap`s sorted lexicographically. Fields include `setup_ms`, summed per-client
+  `connect_ms`, max client `warmup_ms`, `run_ms`, `verify_ms`, `ops_per_sec`,
+  `rows_returned`/`rows_affected`, `errors_by_sqlstate`, `retried_conflicts_by_sqlstate`,
+  `failed_ops_by_sqlstate`, `transport_errors`, `rss_kb`/`peak_rss_kb` (Linux `/proc/self/status`),
+  per-op latency percentiles, and `invariants`/`ok`.
+- Exit status is `0` only when `ok` is true: invariants match, no failed/warmup/transport errors,
+  and `total_ops == successful_ops + failed_ops`. Transient retried `40001` conflicts in
+  `transaction-contention` appear in `errors_by_sqlstate` and
+  `retried_conflicts_by_sqlstate` but do not fail the run when all transactions succeed.
+- Limitations: plaintext loopback/TCP only (no TLS client flag; use an unauthenticated or
+  SCRAM/API-key remote endpoint), fixed schema, SQL via simple-query protocol (no prepared
+  statement reuse), one process per embedded server with no graceful `PgServer` shutdown API
+  (accept threads are unblocked via dummy connects), `SUM(id)`/`SUM(val)` rely on i64 aggregate
+  range (very large key/rows combinations can overflow SQL `SUM`), and no Prometheus/CSV output
+  or coordinated multi-host load generation.
