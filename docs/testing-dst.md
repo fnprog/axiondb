@@ -87,8 +87,11 @@ Additional integration suites exercise the production/edge surfaces:
   error/retry paths; HTTP NDJSON retry/webhook retry behavior.
 - `axion-lakehouse` `tests/remote.rs`: SigV4 signing, redirect re-signing, retry/backoff,
   multipart uploads, and `http-transport`/`http-tls` transport tests (feature-gated).
-- `axion-dr-agent` `tests/drnet.rs`: authenticated read-only protocol, standby resume and
-  crash/restart, verification failures, framing/path-safety, and offline promotion.
+- `axion-dr-agent` `tests/drnet.rs`: authenticated read-only protocol, TLS/mTLS server and
+  client verification failures/wrong CA/wrong hostname, token file permissions/env/CLI
+  conflicts and redaction, standby resume and crash/restart, verification failures,
+  framing/path-safety, offline promotion epoch/marker, lease-gated auto-promotion, and
+  old-primary fencing/split-brain refusal.
 - `axion-backup` `tests/progress_cancel.rs`: progress callbacks and cooperative cancel with
   no committed manifest on cancellation.
 

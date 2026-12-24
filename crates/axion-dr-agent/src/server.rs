@@ -2,26 +2,29 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use axion_hal::{crc32c, Crc32c};
+use rustls::ServerConfig;
 
+use crate::tls::{accept_tls, build_server_config, plain_server, ServerStream};
 use crate::{
-    constant_time_eq, encode_error, manifest_file_name, parse_manifest_id, put_str, put_u16,
-    put_u32, put_u64, read_frame, valid_blob_name, write_frame, AgentError, Cursor, ERR_BAD_MAGIC,
-    ERR_BAD_REQUEST, ERR_BUSY, ERR_INTERNAL, ERR_NOT_FOUND, ERR_TOO_LARGE, ERR_UNAUTHORIZED,
-    ERR_VERSION, MAX_CHUNK_LEN, MAX_FRAME_LEN, MAX_MANIFEST_BYTES, MAX_MANIFEST_COUNT,
-    MAX_TOKEN_LEN, MSG_BLOB_START, MSG_CHUNK, MSG_END, MSG_ERROR, MSG_GET_BLOB, MSG_GET_MANIFEST,
-    MSG_HEALTH, MSG_HEALTH_OK, MSG_HELLO, MSG_HELLO_OK, MSG_LIST_MANIFESTS, MSG_LIST_MANIFESTS_OK,
-    MSG_MANIFEST_START, PROTOCOL_VERSION,
+    constant_time_eq, default_fence_path, encode_error, manifest_file_name, parse_manifest_id,
+    put_str, put_u16, put_u32, put_u64, read_fence, read_frame, valid_blob_name, write_fence,
+    write_frame, AgentError, Cursor, FenceRecord, LeaseLock, PrimaryTlsConfig, DEFAULT_EPOCH,
+    ERR_BAD_MAGIC, ERR_BAD_REQUEST, ERR_BUSY, ERR_FENCED, ERR_INTERNAL, ERR_NOT_FOUND,
+    ERR_TOO_LARGE, ERR_UNAUTHORIZED, ERR_VERSION, MAX_CHUNK_LEN, MAX_FRAME_LEN, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_COUNT, MAX_TOKEN_LEN, MSG_BLOB_START, MSG_CHUNK, MSG_END, MSG_ERROR, MSG_GET_BLOB,
+    MSG_GET_MANIFEST, MSG_HEALTH, MSG_HEALTH_OK, MSG_HELLO, MSG_HELLO_OK, MSG_LIST_MANIFESTS,
+    MSG_LIST_MANIFESTS_OK, MSG_MANIFEST_START, PROTOCOL_VERSION,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PrimaryConfig {
     pub repo_dir: PathBuf,
     pub listen: String,
@@ -29,6 +32,25 @@ pub struct PrimaryConfig {
     pub max_clients: usize,
     pub io_timeout: Duration,
     pub max_manifest_bytes: u64,
+    pub tls: Option<PrimaryTlsConfig>,
+    pub fence_file: Option<PathBuf>,
+    pub lease_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PrimaryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrimaryConfig")
+            .field("repo_dir", &self.repo_dir)
+            .field("listen", &self.listen)
+            .field("token", &"<redacted>")
+            .field("max_clients", &self.max_clients)
+            .field("io_timeout", &self.io_timeout)
+            .field("max_manifest_bytes", &self.max_manifest_bytes)
+            .field("tls", &self.tls)
+            .field("fence_file", &self.fence_file)
+            .field("lease_file", &self.lease_file)
+            .finish()
+    }
 }
 
 impl PrimaryConfig {
@@ -44,8 +66,17 @@ impl PrimaryConfig {
             max_clients: 16,
             io_timeout: Duration::from_secs(30),
             max_manifest_bytes: MAX_MANIFEST_BYTES,
+            tls: None,
+            fence_file: None,
+            lease_file: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct FenceState {
+    epoch: u64,
+    fenced: bool,
 }
 
 struct ServerState {
@@ -54,6 +85,57 @@ struct ServerState {
     max_manifest_bytes: u64,
     io_timeout: Duration,
     started: Instant,
+    tls: Option<Arc<ServerConfig>>,
+    fence_path: PathBuf,
+    fence: Mutex<FenceState>,
+}
+
+impl ServerState {
+    fn current_fence(&self) -> FenceState {
+        let mut f = self.fence.lock().unwrap();
+        match read_fence(&self.fence_path) {
+            Ok(Some(rec)) => {
+                if rec.promoted || rec.epoch > f.epoch {
+                    f.fenced = true;
+                    if rec.epoch > f.epoch {
+                        f.epoch = rec.epoch;
+                        if !rec.promoted {
+                            let persisted = FenceRecord {
+                                epoch: f.epoch,
+                                promoted: true,
+                            };
+                            if let Err(err) = write_fence(&self.fence_path, &persisted) {
+                                eprintln!(
+                                    "axion-dr-agent primary: failed to persist fence file {}: {err}",
+                                    self.fence_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => f.fenced = true,
+        }
+        *f
+    }
+
+    fn fence_by_epoch(&self, client_epoch: u64) {
+        let mut f = self.fence.lock().unwrap();
+        let new_epoch = f.epoch.max(client_epoch);
+        f.epoch = new_epoch;
+        f.fenced = true;
+        let rec = FenceRecord {
+            epoch: new_epoch,
+            promoted: true,
+        };
+        if let Err(err) = write_fence(&self.fence_path, &rec) {
+            eprintln!(
+                "axion-dr-agent primary: failed to persist fence file {}: {err}",
+                self.fence_path.display()
+            );
+        }
+    }
 }
 
 struct ActiveGuard(Arc<AtomicUsize>);
@@ -68,6 +150,8 @@ pub struct PrimaryServer {
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     active: Arc<AtomicUsize>,
+    epoch: u64,
+    _lease: Option<LeaseLock>,
 }
 
 impl PrimaryServer {
@@ -104,6 +188,36 @@ impl PrimaryServer {
                 config.repo_dir.display()
             )));
         }
+        let tls = match &config.tls {
+            Some(settings) => Some(build_server_config(settings)?),
+            None => None,
+        };
+        let fence_path = config
+            .fence_file
+            .clone()
+            .unwrap_or_else(|| default_fence_path(&config.repo_dir));
+        let epoch = match read_fence(&fence_path)? {
+            Some(rec) if rec.promoted => {
+                return Err(AgentError::Conflict(format!(
+                    "primary repository is fenced/promoted at epoch {} ({}); refusing to serve",
+                    rec.epoch,
+                    fence_path.display()
+                )))
+            }
+            Some(rec) => rec.epoch.max(DEFAULT_EPOCH),
+            None => {
+                let rec = FenceRecord {
+                    epoch: DEFAULT_EPOCH,
+                    promoted: false,
+                };
+                write_fence(&fence_path, &rec)?;
+                DEFAULT_EPOCH
+            }
+        };
+        let lease = match &config.lease_file {
+            Some(path) => Some(LeaseLock::acquire(path)?),
+            None => None,
+        };
         let listener = TcpListener::bind(&config.listen)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -113,6 +227,12 @@ impl PrimaryServer {
             max_manifest_bytes: config.max_manifest_bytes,
             io_timeout: config.io_timeout,
             started: Instant::now(),
+            tls,
+            fence_path,
+            fence: Mutex::new(FenceState {
+                epoch,
+                fenced: false,
+            }),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -127,11 +247,17 @@ impl PrimaryServer {
             shutdown,
             accept_thread: Some(accept_thread),
             active,
+            epoch,
+            _lease: lease,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn active_clients(&self) -> usize {
@@ -164,15 +290,18 @@ fn accept_loop(
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((mut stream, _peer)) => {
+            Ok((stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 if active.load(Ordering::SeqCst) >= max_clients {
-                    let _ = stream.set_write_timeout(Some(state.io_timeout));
-                    let _ = write_frame(
-                        &mut stream,
-                        MSG_ERROR,
-                        &encode_error(ERR_BUSY, "too many clients"),
-                    );
+                    if state.tls.is_none() {
+                        let mut stream = stream;
+                        let _ = stream.set_write_timeout(Some(state.io_timeout));
+                        let _ = write_frame(
+                            &mut stream,
+                            MSG_ERROR,
+                            &encode_error(ERR_BUSY, "too many clients"),
+                        );
+                    }
                     continue;
                 }
                 active.fetch_add(1, Ordering::SeqCst);
@@ -180,7 +309,16 @@ fn accept_loop(
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
                     let _guard = guard;
-                    let _ = handle_connection(stream, state);
+                    let _ = stream.set_read_timeout(Some(state.io_timeout));
+                    let _ = stream.set_write_timeout(Some(state.io_timeout));
+                    let mut stream = match state.tls.as_ref() {
+                        Some(tls) => match accept_tls(stream, Arc::clone(tls)) {
+                            Ok(stream) => stream,
+                            Err(_) => return,
+                        },
+                        None => plain_server(stream),
+                    };
+                    let _ = handle_connection(&mut stream, state);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -192,41 +330,57 @@ fn accept_loop(
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), AgentError> {
-    stream.set_read_timeout(Some(state.io_timeout))?;
-    stream.set_write_timeout(Some(state.io_timeout))?;
-
+fn handle_connection(stream: &mut ServerStream, state: Arc<ServerState>) -> Result<(), AgentError> {
     // Handshake must be the first frame and must arrive before the read timeout.
-    let hello = match read_frame(&mut stream) {
+    let hello = match read_frame(stream) {
         Ok((MSG_HELLO, payload)) => payload,
         Ok(_) => {
-            let _ = send_error(&mut stream, ERR_BAD_REQUEST, "expected hello");
+            let _ = send_error(stream, ERR_BAD_REQUEST, "expected hello");
             return Ok(());
         }
         Err(err) => {
-            let _ = send_error(&mut stream, ERR_BAD_REQUEST, &format!("bad hello: {err}"));
+            let _ = send_error(stream, ERR_BAD_REQUEST, &format!("bad hello: {err}"));
             return Err(err);
         }
     };
     let mut c = Cursor::new(&hello);
     let magic = c.raw(4)?;
     if magic != b"AXDR" {
-        let _ = send_error(&mut stream, ERR_BAD_MAGIC, "bad protocol magic");
+        let _ = send_error(stream, ERR_BAD_MAGIC, "bad protocol magic");
         return Ok(());
     }
     let version = c.u16()?;
     if version != PROTOCOL_VERSION {
         let _ = send_error(
-            &mut stream,
+            stream,
             ERR_VERSION,
             &format!("unsupported protocol version {version}"),
         );
         return Ok(());
     }
     let token = c.bytes(MAX_TOKEN_LEN)?;
+    let client_epoch = c.u64()?;
     c.finish()?;
     if !constant_time_eq(&token, state.token.as_bytes()) {
-        let _ = send_error(&mut stream, ERR_UNAUTHORIZED, "invalid token");
+        let _ = send_error(stream, ERR_UNAUTHORIZED, "invalid token");
+        return Ok(());
+    }
+    let current = state.current_fence();
+    if client_epoch > current.epoch {
+        state.fence_by_epoch(client_epoch);
+        let _ = send_error(
+            stream,
+            ERR_FENCED,
+            &format!("primary fenced by higher epoch {client_epoch}"),
+        );
+        return Ok(());
+    }
+    if current.fenced {
+        let _ = send_error(
+            stream,
+            ERR_FENCED,
+            &format!("primary fenced at epoch {}", current.epoch),
+        );
         return Ok(());
     }
     {
@@ -234,15 +388,25 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(
         put_u16(&mut out, PROTOCOL_VERSION);
         put_u32(&mut out, MAX_CHUNK_LEN as u32);
         put_u64(&mut out, state.max_manifest_bytes);
-        write_frame(&mut stream, MSG_HELLO_OK, &out)?;
+        put_u64(&mut out, current.epoch);
+        write_frame(stream, MSG_HELLO_OK, &out)?;
     }
 
     loop {
-        let (msg_type, payload) = match read_frame(&mut stream) {
+        let current = state.current_fence();
+        if current.fenced {
+            let _ = send_error(
+                stream,
+                ERR_FENCED,
+                &format!("primary fenced at epoch {}", current.epoch),
+            );
+            return Ok(());
+        }
+        let (msg_type, payload) = match read_frame(stream) {
             Ok(frame) => frame,
             Err(err) => {
                 if !is_normal_disconnect(&err) {
-                    let _ = send_error(&mut stream, ERR_BAD_REQUEST, &format!("bad frame: {err}"));
+                    let _ = send_error(stream, ERR_BAD_REQUEST, &format!("bad frame: {err}"));
                 }
                 return Ok(());
             }
@@ -250,8 +414,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(
         match msg_type {
             MSG_HEALTH => {
                 if Cursor::new(&payload).finish().is_err() {
-                    let _ =
-                        send_error(&mut stream, ERR_BAD_REQUEST, "health payload must be empty");
+                    let _ = send_error(stream, ERR_BAD_REQUEST, "health payload must be empty");
                     continue;
                 }
                 let mut out = Vec::new();
@@ -259,12 +422,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(
                 out.push(1); // read-only
                 put_str(&mut out, env!("CARGO_PKG_VERSION"))?;
                 put_u64(&mut out, state.started.elapsed().as_secs());
-                write_frame(&mut stream, MSG_HEALTH_OK, &out)?;
+                put_u64(&mut out, current.epoch);
+                write_frame(stream, MSG_HEALTH_OK, &out)?;
             }
             MSG_LIST_MANIFESTS => {
                 if Cursor::new(&payload).finish().is_err() {
                     let _ = send_error(
-                        &mut stream,
+                        stream,
                         ERR_BAD_REQUEST,
                         "list manifests payload must be empty",
                     );
@@ -274,50 +438,50 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(
                     Ok(out) => {
                         if out.len() + 1 > MAX_FRAME_LEN {
                             let _ = send_error(
-                                &mut stream,
+                                stream,
                                 ERR_TOO_LARGE,
                                 "manifest list exceeds frame limit",
                             );
                         } else {
-                            write_frame(&mut stream, MSG_LIST_MANIFESTS_OK, &out)?;
+                            write_frame(stream, MSG_LIST_MANIFESTS_OK, &out)?;
                         }
                     }
                     Err(err) => {
-                        let _ = send_error_to_stream(&mut stream, err);
+                        let _ = send_error_to_stream(stream, err);
                     }
                 }
             }
             MSG_GET_MANIFEST => {
                 let mut c = Cursor::new(&payload);
                 let Ok(id) = c.u64() else {
-                    let _ = send_error(&mut stream, ERR_BAD_REQUEST, "bad manifest id");
+                    let _ = send_error(stream, ERR_BAD_REQUEST, "bad manifest id");
                     continue;
                 };
                 if c.finish().is_err() {
-                    let _ = send_error(&mut stream, ERR_BAD_REQUEST, "trailing manifest request");
+                    let _ = send_error(stream, ERR_BAD_REQUEST, "trailing manifest request");
                     continue;
                 }
-                if let Err(err) = send_manifest(&mut stream, &state, id) {
-                    let _ = send_error_to_stream(&mut stream, err);
+                if let Err(err) = send_manifest(stream, &state, id) {
+                    let _ = send_error_to_stream(stream, err);
                 }
             }
             MSG_GET_BLOB => {
                 let mut c = Cursor::new(&payload);
                 let Ok(name) = c.string(128) else {
-                    let _ = send_error(&mut stream, ERR_BAD_REQUEST, "bad blob name");
+                    let _ = send_error(stream, ERR_BAD_REQUEST, "bad blob name");
                     continue;
                 };
                 if c.finish().is_err() || !valid_blob_name(&name) {
-                    let _ = send_error(&mut stream, ERR_BAD_REQUEST, "invalid blob name");
+                    let _ = send_error(stream, ERR_BAD_REQUEST, "invalid blob name");
                     continue;
                 }
-                if let Err(err) = send_blob(&mut stream, &state, &name) {
-                    let _ = send_error_to_stream(&mut stream, err);
+                if let Err(err) = send_blob(stream, &state, &name) {
+                    let _ = send_error_to_stream(stream, err);
                 }
             }
             _ => {
                 let _ = send_error(
-                    &mut stream,
+                    stream,
                     ERR_BAD_REQUEST,
                     "unsupported request (primary is read-only)",
                 );
@@ -346,7 +510,7 @@ enum ServerOpError {
     Internal(String),
 }
 
-fn send_error_to_stream(stream: &mut TcpStream, err: ServerOpError) -> Result<(), AgentError> {
+fn send_error_to_stream(stream: &mut ServerStream, err: ServerOpError) -> Result<(), AgentError> {
     match err {
         ServerOpError::NotFound(msg) => send_error(stream, ERR_NOT_FOUND, &msg),
         ServerOpError::TooLarge(msg) => send_error(stream, ERR_TOO_LARGE, &msg),
@@ -354,7 +518,7 @@ fn send_error_to_stream(stream: &mut TcpStream, err: ServerOpError) -> Result<()
     }
 }
 
-fn send_error(stream: &mut TcpStream, code: u16, msg: &str) -> Result<(), AgentError> {
+fn send_error(stream: &mut ServerStream, code: u16, msg: &str) -> Result<(), AgentError> {
     write_frame(stream, MSG_ERROR, &encode_error(code, msg))
 }
 
@@ -419,7 +583,7 @@ fn list_manifests(state: &ServerState) -> Result<Vec<u8>, ServerOpError> {
 }
 
 fn send_manifest(
-    stream: &mut TcpStream,
+    stream: &mut ServerStream,
     state: &ServerState,
     id: u64,
 ) -> Result<(), ServerOpError> {
@@ -466,7 +630,11 @@ fn send_manifest(
     Ok(())
 }
 
-fn send_blob(stream: &mut TcpStream, state: &ServerState, name: &str) -> Result<(), ServerOpError> {
+fn send_blob(
+    stream: &mut ServerStream,
+    state: &ServerState,
+    name: &str,
+) -> Result<(), ServerOpError> {
     let path = state.repo_dir.join("blobs").join(name);
     let mut file = match File::open(&path) {
         Ok(file) => file,

@@ -6,10 +6,11 @@ process writing to one local data directory. Artifacts live in the repository ro
 
 > **Support status:** `axion serve` is single-node only. Raft, `axion-db` replicas,
 > sharding, and sync authorities/relays are library/simulator components. Remote backup DR
-> is available as the std-only `axion-dr-agent` service (asynchronous backup-repository
-> replication to a standby host with manual offline promotion); there is no synchronous
-> WAL/SQL replication, automatic failover, or multi-node write cluster today. Do not run
-> two `axion serve` processes against the same data directory.
+> is available as the `axion-dr-agent` service (asynchronous backup-repository replication
+> over optional TLS/mTLS to a standby host, epoch/fence metadata, optional lease-gated
+> auto-promotion, and offline promotion); there is no synchronous WAL/SQL replication,
+> quorum/consensus automatic failover, or multi-node write cluster today. Do not run two
+> `axion serve` processes against the same data directory.
 
 Production configuration is the strict JSON `axion serve --config <path>` schema implemented
 in this tree: unknown/duplicate keys, wrong types or out-of-range values, bad TLS/credential/
@@ -695,51 +696,77 @@ drill into a fresh scratch directory.
 ## Network DR Replication Agent (`axion-dr-agent`)
 
 `axion-dr-agent` provides backup-repository DR across hosts without changing the single-node
-`axion serve` shape. It is a std-only binary with two daemons and a promotion command:
+`axion serve` shape. It is an edge binary with optional blocking TLS/mTLS (rustls) and three
+commands: `primary`, `standby`, `promote`.
 
 - **Primary host** (runs beside `axion serve` and its `online_backup_repo`, or beside the
-  systemd backup script): `axion-dr-agent primary --repo /var/backups/axion --listen
-  10.0.0.10:7654 --token '<long-random-secret>' [--max-clients 16] [--io-timeout-secs 30]`.
-  It serves the repository read-only over authenticated framed TCP; it never writes or
-  takes the data-dir lock. Atomic backup manifest/blob renames make concurrent reads safe
-  while online backups run. Only committed `manifests/<id>.manifest` and `blobs/*` files
-  are exposed; `.tmp` files are ignored.
-- **Standby host**: `axion-dr-agent standby --primary 10.0.0.10:7654 --token
-  '<long-random-secret>' --repo /var/backups/axion-standby --state /var/lib/axion-dr/state
-  --interval-secs 30 [--key-file /etc/axion/backup.key]`. It polls, streams missing
-  manifests/blobs into a local content-addressed repo with size/CRC + manifest metadata
-  verification, commits manifests atomically last, persists resume state, and verifies
-  backup chain/latest backup locally. Loop mode reconnects and retries with exponential
-  backoff; `--once` performs a single poll for timers/tests. Encrypted repositories require
-  the backup key (`--key`, `--key-file`, or `--key-env`) on the standby as well.
+  systemd backup script):
+  `axion-dr-agent primary --repo /var/backups/axion --listen 10.0.0.10:7654
+  --token-file /etc/axion/dr.token [--max-clients 16] [--io-timeout-secs 30]
+  [--tls-cert /etc/axion/dr-cert.pem --tls-key /etc/axion/dr-key.pem
+  [--tls-ca /etc/axion/dr-client-ca.pem]] [--fence-file /shared/axion.fence]
+  [--lease-file /shared/axion.lease]`.
+  It serves the repository read-only over authenticated framed TCP (protocol v2, TLS/mTLS
+  optional but no plaintext fallback when TLS flags are set; `--tls-ca` requires client
+  certs), never writes backup data or takes the data-dir lock, and exposes only committed
+  `manifests/<id>.manifest` and `blobs/*` files. It persists an epoch in
+  `<repo>/.axion-fence` (or `--fence-file`), re-reads it per handshake/request, fences itself
+  on a promoted/higher-epoch fence, and holds `--lease-file` exclusively while serving.
+  `HEALTH` returns the current epoch. Prefer `--token-file` (mode 0600) or `--token-env`;
+  legacy `--token` works but is visible in argv.
+- **Standby host**: `axion-dr-agent standby --primary 10.0.0.10:7654 --token-file
+  /etc/axion/dr.token --repo /var/backups/axion-standby --state /var/lib/axion-dr/state
+  --interval-secs 30 [--key-file /etc/axion/backup.key]
+  --tls-ca /etc/axion/ca.pem --tls-server-name primary.internal
+  [--tls-client-cert /etc/axion/dr-client-cert.pem --tls-client-key
+  /etc/axion/dr-client-key.pem] [--fence-file /shared/axion-standby.fence]
+  [--lease-file /shared/axion.lease] [--auto-promote --auto-promote-failures 3]`.
+  It polls, streams missing manifests/blobs into a local content-addressed repo with
+  size/CRC + manifest metadata verification, commits manifests atomically last, persists
+  resume/epoch/promoted state, and verifies the backup chain/latest backup locally. TLS
+  verification requires `--tls-ca`; `--tls-server-name` defaults to the primary host; bad
+  CA/hostname/missing client cert fails closed. `--tls-insecure` is an explicit test-only
+  hook (never use in production). Loop mode retries/reconnects with exponential backoff;
+  `--once` performs a single poll. `--auto-promote` requires `--lease-file` and, after N
+  consecutive unreachable/I/O failed polls (auth/config/protocol errors never promote),
+  promotes only if the exclusive advisory lease is free, then
+  increments/writes the durable promoted fence marker, holds the lease, and refuses old
+  primary replication.
 - **Standby data and state**: put the standby repository on separate storage from the
   primary; state is single-writer (one standby process per repo/state). The standby does
   not prune; keep retention on the primary (`axion backup prune`) and periodically verify
-  the standby repository (`verify_local_repo` via the agent/tests) and test restores.
+  the standby repository and test restores. Token values are never logged and are redacted
+  from debug output.
 
 Build/install the agent next to the CLI:
 
 ```sh
 cargo build --release --locked -p axion-dr-agent --bin axion-dr-agent
 sudo install -o root -g root -m 0755 target/release/axion-dr-agent /usr/local/bin/axion-dr-agent
-openssl rand -hex 32   # shared DR token; keep out of shell history, pass via unit environment
+openssl rand -hex 32 > /etc/axion/dr.token && chmod 600 /etc/axion/dr.token  # shared token
 ```
 
-Example hardened systemd units (install with your own `EnvironmentFile` containing
-`AXION_DR_TOKEN` so the token is not in unit files; the CLI itself takes `--token` argv, so
-restrict process visibility and prefer a private network):
+Example hardened systemd units: prefer `--token-file` (root/axion-only mode 0600) or
+`--token-env` from an `EnvironmentFile`, not `--token` in argv. Provision a CA-signed server
+cert/key on the primary (plus client CA for mTLS), and the CA/client identity on the standby;
+keep keys off world-readable paths. If using `--auto-promote`/leases or shared fence files,
+put them on a shared filesystem both hosts can lock/read (single shared domain), or rely on
+external fencing.
 
 ```ini
 # /etc/systemd/system/axion-dr-primary.service (on the primary host)
 [Service]
 User=axion
-EnvironmentFile=/etc/axion/dr.env
 ExecStart=/usr/local/bin/axion-dr-agent primary --repo /var/backups/axion \
-  --listen 10.0.0.10:7654 --token ${AXION_DR_TOKEN} --max-clients 16
+  --listen 10.0.0.10:7654 --token-file /etc/axion/dr.token --max-clients 16 \
+  --tls-cert /etc/axion/dr-cert.pem --tls-key /etc/axion/dr-key.pem \
+  --tls-ca /etc/axion/dr-client-ca.pem \
+  --lease-file /shared/axion.lease --fence-file /shared/axion.fence
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadOnlyPaths=/var/backups/axion
+ReadWritePaths=/shared
 ```
 
 ```ini
@@ -748,27 +775,40 @@ ReadOnlyPaths=/var/backups/axion
 User=axion
 EnvironmentFile=/etc/axion/dr.env
 ExecStart=/usr/local/bin/axion-dr-agent standby --primary 10.0.0.10:7654 \
-  --token ${AXION_DR_TOKEN} --repo /var/backups/axion-standby \
+  --token-env AXION_DR_TOKEN --repo /var/backups/axion-standby \
   --state /var/lib/axion-dr/state --interval-secs 30 \
-  --key-file /etc/axion/backup.key
+  --key-file /etc/axion/backup.key \
+  --tls-ca /etc/axion/ca.pem --tls-server-name primary.internal \
+  --tls-client-cert /etc/axion/dr-client-cert.pem \
+  --tls-client-key /etc/axion/dr-client-key.pem --lease-file /shared/axion.lease \
+  --auto-promote --auto-promote-failures 3
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/backups/axion-standby /var/lib/axion-dr
+ReadWritePaths=/var/backups/axion-standby /var/lib/axion-dr /shared
 ```
 
 Start the primary agent after validating the repository and backup keys (any valid
-read-only account can serve it); start the standby agent with the same token/key. Alert on
-standby sync failures/backoff messages (stderr/journal) and check that the standby state
-file mtime/last backup id advances. Both agents use std-only TCP with a bearer token and no
-TLS: bind `--listen` to a private interface and/or tunnel traffic (WireGuard/SSH); do not
-expose the port to the internet.
+read-only account can serve it); start the standby agent with the same token/key and TLS
+settings. Alert on standby sync failures/backoff messages (stderr/journal) and check that
+the standby state file mtime/last backup id advances. **Fencing semantics and limits:**
+epochs/fences coordinate active-passive backup repositories; the primary checks its fence
+file, a promoted standby announces its higher epoch in `HELLO` (token-authenticated) so an
+old primary persists a promoted fence and returns `ERR_FENCED` to all clients/restarts, and
+a promoted standby refuses lower/equal-epoch primary replication. Advisory `flock` leases
+only coordinate hosts sharing the lease file; there is no quorum/consensus, and a remote
+old primary/data writer stays writable until fenced externally (stop service/network/power
+or shared fence file). For production failover, use manual promotion with explicit external
+fencing; opt-in `--auto-promote` is best-effort and requires the shared lease/fence domain.
+Do not expose the port to the internet; use TLS/mTLS and private networks.
 
 ### Promotion runbook (manual, offline)
 
-1. Declare the primary unavailable and **fence** it (stop `axion.service`, prevent failback
-   writing). Stop `axion-dr-standby.service` on the standby host so nothing writes the
-   standby repository during promotion.
+1. Declare the primary unavailable and **fence** it (stop `axion.service` and the primary
+   backup/DR process, prevent failback writing; ideally power/network-fence or write a
+   promoted fence record at a higher epoch on any shared fence file). Stop
+   `axion-dr-standby.service` on the standby host so nothing writes the standby repository
+   during promotion.
 2. Confirm you have the backup key ring (`--key-file`/`--key-env`) and, if the data
    directory was encrypted at rest, the data key (`--data-key-file`/`--data-key-env`).
 3. Promote into a **new empty** directory on the standby host (never point promote at a
@@ -779,20 +819,27 @@ expose the port to the internet.
      --prefix axion --key-file /etc/axion/backup.key \
      --data-key-file /etc/axion/axion.data.key
    ```
-   Add `--backup-id <id>` to select a specific verified backup instead of the latest.
+   Add `--backup-id <id>` to select a specific verified backup instead of the latest. The
+   command atomically increments the repository epoch and writes a durable promoted fence
+   marker (`<repo>/.axion-fence`) and reports the new epoch; the standby's promoted marker
+   makes it refuse old primary replication.
 4. Validate the promoted directory offline with `axion verify --data-dir
    /var/lib/axion.promoted --prefix axion` (plus data key flags), then swap it into place
    after stopping any old service instance, restore ownership/modes (`axion:axion`), and
    start `axion serve` against the new directory. Keep the old primary directory and standby
-   repo/state until the recovered site is verified.
+   repo/state until the recovered site is verified. Ensure the old primary stays fenced
+   (restart/contact while fenced returns `ERR_FENCED`; restarting on a promoted fence file
+   fails closed) and use the new epoch when rebuilding replication.
 5. Before re-enabling replication, rebuild/repoint the backup repository topology (a stale
    standby repo with re-used backup ids is refused by conflict checks; seed a fresh
    standby or clear state intentionally after operator review).
 
 **RPO/limits (honest):** this is asynchronous backup-based DR. Data after the last
 completed backup replicated to the standby is lost; RPO >= backup interval + poll interval +
-transfer time. It is not synchronous SQL/WAL streaming, has no automatic failover or
-split-brain guard, no TLS/mTLS (use private network/tunnel), and the primary agent must be
+transfer time. It is not synchronous SQL/WAL streaming or a multi-node cluster, and has no
+quorum/consensus: fencing/auto-promotion is active-passive best-effort using persisted
+epochs, authenticated protocol notification, and optional advisory leases on shared storage.
+Explicit external fencing and manual promotion are recommended. The primary agent must be
 able to read the live backup repository while backups atomically create manifests/blobs.
 Prune on the primary can remove old objects before a slow standby copies them; run
 `verify`/restore drills regularly.
@@ -992,9 +1039,11 @@ test client retry/reconnect behavior.
 
 - **Single node only**: no supported HA/cluster/consensus replication for `axion serve`;
   Raft, `axion-db`, sharding, and sync-server are library/simulator pieces. Network DR is
-  the separate std-only `axion-dr-agent` supervisor/standby replicating backup repositories
-  asynchronously (backup-based RPO, plaintext framed TCP + shared token, no TLS/mTLS, no
-  automatic failover; promotion is offline into an empty data dir). One writer per data dir.
+  the separate `axion-dr-agent` supervisor/standby replicating backup repositories
+  asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env, epoch/time
+  fencing and opt-in lease-gated auto-promotion; no quorum/consensus/synchronous streaming,
+  advisory leases require shared storage/external fencing, and promotion restores offline
+  into an empty data dir). One writer per data dir.
 - **Operational state persistence**: API keys, audit, quotas, and metrics persist only
   when the corresponding `api_keys_file`/`audit_file`/`quota_file`/`metrics_file` config
   key is set; without paths they reset on restart. API-key create/revoke and per-record

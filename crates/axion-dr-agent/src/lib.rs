@@ -8,7 +8,7 @@
 //! new empty data directory under the `.axion.lock` guard.
 
 use std::fmt;
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use axion_backup::{BackupError, BackupFileEntry, BackupManifest};
@@ -22,15 +22,20 @@ use axion_schema::TableSchema;
 mod promote;
 mod server;
 mod standby;
+mod tls;
 
 pub use promote::{promote, PromoteConfig, PromoteReport};
 pub use server::{PrimaryConfig, PrimaryServer};
 pub use standby::{
-    health_check, verify_local_repo, HealthInfo, Standby, StandbyConfig, SyncReport,
+    health_check, verify_local_repo, HealthInfo, Standby, StandbyConfig, StandbyRun, SyncReport,
 };
+pub use tls::{load_client_config, load_server_config, PrimaryTlsConfig, StandbyTlsConfig};
 
 /// Stable on-wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
+/// Default primary epoch for a fresh repository.
+pub const DEFAULT_EPOCH: u64 = 1;
+pub const FENCE_FILE_NAME: &str = ".axion-fence";
 /// Maximum framed control/chunk payload (including the 1-byte message type).
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 /// Maximum blob/manifest data bytes per chunk frame.
@@ -67,6 +72,7 @@ pub(crate) const ERR_NOT_FOUND: u16 = 5;
 pub(crate) const ERR_TOO_LARGE: u16 = 6;
 pub(crate) const ERR_BUSY: u16 = 7;
 pub(crate) const ERR_INTERNAL: u16 = 8;
+pub(crate) const ERR_FENCED: u16 = 9;
 
 #[derive(Debug)]
 pub enum AgentError {
@@ -75,6 +81,7 @@ pub enum AgentError {
     Auth(String),
     NotFound(String),
     Conflict(String),
+    Fenced(String),
     Backup(BackupError),
     Hal(axion_hal::IoError),
     InvalidArgument(String),
@@ -88,6 +95,7 @@ impl fmt::Display for AgentError {
             AgentError::Auth(msg) => write!(f, "authentication failed: {msg}"),
             AgentError::NotFound(msg) => write!(f, "not found: {msg}"),
             AgentError::Conflict(msg) => write!(f, "conflict: {msg}"),
+            AgentError::Fenced(msg) => write!(f, "fenced: {msg}"),
             AgentError::Backup(err) => write!(f, "backup error: {err}"),
             AgentError::Hal(err) => write!(f, "storage environment error: {err}"),
             AgentError::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
@@ -125,6 +133,158 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= usize::from(x ^ y);
     }
     diff == 0
+}
+
+fn validate_token(token: String, source: &str) -> Result<String, AgentError> {
+    if token.is_empty() {
+        return Err(AgentError::InvalidArgument(format!(
+            "{source} token must not be empty"
+        )));
+    }
+    if token.len() > MAX_TOKEN_LEN {
+        return Err(AgentError::InvalidArgument(format!(
+            "{source} token exceeds {MAX_TOKEN_LEN} bytes"
+        )));
+    }
+    Ok(token)
+}
+
+/// Reads a shared token from a file. On Unix, group/other permission bits must be clear
+/// (mode & 0o077 == 0) and the file must be a regular file. Trailing CR/LF is stripped.
+pub fn token_from_file(path: &Path) -> Result<String, AgentError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        AgentError::InvalidArgument(format!("failed to stat token file {}: {e}", path.display()))
+    })?;
+    let meta = if meta.file_type().is_symlink() {
+        std::fs::metadata(path).map_err(|e| {
+            AgentError::InvalidArgument(format!(
+                "failed to stat token file {}: {e}",
+                path.display()
+            ))
+        })?
+    } else {
+        meta
+    };
+    if !meta.is_file() {
+        return Err(AgentError::InvalidArgument(format!(
+            "token file {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(AgentError::InvalidArgument(format!(
+                "token file {} has insecure mode {mode:o}; require 0600 or stricter (group/other bits must be clear)",
+                path.display()
+            )));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        AgentError::InvalidArgument(format!("failed to read token file {}: {e}", path.display()))
+    })?;
+    let token = raw.trim_end_matches(['\r', '\n']).to_string();
+    validate_token(token, "--token-file")
+}
+
+/// Reads a shared token from an environment variable (never from argv).
+pub fn token_from_env(var: &str) -> Result<String, AgentError> {
+    if var.is_empty() {
+        return Err(AgentError::InvalidArgument(
+            "--token-env variable name must not be empty".to_string(),
+        ));
+    }
+    let raw = std::env::var(var).map_err(|_| {
+        AgentError::InvalidArgument(format!(
+            "environment variable {var} for --token-env is not set"
+        ))
+    })?;
+    let token = raw.trim_end_matches(['\r', '\n']).to_string();
+    validate_token(token, "--token-env")
+}
+
+/// Fencing/epoch record persisted in `<repo>/.axion-fence` (or `--fence-file`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FenceRecord {
+    pub epoch: u64,
+    pub promoted: bool,
+}
+
+const FENCE_MAGIC: &[u8; 8] = b"AXFENCE1";
+const FENCE_VERSION: u32 = 1;
+
+pub fn encode_fence(record: &FenceRecord) -> Vec<u8> {
+    let mut body = Vec::with_capacity(13);
+    put_u32(&mut body, FENCE_VERSION);
+    put_u64(&mut body, record.epoch);
+    body.push(u8::from(record.promoted));
+    let mut out = Vec::with_capacity(8 + body.len() + 4);
+    out.extend_from_slice(FENCE_MAGIC);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32c(&body).to_le_bytes());
+    out
+}
+
+pub fn decode_fence(bytes: &[u8]) -> Result<FenceRecord, AgentError> {
+    if bytes.len() != 8 + 13 + 4 || &bytes[..8] != FENCE_MAGIC {
+        return Err(AgentError::InvalidArgument(
+            "invalid fence file (bad magic/length)".to_string(),
+        ));
+    }
+    let body = &bytes[8..8 + 13];
+    let stored = u32::from_le_bytes(bytes[8 + 13..].try_into().unwrap());
+    if crc32c(body) != stored {
+        return Err(AgentError::InvalidArgument(
+            "corrupt fence file (CRC mismatch)".to_string(),
+        ));
+    }
+    let mut c = Cursor::new(body);
+    let version = c.u32()?;
+    if version != FENCE_VERSION {
+        return Err(AgentError::InvalidArgument(format!(
+            "unsupported fence file version {version}"
+        )));
+    }
+    let epoch = c.u64()?;
+    let promoted = c.u8()? != 0;
+    Ok(FenceRecord { epoch, promoted })
+}
+
+pub fn read_fence(path: &Path) -> Result<Option<FenceRecord>, AgentError> {
+    match std::fs::read(path) {
+        Ok(bytes) => decode_fence(&bytes).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(AgentError::Io(err)),
+    }
+}
+
+pub fn write_fence(path: &Path, record: &FenceRecord) -> Result<(), AgentError> {
+    write_atomic(path, &encode_fence(record))
+}
+
+pub fn default_fence_path(repo_dir: &Path) -> std::path::PathBuf {
+    repo_dir.join(FENCE_FILE_NAME)
+}
+
+/// Marks a repository as promoted, incrementing the durable epoch by one.
+pub fn mark_repository_promoted(
+    fence_path: &Path,
+    minimum_epoch: u64,
+) -> Result<FenceRecord, AgentError> {
+    let existing = read_fence(fence_path)?;
+    let base = existing
+        .map(|rec| rec.epoch)
+        .unwrap_or(0)
+        .max(minimum_epoch)
+        .max(DEFAULT_EPOCH);
+    let next = FenceRecord {
+        epoch: base + 1,
+        promoted: true,
+    };
+    write_fence(fence_path, &next)?;
+    Ok(next)
 }
 
 /// Optional backup-repository encryption key key-source selection.
@@ -370,19 +530,17 @@ pub(crate) fn encode_frame(msg_type: u8, payload: &[u8]) -> Result<Vec<u8>, Agen
     Ok(out)
 }
 
-pub(crate) fn write_frame(
-    stream: &mut TcpStream,
+pub(crate) fn write_frame<W: Write + ?Sized>(
+    stream: &mut W,
     msg_type: u8,
     payload: &[u8],
 ) -> Result<(), AgentError> {
-    use std::io::Write;
     let frame = encode_frame(msg_type, payload)?;
     stream.write_all(&frame)?;
     Ok(())
 }
 
-pub(crate) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), AgentError> {
-    use std::io::Read;
+pub(crate) fn read_frame<R: Read + ?Sized>(stream: &mut R) -> Result<(u8, Vec<u8>), AgentError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -511,6 +669,7 @@ pub(crate) fn map_server_error(code: u16, msg: String) -> AgentError {
     match code {
         ERR_UNAUTHORIZED => AgentError::Auth(msg),
         ERR_NOT_FOUND => AgentError::NotFound(msg),
+        ERR_FENCED => AgentError::Fenced(msg),
         ERR_BAD_REQUEST | ERR_TOO_LARGE | ERR_VERSION | ERR_BAD_MAGIC => {
             AgentError::Protocol(format!("server error {code}: {msg}"))
         }
@@ -521,23 +680,29 @@ pub(crate) fn map_server_error(code: u16, msg: String) -> AgentError {
 // ---- Standby checkpoint state ----
 
 const STATE_MAGIC: &[u8; 8] = b"AXDRST01";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
+const STATE_V1_BODY_LEN: usize = 28;
+const STATE_V2_BODY_LEN: usize = 37;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StandbyState {
     pub last_backup_id: u64,
     pub pending_backup_id: u64,
     pub next_file_index: u64,
+    pub epoch: u64,
+    pub promoted: bool,
 }
 
 pub(crate) fn encode_state(state: &StandbyState) -> Vec<u8> {
-    let mut out = Vec::with_capacity(40);
+    let mut out = Vec::with_capacity(8 + STATE_V2_BODY_LEN + 4);
     out.extend_from_slice(STATE_MAGIC);
-    let mut body = Vec::with_capacity(32);
+    let mut body = Vec::with_capacity(STATE_V2_BODY_LEN);
     put_u32(&mut body, STATE_VERSION);
     put_u64(&mut body, state.last_backup_id);
     put_u64(&mut body, state.pending_backup_id);
     put_u64(&mut body, state.next_file_index);
+    put_u64(&mut body, state.epoch);
+    body.push(u8::from(state.promoted));
     let crc = crc32c(&body);
     out.extend_from_slice(&body);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -545,13 +710,22 @@ pub(crate) fn encode_state(state: &StandbyState) -> Vec<u8> {
 }
 
 pub(crate) fn decode_state(bytes: &[u8]) -> Result<StandbyState, AgentError> {
-    if bytes.len() != 8 + 28 + 4 || &bytes[..8] != STATE_MAGIC {
+    if &bytes.get(..8).unwrap_or_default() != STATE_MAGIC {
         return Err(AgentError::InvalidArgument(
             "invalid DR standby state file (bad magic/length)".to_string(),
         ));
     }
-    let body = &bytes[8..8 + 28];
-    let stored_crc = u32::from_le_bytes(bytes[8 + 28..].try_into().unwrap());
+    let body_len = match bytes.len() {
+        n if n == 8 + STATE_V1_BODY_LEN + 4 => STATE_V1_BODY_LEN,
+        n if n == 8 + STATE_V2_BODY_LEN + 4 => STATE_V2_BODY_LEN,
+        _ => {
+            return Err(AgentError::InvalidArgument(
+                "invalid DR standby state file (bad magic/length)".to_string(),
+            ))
+        }
+    };
+    let body = &bytes[8..8 + body_len];
+    let stored_crc = u32::from_le_bytes(bytes[8 + body_len..].try_into().unwrap());
     if crc32c(body) != stored_crc {
         return Err(AgentError::InvalidArgument(
             "corrupt DR standby state file (CRC mismatch)".to_string(),
@@ -559,15 +733,25 @@ pub(crate) fn decode_state(bytes: &[u8]) -> Result<StandbyState, AgentError> {
     }
     let mut c = Cursor::new(body);
     let version = c.u32()?;
-    if version != STATE_VERSION {
+    if version != 1 && version != STATE_VERSION {
         return Err(AgentError::InvalidArgument(format!(
             "unsupported DR standby state version {version}"
         )));
     }
+    let last_backup_id = c.u64()?;
+    let pending_backup_id = c.u64()?;
+    let next_file_index = c.u64()?;
+    let (epoch, promoted) = if version == 1 {
+        (0, false)
+    } else {
+        (c.u64()?, c.u8()? != 0)
+    };
     Ok(StandbyState {
-        last_backup_id: c.u64()?,
-        pending_backup_id: c.u64()?,
-        next_file_index: c.u64()?,
+        last_backup_id,
+        pending_backup_id,
+        next_file_index,
+        epoch,
+        promoted,
     })
 }
 
@@ -608,7 +792,72 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AgentError> 
         let _ = std::fs::remove_file(&tmp);
         return Err(AgentError::Io(err));
     }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
     Ok(())
+}
+
+/// Exclusive advisory lock on a shared lease file (no-op on non-Unix).
+pub struct LeaseLock {
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    _private: (),
+}
+
+impl LeaseLock {
+    /// Tries to acquire the lease without blocking; `Conflict` means another holder owns it.
+    pub fn acquire(path: &Path) -> Result<Self, AgentError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::io;
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(path)?;
+            let rc = unsafe { unix::flock(file.as_raw_fd(), unix::LOCK_EX | unix::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(AgentError::Conflict(format!(
+                    "lease file {} is held by another process",
+                    path.display()
+                )));
+            }
+            return Err(AgentError::Io(err));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(Self { _private: () })
+        }
+    }
+}
+
+impl Drop for LeaseLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = unix::flock(self.file.as_raw_fd(), unix::LOCK_UN);
+            }
+        }
+    }
 }
 
 /// Advisory exclusive flock on `<data_dir>/.axion.lock` (no-op on non-Unix).
@@ -701,6 +950,8 @@ mod tests {
             last_backup_id: 7,
             pending_backup_id: 8,
             next_file_index: 3,
+            epoch: 5,
+            promoted: true,
         };
         let bytes = encode_state(&state);
         assert_eq!(decode_state(&bytes).unwrap(), state);
