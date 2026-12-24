@@ -22,6 +22,8 @@ pub const API_FETCH: i16 = 1;
 pub const API_LIST_OFFSETS: i16 = 2;
 pub const API_METADATA: i16 = 3;
 pub const API_API_VERSIONS: i16 = 18;
+pub const API_SASL_HANDSHAKE: i16 = 17;
+pub const API_SASL_AUTHENTICATE: i16 = 36;
 
 pub const ERROR_NONE: i16 = 0;
 pub const ERROR_OFFSET_OUT_OF_RANGE: i16 = 1;
@@ -224,8 +226,7 @@ impl<'a> Decoder<'a> {
             return Err(protocol_err("unexpected null Kafka string"));
         }
         let bytes = self.take(len as usize)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| protocol_err("Kafka string is not UTF-8"))
+        String::from_utf8(bytes.to_vec()).map_err(|_| protocol_err("Kafka string is not UTF-8"))
     }
 
     pub fn nullable_string(&mut self) -> Result<Option<String>, ConnectorError> {
@@ -234,9 +235,10 @@ impl<'a> Decoder<'a> {
             return Ok(None);
         }
         let bytes = self.take(len as usize)?;
-        Ok(Some(String::from_utf8(bytes.to_vec()).map_err(|_| {
-            protocol_err("Kafka string is not UTF-8")
-        })?))
+        Ok(Some(
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| protocol_err("Kafka string is not UTF-8"))?,
+        ))
     }
 
     pub fn bytes(&mut self) -> Result<Vec<u8>, ConnectorError> {
@@ -337,9 +339,25 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 /// Writes a length-prefixed Kafka frame.
-pub fn write_frame<W: Write>(out: &mut W, payload: &[u8]) -> Result<(), ConnectorError> {
-    if payload.len() > MAX_KAFKA_FRAME_BYTES {
-        return Err(protocol_err("Kafka frame too large"));
+pub fn write_frame<W: Write + ?Sized>(out: &mut W, payload: &[u8]) -> Result<(), ConnectorError> {
+    write_frame_limited(out, payload, MAX_KAFKA_FRAME_BYTES)
+}
+
+/// Writes a length-prefixed Kafka frame with an explicit maximum payload size.
+pub fn write_frame_limited<W: Write + ?Sized>(
+    out: &mut W,
+    payload: &[u8],
+    max_frame_bytes: usize,
+) -> Result<(), ConnectorError> {
+    if max_frame_bytes == 0
+        || payload.len() > max_frame_bytes
+        || payload.len() > MAX_KAFKA_FRAME_BYTES
+    {
+        return Err(protocol_err(format!(
+            "Kafka frame size {} exceeds limit {}",
+            payload.len(),
+            max_frame_bytes.min(MAX_KAFKA_FRAME_BYTES)
+        )));
     }
     out.write_all(&(payload.len() as i32).to_be_bytes())?;
     out.write_all(payload)?;
@@ -348,7 +366,15 @@ pub fn write_frame<W: Write>(out: &mut W, payload: &[u8]) -> Result<(), Connecto
 }
 
 /// Reads one length-prefixed Kafka frame. Returns `None` on a clean EOF at a frame boundary.
-pub fn read_frame<R: Read>(input: &mut R) -> Result<Option<Vec<u8>>, ConnectorError> {
+pub fn read_frame<R: Read + ?Sized>(input: &mut R) -> Result<Option<Vec<u8>>, ConnectorError> {
+    read_frame_limited(input, MAX_KAFKA_FRAME_BYTES)
+}
+
+/// Reads one length-prefixed Kafka frame enforcing an explicit maximum payload size.
+pub fn read_frame_limited<R: Read + ?Sized>(
+    input: &mut R,
+    max_frame_bytes: usize,
+) -> Result<Option<Vec<u8>>, ConnectorError> {
     let mut len_buf = [0u8; 4];
     let mut read = 0usize;
     while read < 4 {
@@ -356,12 +382,16 @@ pub fn read_frame<R: Read>(input: &mut R) -> Result<Option<Vec<u8>>, ConnectorEr
             Ok(0) if read == 0 => return Ok(None),
             Ok(0) => return Err(ConnectorError::Io("truncated Kafka frame length".into())),
             Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         }
     }
     let len = i32::from_be_bytes(len_buf);
-    if len < 0 || len as usize > MAX_KAFKA_FRAME_BYTES {
-        return Err(protocol_err(format!("invalid Kafka frame length {len}")));
+    let limit = max_frame_bytes.min(MAX_KAFKA_FRAME_BYTES);
+    if len <= 0 || len as usize > limit {
+        return Err(protocol_err(format!(
+            "invalid Kafka frame length {len} (limit {limit})"
+        )));
     }
     let mut payload = vec![0u8; len as usize];
     input.read_exact(&mut payload)?;
@@ -421,6 +451,84 @@ pub fn decode_response(payload: &[u8]) -> Result<(i32, Vec<u8>), ConnectorError>
     let correlation_id = dec.i32()?;
     let consumed = payload.len() - dec.remaining();
     Ok((correlation_id, payload[consumed..].to_vec()))
+}
+
+pub fn encode_sasl_handshake_request_body(mechanism: &str) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.put_string(mechanism);
+    enc.into_vec()
+}
+
+pub fn decode_sasl_handshake_response(body: &[u8]) -> Result<Vec<String>, ConnectorError> {
+    let mut dec = Decoder::new(body);
+    let error_code = dec.i16()?;
+    let n = dec.array_len()?;
+    let mut mechanisms = Vec::with_capacity(n);
+    for _ in 0..n {
+        mechanisms.push(dec.string()?);
+    }
+    dec.finish()?;
+    if error_code != 0 {
+        return Err(broker_error(error_code, "SaslHandshake"));
+    }
+    Ok(mechanisms)
+}
+
+pub fn encode_sasl_handshake_response(error_code: i16, mechanisms: &[&str]) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.put_i16(error_code);
+    enc.put_i32(mechanisms.len() as i32);
+    for mechanism in mechanisms {
+        enc.put_string(mechanism);
+    }
+    enc.into_vec()
+}
+
+pub fn encode_sasl_authenticate_request_body(auth_bytes: &[u8]) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.put_bytes(auth_bytes);
+    enc.into_vec()
+}
+
+pub fn decode_sasl_authenticate_request_body(body: &[u8]) -> Result<Vec<u8>, ConnectorError> {
+    let mut dec = Decoder::new(body);
+    let auth_bytes = dec.bytes()?;
+    dec.finish()?;
+    Ok(auth_bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaslAuthenticateResponse {
+    pub error_code: i16,
+    pub error_message: Option<String>,
+    pub auth_bytes: Vec<u8>,
+}
+
+pub fn encode_sasl_authenticate_response(
+    error_code: i16,
+    error_message: Option<&str>,
+    auth_bytes: &[u8],
+) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.put_i16(error_code);
+    enc.put_nullable_string(error_message);
+    enc.put_bytes(auth_bytes);
+    enc.into_vec()
+}
+
+pub fn decode_sasl_authenticate_response(
+    body: &[u8],
+) -> Result<SaslAuthenticateResponse, ConnectorError> {
+    let mut dec = Decoder::new(body);
+    let error_code = dec.i16()?;
+    let error_message = dec.nullable_string()?;
+    let auth_bytes = dec.bytes()?;
+    dec.finish()?;
+    Ok(SaslAuthenticateResponse {
+        error_code,
+        error_message,
+        auth_bytes,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -608,11 +716,7 @@ pub fn decode_metadata_response(body: &[u8]) -> Result<MetadataResponse, Connect
     Ok(MetadataResponse { brokers, topics })
 }
 
-pub fn encode_list_offsets_request_body(
-    topic: &str,
-    partition: i32,
-    timestamp: i64,
-) -> Vec<u8> {
+pub fn encode_list_offsets_request_body(topic: &str, partition: i32, timestamp: i64) -> Vec<u8> {
     let mut enc = Encoder::new();
     enc.put_i32(-1); // replica_id
     enc.put_i32(1);
@@ -624,9 +728,7 @@ pub fn encode_list_offsets_request_body(
     enc.into_vec()
 }
 
-pub fn decode_list_offsets_request_body(
-    body: &[u8],
-) -> Result<(String, i32, i64), ConnectorError> {
+pub fn decode_list_offsets_request_body(body: &[u8]) -> Result<(String, i32, i64), ConnectorError> {
     let mut dec = Decoder::new(body);
     let _replica = dec.i32()?;
     if dec.array_len()? != 1 {
@@ -686,9 +788,10 @@ pub fn decode_list_offsets_response(
                 if error_code != 0 {
                     return Err(broker_error(error_code, "ListOffsets"));
                 }
-                return offsets.first().copied().ok_or_else(|| {
-                    protocol_err("ListOffsets returned no offsets")
-                });
+                return offsets
+                    .first()
+                    .copied()
+                    .ok_or_else(|| protocol_err("ListOffsets returned no offsets"));
             }
         }
     }
@@ -887,6 +990,15 @@ pub fn decode_fetch_response(
     topic: &str,
     partition: i32,
 ) -> Result<FetchResult, ConnectorError> {
+    decode_fetch_response_limited(body, topic, partition, MAX_KAFKA_FRAME_BYTES)
+}
+
+pub fn decode_fetch_response_limited(
+    body: &[u8],
+    topic: &str,
+    partition: i32,
+    max_record_bytes: usize,
+) -> Result<FetchResult, ConnectorError> {
     let mut dec = Decoder::new(body);
     let _throttle = dec.i32()?;
     let ntopics = dec.array_len()?;
@@ -912,7 +1024,7 @@ pub fn decode_fetch_response(
                 if error_code != 0 {
                     return Err(broker_error(error_code, "Fetch"));
                 }
-                let records = decode_record_batches(&record_set)?;
+                let records = decode_record_batches_limited(&record_set, max_record_bytes)?;
                 return Ok(FetchResult {
                     high_watermark,
                     records,
@@ -1006,6 +1118,15 @@ pub fn encode_record_batch(
 
 /// Decodes one or more concatenated v2 record batches.
 pub fn decode_record_batches(bytes: &[u8]) -> Result<Vec<KafkaRecord>, ConnectorError> {
+    decode_record_batches_limited(bytes, MAX_KAFKA_FRAME_BYTES)
+}
+
+/// Decodes one or more concatenated v2 record batches, rejecting key/value/header or encoded
+/// record payloads larger than `max_record_bytes`. Compression codecs are rejected explicitly.
+pub fn decode_record_batches_limited(
+    bytes: &[u8],
+    max_record_bytes: usize,
+) -> Result<Vec<KafkaRecord>, ConnectorError> {
     let mut dec = Decoder::new(bytes);
     let mut records = Vec::new();
     while dec.remaining() > 0 {
@@ -1035,7 +1156,13 @@ pub fn decode_record_batches(bytes: &[u8]) -> Result<Vec<KafkaRecord>, Connector
         if computed != crc {
             return Err(protocol_err("Kafka record batch CRC32C mismatch"));
         }
-        let _attributes = bd.i16()?;
+        let attributes = bd.i16()?;
+        let compression = attributes & 0x07;
+        if compression != 0 {
+            return Err(protocol_err(format!(
+                "unsupported Kafka record batch compression codec {compression}"
+            )));
+        }
         let _last_offset_delta = bd.i32()?;
         let base_timestamp = bd.i64()?;
         let _max_timestamp = bd.i64()?;
@@ -1044,14 +1171,18 @@ pub fn decode_record_batches(bytes: &[u8]) -> Result<Vec<KafkaRecord>, Connector
         let _base_sequence = bd.i32()?;
         let count = bd.i32()?;
         if count < 0 || count as usize > MAX_ARRAY_LEN {
-            return Err(protocol_err(format!(
-                "invalid Kafka record count {count}"
-            )));
+            return Err(protocol_err(format!("invalid Kafka record count {count}")));
         }
         for _ in 0..count {
             let rec_len = bd.varint()?;
             if rec_len < 0 {
                 return Err(protocol_err("negative Kafka record length"));
+            }
+            if rec_len as usize > max_record_bytes {
+                return Err(protocol_err(format!(
+                    "Kafka record size {} exceeds limit {max_record_bytes}",
+                    rec_len
+                )));
             }
             let rec_bytes = bd.take(rec_len as usize)?;
             let mut rd = Decoder::new(rec_bytes);
@@ -1060,6 +1191,13 @@ pub fn decode_record_batches(bytes: &[u8]) -> Result<Vec<KafkaRecord>, Connector
             let offset_delta = rd.varint()?;
             let key = read_varint_bytes(&mut rd)?;
             let value = read_varint_bytes(&mut rd)?;
+            if key.as_ref().is_some_and(|b| b.len() > max_record_bytes)
+                || value.as_ref().is_some_and(|b| b.len() > max_record_bytes)
+            {
+                return Err(protocol_err(format!(
+                    "Kafka record key/value exceeds limit {max_record_bytes}"
+                )));
+            }
             let nheaders = rd.varint()?;
             if nheaders < 0 || nheaders as usize > MAX_ARRAY_LEN {
                 return Err(protocol_err("invalid Kafka record header count"));
@@ -1069,9 +1207,13 @@ pub fn decode_record_batches(bytes: &[u8]) -> Result<Vec<KafkaRecord>, Connector
                 let key_bytes = read_varint_bytes(&mut rd)?
                     .ok_or_else(|| protocol_err("null Kafka record header key"))?;
                 let value = read_varint_bytes(&mut rd)?.unwrap_or_default();
-                let key = String::from_utf8(key_bytes).map_err(|_| {
-                    protocol_err("Kafka record header key is not UTF-8")
-                })?;
+                if key_bytes.len() > max_record_bytes || value.len() > max_record_bytes {
+                    return Err(protocol_err(format!(
+                        "Kafka record header exceeds limit {max_record_bytes}"
+                    )));
+                }
+                let key = String::from_utf8(key_bytes)
+                    .map_err(|_| protocol_err("Kafka record header key is not UTF-8"))?;
                 headers.push((key, value));
             }
             rd.finish()?;

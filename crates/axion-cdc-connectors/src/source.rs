@@ -73,7 +73,9 @@ fn process_record_line<E: Environment>(
         Ok(record) => record,
         Err(err) => return handle_record_error(err, line_no, report, strict),
     };
-    process_source_record(engine, mapping, checkpoint, report, line_no, &record, strict)
+    process_source_record(
+        engine, mapping, checkpoint, report, line_no, &record, strict,
+    )
 }
 
 pub(crate) fn process_source_record<E: Environment>(
