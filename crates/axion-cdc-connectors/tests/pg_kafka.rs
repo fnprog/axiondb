@@ -485,7 +485,10 @@ impl KafkaMock {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        kafka_handle_conn(&mut stream, addr, &state_thread);
+                        let state = state_thread.clone();
+                        thread::spawn(move || {
+                            kafka_handle_conn(&mut stream, addr, &state);
+                        });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -557,6 +560,7 @@ fn kafka_handle_conn(
     broker_addr: SocketAddr,
     state: &Arc<Mutex<KafkaMockState>>,
 ) {
+    loop {
     let payload = match read_frame(stream) {
         Ok(Some(payload)) => payload,
         _ => return,
@@ -772,6 +776,7 @@ fn kafka_handle_conn(
         stream,
         &encode_response(request.correlation_id, &response_body),
     );
+    }
 }
 
 // ---------------------------------------------------------------------------

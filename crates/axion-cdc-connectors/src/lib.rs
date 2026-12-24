@@ -20,10 +20,13 @@ pub use error::ConnectorError;
 pub use http::{HttpEndpoint, HttpResponse, RetryPolicy, RetryTrace};
 pub use json::{parse_json, JsonValue};
 pub use kafka::{
-    KafkaClient, KafkaClientConfig, KafkaProducer, KafkaSaslConfig, KafkaSaslMechanism, KafkaSink,
-    KafkaSource, KafkaSourceConfig, KafkaStartOffset,
+    HeartbeatStatus, KafkaClient, KafkaClientConfig, KafkaConsumerGroup, KafkaProducer,
+    KafkaSaslConfig, KafkaSaslMechanism, KafkaSink, KafkaSource, KafkaSourceConfig,
+    KafkaStartOffset,
 };
-pub use kafka_protocol::{KafkaRecord, MetadataResponse, ProduceResult};
+pub use kafka_protocol::{
+    KafkaCompression, KafkaRecord, MetadataResponse, ProduceResult,
+};
 pub use mapping::{
     apply_record, parse_source_record, ApplyOutcome, SourceMapping, SourceOp, SourceRecord,
 };

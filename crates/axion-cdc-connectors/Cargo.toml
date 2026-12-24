@@ -8,7 +8,9 @@ description = "Blocking external CDC source and durable sink connectors for Axio
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+snap = "1"
 subtle = "2"
