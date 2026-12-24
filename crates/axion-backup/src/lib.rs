@@ -972,7 +972,7 @@ pub fn backup_table_engine<S: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
-    if engine.in_transaction() {
+    if engine.any_transaction_active() {
         return Err(BackupError::InvalidArgument(
             "cannot create a backup while a transaction is active".to_string(),
         ));

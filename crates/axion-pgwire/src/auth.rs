@@ -243,12 +243,24 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                 kinds.push(match keyword.as_str() {
                     "SELECT"
                     | "BEGIN"
+                    | "START"
                     | "COMMIT"
                     | "ROLLBACK"
                     | "SAVEPOINT"
                     | "RELEASE" => SqlStatementKind::Read,
+                    "SET" => {
+                        if peek_next_keyword(sql, i) == "TRANSACTION" {
+                            SqlStatementKind::Read
+                        } else {
+                            SqlStatementKind::Unknown
+                        }
+                    }
                     "SHOW" => {
-                        if peek_next_keyword(sql, i) == "SEARCH" {
+                        if matches!(
+                            peek_next_keyword(sql, i).as_str(),
+                            "SEARCH" | "TRANSACTION" | "TRANSACTION_ISOLATION"
+                        )
+                        {
                             SqlStatementKind::Read
                         } else {
                             SqlStatementKind::Unknown

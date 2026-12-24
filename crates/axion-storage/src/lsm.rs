@@ -1022,11 +1022,61 @@ fn merge_sstables<E: Environment>(
     Ok((outputs, written))
 }
 
-#[derive(Debug, Default)]
+/// Transaction isolation level for SQL and storage transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum IsolationLevel {
+    /// Each statement reads the latest committed state; concurrent writers commit last-writer-wins.
+    #[default]
+    ReadCommitted,
+    /// The transaction reads from a transaction-start snapshot and aborts on write conflicts.
+    RepeatableRead,
+    /// Snapshot reads plus first-committer-wins write conflict detection (40001 on conflict).
+    Serializable,
+}
+
+impl IsolationLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadCommitted => "read committed",
+            IsolationLevel::RepeatableRead => "repeatable read",
+            IsolationLevel::Serializable => "serializable",
+        }
+    }
+}
+
+#[derive(Debug)]
 struct StoreTxn {
     ops: Vec<BatchOp>,
     overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     savepoints: Vec<(String, usize)>,
+    isolation: IsolationLevel,
+    snapshot_version: Option<u64>,
+    aborted: bool,
+    started: bool,
+    /// Committed value for each key when the transaction first wrote that key.
+    first_bases: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+impl StoreTxn {
+    fn new(isolation: IsolationLevel, snapshot_version: Option<u64>) -> Self {
+        Self {
+            ops: Vec::new(),
+            overlay: BTreeMap::new(),
+            savepoints: Vec::new(),
+            isolation,
+            snapshot_version,
+            aborted: false,
+            started: false,
+            first_bases: BTreeMap::new(),
+        }
+    }
+}
+
+/// Old committed value for every key changed by one atomic commit.
+#[derive(Debug)]
+struct CommitRecord {
+    version: u64,
+    changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 fn txn_apply_op(txn: &mut StoreTxn, op: BatchOp) {
@@ -1067,7 +1117,10 @@ pub struct LsmStore<E: Environment> {
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     tables: Vec<SstTable<E>>, // oldest -> newest
     wal: Option<Wal<E>>,
-    txn: Option<StoreTxn>,
+    txns: BTreeMap<u64, StoreTxn>,
+    active_session: u64,
+    commit_version: u64,
+    commit_history: Vec<CommitRecord>,
 }
 
 impl<E: Environment> std::fmt::Debug for LsmStore<E> {
@@ -1271,60 +1324,467 @@ impl<E: Environment> LsmStore<E> {
             memtable,
             tables,
             wal: Some(wal),
-            txn: None,
+            txns: BTreeMap::new(),
+            active_session: 0,
+            commit_version: 0,
+            commit_history: Vec::new(),
         })
     }
 
-    /// Starts buffering writes in memory until commit or rollback.
-    pub fn begin_transaction(&mut self) -> IoResult<()> {
-        if self.txn.is_none() {
-            self.txn = Some(StoreTxn::default());
+    /// Selects the session whose transaction overlay is used by the `StorageEngine` methods.
+    /// Returns the previously selected session id.
+    pub fn set_active_session(&mut self, session: u64) -> u64 {
+        let previous = self.active_session;
+        self.active_session = session;
+        previous
+    }
+
+    pub fn active_session(&self) -> u64 {
+        self.active_session
+    }
+
+    fn base_get_current(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+        if let Some(value) = self.memtable.get(key) {
+            return Ok(value.clone());
+        }
+        for table in self.tables.iter().rev() {
+            if let Some(entry) = table.get_entry(key)? {
+                return Ok(entry);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads a committed value ignoring any active transaction overlay.
+    pub fn get_committed(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
+        self.base_get_current(key)
+    }
+
+    /// Scans committed live key/value pairs ignoring any active transaction overlay.
+    pub fn scan_committed(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .base_scan_current(start, end)?
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect())
+    }
+
+    fn base_scan_current(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> IoResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for table in &self.tables {
+            for (key, value) in table.scan_range(start, end)? {
+                merged.insert(key, value);
+            }
+        }
+        for (key, value) in self
+            .memtable
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+        {
+            merged.insert(key.clone(), value.clone());
+        }
+        Ok(merged)
+    }
+
+    fn base_get_at_snapshot(
+        &self,
+        key: &[u8],
+        snapshot_version: u64,
+    ) -> IoResult<Option<Vec<u8>>> {
+        let mut value = self.base_get_current(key)?;
+        for record in self.commit_history.iter().rev() {
+            if record.version <= snapshot_version {
+                break;
+            }
+            if let Some(old) = record.changes.get(key) {
+                value = old.clone();
+            }
+        }
+        Ok(value)
+    }
+
+    fn base_scan_at_snapshot(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        snapshot_version: u64,
+    ) -> IoResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        let mut merged = self.base_scan_current(start, end)?;
+        for record in self.commit_history.iter().rev() {
+            if record.version <= snapshot_version {
+                break;
+            }
+            for (key, old) in record
+                .changes
+                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            {
+                merged.insert(key.clone(), old.clone());
+            }
+        }
+        Ok(merged)
+    }
+
+    fn prune_commit_history(&mut self) {
+        let oldest_snapshot = self
+            .txns
+            .values()
+            .filter_map(|txn| txn.snapshot_version)
+            .min();
+        match oldest_snapshot {
+            Some(version) => {
+                self.commit_history.retain(|record| record.version > version);
+            }
+            None => self.commit_history.clear(),
+        }
+    }
+
+    fn record_commit(
+        &mut self,
+        changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        next_version: u64,
+    ) {
+        self.commit_version = next_version;
+        self.commit_history.push(CommitRecord {
+            version: next_version,
+            changes,
+        });
+        self.prune_commit_history();
+    }
+
+    fn next_commit_version(&self) -> IoResult<u64> {
+        self.commit_version
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("commit version overflow".to_string()))
+    }
+
+    fn capture_old_values(&self, batch: &WriteBatch) -> IoResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        let mut old = BTreeMap::new();
+        for op in batch.ops() {
+            let key = match op {
+                BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
+            };
+            if !old.contains_key(key) {
+                old.insert(key.clone(), self.base_get_current(key)?);
+            }
+        }
+        Ok(old)
+    }
+
+    fn stage_txn_op(&mut self, session: u64, op: BatchOp) -> IoResult<()> {
+        let key = match &op {
+            BatchOp::Put { key, .. } | BatchOp::Delete { key } => key.clone(),
+        };
+        let needs_base = self
+            .txns
+            .get(&session)
+            .is_some_and(|txn| !txn.first_bases.contains_key(&key));
+        let old = if needs_base {
+            Some(self.base_get_current(&key)?)
+        } else {
+            None
+        };
+        let txn = self
+            .txns
+            .get_mut(&session)
+            .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
+        if let Some(old) = old {
+            txn.first_bases.insert(key, old);
+        }
+        txn.started = true;
+        txn_apply_op(txn, op);
+        Ok(())
+    }
+
+    fn stage_txn_batch(&mut self, session: u64, batch: &WriteBatch) -> IoResult<()> {
+        let mut missing = Vec::new();
+        for op in batch.ops() {
+            let key = match op {
+                BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
+            };
+            let exists = self
+                .txns
+                .get(&session)
+                .is_some_and(|txn| txn.first_bases.contains_key(key))
+                || missing.iter().any(|(k, _): &(Vec<u8>, Option<Vec<u8>>)| k == key);
+            if !exists {
+                missing.push((key.clone(), self.base_get_current(key)?));
+            }
+        }
+        let txn = self
+            .txns
+            .get_mut(&session)
+            .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
+        for (key, old) in missing {
+            txn.first_bases.insert(key, old);
+        }
+        txn.started = true;
+        for op in batch.ops() {
+            txn_apply_op(txn, op.clone());
         }
         Ok(())
     }
 
+    fn apply_committed_batch(&mut self, batch: &WriteBatch) -> IoResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let old_values = self.capture_old_values(batch)?;
+        let next_version = self.next_commit_version()?;
+        let frame = encode_batch(batch)?;
+        self.append_wal_frame(&frame)?;
+        for op in batch.ops() {
+            match op {
+                BatchOp::Put { key, value } => {
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        key.clone(),
+                        Some(value.clone()),
+                    );
+                }
+                BatchOp::Delete { key } => {
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        key.clone(),
+                        None,
+                    );
+                }
+            }
+        }
+        self.record_commit(old_values, next_version);
+        Ok(())
+    }
+
+    /// Starts buffering writes in memory until commit or rollback for `session`.
+    pub fn begin_transaction_for(
+        &mut self,
+        session: u64,
+        isolation: IsolationLevel,
+    ) -> IoResult<()> {
+        if !self.txns.contains_key(&session) {
+            let snapshot_version = match isolation {
+                IsolationLevel::ReadCommitted => None,
+                IsolationLevel::RepeatableRead | IsolationLevel::Serializable => {
+                    Some(self.commit_version)
+                }
+            };
+            self.txns.insert(
+                session,
+                StoreTxn::new(isolation, snapshot_version),
+            );
+        }
+        Ok(())
+    }
+
+    /// Starts buffering writes in memory until commit or rollback.
+    pub fn begin_transaction(&mut self) -> IoResult<()> {
+        let session = self.active_session;
+        self.begin_transaction_for(session, IsolationLevel::ReadCommitted)
+    }
+
+    pub fn transaction_active_for(&self, session: u64) -> bool {
+        self.txns.contains_key(&session)
+    }
+
+    pub fn any_transaction_active(&self) -> bool {
+        !self.txns.is_empty()
+    }
+
     pub fn transaction_active(&self) -> bool {
-        self.txn.is_some()
+        self.txns.contains_key(&self.active_session)
+    }
+
+    pub fn transaction_aborted_for(&self, session: u64) -> bool {
+        self.txns.get(&session).is_some_and(|txn| txn.aborted)
+    }
+
+    pub fn mark_transaction_error_for(&mut self, session: u64) {
+        if let Some(txn) = self.txns.get_mut(&session) {
+            txn.aborted = true;
+        }
+    }
+
+    pub fn mark_transaction_started_for(&mut self, session: u64) {
+        if let Some(txn) = self.txns.get_mut(&session) {
+            txn.started = true;
+        }
+    }
+
+    pub fn transaction_started_for(&self, session: u64) -> bool {
+        self.txns.get(&session).is_some_and(|txn| txn.started)
+    }
+
+    pub fn transaction_isolation_for(&self, session: u64) -> IsolationLevel {
+        self.txns
+            .get(&session)
+            .map_or(IsolationLevel::ReadCommitted, |txn| txn.isolation)
+    }
+
+    /// Updates the isolation level before the transaction has executed any work.
+    pub fn set_transaction_isolation_for(
+        &mut self,
+        session: u64,
+        isolation: IsolationLevel,
+    ) -> bool {
+        let Some(txn) = self.txns.get_mut(&session) else {
+            return false;
+        };
+        if txn.started {
+            return false;
+        }
+        txn.isolation = isolation;
+        txn.snapshot_version = match isolation {
+            IsolationLevel::ReadCommitted => None,
+            IsolationLevel::RepeatableRead | IsolationLevel::Serializable => {
+                Some(self.commit_version)
+            }
+        };
+        true
+    }
+
+    pub fn transaction_status_for(&self, session: u64) -> u8 {
+        match self.txns.get(&session) {
+            Some(txn) if txn.aborted => b'E',
+            Some(_) => b'T',
+            None => b'I',
+        }
+    }
+
+    /// Snapshot of the transaction's overlay (key -> Some(value) put or None delete).
+    pub fn transaction_overlay_for(
+        &self,
+        session: u64,
+    ) -> Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        self.txns.get(&session).map(|txn| txn.overlay.clone())
+    }
+
+    /// Committed value of `key` immediately before the transaction first wrote it.
+    pub fn transaction_first_base_for(
+        &self,
+        session: u64,
+        key: &[u8],
+    ) -> Option<Option<Vec<u8>>> {
+        self.txns
+            .get(&session)
+            .and_then(|txn| txn.first_bases.get(key).cloned())
+    }
+
+    /// Returns a conflicting key when committing `keys` would violate the transaction's
+    /// snapshot isolation guarantees.
+    pub fn transaction_conflict_key_for(
+        &self,
+        session: u64,
+        keys: &std::collections::BTreeSet<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let snapshot = self.txns.get(&session)?.snapshot_version?;
+        for key in keys {
+            for record in self.commit_history.iter().rev() {
+                if record.version <= snapshot {
+                    break;
+                }
+                if record.changes.contains_key(key) {
+                    return Some(key.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn transaction_conflict_key(&self, session: u64) -> Option<Vec<u8>> {
+        let txn = self.txns.get(&session)?;
+        let keys: std::collections::BTreeSet<Vec<u8>> = txn.overlay.keys().cloned().collect();
+        self.transaction_conflict_key_for(session, &keys)
     }
 
     /// Atomically applies all buffered writes as one WAL batch frame.
     pub fn commit_transaction(&mut self) -> IoResult<()> {
-        let Some(txn) = self.txn.take() else {
+        let session = self.active_session;
+        self.commit_transaction_for(session)
+    }
+
+    pub fn commit_transaction_for(&mut self, session: u64) -> IoResult<()> {
+        let Some(overlay) = self.transaction_overlay_for(session) else {
             return Ok(());
         };
-        if txn.overlay.is_empty() {
+        let keys: std::collections::BTreeSet<Vec<u8>> = overlay.keys().cloned().collect();
+        if self.transaction_conflict_key_for(session, &keys).is_some() {
+            if let Some(txn) = self.txns.get_mut(&session) {
+                txn.aborted = true;
+            }
+            return Err(IoError::InvalidInput(
+                "serialization failure: concurrent write conflict".to_string(),
+            ));
+        }
+        self.commit_transaction_with_overlay(session, overlay)
+    }
+
+    /// Commits a session transaction after replacing its overlay with `overlay` (used to
+    /// rebase transaction-local history/CDC sequences onto commit-ordered sequences).
+    pub fn commit_transaction_with_overlay(
+        &mut self,
+        session: u64,
+        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> IoResult<()> {
+        let Some(txn) = self.txns.remove(&session) else {
+            return Ok(());
+        };
+        if txn.aborted || overlay.is_empty() {
+            self.prune_commit_history();
             return Ok(());
         }
         let mut batch = WriteBatch::new();
-        for (key, value) in &txn.overlay {
+        for (key, value) in &overlay {
             match value {
                 Some(value) => batch.put(key.clone(), value.clone()),
                 None => batch.delete(key.clone()),
             }
         }
-        if let Err(err) = <Self as StorageEngine>::apply_batch(self, &batch) {
-            self.txn = Some(txn);
-            return Err(err);
+        match self.apply_committed_batch(&batch) {
+            Ok(()) => {
+                self.prune_commit_history();
+                Ok(())
+            }
+            Err(err) => {
+                self.txns.insert(session, txn);
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Discards all buffered writes and savepoints.
     pub fn rollback_transaction(&mut self) {
-        self.txn = None;
+        let session = self.active_session;
+        self.rollback_transaction_for(session);
     }
 
-    pub fn create_savepoint(&mut self, name: &str) -> bool {
-        let Some(txn) = self.txn.as_mut() else {
+    pub fn rollback_transaction_for(&mut self, session: u64) {
+        self.txns.remove(&session);
+        self.prune_commit_history();
+    }
+
+    pub fn create_savepoint_for(&mut self, session: u64, name: &str) -> bool {
+        let Some(txn) = self.txns.get_mut(&session) else {
             return false;
         };
         txn.savepoints.push((name.to_string(), txn.ops.len()));
         true
     }
 
+    pub fn create_savepoint(&mut self, name: &str) -> bool {
+        let session = self.active_session;
+        self.create_savepoint_for(session, name)
+    }
+
     /// Rolls back to the most recent savepoint with `name`, keeping that savepoint active.
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> bool {
-        let Some(txn) = self.txn.as_mut() else {
+    pub fn rollback_to_savepoint_for(&mut self, session: u64, name: &str) -> bool {
+        let Some(txn) = self.txns.get_mut(&session) else {
             return false;
         };
         let Some(pos) = txn
@@ -1338,12 +1798,21 @@ impl<E: Environment> LsmStore<E> {
         txn.ops.truncate(op_len);
         txn.savepoints.truncate(pos + 1);
         rebuild_txn_overlay(txn);
+        let present: std::collections::BTreeSet<Vec<u8>> =
+            txn.overlay.keys().cloned().collect();
+        txn.first_bases.retain(|key, _| present.contains(key));
+        txn.aborted = false;
         true
     }
 
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> bool {
+        let session = self.active_session;
+        self.rollback_to_savepoint_for(session, name)
+    }
+
     /// Releases the most recent `name` savepoint and every savepoint created after it.
-    pub fn release_savepoint(&mut self, name: &str) -> bool {
-        let Some(txn) = self.txn.as_mut() else {
+    pub fn release_savepoint_for(&mut self, session: u64, name: &str) -> bool {
+        let Some(txn) = self.txns.get_mut(&session) else {
             return false;
         };
         let Some(pos) = txn
@@ -1355,6 +1824,11 @@ impl<E: Environment> LsmStore<E> {
         };
         txn.savepoints.truncate(pos);
         true
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> bool {
+        let session = self.active_session;
+        self.release_savepoint_for(session, name)
     }
 
     fn wal_ref(&self) -> &Wal<E> {
@@ -1612,33 +2086,30 @@ impl<E: Environment> LsmStore<E> {
 
 impl<E: Environment> StorageEngine for LsmStore<E> {
     fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
-        if let Some(txn) = &self.txn {
+        if let Some(txn) = self.txns.get(&self.active_session) {
             if let Some(value) = txn.overlay.get(key) {
                 return Ok(value.clone());
             }
-        }
-        if let Some(value) = self.memtable.get(key) {
-            return Ok(value.clone());
-        }
-        for table in self.tables.iter().rev() {
-            if let Some(entry) = table.get_entry(key)? {
-                return Ok(entry);
+            if let Some(snapshot_version) = txn.snapshot_version {
+                return self.base_get_at_snapshot(key, snapshot_version);
             }
         }
-        Ok(None)
+        self.base_get_current(key)
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
-        if let Some(txn) = self.txn.as_mut() {
-            txn_apply_op(
-                txn,
+        let session = self.active_session;
+        if self.txns.contains_key(&session) {
+            return self.stage_txn_op(
+                session,
                 BatchOp::Put {
                     key: key.to_vec(),
                     value: value.to_vec(),
                 },
             );
-            return Ok(());
         }
+        let old = self.base_get_current(key)?;
+        let next_version = self.next_commit_version()?;
         let mut frame = Vec::with_capacity(9 + key.len() + value.len());
         encode_put_into(&mut frame, key, value)?;
         self.append_wal_frame(&frame)?;
@@ -1648,19 +2119,24 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             key.to_vec(),
             Some(value.to_vec()),
         );
+        let mut changes = BTreeMap::new();
+        changes.insert(key.to_vec(), old);
+        self.record_commit(changes, next_version);
         Ok(())
     }
 
     fn delete(&mut self, key: &[u8]) -> IoResult<()> {
-        if let Some(txn) = self.txn.as_mut() {
-            txn_apply_op(
-                txn,
+        let session = self.active_session;
+        if self.txns.contains_key(&session) {
+            return self.stage_txn_op(
+                session,
                 BatchOp::Delete {
                     key: key.to_vec(),
                 },
             );
-            return Ok(());
         }
+        let old = self.base_get_current(key)?;
+        let next_version = self.next_commit_version()?;
         let mut frame = Vec::with_capacity(5 + key.len());
         encode_delete_into(&mut frame, key)?;
         self.append_wal_frame(&frame)?;
@@ -1670,6 +2146,9 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             key.to_vec(),
             None,
         );
+        let mut changes = BTreeMap::new();
+        changes.insert(key.to_vec(), old);
+        self.record_commit(changes, next_version);
         Ok(())
     }
 
@@ -1677,65 +2156,39 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         if batch.is_empty() {
             return Ok(());
         }
-        if let Some(txn) = self.txn.as_mut() {
-            for op in batch.ops() {
-                txn_apply_op(txn, op.clone());
-            }
-            return Ok(());
+        let session = self.active_session;
+        if self.txns.contains_key(&session) {
+            return self.stage_txn_batch(session, batch);
         }
-        let frame = encode_batch(batch)?;
-        self.append_wal_frame(&frame)?;
-        for op in batch.ops() {
-            match op {
-                BatchOp::Put { key, value } => {
-                    memtable_set(
-                        &mut self.memtable,
-                        &mut self.memtable_bytes,
-                        key.clone(),
-                        Some(value.clone()),
-                    );
-                }
-                BatchOp::Delete { key } => {
-                    memtable_set(
-                        &mut self.memtable,
-                        &mut self.memtable_bytes,
-                        key.clone(),
-                        None,
-                    );
-                }
-            }
-        }
-        Ok(())
+        self.apply_committed_batch(batch)
     }
 
     fn scan(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
         if start >= end {
             return Ok(Vec::new());
         }
-        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        for table in &self.tables {
-            for (key, value) in table.scan_range(start, end)? {
-                merged.insert(key, value);
+        let mut merged = match self.txns.get(&self.active_session) {
+            Some(txn) => {
+                let mut merged = if let Some(snapshot_version) = txn.snapshot_version {
+                    self.base_scan_at_snapshot(start, end, snapshot_version)?
+                } else {
+                    self.base_scan_current(start, end)?
+                };
+                for (key, value) in txn
+                    .overlay
+                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                {
+                    merged.insert(key.clone(), value.clone());
+                }
+                merged
             }
-        }
-        for (key, value) in self
-            .memtable
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-        {
-            merged.insert(key.clone(), value.clone());
-        }
-        if let Some(txn) = &self.txn {
-            for (key, value) in txn
-                .overlay
-                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-            {
-                merged.insert(key.clone(), value.clone());
-            }
-        }
-        Ok(merged
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect())
+            None => self.base_scan_current(start, end)?,
+        };
+        let out = merged
+            .iter_mut()
+            .filter_map(|(k, v)| v.take().map(|v| (k.clone(), v)))
+            .collect();
+        Ok(out)
     }
 
     fn flush(&mut self) -> IoResult<()> {

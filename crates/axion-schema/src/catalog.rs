@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::{crc32c, Environment};
-use axion_storage::{CheckpointStats, LsmConfig, LsmStore, StorageEngine, WriteBatch};
+use axion_storage::{
+    CheckpointStats, IsolationLevel, LsmConfig, LsmStore, StorageEngine, WriteBatch,
+};
 
 use crate::cdc::{
     decode_cdc_meta, decode_change_event, decode_changefeed, encode_cdc_meta, encode_change_event,
@@ -39,6 +41,24 @@ pub struct CatalogInfo {
     pub format_version: u32,
     pub schema_version: u64,
     pub fingerprint: u64,
+}
+
+fn is_table_stats_key(key: &[u8]) -> bool {
+    key.len() == 15 && key.starts_with(b"__cat:stat:")
+}
+
+fn table_stats_key_id(key: &[u8]) -> Option<u32> {
+    if !is_table_stats_key(key) {
+        return None;
+    }
+    Some(u32::from_be_bytes(key[11..15].try_into().unwrap()))
+}
+
+fn is_commit_derived_key(key: &[u8]) -> bool {
+    key == b"__cat:hseq"
+        || key == b"__cat:cdc:meta"
+        || key.starts_with(b"__cat:stat:")
+        || key.starts_with(b"__cat:cstat:")
 }
 
 fn encode_catalog_info(info: &CatalogInfo) -> Vec<u8> {
@@ -407,7 +427,7 @@ pub struct TableEngine<E: Environment> {
     pub(crate) trigger_depth: usize,
     pub(crate) active_row_filters: Vec<RowFilter>,
     pub(crate) optimizer_config: OptimizerConfig,
-    txn_aborted: bool,
+    current_session: u64,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -421,7 +441,7 @@ impl<E: Environment> TableEngine<E> {
             trigger_depth: 0,
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
-            txn_aborted: false,
+            current_session: 0,
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -449,7 +469,7 @@ impl<E: Environment> TableEngine<E> {
             trigger_depth: 0,
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
-            txn_aborted: false,
+            current_session: 0,
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -473,7 +493,7 @@ impl<E: Environment> TableEngine<E> {
             trigger_depth: 0,
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
-            txn_aborted: false,
+            current_session: 0,
         };
         engine.validate_catalog()?;
         Ok(engine)
@@ -612,77 +632,376 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    /// Starts an explicit transaction; writes are buffered until commit or rollback.
+    /// Runs `f` with `session` selected as the active transaction context.
+    pub fn run_in_session<R>(
+        &mut self,
+        session: u64,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous_session = self.current_session;
+        self.current_session = session;
+        let previous_store_session = self.store.set_active_session(session);
+        let result = f(self);
+        self.store.set_active_session(previous_store_session);
+        self.current_session = previous_session;
+        result
+    }
+
+    /// Parses and executes SQL in an explicit session context.
+    pub fn execute_sql_for_session(
+        &mut self,
+        session: u64,
+        sql: &str,
+        row_filters: &[RowFilter],
+    ) -> Result<Vec<crate::sql::QueryResult>, SchemaError> {
+        self.run_in_session(session, |engine| {
+            engine.execute_sql_with_row_filters(sql, row_filters)
+        })
+    }
+
+    pub fn any_transaction_active(&self) -> bool {
+        self.store.any_transaction_active()
+    }
+
+    pub fn transaction_isolation(&self) -> IsolationLevel {
+        self.store.transaction_isolation_for(self.current_session)
+    }
+
+    pub fn transaction_isolation_for(&self, session: u64) -> IsolationLevel {
+        self.store.transaction_isolation_for(session)
+    }
+
+    /// Starts an explicit transaction at READ COMMITTED; writes are buffered until
+    /// commit or rollback.
     pub fn begin_transaction(&mut self) -> Result<(), SchemaError> {
-        if self.store.transaction_active() {
+        self.begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+    }
+
+    /// Starts an explicit transaction with an isolation level. An already-active
+    /// transaction is left unchanged (PostgreSQL `BEGIN` warning semantics).
+    pub fn begin_transaction_with_isolation(
+        &mut self,
+        isolation: IsolationLevel,
+    ) -> Result<(), SchemaError> {
+        let session = self.current_session;
+        if self.store.transaction_active_for(session) {
             return Ok(());
         }
-        self.store.begin_transaction()?;
-        self.txn_aborted = false;
+        self.store.begin_transaction_for(session, isolation)?;
         Ok(())
+    }
+
+    /// Changes the isolation level before any query or write in the transaction.
+    pub fn set_transaction_isolation(
+        &mut self,
+        isolation: IsolationLevel,
+    ) -> Result<(), SchemaError> {
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
+            return Err(SchemaError::NoActiveTransaction(
+                "SET TRANSACTION can only be used in a transaction block".to_string(),
+            ));
+        }
+        if self.store.transaction_started_for(session)
+            || !self.store.set_transaction_isolation_for(session, isolation)
+        {
+            return Err(SchemaError::InvalidTransactionState(
+                "SET TRANSACTION ISOLATION LEVEL must be called before any query or write"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn rebase_transaction_overlay(
+        &self,
+        session: u64,
+        overlay: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>, SchemaError> {
+        let history_key = history_seq_key();
+        let cdc_meta = cdc_meta_key();
+        let mut history_rebase: Option<(u64, u64)> = None;
+        if let Some(Some(bytes)) = overlay.get(&history_key) {
+            if bytes.len() != 8 {
+                return Err(SchemaError::CorruptCatalog(
+                    "invalid history sequence value".to_string(),
+                ));
+            }
+            let local_seq = u64::from_be_bytes(bytes.as_slice().try_into().unwrap());
+            let base_seq = match self.store.transaction_first_base_for(session, &history_key) {
+                Some(Some(bytes)) if bytes.len() == 8 => {
+                    u64::from_be_bytes(bytes.as_slice().try_into().unwrap())
+                }
+                Some(None) => 0,
+                Some(Some(_)) => {
+                    return Err(SchemaError::CorruptCatalog(
+                        "invalid history sequence value".to_string(),
+                    ))
+                }
+                None => 0,
+            };
+            let committed_seq = match self.store.get_committed(&history_key)? {
+                Some(bytes) if bytes.len() == 8 => {
+                    u64::from_be_bytes(bytes.as_slice().try_into().unwrap())
+                }
+                Some(_) => {
+                    return Err(SchemaError::CorruptCatalog(
+                        "invalid history sequence value".to_string(),
+                    ))
+                }
+                None => 0,
+            };
+            let delta = committed_seq.checked_sub(base_seq).ok_or_else(|| {
+                SchemaError::CorruptCatalog("history sequence regression".to_string())
+            })?;
+            let new_local = local_seq.checked_add(delta).ok_or_else(|| {
+                SchemaError::CorruptCatalog("history sequence overflow".to_string())
+            })?;
+            history_rebase = Some((delta, new_local));
+        }
+
+        let mut cdc_rebase: Option<(u64, u64, CdcMeta)> = None;
+        if let Some(Some(bytes)) = overlay.get(&cdc_meta) {
+            let local_meta = decode_cdc_meta(bytes)?;
+            let base_meta = match self.store.transaction_first_base_for(session, &cdc_meta) {
+                Some(Some(bytes)) => decode_cdc_meta(&bytes)?,
+                Some(None) => CdcMeta::default(),
+                None => CdcMeta::default(),
+            };
+            let committed_meta = match self.store.get_committed(&cdc_meta)? {
+                Some(bytes) => decode_cdc_meta(&bytes)?,
+                None => CdcMeta::default(),
+            };
+            let delta = committed_meta
+                .next_seq
+                .checked_sub(base_meta.next_seq)
+                .ok_or_else(|| {
+                    SchemaError::CorruptCatalog("CDC sequence regression".to_string())
+                })?;
+            let mut new_meta = local_meta.clone();
+            new_meta.next_seq = local_meta.next_seq.checked_add(delta).ok_or_else(|| {
+                SchemaError::CorruptCatalog("CDC sequence overflow".to_string())
+            })?;
+            let shift_pruned = local_meta.pruned_through > base_meta.pruned_through
+                && local_meta.pruned_through > base_meta.head_seq();
+            let shifted_pruned = if shift_pruned {
+                local_meta
+                    .pruned_through
+                    .checked_add(delta)
+                    .ok_or_else(|| {
+                        SchemaError::CorruptCatalog("CDC sequence overflow".to_string())
+                    })?
+            } else {
+                local_meta.pruned_through
+            };
+            new_meta.pruned_through = shifted_pruned
+                .max(committed_meta.pruned_through)
+                .min(new_meta.next_seq.saturating_sub(1));
+            cdc_rebase = Some((base_meta.next_seq, delta, new_meta));
+        }
+
+        let mut row_counts: BTreeMap<u32, u64> = BTreeMap::new();
+        for key in overlay.keys() {
+            let Some(table_id) = table_stats_key_id(key) else {
+                continue;
+            };
+            if row_counts.contains_key(&table_id) {
+                continue;
+            }
+            let (start, end) = row_scan_bounds(table_id);
+            let mut rows: BTreeSet<Vec<u8>> = self
+                .store
+                .scan_committed(&start, &end)?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            let table_id_bytes = table_id.to_be_bytes();
+            for (overlay_key, value) in overlay {
+                if overlay_key.len() >= 6
+                    && overlay_key[0] == b'r'
+                    && overlay_key[1..5] == table_id_bytes
+                    && overlay_key[5] == 0
+                {
+                    match value {
+                        Some(_) => {
+                            rows.insert(overlay_key.clone());
+                        }
+                        None => {
+                            rows.remove(overlay_key);
+                        }
+                    }
+                }
+            }
+            row_counts.insert(table_id, rows.len() as u64);
+        }
+
+        let cdc_prefix = b"__cdc:log:";
+        let mut out = BTreeMap::new();
+        for (key, value) in overlay {
+            if *key == history_key {
+                let (_, new_local) = history_rebase.ok_or_else(|| {
+                    SchemaError::CorruptCatalog(
+                        "history sequence changed without base value".to_string(),
+                    )
+                })?;
+                out.insert(key.clone(), Some(new_local.to_be_bytes().to_vec()));
+            } else if *key == cdc_meta {
+                let (_, _, new_meta) = cdc_rebase.as_ref().ok_or_else(|| {
+                    SchemaError::CorruptCatalog(
+                        "CDC metadata changed without base value".to_string(),
+                    )
+                })?;
+                out.insert(key.clone(), Some(encode_cdc_meta(new_meta)));
+            } else if let Some(table_id) = table_stats_key_id(key) {
+                let count = row_counts.get(&table_id).copied().unwrap_or(0);
+                out.insert(key.clone(), Some(count.to_le_bytes().to_vec()));
+            } else if let Some((delta, _)) = history_rebase {
+                if key.first() == Some(&b'h') && key.len() >= 13 {
+                    let old_seq =
+                        u64::from_be_bytes(key[5..13].try_into().unwrap());
+                    let new_seq = old_seq.checked_add(delta).ok_or_else(|| {
+                        SchemaError::CorruptCatalog("history sequence overflow".to_string())
+                    })?;
+                    let mut new_key = Vec::with_capacity(key.len());
+                    new_key.extend_from_slice(&key[..5]);
+                    new_key.extend_from_slice(&new_seq.to_be_bytes());
+                    new_key.extend_from_slice(&key[13..]);
+                    out.insert(new_key, value.clone());
+                    continue;
+                }
+                if let Some((first_seq, cdc_delta, _)) = &cdc_rebase {
+                    if key.len() == 18 && key.starts_with(cdc_prefix) {
+                        let old_seq =
+                            u64::from_be_bytes(key[10..18].try_into().unwrap());
+                        if old_seq >= *first_seq {
+                            let new_seq =
+                                old_seq.checked_add(*cdc_delta).ok_or_else(|| {
+                                    SchemaError::CorruptCatalog(
+                                        "CDC sequence overflow".to_string(),
+                                    )
+                                })?;
+                            let new_value = match value {
+                                Some(bytes) => {
+                                    let mut event = decode_change_event(bytes)?;
+                                    event.seq = new_seq;
+                                    Some(encode_change_event(&event))
+                                }
+                                None => None,
+                            };
+                            out.insert(cdc_log_key(new_seq), new_value);
+                            continue;
+                        }
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            } else if let Some((first_seq, cdc_delta, _)) = &cdc_rebase {
+                if key.len() == 18 && key.starts_with(cdc_prefix) {
+                    let old_seq = u64::from_be_bytes(key[10..18].try_into().unwrap());
+                    if old_seq >= *first_seq {
+                        let new_seq = old_seq.checked_add(*cdc_delta).ok_or_else(|| {
+                            SchemaError::CorruptCatalog("CDC sequence overflow".to_string())
+                        })?;
+                        let new_value = match value {
+                            Some(bytes) => {
+                                let mut event = decode_change_event(bytes)?;
+                                event.seq = new_seq;
+                                Some(encode_change_event(&event))
+                            }
+                            None => None,
+                        };
+                        out.insert(cdc_log_key(new_seq), new_value);
+                        continue;
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            } else {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Commits the active transaction as one atomic WAL batch. Committing an aborted
     /// transaction rolls it back instead.
     pub fn commit_transaction(&mut self) -> Result<(), SchemaError> {
-        if !self.store.transaction_active() {
-            self.txn_aborted = false;
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
             return Ok(());
         }
-        if self.txn_aborted {
-            self.store.rollback_transaction();
-            self.txn_aborted = false;
+        if self.store.transaction_aborted_for(session) {
+            self.store.rollback_transaction_for(session);
             return Ok(());
         }
-        self.store.commit_transaction()?;
-        self.txn_aborted = false;
-        self.finish_write()?;
-        Ok(())
+        let Some(overlay) = self.store.transaction_overlay_for(session) else {
+            return Ok(());
+        };
+        let rebased = self.rebase_transaction_overlay(session, &overlay)?;
+        let keys: BTreeSet<Vec<u8>> = rebased
+            .keys()
+            .filter(|key| !is_commit_derived_key(key))
+            .cloned()
+            .collect();
+        if let Some(key) = self.store.transaction_conflict_key_for(session, &keys) {
+            self.store.mark_transaction_error_for(session);
+            return Err(SchemaError::SerializationFailure(format!(
+                "write conflict on key ({} bytes)",
+                key.len()
+            )));
+        }
+        match self.store.commit_transaction_with_overlay(session, rebased) {
+            Ok(()) => {
+                self.finish_write()?;
+                Ok(())
+            }
+            Err(err) => Err(SchemaError::Io(err)),
+        }
     }
 
     pub fn rollback_transaction(&mut self) -> Result<(), SchemaError> {
-        self.store.rollback_transaction();
-        self.txn_aborted = false;
+        let session = self.current_session;
+        self.store.rollback_transaction_for(session);
         Ok(())
     }
 
     pub fn in_transaction(&self) -> bool {
-        self.store.transaction_active()
+        self.store
+            .transaction_active_for(self.current_session)
     }
 
     pub fn transaction_aborted(&self) -> bool {
-        self.txn_aborted
+        self.store.transaction_aborted_for(self.current_session)
     }
 
     /// PostgreSQL-style ReadyForQuery transaction status byte: `I`, `T`, or `E`.
     pub fn transaction_status(&self) -> u8 {
-        if self.txn_aborted {
-            b'E'
-        } else if self.store.transaction_active() {
-            b'T'
-        } else {
-            b'I'
-        }
+        self.store.transaction_status_for(self.current_session)
+    }
+
+    pub fn transaction_status_for(&self, session: u64) -> u8 {
+        self.store.transaction_status_for(session)
     }
 
     /// Marks the active transaction as aborted after a failed statement so subsequent
     /// statements fail with SQLSTATE `25P02` until rollback or savepoint recovery.
     pub fn mark_transaction_error(&mut self) {
-        if self.store.transaction_active() {
-            self.txn_aborted = true;
-        }
+        self.store.mark_transaction_error_for(self.current_session);
+    }
+
+    pub(crate) fn mark_transaction_work(&mut self) {
+        self.store.mark_transaction_started_for(self.current_session);
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
-        if !self.store.transaction_active() {
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
             return Err(SchemaError::NoActiveTransaction(
                 "SAVEPOINT can only be used in a transaction block".to_string(),
             ));
         }
-        if self.txn_aborted {
+        if self.store.transaction_aborted_for(session) {
             return Err(SchemaError::TransactionAborted);
         }
-        if !self.store.create_savepoint(name) {
+        if !self.store.create_savepoint_for(session, name) {
             return Err(SchemaError::NoActiveTransaction(
                 "SAVEPOINT can only be used in a transaction block".to_string(),
             ));
@@ -691,28 +1010,29 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
-        if !self.store.transaction_active() {
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
             return Err(SchemaError::NoActiveTransaction(
                 "ROLLBACK TO SAVEPOINT can only be used in a transaction block".to_string(),
             ));
         }
-        if !self.store.rollback_to_savepoint(name) {
+        if !self.store.rollback_to_savepoint_for(session, name) {
             return Err(SchemaError::SavepointNotFound(name.to_string()));
         }
-        self.txn_aborted = false;
         Ok(())
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), SchemaError> {
-        if !self.store.transaction_active() {
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
             return Err(SchemaError::NoActiveTransaction(
                 "RELEASE SAVEPOINT can only be used in a transaction block".to_string(),
             ));
         }
-        if self.txn_aborted {
+        if self.store.transaction_aborted_for(session) {
             return Err(SchemaError::TransactionAborted);
         }
-        if !self.store.release_savepoint(name) {
+        if !self.store.release_savepoint_for(session, name) {
             return Err(SchemaError::SavepointNotFound(name.to_string()));
         }
         Ok(())
@@ -749,6 +1069,39 @@ impl<E: Environment> TableEngine<E> {
         for (sql, filters) in requests {
             results.push(self.execute_sql_with_row_filters(sql, filters));
             statuses.push(self.transaction_status());
+        }
+        self.defer_flush = previous;
+        if previous {
+            return Ok((results, statuses));
+        }
+        if self.pending_flush {
+            if let Err(err) = self.store.flush() {
+                return Err(SchemaError::Io(err));
+            }
+            self.pending_flush = false;
+            self.maybe_auto_flush()?;
+        }
+        Ok((results, statuses))
+    }
+
+    /// Group execution for requests from multiple sessions; each request runs in its own
+    /// transaction context and returns that session's status (`I`/`T`/`E`).
+    pub fn execute_sql_group_with_sessions_and_status(
+        &mut self,
+        requests: &[(u64, &str, &[RowFilter])],
+    ) -> Result<(Vec<Result<Vec<crate::sql::QueryResult>, SchemaError>>, Vec<u8>), SchemaError> {
+        let previous = self.defer_flush;
+        self.defer_flush = true;
+        let mut results = Vec::with_capacity(requests.len());
+        let mut statuses = Vec::with_capacity(requests.len());
+        for (session, sql, filters) in requests {
+            let (result, status) = self.run_in_session(*session, |engine| {
+                let result = engine.execute_sql_with_row_filters(sql, filters);
+                let status = engine.transaction_status();
+                (result, status)
+            });
+            results.push(result);
+            statuses.push(status);
         }
         self.defer_flush = previous;
         if previous {
