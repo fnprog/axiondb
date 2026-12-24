@@ -14,6 +14,7 @@ use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 use crate::audit::AuditLog;
 use crate::auth::{ApiKeyError, ApiKeySpec, ApiKeyStore, PgRole, PgServerConfig};
 use crate::json::{parse_json, JsonValue};
+use crate::online_backup::{OnlineBackupError, OnlineBackupHook};
 
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADMIN_CONNECTIONS: usize = 64;
@@ -35,6 +36,7 @@ pub struct AdminState {
     pub qos: Arc<QosRegistry>,
     pub jwt_enabled: bool,
     pub authenticator_method: Option<&'static str>,
+    pub(crate) online_backup: Option<Arc<dyn OnlineBackupHook>>,
 }
 
 impl AdminState {
@@ -57,6 +59,7 @@ impl AdminState {
             qos: Arc::clone(&config.qos),
             jwt_enabled: config.jwt.is_some(),
             authenticator_method: config.authenticator.as_ref().map(|a| a.method()),
+            online_backup: None,
         }
     }
 }
@@ -343,6 +346,148 @@ fn create_key_response(state: &AdminState, body: &[u8]) -> (String, String) {
     }
 }
 
+fn parse_backup_create_request(body: &[u8]) -> Result<Option<bool>, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "request body is not UTF-8".to_string())?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value = parse_json(text)?;
+    let obj = value.as_object()?;
+    if let Some(unknown) = obj.keys().find(|key| key.as_str() != "incremental") {
+        return Err(format!("unknown field {unknown}"));
+    }
+    match obj.get("incremental") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err("field incremental must be a boolean".to_string()),
+    }
+}
+
+fn backup_kind_str(kind: axion_backup::BackupKind) -> &'static str {
+    match kind {
+        axion_backup::BackupKind::Full => "full",
+        axion_backup::BackupKind::Incremental => "incremental",
+    }
+}
+
+fn manifest_json(manifest: &axion_backup::BackupManifest) -> String {
+    let parent_id = match manifest.parent_id {
+        Some(id) => id.to_string(),
+        None => "null".to_string(),
+    };
+    let encrypted = manifest.files.iter().any(|entry| entry.encrypted);
+    format!(
+        "{{\"backup_id\":{},\"kind\":\"{}\",\"parent_id\":{},\"chain_id\":{},\"checkpoint_lsn\":{},\"backup_lsn\":{},\"wal_generation\":{},\"created_at_tick\":{},\"files\":{},\"encrypted\":{}}}",
+        manifest.backup_id,
+        backup_kind_str(manifest.kind),
+        parent_id,
+        manifest.chain_id,
+        manifest.checkpoint_lsn,
+        manifest.backup_lsn,
+        manifest.wal_generation,
+        manifest.created_at_tick,
+        manifest.files.len(),
+        encrypted
+    )
+}
+
+fn online_backup_error_response(
+    state: &AdminState,
+    err: OnlineBackupError,
+) -> (String, String) {
+    let status = match err {
+        OnlineBackupError::NotConfigured => "400 Bad Request",
+        OnlineBackupError::ActiveTransaction => "409 Conflict",
+        OnlineBackupError::InvalidRequest(_) => "400 Bad Request",
+        OnlineBackupError::Engine(_) | OnlineBackupError::Backup(_) => {
+            "500 Internal Server Error"
+        }
+    };
+    state.metrics.inc("pgwire_online_backup_failures_total", &[], 1);
+    let message = err.to_string();
+    state.audit.record(
+        "admin",
+        PgRole::Admin,
+        "POST /backups",
+        false,
+        format!("online backup failed: {message}"),
+    );
+    (
+        status.to_string(),
+        format!("{{\"error\":\"{}\"}}", json_escape(&message)),
+    )
+}
+
+fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
+    let Some(hook) = &state.online_backup else {
+        return (
+            "400 Bad Request".to_string(),
+            "{\"error\":\"online backup is not configured\"}".to_string(),
+        );
+    };
+    let incremental = match parse_backup_create_request(body) {
+        Ok(incremental) => incremental,
+        Err(message) => return json_field_error(message),
+    };
+    match hook.create(incremental) {
+        Ok(summary) => {
+            state.metrics.inc("pgwire_online_backups_total", &[], 1);
+            state.metrics.inc(
+                "pgwire_online_backups_by_kind_total",
+                &[("kind", summary.kind_str())],
+                1,
+            );
+            state.audit.record(
+                "admin",
+                PgRole::Admin,
+                "POST /backups",
+                true,
+                format!(
+                    "created {} online backup {} checkpoint_lsn={} backup_lsn={} files={} blobs_written={} blobs_reused={}",
+                    summary.kind_str(),
+                    summary.backup_id,
+                    summary.checkpoint_lsn,
+                    summary.backup_lsn,
+                    summary.files,
+                    summary.blobs_written,
+                    summary.blobs_reused
+                ),
+            );
+            ("201 Created".to_string(), summary.to_json())
+        }
+        Err(err) => online_backup_error_response(state, err),
+    }
+}
+
+fn list_backups_response(state: &AdminState) -> (String, String) {
+    let Some(hook) = &state.online_backup else {
+        return (
+            "404 Not Found".to_string(),
+            "{\"error\":\"online backup is not configured\"}".to_string(),
+        );
+    };
+    match hook.list() {
+        Ok(manifests) => {
+            let mut out = String::from("{\"backups\":[");
+            for (idx, manifest) in manifests.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&manifest_json(manifest));
+            }
+            out.push_str("]}");
+            ("200 OK".to_string(), out)
+        }
+        Err(err) => {
+            let message = err.to_string();
+            (
+                "500 Internal Server Error".to_string(),
+                format!("{{\"error\":\"{}\"}}", json_escape(&message)),
+            )
+        }
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
     let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
@@ -441,6 +586,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
         }
         ("POST", "/keys") => {
             let (status, body) = create_key_response(&state, &body);
+            respond(&mut stream, &status, "application/json", &body);
+        }
+        ("GET", "/backups") => {
+            let (status, body) = list_backups_response(&state);
+            respond(&mut stream, &status, "application/json", &body);
+        }
+        ("POST", "/backups") => {
+            let (status, body) = create_backup_response(&state, &body);
             respond(&mut stream, &status, "application/json", &body);
         }
         ("GET", "/quotas") => {
@@ -624,6 +777,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                     | "/audit"
                     | "/config"
                     | "/keys"
+                    | "/backups"
                     | "/quotas"
                     | "/qos"
             ) {

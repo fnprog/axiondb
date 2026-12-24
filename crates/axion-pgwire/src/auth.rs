@@ -510,6 +510,8 @@ pub struct PgServerConfig {
     pub idle_timeout: Option<Duration>,
     /// Maximum time to drain active handlers on graceful shutdown (default 5s).
     pub shutdown_grace: Option<Duration>,
+    /// Optional online backup repository/encryption/source configuration.
+    pub online_backup: Option<crate::OnlineBackupConfig>,
 }
 
 impl PgServerConfig {
@@ -675,6 +677,18 @@ impl PgServerConfig {
         self
     }
 
+    pub fn with_online_backup(mut self, backup: crate::OnlineBackupConfig) -> Self {
+        self.online_backup = Some(backup);
+        self
+    }
+
+    /// Convenience builder: enable online backups rooted at `repo_dir` with defaults
+    /// (prefix `axion`, full backups, no encryption).
+    pub fn with_online_backup_repo(mut self, repo_dir: impl Into<PathBuf>) -> Self {
+        self.online_backup = Some(crate::OnlineBackupConfig::new(repo_dir));
+        self
+    }
+
     /// True when SCRAM, API keys, JWT bearer tokens, or a password authenticator are configured.
     pub fn auth_required(&self) -> bool {
         self.auth.is_some()
@@ -771,6 +785,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("write_timeout", &self.write_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("shutdown_grace", &self.shutdown_grace)
+            .field("online_backup", &self.online_backup)
             .finish()
     }
 }

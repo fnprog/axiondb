@@ -7,6 +7,7 @@ mod copy;
 mod json;
 pub mod jwt;
 pub mod ldap;
+mod online_backup;
 pub mod oidc;
 mod persist;
 pub mod protocol;
@@ -42,6 +43,10 @@ pub use ldap::{
     LdapTlsMode, PasswordAuthenticator, StaticAuthenticator,
 };
 pub use oidc::{HttpResponse, OidcConfig, OidcHttpTransport, OidcRuntime, StdOidcHttpTransport};
+pub use online_backup::{
+    OnlineBackupConfig, OnlineBackupError, OnlineBackupSummary,
+};
+use online_backup::{EngineOnlineBackup, OnlineBackupHook};
 pub use protocol::{
     serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
 };
@@ -50,6 +55,8 @@ use protocol::{serve_stream_with_committer_config, GroupCommitter};
 pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
     committer: GroupCommitter,
+    engine: Arc<Mutex<TableEngine<E>>>,
+    online_backup: Option<Arc<dyn OnlineBackupHook>>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
     config: PgServerConfig,
@@ -187,10 +194,19 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             config.max_connections.unwrap_or(0) as u64,
         );
 
-        let committer = GroupCommitter::spawn_with_metrics(engine, Arc::clone(&metrics));
+        let committer = GroupCommitter::spawn_with_metrics(Arc::clone(&engine), Arc::clone(&metrics));
+        let online_backup: Option<Arc<dyn OnlineBackupHook>> =
+            config.online_backup.as_ref().map(|backup_config| {
+                Arc::new(EngineOnlineBackup::new(
+                    Arc::clone(&engine),
+                    backup_config.clone(),
+                )) as Arc<dyn OnlineBackupHook>
+            });
         Ok(Self {
             listener,
             committer,
+            engine,
+            online_backup,
             metrics,
             audit,
             config,
@@ -233,13 +249,36 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         &self.config
     }
 
+    /// Runs `f` while holding the same engine lock used by SQL group execution.
+    /// Queries block until `f` returns; do not call back into server SQL from `f`.
+    pub fn run_exclusive<R>(&self, f: impl FnOnce(&mut TableEngine<E>) -> R) -> io::Result<R> {
+        let mut guard = self
+            .engine
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "TableEngine mutex poisoned"))?;
+        Ok(f(&mut guard))
+    }
+
+    /// Runs an online backup using the configured repository/key, acquiring exclusive
+    /// access to the engine mutex.
+    pub fn create_online_backup(
+        &self,
+        incremental: Option<bool>,
+    ) -> Result<OnlineBackupSummary, OnlineBackupError> {
+        match &self.online_backup {
+            Some(hook) => hook.create(incremental),
+            None => Err(OnlineBackupError::NotConfigured),
+        }
+    }
+
     /// Spawns the HTTP/JSON admin surface for this server (health/metrics/config/audit/keys/quotas).
     pub fn spawn_admin_http_server(&self, addr: &str) -> io::Result<AdminHttpServer> {
-        let state = AdminState::from_config(
+        let mut state = AdminState::from_config(
             &self.config,
             Arc::clone(&self.metrics),
             Arc::clone(&self.audit),
         );
+        state.online_backup = self.online_backup.clone();
         admin::spawn_admin_http_server(addr, state)
     }
 

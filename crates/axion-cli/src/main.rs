@@ -113,6 +113,11 @@ pub(crate) fn print_usage() {
          \t--write-timeout-ms <ms>           Socket write timeout (> 0, default none)\n\
          \t--idle-timeout-ms <ms>            Idle socket timeout combined with read timeout (> 0)\n\
          \t--shutdown-grace-ms <ms>          Drain grace on SIGINT/SIGTERM (default 5000, 0 = immediate)\n\
+         \t--online-backup-repo <dir>        Enable online backups into this repository directory via admin POST /backups\n\
+         \t--online-backup-prefix <p>        Storage prefix for online backups (default: axion)\n\
+         \t--online-backup-incremental       Default online backups to incremental (reuse unchanged blobs)\n\
+         \t--online-backup-key-file <path>   Backup key-ring file for online backup encryption (active=<id>;<id>=<64-hex>)\n\
+         \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\

@@ -1,0 +1,524 @@
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use axion_backup::{restore_backup, verify_backup, RestoreOptions};
+use axion_crypto::{CryptoKey, EncryptedEnv, InMemoryKeyProvider, KeyProvider};
+use axion_hal::{Environment, OsEnv};
+use axion_pgwire::{OnlineBackupConfig, PgClient, PgServer, PgServerConfig};
+use axion_schema::{QueryResult, TableEngine, Value};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "axiondb_online_backup_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn http_request(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &str) -> String {
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    String::from_utf8_lossy(&response).to_string()
+}
+
+fn response_body(response: &str) -> &str {
+    response.split_once("\r\n\r\n").unwrap().1
+}
+
+fn item_ids<E: Environment>(engine: &mut TableEngine<E>) -> Vec<i64> {
+    let mut results = engine
+        .execute_sql("SELECT id FROM items ORDER BY id;")
+        .unwrap();
+    match results.remove(0) {
+        QueryResult::Rows { rows, .. } => rows
+            .into_iter()
+            .map(|mut row| match row.remove(0) {
+                Value::Int(id) => id,
+                other => panic!("unexpected id {other:?}"),
+            })
+            .collect(),
+        _ => panic!("expected rows"),
+    }
+}
+
+fn start_server<E: Environment + Send + Sync + 'static>(
+    engine: Arc<Mutex<TableEngine<E>>>,
+    config: PgServerConfig,
+) -> (Arc<PgServer<E>>, String, SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>)
+where
+    E::File: Send,
+{
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let pg_addr = server.local_addr().unwrap();
+    let admin = server.spawn_admin_http_server("127.0.0.1:0").unwrap();
+    let admin_addr = admin.local_addr();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker = Arc::clone(&server);
+    let flag = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        worker.serve_with_shutdown(flag).unwrap();
+    });
+    (server, pg_addr.to_string(), admin_addr, shutdown, handle)
+}
+
+fn stop_server(shutdown: Arc<AtomicBool>, handle: thread::JoinHandle<()>) {
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+}
+
+#[test]
+fn online_backup_running_server_locks_queries_and_restores_incremental_chain() {
+    let base = temp_dir("running");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let restore_dir = base.join("restore");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(
+            OnlineBackupConfig::new(&repo_dir)
+                .with_incremental(true)
+                .with_source_data_dir(&data_dir),
+        );
+    let (server, pg_addr, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "postgres",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    client
+        .query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+        .unwrap();
+    client
+        .query("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+        .unwrap();
+
+    // Admin backup acquires the same engine mutex as SQL execution: while an exclusive
+    // operation holds the lock, both POST /backups and a SQL query wait for it.
+    let holder_server = Arc::clone(&server);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        holder_server
+            .run_exclusive(|_engine| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+    });
+    started_rx.recv().unwrap();
+
+    let (backup_tx, backup_rx) = mpsc::channel();
+    let backup_thread = thread::spawn(move || {
+        let response = http_request(
+            admin_addr,
+            "POST",
+            "/backups",
+            Some("admin-secret"),
+            r#"{"incremental":false}"#,
+        );
+        backup_tx.send(response).unwrap();
+    });
+    let query_addr = pg_addr.clone();
+    let (query_tx, query_rx) = mpsc::channel();
+    let query_thread = thread::spawn(move || {
+        let mut blocked_client = PgClient::connect(
+            TcpStream::connect(&query_addr).unwrap(),
+            "postgres",
+            "axiondb",
+            false,
+        )
+        .unwrap();
+        let result = blocked_client.query("SELECT id FROM items ORDER BY id;").unwrap();
+        query_tx.send(result.error.is_none()).unwrap();
+    });
+    thread::sleep(Duration::from_millis(80));
+    assert!(backup_rx.try_recv().is_err(), "backup bypassed engine mutex");
+    assert!(query_rx.try_recv().is_err(), "query bypassed engine mutex");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let first = backup_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(query_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    backup_thread.join().unwrap();
+    query_thread.join().unwrap();
+    assert!(
+        first.starts_with("HTTP/1.1 201 Created"),
+        "unexpected backup response: {first}"
+    );
+    let first_body = response_body(&first);
+    assert!(first_body.contains("\"backup_id\":1"), "{first_body}");
+    assert!(first_body.contains("\"kind\":\"full\""), "{first_body}");
+    assert!(first_body.contains("\"checkpoint_lsn\":"), "{first_body}");
+    assert!(first_body.contains("\"backup_lsn\":"), "{first_body}");
+    assert!(first_body.contains("\"files\":"), "{first_body}");
+    assert!(first_body.contains("\"blobs_written\":"), "{first_body}");
+    assert!(first_body.contains("\"blobs_reused\":"), "{first_body}");
+
+    // Insert while the server is serving queries, then take an incremental backup while an
+    // active client query loop is running.
+    client
+        .query("INSERT INTO items VALUES (3, 'gamma');")
+        .unwrap();
+    let stop_queries = Arc::new(AtomicBool::new(false));
+    let query_stop = Arc::clone(&stop_queries);
+    let query_addr = pg_addr.clone();
+    let query_loop = thread::spawn(move || {
+        let mut reader = PgClient::connect(
+            TcpStream::connect(&query_addr).unwrap(),
+            "postgres",
+            "axiondb",
+            false,
+        )
+        .unwrap();
+        while !query_stop.load(Ordering::SeqCst) {
+            let out = reader.query("SELECT id FROM items ORDER BY id;").unwrap();
+            assert!(out.error.is_none(), "query failed during online backup");
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let second = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), "");
+    stop_queries.store(true, Ordering::SeqCst);
+    query_loop.join().unwrap();
+    assert!(
+        second.starts_with("HTTP/1.1 201 Created"),
+        "unexpected incremental response: {second}"
+    );
+    let second_body = response_body(&second);
+    assert!(second_body.contains("\"backup_id\":2"), "{second_body}");
+    assert!(
+        second_body.contains("\"kind\":\"incremental\""),
+        "{second_body}"
+    );
+
+    let listed = http_request(admin_addr, "GET", "/backups", Some("admin-secret"), "");
+    assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+    let listed_body = response_body(&listed);
+    let first_pos = listed_body.find("\"backup_id\":1").unwrap();
+    let second_pos = listed_body.find("\"backup_id\":2").unwrap();
+    assert!(first_pos < second_pos, "backups not sorted: {listed_body}");
+    assert!(listed_body.contains("\"kind\":\"full\""));
+    assert!(listed_body.contains("\"kind\":\"incremental\""));
+
+    assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 2);
+    assert_eq!(server.metrics().get("pgwire_online_backup_failures_total", &[]), 0);
+    let audit = http_request(admin_addr, "GET", "/audit", Some("admin-secret"), "");
+    assert!(audit.contains("created full online backup 1"));
+    assert!(audit.contains("created incremental online backup 2"));
+    assert!(!audit.contains("admin-secret"));
+
+    client.close().unwrap();
+    stop_server(shutdown, worker);
+
+    // Offline verification and restore from the online-created repository.
+    let mut repo_env = OsEnv::new(repo_dir.clone()).unwrap();
+    let verified = verify_backup(&mut repo_env, "", None, None).unwrap();
+    assert_eq!(verified.backup_id, 2);
+    let mut restore_env = OsEnv::new(restore_dir.clone()).unwrap();
+    let report = restore_backup(
+        &mut repo_env,
+        "",
+        &mut restore_env,
+        "axion",
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.backup_id, 2);
+    let mut restored = TableEngine::open(&mut restore_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![1, 2, 3]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_rejects_active_tx_and_enforces_auth_and_errors() {
+    let base = temp_dir("errors");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(OnlineBackupConfig::new(&repo_dir));
+    let (server, pg_addr, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let unauthorized = http_request(admin_addr, "POST", "/backups", None, "");
+    assert!(unauthorized.starts_with("HTTP/1.1 401 Unauthorized"));
+    let wrong = http_request(admin_addr, "POST", "/backups", Some("wrong"), "");
+    assert!(wrong.starts_with("HTTP/1.1 401 Unauthorized"));
+    let wrong_get = http_request(admin_addr, "GET", "/backups", None, "");
+    assert!(wrong_get.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "postgres",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    client
+        .query("CREATE TABLE items (id INT PRIMARY KEY);")
+        .unwrap();
+    client.query("BEGIN;").unwrap();
+    client.query("INSERT INTO items VALUES (1);").unwrap();
+    let active_tx = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), "");
+    assert!(
+        active_tx.starts_with("HTTP/1.1 409 Conflict"),
+        "unexpected response: {active_tx}"
+    );
+    let active_body = response_body(&active_tx);
+    assert!(active_body.contains("transaction is active"), "{active_body}");
+    assert_eq!(
+        server.metrics().get("pgwire_online_backup_failures_total", &[]),
+        1
+    );
+    client.query("ROLLBACK;").unwrap();
+
+    for body in [
+        r#"{"extra":true}"#,
+        r#"{"incremental":"yes"}"#,
+        r#"{"incremental":1}"#,
+        "not-json",
+    ] {
+        let response = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), body);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "body {body} yielded {response}"
+        );
+    }
+    let created = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), "");
+    assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+    assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 1);
+    let method = http_request(admin_addr, "PUT", "/backups", Some("admin-secret"), "");
+    assert!(method.starts_with("HTTP/1.1 405 Method Not Allowed"), "{method}");
+
+    // No-config server: POST /backups -> 400, GET /backups -> 404.
+    let plain_data = base.join("plain");
+    let env = OsEnv::new(plain_data).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    let plain_server = Arc::new(
+        PgServer::bind_with_config(
+            "127.0.0.1:0",
+            engine,
+            PgServerConfig::default().with_admin_token("token"),
+        )
+        .unwrap(),
+    );
+    let admin = plain_server.spawn_admin_http_server("127.0.0.1:0").unwrap();
+    let admin_addr = admin.local_addr();
+    let no_config_post = http_request(admin_addr, "POST", "/backups", Some("token"), "");
+    assert!(
+        no_config_post.starts_with("HTTP/1.1 400 Bad Request"),
+        "{no_config_post}"
+    );
+    assert!(response_body(&no_config_post).contains("not configured"));
+    let no_config_get = http_request(admin_addr, "GET", "/backups", Some("token"), "");
+    assert!(
+        no_config_get.starts_with("HTTP/1.1 404 Not Found"),
+        "{no_config_get}"
+    );
+
+    // Repository open failure -> 500 with a safe error body.
+    let repo_file = base.join("repo_file");
+    std::fs::write(&repo_file, b"not a dir").unwrap();
+    let bad_data = base.join("bad_data");
+    let env = OsEnv::new(bad_data).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    let bad_server = Arc::new(
+        PgServer::bind_with_config(
+            "127.0.0.1:0",
+            engine,
+            PgServerConfig::default()
+                .with_admin_token("safe-token")
+                .with_online_backup(OnlineBackupConfig::new(&repo_file)),
+        )
+        .unwrap(),
+    );
+    let admin = bad_server.spawn_admin_http_server("127.0.0.1:0").unwrap();
+    let failed = http_request(
+        admin.local_addr(),
+        "POST",
+        "/backups",
+        Some("safe-token"),
+        "",
+    );
+    assert!(
+        failed.starts_with("HTTP/1.1 500 Internal Server Error"),
+        "{failed}"
+    );
+    assert!(!failed.contains("safe-token"));
+    assert!(response_body(&failed).contains("error"));
+
+    client.close().unwrap();
+    stop_server(shutdown, worker);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_encrypted_data_dir_with_encrypted_backup_and_provider() {
+    let base = temp_dir("encrypted");
+    let data_dir = base.join("data");
+    let repo_raw = base.join("repo_raw");
+    let repo_provider = base.join("repo_provider");
+    let restore_dir = base.join("restore");
+    let data_key: CryptoKey = [0x11; 32];
+    let backup_key: CryptoKey = [0x22; 32];
+
+    // Owned encrypted source environment + raw 32-byte encrypted backup key.
+    {
+        let env = EncryptedEnv::new(OsEnv::new(data_dir.clone()).unwrap(), data_key);
+        let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+        {
+            let mut guard = engine.lock().unwrap();
+            guard
+                .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+                .unwrap();
+            guard
+                .execute_sql("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+                .unwrap();
+        }
+        let config = PgServerConfig::default()
+            .with_admin_token("admin-secret")
+            .with_online_backup(
+                OnlineBackupConfig::new(&repo_raw)
+                    .with_key(backup_key)
+                    .with_source_data_dir(&data_dir)
+                    .with_source_data_key(data_key),
+            );
+        let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+        let response = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), "");
+        assert!(response.starts_with("HTTP/1.1 201 Created"), "{response}");
+        let listed = http_request(admin_addr, "GET", "/backups", Some("admin-secret"), "");
+        assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+        assert!(response_body(&listed).contains("\"encrypted\":true"));
+        assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 1);
+        stop_server(shutdown, worker);
+    }
+
+    // Restore into an encrypted data dir using the backup key.
+    let mut repo_env = OsEnv::new(repo_raw.clone()).unwrap();
+    let restore_os = OsEnv::new(restore_dir.clone()).unwrap();
+    let mut restore_env = EncryptedEnv::new(restore_os, data_key);
+    let report = restore_backup(
+        &mut repo_env,
+        "",
+        &mut restore_env,
+        "axion",
+        &RestoreOptions {
+            key: Some(backup_key),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.backup_id, 1);
+    let mut restored = TableEngine::open(&mut restore_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![1, 2]);
+    // Wrong backup key fails verification/listing.
+    let wrong = verify_backup(&mut repo_env, "", None, Some(&[0x33; 32]));
+    assert!(wrong.is_err());
+
+    // Envelope KeyProvider backup encryption + provider-aware listing.
+    let provider = Arc::new(InMemoryKeyProvider::new("k1", [0x44; 32]));
+    let dyn_provider: Arc<dyn KeyProvider> = provider.clone();
+    {
+        let env = EncryptedEnv::new(OsEnv::new(data_dir.clone()).unwrap(), data_key);
+        let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+        let config = PgServerConfig::default()
+            .with_admin_token("admin-secret")
+            .with_online_backup(
+                OnlineBackupConfig::new(&repo_provider)
+                    .with_key_provider(Arc::clone(&dyn_provider)),
+            );
+        let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+        let response = http_request(
+            admin_addr,
+            "POST",
+            "/backups",
+            Some("admin-secret"),
+            r#"{"incremental":true}"#,
+        );
+        assert!(response.starts_with("HTTP/1.1 201 Created"), "{response}");
+        let listed = http_request(admin_addr, "GET", "/backups", Some("admin-secret"), "");
+        assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+        assert!(response_body(&listed).contains("\"backup_id\":1"));
+        assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 1);
+        stop_server(shutdown, worker);
+    }
+    let mut repo_env = OsEnv::new(repo_provider).unwrap();
+    let restore_os = OsEnv::new(base.join("restore_provider")).unwrap();
+    let mut restore_env = EncryptedEnv::new(restore_os, data_key);
+    restore_backup(
+        &mut repo_env,
+        "",
+        &mut restore_env,
+        "axion",
+        &RestoreOptions {
+            key: None,
+            key_provider: Some(dyn_provider),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut restored = TableEngine::open(&mut restore_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_supports_non_owned_engine_via_source_data_dir() {
+    let base = temp_dir("non_owned");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let mut env = OsEnv::new(data_dir.clone()).unwrap();
+    let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+    engine
+        .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO items VALUES (7, 'seven');")
+        .unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(OnlineBackupConfig::new(&repo_dir).with_source_data_dir(&data_dir));
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+    let response = http_request(admin_addr, "POST", "/backups", Some("admin-secret"), "");
+    assert!(response.starts_with("HTTP/1.1 201 Created"), "{response}");
+    assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 1);
+    stop_server(shutdown, worker);
+
+    let mut repo_env = OsEnv::new(repo_dir).unwrap();
+    let mut target_env = OsEnv::new(base.join("restore")).unwrap();
+    restore_backup(
+        &mut repo_env,
+        "",
+        &mut target_env,
+        "axion",
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let mut restored = TableEngine::open(&mut target_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![7]);
+    let _ = std::fs::remove_dir_all(&base);
+}

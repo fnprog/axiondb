@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use axion_crypto::{CryptoKey, EncryptedEnv};
+use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::{
-    load_tls_config, OidcConfig, PgAuthConfig, PgRole, PgServer, PgServerConfig, JwtConfig,
+    load_tls_config, JwtConfig, OidcConfig, OnlineBackupConfig, PgAuthConfig, PgRole, PgServer,
+    PgServerConfig,
 };
 use axion_schema::TableEngine;
 
@@ -50,6 +51,11 @@ pub struct ServeConfig {
     pub write_timeout_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub shutdown_grace_ms: Option<u64>,
+    pub online_backup_repo: Option<PathBuf>,
+    pub online_backup_prefix: Option<String>,
+    pub online_backup_incremental: Option<bool>,
+    pub online_backup_key_file: Option<PathBuf>,
+    pub online_backup_key_env: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
     pub allow_insecure: bool,
 }
@@ -86,6 +92,11 @@ impl Default for ServeConfig {
             write_timeout_ms: None,
             idle_timeout_ms: None,
             shutdown_grace_ms: None,
+            online_backup_repo: None,
+            online_backup_prefix: None,
+            online_backup_incremental: None,
+            online_backup_key_file: None,
+            online_backup_key_env: None,
             allow_insecure: false,
         }
     }
@@ -510,6 +521,21 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "write_timeout_ms" => cfg.write_timeout_ms = Some(json_u64(&value, &key)?),
             "idle_timeout_ms" => cfg.idle_timeout_ms = Some(json_u64(&value, &key)?),
             "shutdown_grace_ms" => cfg.shutdown_grace_ms = Some(json_u64(&value, &key)?),
+            "online_backup_repo" => {
+                cfg.online_backup_repo = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "online_backup_prefix" => {
+                cfg.online_backup_prefix = Some(json_string(&value, &key)?)
+            }
+            "online_backup_incremental" => {
+                cfg.online_backup_incremental = Some(json_bool(&value, &key)?)
+            }
+            "online_backup_key_file" => {
+                cfg.online_backup_key_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "online_backup_key_env" => {
+                cfg.online_backup_key_env = Some(json_string(&value, &key)?)
+            }
             other => return Err(format!("unknown config key: {other}")),
         }
     }
@@ -674,6 +700,29 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.shutdown_grace_ms = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --shutdown-grace-ms value: {val}")
                 })?);
+            }
+            "--online-backup-repo" => {
+                cfg.online_backup_repo = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-repo",
+                )?))
+            }
+            "--online-backup-prefix" => {
+                cfg.online_backup_prefix =
+                    Some(require_value(args, &mut i, "--online-backup-prefix")?)
+            }
+            "--online-backup-incremental" => cfg.online_backup_incremental = Some(true),
+            "--online-backup-key-file" => {
+                cfg.online_backup_key_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-key-file",
+                )?))
+            }
+            "--online-backup-key-env" => {
+                cfg.online_backup_key_env =
+                    Some(require_value(args, &mut i, "--online-backup-key-env")?)
             }
             "--allow-insecure" => cfg.allow_insecure = true,
             "-h" | "--help" => {
@@ -984,6 +1033,113 @@ fn load_data_key(cfg: &ServeConfig) -> Result<Option<CryptoKey>, String> {
     load_data_key_sources(cfg.data_key_file.as_deref(), cfg.data_key_env.as_deref())
 }
 
+fn load_online_backup_config(
+    cfg: &ServeConfig,
+    data_key: Option<CryptoKey>,
+) -> Result<Option<OnlineBackupConfig>, String> {
+    let Some(repo_dir) = &cfg.online_backup_repo else {
+        if cfg.online_backup_prefix.is_some()
+            || cfg.online_backup_incremental.is_some()
+            || cfg.online_backup_key_file.is_some()
+            || cfg.online_backup_key_env.is_some()
+        {
+            return Err(
+                "online_backup_prefix/online_backup_incremental/online_backup_key_* require online_backup_repo"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    if repo_dir.as_os_str().is_empty() {
+        return Err("online_backup_repo must not be empty".to_string());
+    }
+    match fs::metadata(repo_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "online_backup_repo {} must be a directory",
+                repo_dir.display()
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to stat online_backup_repo {}: {err}",
+                repo_dir.display()
+            ))
+        }
+    }
+    if let Some(parent) = repo_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::metadata(parent) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "online_backup_repo {} parent {} is not a directory",
+                    repo_dir.display(),
+                    parent.display()
+                ))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to stat parent {} for online_backup_repo: {err}",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    let prefix = cfg
+        .online_backup_prefix
+        .clone()
+        .unwrap_or_else(|| "axion".to_string());
+    if prefix.is_empty() {
+        return Err("online_backup_prefix must not be empty".to_string());
+    }
+    let provider: Option<Arc<dyn axion_crypto::KeyProvider>> =
+        match (&cfg.online_backup_key_file, &cfg.online_backup_key_env) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "specify only one of online_backup_key_file or online_backup_key_env"
+                        .to_string(),
+                )
+            }
+            (Some(path), None) => {
+                if path.as_os_str().is_empty() {
+                    return Err("online_backup_key_file must not be empty".to_string());
+                }
+                let provider = FileKeyProvider::from_path(path.to_string_lossy().into_owned())
+                    .map_err(|err| {
+                    format!(
+                        "invalid online_backup_key_file {}: {err}",
+                        path.display()
+                    )
+                })?;
+                Some(Arc::new(provider))
+            }
+            (None, Some(var)) => {
+                if var.is_empty() {
+                    return Err("online_backup_key_env must not be empty".to_string());
+                }
+                let provider = EnvKeyProvider::from_env(var.clone()).map_err(|err| {
+                    format!("invalid online_backup_key_env {var}: {err}")
+                })?;
+                Some(Arc::new(provider))
+            }
+            (None, None) => None,
+        };
+    let mut online = OnlineBackupConfig::new(repo_dir.clone())
+        .with_prefix(prefix)
+        .with_incremental(cfg.online_backup_incremental.unwrap_or(false))
+        .with_source_data_dir(cfg.data_dir.clone());
+    if let Some(key) = data_key {
+        online = online.with_source_data_key(key);
+    }
+    if let Some(provider) = provider {
+        online = online.with_key_provider(provider);
+    }
+    Ok(Some(online))
+}
+
 fn validate_state_file_path(key: &str, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{key} must not be empty"));
@@ -1165,6 +1321,9 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
 
     let data_key = load_data_key(cfg)?;
     pg = validate_and_apply_ops_config(cfg, pg)?;
+    if let Some(online) = load_online_backup_config(cfg, data_key)? {
+        pg = pg.with_online_backup(online);
+    }
 
     Ok(PreparedServe { pg_config: pg, data_key })
 }
@@ -1415,7 +1574,12 @@ mod tests {
             "read_timeout_ms":30000,
             "write_timeout_ms":30000,
             "idle_timeout_ms":600000,
-            "shutdown_grace_ms":5000
+            "shutdown_grace_ms":5000,
+            "online_backup_repo":"/tmp/backups",
+            "online_backup_prefix":"axion",
+            "online_backup_incremental":true,
+            "online_backup_key_file":"/tmp/backup.key",
+            "online_backup_key_env":"AXION_BACKUP_KEY"
         }"#;
         let cfg = parse_config_json(json).unwrap();
         assert_eq!(cfg.addr, "127.0.0.1:6543");
@@ -1450,6 +1614,11 @@ mod tests {
         assert_eq!(cfg.write_timeout_ms, Some(30000));
         assert_eq!(cfg.idle_timeout_ms, Some(600000));
         assert_eq!(cfg.shutdown_grace_ms, Some(5000));
+        assert_eq!(cfg.online_backup_repo, Some(PathBuf::from("/tmp/backups")));
+        assert_eq!(cfg.online_backup_prefix.as_deref(), Some("axion"));
+        assert_eq!(cfg.online_backup_incremental, Some(true));
+        assert_eq!(cfg.online_backup_key_file, Some(PathBuf::from("/tmp/backup.key")));
+        assert_eq!(cfg.online_backup_key_env.as_deref(), Some("AXION_BACKUP_KEY"));
         assert!(!cfg.allow_insecure);
 
         for (json, needle) in [
@@ -1960,6 +2129,137 @@ mod tests {
         assert_eq!(prepared.pg_config.audit_file, good.audit_file);
         assert_eq!(prepared.pg_config.quota_file, good.quota_file);
         assert_eq!(prepared.pg_config.metrics_file, good.metrics_file);
+    }
+
+    #[test]
+    fn online_backup_config_parses_validates_and_redacts_keys() {
+        let dir = TempDir::new("online_config");
+        let data_dir = dir.path().join("data");
+        let repo = dir.path().join("backups");
+        let key_ring = "active=b1\nb1=".to_string() + &"33".repeat(32);
+        let key_file = write_file(&dir, "backup.key", key_ring.as_bytes());
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.data_dir = data_dir.clone();
+        cfg.online_backup_repo = Some(repo.clone());
+        cfg.online_backup_prefix = Some("axion".into());
+        cfg.online_backup_incremental = Some(true);
+        cfg.online_backup_key_file = Some(key_file.clone());
+        let prepared = prepare_serve(&cfg).unwrap();
+        let online = prepared.pg_config.online_backup.as_ref().unwrap();
+        assert_eq!(online.repo_dir, repo);
+        assert_eq!(online.prefix, "axion");
+        assert!(online.incremental);
+        assert!(online.key_provider.is_some());
+        assert_eq!(online.source_data_dir.as_deref(), Some(data_dir.as_path()));
+        let debug = format!("{:?}", prepared.pg_config);
+        assert!(debug.contains("key_configured: true") || debug.contains("key_provider: true"));
+        assert!(!debug.contains(&"33".repeat(32)));
+
+        // Defaults: prefix axion, full, unencrypted.
+        let mut defaults = cfg_with_dir(&dir);
+        defaults.online_backup_repo = Some(repo.clone());
+        let prepared = prepare_serve(&defaults).unwrap();
+        let online = prepared.pg_config.online_backup.as_ref().unwrap();
+        assert_eq!(online.prefix, "axion");
+        assert!(!online.incremental);
+        assert!(online.key.is_none() && online.key_provider.is_none());
+
+        // Data key is reused as fallback source key for encrypted data dirs.
+        let data_key = "44".repeat(32);
+        let data_key_file = write_file(&dir, "data.key", data_key.as_bytes());
+        let mut with_data_key = defaults.clone();
+        with_data_key.data_key_file = Some(data_key_file);
+        let prepared = prepare_serve(&with_data_key).unwrap();
+        let online = prepared.pg_config.online_backup.as_ref().unwrap();
+        assert_eq!(online.source_data_key, Some([0x44; 32]));
+
+        // CLI flags override config values.
+        let config_path = write_file(
+            &dir,
+            "serve.json",
+            format!(
+                r#"{{"online_backup_repo":{},"online_backup_prefix":"old","online_backup_incremental":false}}"#,
+                serde_json_string(repo.to_str().unwrap())
+            )
+            .as_bytes(),
+        );
+        let args: Vec<String> = vec![
+            "--config".into(),
+            config_path.to_string_lossy().into_owned(),
+            "--data-dir".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--online-backup-repo".into(),
+            repo.to_string_lossy().into_owned(),
+            "--online-backup-prefix".into(),
+            "custom".into(),
+            "--online-backup-incremental".into(),
+            "--online-backup-key-file".into(),
+            key_file.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_serve_args(&args).unwrap();
+        assert_eq!(parsed.online_backup_repo.as_deref(), Some(repo.as_path()));
+        assert_eq!(parsed.online_backup_prefix.as_deref(), Some("custom"));
+        assert_eq!(parsed.online_backup_incremental, Some(true));
+        assert_eq!(parsed.online_backup_key_file.as_deref(), Some(key_file.as_path()));
+        let prepared = prepare_serve(&parsed).unwrap();
+        assert!(prepared.pg_config.online_backup.is_some());
+
+        // Validation failures.
+        let mut missing_repo = cfg_with_dir(&dir);
+        missing_repo.online_backup_prefix = Some("axion".into());
+        assert!(prepare_serve(&missing_repo)
+            .unwrap_err()
+            .contains("require online_backup_repo"));
+        let mut empty_repo = cfg_with_dir(&dir);
+        empty_repo.online_backup_repo = Some(PathBuf::new());
+        assert!(prepare_serve(&empty_repo)
+            .unwrap_err()
+            .contains("online_backup_repo must not be empty"));
+        let repo_file = write_file(&dir, "repo-file", b"x");
+        let mut file_repo = cfg_with_dir(&dir);
+        file_repo.online_backup_repo = Some(repo_file);
+        assert!(prepare_serve(&file_repo)
+            .unwrap_err()
+            .contains("must be a directory"));
+        let mut empty_prefix = defaults.clone();
+        empty_prefix.online_backup_prefix = Some(String::new());
+        assert!(prepare_serve(&empty_prefix)
+            .unwrap_err()
+            .contains("online_backup_prefix must not be empty"));
+        let mut both_keys = defaults.clone();
+        both_keys.online_backup_key_file = Some(key_file.clone());
+        both_keys.online_backup_key_env = Some("AXION_BACKUP_KEY".into());
+        assert!(prepare_serve(&both_keys)
+            .unwrap_err()
+            .contains("only one of online_backup_key_file"));
+        let mut bad_key = defaults.clone();
+        bad_key.online_backup_key_file = Some(write_file(&dir, "bad.key", b"active=x"));
+        assert!(prepare_serve(&bad_key)
+            .unwrap_err()
+            .contains("invalid online_backup_key_file"));
+        let mut missing_env = defaults;
+        missing_env.online_backup_key_env =
+            Some(format!("AXION_TEST_MISSING_BACKUP_KEY_{}", std::process::id()));
+        assert!(prepare_serve(&missing_env)
+            .unwrap_err()
+            .contains("invalid online_backup_key_env"));
+    }
+
+    fn serde_json_string(text: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
     }
 
     #[test]

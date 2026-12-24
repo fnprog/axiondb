@@ -693,6 +693,17 @@ impl<E: Environment> TableEngine<E> {
         self.owned_env.take()
     }
 
+    /// Temporarily removes and returns the owned `Environment` (e.g. for online backup I/O
+    /// while holding the engine lock). Restore with [`Self::restore_owned_env`].
+    pub fn take_owned_env(&mut self) -> Option<E> {
+        self.owned_env.take()
+    }
+
+    /// Restores an environment removed by [`Self::take_owned_env`].
+    pub fn restore_owned_env(&mut self, env: E) {
+        self.owned_env = Some(env);
+    }
+
     /// Runs a checkpoint (flush memtable + rotate WAL + trigger compaction if over threshold)
     /// using the owned `Environment`, if this engine was opened with `open_owned*`.
     pub fn checkpoint_owned(&mut self) -> Result<CheckpointStats, SchemaError> {
