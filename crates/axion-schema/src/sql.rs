@@ -15,8 +15,8 @@ use crate::optimizer::{
 use crate::stats::{like_shape, LikeShape};
 use crate::types::{
     cmp_value, format_date, format_timestamp, parse_date, parse_timestamp, CheckDef, CheckOp,
-    ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, RowFilter, SchemaError,
-    TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter,
+    SchemaError, TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,10 @@ enum Token {
     LParen,
     RParen,
     Star,
+    Plus,
+    Minus,
+    Slash,
+    ColonColon,
     Eq,
     Neq,
     Lt,
@@ -123,6 +127,22 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
             b'*' => {
                 tokens.push(Token::Star);
                 i += 1;
+            }
+            b'+' => {
+                tokens.push(Token::Plus);
+                i += 1;
+            }
+            b'-' => {
+                tokens.push(Token::Minus);
+                i += 1;
+            }
+            b'/' => {
+                tokens.push(Token::Slash);
+                i += 1;
+            }
+            b':' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                tokens.push(Token::ColonColon);
+                i += 2;
             }
             b'=' => {
                 tokens.push(Token::Eq);
@@ -196,11 +216,6 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
             }
             b'0'..=b'9' => {
                 let (tok, next_i) = read_number(sql, i, false)?;
-                tokens.push(tok);
-                i = next_i;
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() => {
-                let (tok, next_i) = read_number(sql, i + 1, true)?;
                 tokens.push(tok);
                 i = next_i;
             }
@@ -288,7 +303,7 @@ fn read_number(sql: &str, start: usize, negative: bool) -> Result<(Token, usize)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CmpOp {
     Eq,
     Neq,
@@ -350,6 +365,9 @@ pub(crate) enum Predicate {
     Exists {
         negated: bool,
         stmt: Box<Stmt>,
+    },
+    ExprBool {
+        expr: ScalarArg,
     },
 }
 
@@ -454,6 +472,14 @@ impl ScalarFunc {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ScalarArg {
     Column(String),
@@ -463,6 +489,65 @@ pub(crate) enum ScalarArg {
         func: ScalarFunc,
         args: Vec<ScalarArg>,
     },
+    Binary {
+        op: ArithOp,
+        left: Box<ScalarArg>,
+        right: Box<ScalarArg>,
+    },
+    Neg(Box<ScalarArg>),
+    Cast {
+        expr: Box<ScalarArg>,
+        target: ColumnType,
+    },
+    Case {
+        operand: Option<Box<ScalarArg>>,
+        whens: Vec<(ScalarArg, ScalarArg)>,
+        else_expr: Option<Box<ScalarArg>>,
+    },
+    Compare {
+        left: Box<ScalarArg>,
+        op: CmpOp,
+        right: Box<ScalarArg>,
+    },
+    LogicalAnd(Box<ScalarArg>, Box<ScalarArg>),
+    LogicalOr(Box<ScalarArg>, Box<ScalarArg>),
+    LogicalNot(Box<ScalarArg>),
+    IsNull {
+        expr: Box<ScalarArg>,
+        negated: bool,
+    },
+    IsBool {
+        expr: Box<ScalarArg>,
+        value: bool,
+        negated: bool,
+    },
+    Like {
+        expr: Box<ScalarArg>,
+        pattern: Box<ScalarArg>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    InList {
+        expr: Box<ScalarArg>,
+        values: Vec<ScalarArg>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<ScalarArg>,
+        low: Box<ScalarArg>,
+        high: Box<ScalarArg>,
+        negated: bool,
+    },
+}
+
+fn scalar_expr_default_name(expr: &ScalarArg) -> String {
+    match expr {
+        ScalarArg::Column(name) => name.clone(),
+        ScalarArg::Scalar { func, .. } => func.name(),
+        ScalarArg::Case { .. } => "case".to_string(),
+        ScalarArg::Cast { .. } => "cast".to_string(),
+        _ => "?column?".to_string(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -470,6 +555,7 @@ pub(crate) enum KeyExpr {
     Column(String),
     Ordinal(usize),
     Scalar { func: ScalarFunc, args: Vec<ScalarArg> },
+    Expr(ScalarArg),
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +578,10 @@ pub(crate) enum SelectItem {
     Scalar {
         func: ScalarFunc,
         args: Vec<ScalarArg>,
+        alias: Option<String>,
+    },
+    Expr {
+        expr: ScalarArg,
         alias: Option<String>,
     },
     Window {
@@ -604,6 +694,7 @@ pub(crate) enum Stmt {
     ExplainVerbose(Box<Stmt>),
     ShowTables,
     ShowViews,
+    ShowMaterializedViews,
     ShowTriggers,
     ShowFunctions,
     ShowIndexes {
@@ -646,6 +737,18 @@ pub(crate) enum Stmt {
         if_not_exists: bool,
     },
     DropView {
+        name: String,
+        if_exists: bool,
+    },
+    CreateMaterializedView {
+        name: String,
+        query_sql: String,
+        if_not_exists: bool,
+    },
+    RefreshMaterializedView {
+        name: String,
+    },
+    DropMaterializedView {
         name: String,
         if_exists: bool,
     },
@@ -764,6 +867,10 @@ fn render_sql_tokens(tokens: &[Token]) -> String {
             Token::LParen => out.push('('),
             Token::RParen => out.push(')'),
             Token::Star => out.push('*'),
+            Token::Plus => out.push('+'),
+            Token::Minus => out.push('-'),
+            Token::Slash => out.push('/'),
+            Token::ColonColon => out.push_str("::"),
             Token::Eq => out.push('='),
             Token::Neq => out.push_str("!="),
             Token::Lt => out.push('<'),
@@ -903,7 +1010,15 @@ impl<'a> Parser<'a> {
                     }
                 } else if self.eat_ident("tables") {
                     Ok(Stmt::ShowTables)
-                } else if self.eat_ident("views") {
+                } else if self.eat_ident("materialized") {
+                    if self.eat_ident("views") || self.eat_ident("view") {
+                        Ok(Stmt::ShowMaterializedViews)
+                    } else {
+                        Err(SchemaError::ParseError(
+                            "expected VIEWS after SHOW MATERIALIZED".to_string(),
+                        ))
+                    }
+                } else if self.eat_ident("views") || self.eat_ident("view") {
                     Ok(Stmt::ShowViews)
                 } else if self.eat_ident("triggers") {
                     Ok(Stmt::ShowTriggers)
@@ -970,6 +1085,17 @@ impl<'a> Parser<'a> {
                             .to_string(),
                     ))
                 }
+            }
+            "refresh" => {
+                self.expect_kw("materialized")?;
+                self.expect_kw("view")?;
+                if self.eat_ident("concurrently") {
+                    return Err(SchemaError::ParseError(
+                        "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported".to_string(),
+                    ));
+                }
+                let name = self.expect_ident()?;
+                Ok(Stmt::RefreshMaterializedView { name })
             }
             "set" => {
                 let saved = self.pos;
@@ -1074,6 +1200,34 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateChangefeed {
                 name,
                 table,
+                if_not_exists,
+            });
+        }
+        if self.eat_ident("materialized") {
+            if replace {
+                return Err(SchemaError::ParseError(
+                    "CREATE OR REPLACE MATERIALIZED VIEW is not supported".to_string(),
+                ));
+            }
+            self.expect_kw("view")?;
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect_kw("as")?;
+            let start = self.pos;
+            if self.eat_ident("select") {
+                let _query = self.parse_select()?;
+            } else if self.eat_ident("with") {
+                let _query = self.parse_with()?;
+            } else {
+                return Err(SchemaError::ParseError(
+                    "expected SELECT or WITH after CREATE MATERIALIZED VIEW ... AS".to_string(),
+                ));
+            }
+            let end = self.pos;
+            let query_sql = render_sql_tokens(&self.tokens[start..end]);
+            return Ok(Stmt::CreateMaterializedView {
+                name,
+                query_sql,
                 if_not_exists,
             });
         }
@@ -1567,6 +1721,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Value, SchemaError> {
+        if self.eat(&Token::Minus) {
+            return match self.next().cloned() {
+                Some(Token::Int(v)) => v
+                    .checked_neg()
+                    .map(Value::Int)
+                    .ok_or_else(|| SchemaError::ParseError("integer literal overflow".to_string())),
+                Some(Token::Float(v)) => Ok(Value::Float(-v)),
+                other => Err(SchemaError::ParseError(format!(
+                    "expected numeric literal after '-', got {other:?}"
+                ))),
+            };
+        }
+        if self.eat(&Token::Plus) {
+            return match self.next().cloned() {
+                Some(Token::Int(v)) => Ok(Value::Int(v)),
+                Some(Token::Float(v)) => Ok(Value::Float(v)),
+                other => Err(SchemaError::ParseError(format!(
+                    "expected numeric literal after '+', got {other:?}"
+                ))),
+            };
+        }
         if let Some(Token::Ident(kw)) = self.peek().cloned() {
             if kw == "date" || kw == "timestamp" {
                 self.pos += 1;
@@ -1757,25 +1932,330 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_scalar_arg(&mut self) -> Result<ScalarArg, SchemaError> {
+        self.parse_or_expr()
+    }
+
+    fn parse_scalar_operand(&mut self) -> Result<ScalarArg, SchemaError> {
+        self.parse_additive_expr()
+    }
+
+    fn parse_or_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut left = self.parse_and_expr()?;
+        while self.eat_ident("or") {
+            let right = self.parse_and_expr()?;
+            left = ScalarArg::LogicalOr(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut left = self.parse_not_expr()?;
+        while self.eat_ident("and") {
+            let right = self.parse_not_expr()?;
+            left = ScalarArg::LogicalAnd(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        if self.eat_ident("not") {
+            let inner = self.parse_not_expr()?;
+            return Ok(ScalarArg::LogicalNot(Box::new(inner)));
+        }
+        self.parse_comparison_expr()
+    }
+
+    fn peek_is_cmp_op(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(Token::Eq)
+                | Some(Token::Neq)
+                | Some(Token::Lt)
+                | Some(Token::Le)
+                | Some(Token::Gt)
+                | Some(Token::Ge)
+        )
+    }
+
+    fn parse_comparison_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut left = self.parse_additive_expr()?;
+        loop {
+            if self.eat_ident("is") {
+                let negated = self.eat_ident("not");
+                if self.eat_ident("null") {
+                    left = ScalarArg::IsNull {
+                        expr: Box::new(left),
+                        negated,
+                    };
+                    continue;
+                }
+                if self.eat_ident("true") {
+                    left = ScalarArg::IsBool {
+                        expr: Box::new(left),
+                        value: true,
+                        negated,
+                    };
+                    continue;
+                }
+                if self.eat_ident("false") {
+                    left = ScalarArg::IsBool {
+                        expr: Box::new(left),
+                        value: false,
+                        negated,
+                    };
+                    continue;
+                }
+                return Err(SchemaError::ParseError(
+                    "expected NULL, TRUE, or FALSE after IS".to_string(),
+                ));
+            }
+            if let Some((case_insensitive, negated)) = self.try_parse_like() {
+                let pattern = self.parse_additive_expr()?;
+                left = ScalarArg::Like {
+                    expr: Box::new(left),
+                    pattern: Box::new(pattern),
+                    case_insensitive,
+                    negated,
+                };
+                continue;
+            }
+            let negated_between_or_in = if matches!(self.peek(), Some(Token::Ident(s)) if s == "not") {
+                let saved = self.pos;
+                self.pos += 1;
+                if self.eat_ident("between") {
+                    let low = self.parse_additive_expr()?;
+                    self.expect_kw("and")?;
+                    let high = self.parse_additive_expr()?;
+                    left = ScalarArg::Between {
+                        expr: Box::new(left),
+                        low: Box::new(low),
+                        high: Box::new(high),
+                        negated: true,
+                    };
+                    true
+                } else if self.eat_ident("in") {
+                    let values = self.parse_scalar_in_list()?;
+                    left = ScalarArg::InList {
+                        expr: Box::new(left),
+                        values,
+                        negated: true,
+                    };
+                    true
+                } else {
+                    self.pos = saved;
+                    false
+                }
+            } else {
+                false
+            };
+            if negated_between_or_in {
+                continue;
+            }
+            if self.eat_ident("between") {
+                let low = self.parse_additive_expr()?;
+                self.expect_kw("and")?;
+                let high = self.parse_additive_expr()?;
+                left = ScalarArg::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: false,
+                };
+                continue;
+            }
+            if self.eat_ident("in") {
+                let values = self.parse_scalar_in_list()?;
+                left = ScalarArg::InList {
+                    expr: Box::new(left),
+                    values,
+                    negated: false,
+                };
+                continue;
+            }
+            if self.peek_is_cmp_op() {
+                let op = self.parse_cmp_op()?;
+                let right = self.parse_additive_expr()?;
+                left = ScalarArg::Compare {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                };
+                continue;
+            }
+            break;
+        }
+        Ok(left)
+    }
+
+    fn parse_scalar_in_list(&mut self) -> Result<Vec<ScalarArg>, SchemaError> {
+        self.expect(&Token::LParen)?;
+        if matches!(self.peek(), Some(Token::Ident(s)) if s == "select") {
+            return Err(SchemaError::ParseError(
+                "subqueries are not supported inside scalar expressions".to_string(),
+            ));
+        }
+        let mut values = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                values.push(self.parse_additive_expr()?);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(values)
+    }
+
+    fn parse_additive_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut left = self.parse_multiplicative_expr()?;
+        loop {
+            let op = if self.eat(&Token::Plus) {
+                ArithOp::Add
+            } else if self.eat(&Token::Minus) {
+                ArithOp::Sub
+            } else {
+                break;
+            };
+            let right = self.parse_multiplicative_expr()?;
+            left = ScalarArg::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut left = self.parse_unary_expr()?;
+        loop {
+            let op = if self.eat(&Token::Star) {
+                ArithOp::Mul
+            } else if self.eat(&Token::Slash) {
+                ArithOp::Div
+            } else {
+                break;
+            };
+            let right = self.parse_unary_expr()?;
+            left = ScalarArg::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        if self.eat(&Token::Minus) {
+            let inner = self.parse_unary_expr()?;
+            return match inner {
+                ScalarArg::Literal(Value::Int(v)) => v.checked_neg().map(|v| ScalarArg::Literal(Value::Int(v))).ok_or_else(|| {
+                    SchemaError::ParseError("integer literal overflow".to_string())
+                }),
+                ScalarArg::Literal(Value::Float(v)) => Ok(ScalarArg::Literal(Value::Float(-v))),
+                other => Ok(ScalarArg::Neg(Box::new(other))),
+            };
+        }
+        if self.eat(&Token::Plus) {
+            return self.parse_unary_expr();
+        }
+        self.parse_postfix_expr()
+    }
+
+    fn parse_postfix_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let mut expr = self.parse_primary_expr()?;
+        while self.eat(&Token::ColonColon) {
+            let target = self.parse_type_name()?;
+            expr = ScalarArg::Cast {
+                expr: Box::new(expr),
+                target,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_case_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        let operand = if matches!(self.peek(), Some(Token::Ident(s)) if s == "when") {
+            None
+        } else {
+            Some(Box::new(self.parse_scalar_arg()?))
+        };
+        if !self.eat_ident("when") {
+            return Err(SchemaError::ParseError(format!(
+                "expected WHEN in CASE expression, got {:?}",
+                self.peek()
+            )));
+        }
+        let mut whens = Vec::new();
+        loop {
+            let condition = self.parse_scalar_arg()?;
+            self.expect_kw("then")?;
+            let result = self.parse_scalar_arg()?;
+            whens.push((condition, result));
+            if self.eat_ident("when") {
+                continue;
+            }
+            break;
+        }
+        let else_expr = if self.eat_ident("else") {
+            Some(Box::new(self.parse_scalar_arg()?))
+        } else {
+            None
+        };
+        self.expect_kw("end")?;
+        Ok(ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        })
+    }
+
+    fn parse_primary_expr(&mut self) -> Result<ScalarArg, SchemaError> {
+        if let Some(Token::Minus) = self.peek() {
+            return self.parse_unary_expr();
+        }
+        if self.eat(&Token::LParen) {
+            let expr = self.parse_scalar_arg()?;
+            self.expect(&Token::RParen)?;
+            return Ok(expr);
+        }
         match self.peek().cloned() {
             Some(Token::Param(n)) => {
                 self.pos += 1;
                 Ok(ScalarArg::Param(n))
             }
-            Some(Token::Ident(ref s)) if matches!(s.as_str(), "null" | "true" | "false") => {
+            Some(Token::Str(_)) | Some(Token::Int(_)) | Some(Token::Float(_)) => {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
-            Some(Token::Ident(ref s))
+            Some(Token::Ident(s)) if matches!(s.as_str(), "null" | "true" | "false") => {
+                Ok(ScalarArg::Literal(self.parse_value()?))
+            }
+            Some(Token::Ident(s))
                 if matches!(s.as_str(), "date" | "timestamp")
                     && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_))) =>
             {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
-            Some(Token::Str(_)) | Some(Token::Int(_)) | Some(Token::Float(_)) => {
-                Ok(ScalarArg::Literal(self.parse_value()?))
+            Some(Token::Ident(s)) if s == "case" => {
+                self.pos += 1;
+                self.parse_case_expr()
             }
-            Some(Token::Ident(_)) => {
-                let name = self.expect_ident()?;
+            Some(Token::Ident(name)) => {
+                self.pos += 1;
+                if name == "cast" && self.peek() == Some(&Token::LParen) {
+                    self.pos += 1;
+                    let expr = self.parse_scalar_arg()?;
+                    self.expect_kw("as")?;
+                    let target = self.parse_type_name()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(ScalarArg::Cast {
+                        expr: Box::new(expr),
+                        target,
+                    });
+                }
                 if matches!(self.peek(), Some(Token::LParen)) {
                     let (func, args) = self.parse_scalar_call(&name)?;
                     Ok(ScalarArg::Scalar { func, args })
@@ -1783,7 +2263,9 @@ impl<'a> Parser<'a> {
                     Ok(ScalarArg::Column(name))
                 }
             }
-            _ => Ok(ScalarArg::Column(self.expect_ident()?)),
+            other => Err(SchemaError::ParseError(format!(
+                "expected expression, got {other:?}"
+            ))),
         }
     }
 
@@ -1834,55 +2316,58 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SchemaError> {
-        let name = self.expect_ident()?;
-        if matches!(self.peek(), Some(Token::LParen)) && is_window_function_name(&name) {
-            let func = self.parse_function_call(&name)?;
-            if self.eat_ident("over") {
-                self.expect(&Token::LParen)?;
-                let mut partition_by = Vec::new();
-                let mut order_by = Vec::new();
-                if self.eat_ident("partition") {
-                    self.expect_kw("by")?;
-                    loop {
-                        partition_by.push(self.expect_ident()?);
-                        if self.eat(&Token::Comma) {
-                            continue;
+        if let Some(Token::Ident(name)) = self.peek().cloned() {
+            if is_window_function_name(&name)
+                && self.tokens.get(self.pos + 1) == Some(&Token::LParen)
+            {
+                self.pos += 1;
+                let func = self.parse_function_call(&name)?;
+                if self.eat_ident("over") {
+                    self.expect(&Token::LParen)?;
+                    let mut partition_by = Vec::new();
+                    let mut order_by = Vec::new();
+                    if self.eat_ident("partition") {
+                        self.expect_kw("by")?;
+                        loop {
+                            partition_by.push(self.expect_ident()?);
+                            if self.eat(&Token::Comma) {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
                     }
-                }
-                if self.eat_ident("order") {
-                    self.expect_kw("by")?;
-                    loop {
-                        let col = self.expect_ident()?;
-                        let asc = if self.eat_ident("desc") {
-                            false
-                        } else {
-                            let _ = self.eat_ident("asc");
-                            true
-                        };
-                        order_by.push((col, asc));
-                        if self.eat(&Token::Comma) {
-                            continue;
+                    if self.eat_ident("order") {
+                        self.expect_kw("by")?;
+                        loop {
+                            let col = self.expect_ident()?;
+                            let asc = if self.eat_ident("desc") {
+                                false
+                            } else {
+                                let _ = self.eat_ident("asc");
+                                true
+                            };
+                            order_by.push((col, asc));
+                            if self.eat(&Token::Comma) {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
                     }
+                    self.expect(&Token::RParen)?;
+                    let alias = if self.eat_ident("as") {
+                        Some(self.expect_ident()?)
+                    } else {
+                        None
+                    };
+                    return Ok(SelectItem::Window {
+                        expr: WindowExpr {
+                            func,
+                            partition_by,
+                            order_by,
+                        },
+                        alias,
+                    });
                 }
-                self.expect(&Token::RParen)?;
-                let alias = if self.eat_ident("as") {
-                    Some(self.expect_ident()?)
-                } else {
-                    None
-                };
-                Ok(SelectItem::Window {
-                    expr: WindowExpr {
-                        func,
-                        partition_by,
-                        order_by,
-                    },
-                    alias,
-                })
-            } else {
                 if matches!(func, WindowFunc::RowNumber | WindowFunc::Rank) {
                     return Err(SchemaError::ParseError(format!(
                         "{name}() requires an OVER clause"
@@ -1893,23 +2378,19 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                Ok(SelectItem::Aggregate { func, alias })
+                return Ok(SelectItem::Aggregate { func, alias });
             }
-        } else if matches!(self.peek(), Some(Token::LParen)) {
-            let (func, args) = self.parse_scalar_call(&name)?;
-            let alias = if self.eat_ident("as") {
-                Some(self.expect_ident()?)
-            } else {
-                None
-            };
-            Ok(SelectItem::Scalar { func, args, alias })
+        }
+        let expr = self.parse_scalar_arg()?;
+        let alias = if self.eat_ident("as") {
+            Some(self.expect_ident()?)
         } else {
-            let alias = if self.eat_ident("as") {
-                Some(self.expect_ident()?)
-            } else {
-                None
-            };
-            Ok(SelectItem::Column { name, alias })
+            None
+        };
+        match expr {
+            ScalarArg::Column(name) => Ok(SelectItem::Column { name, alias }),
+            ScalarArg::Scalar { func, args } => Ok(SelectItem::Scalar { func, args, alias }),
+            other => Ok(SelectItem::Expr { expr: other, alias }),
         }
     }
 
@@ -2107,6 +2588,7 @@ impl<'a> Parser<'a> {
                     SelectItem::Column { alias, .. } if alias.is_some() => need_items = true,
                     SelectItem::Aggregate { .. }
                     | SelectItem::Scalar { .. }
+                    | SelectItem::Expr { .. }
                     | SelectItem::Window { .. } => need_items = true,
                     _ => {}
                 }
@@ -2329,22 +2811,35 @@ impl<'a> Parser<'a> {
 
     fn parse_key_expr(&mut self, clause: &str) -> Result<KeyExpr, SchemaError> {
         match self.peek().cloned() {
-            Some(Token::Int(n)) if n >= 1 => {
+            Some(Token::Int(n)) if n >= 1 && !self.key_is_arithmetic_literal_start() => {
                 self.pos += 1;
                 Ok(KeyExpr::Ordinal(n as usize))
             }
-            Some(Token::Int(n)) => Err(SchemaError::ParseError(format!(
-                "{clause} position must be >= 1, got {n}"
-            ))),
-            Some(Token::Ident(name))
-                if self.tokens.get(self.pos + 1) == Some(&Token::LParen) =>
-            {
-                self.pos += 1;
-                let (func, args) = self.parse_scalar_call(&name)?;
-                Ok(KeyExpr::Scalar { func, args })
+            Some(Token::Int(n)) if n < 1 && !self.key_is_arithmetic_literal_start() => {
+                Err(SchemaError::ParseError(format!(
+                    "{clause} position must be >= 1, got {n}"
+                )))
             }
-            _ => Ok(KeyExpr::Column(self.expect_ident()?)),
+            _ => {
+                let expr = self.parse_scalar_arg()?;
+                match expr {
+                    ScalarArg::Column(name) => Ok(KeyExpr::Column(name)),
+                    ScalarArg::Scalar { func, args } => Ok(KeyExpr::Scalar { func, args }),
+                    other => Ok(KeyExpr::Expr(other)),
+                }
+            }
         }
+    }
+
+    fn key_is_arithmetic_literal_start(&self) -> bool {
+        matches!(
+            self.tokens.get(self.pos + 1),
+            Some(Token::Plus)
+                | Some(Token::Minus)
+                | Some(Token::Star)
+                | Some(Token::Slash)
+                | Some(Token::ColonColon)
+        )
     }
 
     fn parse_order_by_clause(&mut self) -> Result<Vec<(KeyExpr, bool)>, SchemaError> {
@@ -2504,24 +2999,43 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
-        let is_trigger = self.eat_ident("trigger");
-        let is_view = !is_trigger && self.eat_ident("view");
-        let is_function = !is_trigger && !is_view && self.eat_ident("function");
-        let is_table = !is_trigger && !is_view && !is_function && self.eat_ident("table");
-        let is_index = !is_trigger
+        let is_materialized_view = if self.eat_ident("materialized") {
+            self.expect_kw("view")?;
+            true
+        } else {
+            false
+        };
+        let is_trigger = !is_materialized_view && self.eat_ident("trigger");
+        let is_view = !is_materialized_view && !is_trigger && self.eat_ident("view");
+        let is_function = !is_materialized_view && !is_trigger && !is_view && self.eat_ident("function");
+        let is_table = !is_materialized_view
+            && !is_trigger
+            && !is_view
+            && !is_function
+            && self.eat_ident("table");
+        let is_index = !is_materialized_view
+            && !is_trigger
             && !is_view
             && !is_function
             && !is_table
             && self.eat_ident("index");
-        let is_changefeed = !is_trigger
+        let is_changefeed = !is_materialized_view
+            && !is_trigger
             && !is_view
             && !is_function
             && !is_table
             && !is_index
             && self.eat_ident("changefeed");
-        if !is_trigger && !is_view && !is_function && !is_table && !is_index && !is_changefeed {
+        if !is_materialized_view
+            && !is_trigger
+            && !is_view
+            && !is_function
+            && !is_table
+            && !is_index
+            && !is_changefeed
+        {
             return Err(SchemaError::ParseError(
-                "expected TABLE, VIEW, TRIGGER, FUNCTION, INDEX, or CHANGEFEED after DROP"
+                "expected TABLE, VIEW, MATERIALIZED VIEW, TRIGGER, FUNCTION, INDEX, or CHANGEFEED after DROP"
                     .to_string(),
             ));
         }
@@ -2532,6 +3046,9 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
+        if is_materialized_view {
+            return Ok(Stmt::DropMaterializedView { name, if_exists });
+        }
         if is_changefeed {
             return Ok(Stmt::DropChangefeed { name, if_exists });
         }
@@ -2742,12 +3259,51 @@ impl<'a> Parser<'a> {
             let inner = self.parse_not_predicate()?;
             return Ok(Predicate::Not(Box::new(inner)));
         }
-        if self.eat(&Token::LParen) {
+        if self.peek() == Some(&Token::LParen) && !self.paren_followed_by_expr_op() {
+            self.expect(&Token::LParen)?;
             let inner = self.parse_or_predicate()?;
             self.expect(&Token::RParen)?;
             return Ok(inner);
         }
         self.parse_atom_predicate()
+    }
+
+    fn paren_followed_by_expr_op(&self) -> bool {
+        let mut depth = 0usize;
+        let mut idx = self.pos;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return match self.tokens.get(idx + 1) {
+                            Some(
+                                Token::Eq
+                                | Token::Neq
+                                | Token::Lt
+                                | Token::Le
+                                | Token::Gt
+                                | Token::Ge
+                                | Token::Plus
+                                | Token::Minus
+                                | Token::Star
+                                | Token::Slash
+                                | Token::ColonColon,
+                            ) => true,
+                            Some(Token::Ident(s)) => matches!(
+                                s.as_str(),
+                                "is" | "like" | "ilike" | "in" | "between" | "not"
+                            ),
+                            _ => false,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn parse_atom_predicate(&mut self) -> Result<Predicate, SchemaError> {
@@ -2764,35 +3320,38 @@ impl<'a> Parser<'a> {
                 stmt,
             });
         }
-        let col = self.expect_ident()?;
-        if matches!(self.peek(), Some(Token::LParen)) {
-            let (func, args) = self.parse_scalar_call(&col)?;
-            let op = self.parse_cmp_op()?;
-            let val = self.parse_value()?;
-            return Ok(Predicate::ScalarCmp {
-                func,
-                args,
-                op,
-                val,
-            });
-        }
+        let left = self.parse_scalar_operand()?;
         if self.eat_ident("is") {
             let negated = self.eat_ident("not");
             if self.eat_ident("null") {
-                return Ok(Predicate::IsNull { col, negated });
-            }
-            if self.eat_ident("true") {
-                return Ok(Predicate::IsBool {
-                    col,
-                    value: true,
-                    negated,
+                if let ScalarArg::Column(col) = &left {
+                    return Ok(Predicate::IsNull {
+                        col: col.clone(),
+                        negated,
+                    });
+                }
+                return Ok(Predicate::ExprBool {
+                    expr: ScalarArg::IsNull {
+                        expr: Box::new(left),
+                        negated,
+                    },
                 });
             }
-            if self.eat_ident("false") {
-                return Ok(Predicate::IsBool {
-                    col,
-                    value: false,
-                    negated,
+            if self.eat_ident("true") || self.eat_ident("false") {
+                let value = matches!(self.tokens.get(self.pos - 1), Some(Token::Ident(s)) if s == "true");
+                if let ScalarArg::Column(col) = &left {
+                    return Ok(Predicate::IsBool {
+                        col: col.clone(),
+                        value,
+                        negated,
+                    });
+                }
+                return Ok(Predicate::ExprBool {
+                    expr: ScalarArg::IsBool {
+                        expr: Box::new(left),
+                        value,
+                        negated,
+                    },
                 });
             }
             return Err(SchemaError::ParseError(
@@ -2800,93 +3359,204 @@ impl<'a> Parser<'a> {
             ));
         }
         if let Some((case_insensitive, negated)) = self.try_parse_like() {
-            let pattern = match self.next() {
-                Some(Token::Str(s)) => s.clone(),
-                other => {
-                    return Err(SchemaError::ParseError(format!(
-                        "expected string pattern after LIKE, got {other:?}"
-                    )))
-                }
-            };
-            return Ok(Predicate::Like {
-                col,
-                pattern,
-                case_insensitive,
-                negated,
+            if let ScalarArg::Column(col) = &left {
+                let pattern = match self.next() {
+                    Some(Token::Str(s)) => s.clone(),
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "expected string pattern after LIKE, got {other:?}"
+                        )))
+                    }
+                };
+                return Ok(Predicate::Like {
+                    col: col.clone(),
+                    pattern,
+                    case_insensitive,
+                    negated,
+                });
+            }
+            let pattern = self.parse_scalar_operand()?;
+            return Ok(Predicate::ExprBool {
+                expr: ScalarArg::Like {
+                    expr: Box::new(left),
+                    pattern: Box::new(pattern),
+                    case_insensitive,
+                    negated,
+                },
             });
         }
         if self.eat_ident("between") {
-            let low = self.parse_value()?;
-            self.expect_kw("and")?;
-            let high = self.parse_value()?;
-            return Ok(Predicate::Between {
-                col,
-                negated: false,
-                low,
-                high,
-            });
-        }
-        if self.eat_ident("in") {
-            return self.parse_in_predicate(col, false);
-        }
-        if self.eat_ident("not") {
-            if self.eat_ident("between") {
+            if let ScalarArg::Column(col) = &left {
                 let low = self.parse_value()?;
                 self.expect_kw("and")?;
                 let high = self.parse_value()?;
                 return Ok(Predicate::Between {
-                    col,
-                    negated: true,
+                    col: col.clone(),
+                    negated: false,
                     low,
                     high,
                 });
             }
+            let low = self.parse_scalar_operand()?;
+            self.expect_kw("and")?;
+            let high = self.parse_scalar_operand()?;
+            return Ok(Predicate::ExprBool {
+                expr: ScalarArg::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: false,
+                },
+            });
+        }
+        if self.eat_ident("in") {
+            if let ScalarArg::Column(col) = &left {
+                return self.parse_in_predicate(col.clone(), false);
+            }
+            let values = self.parse_scalar_in_list()?;
+            return Ok(Predicate::ExprBool {
+                expr: ScalarArg::InList {
+                    expr: Box::new(left),
+                    values,
+                    negated: false,
+                },
+            });
+        }
+        if self.eat_ident("not") {
+            if self.eat_ident("between") {
+                if let ScalarArg::Column(col) = &left {
+                    let low = self.parse_value()?;
+                    self.expect_kw("and")?;
+                    let high = self.parse_value()?;
+                    return Ok(Predicate::Between {
+                        col: col.clone(),
+                        negated: true,
+                        low,
+                        high,
+                    });
+                }
+                let low = self.parse_scalar_operand()?;
+                self.expect_kw("and")?;
+                let high = self.parse_scalar_operand()?;
+                return Ok(Predicate::ExprBool {
+                    expr: ScalarArg::Between {
+                        expr: Box::new(left),
+                        low: Box::new(low),
+                        high: Box::new(high),
+                        negated: true,
+                    },
+                });
+            }
             if self.eat_ident("in") {
-                return self.parse_in_predicate(col, true);
+                if let ScalarArg::Column(col) = &left {
+                    return self.parse_in_predicate(col.clone(), true);
+                }
+                let values = self.parse_scalar_in_list()?;
+                return Ok(Predicate::ExprBool {
+                    expr: ScalarArg::InList {
+                        expr: Box::new(left),
+                        values,
+                        negated: true,
+                    },
+                });
             }
             return Err(SchemaError::ParseError(
                 "expected IN or BETWEEN after NOT".to_string(),
             ));
         }
-        let op = match self.next() {
-            Some(Token::Eq) => CmpOp::Eq,
-            Some(Token::Neq) => CmpOp::Neq,
-            Some(Token::Lt) => CmpOp::Lt,
-            Some(Token::Le) => CmpOp::Le,
-            Some(Token::Gt) => CmpOp::Gt,
-            Some(Token::Ge) => CmpOp::Ge,
+        let op = match self.peek().cloned() {
+            Some(Token::Eq) => {
+                self.pos += 1;
+                CmpOp::Eq
+            }
+            Some(Token::Neq) => {
+                self.pos += 1;
+                CmpOp::Neq
+            }
+            Some(Token::Lt) => {
+                self.pos += 1;
+                CmpOp::Lt
+            }
+            Some(Token::Le) => {
+                self.pos += 1;
+                CmpOp::Le
+            }
+            Some(Token::Gt) => {
+                self.pos += 1;
+                CmpOp::Gt
+            }
+            Some(Token::Ge) => {
+                self.pos += 1;
+                CmpOp::Ge
+            }
             other => {
+                let is_boundary = match &other {
+                    None | Some(Token::Semicolon) | Some(Token::RParen) => true,
+                    Some(Token::Ident(s)) => matches!(
+                        s.as_str(),
+                        "and"
+                            | "or"
+                            | "order"
+                            | "limit"
+                            | "offset"
+                            | "group"
+                            | "having"
+                            | "union"
+                            | "intersect"
+                            | "except"
+                    ),
+                    _ => false,
+                };
+                if is_boundary {
+                    return Ok(Predicate::ExprBool { expr: left });
+                }
                 return Err(SchemaError::ParseError(format!(
                     "expected comparison operator, got {other:?}"
-                )))
+                )));
             }
         };
-        if self.eat(&Token::LParen) {
-            self.expect_kw("select")?;
-            let stmt = self.parse_select()?;
-            self.expect(&Token::RParen)?;
-            return Ok(Predicate::CmpSubquery {
-                col,
-                op,
-                stmt: Box::new(stmt),
-            });
-        }
-        if let Some(Token::Ident(right)) = self.peek().cloned() {
-            let is_temporal_literal = matches!(right.as_str(), "date" | "timestamp")
-                && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_)));
-            if matches!(right.as_str(), "null" | "true" | "false") || is_temporal_literal {
-                let val = self.parse_value()?;
-                return Ok(Predicate::Cmp { col, op, val });
+        if self.peek() == Some(&Token::LParen)
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s == "select")
+        {
+            if let ScalarArg::Column(col) = &left {
+                self.expect(&Token::LParen)?;
+                self.expect_kw("select")?;
+                let stmt = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                return Ok(Predicate::CmpSubquery {
+                    col: col.clone(),
+                    op,
+                    stmt: Box::new(stmt),
+                });
             }
-            let right = self.expect_ident()?;
-            return Ok(Predicate::CmpColumn {
-                left: col,
-                op,
-                right,
-            });
+            return Err(SchemaError::ParseError(
+                "subquery comparison requires a column on the left-hand side".to_string(),
+            ));
         }
-        let val = self.parse_value()?;
-        Ok(Predicate::Cmp { col, op, val })
+        let right = self.parse_scalar_operand()?;
+        match (left, right) {
+            (ScalarArg::Column(col), ScalarArg::Literal(val)) => {
+                Ok(Predicate::Cmp { col, op, val })
+            }
+            (ScalarArg::Column(left), ScalarArg::Column(right)) => {
+                Ok(Predicate::CmpColumn { left, op, right })
+            }
+            (ScalarArg::Scalar { func, args }, ScalarArg::Literal(val)) => {
+                Ok(Predicate::ScalarCmp {
+                    func,
+                    args,
+                    op,
+                    val,
+                })
+            }
+            (left, right) => Ok(Predicate::ExprBool {
+                expr: ScalarArg::Compare {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                },
+            }),
+        }
     }
 }
 
@@ -2923,6 +3593,7 @@ enum BoundPredKind {
         op: CmpOp,
         val: Value,
     },
+    ExprBool(BoundScalarArg),
     And(Vec<BoundPred>),
     Or(Vec<BoundPred>),
     Not(Box<BoundPred>),
@@ -3101,6 +3772,40 @@ fn bind_predicates(
                         high: high.coerce_for_column(col_type)?,
                         negated: *negated,
                     },
+                });
+            }
+            Predicate::ExprBool { expr } => {
+                let bound = bind_scalar_arg_with(
+                    expr,
+                    &mut |name: &str| {
+                        schema
+                            .column_index(name)
+                            .map(BoundScalarArg::Column)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))
+                    },
+                    &mut |n: usize| {
+                        Err(SchemaError::ParseError(format!(
+                            "parameter placeholder ${n} is only allowed in function bodies"
+                        )))
+                    },
+                )?;
+                let joined: Vec<JoinedColumn> = schema
+                    .columns
+                    .iter()
+                    .map(|col| JoinedColumn {
+                        name: col.name.clone(),
+                        col_type: col.col_type,
+                        qualifier: String::new(),
+                    })
+                    .collect();
+                ensure_bool_type(
+                    "WHERE expression",
+                    scalar_arg_type(&bound, &joined, funcs),
+                )?;
+                validate_scalar_arg_node(&bound, &joined, funcs)?;
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::ExprBool(bound),
                 });
             }
             Predicate::CmpColumn { .. }
@@ -3527,6 +4232,10 @@ fn eval_bound_pred(
                 Ok(TriBool::from_bool(op_matches(op, cmp_value(&value, val))))
             }
         }
+        BoundPredKind::ExprBool(expr) => {
+            let value = eval_scalar_expr(expr, row, funcs, 0)?;
+            value_to_tribool(&value)
+        }
     }
 }
 
@@ -3691,6 +4400,7 @@ fn bind_predicates_joined(
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. }
+            | Predicate::ExprBool { .. }
             | Predicate::And(_)
             | Predicate::Or(_)
             | Predicate::Not(_) => {
@@ -3786,6 +4496,16 @@ fn validate_predicate_for_columns(
             Ok(())
         }
         Predicate::Exists { .. } => Ok(()),
+        Predicate::ExprBool { expr } => {
+            let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                .pop()
+                .ok_or_else(|| SchemaError::ParseError("empty expression predicate".to_string()))?;
+            ensure_bool_type(
+                "WHERE expression",
+                scalar_arg_type(&bound, columns, funcs),
+            )?;
+            validate_scalar_arg_node(&bound, columns, funcs)
+        }
         other => {
             bind_predicates_joined(columns, std::slice::from_ref(other), funcs)?;
             Ok(())
@@ -3801,15 +4521,65 @@ enum BoundScalarArg {
         func: ScalarFunc,
         args: Vec<BoundScalarArg>,
     },
+    Binary {
+        op: ArithOp,
+        left: Box<BoundScalarArg>,
+        right: Box<BoundScalarArg>,
+    },
+    Neg(Box<BoundScalarArg>),
+    Cast {
+        expr: Box<BoundScalarArg>,
+        target: ColumnType,
+    },
+    Case {
+        operand: Option<Box<BoundScalarArg>>,
+        whens: Vec<(BoundScalarArg, BoundScalarArg)>,
+        else_expr: Option<Box<BoundScalarArg>>,
+    },
+    Compare {
+        left: Box<BoundScalarArg>,
+        op: CmpOp,
+        right: Box<BoundScalarArg>,
+    },
+    LogicalAnd(Box<BoundScalarArg>, Box<BoundScalarArg>),
+    LogicalOr(Box<BoundScalarArg>, Box<BoundScalarArg>),
+    LogicalNot(Box<BoundScalarArg>),
+    IsNull {
+        expr: Box<BoundScalarArg>,
+        negated: bool,
+    },
+    IsBool {
+        expr: Box<BoundScalarArg>,
+        value: bool,
+        negated: bool,
+    },
+    Like {
+        expr: Box<BoundScalarArg>,
+        pattern: Box<BoundScalarArg>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    InList {
+        expr: Box<BoundScalarArg>,
+        values: Vec<BoundScalarArg>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<BoundScalarArg>,
+        low: Box<BoundScalarArg>,
+        high: Box<BoundScalarArg>,
+        negated: bool,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum BoundGroupKey {
     Column(usize),
     Scalar {
         func: ScalarFunc,
         args: Vec<BoundScalarArg>,
     },
+    Expr(BoundScalarArg),
 }
 
 impl BoundGroupKey {
@@ -3821,6 +4591,7 @@ impl BoundGroupKey {
         match self {
             BoundGroupKey::Column(idx) => Ok(row[*idx].clone()),
             BoundGroupKey::Scalar { func, args } => eval_scalar(func, args, row, funcs, 0),
+            BoundGroupKey::Expr(expr) => eval_scalar_expr(expr, row, funcs, 0),
         }
     }
 }
@@ -3831,30 +4602,80 @@ fn is_grouped_column(group_keys: &[BoundGroupKey], idx: usize) -> bool {
         .any(|key| matches!(key, BoundGroupKey::Column(i) if *i == idx))
 }
 
-fn scalar_matches_group(
-    func: &ScalarFunc,
-    args: &[BoundScalarArg],
-    group_keys: &[BoundGroupKey],
-) -> bool {
-    group_keys.iter().any(|key| {
-        matches!(
-            key,
-            BoundGroupKey::Scalar { func: gf, args: ga }
-                if gf == func && ga == args
-        )
+fn bound_arg_matches_group(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool {
+    group_keys.iter().any(|key| match (arg, key) {
+        (BoundScalarArg::Column(i), BoundGroupKey::Column(j)) => i == j,
+        (
+            BoundScalarArg::Scalar { func, args },
+            BoundGroupKey::Scalar {
+                func: gf,
+                args: ga,
+            },
+        ) => func == gf && args == ga,
+        (arg, BoundGroupKey::Expr(expr)) => arg == expr,
+        _ => false,
     })
 }
 
-fn scalar_args_grouped(args: &[BoundScalarArg], group_keys: &[BoundGroupKey]) -> bool {
-    args.iter().all(|arg| match arg {
+fn bound_arg_grouped(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool {
+    if bound_arg_matches_group(arg, group_keys) {
+        return true;
+    }
+    match arg {
         BoundScalarArg::Column(idx) => is_grouped_column(group_keys, *idx),
         BoundScalarArg::Literal(_) => true,
-        BoundScalarArg::Scalar { func, args } => {
-            scalar_matches_group(func, args, group_keys)
-                || scalar_args_grouped(args, group_keys)
+        BoundScalarArg::Scalar { args, .. } => {
+            args.iter().all(|arg| bound_arg_grouped(arg, group_keys))
         }
-    })
+        BoundScalarArg::Binary { left, right, .. } => {
+            bound_arg_grouped(left, group_keys) && bound_arg_grouped(right, group_keys)
+        }
+        BoundScalarArg::Neg(expr) | BoundScalarArg::Cast { expr, .. } => {
+            bound_arg_grouped(expr, group_keys)
+        }
+        BoundScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_none_or(|expr| bound_arg_grouped(expr, group_keys))
+                && whens.iter().all(|(cond, result)| {
+                    bound_arg_grouped(cond, group_keys)
+                        && bound_arg_grouped(result, group_keys)
+                })
+                && else_expr
+                    .as_ref()
+                    .is_none_or(|expr| bound_arg_grouped(expr, group_keys))
+        }
+        BoundScalarArg::Compare { left, right, .. } => {
+            bound_arg_grouped(left, group_keys) && bound_arg_grouped(right, group_keys)
+        }
+        BoundScalarArg::LogicalAnd(left, right)
+        | BoundScalarArg::LogicalOr(left, right) => {
+            bound_arg_grouped(left, group_keys) && bound_arg_grouped(right, group_keys)
+        }
+        BoundScalarArg::LogicalNot(expr)
+        | BoundScalarArg::IsNull { expr, .. }
+        | BoundScalarArg::IsBool { expr, .. } => bound_arg_grouped(expr, group_keys),
+        BoundScalarArg::Like { expr, pattern, .. } => {
+            bound_arg_grouped(expr, group_keys) && bound_arg_grouped(pattern, group_keys)
+        }
+        BoundScalarArg::InList { expr, values, .. } => {
+            bound_arg_grouped(expr, group_keys)
+                && values.iter().all(|value| bound_arg_grouped(value, group_keys))
+        }
+        BoundScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            bound_arg_grouped(expr, group_keys)
+                && bound_arg_grouped(low, group_keys)
+                && bound_arg_grouped(high, group_keys)
+        }
+    }
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AggKind {
@@ -4086,39 +4907,331 @@ fn scalar_arg_type(
         BoundScalarArg::Scalar { func, args } => {
             scalar_output_type(func, args, columns, funcs).ok()
         }
+        BoundScalarArg::Binary { left, right, .. } => {
+            let lt = scalar_arg_type(left, columns, funcs);
+            let rt = scalar_arg_type(right, columns, funcs);
+            match (lt, rt) {
+                (Some(ColumnType::Float), _) | (_, Some(ColumnType::Float)) => {
+                    Some(ColumnType::Float)
+                }
+                (Some(ColumnType::Int), _) | (_, Some(ColumnType::Int)) => Some(ColumnType::Int),
+                (Some(other), _) => Some(other),
+                (None, Some(other)) => Some(other),
+                (None, None) => None,
+            }
+        }
+        BoundScalarArg::Neg(expr) => scalar_arg_type(expr, columns, funcs),
+        BoundScalarArg::Cast { target, .. } => Some(*target),
+        BoundScalarArg::Case {
+            whens, else_expr, ..
+        } => {
+            let mut combined = None;
+            let mut add = |ty: Option<ColumnType>| {
+                let Some(ty) = ty else { return };
+                combined = Some(match combined {
+                    None => ty,
+                    Some(cur) if cur == ty => cur,
+                    Some(ColumnType::Int) | Some(ColumnType::Float)
+                        if matches!(ty, ColumnType::Int | ColumnType::Float) =>
+                    {
+                        ColumnType::Float
+                    }
+                    Some(cur) => cur,
+                });
+            };
+            for (_, result) in whens {
+                add(scalar_arg_type(result, columns, funcs));
+            }
+            if let Some(expr) = else_expr {
+                add(scalar_arg_type(expr, columns, funcs));
+            }
+            combined
+        }
+        BoundScalarArg::Compare { .. }
+        | BoundScalarArg::LogicalAnd(..)
+        | BoundScalarArg::LogicalOr(..)
+        | BoundScalarArg::LogicalNot(..)
+        | BoundScalarArg::IsNull { .. }
+        | BoundScalarArg::IsBool { .. }
+        | BoundScalarArg::Like { .. }
+        | BoundScalarArg::InList { .. }
+        | BoundScalarArg::Between { .. } => Some(ColumnType::Bool),
+    }
+}
+
+fn scalar_arg_resolvable(arg: &ScalarArg, columns: &[JoinedColumn]) -> bool {
+    match arg {
+        ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
+        ScalarArg::Literal(_) => true,
+        ScalarArg::Param(_) => false,
+        ScalarArg::Scalar { args, .. } => args.iter().all(|a| scalar_arg_resolvable(a, columns)),
+        ScalarArg::Binary { left, right, .. } => {
+            scalar_arg_resolvable(left, columns) && scalar_arg_resolvable(right, columns)
+        }
+        ScalarArg::Neg(expr) | ScalarArg::Cast { expr, .. } => {
+            scalar_arg_resolvable(expr, columns)
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_none_or(|expr| scalar_arg_resolvable(expr, columns))
+                && whens.iter().all(|(cond, result)| {
+                    scalar_arg_resolvable(cond, columns)
+                        && scalar_arg_resolvable(result, columns)
+                })
+                && else_expr
+                    .as_ref()
+                    .is_none_or(|expr| scalar_arg_resolvable(expr, columns))
+        }
+        ScalarArg::Compare { left, right, .. } => {
+            scalar_arg_resolvable(left, columns) && scalar_arg_resolvable(right, columns)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            scalar_arg_resolvable(left, columns) && scalar_arg_resolvable(right, columns)
+        }
+        ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => scalar_arg_resolvable(expr, columns),
+        ScalarArg::Like { expr, pattern, .. } => {
+            scalar_arg_resolvable(expr, columns) && scalar_arg_resolvable(pattern, columns)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            scalar_arg_resolvable(expr, columns)
+                && values.iter().all(|value| scalar_arg_resolvable(value, columns))
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            scalar_arg_resolvable(expr, columns)
+                && scalar_arg_resolvable(low, columns)
+                && scalar_arg_resolvable(high, columns)
+        }
     }
 }
 
 fn scalar_args_resolvable(args: &[ScalarArg], columns: &[JoinedColumn]) -> bool {
-    args.iter().all(|arg| match arg {
-        ScalarArg::Column(name) => resolve_joined_column(columns, name).is_ok(),
-        ScalarArg::Literal(_) => true,
-        ScalarArg::Param(_) => false,
-        ScalarArg::Scalar { args, .. } => scalar_args_resolvable(args, columns),
-    })
+    args.iter().all(|arg| scalar_arg_resolvable(arg, columns))
+}
+
+fn bind_scalar_arg_with(
+    arg: &ScalarArg,
+    bind_column: &mut dyn FnMut(&str) -> Result<BoundScalarArg, SchemaError>,
+    bind_param: &mut dyn FnMut(usize) -> Result<BoundScalarArg, SchemaError>,
+) -> Result<BoundScalarArg, SchemaError> {
+    match arg {
+        ScalarArg::Column(name) => bind_column(name),
+        ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
+        ScalarArg::Param(n) => bind_param(*n),
+        ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|arg| bind_scalar_arg_with(arg, &mut *bind_column, &mut *bind_param))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        ScalarArg::Binary { op, left, right } => Ok(BoundScalarArg::Binary {
+            op: *op,
+            left: Box::new(bind_scalar_arg_with(
+                left,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            right: Box::new(bind_scalar_arg_with(
+                right,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+        }),
+        ScalarArg::Neg(expr) => Ok(BoundScalarArg::Neg(Box::new(bind_scalar_arg_with(
+            expr,
+            &mut *bind_column,
+            &mut *bind_param,
+        )?))),
+        ScalarArg::Cast { expr, target } => Ok(BoundScalarArg::Cast {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            target: *target,
+        }),
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            let operand = match operand {
+                Some(expr) => Some(Box::new(bind_scalar_arg_with(
+                    expr,
+                    &mut *bind_column,
+                    &mut *bind_param,
+                )?)),
+                None => None,
+            };
+            let mut bound_whens = Vec::with_capacity(whens.len());
+            for (cond, result) in whens {
+                bound_whens.push((
+                    bind_scalar_arg_with(cond, &mut *bind_column, &mut *bind_param)?,
+                    bind_scalar_arg_with(result, &mut *bind_column, &mut *bind_param)?,
+                ));
+            }
+            let else_expr = match else_expr {
+                Some(expr) => Some(Box::new(bind_scalar_arg_with(
+                    expr,
+                    &mut *bind_column,
+                    &mut *bind_param,
+                )?)),
+                None => None,
+            };
+            Ok(BoundScalarArg::Case {
+                operand,
+                whens: bound_whens,
+                else_expr,
+            })
+        }
+        ScalarArg::Compare { left, op, right } => Ok(BoundScalarArg::Compare {
+            left: Box::new(bind_scalar_arg_with(
+                left,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            op: *op,
+            right: Box::new(bind_scalar_arg_with(
+                right,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+        }),
+        ScalarArg::LogicalAnd(left, right) => Ok(BoundScalarArg::LogicalAnd(
+            Box::new(bind_scalar_arg_with(
+                left,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            Box::new(bind_scalar_arg_with(
+                right,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+        )),
+        ScalarArg::LogicalOr(left, right) => Ok(BoundScalarArg::LogicalOr(
+            Box::new(bind_scalar_arg_with(
+                left,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            Box::new(bind_scalar_arg_with(
+                right,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+        )),
+        ScalarArg::LogicalNot(expr) => Ok(BoundScalarArg::LogicalNot(Box::new(
+            bind_scalar_arg_with(expr, &mut *bind_column, &mut *bind_param)?,
+        ))),
+        ScalarArg::IsNull { expr, negated } => Ok(BoundScalarArg::IsNull {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            negated: *negated,
+        }),
+        ScalarArg::IsBool {
+            expr,
+            value,
+            negated,
+        } => Ok(BoundScalarArg::IsBool {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            value: *value,
+            negated: *negated,
+        }),
+        ScalarArg::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => Ok(BoundScalarArg::Like {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            pattern: Box::new(bind_scalar_arg_with(
+                pattern,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+        ScalarArg::InList {
+            expr,
+            values,
+            negated,
+        } => Ok(BoundScalarArg::InList {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            values: values
+                .iter()
+                .map(|value| bind_scalar_arg_with(value, &mut *bind_column, &mut *bind_param))
+                .collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        }),
+        ScalarArg::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(BoundScalarArg::Between {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            low: Box::new(bind_scalar_arg_with(
+                low,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            high: Box::new(bind_scalar_arg_with(
+                high,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            negated: *negated,
+        }),
+    }
 }
 
 fn bind_scalar_args_schema(
     args: &[ScalarArg],
     schema: &TableSchema,
 ) -> Result<Vec<BoundScalarArg>, SchemaError> {
+    let mut bind_column = |name: &str| {
+        let idx = schema
+            .column_index(name)
+            .ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))?;
+        Ok(BoundScalarArg::Column(idx))
+    };
+    let mut bind_param = |n: usize| {
+        Err(SchemaError::ParseError(format!(
+            "parameter placeholder ${n} is only allowed in function bodies"
+        )))
+    };
     args.iter()
-        .map(|arg| match arg {
-            ScalarArg::Column(name) => {
-                let idx = schema
-                    .column_index(name)
-                    .ok_or_else(|| SchemaError::ColumnNotFound(name.clone()))?;
-                Ok(BoundScalarArg::Column(idx))
-            }
-            ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
-            ScalarArg::Param(n) => Err(SchemaError::ParseError(format!(
-                "parameter placeholder ${n} is only allowed in function bodies"
-            ))),
-            ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
-                func: func.clone(),
-                args: bind_scalar_args_schema(args, schema)?,
-            }),
-        })
+        .map(|arg| bind_scalar_arg_with(arg, &mut bind_column, &mut bind_param))
         .collect()
 }
 
@@ -4126,20 +5239,16 @@ fn bind_scalar_args(
     args: &[ScalarArg],
     columns: &[JoinedColumn],
 ) -> Result<Vec<BoundScalarArg>, SchemaError> {
+    let mut bind_column = |name: &str| {
+        resolve_joined_column(columns, name).map(BoundScalarArg::Column)
+    };
+    let mut bind_param = |n: usize| {
+        Err(SchemaError::ParseError(format!(
+            "parameter placeholder ${n} is only allowed in function bodies"
+        )))
+    };
     args.iter()
-        .map(|arg| match arg {
-            ScalarArg::Column(name) => Ok(BoundScalarArg::Column(resolve_joined_column(
-                columns, name,
-            )?)),
-            ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
-            ScalarArg::Param(n) => Err(SchemaError::ParseError(format!(
-                "parameter placeholder ${n} is only allowed in function bodies"
-            ))),
-            ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
-                func: func.clone(),
-                args: bind_scalar_args(args, columns)?,
-            }),
-        })
+        .map(|arg| bind_scalar_arg_with(arg, &mut bind_column, &mut bind_param))
         .collect()
 }
 
@@ -4164,7 +5273,180 @@ fn validate_scalar_arg_node(
         BoundScalarArg::Scalar { func, args } => {
             validate_scalar_arg_types(func, args, columns, funcs)
         }
+        BoundScalarArg::Binary { left, right, .. } => {
+            validate_scalar_arg_node(left, columns, funcs)?;
+            validate_scalar_arg_node(right, columns, funcs)?;
+            ensure_numeric_type("arithmetic operand", scalar_arg_type(left, columns, funcs))?;
+            ensure_numeric_type("arithmetic operand", scalar_arg_type(right, columns, funcs))?;
+            Ok(())
+        }
+        BoundScalarArg::Neg(expr) => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            ensure_numeric_type("unary '-' operand", scalar_arg_type(expr, columns, funcs))
+        }
+        BoundScalarArg::Cast { expr, .. } => validate_scalar_arg_node(expr, columns, funcs),
+        BoundScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(expr) = operand {
+                validate_scalar_arg_node(expr, columns, funcs)?;
+            }
+            if whens.is_empty() {
+                return Err(SchemaError::ParseError(
+                    "CASE expression requires at least one WHEN".to_string(),
+                ));
+            }
+            let mut result_type: Option<ColumnType> = None;
+            let mut merge_result_type = |ty: Option<ColumnType>| -> Result<(), SchemaError> {
+                let Some(ty) = ty else { return Ok(()) };
+                match result_type {
+                    None => result_type = Some(ty),
+                    Some(cur) if cur == ty => {}
+                    Some(cur)
+                        if matches!(cur, ColumnType::Int | ColumnType::Float)
+                            && matches!(ty, ColumnType::Int | ColumnType::Float) =>
+                    {
+                        result_type = Some(ColumnType::Float);
+                    }
+                    Some(cur) => {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: cur,
+                            got: format!("{ty:?}"),
+                        })
+                    }
+                }
+                Ok(())
+            };
+            for (cond, result) in whens {
+                validate_scalar_arg_node(cond, columns, funcs)?;
+                validate_scalar_arg_node(result, columns, funcs)?;
+                let cond_ty = scalar_arg_type(cond, columns, funcs);
+                if let Some(op_expr) = operand {
+                    let op_ty = scalar_arg_type(op_expr, columns, funcs);
+                    ensure_comparable_types(op_ty, cond_ty)?;
+                } else {
+                    ensure_bool_type("CASE WHEN condition", cond_ty)?;
+                }
+                merge_result_type(scalar_arg_type(result, columns, funcs))?;
+            }
+            if let Some(expr) = else_expr {
+                validate_scalar_arg_node(expr, columns, funcs)?;
+                merge_result_type(scalar_arg_type(expr, columns, funcs))?;
+            }
+            Ok(())
+        }
+        BoundScalarArg::Compare { left, right, .. } => {
+            validate_scalar_arg_node(left, columns, funcs)?;
+            validate_scalar_arg_node(right, columns, funcs)?;
+            ensure_comparable_types(
+                scalar_arg_type(left, columns, funcs),
+                scalar_arg_type(right, columns, funcs),
+            )
+        }
+        BoundScalarArg::LogicalAnd(left, right) | BoundScalarArg::LogicalOr(left, right) => {
+            validate_scalar_arg_node(left, columns, funcs)?;
+            validate_scalar_arg_node(right, columns, funcs)?;
+            ensure_bool_type("logical operand", scalar_arg_type(left, columns, funcs))?;
+            ensure_bool_type("logical operand", scalar_arg_type(right, columns, funcs))
+        }
+        BoundScalarArg::LogicalNot(expr) => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            ensure_bool_type("NOT operand", scalar_arg_type(expr, columns, funcs))
+        }
+        BoundScalarArg::IsNull { expr, .. } => validate_scalar_arg_node(expr, columns, funcs),
+        BoundScalarArg::IsBool { expr, .. } => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            ensure_bool_type("IS TRUE/FALSE operand", scalar_arg_type(expr, columns, funcs))
+        }
+        BoundScalarArg::Like { expr, pattern, .. } => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            validate_scalar_arg_node(pattern, columns, funcs)?;
+            ensure_text_type("LIKE operand", scalar_arg_type(expr, columns, funcs))?;
+            ensure_text_type("LIKE pattern", scalar_arg_type(pattern, columns, funcs))
+        }
+        BoundScalarArg::InList { expr, values, .. } => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            if values.is_empty() {
+                return Err(SchemaError::ParseError(
+                    "IN list must not be empty".to_string(),
+                ));
+            }
+            let expr_ty = scalar_arg_type(expr, columns, funcs);
+            for value in values {
+                validate_scalar_arg_node(value, columns, funcs)?;
+                ensure_comparable_types(expr_ty, scalar_arg_type(value, columns, funcs))?;
+            }
+            Ok(())
+        }
+        BoundScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            validate_scalar_arg_node(expr, columns, funcs)?;
+            validate_scalar_arg_node(low, columns, funcs)?;
+            validate_scalar_arg_node(high, columns, funcs)?;
+            let expr_ty = scalar_arg_type(expr, columns, funcs);
+            ensure_comparable_types(expr_ty, scalar_arg_type(low, columns, funcs))?;
+            ensure_comparable_types(expr_ty, scalar_arg_type(high, columns, funcs))
+        }
     }
+}
+
+fn ensure_numeric_type(label: &str, ty: Option<ColumnType>) -> Result<(), SchemaError> {
+    if let Some(ty) = ty {
+        if !matches!(ty, ColumnType::Int | ColumnType::Float) {
+            return Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Float,
+                got: format!("{label}: {ty:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ensure_bool_type(label: &str, ty: Option<ColumnType>) -> Result<(), SchemaError> {
+    if let Some(ty) = ty {
+        if ty != ColumnType::Bool {
+            return Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Bool,
+                got: format!("{label}: {ty:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ensure_text_type(label: &str, ty: Option<ColumnType>) -> Result<(), SchemaError> {
+    if let Some(ty) = ty {
+        if ty != ColumnType::Text {
+            return Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Text,
+                got: format!("{label}: {ty:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ensure_comparable_types(
+    left: Option<ColumnType>,
+    right: Option<ColumnType>,
+) -> Result<(), SchemaError> {
+    if let (Some(left), Some(right)) = (left, right) {
+        let compatible = left == right
+            || matches!(
+                (left, right),
+                (ColumnType::Int, ColumnType::Float) | (ColumnType::Float, ColumnType::Int)
+            );
+        if !compatible {
+            return Err(SchemaError::TypeMismatch {
+                expected: left,
+                got: format!("{right:?}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_user_call(
@@ -4330,6 +5612,25 @@ fn scalar_output_type(
     }
 }
 
+fn bound_scalar_output_type(
+    arg: &BoundScalarArg,
+    columns: &[JoinedColumn],
+    funcs: &BTreeMap<String, FunctionDef>,
+) -> Result<ColumnType, SchemaError> {
+    validate_scalar_arg_node(arg, columns, funcs)?;
+    let ty = scalar_arg_type(arg, columns, funcs);
+    match arg {
+        BoundScalarArg::Binary { .. } | BoundScalarArg::Neg(_) => {
+            Ok(ty.unwrap_or(ColumnType::Int))
+        }
+        BoundScalarArg::Case { .. } => Ok(ty.unwrap_or(ColumnType::Text)),
+        other => Ok(ty.unwrap_or(match other {
+            BoundScalarArg::Literal(Value::Null) => ColumnType::Text,
+            _ => ColumnType::Text,
+        })),
+    }
+}
+
 const MAX_UDF_DEPTH: usize = 32;
 
 fn parse_body_expression(body: &str) -> Result<ScalarArg, SchemaError> {
@@ -4377,14 +5678,61 @@ fn validate_body_params(arg: &ScalarArg, def: &FunctionDef) -> Result<(), Schema
             }
             Ok(())
         }
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            validate_body_params(left, def)?;
+            validate_body_params(right, def)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            validate_body_params(left, def)?;
+            validate_body_params(right, def)
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => validate_body_params(expr, def),
+        ScalarArg::Like { expr, pattern, .. } => {
+            validate_body_params(expr, def)?;
+            validate_body_params(pattern, def)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            validate_body_params(expr, def)?;
+            for v in values {
+                validate_body_params(v, def)?;
+            }
+            Ok(())
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            validate_body_params(expr, def)?;
+            validate_body_params(low, def)?;
+            validate_body_params(high, def)
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(expr) = operand {
+                validate_body_params(expr, def)?;
+            }
+            for (cond, result) in whens {
+                validate_body_params(cond, def)?;
+                validate_body_params(result, def)?;
+            }
+            if let Some(expr) = else_expr {
+                validate_body_params(expr, def)?;
+            }
+            Ok(())
+        }
     }
 }
 
 /// UDF body grammar: a single deterministic scalar expression built from
 /// positional placeholders `$1..$n` (or named parameters), literals, nested
-/// built-in scalar function calls (LOWER, UPPER, LENGTH, ABS, ROUND, COALESCE,
-/// CONCAT, SUBSTR, TRIM, LTRIM, RTRIM), and calls to other registered UDFs.
-/// Bodies cannot reference table columns.
+/// built-in scalar function calls, arithmetic/CASE/CAST expressions, and calls
+/// to other registered UDFs. Bodies cannot reference table columns.
 pub(crate) fn validate_function_def(def: &FunctionDef) -> Result<(), SchemaError> {
     let expr = parse_body_expression(&def.body)?;
     validate_body_params(&expr, def)?;
@@ -4396,38 +5744,29 @@ fn bind_body_expr(
     def: &FunctionDef,
     values: &[Value],
 ) -> Result<BoundScalarArg, SchemaError> {
-    match arg {
-        ScalarArg::Param(n) => {
-            if *n == 0 || *n > values.len() {
-                return Err(SchemaError::ParseError(format!(
-                    "placeholder ${n} is out of range for function '{}'",
+    let mut bind_column = |name: &str| {
+        let idx = def
+            .params
+            .iter()
+            .position(|(p, _)| p == name)
+            .ok_or_else(|| {
+                SchemaError::ParseError(format!(
+                    "unknown parameter '{name}' in function '{}'",
                     def.name
-                )));
-            }
-            Ok(BoundScalarArg::Literal(values[*n - 1].clone()))
+                ))
+            })?;
+        Ok(BoundScalarArg::Literal(values[idx].clone()))
+    };
+    let mut bind_param = |n: usize| {
+        if n == 0 || n > values.len() {
+            return Err(SchemaError::ParseError(format!(
+                "placeholder ${n} is out of range for function '{}'",
+                def.name
+            )));
         }
-        ScalarArg::Column(name) => {
-            let idx = def
-                .params
-                .iter()
-                .position(|(p, _)| p == name)
-                .ok_or_else(|| {
-                    SchemaError::ParseError(format!(
-                        "unknown parameter '{name}' in function '{}'",
-                        def.name
-                    ))
-                })?;
-            Ok(BoundScalarArg::Literal(values[idx].clone()))
-        }
-        ScalarArg::Literal(value) => Ok(BoundScalarArg::Literal(value.clone())),
-        ScalarArg::Scalar { func, args } => Ok(BoundScalarArg::Scalar {
-            func: func.clone(),
-            args: args
-                .iter()
-                .map(|a| bind_body_expr(a, def, values))
-                .collect::<Result<Vec<_>, _>>()?,
-        }),
-    }
+        Ok(BoundScalarArg::Literal(values[n - 1].clone()))
+    };
+    bind_scalar_arg_with(arg, &mut bind_column, &mut bind_param)
 }
 
 fn eval_scalar_expr(
@@ -4440,6 +5779,349 @@ fn eval_scalar_expr(
         BoundScalarArg::Column(idx) => Ok(row[*idx].clone()),
         BoundScalarArg::Literal(value) => Ok(value.clone()),
         BoundScalarArg::Scalar { func, args } => eval_scalar(func, args, row, funcs, depth),
+        BoundScalarArg::Binary { op, left, right } => {
+            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            eval_arith(*op, &left, &right)
+        }
+        BoundScalarArg::Neg(expr) => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            match value {
+                Value::Null => Ok(Value::Null),
+                Value::Int(v) => v
+                    .checked_neg()
+                    .map(Value::Int)
+                    .ok_or_else(|| SchemaError::ParseError("integer overflow in unary '-'".to_string())),
+                Value::Float(v) => Ok(Value::Float(-v)),
+                other => Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Float,
+                    got: format!("{other:?}"),
+                }),
+            }
+        }
+        BoundScalarArg::Cast { expr, target } => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            cast_value(&value, *target)
+        }
+        BoundScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            let operand_value = match operand {
+                Some(expr) => Some(eval_scalar_expr(expr, row, funcs, depth)?),
+                None => None,
+            };
+            for (cond, result) in whens {
+                let matched = if let Some(operand_value) = &operand_value {
+                    let cond_value = eval_scalar_expr(cond, row, funcs, depth)?;
+                    !operand_value.is_null()
+                        && !cond_value.is_null()
+                        && cmp_value(operand_value, &cond_value) == Ordering::Equal
+                } else {
+                    let cond_value = eval_scalar_expr(cond, row, funcs, depth)?;
+                    match cond_value {
+                        Value::Null => false,
+                        Value::Bool(true) => true,
+                        Value::Bool(false) => false,
+                        other => {
+                            return Err(SchemaError::TypeMismatch {
+                                expected: ColumnType::Bool,
+                                got: format!("{other:?}"),
+                            })
+                        }
+                    }
+                };
+                if matched {
+                    return eval_scalar_expr(result, row, funcs, depth);
+                }
+            }
+            match else_expr {
+                Some(expr) => eval_scalar_expr(expr, row, funcs, depth),
+                None => Ok(Value::Null),
+            }
+        }
+        BoundScalarArg::Compare { left, op, right } => {
+            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            if left.is_null() || right.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(op_matches(op, cmp_value(&left, &right))))
+            }
+        }
+        BoundScalarArg::LogicalAnd(left, right) => {
+            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let lt = value_to_tribool(&left)?;
+            if lt == TriBool::False {
+                return Ok(Value::Bool(false));
+            }
+            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let rt = value_to_tribool(&right)?;
+            Ok(tribool_to_value(lt.and(rt)))
+        }
+        BoundScalarArg::LogicalOr(left, right) => {
+            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let lt = value_to_tribool(&left)?;
+            if lt == TriBool::True {
+                return Ok(Value::Bool(true));
+            }
+            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let rt = value_to_tribool(&right)?;
+            Ok(tribool_to_value(lt.or(rt)))
+        }
+        BoundScalarArg::LogicalNot(expr) => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            Ok(tribool_to_value(value_to_tribool(&value)?.not()))
+        }
+        BoundScalarArg::IsNull { expr, negated } => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let is_null = value.is_null();
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        BoundScalarArg::IsBool {
+            expr,
+            value,
+            negated,
+        } => {
+            let actual = eval_scalar_expr(expr, row, funcs, depth)?;
+            let matched = match actual {
+                Value::Bool(b) => b == *value,
+                Value::Null => false,
+                other => {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Bool,
+                        got: format!("{other:?}"),
+                    })
+                }
+            };
+            Ok(Value::Bool(if *negated { !matched } else { matched }))
+        }
+        BoundScalarArg::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let pattern = eval_scalar_expr(pattern, row, funcs, depth)?;
+            if value.is_null() || pattern.is_null() {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(text), Value::Text(pattern)) = (value, pattern) else {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Text,
+                    got: "non-text LIKE operand".to_string(),
+                });
+            };
+            let matched = like_match(&text, &pattern, *case_insensitive);
+            Ok(Value::Bool(if *negated { !matched } else { matched }))
+        }
+        BoundScalarArg::InList {
+            expr,
+            values,
+            negated,
+        } => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut has_null = false;
+            let mut found = false;
+            for item in values {
+                let item = eval_scalar_expr(item, row, funcs, depth)?;
+                if item.is_null() {
+                    has_null = true;
+                } else if cmp_value(&value, &item) == Ordering::Equal {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                Ok(Value::Bool(!*negated))
+            } else if has_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(*negated))
+            }
+        }
+        BoundScalarArg::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let low = eval_scalar_expr(low, row, funcs, depth)?;
+            let high = eval_scalar_expr(high, row, funcs, depth)?;
+            if value.is_null() || low.is_null() || high.is_null() {
+                return Ok(Value::Null);
+            }
+            let in_range = cmp_value(&value, &low) != Ordering::Less
+                && cmp_value(&value, &high) != Ordering::Greater;
+            Ok(Value::Bool(if *negated { !in_range } else { in_range }))
+        }
+    }
+}
+
+fn value_to_tribool(value: &Value) -> Result<TriBool, SchemaError> {
+    match value {
+        Value::Null => Ok(TriBool::Unknown),
+        Value::Bool(b) => Ok(TriBool::from_bool(*b)),
+        other => Err(SchemaError::TypeMismatch {
+            expected: ColumnType::Bool,
+            got: format!("{other:?}"),
+        }),
+    }
+}
+
+fn tribool_to_value(value: TriBool) -> Value {
+    match value {
+        TriBool::True => Value::Bool(true),
+        TriBool::False => Value::Bool(false),
+        TriBool::Unknown => Value::Null,
+    }
+}
+
+fn eval_arith(op: ArithOp, left: &Value, right: &Value) -> Result<Value, SchemaError> {
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Int(a), Value::Int(b)) => match op {
+            ArithOp::Add => a
+                .checked_add(*b)
+                .map(Value::Int)
+                .ok_or_else(|| SchemaError::ParseError("integer overflow in addition".to_string())),
+            ArithOp::Sub => a
+                .checked_sub(*b)
+                .map(Value::Int)
+                .ok_or_else(|| SchemaError::ParseError("integer overflow in subtraction".to_string())),
+            ArithOp::Mul => a
+                .checked_mul(*b)
+                .map(Value::Int)
+                .ok_or_else(|| SchemaError::ParseError("integer overflow in multiplication".to_string())),
+            ArithOp::Div => {
+                if *b == 0 {
+                    return Err(SchemaError::ParseError("division by zero".to_string()));
+                }
+                a.checked_div(*b)
+                    .map(Value::Int)
+                    .ok_or_else(|| SchemaError::ParseError("integer overflow in division".to_string()))
+            }
+        },
+        (Value::Int(a), Value::Float(b)) => eval_float_arith(op, *a as f64, *b),
+        (Value::Float(a), Value::Int(b)) => eval_float_arith(op, *a, *b as f64),
+        (Value::Float(a), Value::Float(b)) => eval_float_arith(op, *a, *b),
+        _ => Err(SchemaError::TypeMismatch {
+            expected: ColumnType::Float,
+            got: format!("arithmetic operands {left:?} and {right:?}"),
+        }),
+    }
+}
+
+fn eval_float_arith(op: ArithOp, a: f64, b: f64) -> Result<Value, SchemaError> {
+    match op {
+        ArithOp::Add => Ok(Value::Float(a + b)),
+        ArithOp::Sub => Ok(Value::Float(a - b)),
+        ArithOp::Mul => Ok(Value::Float(a * b)),
+        ArithOp::Div => {
+            if b == 0.0 {
+                return Err(SchemaError::ParseError("division by zero".to_string()));
+            }
+            Ok(Value::Float(a / b))
+        }
+    }
+}
+
+fn cast_type_error(target: ColumnType, value: &Value) -> SchemaError {
+    SchemaError::TypeMismatch {
+        expected: target,
+        got: format!("{value:?}"),
+    }
+}
+
+fn cast_value(value: &Value, target: ColumnType) -> Result<Value, SchemaError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match target {
+        ColumnType::Int => match value {
+            Value::Int(v) => Ok(Value::Int(*v)),
+            Value::Float(v) => {
+                if !v.is_finite() || *v < i64::MIN as f64 || *v >= i64::MAX as f64 {
+                    return Err(SchemaError::ParseError(format!(
+                        "cannot cast {value:?} to INT: out of range or non-finite"
+                    )));
+                }
+                Ok(Value::Int(v.trunc() as i64))
+            }
+            Value::Bool(v) => Ok(Value::Int(i64::from(*v))),
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Float => match value {
+            Value::Int(v) => Ok(Value::Float(*v as f64)),
+            Value::Float(v) => Ok(Value::Float(*v)),
+            Value::Bool(v) => Ok(Value::Float(if *v { 1.0 } else { 0.0 })),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Bool => match value {
+            Value::Bool(v) => Ok(Value::Bool(*v)),
+            Value::Int(v) => Ok(Value::Bool(*v != 0)),
+            Value::Float(v) => Ok(Value::Bool(*v != 0.0)),
+            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Ok(Value::Bool(true)),
+                "false" | "f" | "0" => Ok(Value::Bool(false)),
+                _ => Err(cast_type_error(target, value)),
+            },
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Text => match value {
+            Value::Null => Ok(Value::Null),
+            Value::Text(s) => Ok(Value::Text(s.clone())),
+            Value::Int(v) => Ok(Value::Text(v.to_string())),
+            Value::Float(v) => {
+                let norm = if *v == 0.0 { 0.0 } else { *v };
+                Ok(Value::Text(norm.to_string()))
+            }
+            Value::Bool(v) => Ok(Value::Text(if *v { "true" } else { "false" }.to_string())),
+            Value::Date(days) => Ok(Value::Text(format_date(*days))),
+            Value::Timestamp(micros) => Ok(Value::Text(format_timestamp(*micros))),
+            Value::Blob(_) => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Date => match value {
+            Value::Date(days) => Ok(Value::Date(*days)),
+            Value::Timestamp(micros) => Ok(Value::Date(
+                micros.div_euclid(86_400_000_000) as i32,
+            )),
+            Value::Text(s) => parse_date(s)
+                .map(Value::Date)
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Timestamp => match value {
+            Value::Timestamp(micros) => Ok(Value::Timestamp(*micros)),
+            Value::Date(days) => Ok(Value::Timestamp((*days as i64) * 86_400_000_000)),
+            Value::Text(s) => parse_timestamp(s)
+                .map(Value::Timestamp)
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Blob => match value {
+            Value::Blob(bytes) => Ok(Value::Blob(bytes.clone())),
+            Value::Text(s) => Ok(Value::Blob(s.as_bytes().to_vec())),
+            _ => Err(cast_type_error(target, value)),
+        },
     }
 }
 
@@ -4738,6 +6420,54 @@ fn validate_generated_expr_refs(
             }
             Ok(())
         }
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            validate_generated_expr_refs(left, schema, self_idx)?;
+            validate_generated_expr_refs(right, schema, self_idx)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            validate_generated_expr_refs(left, schema, self_idx)?;
+            validate_generated_expr_refs(right, schema, self_idx)
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => validate_generated_expr_refs(expr, schema, self_idx),
+        ScalarArg::Like { expr, pattern, .. } => {
+            validate_generated_expr_refs(expr, schema, self_idx)?;
+            validate_generated_expr_refs(pattern, schema, self_idx)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            validate_generated_expr_refs(expr, schema, self_idx)?;
+            for value in values {
+                validate_generated_expr_refs(value, schema, self_idx)?;
+            }
+            Ok(())
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            validate_generated_expr_refs(expr, schema, self_idx)?;
+            validate_generated_expr_refs(low, schema, self_idx)?;
+            validate_generated_expr_refs(high, schema, self_idx)
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(expr) = operand {
+                validate_generated_expr_refs(expr, schema, self_idx)?;
+            }
+            for (cond, result) in whens {
+                validate_generated_expr_refs(cond, schema, self_idx)?;
+                validate_generated_expr_refs(result, schema, self_idx)?;
+            }
+            if let Some(expr) = else_expr {
+                validate_generated_expr_refs(expr, schema, self_idx)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4750,6 +6480,41 @@ pub(crate) fn generated_columns_reference(
             ScalarArg::Column(col) => col == name,
             ScalarArg::Param(_) | ScalarArg::Literal(_) => false,
             ScalarArg::Scalar { args, .. } => args.iter().any(|a| expr_references(a, name)),
+            ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+                expr_references(left, name) || expr_references(right, name)
+            }
+            ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+                expr_references(left, name) || expr_references(right, name)
+            }
+            ScalarArg::Neg(expr)
+            | ScalarArg::Cast { expr, .. }
+            | ScalarArg::LogicalNot(expr)
+            | ScalarArg::IsNull { expr, .. }
+            | ScalarArg::IsBool { expr, .. } => expr_references(expr, name),
+            ScalarArg::Like { expr, pattern, .. } => {
+                expr_references(expr, name) || expr_references(pattern, name)
+            }
+            ScalarArg::InList { expr, values, .. } => {
+                expr_references(expr, name) || values.iter().any(|v| expr_references(v, name))
+            }
+            ScalarArg::Between {
+                expr, low, high, ..
+            } => {
+                expr_references(expr, name)
+                    || expr_references(low, name)
+                    || expr_references(high, name)
+            }
+            ScalarArg::Case {
+                operand,
+                whens,
+                else_expr,
+            } => {
+                operand.as_ref().is_some_and(|e| expr_references(e, name))
+                    || whens.iter().any(|(c, r)| {
+                        expr_references(c, name) || expr_references(r, name)
+                    })
+                    || else_expr.as_ref().is_some_and(|e| expr_references(e, name))
+            }
         }
     }
     for col in &schema.columns {
@@ -4786,6 +6551,85 @@ pub(crate) fn compute_generated_columns<E: Environment>(
         row[idx] = value.coerce_for_column(col.col_type)?;
     }
     Ok(())
+}
+
+pub(crate) fn materialized_view_table_schema(def: &MaterializedViewDef) -> TableSchema {
+    TableSchema {
+        id: 0,
+        name: def.name.clone(),
+        columns: def
+            .columns
+            .iter()
+            .map(|(name, col_type)| ColumnDef {
+                name: name.clone(),
+                col_type: *col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+            })
+            .collect(),
+        pk_idx: 0,
+        indexes: Vec::new(),
+        next_index_id: 1,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        valid_time: None,
+    }
+}
+
+pub(crate) fn sql_references_table(sql: &str, table: &str) -> Result<bool, SchemaError> {
+    let stmt = parse_single_query(sql)?;
+    let mut tables = BTreeSet::new();
+    collect_stmt_tables(&stmt, &mut tables);
+    Ok(tables.contains(table))
+}
+
+fn collect_predicate_tables(pred: &Predicate, tables: &mut BTreeSet<String>) {
+    match pred {
+        Predicate::And(subs) | Predicate::Or(subs) => {
+            for sub in subs {
+                collect_predicate_tables(sub, tables);
+            }
+        }
+        Predicate::Not(sub) => collect_predicate_tables(sub, tables),
+        Predicate::ExprBool { .. } => {}
+        Predicate::InSubquery { stmt, .. }
+        | Predicate::CmpSubquery { stmt, .. }
+        | Predicate::Exists { stmt, .. } => collect_stmt_tables(stmt, tables),
+        _ => {}
+    }
+}
+
+fn collect_stmt_tables(stmt: &Stmt, tables: &mut BTreeSet<String>) {
+    match stmt {
+        Stmt::Select {
+            table,
+            joins,
+            predicates,
+            ..
+        } => {
+            tables.insert(table.clone());
+            for join in joins {
+                tables.insert(join.table.clone());
+            }
+            for pred in predicates {
+                collect_predicate_tables(pred, tables);
+            }
+        }
+        Stmt::SetOp { left, right, .. } => {
+            collect_stmt_tables(left, tables);
+            collect_stmt_tables(right, tables);
+        }
+        Stmt::With { ctes, body } => {
+            for (_, query) in ctes {
+                collect_stmt_tables(query, tables);
+            }
+            collect_stmt_tables(body, tables);
+        }
+        _ => {}
+    }
 }
 
 fn parse_single_query(sql: &str) -> Result<Stmt, SchemaError> {
@@ -5140,7 +6984,104 @@ fn filter_valid_time_rows(
     }
 }
 
+thread_local! {
+    static SOURCE_VIEW_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn with_source_depth<T>(
+    name: &str,
+    f: impl FnOnce() -> Result<T, SchemaError>,
+) -> Result<T, SchemaError> {
+    const MAX_VIEW_DEPTH: usize = 32;
+    let depth = SOURCE_VIEW_DEPTH.with(|cell| {
+        let next = cell.get() + 1;
+        cell.set(next);
+        next
+    });
+    if depth > MAX_VIEW_DEPTH {
+        SOURCE_VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        return Err(SchemaError::ParseError(format!(
+            "view/materialized view nesting exceeded {MAX_VIEW_DEPTH} levels (possible cycle) at \"{name}\""
+        )));
+    }
+    let result = f();
+    SOURCE_VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    result
+}
+
 impl<E: Environment> TableEngine<E> {
+    fn create_materialized_view_sql(
+        &mut self,
+        name: &str,
+        query_sql: &str,
+        if_not_exists: bool,
+        filters: &[RowFilter],
+    ) -> Result<(), SchemaError> {
+        if self.get_materialized_view(name)?.is_some() {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::MaterializedViewAlreadyExists(name.to_string()));
+        }
+        if self.get_view_sql(name)?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create materialized view \"{name}\": a view with that name exists"
+            )));
+        }
+        match self.get_table(name) {
+            Ok(_) => {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot create materialized view \"{name}\": a table with that name exists"
+                )))
+            }
+            Err(SchemaError::TableNotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        let stmt = parse_single_query(query_sql)?;
+        let (columns, rows) = self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+        let def = MaterializedViewDef {
+            name: name.to_string(),
+            query_sql: query_sql.to_string(),
+            columns,
+        };
+        self.create_materialized_view(&def, &rows)
+    }
+
+    fn refresh_materialized_view_sql(
+        &mut self,
+        name: &str,
+        filters: &[RowFilter],
+    ) -> Result<(), SchemaError> {
+        let def = match self.get_materialized_view(name)? {
+            Some(def) => def,
+            None => {
+                match self.get_table(name) {
+                    Ok(_) => {
+                        return Err(SchemaError::ParseError(format!(
+                            "cannot refresh materialized view \"{name}\": a table with that name exists"
+                        )))
+                    }
+                    Err(SchemaError::TableNotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
+                if self.get_view_sql(name)?.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "cannot refresh materialized view \"{name}\": \"{name}\" is a view, not a materialized view"
+                    )));
+                }
+                return Err(SchemaError::MaterializedViewNotFound(name.to_string()));
+            }
+        };
+        let stmt = parse_single_query(&def.query_sql)?;
+        let (columns, rows) = self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+        if columns != def.columns {
+            return Err(SchemaError::ParseError(format!(
+                "materialized view \"{name}\" query output schema changed; drop and recreate the materialized view"
+            )));
+        }
+        self.refresh_materialized_view(&def, &rows)
+    }
+
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
         self.execute_sql_with_row_filters(sql, &[])
@@ -5245,7 +7186,13 @@ impl<E: Environment> TableEngine<E> {
         if let Some(cte) = ctes.get(name) {
             return cte.rows.len() as u64;
         }
-        if self.get_view_sql(name).ok().flatten().is_some() {
+        if self.get_view_sql(name).ok().flatten().is_some()
+            || self
+                .get_materialized_view(name)
+                .ok()
+                .flatten()
+                .is_some()
+        {
             return loaded_rows as u64;
         }
         self.table_row_count(name).unwrap_or(loaded_rows as u64)
@@ -5356,6 +7303,7 @@ impl<E: Environment> TableEngine<E> {
                 | BoundPredKind::InList { .. }
                 | BoundPredKind::Between { .. }
                 | BoundPredKind::ScalarCmp { .. }
+                | BoundPredKind::ExprBool(_)
                 | BoundPredKind::Or(_)
                 | BoundPredKind::Not(_) => {}
             }
@@ -5584,7 +7532,10 @@ impl<E: Environment> TableEngine<E> {
         name: &str,
         ctes: &BTreeMap<String, CteTable>,
     ) -> Result<Option<TableSchema>, SchemaError> {
-        if ctes.contains_key(name) || self.get_view_sql(name)?.is_some() {
+        if ctes.contains_key(name)
+            || self.get_view_sql(name)?.is_some()
+            || self.get_materialized_view(name)?.is_some()
+        {
             return Ok(None);
         }
         Ok(Some(self.get_table(name)?))
@@ -5598,8 +7549,11 @@ impl<E: Environment> TableEngine<E> {
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
     ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
+        let is_materialized_view = self.get_materialized_view(name)?.is_some();
         if (as_of.is_some() || valid_time.is_some())
-            && (ctes.contains_key(name) || self.get_view_sql(name)?.is_some())
+            && (ctes.contains_key(name)
+                || is_materialized_view
+                || self.get_view_sql(name)?.is_some())
         {
             return Err(SchemaError::ParseError(format!(
                 "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
@@ -5631,23 +7585,23 @@ impl<E: Environment> TableEngine<E> {
                 valid_time: None,
             };
             Ok((schema, cte.rows.clone()))
+        } else if is_materialized_view {
+            with_source_depth(name, || {
+                let def = self
+                    .get_materialized_view(name)?
+                    .ok_or_else(|| SchemaError::MaterializedViewNotFound(name.to_string()))?;
+                let schema = materialized_view_table_schema(&def);
+                let rows = self.load_materialized_view_rows(&def)?;
+                let mut filtered = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if row_satisfies_filters(name, &schema, &row, filters)? {
+                        filtered.push(row);
+                    }
+                }
+                Ok((schema, filtered))
+            })
         } else if let Some(query_sql) = self.get_view_sql(name)? {
-            thread_local! {
-                static VIEW_DEPTH: Cell<usize> = const { Cell::new(0) };
-            }
-            const MAX_VIEW_DEPTH: usize = 32;
-            let depth = VIEW_DEPTH.with(|cell| {
-                let next = cell.get() + 1;
-                cell.set(next);
-                next
-            });
-            if depth > MAX_VIEW_DEPTH {
-                VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-                return Err(SchemaError::ParseError(format!(
-                    "view nesting exceeded {MAX_VIEW_DEPTH} levels (possible cycle) at \"{name}\""
-                )));
-            }
-            let result = (|| {
+            with_source_depth(name, || {
                 let stmt = parse_single_query(&query_sql)?;
                 let (columns, rows) =
                     self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
@@ -5674,9 +7628,7 @@ impl<E: Environment> TableEngine<E> {
                     valid_time: None,
                 };
                 Ok((schema, rows))
-            })();
-            VIEW_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-            result
+            })
         } else {
             let schema = self.get_table(name)?;
             let rows = match as_of {
@@ -5828,6 +7780,20 @@ impl<E: Environment> TableEngine<E> {
                     return Ok(TriBool::Unknown);
                 }
                 Ok(TriBool::from_bool(op_matches(op, cmp_value(&value, val))))
+            }
+            Predicate::ExprBool { expr } => {
+                let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                    .pop()
+                    .ok_or_else(|| {
+                        SchemaError::ParseError("empty expression predicate".to_string())
+                    })?;
+                ensure_bool_type(
+                    "WHERE expression",
+                    scalar_arg_type(&bound, columns, funcs),
+                )?;
+                validate_scalar_arg_node(&bound, columns, funcs)?;
+                let value = eval_scalar_expr(&bound, row, funcs, 0)?;
+                value_to_tribool(&value)
             }
             Predicate::InList {
                 col,
@@ -6035,6 +8001,7 @@ impl<E: Environment> TableEngine<E> {
                     enum SetOrderTarget {
                         Column(usize),
                         Scalar(ScalarFunc, Vec<BoundScalarArg>),
+                        Expr(BoundScalarArg),
                     }
                     let joined: Vec<JoinedColumn> = left_cols
                         .iter()
@@ -6072,6 +8039,15 @@ impl<E: Environment> TableEngine<E> {
                                 let bound = bind_scalar_checked(func, args, &joined, &funcs)?;
                                 SetOrderTarget::Scalar(func.clone(), bound)
                             }
+                            KeyExpr::Expr(expr) => {
+                                let bound = bind_scalar_args(std::slice::from_ref(expr), &joined)?
+                                    .pop()
+                                    .ok_or_else(|| {
+                                        SchemaError::ParseError("empty ORDER BY expression".to_string())
+                                    })?;
+                                bound_scalar_output_type(&bound, &joined, &funcs)?;
+                                SetOrderTarget::Expr(bound)
+                            }
                         };
                         order_spec.push((target, *asc));
                     }
@@ -6084,6 +8060,9 @@ impl<E: Environment> TableEngine<E> {
                                     SetOrderTarget::Column(idx) => row[*idx].clone(),
                                     SetOrderTarget::Scalar(func, args) => {
                                         eval_scalar(func, args, &row, &funcs, 0)?
+                                    }
+                                    SetOrderTarget::Expr(expr) => {
+                                        eval_scalar_expr(expr, &row, &funcs, 0)?
                                     }
                                 };
                                 keys.push(value);
@@ -6774,6 +8753,7 @@ impl<E: Environment> TableEngine<E> {
             enum SortSource {
                 Column(usize),
                 Scalar(ScalarFunc, Vec<BoundScalarArg>),
+                Expr(BoundScalarArg),
             }
             let mut order_spec = Vec::with_capacity(order_by.len());
             for (key, asc) in order_by {
@@ -6807,6 +8787,15 @@ impl<E: Environment> TableEngine<E> {
                         let bound = bind_scalar_checked(func, args, &columns, &funcs)?;
                         SortSource::Scalar(func.clone(), bound)
                     }
+                    KeyExpr::Expr(expr) => {
+                        let bound = bind_scalar_args(std::slice::from_ref(expr), &columns)?
+                            .pop()
+                            .ok_or_else(|| {
+                                SchemaError::ParseError("empty ORDER BY expression".to_string())
+                            })?;
+                        bound_scalar_output_type(&bound, &columns, &funcs)?;
+                        SortSource::Expr(bound)
+                    }
                 };
                 order_spec.push((source, *asc));
             }
@@ -6819,6 +8808,9 @@ impl<E: Environment> TableEngine<E> {
                             SortSource::Column(idx) => row[*idx].clone(),
                             SortSource::Scalar(func, args) => {
                                 eval_scalar(func, args, &row, &funcs, 0)?
+                            }
+                            SortSource::Expr(expr) => {
+                                eval_scalar_expr(expr, &row, &funcs, 0)?
                             }
                         };
                         keys.push(value);
@@ -6841,7 +8833,7 @@ impl<E: Environment> TableEngine<E> {
         if let Projection::Items(items) = projection {
             let window_values = self.evaluate_windows(&columns, &matched, &items)?;
             let mut out_columns = Vec::with_capacity(items.len());
-            let mut bound_scalars: Vec<Option<Vec<BoundScalarArg>>> =
+            let mut bound_scalars: Vec<Option<BoundScalarArg>> =
                 Vec::with_capacity(items.len());
             for item in &items {
                 match item {
@@ -6859,6 +8851,26 @@ impl<E: Environment> TableEngine<E> {
                         let col_type = scalar_output_type(func, &bound, &columns, &funcs)?;
                         out_columns.push((
                             alias.clone().unwrap_or_else(|| func.name().to_string()),
+                            col_type,
+                        ));
+                        bound_scalars.push(Some(BoundScalarArg::Scalar {
+                            func: func.clone(),
+                            args: bound,
+                        }));
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        let bound = bind_scalar_args(std::slice::from_ref(expr), &columns)?
+                            .pop()
+                            .ok_or_else(|| {
+                                SchemaError::ParseError(
+                                    "empty projection expression".to_string(),
+                                )
+                            })?;
+                        let col_type = bound_scalar_output_type(&bound, &columns, &funcs)?;
+                        out_columns.push((
+                            alias
+                                .clone()
+                                .unwrap_or_else(|| scalar_expr_default_name(expr)),
                             col_type,
                         ));
                         bound_scalars.push(Some(bound));
@@ -6894,11 +8906,11 @@ impl<E: Environment> TableEngine<E> {
                             matched.iter().map(|row| row[idx].clone()).collect(),
                         );
                     }
-                    SelectItem::Scalar { func, .. } => {
+                    SelectItem::Scalar { .. } | SelectItem::Expr { .. } => {
                         let bound = bound_scalars[item_idx].as_ref().unwrap();
                         let mut vals = Vec::with_capacity(matched.len());
                         for row in &matched {
-                            vals.push(eval_scalar(func, bound, row, &funcs, 0)?);
+                            vals.push(eval_scalar_expr(bound, row, &funcs, 0)?);
                         }
                         item_values.push(vals);
                     }
@@ -6914,6 +8926,7 @@ impl<E: Environment> TableEngine<E> {
                     Source(usize),
                     Item(usize),
                     Scalar(ScalarFunc, Vec<BoundScalarArg>),
+                    Expr(BoundScalarArg),
                 }
                 let mut order_spec = Vec::with_capacity(order_by.len());
                 for (key, asc) in order_by {
@@ -6942,6 +8955,17 @@ impl<E: Environment> TableEngine<E> {
                             let bound = bind_scalar_checked(func, args, &columns, &funcs)?;
                             SortTarget::Scalar(func.clone(), bound)
                         }
+                        KeyExpr::Expr(expr) => {
+                            let bound = bind_scalar_args(std::slice::from_ref(expr), &columns)?
+                                .pop()
+                                .ok_or_else(|| {
+                                    SchemaError::ParseError(
+                                        "empty ORDER BY expression".to_string(),
+                                    )
+                                })?;
+                            bound_scalar_output_type(&bound, &columns, &funcs)?;
+                            SortTarget::Expr(bound)
+                        }
                     };
                     order_spec.push((target, *asc));
                 }
@@ -6956,6 +8980,10 @@ impl<E: Environment> TableEngine<E> {
                         SortTarget::Scalar(func, args) => matched
                             .iter()
                             .map(|row| eval_scalar(func, args, row, &funcs, 0))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        SortTarget::Expr(expr) => matched
+                            .iter()
+                            .map(|row| eval_scalar_expr(expr, row, &funcs, 0))
                             .collect::<Result<Vec<_>, _>>()?,
                     };
                     order_values.push(values);
@@ -7073,6 +9101,11 @@ impl<E: Environment> TableEngine<E> {
                         SelectItem::Scalar { func, alias, .. } => {
                             Some(alias.clone().unwrap_or_else(|| func.name()))
                         }
+                        SelectItem::Expr { expr, alias } => Some(
+                            alias
+                                .clone()
+                                .unwrap_or_else(|| scalar_expr_default_name(expr)),
+                        ),
                         SelectItem::Window { .. } => None,
                     };
                     name.as_deref() == Some(col)
@@ -7099,6 +9132,17 @@ impl<E: Environment> TableEngine<E> {
                     SelectItem::Scalar { func, args, .. } => {
                         let bound = bind_scalar_args(args, columns)?;
                         eval_scalar(func, &bound, rep, funcs, 0)
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                            .pop()
+                            .ok_or_else(|| {
+                                SchemaError::ParseError(
+                                    "empty HAVING expression".to_string(),
+                                )
+                            })?;
+                        bound_scalar_output_type(&bound, columns, funcs)?;
+                        eval_scalar_expr(&bound, rep, funcs, 0)
                     }
                     SelectItem::Window { .. } => Err(SchemaError::ParseError(
                         "window functions cannot be used in HAVING".to_string(),
@@ -7274,6 +9318,20 @@ impl<E: Environment> TableEngine<E> {
                                     args: bound,
                                 }
                             }
+                            SelectItem::Expr { expr, .. } => {
+                                let bound = bind_scalar_args(
+                                    std::slice::from_ref(expr),
+                                    columns,
+                                )?
+                                .pop()
+                                .ok_or_else(|| {
+                                    SchemaError::ParseError(
+                                        "empty GROUP BY expression".to_string(),
+                                    )
+                                })?;
+                                bound_scalar_output_type(&bound, columns, funcs)?;
+                                BoundGroupKey::Expr(bound)
+                            }
                             _ => {
                                 return Err(SchemaError::ParseError(format!(
                                     "GROUP BY position {ordinal} must refer to a selected column"
@@ -7308,6 +9366,24 @@ impl<E: Environment> TableEngine<E> {
                                     });
                                     break;
                                 }
+                                SelectItem::Expr {
+                                    expr,
+                                    alias: Some(alias),
+                                } if alias == col => {
+                                    let bound = bind_scalar_args(
+                                        std::slice::from_ref(expr),
+                                        columns,
+                                    )?
+                                    .pop()
+                                    .ok_or_else(|| {
+                                        SchemaError::ParseError(
+                                            "empty GROUP BY expression".to_string(),
+                                        )
+                                    })?;
+                                    bound_scalar_output_type(&bound, columns, funcs)?;
+                                    found = Some(BoundGroupKey::Expr(bound));
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
@@ -7325,12 +9401,21 @@ impl<E: Environment> TableEngine<E> {
                         args: bound,
                     }
                 }
+                KeyExpr::Expr(expr) => {
+                    let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                        .pop()
+                        .ok_or_else(|| {
+                            SchemaError::ParseError("empty GROUP BY expression".to_string())
+                        })?;
+                    bound_scalar_output_type(&bound, columns, funcs)?;
+                    BoundGroupKey::Expr(bound)
+                }
             };
             group_keys.push(resolved);
         }
 
         let mut out_columns = Vec::with_capacity(items.len());
-        let mut item_scalar_bounds: Vec<Option<Vec<BoundScalarArg>>> =
+        let mut item_scalar_bounds: Vec<Option<BoundScalarArg>> =
             Vec::with_capacity(items.len());
         for item in &items {
             match item {
@@ -7372,15 +9457,40 @@ impl<E: Environment> TableEngine<E> {
                 SelectItem::Scalar { func, args, alias } => {
                     let bound = bind_scalar_args(args, columns)?;
                     let col_type = scalar_output_type(func, &bound, columns, funcs)?;
-                    if !scalar_matches_group(func, &bound, &group_keys)
-                        && !scalar_args_grouped(&bound, &group_keys)
-                    {
+                    let wrapped = BoundScalarArg::Scalar {
+                        func: func.clone(),
+                        args: bound,
+                    };
+                    if !bound_arg_grouped(&wrapped, &group_keys) {
                         return Err(SchemaError::ParseError(
                             "scalar function arguments must appear in GROUP BY".to_string(),
                         ));
                     }
                     out_columns.push((
                         alias.clone().unwrap_or_else(|| func.name().to_string()),
+                        col_type,
+                    ));
+                    item_scalar_bounds.push(Some(wrapped));
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                        .pop()
+                        .ok_or_else(|| {
+                            SchemaError::ParseError(
+                                "empty projection expression".to_string(),
+                            )
+                        })?;
+                    let col_type = bound_scalar_output_type(&bound, columns, funcs)?;
+                    if !bound_arg_grouped(&bound, &group_keys) {
+                        return Err(SchemaError::ParseError(
+                            "expression arguments must appear in GROUP BY or be aggregated"
+                                .to_string(),
+                        ));
+                    }
+                    out_columns.push((
+                        alias
+                            .clone()
+                            .unwrap_or_else(|| scalar_expr_default_name(expr)),
                         col_type,
                     ));
                     item_scalar_bounds.push(Some(bound));
@@ -7393,6 +9503,7 @@ impl<E: Environment> TableEngine<E> {
             Item(usize),
             Source(usize),
             Scalar(ScalarFunc, Vec<BoundScalarArg>),
+            Expr(BoundScalarArg),
         }
         let mut order_spec = Vec::with_capacity(order_by.len());
         for (key, asc) in order_by {
@@ -7430,14 +9541,35 @@ impl<E: Environment> TableEngine<E> {
                 }
                 KeyExpr::Scalar { func, args } => {
                     let bound = bind_scalar_checked(func, args, columns, funcs)?;
-                    if !scalar_matches_group(func, &bound, &group_keys)
-                        && !scalar_args_grouped(&bound, &group_keys)
-                    {
+                    let wrapped = BoundScalarArg::Scalar {
+                        func: func.clone(),
+                        args: bound,
+                    };
+                    if !bound_arg_grouped(&wrapped, &group_keys) {
                         return Err(SchemaError::ParseError(
                             "scalar function arguments must appear in GROUP BY".to_string(),
                         ));
                     }
-                    GroupOrderTarget::Scalar(func.clone(), bound)
+                    GroupOrderTarget::Scalar(func.clone(), match wrapped {
+                        BoundScalarArg::Scalar { args, .. } => args,
+                        _ => unreachable!(),
+                    })
+                }
+                KeyExpr::Expr(expr) => {
+                    let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
+                        .pop()
+                        .ok_or_else(|| {
+                            SchemaError::ParseError(
+                                "empty ORDER BY expression".to_string(),
+                            )
+                        })?;
+                    bound_scalar_output_type(&bound, columns, funcs)?;
+                    if !bound_arg_grouped(&bound, &group_keys) {
+                        return Err(SchemaError::ParseError(
+                            "ORDER BY expression arguments must appear in GROUP BY".to_string(),
+                        ));
+                    }
+                    GroupOrderTarget::Expr(bound)
                 }
             };
             order_spec.push((target, *asc));
@@ -7526,9 +9658,9 @@ impl<E: Environment> TableEngine<E> {
                             &agg_results,
                         )?);
                     }
-                    SelectItem::Scalar { func, .. } => {
+                    SelectItem::Scalar { .. } | SelectItem::Expr { .. } => {
                         let bound = item_scalar_bounds[item_idx].as_ref().unwrap();
-                        out_row.push(eval_scalar(func, bound, rep, funcs, 0)?);
+                        out_row.push(eval_scalar_expr(bound, rep, funcs, 0)?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
@@ -7540,6 +9672,9 @@ impl<E: Environment> TableEngine<E> {
                     GroupOrderTarget::Source(idx) => rep[*idx].clone(),
                     GroupOrderTarget::Scalar(func, args) => {
                         eval_scalar(func, args, rep, funcs, 0)?
+                    }
+                    GroupOrderTarget::Expr(expr) => {
+                        eval_scalar_expr(expr, rep, funcs, 0)?
                     }
                 };
                 order_values.push(value);
@@ -7960,7 +10095,8 @@ impl<E: Environment> TableEngine<E> {
                     .iter()
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
                 let has_items = matches!(projection, Projection::Items(_));
-                let is_view = self.get_view_sql(&table)?.is_some();
+                let is_view = self.get_view_sql(&table)?.is_some()
+                    || self.get_materialized_view(&table)?.is_some();
                 let has_ordinal_order = order_by
                     .iter()
                     .any(|(key, _)| matches!(key, KeyExpr::Ordinal(_)));
@@ -8052,6 +10188,7 @@ impl<E: Environment> TableEngine<E> {
                     enum FastOrderTarget {
                         Column(usize),
                         Scalar(ScalarFunc, Vec<BoundScalarArg>),
+                        Expr(BoundScalarArg),
                     }
                     let joined = join_columns_from_schema(&schema, &table);
                     let mut order_spec = Vec::with_capacity(order_by.len());
@@ -8094,6 +10231,20 @@ impl<E: Environment> TableEngine<E> {
                                 let bound = bind_scalar_checked(func, args, &joined, &funcs)?;
                                 FastOrderTarget::Scalar(func.clone(), bound)
                             }
+                            KeyExpr::Expr(expr) => {
+                                let bound = bind_scalar_args(
+                                    std::slice::from_ref(expr),
+                                    &joined,
+                                )?
+                                .pop()
+                                .ok_or_else(|| {
+                                    SchemaError::ParseError(
+                                        "empty ORDER BY expression".to_string(),
+                                    )
+                                })?;
+                                bound_scalar_output_type(&bound, &joined, &funcs)?;
+                                FastOrderTarget::Expr(bound)
+                            }
                         };
                         order_spec.push((target, *asc));
                     }
@@ -8106,6 +10257,9 @@ impl<E: Environment> TableEngine<E> {
                                     FastOrderTarget::Column(idx) => row[*idx].clone(),
                                     FastOrderTarget::Scalar(func, args) => {
                                         eval_scalar(func, args, &row, &funcs, 0)?
+                                    }
+                                    FastOrderTarget::Expr(expr) => {
+                                        eval_scalar_expr(expr, &row, &funcs, 0)?
                                     }
                                 };
                                 keys.push(value);
@@ -8341,6 +10495,28 @@ impl<E: Environment> TableEngine<E> {
                     tag: "CREATE VIEW".to_string(),
                 })
             }
+            Stmt::CreateMaterializedView {
+                name,
+                query_sql,
+                if_not_exists,
+            } => {
+                self.create_materialized_view_sql(&name, &query_sql, if_not_exists, filters)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE MATERIALIZED VIEW".to_string(),
+                })
+            }
+            Stmt::RefreshMaterializedView { name } => {
+                self.refresh_materialized_view_sql(&name, filters)?;
+                Ok(QueryResult::Command {
+                    tag: "REFRESH MATERIALIZED VIEW".to_string(),
+                })
+            }
+            Stmt::DropMaterializedView { name, if_exists } => {
+                self.drop_materialized_view(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP MATERIALIZED VIEW".to_string(),
+                })
+            }
             Stmt::CreateTrigger {
                 name,
                 table,
@@ -8511,6 +10687,15 @@ impl<E: Environment> TableEngine<E> {
                 let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
                 Ok(QueryResult::Rows {
                     columns: vec![("view_name".to_string(), ColumnType::Text)],
+                    rows,
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowMaterializedViews => {
+                let names = self.list_materialized_views()?;
+                let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![("materialized_view_name".to_string(), ColumnType::Text)],
                     rows,
                     plan: ScanPlan::Literal,
                 })

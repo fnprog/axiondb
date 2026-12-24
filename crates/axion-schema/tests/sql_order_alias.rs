@@ -47,9 +47,9 @@ fn order_by_projection_aliases_and_window_aliases() {
     let grouped_alias = engine
         .execute_sql(
             "SELECT score / 1 AS ignored FROM t ORDER BY score DESC LIMIT 1;",
-        );
-    // Division expressions are not supported; verify unknown alias errors instead.
-    assert!(grouped_alias.is_err());
+        )
+        .unwrap();
+    assert_eq!(rows(&grouped_alias[0]), &vec![vec![Value::Int(30)]]);
 
     let grouped = engine
         .execute_sql(
