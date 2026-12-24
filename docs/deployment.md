@@ -130,7 +130,8 @@ Example config shape:
   not a key ring: `axion serve` does not do online key-ring rotation for the data
   directory. Generate with `openssl rand -hex 32`. Use a **different** key/ring for
   backups (the backup CLI does accept a key ring as documented below). Changing the data
-  key requires an offline re-encryption/reload migration and preserving old keys/copies as
+  key requires the offline `axion rekey` migration documented below (stop the server,
+  re-encrypt into a new directory, verify, then swap) and preserving old keys/copies as
   appropriate.
 - `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`: optional durable operational
   state files. `api_keys_file` is loaded if present or created atomically at bind; API-key
@@ -361,6 +362,61 @@ provided data key. Restore refuses non-empty targets unless `--force` is passed;
 still only cleans target-prefix files. After restore, run `axion verify` with the same
 `--data-key-env`/`--data-key-file`, set `axion:axion` ownership, then start the server.
 
+**Offline data-directory key rotation (`axion rekey`):**
+
+`axion serve` still uses one data-directory key at a time; rotation is an offline
+migration. `axion rekey` opens the source and target under the existing advisory
+`<dir>/.axion.lock`, so it fails fast while `axion serve` or another offline command
+holds the source (or target) lock. It validates every source file header under
+`--old-data-key-file`/`--old-data-key-env` before creating output, decrypts each regular
+file through `EncryptedEnv` (skipping `.axion.lock`) and writes it through a new
+`EncryptedEnv` under `--new-data-key-file`/`--new-data-key-env` using a synced temporary
+file plus atomic rename. It then reopens the output with the new key, runs structural
+`verify_store`, and opens `TableEngine` for `--prefix` (default `axion`) before printing
+the file/byte summary. The source engine files are never modified.
+
+```sh
+# server stopped; new key in a separate file/env, old key still available
+export AXION_DATA_KEY='<old-64-hex>'
+export AXION_DATA_KEY_NEW='<new-64-hex>'   # openssl rand -hex 32
+sudo -u axion --preserve-environment /usr/local/bin/axion rekey \
+  --data-dir /var/lib/axion --out /var/lib/axion.rekey --prefix axion \
+  --old-data-key-env AXION_DATA_KEY --new-data-key-env AXION_DATA_KEY_NEW
+sudo -u axion --preserve-environment /usr/local/bin/axion verify \
+  --data-dir /var/lib/axion.rekey --prefix axion --data-key-env AXION_DATA_KEY_NEW
+```
+
+The target must be absent or empty (ignoring `.axion.lock`). Without `--force`, any
+existing files in the target are refused. With `--force`, only files recorded by a
+previous marked rekey run are cleaned; an unmarked/non-empty directory is still refused
+so unrelated files are never deleted. On a copy or verification failure the target is
+left in place with `.axion-rekey.state` recording `status=failed` and the owned file list
+for inspection; fix the cause (for example a corrupt source copy) and retry with
+`--force` against that marked target, or choose a fresh output directory. Plaintext,
+short, wrong-old-key, corrupt, or non-regular source entries fail closed (an empty
+encrypted source with no files is also rejected).
+
+Exact swap and rollback (perform the swap while `axion.service` is stopped; keep the old
+directory until the new one is verified in production):
+
+```sh
+sudo systemctl stop axion
+# run rekey + verify as above into /var/lib/axion.rekey, then swap names on the same filesystem
+sudo mv /var/lib/axion /var/lib/axion.pre-rekey
+sudo mv /var/lib/axion.rekey /var/lib/axion
+# update /etc/axion/axion.env (AXION_DATA_KEY) or the data_key_file config to the NEW key
+sudo systemctl start axion
+# smoke-query, then keep /var/lib/axion.pre-rekey and the old key offline until retired;
+# old backups/copies still need the old key until rewrapped/expired
+```
+
+Rollback before retiring the old directory/key: stop `axion`, move the failed/current
+directory aside, move `/var/lib/axion.pre-rekey` back to `/var/lib/axion`, restore the old
+key configuration, and start `axion`. Because `rekey` never edits the source directory,
+the old key and old directory remain valid. This rotates the live data directory key only;
+encrypted backup repositories are rotated separately with `axion backup rewrap`, and old
+backups still require the old data key unless restored/re-encrypted.
+
 **Backup key rewrap (rotation):**
 
 ```sh
@@ -504,10 +560,10 @@ test client retry/reconnect behavior.
   copy beside the data.
 - **Credential compromise**: rotate `admin_token`, SCRAM passwords/user file, JWT keys,
   and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
-  and verify; restart to enforce config changes and terminate existing sessions. Data-at-
-  rest key rotation has no online data-directory rewrap CLI — preserve old key IDs,
-  isolate the host/backups, and perform offline re-encryption/reload under a new key as a
-  planned migration.
+  and verify; restart to enforce config changes and terminate existing sessions. For a
+  compromised data-directory key, stop the server, isolate the host/old copies, perform
+  the offline `axion rekey` migration above under a fresh key, verify and swap, then
+  rotate/rewrap backup keys and retire old keys only after retained copies are expired.
 - **TLS expiry/rotation**: renew cert/key files (or Secret), restart, and check clients
   with `sslmode=verify-full`.
 - **Backup timer failure**: check `systemctl status axion-backup.service`,
@@ -526,7 +582,8 @@ test client retry/reconnect behavior.
 - [ ] At-rest data key (single 64-hex for `serve`) and backup key ring are distinct,
       stored outside git/images with restricted permissions, and retired backup key IDs
       retained while old backups exist. Operational state files are protected and backed
-      up separately if required.
+      up separately if required. Data-directory key rotation uses offline `axion rekey`
+      into a fresh directory with verify and a rollback copy retained during the swap.
 - [ ] At-rest and backup encryption enabled; encrypted backups verified and copied
       off-host; periodic restore+PITR drill completed; prune timer monitored.
 - [ ] Firewall/NetworkPolicy exposes only 5432 from intended clients; egress restricted

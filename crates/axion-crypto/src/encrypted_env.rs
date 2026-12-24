@@ -21,6 +21,7 @@ const AEAD_TAG_SIZE: usize = 16;
 const BINDING_SIZE: usize = 32; // magic + version + nonce
 const PREFIX_SIZE: usize = 40; // binding + logical_len
 const HEADER_SIZE: usize = PREFIX_SIZE + AEAD_TAG_SIZE; // 56
+pub const ENCRYPTED_FILE_HEADER_SIZE: usize = HEADER_SIZE;
 
 fn block_nonce(base: &Nonce, block_index: u64) -> Nonce {
     let mut nonce = *base;
@@ -310,6 +311,30 @@ impl<F: StorageFile> StorageFile for EncryptedFile<F> {
         self.logical_len = size;
         Ok(())
     }
+}
+
+/// Validates a raw file's AXEF header without creating, truncating, or modifying it.
+/// Used by offline key rotation to fail closed on plaintext, short, corrupt, or
+/// wrong-key files before any encrypted environment can lazily initialize them.
+pub fn validate_encrypted_file_header<E: Environment>(
+    env: &mut E,
+    path: &str,
+    key: &CryptoKey,
+) -> IoResult<u64> {
+    if !env.file_exists(path) {
+        return Err(IoError::NotFound);
+    }
+    let file = env.open_file(path)?;
+    let len = file.len()?;
+    if len < HEADER_SIZE as u64 {
+        return Err(IoError::InvalidInput(format!(
+            "file {path} is too small to be an encrypted AXEF file"
+        )));
+    }
+    let mut header = [0u8; HEADER_SIZE];
+    file.read_exact_at(0, &mut header)?;
+    let parsed = decode_header(key, &header)?;
+    Ok(parsed.logical_len)
 }
 
 /// `Environment` wrapper that transparently encrypts every file at rest.

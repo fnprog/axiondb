@@ -752,32 +752,42 @@ fn parse_data_key(raw: &str, source: &str) -> Result<CryptoKey, String> {
     Ok(key)
 }
 
+/// Loads an optional 64-hex XChaCha20-Poly1305 key from a file or env var with
+/// caller-supplied flag names for strict, fail-closed diagnostics.
+pub(crate) fn load_key_sources(
+    file: Option<&Path>,
+    env_var: Option<&str>,
+    file_flag: &str,
+    env_flag: &str,
+) -> Result<Option<CryptoKey>, String> {
+    match (file, env_var) {
+        (Some(_), Some(_)) => Err(format!(
+            "specify only one of {file_flag} or {env_flag}"
+        )),
+        (Some(path), None) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {file_flag} {}: {e}", path.display()))?;
+            parse_data_key(raw.trim(), &format!("{file_flag} {}", path.display())).map(Some)
+        }
+        (None, Some(var)) => {
+            if var.is_empty() {
+                return Err(format!("{env_flag} must not be empty"));
+            }
+            let raw = std::env::var(var)
+                .map_err(|_| format!("environment variable {var} for {env_flag} is not set"))?;
+            parse_data_key(raw.trim(), &format!("environment variable {var}")).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 /// Loads an optional 64-hex XChaCha20-Poly1305 data key from a file or env var.
 /// Shared by `axion serve` and offline backup/restore/verify commands.
 pub(crate) fn load_data_key_sources(
     file: Option<&Path>,
     env_var: Option<&str>,
 ) -> Result<Option<CryptoKey>, String> {
-    match (file, env_var) {
-        (Some(_), Some(_)) => {
-            Err("specify only one of --data-key-file or --data-key-env".to_string())
-        }
-        (Some(path), None) => {
-            let raw = fs::read_to_string(path).map_err(|e| {
-                format!("failed to read --data-key-file {}: {e}", path.display())
-            })?;
-            parse_data_key(raw.trim(), &format!("--data-key-file {}", path.display())).map(Some)
-        }
-        (None, Some(var)) => {
-            if var.is_empty() {
-                return Err("--data-key-env must not be empty".to_string());
-            }
-            let raw = std::env::var(var)
-                .map_err(|_| format!("environment variable {var} for data_key_env is not set"))?;
-            parse_data_key(raw.trim(), &format!("environment variable {var}")).map(Some)
-        }
-        (None, None) => Ok(None),
-    }
+    load_key_sources(file, env_var, "--data-key-file", "--data-key-env")
 }
 
 fn parse_user_role(role: &str, context: &str) -> Result<PgRole, String> {

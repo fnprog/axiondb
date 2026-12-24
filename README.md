@@ -144,12 +144,35 @@ cargo run -p axion-cli -- verify --data-dir ./axion_data --prefix axion --data-k
 cargo run -p axion-cli -- verify --data-dir ./axion_data --prefix axion --repair --data-key-env AXION_DATA_KEY
 ```
 
-`serve`, `backup create`, `restore`, and `verify`/repair hold an exclusive advisory lock on
-`<data_dir>/.axion.lock`, so concurrent server/offline operations fail fast. `restore` refuses
-a non-empty target directory unless `--force` is passed; `--force` only overwrites/cleans
-target-prefix files and leaves unrelated files alone. Without `--data-key-file`/
-`--data-key-env`, offline tooling operates on plaintext data directories as before. See
-`docs/backup.md` for repository layout, library APIs, PITR, encryption, and limitations.
+`serve`, `backup create`, `restore`, `verify`/repair, and `rekey` hold an exclusive advisory
+lock on `<data_dir>/.axion.lock`, so concurrent server/offline operations fail fast. `restore`
+refuses a non-empty target directory unless `--force` is passed; `--force` only
+overwrites/cleans target-prefix files and leaves unrelated files alone. Without
+`--data-key-file`/`--data-key-env`, offline tooling operates on plaintext data directories as
+before. See `docs/backup.md` for repository layout, library APIs, PITR, encryption, and
+limitations.
+
+Offline data-directory key rotation (stop server; source stays untouched; output must be
+absent/empty unless `--force` cleans only a prior marked rekey output):
+
+```sh
+export AXION_DATA_KEY='<old-64-hex-data-key>'
+export AXION_DATA_KEY_NEW='<new-64-hex-data-key>'   # openssl rand -hex 32
+cargo run -p axion-cli -- rekey --data-dir ./axion_data --out ./axion_data.rekey \
+  --prefix axion --old-data-key-env AXION_DATA_KEY --new-data-key-env AXION_DATA_KEY_NEW
+cargo run -p axion-cli -- verify --data-dir ./axion_data.rekey --prefix axion \
+  --data-key-env AXION_DATA_KEY_NEW
+# swap while stopped: mv ./axion_data ./axion_data.old && mv ./axion_data.rekey ./axion_data
+# then point serve at the new key; rollback = move ./axion_data.old back and restore old key
+```
+
+`rekey` locks source and target, fails closed on plaintext/wrong-old-key/corrupt/non-regular
+source entries, re-encrypts each regular file (skipping `.axion.lock`) via synced temp file
+and atomic rename, then structurally verifies the output with the new key and `TableEngine`.
+Failures leave the output with `.axion-rekey.state` (`status=failed` plus the owned file
+list) for inspection/cleanup; `--force` cleans only files recorded by a prior marked rekey
+run and refuses unmarked non-empty directories. See `docs/deployment.md` for the exact swap,
+rollback, and backup-key separation procedure.
 
 Reproduce a specific failure seed in the test suite:
 

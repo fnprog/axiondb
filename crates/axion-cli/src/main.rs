@@ -1,4 +1,5 @@
 mod lock;
+mod rekey;
 mod search;
 mod serve;
 #[cfg(feature = "lakehouse")]
@@ -26,7 +27,7 @@ use axion_wal::run_wal_crash_simulation;
 
 use crate::lock::{DataDirLock, LOCK_FILE_NAME};
 
-fn print_usage() {
+pub(crate) fn print_usage() {
     eprintln!(
         "AxionDB CLI (Phase 3 Columnar, Codegen, Schema, PGWire & Replication)\n\
          \n\
@@ -47,6 +48,10 @@ fn print_usage() {
          \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>]\n\
          \t              [--key <hex64> | --key-file <path> | --key-env <var>] [--force]\n\
          \t              [--data-key-file <path> | --data-key-env <var>]\n\
+         \taxion rekey --data-dir <src> --out <new-dir>\n\
+         \t              (--old-data-key-file <path> | --old-data-key-env <var>)\n\
+         \t              (--new-data-key-file <path> | --new-data-key-env <var>)\n\
+         \t              [--prefix <name>] [--force]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \taxion lakehouse export-parquet|import-parquet|import-table-parquet|query [options]\n\
          \n\
@@ -56,7 +61,11 @@ fn print_usage() {
          \t--key-env <var>      Environment variable holding a key ring (semicolon or newline separated)\n\
          \t--data-key-file <path>  64-hex XChaCha20-Poly1305 data key file for an encrypted data dir\n\
          \t--data-key-env <var>    Environment variable holding the 64-hex data key for an encrypted data dir\n\
-         \t--force              With restore, allow a non-empty target data directory (only target-prefix files are cleaned)\n\
+         \t--old-data-key-file <path>  64-hex old data key file for offline rekey of an encrypted data dir\n\
+         \t--old-data-key-env <var>    Environment variable holding the old 64-hex data key for offline rekey\n\
+         \t--new-data-key-file <path>  64-hex new data key file for offline rekey of an encrypted data dir\n\
+         \t--new-data-key-env <var>    Environment variable holding the new 64-hex data key for offline rekey\n\
+         \t--force              With restore, allow a non-empty target (only target-prefix files are cleaned); with rekey, clean only files recorded by a prior marked rekey run\n\
          \t--backup-id <id>     Explicit backup id to restore/verify\n\
          \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
          \t--keep <n>           Retention count for backup prune (must be >= 1)\n\
@@ -1026,6 +1035,12 @@ fn main() {
         }
         "restore" => {
             if let Err(err) = run_restore_command(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        }
+        "rekey" => {
+            if let Err(err) = rekey::run(&args[1..]) {
                 eprintln!("Error: {err}");
                 process::exit(1);
             }

@@ -14,7 +14,8 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 pub use encrypted_env::{
-    EncryptedEnv, EncryptedFile, BLOCK_PLAINTEXT_SIZE, ENCRYPTED_FILE_MAGIC, ENCRYPTED_FILE_VERSION,
+    validate_encrypted_file_header, EncryptedEnv, EncryptedFile, BLOCK_PLAINTEXT_SIZE,
+    ENCRYPTED_FILE_HEADER_SIZE, ENCRYPTED_FILE_MAGIC, ENCRYPTED_FILE_VERSION,
 };
 pub use kms::{
     decrypt_file_envelope, encrypt_file_envelope, envelope_key_id, envelope_open, envelope_seal,
