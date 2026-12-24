@@ -66,6 +66,8 @@ SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTAT
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
+`axion serve --config <json>` exposes the builders above plus `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, and `shutdown_grace_ms` as strict JSON keys and mirroring CLI flags (`--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`, `--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`). Types/ranges are validated before bind; state paths are unique/non-empty/regular and their existing parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds rely on default process termination. See `README.md` and `docs/deployment.md` for the full schema and production runbook.
+
 ## Known Limitations (First Slice)
 
 - Persistence is configured per component/path; without a configured path keys/quota/audit/metrics remain in memory. API-key/audit writes are synchronous per mutation (latency/throughput tradeoff); quota/metrics require explicit/periodic/shutdown flush for crash durability. `flush_ops_state()` on shutdown rewrites the full audit JSONL atomically rather than relying only on prior appends.

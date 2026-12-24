@@ -10,7 +10,7 @@ StartLimitBurst=5
 Type=simple
 User=axion
 Group=axion
-# Provides data_key_env (for example AXION_DATA_KEY) when the config uses it.
+# Provides data_key_env (for example AXION_DATA_KEY, raw 64-hex key) when the config uses it.
 # File mode 0600 root:root; systemd reads it before dropping privileges.
 EnvironmentFile=/etc/axion/axion.env
 Environment=RUST_BACKTRACE=1
@@ -20,6 +20,7 @@ RestartSec=5s
 TimeoutStartSec=60s
 TimeoutStopSec=30s
 KillSignal=SIGTERM
+# serve handles SIGTERM, drains up to shutdown_grace_ms, then flushes ops state.
 LimitNOFILE=65536
 UMask=0077
 

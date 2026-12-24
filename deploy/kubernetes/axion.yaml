@@ -25,9 +25,17 @@ data:
       "tls_cert": "/etc/axion-tls/tls.crt",
       "tls_key": "/etc/axion-tls/tls.key",
       "require_tls": true,
-      "user_file": "/etc/axion-secret/users.json",
+      "user_file": "/etc/axion/users.txt",
       "data_key_env": "AXION_DATA_KEY",
-      "allow_insecure": false
+      "api_keys_file": "/var/lib/axion/state/api_keys.json",
+      "audit_file": "/var/lib/axion/state/audit.jsonl",
+      "quota_file": "/var/lib/axion/state/quotas.json",
+      "metrics_file": "/var/lib/axion/state/metrics.json",
+      "max_connections": 128,
+      "read_timeout_ms": 30000,
+      "write_timeout_ms": 30000,
+      "idle_timeout_ms": 600000,
+      "shutdown_grace_ms": 5000
     }
 ---
 apiVersion: v1
@@ -40,12 +48,14 @@ stringData:
   # Use hex/base64url characters only; the init container substitutes this
   # literally with sed. Generate with: openssl rand -hex 32
   admin-token: "REPLACE_WITH_64_HEX_ADMIN_TOKEN"
-  # Key ring for at-rest encryption: active=k1;k1=<64-hex>.
-  # Generate with: openssl rand -hex 32
-  data-key: "active=k1;k1=REPLACE_WITH_64_HEX_DATA_KEY"
-  # Replace with the users JSON accepted by the serve --config branch.
-  users.json: |
-    {"REPLACE_WITH_USERS_JSON_FOR_SERVE_CONFIG_BRANCH": true}
+  # Single 64-hex-character (32-byte) at-rest data key for serve's data_key_env.
+  # This is not a backup key ring. Generate with: openssl rand -hex 32
+  data-key: "REPLACE_WITH_64_HEX_DATA_KEY"
+  # Line format: user:role:password (roles: read_only, read_write, admin).
+  # Blank lines and # comments are skipped. The init container copies this
+  # Secret item to /etc/axion/users.txt with mode 0600 (owned by uid 10001).
+  users.txt: |
+    REPLACE_WITH_USERNAME_AND_SCRAM_PASSWORD_LINE:admin:REPLACE_WITH_STRONG_PASSWORD
 ---
 apiVersion: v1
 kind: Secret
@@ -128,7 +138,8 @@ spec:
               set -eu
               sed "s|__AXION_ADMIN_TOKEN__|${AXION_ADMIN_TOKEN:?}|g" \
                 /config-template/axion.json.tmpl > /etc/axion/axion.json
-              chmod 0600 /etc/axion/axion.json
+              cp /etc/axion-secret/users.txt /etc/axion/users.txt
+              chmod 0600 /etc/axion/axion.json /etc/axion/users.txt
           env:
             - name: AXION_ADMIN_TOKEN
               valueFrom:
@@ -147,6 +158,9 @@ spec:
               readOnly: true
             - name: config
               mountPath: /etc/axion
+            - name: secret-files
+              mountPath: /etc/axion-secret
+              readOnly: true
       containers:
         - name: axion
           image: axiondb:local
@@ -202,9 +216,6 @@ spec:
             - name: config
               mountPath: /etc/axion
               readOnly: true
-            - name: secret-files
-              mountPath: /etc/axion-secret
-              readOnly: true
             - name: tls
               mountPath: /etc/axion-tls
               readOnly: true
@@ -226,8 +237,8 @@ spec:
             secretName: axion-secrets
             defaultMode: 0440
             items:
-              - key: users.json
-                path: users.json
+              - key: users.txt
+                path: users.txt
         - name: tls
           secret:
             secretName: axion-tls

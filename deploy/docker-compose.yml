@@ -15,16 +15,18 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     environment:
-      # Key ring for at-rest encryption: active=<id>;<id>=<64-hex>.
+      # Single 64-hex-character (32-byte) XChaCha20-Poly1305 at-rest keys.
+      # This is not a backup key ring; generate with openssl rand -hex 32.
       # Prefer an external secret injection or a root-read env file over
       # committing AXION_DATA_KEY to a project .env file.
-      AXION_DATA_KEY: ${AXION_DATA_KEY:?set AXION_DATA_KEY or use a secret injection mechanism}
+      AXION_DATA_KEY: ${AXION_DATA_KEY:?set AXION_DATA_KEY (64 hex chars) or use a secret injection mechanism}
     volumes:
       - axion-data:/var/lib/axion
-      # Provision from deploy/axion.example.json; keep admin_token out of git
-      # and set file ownership/mode for uid 10001 (0440 root:10001 or 0600 10001:10001).
+      # Provision from deploy/axion.example.json; keep admin_token out of git.
+      # axion.json may be 0440 root:10001; users.txt must be 0600 owned by 10001
+      # so the server's Unix user_file permission check passes.
       - ./axion.json:/etc/axion/axion.json:ro
-      - ./users.json:/etc/axion/users.json:ro
+      - ./users.txt:/etc/axion/users.txt:ro
       - ./tls/fullchain.pem:/etc/axion/tls/fullchain.pem:ro
       - ./tls/privkey.pem:/etc/axion/tls/privkey.pem:ro
     ports:

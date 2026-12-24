@@ -12,9 +12,9 @@ leader election or cluster/HA mode.
    docker push your-registry/axiondb:VERSION
    ```
 2. Replace every `REPLACE_WITH_...` placeholder:
-   - `axion-secrets`: `admin-token` (64 hex chars), `data-key` (key ring
-     `active=k1;k1=<64-hex>`), and `users.json` (the users format of your
-     `serve --config` build).
+   - `axion-secrets`: `admin-token` (64 hex chars), `data-key` (single 64-hex
+     at-rest key, not a key ring), and `users.txt` (line format
+     `user:role:password`, roles `read_only`/`read_write`/`admin`).
    - `axion-tls`: real PEM `tls.crt` / `tls.key` (prefer cert-manager or a
      sealed-secret/external-secret flow instead of editing this manifest).
    - PVC `storageClassName` and size; adjust resource requests/limits.
@@ -30,8 +30,16 @@ leader election or cluster/HA mode.
   The `render-config` init container substitutes the admin token from Secret
   `axion-secrets` into an in-memory `emptyDir` at `/etc/axion/axion.json`
   (mode 0600). The admin token is never stored in the ConfigMap.
-- `AXION_DATA_KEY` comes from `axion-secrets/data-key`; `users.json` and the
-  TLS key/cert are mounted read-only from Secrets under `/etc/axion/`.
+- `AXION_DATA_KEY` comes from `axion-secrets/data-key`. The `render-config`
+  init container copies `axion-secrets/users.txt` into the in-memory config
+  volume at `/etc/axion/users.txt` with mode 0600 (owned by uid 10001), so the
+  server's Unix `user_file` permission check accepts it without relaxing
+  permissions. TLS key/cert are mounted read-only from Secret `axion-tls`.
+- Operational state files (`api_keys.json`, `audit.jsonl`, `quotas.json`,
+  `metrics.json`) are rooted at `/var/lib/axion/state/` on the PVC. Parent
+  directories are created on persistence; existing corrupt/invalid state fails
+  startup closed, and a path that is a directory or has a non-directory parent
+  fails before binding.
 - Admin listens on `127.0.0.1:9090` only. Probes run
   `/usr/local/bin/axion-healthcheck` inside the container (exec probes), and
   the Service publishes only PGWire port 5432. The NetworkPolicy allows only
@@ -41,14 +49,20 @@ leader election or cluster/HA mode.
 ## Operations notes
 
 - **Restarts/upgrades are disruptive**: `Recreate` stops the old pod before
-  starting the new one; there is no graceful drain in `axion serve`. Take and
-  verify an encrypted backup before changing images, and keep the old image
-  digest for rollback.
+  starting the new one. `axion serve` handles `SIGTERM`/`SIGINT`: it stops
+  accepting, drains active connections up to `shutdown_grace_ms` (default 5 s;
+  set `terminationGracePeriodSeconds` above it), flushes API-key/audit/quota/
+  metrics state, and exits 0; handlers still active beyond the grace are
+  detached. Take and verify an encrypted backup before changing images, and
+  keep the old image digest for rollback.
 - **Backups**: the CLI backup commands need an offline data directory. Do not
   run a `backup create` Pod/PVC mount concurrently with the running Deployment.
   Scale to 0 (or use a maintenance window) and run a one-off Pod with the PVC
-  mounted and the backup key in a Secret, or use storage-level volume
-  snapshots consistently; see `docs/deployment.md`.
+  mounted and the backup key ring (`active=<id>;<id>=<64-hex>`) in a Secret, or
+  use storage-level volume snapshots consistently; see `docs/deployment.md`.
+  Engine backups cover storage files, not the operational state files under
+  `/var/lib/axion/state/`; copy those separately if audit/quota/metrics history
+  must survive a restore.
 - **PVC**: the data directory is a single writer; use a block/local SSD-backed
   StorageClass with reliable fsync semantics. Do not share the PVC across pods.
 - **TLS/user rotation**: update the Secret and restart the pod

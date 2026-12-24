@@ -9,11 +9,12 @@ process writing to one local data directory. Artifacts live in the repository ro
 > components; there is no production cluster, automatic failover, or multi-node service
 > today. Do not run two `axion serve` processes against the same data directory.
 
-The `serve --config` JSON loader is added on a sibling branch. The schema below uses its
-assumed fields: `addr`, `data_dir`, `maintenance_interval_ms`, `admin_addr`, `admin_token`,
-`tls_cert`, `tls_key`, `require_tls`, `users` / `user_file`, `jwt_*`, `data_key_file` /
-`data_key_env`, and `allow_insecure`. Confirm the exact JWT and user-file field shapes against
-that branch's `--help` or schema tests before generating production files.
+Production configuration is the strict JSON `axion serve --config <path>` schema implemented
+in this tree: unknown/duplicate keys, wrong types or out-of-range values, bad TLS/credential/
+key files, and insecure non-loopback binds fail non-zero before binding or opening `data_dir`.
+CLI flags mirror JSON keys and override config values; `--allow-insecure` is a CLI-only escape
+hatch and is rejected as an unknown JSON key. See README "Production `axion serve`" or
+`axion --help` for the complete schema and flag list.
 
 ## Prerequisites and Build
 
@@ -22,7 +23,7 @@ that branch's `--help` or schema tests before generating production files.
 - No database server dependency: `axion` is a single statically-linked-to-glibc binary.
   The container runtime image adds `ca-certificates` and `libgcc-s1`.
 - Certificates (PEM chain + private key), SCRAM user credentials or JWT/OIDC issuer
-  settings, an at-rest key ring, and a separate backup key ring.
+  settings, a single 64-hex at-rest data key for `serve`, and a separate backup key ring.
 - For containers: Docker/Compose; for VMs/bare metal: systemd and `runuser` (util-linux).
 
 Build and install the CLI binary:
@@ -44,9 +45,10 @@ Compose example (provides a non-root, read-only-rootfs service; see
 
 ```sh
 cd deploy
-cp axion.example.json axion.json          # edit placeholders first
-# provision ./users.json and ./tls/{fullchain.pem,privkey.pem}
-export AXION_DATA_KEY='active=k1;k1=<64-hex>'
+cp axion.example.json axion.json          # edit placeholders and admin token
+# provision ./users.txt (user:role:password lines, mode 0600) and
+# ./tls/{fullchain.pem,privkey.pem}
+export AXION_DATA_KEY='<64-hex-at-rest-key>'  # openssl rand -hex 32
 docker compose up -d --build
 docker compose ps
 ```
@@ -63,10 +65,11 @@ runtime. The image runs as uid/gid `10001:10001` with `/var/lib/axion` as the da
 ## Secure Config Generation
 
 Start from [`deploy/axion.example.json`](../deploy/axion.example.json). Production values
-must set `require_tls: true` and `allow_insecure: false`; omit `allow_insecure` or set it
-false unless an isolated local test explicitly needs plaintext. The server's legacy CLI
-defaults are unauthenticated plaintext (`PgServer::bind`), so the JSON config — not the
-old flag-only `axion serve` invocation — is required for production.
+must set `require_tls: true` and a non-loopback listener only with TLS cert/key. The JSON
+schema is strict: `allow_insecure` is CLI-only and must not appear in the file (it is rejected
+as an unknown key). The server's legacy CLI defaults are unauthenticated plaintext
+(`PgServer::bind`), so the JSON config — not the old flag-only `axion serve` invocation — is
+required for production.
 
 Example config shape:
 
@@ -80,9 +83,17 @@ Example config shape:
   "tls_cert": "/etc/axion/tls/fullchain.pem",
   "tls_key": "/etc/axion/tls/privkey.pem",
   "require_tls": true,
-  "user_file": "/etc/axion/users.json",
+  "user_file": "/etc/axion/users.txt",
   "data_key_env": "AXION_DATA_KEY",
-  "allow_insecure": false
+  "api_keys_file": "/var/lib/axion/state/api_keys.json",
+  "audit_file": "/var/lib/axion/state/audit.jsonl",
+  "quota_file": "/var/lib/axion/state/quotas.json",
+  "metrics_file": "/var/lib/axion/state/metrics.json",
+  "max_connections": 128,
+  "read_timeout_ms": 30000,
+  "write_timeout_ms": 30000,
+  "idle_timeout_ms": 600000,
+  "shutdown_grace_ms": 5000
 }
 ```
 
@@ -91,33 +102,56 @@ Example config shape:
   it. Keep it enabled in production.
 - `admin_addr` should be loopback (`127.0.0.1:9090`) on VMs, or a private pod/container
   address that is never published. `admin_token` must be a long random secret; generate
-  with `openssl rand -hex 32`. The current schema has no `admin_token_env` field, so treat
-  the config file or a rendered copy as secret material (mode `0640 root:axion`, or in
+  with `openssl rand -hex 32`. The schema has no `admin_token_env` field, so treat the
+  config file or a rendered copy as secret material (mode `0640 root:axion`, or in
   Kubernetes render it from a Secret as shown in `deploy/kubernetes/axion.yaml`). Never
   commit a real config or mount it into a public ConfigMap.
-- `users` / `user_file`: prefer `user_file` outside the config JSON. Generate credentials
-  using the format documented by the `serve --config` branch and assign least-privilege
-  roles (`read_only`, `read_write`, `admin`); do not reuse the admin role for applications.
-  SCRAM-SHA-256 verifies passwords with PBKDF2-HMAC-SHA256; use long random passwords.
+- `users` / `user_file`: prefer `user_file` (for example `/etc/axion/users.txt`) outside
+  the config JSON. The file is **line-based**, not JSON: `user:role:password` per line,
+  with blank lines and `#` comments skipped and roles `read_only`, `read_write`, or
+  `admin`. On Unix it must be a regular file with no group/other permission bits
+  (`chmod 600`); duplicate users across `users`/`user_file`, invalid lines/roles, empty
+  passwords, or newlines in fields fail startup closed. Assign least-privilege roles and
+  do not reuse the admin role for applications. SCRAM-SHA-256 verifies passwords with
+  PBKDF2-HMAC-SHA256; use long random passwords.
 - `jwt_*`: optional standalone JWT/OIDC auth. Supported token algorithms are HS256,
   RS256, and ES256 (P-256 only). Configure issuer/audience/expiry checks; OIDC HTTPS
-  requires an explicit CA trust configuration (there is no implicit root store), and
-  keys are validated with synchronous refresh on the auth path. Put HMAC secrets in an
-  env/file-backed secret, not in source control. `jwt_*` is an alternative or complement
-  to SCRAM; remove fields your build does not recognize.
-- `data_key_file` / `data_key_env`: enables at-rest encryption through the key-provider
-  key ring. Prefer `data_key_env` for containers/systemd (systemd `EnvironmentFile` or a
-  container secret env var) or `data_key_file` on VMs. Key ring format:
-  ```text
-  active=k1
-  k1=<64 hex chars = 32 bytes>
-  k2=<old key kept while old files exist>
-  ```
-  Environment variables use the same lines separated by `;`:
-  `active=k1;k1=<64-hex>`. The active key id encrypts new data; keep every retired key id
-  in the ring while any file still references it. Use a **different** key ring for
-  backups.
-- `allow_insecure`: must be `false`.
+  requires an explicit CA trust configuration (`oidc_tls_ca_file`, requires
+  `oidc_discovery_url`; there is no implicit root store), and keys are validated with
+  synchronous refresh on the auth path. `jwt_hs256_secret` and
+  `jwt_hs256_secret_file` are mutually exclusive. Put HMAC secrets in an env/file-backed
+  secret, not in source control. `jwt_*` is an alternative or complement to SCRAM; remove
+  fields your build does not recognize.
+- `data_key_file` / `data_key_env`: enables at-rest encryption through `EncryptedEnv`.
+  Prefer `data_key_env` (for example `AXION_DATA_KEY`) for containers/systemd
+  (systemd `EnvironmentFile` or a container secret env var) or `data_key_file` on VMs.
+  The value is **exactly 64 hex characters = 32 bytes** (surrounding whitespace/newline
+  trimmed); file and env are mutually exclusive. This is a single key consumed directly,
+  not a key ring: `axion serve` does not do online key-ring rotation for the data
+  directory. Generate with `openssl rand -hex 32`. Use a **different** key/ring for
+  backups (the backup CLI does accept a key ring as documented below). Changing the data
+  key requires an offline re-encryption/reload migration and preserving old keys/copies as
+  appropriate.
+- `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`: optional durable operational
+  state files. `api_keys_file` is loaded if present or created atomically at bind; API-key
+  create/revoke writes are synchronous and mode `0600` on Unix. `audit_file` loads/appends
+  JSONL durably per record (append + fsync) and is atomically rewritten on flush/shutdown.
+  `quota_file` loads at bind and is persisted on admin/API resets and flush/shutdown.
+  `metrics_file` loads at bind and is persisted on flush/shutdown. Corrupt existing state
+  fails bind closed. Paths must be non-empty, unique across these keys, and must not be a
+  directory; if a parent path exists it must be a directory (missing parent directories
+  are created on persistence). Operational state files are outside the engine backup
+  manifest; copy them separately if you need them after a restore.
+- `max_connections`: optional cap on concurrent PGWire connections; must be `> 0` when
+  set (default unlimited). Excess connections receive PostgreSQL `53300`
+  (`too many connections`) and close, incrementing
+  `pgwire_connections_rejected_total{reason="max_connections"}`.
+- `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`: optional socket timeouts in
+  milliseconds; must be `> 0` when set. Idle timeout is combined with read timeout using
+  the smaller value. Set timeouts to bound slow clients and graceful-shutdown drain time.
+- `shutdown_grace_ms`: maximum drain time for active handlers on graceful shutdown
+  (default `5000`; `0` detaches immediately).
+- `allow_insecure`: CLI-only (`--allow-insecure`); never include in JSON.
 
 Generate secrets and permissions on a VM/systemd host (create the user first):
 
@@ -132,8 +166,8 @@ sudo install -d -o root -g root -m 0755 /usr/local/lib/axion
 
 # Secrets: generate, never paste into shell history on shared hosts or git.
 openssl rand -hex 32     # admin_token (put in axion.json)
-openssl rand -hex 32     # data key for /etc/axion/axion.env key ring
-openssl rand -hex 32     # backup key for /etc/axion/backup.env key ring
+openssl rand -hex 32     # data_key for /etc/axion/axion.env (single 64-hex key)
+openssl rand -hex 32     # backup key id in /etc/axion/backup.env key ring
 ```
 
 Recommended ownership/modes:
@@ -142,17 +176,21 @@ Recommended ownership/modes:
 | --- | --- | --- | --- |
 | `/etc/axion` | `root:axion` | `0750` | Directory |
 | `/etc/axion/axion.json` | `root:axion` | `0640` | Contains admin token/secrets; or render at boot |
-| `/etc/axion/users.json` | `root:axion` | `0640` | SCRAM users; never world-readable |
-| `/etc/axion/axion.env` | `root:root` | `0600` | `AXION_DATA_KEY=...`; read by systemd before dropping privileges |
+| `/etc/axion/users.txt` | `axion:axion` | `0600` | SCRAM users (`user:role:password` lines); owner is the server user so the Unix permission check (no group/other bits) passes |
+| `/etc/axion/axion.env` | `root:root` | `0600` | `AXION_DATA_KEY=<64-hex>`; read by systemd before dropping privileges |
 | `/etc/axion/backup.env` | `root:root` | `0600` | Backup key ring + repo settings |
 | `/etc/axion/tls/fullchain.pem` | `root:root` | `0644` | Certificate chain |
 | `/etc/axion/tls/privkey.pem` | `root:axion` | `0640` | Private key; readable only by the server group |
 | `/var/lib/axion` | `axion:axion` | `0750` | Data directory; single writer |
 | `/var/backups/axion` | `axion:axion` | `0750` | Encrypted backup repository |
 
-For Compose, the mounted config/credentials are read as uid `10001`; either make them
-`0440 root:10001` on the host or run the container as the matching owner. Do not loosen
-permissions to world-readable (`0644`) for files containing secrets.
+For Compose, the mounted config/credentials are read as uid `10001`. `axion.json` and
+TLS files can be `0440 root:10001` or owned by uid `10001`; `users.txt` must pass the
+server's Unix permission check (no group/other bits), so make it `0600` owned by uid
+`10001` (`sudo chown 10001:10001 users.txt && chmod 600 users.txt`). For Kubernetes,
+the manifest's init container copies the Secret item into `/etc/axion/users.txt` with
+mode `0600` before `axion serve` starts. Do not loosen permissions to world-readable
+(`0644`) for files containing secrets.
 
 For systemd, install and enable:
 
@@ -163,9 +201,9 @@ sudo install -o root -g root -m 0644 deploy/systemd/axion-backup.timer /etc/syst
 sudo install -o root -g root -m 0755 deploy/systemd/axion-backup.sh /usr/local/lib/axion/axion-backup.sh
 sudo cp deploy/systemd/axion.env.example /etc/axion/axion.env
 sudo cp deploy/systemd/axion-backup.env.example /etc/axion/backup.env
-# edit both env files with generated key rings; chmod 0600
+# edit axion.env with the single 64-hex data key and backup.env with the backup key ring
 sudo chmod 0600 /etc/axion/axion.env /etc/axion/backup.env
-# create /etc/axion/axion.json and users.json, then:
+# create /etc/axion/axion.json and /etc/axion/users.txt (owner axion, mode 0600), then:
 sudo systemctl daemon-reload
 sudo systemctl enable --now axion.service axion-backup.timer
 sudo systemctl status axion.service axion-backup.timer
@@ -181,7 +219,8 @@ Validate JSON before starting:
 
 ```sh
 python3 -m json.tool /etc/axion/axion.json >/dev/null
-python3 -m json.tool /etc/axion/users.json >/dev/null
+sudo test "$(stat -c %a /etc/axion/users.txt)" = 600
+sudo awk -F: 'NF==0 || /^#/ {next} NF!=3 {bad=1} END {exit bad}' /etc/axion/users.txt
 ```
 
 ## TLS, Auth, ACLs, and Firewall
@@ -249,8 +288,11 @@ XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
 a fresh `TableEngine`. The library API supports online snapshots only when called while
 holding the same lock as the PGWire committer; `axion serve` does not expose an online
 backup endpoint. Therefore the CLI backup must run with the server stopped (or against
-a quiesced copy), and `deploy/systemd/axion-backup.sh` briefly stops `axion.service` and
-restarts it afterward. Restores must always target a new/empty directory.
+a quiesced copy), and `deploy/systemd/axion-backup.sh` briefly stops `axion.service`
+(bounded graceful shutdown/drain) and restarts it afterward, causing brief downtime.
+Engine backups cover the storage engine files, not the separate operational state files
+(`api_keys_file`, `audit_file`, `quota_file`, `metrics_file`); copy those separately if
+you need them after restore. Restores must always target a new/empty directory.
 
 Key ring for encrypted backups (`--key-env` reads `active=<id>;<id>=<64-hex>`; keep
 retired IDs while referenced):
@@ -349,7 +391,9 @@ changing the binary or image.
 1. Take an encrypted backup (`backup create` offline or via the wrapped systemd backup
    script), run `backup verify`, and copy the repository off-host if it is not already.
 2. Stop the service (`systemctl stop axion` / `docker compose stop` / set Kubernetes
-   replicas to 0). Existing sessions are terminated; there is no drain.
+   replicas to 0). `axion serve` handles `SIGTERM`: it stops accepting, drains active
+   connections up to `shutdown_grace_ms`, flushes configured operational state, then
+   exits; sessions still active past the grace are detached.
 3. Replace the binary or image tag/digest, keeping the previous version/digest for
    rollback.
 4. Start the new version, check `/health` and `/config`, run a smoke query over TLS, and
@@ -371,7 +415,7 @@ everything except `/health` requires `Authorization: Bearer <token>`:
 | `GET` | `/health` | `{"status":"ok"}`; open, liveness only (does not check disk/query health) |
 | `GET` | `/metrics` | Structured metrics JSON (counters/gauges; group-commit, queries, auth, quotas) |
 | `GET` | `/config` | Safe config summary (flags/counts, no secrets) |
-| `GET` | `/audit` | In-memory audit entries JSON |
+| `GET` | `/audit` | Audit entries JSON (durably appended to `audit_file` when configured) |
 | `GET` | `/keys` | API-key metadata (never secrets/hashes) |
 | `GET` | `/quotas` | Quota usage/limits |
 | `GET` | `/qos` | QoS policies/active sessions |
@@ -394,21 +438,29 @@ It defaults to `127.0.0.1:9090` `/health` and uses bash `/dev/tcp` (no curl/wget
 the admin listener responds; monitor a real TLS SQL query and disk space for readiness.
 Admin `/metrics` is JSON; `axion-metrics` also has a Prometheus text formatter, but the
 current admin server does not expose a `/metrics/prometheus` route — scrape/translate
-JSON or use the metrics library/exporter in a sidecar. Dedicated metrics, audit, quota,
-and API-key state is held in memory by the server and resets on restart (except for
-config-file users/keys).
+JSON or use the metrics library/exporter in a sidecar. Users/JWT/TLS config reload at
+startup only. API keys, audit, quota, and metrics are in memory unless the corresponding
+`*_file` config key is set; when configured, API-key/audit writes are synchronous per
+mutation, quota state persists on resets/explicit flush, and quota/metrics snapshots
+flush on explicit `flush_ops_state()` or graceful shutdown (so a hard crash can lose
+updates since the last flush). QoS/session state remains in memory.
 
-## Graceful Restart and Shutdown Limitations
+## Graceful Restart and Shutdown
 
-`axion serve` does not install a `SIGTERM` handler, drain listener, or graceful shutdown
-hook. Stopping the process (systemd `SIGTERM`, container stop, Kubernetes delete) closes
-existing sessions and exits; it does not wait for active queries/transactions to finish,
-acknowledge in-flight clients, or flush a final checkpoint. Durability relies on WAL
-group-commit syncs for acknowledged writes and WAL recovery/torn-tail truncation on next
-open; uncommitted transactions are discarded. Restart causes a short outage and clients
-must reconnect. There is no zero-downtime restart, rolling deployment, config hot reload,
-TLS cert hot reload, or online backup endpoint. Take backups/upgrades during a planned
-window, and test client retry/reconnect behavior.
+On Unix, `axion serve` installs a std-only `SIGINT`/`SIGTERM` handler (no new
+dependencies) and drives `PgServer::serve_with_shutdown`: it stops accepting new
+connections, drains active handlers for up to `shutdown_grace_ms` (default 5000 ms; `0`
+detaches immediately), flushes configured operational state (`api_keys_file`,
+`audit_file`, `quota_file`, `metrics_file`), and exits `0`. Active handlers still blocked
+in a long query beyond the grace are detached and may be aborted when the process exits;
+configure read/write/idle timeouts to bound them. Non-Unix builds have no signal handler
+and rely on normal process termination (the accept loop still flushes state if it exits
+normally). Shutdown does not force a final storage checkpoint; durability relies on
+committed WAL group-commit syncs and WAL recovery/torn-tail truncation on next open, and
+uncommitted transactions are discarded. Restart still causes a short outage and clients
+must reconnect: there is no zero-downtime restart, rolling deployment, config/TLS/user
+hot reload, or online backup endpoint. Take backups/upgrades during a planned window, and
+test client retry/reconnect behavior.
 
 ## Incident Recovery
 
@@ -439,14 +491,16 @@ window, and test client retry/reconnect behavior.
 ## Security Checklist
 
 - [ ] `axion serve --config /etc/axion/axion.json` is used (not legacy plaintext flags).
-- [ ] `require_tls: true`, `allow_insecure: false`; valid PEM cert/key with private key
-      `0640 root:axion` or Secret-mounted `0440`.
+- [ ] `require_tls: true` (no `allow_insecure` in JSON); valid PEM cert/key with private
+      key `0640 root:axion` or Secret-mounted `0440`.
 - [ ] SCRAM users (least-privilege roles, strong passwords, file `0640 root:axion`) and/or
       JWT/OIDC with issuer/audience/expiry validation; no default/shared admin account.
 - [ ] `admin_token` is random (≥32 bytes), config/mounted file is not world-readable, and
       admin HTTP is loopback/private-only behind a TLS proxy if remote.
-- [ ] Data and backup key rings are distinct, stored outside git/images, permissions
-      restricted, and retired key IDs retained while old data exists.
+- [ ] At-rest data key (single 64-hex for `serve`) and backup key ring are distinct,
+      stored outside git/images with restricted permissions, and retired backup key IDs
+      retained while old backups exist. Operational state files are protected and backed
+      up separately if required.
 - [ ] At-rest and backup encryption enabled; encrypted backups verified and copied
       off-host; periodic restore+PITR drill completed; prune timer monitored.
 - [ ] Firewall/NetworkPolicy exposes only 5432 from intended clients; egress restricted
@@ -465,21 +519,22 @@ window, and test client retry/reconnect behavior.
 - **Single node only**: no supported HA/cluster/consensus replication for `axion serve`;
   Raft, `axion-db`, sharding, sync-server, and DR replication are library/simulator
   pieces. No automatic failover; DR is restore-from-backup. One writer per data dir.
-- **Config branch dependency**: `serve --config` plus TLS/SCRAM/JWT/users/at-rest
-  encryption flags are delivered by the sibling branch; the exact `jwt_*`, `users` /
-  `user_file` JSON shapes and config validation must match that build. This runbook uses
-  the assumed field names above.
-- **In-memory operational state**: API keys, quota counters, QoS/session state, audit
-  entries, and metrics live in process memory; API-key persistence is pending another
-  branch. Restart/redeploy loses minted keys/revocations/counters/audit/metrics; plan to
-  re-mint keys after upgrades (and do not rely on in-memory audit as durable compliance
-  storage). Revoking a key does not terminate already-authenticated sessions.
+- **Operational state persistence**: API keys, audit, quotas, and metrics persist only
+  when the corresponding `api_keys_file`/`audit_file`/`quota_file`/`metrics_file` config
+  key is set; without paths they reset on restart. API-key create/revoke and per-record
+  audit appends are synchronous fsync writes; quota/metrics snapshots persist on resets,
+  explicit flush, or graceful shutdown, not on every counter/query update, so a hard
+  crash can lose recent quota/metrics changes. QoS/session state is always in memory.
+  Revoking a key blocks new logins but does not terminate existing authenticated
+  sessions. Corrupt existing state fails startup closed.
+- **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
+  bounded by `shutdown_grace_ms`; handlers still blocked beyond the grace are detached.
+  Config, TLS certificates, and user/SCRAM/JWT settings reload only on restart. The
+  backup CLI requires the server stopped (scheduled systemd backups briefly stop/restart
+  `axion.service`, causing downtime) and there is no online backup endpoint.
 - **Admin HTTP is plaintext**: no TLS listener, one request per connection, no body
   parsing/authz beyond bearer token; `/health` is open. Put it behind loopback/private
   network and a TLS proxy if remote. `/metrics` is JSON only; no Prometheus endpoint.
-- **No graceful shutdown/hot reload/online backup**: `SIGTERM` drops sessions; config,
-  TLS certificates, and user/SCRAM/JWT config changes require restart; the backup CLI
-  requires the server stopped; scheduled backups cause brief downtime.
 - **At-rest/backup crypto limits**: XChaCha20-Poly1305 only, not FIPS 140 validated
   (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA for OIDC
   HTTPS (explicit CA required), key providers reload only explicitly, no automated CLI
@@ -496,9 +551,10 @@ window, and test client retry/reconnect behavior.
   backup endpoint in `serve`. Pruning keeps the last N manifests only.
 - **Storage/engine limits**: no automatic background LSM compaction guarantees/limits
   documented for production scale; no proven NFS/network filesystem support; no hard
-  memory cap or connection limit in `serve`; `SERIALIZABLE` lacks predicate/read-write
-  conflict tracking in the SQL engine; SQL features/limits remain as documented in
-  `docs/protocols.md`, `docs/transactions.md`, and `docs/operations.md`.
+  process memory cap in `serve` and `max_connections` is optional (unlimited when
+  unset); `SERIALIZABLE` lacks predicate/read-write conflict tracking in the SQL engine;
+  SQL features/limits remain as documented in `docs/protocols.md`,
+  `docs/transactions.md`, and `docs/operations.md`.
 - **Packaging limits**: the Dockerfile builds from source (needs registry/cargo network
   access at build time); no signed/published image, SBOM, or supply-chain attestations
   are produced by this repository. Pin/scan images in your registry before production.

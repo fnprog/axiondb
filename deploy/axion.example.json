@@ -7,7 +7,15 @@
   "tls_cert": "/etc/axion/tls/fullchain.pem",
   "tls_key": "/etc/axion/tls/privkey.pem",
   "require_tls": true,
-  "user_file": "/etc/axion/users.json",
+  "user_file": "/etc/axion/users.txt",
   "data_key_env": "AXION_DATA_KEY",
-  "allow_insecure": false
+  "api_keys_file": "/var/lib/axion/state/api_keys.json",
+  "audit_file": "/var/lib/axion/state/audit.jsonl",
+  "quota_file": "/var/lib/axion/state/quotas.json",
+  "metrics_file": "/var/lib/axion/state/metrics.json",
+  "max_connections": 128,
+  "read_timeout_ms": 30000,
+  "write_timeout_ms": 30000,
+  "idle_timeout_ms": 600000,
+  "shutdown_grace_ms": 5000
 }
