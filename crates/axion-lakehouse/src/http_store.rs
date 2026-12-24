@@ -7,9 +7,10 @@
 //!
 //! S3 signing hook: pass a [`RequestSigner`] via [`HttpObjectStore::with_signer`]. The adapter
 //! signs every fully-built request (method, path, query, headers, body) right before handing
-//! it to the transport, so an AWS SigV4 implementation can add `x-amz-date`,
-//! `x-amz-content-sha256`, `Authorization`, and the canonical `Host` header. TLS and
-//! SigV4 itself are intentionally left to the embedding edge service.
+//! it to the transport. The std-only AWS SigV4 implementation lives in [`crate::sigv4`] and can
+//! be used directly as `Box<dyn RequestSigner>`. TLS is intentionally absent: the built-in
+//! `TcpHttpTransport` speaks plain HTTP/1.1 only; use a TLS-terminating transport or proxy at
+//! the edge for HTTPS/S3 endpoints.
 
 use std::collections::BTreeMap;
 
@@ -519,11 +520,19 @@ impl HttpTransport for MockHttpTransport {
     }
 }
 
-/// Plain HTTP/1.1 transport over `std::net::TcpStream` (no TLS, no auth).
+/// Plain HTTP/1.1 transport over `std::net::TcpStream` (no TLS, no auth, no proxy support).
+///
+/// Supports `Content-Length`, `Transfer-Encoding: chunked`, and connection-close response
+/// bodies, follows a bounded number of HTTP redirects (relative and absolute `http://`
+/// locations), and enforces connect/read/write timeouts (default 30s). HTTPS locations are
+/// rejected because TLS is intentionally absent from this std-only transport; terminate TLS
+/// in the embedding edge service or supply a custom [`HttpTransport`].
 #[cfg(feature = "http-transport")]
+#[derive(Debug, Clone)]
 pub struct TcpHttpTransport {
     host: String,
     port: u16,
+    timeout: std::time::Duration,
 }
 
 #[cfg(feature = "http-transport")]
@@ -532,53 +541,453 @@ impl TcpHttpTransport {
         Self {
             host: host.into(),
             port,
+            timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    /// Sets the connect/read/write timeout applied to each request (including redirect hops).
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
+    }
+
+    fn send_once(
+        &self,
+        request: &mut HttpRequest,
+        connect_host: &str,
+        connect_port: u16,
+    ) -> Result<HttpResponse, StoreError> {
+        use std::io::Write;
+        use std::net::{TcpStream, ToSocketAddrs};
+
+        let default_host = if connect_port == 80 {
+            connect_host.to_string()
+        } else {
+            format!("{connect_host}:{connect_port}")
+        };
+        request
+            .headers
+            .entry("host".to_string())
+            .or_insert(default_host);
+        let wire_bytes = request.to_http_bytes();
+
+        let addrs = (connect_host, connect_port)
+            .to_socket_addrs()
+            .map_err(|e| StoreError::Io(format!("HTTP resolve failed: {e}")))?;
+        let mut stream = None;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, self.timeout) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut stream = stream.ok_or_else(|| {
+            StoreError::Io(format!(
+                "HTTP connect failed: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no resolved addresses".to_string())
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| StoreError::Io(format!("HTTP set read timeout failed: {e}")))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| StoreError::Io(format!("HTTP set write timeout failed: {e}")))?;
+        stream
+            .write_all(&wire_bytes)
+            .map_err(|e| StoreError::Io(format!("HTTP write failed: {e}")))?;
+        read_http_response(&mut stream, request.method.eq_ignore_ascii_case("HEAD"))
     }
 }
 
 #[cfg(feature = "http-transport")]
 impl HttpTransport for TcpHttpTransport {
     fn send(&mut self, request: &HttpRequest) -> Result<HttpResponse, StoreError> {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
+        const MAX_REDIRECTS: usize = 5;
+        let mut current = request.clone();
+        let mut connect_host = self.host.clone();
+        let mut connect_port = self.port;
+        for redirects in 0..=MAX_REDIRECTS {
+            let response = self.send_once(&mut current, &connect_host, connect_port)?;
+            let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+            let Some(location) = response
+                .header("location")
+                .map(str::trim)
+                .filter(|location| !location.is_empty())
+            else {
+                return Ok(response);
+            };
+            if !is_redirect {
+                return Ok(response);
+            }
+            if redirects == MAX_REDIRECTS {
+                return Err(StoreError::Io(format!(
+                    "HTTP redirect limit ({MAX_REDIRECTS}) exceeded"
+                )));
+            }
+            let location = location.to_string();
+            apply_redirect(
+                &mut current,
+                &mut connect_host,
+                &mut connect_port,
+                &location,
+                response.status,
+            )?;
+        }
+        unreachable!()
+    }
+}
 
-        let mut request = request.clone();
+#[cfg(feature = "http-transport")]
+fn split_target(target: &str) -> Result<(String, BTreeMap<String, String>), StoreError> {
+    let without_fragment = target.split('#').next().unwrap_or(target);
+    let (path, query) = match without_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (without_fragment, None),
+    };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    let mut params = BTreeMap::new();
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let decode_query = |text: &str| -> Result<String, StoreError> {
+                percent_decode(&text.replace('+', " "))
+            };
+            params.insert(decode_query(key)?, decode_query(value)?);
+        }
+    }
+    Ok((path, params))
+}
+
+#[cfg(feature = "http-transport")]
+fn apply_redirect(
+    request: &mut HttpRequest,
+    connect_host: &mut String,
+    connect_port: &mut u16,
+    location: &str,
+    status: u16,
+) -> Result<(), StoreError> {
+    let old_host = request.header("host").map(str::to_string);
+    let (new_path, new_query) = if let Some(rest) = location.strip_prefix("http://") {
+        let authority_end = rest
+            .find(|ch| ch == '/' || ch == '?' || ch == '#')
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() {
+            return Err(StoreError::Io(
+                "HTTP redirect location has empty authority".to_string(),
+            ));
+        }
+        let target = &rest[authority_end..];
+        let (host_part, port) = split_authority(authority)?;
+        *connect_host = host_part;
+        *connect_port = port;
         request
             .headers
-            .entry("host".to_string())
-            .or_insert_with(|| format!("{}:{}", self.host, self.port));
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))
-            .map_err(|e| StoreError::Io(format!("HTTP connect failed: {e}")))?;
-        stream
-            .write_all(&request.to_http_bytes())
-            .map_err(|e| StoreError::Io(format!("HTTP write failed: {e}")))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| StoreError::Io(format!("HTTP read failed: {e}")))?;
-        let head_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| StoreError::Io("malformed HTTP response".to_string()))?;
-        let head = std::str::from_utf8(&raw[..head_end])
-            .map_err(|_| StoreError::Io("non-UTF8 HTTP response headers".to_string()))?;
-        let mut lines = head.split("\r\n");
-        let status = lines
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| StoreError::Io("malformed HTTP status line".to_string()))?;
-        let mut headers = BTreeMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            .insert("host".to_string(), authority.to_string());
+        split_target(target)?
+    } else if location.starts_with("https://") {
+        return Err(StoreError::Io(
+            "HTTP redirect to https:// is unsupported: TcpHttpTransport is plain HTTP only (no TLS)"
+                .to_string(),
+        ));
+    } else if location.starts_with("//") {
+        let rest = &location[2..];
+        let authority_end = rest
+            .find(|ch| ch == '/' || ch == '?' || ch == '#')
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let (host_part, port) = split_authority(authority)?;
+        *connect_host = host_part;
+        *connect_port = port;
+        request
+            .headers
+            .insert("host".to_string(), authority.to_string());
+        split_target(&rest[authority_end..])?
+    } else if location.starts_with('/') {
+        split_target(location)?
+    } else {
+        let base = match request.path.rfind('/') {
+            Some(idx) => &request.path[..=idx],
+            None => "/",
+        };
+        split_target(&format!("{base}{location}"))?
+    };
+
+    let new_host = request.header("host").map(str::to_string);
+    if old_host.is_some() && old_host != new_host {
+        // Do not leak credentials to a different authority; callers needing signed redirects
+        // should re-sign with their own transport/signer wrapper.
+        request.headers.remove("authorization");
+        request.headers.remove("cookie");
+    }
+    request.path = new_path;
+    request.query = new_query;
+
+    let switch_to_get = status == 303
+        || (matches!(status, 301 | 302) && request.method.eq_ignore_ascii_case("POST"));
+    if switch_to_get && !request.method.eq_ignore_ascii_case("HEAD") {
+        request.method = "GET".to_string();
+        request.body.clear();
+        request.headers.remove("content-type");
+        request.headers.remove("content-length");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http-transport")]
+fn split_authority(authority: &str) -> Result<(String, u16), StoreError> {
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| StoreError::Io("malformed IPv6 authority in redirect".to_string()))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| StoreError::Io("invalid port in redirect authority".to_string()))?,
+            None if after.is_empty() => 80,
+            None => {
+                return Err(StoreError::Io(
+                    "invalid redirect authority".to_string(),
+                ))
+            }
+        };
+        return Ok((host.to_string(), port));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || port.is_empty() {
+                return Err(StoreError::Io("invalid redirect authority".to_string()));
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| StoreError::Io("invalid port in redirect authority".to_string()))?;
+            Ok((host.to_string(), port))
+        }
+        None => Ok((host_port.to_string(), 80)),
+    }
+}
+
+#[cfg(feature = "http-transport")]
+fn read_http_response(
+    stream: &mut std::net::TcpStream,
+    is_head: bool,
+) -> Result<HttpResponse, StoreError> {
+    let mut raw = Vec::new();
+    let (head_end, sep_len) = loop {
+        if let Some(found) = find_header_end(&raw) {
+            break found;
+        }
+        if raw.len() > 64 * 1024 {
+            return Err(StoreError::Io(
+                "HTTP response headers exceed 64KiB limit".to_string(),
+            ));
+        }
+        if !read_more(stream, &mut raw)? {
+            return Err(StoreError::Io(
+                "connection closed before HTTP response headers completed".to_string(),
+            ));
+        }
+    };
+    let head = std::str::from_utf8(&raw[..head_end])
+        .map_err(|_| StoreError::Io("non-UTF8 HTTP response headers".to_string()))?;
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| StoreError::Io("malformed HTTP status line".to_string()))?;
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            match headers.entry(name) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let existing: &mut String = entry.get_mut();
+                    if !existing.is_empty() {
+                        existing.push_str(", ");
+                    }
+                    existing.push_str(&value);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
             }
         }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body: raw[head_end + 4..].to_vec(),
+    }
+    let mut body = raw[head_end + sep_len..].to_vec();
+    let no_body = is_head
+        || (100..200).contains(&status)
+        || matches!(status, 204 | 304);
+    if no_body {
+        body.clear();
+    } else if headers
+        .get("transfer-encoding")
+        .map(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
         })
+        .unwrap_or(false)
+    {
+        body = read_chunked_body(stream, body)?;
+        headers.remove("transfer-encoding");
+        headers.insert("content-length".to_string(), body.len().to_string());
+    } else if let Some(len) = headers.get("content-length") {
+        let len = len
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| StoreError::Io("invalid Content-Length header".to_string()))?;
+        while body.len() < len {
+            if !read_more(stream, &mut body)? {
+                return Err(StoreError::Io(format!(
+                    "HTTP response body truncated: expected {len} bytes, got {}",
+                    body.len()
+                )));
+            }
+        }
+        body.truncate(len);
+    } else {
+        while read_more(stream, &mut body)? {}
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+#[cfg(feature = "http-transport")]
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    raw.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| (pos, 2))
+}
+
+#[cfg(feature = "http-transport")]
+fn read_more(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>) -> Result<bool, StoreError> {
+    use std::io::Read;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(false),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                return Ok(true);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(StoreError::Io("HTTP read timed out".to_string()))
+            }
+            Err(err) => return Err(StoreError::Io(format!("HTTP read failed: {err}"))),
+        }
+    }
+}
+
+#[cfg(feature = "http-transport")]
+fn read_chunk_line(
+    stream: &mut std::net::TcpStream,
+    raw: &mut Vec<u8>,
+    pos: &mut usize,
+) -> Result<Vec<u8>, StoreError> {
+    loop {
+        if let Some(rel) = raw[*pos..].iter().position(|b| *b == b'\n') {
+            let mut end = *pos + rel;
+            if end > *pos && raw[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let line = raw[*pos..end].to_vec();
+            *pos += rel + 1;
+            return Ok(line);
+        }
+        if !read_more(stream, raw)? {
+            return Err(StoreError::Io(
+                "truncated chunked HTTP response".to_string(),
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "http-transport")]
+fn read_chunked_body(
+    stream: &mut std::net::TcpStream,
+    mut raw: Vec<u8>,
+) -> Result<Vec<u8>, StoreError> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let line = read_chunk_line(stream, &mut raw, &mut pos)?;
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| StoreError::Io("invalid chunk size line".to_string()))?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() {
+            return Err(StoreError::Io("empty chunk size".to_string()));
+        }
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| StoreError::Io(format!("invalid chunk size {size_text:?}")))?;
+        if size == 0 {
+            loop {
+                let trailer = read_chunk_line(stream, &mut raw, &mut pos)?;
+                if trailer.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        while raw.len() < pos.saturating_add(size).saturating_add(2) {
+            if !read_more(stream, &mut raw)? {
+                return Err(StoreError::Io(
+                    "truncated chunk data in HTTP response".to_string(),
+                ));
+            }
+        }
+        if pos + size > raw.len() {
+            return Err(StoreError::Io(
+                "chunk size exceeds buffered HTTP response".to_string(),
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if raw.get(pos) == Some(&b'\r') && raw.get(pos + 1) == Some(&b'\n') {
+            pos += 2;
+        } else if raw.get(pos) == Some(&b'\n') {
+            pos += 1;
+        } else {
+            return Err(StoreError::Io(
+                "malformed chunk terminator in HTTP response".to_string(),
+            ));
+        }
     }
 }
 
@@ -674,5 +1083,118 @@ mod tests {
         .unwrap();
         let scan = lh.scan_rows("events", &TableRef::main()).unwrap();
         assert_eq!(scan.rows.len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "http-transport"))]
+mod transport_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn spawn_server<F>(handler: F) -> (u16, thread::JoinHandle<()>)
+    where
+        F: FnOnce(TcpListener) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || handler(listener));
+        (port, handle)
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+
+    #[test]
+    fn tcp_transport_decodes_chunked_responses() {
+        let (port, handle) = spawn_server(|listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.starts_with("GET /chunk HTTP/1.1"), "{req}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: yes\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let mut transport = TcpHttpTransport::new("127.0.0.1", port);
+        let response = transport
+            .send(&HttpRequest::new("GET", "/chunk"))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"hello world");
+        assert_eq!(response.header("x-test"), Some("yes"));
+        assert_eq!(response.header("transfer-encoding"), None);
+        assert_eq!(response.header("content-length"), Some("11"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_transport_follows_absolute_redirect_and_sorts_query() {
+        let (tx, rx) = mpsc::channel();
+        let (port, handle) = spawn_server(move |listener| {
+            let port = listener.local_addr().unwrap().port();
+            let (mut first, _) = listener.accept().unwrap();
+            let req = read_request(&mut first);
+            assert!(req.starts_with("GET /start HTTP/1.1"), "{req}");
+            let redirect = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/final?b=two%20words&a=one\r\nContent-Length: 0\r\n\r\n"
+            );
+            first.write_all(redirect.as_bytes()).unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let req = read_request(&mut second);
+            tx.send(req).unwrap();
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal")
+                .unwrap();
+        });
+        let mut transport = TcpHttpTransport::new("127.0.0.1", port);
+        let response = transport
+            .send(&HttpRequest::new("GET", "/start"))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"final");
+        let req = rx.recv().unwrap();
+        assert!(req.starts_with("GET /final?a=one&b=two%20words HTTP/1.1"), "{req}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_transport_rejects_https_redirect_and_times_out() {
+        let (port, handle) = spawn_server(|listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://example.com/x\r\nContent-Length: 0\r\n\r\n",
+            );
+        });
+        let mut transport = TcpHttpTransport::new("127.0.0.1", port);
+        let err = transport.send(&HttpRequest::new("GET", "/x")).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(ref msg) if msg.contains("no TLS")),
+            "{err:?}"
+        );
+        handle.join().unwrap();
+
+        let (port, handle) = spawn_server(|listener| {
+            let (stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        });
+        let mut transport = TcpHttpTransport::new("127.0.0.1", port)
+            .with_timeout(Duration::from_millis(40));
+        let err = transport.send(&HttpRequest::new("GET", "/slow")).unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)), "{err:?}");
+        handle.join().unwrap();
     }
 }

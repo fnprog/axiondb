@@ -16,7 +16,9 @@ use axion_hal::Environment;
 use axion_lakehouse::{
     batch_from_rows, ColumnSpec, Lakehouse, LakehouseError, ObjectStore, ScanResult, TableRef,
 };
-use axion_schema::{ColumnType, SchemaError, TableEngine, Value};
+use axion_schema::{
+    codec::encode_key_value, ColumnDef, ColumnType, SchemaError, TableEngine, TableSchema, Value,
+};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
@@ -144,6 +146,50 @@ impl Default for ParquetImportOptions {
             create_table: true,
         }
     }
+}
+
+/// How [`import_table_engine_parquet`] writes rows into an Axion `TableEngine` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetTableImportMode {
+    /// Strict insert: duplicate primary keys or unique constraints fail the import.
+    #[default]
+    Insert,
+    /// Append new rows, skipping rows whose primary key already exists (or repeats earlier in
+    /// the same file). Other constraint violations still fail the import.
+    Append,
+    /// Replace existing rows matched by primary key and insert missing rows.
+    Upsert,
+}
+
+/// Options for [`import_table_engine_parquet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetTableImportOptions {
+    /// Primary key override/fallback when the Parquet `axion.primary_key` metadata is absent.
+    pub primary_key: Option<String>,
+    /// Insert/append/upsert behavior against existing rows.
+    pub mode: ParquetTableImportMode,
+    /// Create the table from the Parquet schema and `main` branch-like catalog entry if absent.
+    pub create_table: bool,
+}
+
+impl Default for ParquetTableImportOptions {
+    fn default() -> Self {
+        Self {
+            primary_key: None,
+            mode: ParquetTableImportMode::default(),
+            create_table: true,
+        }
+    }
+}
+
+/// Row counts reported by [`import_table_engine_parquet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetTableImportSummary {
+    pub table: String,
+    pub created: bool,
+    pub inserted: u64,
+    pub updated: u64,
+    pub skipped: u64,
 }
 
 /// Parsed Parquet file contents with schema nullability and Axion metadata.
@@ -313,16 +359,54 @@ pub fn export_lakehouse_parquet<S: ObjectStore>(
 }
 
 /// Exports an Axion `TableEngine` table (optionally projected) to Parquet bytes.
+///
+/// Preserves column nullability and records `axion.primary_key` when the primary-key column is
+/// part of the exported projection.
 pub fn export_table_engine_parquet<E: Environment>(
     engine: &TableEngine<E>,
     table: &str,
     projected: Option<&[&str]>,
     options: &ParquetExportOptions,
 ) -> Result<Vec<u8>, ParquetConnectorError> {
+    let table_schema = engine
+        .get_table(table)
+        .map_err(|e: SchemaError| ParquetConnectorError::Schema(e.to_string()))?;
     let batch = engine
         .export_table_batch(table, projected)
         .map_err(|e: SchemaError| ParquetConnectorError::Schema(e.to_string()))?;
-    export_column_batch_parquet(&batch, options)
+    let specs: Vec<ColumnSpec> = match projected {
+        Some(names) => {
+            let mut specs = Vec::with_capacity(names.len());
+            for name in names {
+                let col = table_schema
+                    .columns
+                    .iter()
+                    .find(|col| col.name == *name)
+                    .ok_or_else(|| {
+                        ParquetConnectorError::Schema(format!(
+                            "projection column {name} not found in table {table}"
+                        ))
+                    })?;
+                specs.push(ColumnSpec::new(col.name.clone(), col.col_type, col.nullable));
+            }
+            specs
+        }
+        None => table_schema
+            .columns
+            .iter()
+            .map(|col| ColumnSpec::new(col.name.clone(), col.col_type, col.nullable))
+            .collect(),
+    };
+    let pk_name = &table_schema.columns[table_schema.pk_idx].name;
+    let include_pk = projected
+        .map(|names| names.iter().any(|name| *name == pk_name.as_str()))
+        .unwrap_or(true);
+    export_column_batch_parquet_with_specs(
+        &batch,
+        &specs,
+        include_pk.then_some(pk_name.as_str()),
+        options,
+    )
 }
 
 fn metadata_from_reader(
@@ -532,4 +616,288 @@ pub fn import_lakehouse_parquet<S: ObjectStore>(
         ParquetImportMode::Upsert => lh.upsert_rows(table, branch, rows)?,
     };
     Ok(id)
+}
+
+
+fn engine_error(err: SchemaError) -> ParquetConnectorError {
+    ParquetConnectorError::Schema(err.to_string())
+}
+
+fn column_types_convertible(source: ColumnType, target: ColumnType) -> bool {
+    source == target
+        || matches!(
+            (source, target),
+            (ColumnType::Int, ColumnType::Float)
+                | (ColumnType::Text, ColumnType::Date)
+                | (ColumnType::Text, ColumnType::Timestamp)
+        )
+}
+
+fn table_columns_from_parquet(
+    data: &ParquetTableData,
+    options: &ParquetTableImportOptions,
+) -> Result<Vec<ColumnDef>, ParquetConnectorError> {
+    if data.schema.is_empty() {
+        return Err(ParquetConnectorError::Schema(
+            "Parquet schema has no columns".to_string(),
+        ));
+    }
+    if data.schema.iter().any(|col| col.name.is_empty()) {
+        return Err(ParquetConnectorError::Schema(
+            "Parquet file has an empty column name".to_string(),
+        ));
+    }
+    let pk = options
+        .primary_key
+        .clone()
+        .or_else(|| data.primary_key.clone())
+        .ok_or_else(|| {
+            ParquetConnectorError::InvalidInput(
+                "import has no primary key metadata; pass --primary-key".to_string(),
+            )
+        })?;
+    if !data.schema.iter().any(|col| col.name == pk) {
+        return Err(ParquetConnectorError::Schema(format!(
+            "primary key column {pk} not found in Parquet schema"
+        )));
+    }
+    Ok(data
+        .schema
+        .iter()
+        .map(|spec| {
+            let primary_key = spec.name == pk;
+            ColumnDef {
+                name: spec.name.clone(),
+                col_type: spec.col_type,
+                nullable: if primary_key { false } else { spec.nullable },
+                primary_key,
+                unique: false,
+                default: None,
+                generated: None,
+            }
+        })
+        .collect())
+}
+
+fn validate_existing_table(
+    data: &ParquetTableData,
+    schema: &TableSchema,
+    options: &ParquetTableImportOptions,
+) -> Result<(), ParquetConnectorError> {
+    let existing_pk = &schema.columns[schema.pk_idx].name;
+    if let Some(pk) = options.primary_key.as_deref().or(data.primary_key.as_deref()) {
+        if pk != existing_pk {
+            return Err(ParquetConnectorError::Schema(format!(
+                "primary key {pk:?} does not match existing table primary key {existing_pk:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn map_rows_to_table(
+    data: &ParquetTableData,
+    schema: &TableSchema,
+) -> Result<Vec<Vec<Value>>, ParquetConnectorError> {
+    let mut source_indices = BTreeMap::new();
+    for (idx, col) in data.schema.iter().enumerate() {
+        source_indices.insert(col.name.as_str(), idx);
+    }
+    let mut column_sources = Vec::with_capacity(schema.columns.len());
+    for col in &schema.columns {
+        if col.generated.is_some() {
+            column_sources.push(None);
+            continue;
+        }
+        match source_indices.get(col.name.as_str()) {
+            Some(&idx) => {
+                let source_type = data.schema[idx].col_type;
+                if !column_types_convertible(source_type, col.col_type) {
+                    return Err(ParquetConnectorError::Schema(format!(
+                        "Parquet column {} type {:?} cannot be converted to table column {} type {:?}",
+                        data.schema[idx].name, source_type, col.name, col.col_type
+                    )));
+                }
+                column_sources.push(Some(idx));
+            }
+            None => {
+                if col.default.is_none() && !col.nullable && col.generated.is_none() {
+                    return Err(ParquetConnectorError::Schema(format!(
+                        "Parquet input is missing non-nullable column {} without default",
+                        col.name
+                    )));
+                }
+                column_sources.push(None);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(data.rows.len());
+    for row in &data.rows {
+        let mut mapped = Vec::with_capacity(schema.columns.len());
+        for (col, source) in schema.columns.iter().zip(&column_sources) {
+            if col.generated.is_some() {
+                mapped.push(Value::Null);
+                continue;
+            }
+            let value = match source {
+                Some(idx) => row[*idx].clone(),
+                None => col.default.clone().unwrap_or(Value::Null),
+            };
+            let coerced = value
+                .coerce_for_column(col.col_type)
+                .map_err(engine_error)?;
+            mapped.push(coerced);
+        }
+        out.push(mapped);
+    }
+    Ok(out)
+}
+
+/// Imports Parquet bytes into an Axion `TableEngine` table atomically.
+///
+/// The schema maps through the lossless Arrow types (`Int64`, `Float64`, `Boolean`, `Utf8`,
+/// `Binary`, `Date32`, `Timestamp(Microsecond, None)`), preserving non-primary-key nullability.
+/// Primary-key metadata comes from `ParquetTableImportOptions::primary_key` or the
+/// `axion.primary_key` Parquet key-value metadata. Missing columns use table defaults or NULL;
+/// existing table `NOT NULL`, `UNIQUE`, `CHECK`, foreign-key, generated-column, and type
+/// coercion rules are enforced by the engine. The import runs in one explicit transaction and
+/// rolls back on any error. Returns inserted/updated/skipped row counts.
+pub fn import_table_engine_parquet<E: Environment>(
+    engine: &mut TableEngine<E>,
+    table: &str,
+    bytes: &[u8],
+    options: &ParquetTableImportOptions,
+) -> Result<ParquetTableImportSummary, ParquetConnectorError> {
+    if table.is_empty() {
+        return Err(ParquetConnectorError::InvalidInput(
+            "table name must not be empty".to_string(),
+        ));
+    }
+    let data = read_parquet_table(bytes)?;
+    if let Some(pk) = data.primary_key.as_deref() {
+        if !data.schema.iter().any(|col| col.name == pk) {
+            return Err(ParquetConnectorError::Schema(format!(
+                "Parquet primary key metadata column {pk} not found in schema"
+            )));
+        }
+    }
+    if engine.in_transaction() {
+        return Err(ParquetConnectorError::InvalidInput(
+            "cannot import Parquet inside an active TableEngine transaction".to_string(),
+        ));
+    }
+    engine.begin_transaction().map_err(engine_error)?;
+    let result = (|| -> Result<ParquetTableImportSummary, ParquetConnectorError> {
+        let existing = match engine.get_table(table) {
+            Ok(schema) => Some(schema),
+            Err(SchemaError::TableNotFound(_)) => None,
+            Err(err) => return Err(engine_error(err)),
+        };
+        let (schema, created) = match existing {
+            Some(schema) => {
+                validate_existing_table(&data, &schema, options)?;
+                (schema, false)
+            }
+            None => {
+                if !options.create_table {
+                    return Err(ParquetConnectorError::Schema(format!(
+                        "table {table} does not exist and create_table is false"
+                    )));
+                }
+                let columns = table_columns_from_parquet(&data, options)?;
+                let created_schema = engine
+                    .create_table(table, columns, false)
+                    .map_err(engine_error)?;
+                (created_schema, true)
+            }
+        };
+        let rows = map_rows_to_table(&data, &schema)?;
+        let pk_idx = schema.pk_idx;
+        let pk_name = schema.columns[pk_idx].name.clone();
+        let mut summary = ParquetTableImportSummary {
+            table: table.to_string(),
+            created,
+            inserted: 0,
+            updated: 0,
+            skipped: 0,
+        };
+        match options.mode {
+            ParquetTableImportMode::Insert => {
+                let count = rows.len() as u64;
+                engine.insert_rows(table, rows).map_err(engine_error)?;
+                summary.inserted = count;
+            }
+            ParquetTableImportMode::Append => {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut to_insert = Vec::new();
+                for row in rows {
+                    if row[pk_idx].is_null() {
+                        return Err(engine_error(SchemaError::NotNullViolation {
+                            column: pk_name.clone(),
+                        }));
+                    }
+                    let key = encode_key_value(&row[pk_idx]);
+                    if !seen.insert(key) {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    let exists = engine
+                        .get_by_pk(table, &row[pk_idx])
+                        .map_err(engine_error)?
+                        .is_some();
+                    if exists {
+                        summary.skipped += 1;
+                    } else {
+                        to_insert.push(row);
+                    }
+                }
+                summary.inserted = to_insert.len() as u64;
+                engine.insert_rows(table, to_insert).map_err(engine_error)?;
+            }
+            ParquetTableImportMode::Upsert => {
+                for row in rows {
+                    if row[pk_idx].is_null() {
+                        return Err(engine_error(SchemaError::NotNullViolation {
+                            column: pk_name.clone(),
+                        }));
+                    }
+                    let existing = engine
+                        .get_by_pk(table, &row[pk_idx])
+                        .map_err(engine_error)?;
+                    match existing {
+                        Some(old_row) => {
+                            engine
+                                .update_rows_by_pk(table, vec![(old_row, row)])
+                                .map_err(engine_error)?;
+                            summary.updated += 1;
+                        }
+                        None => {
+                            engine
+                                .insert_rows(table, vec![row])
+                                .map_err(engine_error)?;
+                            summary.inserted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(summary)
+    })();
+    match result {
+        Ok(summary) => match engine.commit_transaction() {
+            Ok(()) => Ok(summary),
+            Err(err) => {
+                if engine.in_transaction() {
+                    let _ = engine.rollback_transaction();
+                }
+                Err(engine_error(err))
+            }
+        },
+        Err(err) => {
+            if engine.in_transaction() {
+                let _ = engine.rollback_transaction();
+            }
+            Err(err)
+        }
+    }
 }

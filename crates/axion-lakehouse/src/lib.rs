@@ -15,6 +15,7 @@ pub mod http_store;
 pub mod manifest;
 pub mod object_store;
 pub mod segment;
+pub mod sigv4;
 mod wire;
 
 pub use error::{LakehouseError, StoreError};
@@ -28,6 +29,10 @@ pub use manifest::{
 };
 pub use object_store::{
     EnvObjectStore, LocalObjectStore, MemoryObjectStore, ObjectMeta, ObjectStore,
+};
+pub use sigv4::{
+    format_amz_timestamp, hex_encode, hmac_sha256, sha256, sha256_hex, AwsCredentials,
+    AwsSigV4Signer, SigV4Signer,
 };
 pub use segment::{batch_from_rows, decode_segment, encode_segment, rows_from_batch};
 

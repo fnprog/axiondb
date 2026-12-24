@@ -70,18 +70,33 @@ let manifest_id = import_lakehouse_parquet(&mut lakehouse, "events_copy", "main"
   row-group column-chunk statistics (`EnabledStatistics::Chunk`) or none, and extra key-value
   metadata. The footer always records `axion.format_version=1`; lakehouse export adds
   `axion.primary_key` and preserves arbitrary caller metadata.
-- `export_table_engine_parquet` exports Axion `TableEngine` tables via `TableColumnarExport`;
-  `export_column_batch_parquet` / `export_record_batch_parquet` cover raw batches.
+- `export_table_engine_parquet` exports Axion `TableEngine` tables via `TableColumnarExport`,
+  preserving column nullability and `axion.primary_key` metadata when the primary-key column is
+  included; `export_column_batch_parquet` / `export_record_batch_parquet` cover raw batches.
 - Import: `import_lakehouse_parquet` creates a table on `main` when absent (using
   `axion.primary_key` metadata or `ParquetImportOptions::primary_key`) or maps columns by name
   onto an existing manifest schema (missing columns use the column default or NULL). Append
   rejects duplicate keys; `ParquetImportMode::Upsert` replaces by primary key. Corrupt input,
   type mismatches, missing primary keys, non-nullable missing columns, and zero-sized row groups
   return typed `ParquetConnectorError`s. Empty Parquet files with a valid schema are supported.
+- TableEngine import: `import_table_engine_parquet(&mut engine, table, &bytes, &options)`
+  creates the table from the Parquet schema when absent (PK metadata/override, DATE/TIMESTAMP
+  Arrow mapping, preserved nullability, PK forced non-nullable) or maps columns by name onto an
+  existing table schema, filling missing columns from defaults/NULL. It converts losslessly
+  where the engine supports coercion (`INT -> FLOAT`, `TEXT -> DATE/TIMESTAMP`), enforces
+  `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key/generated-column rules, and runs in one explicit
+  transaction that rolls back on any error. `ParquetTableImportMode`: `Insert` is strict SQL
+  insert (duplicates fail), `Append` skips rows whose primary key already exists (or repeats
+  earlier in the file) while still enforcing other constraints, and `Upsert` replaces rows
+  matched by primary key and inserts missing ones. `ParquetTableImportSummary` reports
+  `inserted`/`updated`/`skipped` counts and whether the table was created. Existing-table PK
+  metadata mismatch, missing non-nullable columns, incompatible types, corrupt input, and
+  empty input return typed errors; successful imports persist across engine reopen/recovery.
 - Limitations: flat scalar columns only (no nested/list/map/struct), no encryption, no dictionary
   filter pruning, and no logical-type aliases beyond the listed Arrow types (for example
   `Timestamp` with timezone or millisecond units is rejected). Export materializes the snapshot
-  rows before writing.
+  rows before writing. TableEngine import does not create foreign-key/check/generated expressions
+  from Parquet metadata; create constraints on an existing table first if needed.
 
 ## DataFusion integration (`axion-arrow` feature `datafusion`)
 
@@ -116,16 +131,24 @@ injectable transport and `RequestSigner` hook:
 - `MockHttpTransport` is a deterministic in-process server backing the whole contract and the
   lakehouse table layer in tests. `HttpObjectStore::with_signer` runs a `RequestSigner` over the
   fully-built request before every send.
-- S3 signing hook: implement `RequestSigner::sign` with AWS SigV4 using the request method,
-  percent-encoded path, sorted query string, canonical headers (`host`, `x-amz-date`,
-  `x-amz-content-sha256`), and body hash. The adapter's conditional headers (`If-Match`,
-  `If-None-Match`) and `Range` requests are already populated when the signer runs. Real S3
-  ignores the custom `x-axion-version` header; a production signer/transport should map object
-  versioning/ETags onto that header or use bucket version IDs. No TLS or SigV4 implementation
-  is bundled.
+- AWS SigV4 signer: `AwsSigV4Signer` / `AwsCredentials` are std-only (built-in SHA-256,
+  HMAC-SHA256, canonical request/string-to-sign/signing key) and implement `RequestSigner`.
+  Configure region/service/credentials, optional session token, optional fixed timestamp via
+  `with_timestamp("YYYYMMDDTHHMMSSZ")` (otherwise current UTC is snapshotted at construction),
+  and a `with_host(...)` fallback when requests lack a `Host` header. Signing adds
+  `x-amz-date`, `x-amz-content-sha256` (disable for non-S3 services with
+  `with_content_sha256(false)`), optional `x-amz-security-token`, and `Authorization`; canonical
+  query keys/values are percent-encoded and sorted, headers are lowercased/sorted with
+  normalized whitespace, and the already percent-encoded request path is used as canonical URI.
+  The signer runs after the adapter adds `If-Match`/`If-None-Match`/`Range`. Real S3 ignores the
+  custom `x-axion-version` header; a production transport should map object versioning/ETags
+  onto that header or use bucket version IDs. TLS is not bundled.
 - `http-transport` optional feature adds plain-HTTP/1.1 `TcpHttpTransport` using `std::net`
-  (no TLS, no auth, assumes `Content-Length`/connection-close responses and no chunked
-  transfer encoding); it is off by default and only lives in this edge crate.
+  (no TLS, no auth, no proxy): supports `Content-Length`, chunked transfer decoding,
+  connection-close bodies, bounded redirects (relative/absolute `http://`; HTTPS redirects are
+  rejected) with credential stripping on cross-authority hops, and configurable
+  connect/read/write timeouts (default 30s). It is off by default and only lives in this edge
+  crate.
 
 ## CLI (`axion` features `lakehouse`, `lakehouse-parquet`, `lakehouse-datafusion`)
 
@@ -139,10 +162,16 @@ cargo run -p axion-cli --features lakehouse-parquet -- lakehouse export-parquet 
 cargo run -p axion-cli --features lakehouse-parquet -- lakehouse import-parquet \
   --store-dir ./lake --table events --in events.parquet --mode upsert
 
+cargo run -p axion-cli --features lakehouse-parquet -- lakehouse import-table-parquet \
+  --data-dir ./data --prefix axion --table events --in events.parquet \
+  --primary-key id --mode append
+
 cargo run -p axion-cli --features lakehouse-datafusion -- lakehouse query \
   --store-dir ./lake --table events --branch main \
   --sql "SELECT region, SUM(amount) AS total FROM events GROUP BY region ORDER BY region"
 ```
 
-All commands take `--store-dir`, `--table`, and optional `--branch` / `--tag` / `--snapshot`;
-query prints tab-separated headers/rows with `NULL` for nulls.
+Lakehouse commands take `--store-dir`, `--table`, and optional `--branch` / `--tag` / `--snapshot`;
+query prints tab-separated headers/rows with `NULL` for nulls. `import-table-parquet` targets an
+Axion `TableEngine` prefix with `--data-dir`/`--prefix` and accepts `--mode insert|append|upsert`
+(default `append`), `--primary-key`, and `--no-create`.

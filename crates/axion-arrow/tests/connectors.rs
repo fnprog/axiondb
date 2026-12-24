@@ -3,10 +3,12 @@ mod parquet_tests {
     use std::collections::BTreeMap;
 
     use axion_arrow::{
-        export_column_batch_parquet, export_lakehouse_parquet, export_table_engine_parquet,
-        import_lakehouse_parquet, parquet_file_summary, parquet_to_column_batch,
+        export_column_batch_parquet, export_column_batch_parquet_with_specs,
+        export_lakehouse_parquet, export_table_engine_parquet, import_lakehouse_parquet,
+        import_table_engine_parquet, parquet_file_summary, parquet_to_column_batch,
         read_parquet_table, ParquetCompression, ParquetExportOptions, ParquetImportMode,
-        ParquetImportOptions, PARQUET_PRIMARY_KEY_KEY,
+        ParquetImportOptions, ParquetTableImportMode, ParquetTableImportOptions,
+        PARQUET_PRIMARY_KEY_KEY,
     };
     use axion_columnar::ColumnBatch;
     use axion_hal::{FaultConfig, SimEnv};
@@ -202,6 +204,9 @@ mod parquet_tests {
         let bytes = export_table_engine_parquet(&engine, "metrics", None, &ParquetExportOptions::default())
             .unwrap();
         let data = read_parquet_table(&bytes).unwrap();
+        assert_eq!(data.primary_key.as_deref(), Some("id"));
+        assert_eq!(data.schema[0].nullable, false);
+        assert_eq!(data.schema[1].nullable, true);
         assert_eq!(
             data.rows,
             vec![vec![
@@ -394,6 +399,435 @@ mod parquet_tests {
             ),
             Err(axion_arrow::ParquetConnectorError::Schema(_))
         ));
+    }
+
+
+    fn parquet_for_specs(specs: &[ColumnSpec], rows: &[Vec<Value>], pk: Option<&str>) -> Vec<u8> {
+        let pairs: Vec<(String, ColumnType)> = specs
+            .iter()
+            .map(|c| (c.name.clone(), c.col_type))
+            .collect();
+        let batch = batch_from_rows(&pairs, rows).unwrap();
+        export_column_batch_parquet_with_specs(
+            &batch,
+            specs,
+            pk,
+            &ParquetExportOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn parquet_import_table_engine_creates_schema_and_persists_across_reopen() {
+        let bytes = parquet_for_specs(&full_schema(), &full_rows(), Some("id"));
+        let mut env = SimEnv::new(9701, FaultConfig::lossless());
+        {
+            let mut engine = TableEngine::open(&mut env, "parquet_import_create").unwrap();
+            let summary = import_table_engine_parquet(
+                &mut engine,
+                "all_types",
+                &bytes,
+                &ParquetTableImportOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(summary.table, "all_types");
+            assert!(summary.created);
+            assert_eq!(summary.inserted, 3);
+            assert_eq!(summary.updated, 0);
+            assert_eq!(summary.skipped, 0);
+            assert_eq!(summary.inserted + summary.updated + summary.skipped, 3);
+
+            let schema = engine.get_table("all_types").unwrap();
+            assert_eq!(schema.columns.len(), full_schema().len());
+            assert_eq!(schema.columns[schema.pk_idx].name, "id");
+            assert!(schema.columns[schema.pk_idx].primary_key);
+            assert!(!schema.columns[schema.pk_idx].nullable);
+            let types: Vec<(String, ColumnType, bool)> = schema
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.col_type, c.nullable))
+                .collect();
+            assert_eq!(
+                types,
+                vec![
+                    ("id".to_string(), ColumnType::Int, false),
+                    ("name".to_string(), ColumnType::Text, true),
+                    ("score".to_string(), ColumnType::Float, true),
+                    ("active".to_string(), ColumnType::Bool, false),
+                    ("payload".to_string(), ColumnType::Blob, true),
+                    ("day".to_string(), ColumnType::Date, true),
+                    ("ts".to_string(), ColumnType::Timestamp, true),
+                ]
+            );
+            assert_eq!(engine.scan_table("all_types").unwrap(), full_rows());
+        }
+        // Durable reopen: schema, constraints, and rows survive a fresh engine open.
+        {
+            let reopened = TableEngine::open(&mut env, "parquet_import_create").unwrap();
+            let schema = reopened.get_table("all_types").unwrap();
+            assert!(schema.columns[schema.pk_idx].primary_key);
+            assert!(!schema.columns[schema.pk_idx].nullable);
+            assert_eq!(reopened.scan_table("all_types").unwrap(), full_rows());
+        }
+    }
+
+    #[test]
+    fn parquet_import_table_engine_modes_constraints_and_conversions() {
+        let mut env = SimEnv::new(9702, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "parquet_import_modes").unwrap();
+        engine
+            .execute_sql(
+                "CREATE TABLE items (
+                    id INT PRIMARY KEY,
+                    qty INT DEFAULT 5 CHECK (qty >= 0),
+                    label TEXT UNIQUE,
+                    day DATE,
+                    at TIMESTAMP
+                );",
+            )
+            .unwrap();
+
+        // Missing qty uses the column default; Text columns convert to DATE/TIMESTAMP.
+        let base_specs = vec![
+            ColumnSpec::new("id", ColumnType::Int, false),
+            ColumnSpec::new("label", ColumnType::Text, true),
+            ColumnSpec::new("day", ColumnType::Text, true),
+            ColumnSpec::new("at", ColumnType::Text, true),
+        ];
+        let base_rows = vec![
+            vec![
+                Value::Int(1),
+                Value::Text("alpha".to_string()),
+                Value::Text("2024-01-02".to_string()),
+                Value::Text("2024-01-02 03:04:05".to_string()),
+            ],
+            vec![Value::Int(2), Value::Text("beta".to_string()), Value::Null, Value::Null],
+        ];
+        let base = parquet_for_specs(&base_specs, &base_rows, None);
+        let options = ParquetTableImportOptions {
+            primary_key: Some("id".to_string()),
+            mode: ParquetTableImportMode::Insert,
+            create_table: true,
+        };
+        let summary = import_table_engine_parquet(&mut engine, "items", &base, &options).unwrap();
+        assert!(!summary.created);
+        assert_eq!(summary.inserted, 2);
+        let expected_day = axion_schema::types::parse_date("2024-01-02").unwrap();
+        let expected_ts = axion_schema::types::parse_timestamp("2024-01-02 03:04:05").unwrap();
+        assert_eq!(
+            engine.get_by_pk("items", &Value::Int(1)).unwrap(),
+            Some(vec![
+                Value::Int(1),
+                Value::Int(5),
+                Value::Text("alpha".to_string()),
+                Value::Date(expected_day),
+                Value::Timestamp(expected_ts),
+            ])
+        );
+
+        // Strict Insert rejects duplicates and rolls back the whole transaction.
+        let duplicate = parquet_for_specs(
+            &base_specs,
+            &[
+                vec![Value::Int(3), Value::Text("gamma".to_string()), Value::Null, Value::Null],
+                vec![
+                    Value::Int(1),
+                    Value::Text("dup".to_string()),
+                    Value::Null,
+                    Value::Null,
+                ],
+            ],
+            None,
+        );
+        let err = import_table_engine_parquet(&mut engine, "items", &duplicate, &options).unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert_eq!(engine.get_by_pk("items", &Value::Int(3)).unwrap(), None);
+        assert_eq!(engine.get_by_pk("items", &Value::Int(1)).unwrap().unwrap()[2], Value::Text("alpha".to_string()));
+
+        // Append skips existing primary keys (including repeats in the same file) and inserts new ones.
+        let append = parquet_for_specs(
+            &base_specs,
+            &[
+                vec![Value::Int(1), Value::Text("skip1".to_string()), Value::Null, Value::Null],
+                vec![Value::Int(3), Value::Text("gamma".to_string()), Value::Null, Value::Null],
+                vec![Value::Int(3), Value::Text("skip-duplicate".to_string()), Value::Null, Value::Null],
+            ],
+            None,
+        );
+        let summary = import_table_engine_parquet(
+            &mut engine,
+            "items",
+            &append,
+            &ParquetTableImportOptions {
+                mode: ParquetTableImportMode::Append,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.inserted, 1);
+        assert_eq!(summary.skipped, 2);
+        assert_eq!(
+            engine.get_by_pk("items", &Value::Int(3)).unwrap().unwrap()[2],
+            Value::Text("gamma".to_string())
+        );
+
+        // Upsert replaces existing rows by primary key and inserts new rows.
+        let upsert = parquet_for_specs(
+            &base_specs,
+            &[
+                vec![Value::Int(2), Value::Text("beta2".to_string()), Value::Null, Value::Null],
+                vec![Value::Int(4), Value::Text("delta".to_string()), Value::Null, Value::Null],
+            ],
+            None,
+        );
+        let summary = import_table_engine_parquet(
+            &mut engine,
+            "items",
+            &upsert,
+            &ParquetTableImportOptions {
+                mode: ParquetTableImportMode::Upsert,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.inserted, 1);
+        assert_eq!(summary.updated, 1);
+        assert_eq!(
+            engine.get_by_pk("items", &Value::Int(2)).unwrap().unwrap()[2],
+            Value::Text("beta2".to_string())
+        );
+
+        // Constraint violation during upsert rolls back prior inserts in the same import.
+        let bad_upsert = parquet_for_specs(
+            &base_specs,
+            &[
+                vec![Value::Int(5), Value::Text("epsilon".to_string()), Value::Null, Value::Null],
+                vec![Value::Int(2), Value::Text("alpha".to_string()), Value::Null, Value::Null],
+            ],
+            None,
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "items",
+            &bad_upsert,
+            &ParquetTableImportOptions {
+                mode: ParquetTableImportMode::Upsert,
+                ..options.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert_eq!(engine.get_by_pk("items", &Value::Int(5)).unwrap(), None);
+        assert_eq!(
+            engine.get_by_pk("items", &Value::Int(2)).unwrap().unwrap()[2],
+            Value::Text("beta2".to_string())
+        );
+
+        // Int -> Float conversion and CHECK constraint enforcement.
+        engine
+            .execute_sql("CREATE TABLE floats (id INT PRIMARY KEY, amount FLOAT CHECK (amount >= 0));")
+            .unwrap();
+        let ints = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("amount", ColumnType::Int, true),
+            ],
+            &[vec![Value::Int(1), Value::Int(7)]],
+            Some("id"),
+        );
+        import_table_engine_parquet(&mut engine, "floats", &ints, &ParquetTableImportOptions::default())
+            .unwrap();
+        assert_eq!(
+            engine.get_by_pk("floats", &Value::Int(1)).unwrap(),
+            Some(vec![Value::Int(1), Value::Float(7.0)])
+        );
+        let negative = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("amount", ColumnType::Int, true),
+            ],
+            &[
+                vec![Value::Int(2), Value::Int(1)],
+                vec![Value::Int(3), Value::Int(-1)],
+            ],
+            Some("id"),
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "floats",
+            &negative,
+            &ParquetTableImportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert_eq!(engine.get_by_pk("floats", &Value::Int(2)).unwrap(), None);
+
+        // PK metadata mismatch against an existing table is rejected.
+        let mismatch = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("amount", ColumnType::Int, true),
+            ],
+            &[vec![Value::Int(4), Value::Int(2)]],
+            Some("amount"),
+        );
+        let err =
+            import_table_engine_parquet(&mut engine, "floats", &mismatch, &ParquetTableImportOptions::default())
+                .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parquet_import_table_engine_rejects_invalid_inputs_atomically() {
+        let mut env = SimEnv::new(9703, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "parquet_import_errors").unwrap();
+        engine
+            .execute_sql("CREATE TABLE strict (id INT PRIMARY KEY, required TEXT NOT NULL);")
+            .unwrap();
+
+        // Missing non-nullable column without default.
+        let missing = parquet_for_specs(
+            &[ColumnSpec::new("id", ColumnType::Int, false)],
+            &[vec![Value::Int(1)]],
+            None,
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "strict",
+            &missing,
+            &ParquetTableImportOptions {
+                primary_key: Some("id".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+
+        // Incompatible source/target types are rejected before writing.
+        let wrong_type = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("required", ColumnType::Int, true),
+            ],
+            &[vec![Value::Int(1), Value::Int(9)]],
+            None,
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "strict",
+            &wrong_type,
+            &ParquetTableImportOptions {
+                primary_key: Some("id".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+
+        // Missing PK metadata on table creation.
+        let no_pk = parquet_for_specs(
+            &[ColumnSpec::new("id", ColumnType::Int, true)],
+            &[vec![Value::Int(1)]],
+            None,
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "new_table",
+            &no_pk,
+            &ParquetTableImportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::InvalidInput(_)), "{err:?}");
+        assert!(engine.get_table("new_table").is_err());
+
+        // create_table=false refuses a missing table.
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "new_table",
+            &no_pk,
+            &ParquetTableImportOptions {
+                primary_key: Some("id".to_string()),
+                create_table: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert!(engine.get_table("new_table").is_err());
+
+        // Null in an existing table's NOT NULL column rolls back earlier rows in the import.
+        let null_required = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("required", ColumnType::Text, true),
+            ],
+            &[
+                vec![Value::Int(1), Value::Text("ok".to_string())],
+                vec![Value::Int(2), Value::Null],
+            ],
+            Some("id"),
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "strict",
+            &null_required,
+            &ParquetTableImportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert!(engine.scan_table("strict").unwrap().is_empty());
+
+        // Duplicate primary keys in Insert mode roll back table creation too.
+        let duplicate_new = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("required", ColumnType::Text, false),
+            ],
+            &[
+                vec![Value::Int(1), Value::Text("one".to_string())],
+                vec![Value::Int(1), Value::Text("two".to_string())],
+            ],
+            Some("id"),
+        );
+        let err = import_table_engine_parquet(
+            &mut engine,
+            "new_table",
+            &duplicate_new,
+            &ParquetTableImportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, axion_arrow::ParquetConnectorError::Schema(_)), "{err:?}");
+        assert!(engine.get_table("new_table").is_err());
+
+        // Corrupt input and empty input report typed errors.
+        assert!(matches!(
+            import_table_engine_parquet(&mut engine, "x", b"not parquet", &Default::default()),
+            Err(axion_arrow::ParquetConnectorError::Parquet(_))
+        ));
+        assert!(matches!(
+            import_table_engine_parquet(&mut engine, "x", b"", &Default::default()),
+            Err(axion_arrow::ParquetConnectorError::InvalidInput(_))
+        ));
+
+        // Valid import into a table created from the file works after earlier failures left no
+        // dangling transaction state.
+        let valid = parquet_for_specs(
+            &[
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("required", ColumnType::Text, false),
+            ],
+            &[vec![Value::Int(9), Value::Text("ok".to_string())]],
+            Some("id"),
+        );
+        let summary =
+            import_table_engine_parquet(&mut engine, "new_table", &valid, &Default::default())
+                .unwrap();
+        assert!(summary.created);
+        assert_eq!(summary.inserted, 1);
+        assert_eq!(
+            engine.scan_table("new_table").unwrap(),
+            vec![vec![Value::Int(9), Value::Text("ok".to_string())]]
+        );
     }
 }
 

@@ -20,6 +20,7 @@ fn print_usage() {
          COMMANDS:\n\
          \texport-parquet  Export a lakehouse table snapshot to a Parquet file\n\
          \timport-parquet  Import a Parquet file into a lakehouse table\n\
+         \timport-table-parquet  Import a Parquet file into an Axion TableEngine table\n\
          \tquery           Register a lakehouse table and run DataFusion SQL\n\
          \n\
          COMMON OPTIONS:\n\
@@ -33,6 +34,8 @@ fn print_usage() {
          \t[--row-group-rows <n>] [--no-stats] [--metadata key=value ...]\n\
          import-parquet: --in <file> [--primary-key <col>] [--mode append|upsert]\n\
          \t[--no-create]\n\
+         import-table-parquet: --data-dir <path> [--prefix <name>] --table <name>\n\
+         \t--in <file> [--primary-key <col>] [--mode insert|append|upsert] [--no-create]\n\
          query: --sql \"<SQL>\" [--as <registered-name>]"
     );
 }
@@ -77,6 +80,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "export-parquet" => run_export(&args[1..]),
         "import-parquet" => run_import(&args[1..]),
+        "import-table-parquet" => run_import_table(&args[1..]),
         "query" => run_query(&args[1..]),
         other => Err(format!("unknown lakehouse subcommand: {other}")),
     }
@@ -276,6 +280,83 @@ fn run_import(args: &[String]) -> Result<(), String> {
 #[cfg(not(feature = "lakehouse-parquet"))]
 fn run_import(_args: &[String]) -> Result<(), String> {
     Err("import-parquet requires rebuilding axion with --features lakehouse-parquet".to_string())
+}
+
+#[cfg(feature = "lakehouse-parquet")]
+fn run_import_table(args: &[String]) -> Result<(), String> {
+    use axion_arrow::{
+        import_table_engine_parquet, ParquetTableImportMode, ParquetTableImportOptions,
+    };
+    use axion_hal::OsEnv;
+    use axion_schema::TableEngine;
+
+    let mut data_dir: Option<PathBuf> = None;
+    let mut prefix = "axion".to_string();
+    let mut table: Option<String> = None;
+    let mut in_path: Option<PathBuf> = None;
+    let mut primary_key: Option<String> = None;
+    let mut mode = ParquetTableImportMode::Append;
+    let mut create_table = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" | "--store-dir" => {
+                data_dir = Some(PathBuf::from(take_arg(args, &mut i, "--data-dir")?))
+            }
+            "--prefix" => prefix = take_arg(args, &mut i, "--prefix")?,
+            "--table" => table = Some(take_arg(args, &mut i, "--table")?),
+            "--in" => in_path = Some(PathBuf::from(take_arg(args, &mut i, "--in")?)),
+            "--primary-key" => primary_key = Some(take_arg(args, &mut i, "--primary-key")?),
+            "--mode" => {
+                let value = take_arg(args, &mut i, "--mode")?;
+                mode = match value.to_ascii_lowercase().as_str() {
+                    "insert" => ParquetTableImportMode::Insert,
+                    "append" => ParquetTableImportMode::Append,
+                    "upsert" => ParquetTableImportMode::Upsert,
+                    other => return Err(format!("unknown import mode {other:?}")),
+                };
+            }
+            "--no-create" => create_table = false,
+            _ => {}
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "missing --data-dir".to_string())?;
+    let table = table.ok_or_else(|| "missing --table".to_string())?;
+    let in_path = in_path.ok_or_else(|| "missing --in".to_string())?;
+    let bytes = std::fs::read(&in_path)
+        .map_err(|e| format!("read {}: {e}", in_path.display()))?;
+    let mut env = OsEnv::new(data_dir.clone())
+        .map_err(|e| format!("open data dir {}: {e}", data_dir.display()))?;
+    let mut engine = TableEngine::open(&mut env, &prefix)
+        .map_err(|e| format!("open TableEngine prefix {prefix}: {e}"))?;
+    let summary = import_table_engine_parquet(
+        &mut engine,
+        &table,
+        &bytes,
+        &ParquetTableImportOptions {
+            primary_key,
+            mode,
+            create_table,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "Imported {} into table {} (prefix {}, created={}, inserted={}, updated={}, skipped={})",
+        in_path.display(),
+        summary.table,
+        prefix,
+        summary.created,
+        summary.inserted,
+        summary.updated,
+        summary.skipped
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "lakehouse-parquet"))]
+fn run_import_table(_args: &[String]) -> Result<(), String> {
+    Err("import-table-parquet requires rebuilding axion with --features lakehouse-parquet".to_string())
 }
 
 #[cfg(feature = "lakehouse-datafusion")]

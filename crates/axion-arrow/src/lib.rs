@@ -34,10 +34,12 @@ pub use arrow_bridge::{
 pub use parquet_bridge::{
     export_column_batch_parquet, export_column_batch_parquet_with_specs,
     export_lakehouse_parquet, export_record_batch_parquet, export_table_engine_parquet,
-    import_lakehouse_parquet, parquet_file_summary, parquet_to_column_batch,
-    read_parquet_table, ParquetCompression, ParquetConnectorError, ParquetExportOptions,
-    ParquetFileSummary, ParquetImportMode, ParquetImportOptions, ParquetTableData,
-    PARQUET_FORMAT_KEY, PARQUET_FORMAT_VERSION, PARQUET_PRIMARY_KEY_KEY,
+    import_lakehouse_parquet, import_table_engine_parquet, parquet_file_summary,
+    parquet_to_column_batch, read_parquet_table, ParquetCompression, ParquetConnectorError,
+    ParquetExportOptions, ParquetFileSummary, ParquetImportMode, ParquetImportOptions,
+    ParquetTableData, ParquetTableImportMode, ParquetTableImportOptions,
+    ParquetTableImportSummary, PARQUET_FORMAT_KEY, PARQUET_FORMAT_VERSION,
+    PARQUET_PRIMARY_KEY_KEY,
 };
 #[cfg(feature = "datafusion")]
 pub use datafusion_bridge::{
