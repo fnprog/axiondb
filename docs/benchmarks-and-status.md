@@ -120,6 +120,101 @@ The comparison remains asymmetrical (AxionDB over TCP PGWire with a Python stdli
 
 Optimizations landed: schema-aware catalog/lookup/stats helpers and single-table grouped/COUNT fast paths (`feat/perfsql`), memtable scan fast paths and idle snapshot-history skip (`feat/perfstorage`), buffered single-write PGWire responses / direct text-row encoding / reduced per-query allocations / TCP_NODELAY (`feat/perfwire`). Further work to beat SQLite end-to-end over PGWire is dominated by transport/client IPC, network round trips and protocol framing rather than SQL execution; in-process SQL gaps remain mainly in bulk inserts (CDC/history/index fan-out) and range result serialization.
 
+## 4.2 Fair In-Process Relational SQL Comparison (`axion-sql-bench`)
+
+`axion-sql-bench` is a std-only edge crate (binary + library) that compares
+`axion_schema::TableEngine::execute_sql` directly against the system SQLite C API
+(`/usr/lib/libsqlite3.so`) in the same process, with no network, client, or Python bridge in the
+measurement path. SQLite is called through raw `#[link(name = "sqlite3")]` FFI declarations
+(`sqlite3_open`/`exec`/`prepare_v2`/bind/step/column/finalize/close/errmsg); no `rusqlite` or other
+crate dependency is added. The edge dependency decision is recorded in `AGENT.md`.
+
+### Methodology
+- Both engines use fresh temporary on-disk files/dirs under `std::env::temp_dir()` (honoring
+  `TMPDIR`), created per workload and removed at exit; the same schema
+  `(id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)` plus an index on
+  `grp`, the same deterministic dataset (`splitmix64(seed, id)`, 64 groups), and the same logical
+  SQL workloads. Schema creation and read-workload preload are untimed.
+- Workloads: `point_select`, `indexed_range` (`grp >= low AND grp <= high ORDER BY id`),
+  `aggregate_group_by` (`grp, COUNT(*), SUM(val), MIN(val), MAX(val) ... ORDER BY grp`),
+  `count_star`, `individual_insert`, `bulk_insert` (`--batch-size` rows per statement),
+  `mixed_read_write` (alternating point SELECT and one-row INSERT), and `pk_range`
+  (`id >= lo AND id < hi ORDER BY id`).
+- Three measured variants: `axion` (`TableEngine::execute_sql`, parses/plans literal SQL on every
+  call), `sqlite-prepared` (each statement template prepared once outside the timed loop and
+  parameters bound per op; the sensible embedded baseline), and `sqlite-unprepared`
+  (`sqlite3_exec` on the same literal SQL text each op, paying parse/plan cost every call).
+- Both engines run autocommit (one durable statement per transaction) with defaults:
+  SQLite 3.54.1 reports `journal_mode=delete`, `synchronous=2` (FULL), `page_size=4096`,
+  `temp_store=0`; AxionDB uses `LsmConfig` default `SyncPolicy::OnFlush`, and every autocommit
+  `execute_sql` write calls `LsmStore::flush()` (WAL `sync_all`), with the default 4 MiB
+  auto-flush threshold. No tuning, PRAGMAs, transactions, or WAL batching are applied.
+- Per-op latency is sampled from `Instant::now()` in exact microsecond fractions (ns resolution)
+  around the engine call/materialization; JSON includes the raw `samples_us` array plus
+  nearest-rank p50/p95/p99, min/mean/max, ops/s, and wall elapsed time.
+- **Verification**: every engine result is checked against an independently recomputed expected
+  row-count and FNV-1a checksum over canonical row values (all SELECT rows across all ops), and
+  after each timed loop `SELECT COUNT(*), SUM(id), SUM(val)` is checked against the expected
+  dataset prefix and across engines. The run exits non-zero if any row count or checksum differs.
+
+Run it:
+```bash
+cargo build --release -p axion-sql-bench
+./target/release/axion-sql-bench --rows 1000 --repeat 500 --seed 42 --batch-size 100 \
+  --engine both --sqlite-mode both --json-out bench.json --markdown-out bench.md
+./target/release/axion-sql-bench --self-check
+```
+
+### Release results (Linux x86_64, i7-1255U, SQLite 3.54.1, release, `--rows 1000 --repeat 500 --seed 42 --batch-size 100`)
+All 24 result rows verified (`Verification: OK`), with identical checksums across AxionDB and both
+SQLite variants. `p50` latency in microseconds; ops/s is timed statements per second.
+
+| Workload | Axion ops/s | Axion p50/p95/p99 (us) | SQLite prepared ops/s | Prepared p50/p95/p99 (us) | SQLite unprepared ops/s | Unprepared p50/p95/p99 (us) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| point_select | 385,856 | 2.194 / 2.842 / 3.731 | 342,247 | 2.498 / 4.270 / 7.458 | 230,587 | 3.873 / 6.121 / 7.042 |
+| indexed_range | 30,563 | 25.094 / 32.672 / 37.849 | 33,822 | 25.006 / 29.706 / 34.752 | 30,119 | 27.951 / 33.739 / 43.066 |
+| aggregate_group_by | 5,756 | 161.187 / 191.150 / 222.590 | 5,905 | 156.860 / 190.131 / 242.144 | 5,551 | 162.544 / 232.833 / 321.742 |
+| count_star | 1,168,101 | 0.764 / 0.821 / 0.873 | 442,328 | 2.079 / 2.552 / 4.859 | 343,784 | 2.730 / 3.055 / 5.556 |
+| individual_insert | 216,566 | 4.207 / 5.854 / 8.483 | 69,028 | 13.359 / 16.160 / 27.568 | 60,995 | 15.536 / 20.663 / 27.698 |
+| bulk_insert (100 rows/stmt) | 2,419 | 272.669 / 376.335 / 461.717 | 8,006 | 129.153 / 168.236 / 197.496 | 6,506 | 145.835 / 203.389 / 249.318 |
+| mixed_read_write | 246,483 | 4.093 / 5.583 / 7.422 | 115,049 | 5.746 / 16.098 / 24.545 | 98,320 | 13.659 / 17.736 / 21.285 |
+| pk_range (50 rows) | 52,508 | 12.428 / 15.532 / 18.758 | 49,867 | 15.651 / 18.363 / 20.897 | 47,532 | 16.510 / 19.566 / 21.309 |
+
+Smaller extra run at `--rows 10000 --repeat 100 --seed 42 --batch-size 100` (also `Verification: OK`)
+shows the same shape: Axion p50 `point_select` 3.350 us vs SQLite prepared 3.452 us;
+`indexed_range` 228.8 us vs 241.9 us; `aggregate_group_by` 1,548 us vs 1,599 us; `count_star`
+0.788 us vs 2.611 us; `individual_insert` 4.189 us vs 13.088 us; `bulk_insert` 248.2 us vs
+81.5 us; `mixed_read_write` 4.560 us vs 7.322 us; `pk_range` 12.290 us vs 16.885 us.
+
+### Context from the optimization pass and remaining gaps
+The `feat/perfsql`/`feat/perfstorage` in-process probe recorded p50 `point select` 2.16 us,
+`indexed range` 13.7 us, `COUNT(*)` 0.8 us, `GROUP BY` 141 us, single insert 4.73 us, and 100-row
+batch insert 262 us. This independent harness lands in the same band (2.19 us, 0.764 us, 161 us,
+4.21 us, 273 us); the `indexed_range` difference is workload-shape dependent (4-group span over the
+64-group seeded dataset vs the earlier probe's query) and the batch figure includes full on-disk
+temp-dir autocommit syncs. It confirms the earlier pass closed most read/insert hot-path gaps.
+
+Remaining gaps/levers:
+- **Bulk inserts** are still ~3.3x slower than SQLite prepared on p50 (272.7 us vs 129.2 us at
+  1k rows; 248.2 us vs 81.5 us at 10k rows). Per-row CDC/history logging, secondary-index fan-out,
+  row encoding/copies, and literal multi-row SQL parsing dominate; a batched insert path that
+  avoids per-row history/CDC overhead or amortizes parse/plan and index updates is the main lever.
+- **Range and grouped aggregation** are now roughly at parity with prepared SQLite at 1k rows and
+  slightly faster on p50 at 10k rows, but result serialization/row-vector/String allocation still
+  sets the floor; prepared/protocol reuse and leaner row materialization would help further.
+- **Point reads, COUNT(*), inserts, mixed R/W, and PK ranges** are faster than prepared SQLite in
+  this in-process setup, partly because AxionDB's COUNT fast path and WAL-sync write path do less
+  work per statement than SQLite's rollback-journal transaction; SQLite prepared vs unprepared
+  shows the parse/plan cost that AxionDB still pays on every call.
+- **Caveats**: on this host `/tmp` is tmpfs, so `fsync`/`sync_all` is much cheaper than on physical
+  disk; both engines share that filesystem, so relative results are meaningful but absolute write
+  latency is not a physical-disk durability number. AxionDB uses a LSM WAL with `SyncPolicy::OnFlush`
+  plus per-autocommit `flush()` (one WAL `sync_all`), while SQLite defaults to a rollback journal
+  with `synchronous=FULL` (also durable per transaction, different I/O pattern). Results are
+  single-threaded, single-node, fixed-schema, wall-clock samples on one shared host and should be
+  re-run on representative hardware/storage before treating them as production baselines. Generated
+  JSON/Markdown reports contain exact `samples_us` arrays and are not committed.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

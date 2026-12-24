@@ -1,0 +1,17 @@
+[package]
+name = "axion-sql-bench"
+version = "0.1.0"
+edition = "2021"
+description = "In-process relational SQL benchmark comparing AxionDB TableEngine against system SQLite"
+
+[lib]
+name = "axion_sql_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axion-sql-bench"
+path = "src/main.rs"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
