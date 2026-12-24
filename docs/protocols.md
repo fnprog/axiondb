@@ -95,10 +95,12 @@ errors until `Sync`. The new `tests/protocol_conformance.rs` covers:
 - common client flow (`SELECT version()`, DDL/DML, aggregates, constraint errors) through
   both simple and extended query paths.
 
-Limitations (documented and tested as unsupported): `COPY ... TO/FROM` is not implemented
-(a `COPY` statement returns an error and leaves the connection usable), binary result
-formats are rejected (only text result format is supported), and there is no ADBC/Flight
-SQL driver package in this repository.
+The protocol also supports simple-query `COPY ... TO STDOUT` / `FROM STDIN` (text/CSV with
+optional headers, escaping, NULL markers, RBAC/RLS/quota/transaction handling) and extended-
+protocol binary result formats (mixed per-column format codes for supported OIDs). Limitations:
+COPY is simple-query-only with `FORMAT text|csv` + `HEADER` and no file targets; binary results
+are limited to the supported scalar/date/timestamp types; `bytea` COPY FROM is rejected; and
+there is no ADBC/Flight SQL driver package or packaged JDBC/gRPC server in this repository.
 
 ## Tests
 

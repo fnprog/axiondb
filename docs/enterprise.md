@@ -186,8 +186,8 @@ dependency in `axion-crypto`.
   rustls `ClientConfig` (no implicit system CA store); TLS client certificates are not
   built-in (only via a custom `ClientConfig`/verifier hook).
 - KMS: envelope keys are XChaCha20-Poly1305 (not FIPS approved); no HSM/KMS network client;
-  file/env providers reload only on explicit `reload()`. Backup repository rewrap is not
-  automated.
+  file/env providers reload only on explicit `reload()`. Backup repository rewrap is a manual
+  resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.
 - QoS: direct `serve_stream_with_config` (no `PgServer`) uses a per-config `QosRegistry`
   default; timeout cannot interrupt a running engine statement synchronously; concurrency
   is per process (not distributed).
