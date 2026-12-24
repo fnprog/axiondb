@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -40,6 +41,15 @@ pub struct ServeConfig {
     pub data_key_file: Option<PathBuf>,
     pub data_key_env: Option<String>,
     pub require_auth: bool,
+    pub api_keys_file: Option<PathBuf>,
+    pub audit_file: Option<PathBuf>,
+    pub quota_file: Option<PathBuf>,
+    pub metrics_file: Option<PathBuf>,
+    pub max_connections: Option<u64>,
+    pub read_timeout_ms: Option<u64>,
+    pub write_timeout_ms: Option<u64>,
+    pub idle_timeout_ms: Option<u64>,
+    pub shutdown_grace_ms: Option<u64>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
     pub allow_insecure: bool,
 }
@@ -67,6 +77,15 @@ impl Default for ServeConfig {
             data_key_file: None,
             data_key_env: None,
             require_auth: false,
+            api_keys_file: None,
+            audit_file: None,
+            quota_file: None,
+            metrics_file: None,
+            max_connections: None,
+            read_timeout_ms: None,
+            write_timeout_ms: None,
+            idle_timeout_ms: None,
+            shutdown_grace_ms: None,
             allow_insecure: false,
         }
     }
@@ -478,6 +497,19 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "data_key_env" => cfg.data_key_env = Some(json_string(&value, &key)?),
             "require_auth" => cfg.require_auth = json_bool(&value, &key)?,
+            "api_keys_file" => {
+                cfg.api_keys_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "audit_file" => cfg.audit_file = Some(PathBuf::from(json_string(&value, &key)?)),
+            "quota_file" => cfg.quota_file = Some(PathBuf::from(json_string(&value, &key)?)),
+            "metrics_file" => {
+                cfg.metrics_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "max_connections" => cfg.max_connections = Some(json_u64(&value, &key)?),
+            "read_timeout_ms" => cfg.read_timeout_ms = Some(json_u64(&value, &key)?),
+            "write_timeout_ms" => cfg.write_timeout_ms = Some(json_u64(&value, &key)?),
+            "idle_timeout_ms" => cfg.idle_timeout_ms = Some(json_u64(&value, &key)?),
+            "shutdown_grace_ms" => cfg.shutdown_grace_ms = Some(json_u64(&value, &key)?),
             other => return Err(format!("unknown config key: {other}")),
         }
     }
@@ -601,6 +633,48 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.data_key_env = Some(require_value(args, &mut i, "--data-key-env")?)
             }
             "--require-auth" => cfg.require_auth = true,
+            "--api-keys-file" => {
+                cfg.api_keys_file = Some(PathBuf::from(require_value(args, &mut i, "--api-keys-file")?))
+            }
+            "--audit-file" => {
+                cfg.audit_file = Some(PathBuf::from(require_value(args, &mut i, "--audit-file")?))
+            }
+            "--quota-file" => {
+                cfg.quota_file = Some(PathBuf::from(require_value(args, &mut i, "--quota-file")?))
+            }
+            "--metrics-file" => {
+                cfg.metrics_file = Some(PathBuf::from(require_value(args, &mut i, "--metrics-file")?))
+            }
+            "--max-connections" => {
+                let val = require_value(args, &mut i, "--max-connections")?;
+                cfg.max_connections = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --max-connections value: {val}")
+                })?);
+            }
+            "--read-timeout-ms" => {
+                let val = require_value(args, &mut i, "--read-timeout-ms")?;
+                cfg.read_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --read-timeout-ms value: {val}")
+                })?);
+            }
+            "--write-timeout-ms" => {
+                let val = require_value(args, &mut i, "--write-timeout-ms")?;
+                cfg.write_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --write-timeout-ms value: {val}")
+                })?);
+            }
+            "--idle-timeout-ms" => {
+                let val = require_value(args, &mut i, "--idle-timeout-ms")?;
+                cfg.idle_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --idle-timeout-ms value: {val}")
+                })?);
+            }
+            "--shutdown-grace-ms" => {
+                let val = require_value(args, &mut i, "--shutdown-grace-ms")?;
+                cfg.shutdown_grace_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --shutdown-grace-ms value: {val}")
+                })?);
+            }
             "--allow-insecure" => cfg.allow_insecure = true,
             "-h" | "--help" => {
                 crate::print_usage();
@@ -890,6 +964,109 @@ fn load_data_key(cfg: &ServeConfig) -> Result<Option<CryptoKey>, String> {
     }
 }
 
+fn validate_state_file_path(key: &str, path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::metadata(parent) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{key} {} parent {} is not a directory",
+                    path.display(),
+                    parent.display()
+                ))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to stat parent {} for {key}: {err}",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{key} {} must be a regular file",
+                path.display()
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to stat {key} {}: {err}", path.display()))
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_apply_ops_config(
+    cfg: &ServeConfig,
+    mut pg: PgServerConfig,
+) -> Result<PgServerConfig, String> {
+    let state_paths = [
+        ("api_keys_file", cfg.api_keys_file.as_deref()),
+        ("audit_file", cfg.audit_file.as_deref()),
+        ("quota_file", cfg.quota_file.as_deref()),
+        ("metrics_file", cfg.metrics_file.as_deref()),
+    ];
+    let mut seen = BTreeSet::new();
+    for (key, path) in state_paths {
+        let Some(path) = path else { continue };
+        validate_state_file_path(key, path)?;
+        if !seen.insert(path.to_path_buf()) {
+            return Err(format!(
+                "state file path {} is configured for more than one key ({key})",
+                path.display()
+            ));
+        }
+    }
+    if let Some(path) = &cfg.api_keys_file {
+        pg = pg.with_api_keys_file(path.clone());
+    }
+    if let Some(path) = &cfg.audit_file {
+        pg = pg.with_audit_file(path.clone());
+    }
+    if let Some(path) = &cfg.quota_file {
+        pg = pg.with_quota_file(path.clone());
+    }
+    if let Some(path) = &cfg.metrics_file {
+        pg = pg.with_metrics_file(path.clone());
+    }
+    if let Some(max) = cfg.max_connections {
+        if max == 0 {
+            return Err("max_connections must be > 0".to_string());
+        }
+        let max = usize::try_from(max)
+            .map_err(|_| format!("max_connections value {max} is too large for this platform"))?;
+        pg = pg.with_max_connections(max);
+    }
+    for (key, value) in [
+        ("read_timeout_ms", cfg.read_timeout_ms),
+        ("write_timeout_ms", cfg.write_timeout_ms),
+        ("idle_timeout_ms", cfg.idle_timeout_ms),
+    ] {
+        if let Some(ms) = value {
+            if ms == 0 {
+                return Err(format!("{key} must be > 0"));
+            }
+            let duration = Duration::from_millis(ms);
+            pg = match key {
+                "read_timeout_ms" => pg.with_read_timeout(duration),
+                "write_timeout_ms" => pg.with_write_timeout(duration),
+                _ => pg.with_idle_timeout(duration),
+            };
+        }
+    }
+    if let Some(ms) = cfg.shutdown_grace_ms {
+        pg = pg.with_shutdown_grace(Duration::from_millis(ms));
+    }
+    Ok(pg)
+}
+
 /// Validates and loads all configuration, failing closed before any bind or data-dir open.
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.data_dir.as_os_str().is_empty() {
@@ -967,6 +1144,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
+    pg = validate_and_apply_ops_config(cfg, pg)?;
 
     Ok(PreparedServe { pg_config: pg, data_key })
 }
@@ -996,6 +1174,56 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     }
 }
 
+#[cfg(unix)]
+mod shutdown_signal {
+    use super::*;
+    use std::ffi::c_void;
+
+    static SHUTDOWN_SLOT: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" {
+        fn signal(signum: i32, handler: *mut c_void) -> *mut c_void;
+    }
+
+    extern "C" fn handle_shutdown_signal(_signum: i32) {
+        let ptr = SHUTDOWN_SLOT.load(Ordering::SeqCst);
+        if !ptr.is_null() {
+            // Signal-safe: only an atomic store on the pre-allocated flag.
+            unsafe {
+                (*ptr).store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn install(shutdown: Arc<AtomicBool>) {
+        // SIGINT/SIGTERM are 2/15 on Linux and other Unix platforms supported here.
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        let raw = Arc::into_raw(shutdown) as *mut AtomicBool;
+        let old = SHUTDOWN_SLOT.swap(raw, Ordering::SeqCst);
+        if !old.is_null() {
+            unsafe {
+                drop(Arc::from_raw(old as *const AtomicBool));
+            }
+        }
+        let handler = handle_shutdown_signal as *const () as *mut c_void;
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod shutdown_signal {
+    use super::*;
+
+    pub fn install(_shutdown: Arc<AtomicBool>) {
+        // Non-Unix builds rely on normal process termination; serve_with_shutdown still
+        // flushes state when the accept loop exits.
+    }
+}
+
 fn serve_with_env<E: Environment + Send + 'static>(
     env: E,
     cfg: &ServeConfig,
@@ -1005,6 +1233,8 @@ fn serve_with_env<E: Environment + Send + 'static>(
 where
     E::File: Send,
 {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    shutdown_signal::install(Arc::clone(&shutdown));
     let engine = Arc::new(Mutex::new(
         TableEngine::open_owned(env, "axion")
             .map_err(|e| format!("failed to open TableEngine: {e}"))?,
@@ -1036,11 +1266,8 @@ where
         })?;
         println!("AxionDB admin HTTP listening on {}", admin.local_addr());
     }
-    // PgServer exposes only serve_forever/accept_one here (no shutdown handle or
-    // serve_with_shutdown), so SIGINT/SIGTERM use default process termination.
-    // Wire a shutdown-aware accept loop here when PgServer adds one.
     server
-        .serve_forever()
+        .serve_with_shutdown(shutdown)
         .map_err(|e| format!("server error: {e}"))
 }
 
@@ -1157,7 +1384,16 @@ mod tests {
             "jwt_audience":"axion",
             "data_key_file":"/tmp/data.key",
             "data_key_env":"AXION_KEY",
-            "require_auth":true
+            "require_auth":true,
+            "api_keys_file":"/tmp/state/api_keys.json",
+            "audit_file":"/tmp/state/audit.jsonl",
+            "quota_file":"/tmp/state/quotas.json",
+            "metrics_file":"/tmp/state/metrics.json",
+            "max_connections":128,
+            "read_timeout_ms":30000,
+            "write_timeout_ms":30000,
+            "idle_timeout_ms":600000,
+            "shutdown_grace_ms":5000
         }"#;
         let cfg = parse_config_json(json).unwrap();
         assert_eq!(cfg.addr, "127.0.0.1:6543");
@@ -1183,12 +1419,31 @@ mod tests {
         assert_eq!(cfg.data_key_file, Some(PathBuf::from("/tmp/data.key")));
         assert_eq!(cfg.data_key_env.as_deref(), Some("AXION_KEY"));
         assert!(cfg.require_auth);
+        assert_eq!(cfg.api_keys_file, Some(PathBuf::from("/tmp/state/api_keys.json")));
+        assert_eq!(cfg.audit_file, Some(PathBuf::from("/tmp/state/audit.jsonl")));
+        assert_eq!(cfg.quota_file, Some(PathBuf::from("/tmp/state/quotas.json")));
+        assert_eq!(cfg.metrics_file, Some(PathBuf::from("/tmp/state/metrics.json")));
+        assert_eq!(cfg.max_connections, Some(128));
+        assert_eq!(cfg.read_timeout_ms, Some(30000));
+        assert_eq!(cfg.write_timeout_ms, Some(30000));
+        assert_eq!(cfg.idle_timeout_ms, Some(600000));
+        assert_eq!(cfg.shutdown_grace_ms, Some(5000));
         assert!(!cfg.allow_insecure);
 
         for (json, needle) in [
             (r#"{"bogus":1}"#, "unknown config key"),
             (r#"{"allow_insecure":true}"#, "unknown config key"),
             (r#"{"maintenance_interval_ms":"5"}"#, "unsigned integer"),
+            (r#"{"max_connections":"5"}"#, "unsigned integer"),
+            (r#"{"max_connections":-1}"#, "unsigned integer"),
+            (r#"{"read_timeout_ms":1.5}"#, "unsigned integer"),
+            (r#"{"write_timeout_ms":true}"#, "unsigned integer"),
+            (r#"{"idle_timeout_ms":null}"#, "unsigned integer"),
+            (r#"{"shutdown_grace_ms":"5"}"#, "unsigned integer"),
+            (r#"{"api_keys_file":1}"#, "must be a string"),
+            (r#"{"audit_file":null}"#, "must be a string"),
+            (r#"{"quota_file":[]}"#, "must be a string"),
+            (r#"{"metrics_file":{}}"#, "must be a string"),
             (r#"{"maintenance_interval_ms":1.5}"#, "unsigned integer"),
             (r#"{"maintenance_interval_ms":-1}"#, "unsigned integer"),
             (r#"{"users":"alice:admin:pw"}"#, "array of strings"),
@@ -1231,6 +1486,24 @@ mod tests {
             "--require-tls".into(),
             "--admin-addr".into(),
             "127.0.0.1:9999".into(),
+            "--api-keys-file".into(),
+            "/tmp/keys-state.json".into(),
+            "--audit-file".into(),
+            "/tmp/audit-state.jsonl".into(),
+            "--quota-file".into(),
+            "/tmp/quota-state.json".into(),
+            "--metrics-file".into(),
+            "/tmp/metrics-state.json".into(),
+            "--max-connections".into(),
+            "64".into(),
+            "--read-timeout-ms".into(),
+            "1000".into(),
+            "--write-timeout-ms".into(),
+            "2000".into(),
+            "--idle-timeout-ms".into(),
+            "3000".into(),
+            "--shutdown-grace-ms".into(),
+            "4000".into(),
         ];
         let cfg = parse_serve_args(&args).unwrap();
         assert_eq!(cfg.addr, "127.0.0.1:7000");
@@ -1240,7 +1513,26 @@ mod tests {
         assert!(cfg.require_auth);
         assert_eq!(cfg.require_tls, Some(true));
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(cfg.api_keys_file, Some(PathBuf::from("/tmp/keys-state.json")));
+        assert_eq!(cfg.audit_file, Some(PathBuf::from("/tmp/audit-state.jsonl")));
+        assert_eq!(cfg.quota_file, Some(PathBuf::from("/tmp/quota-state.json")));
+        assert_eq!(cfg.metrics_file, Some(PathBuf::from("/tmp/metrics-state.json")));
+        assert_eq!(cfg.max_connections, Some(64));
+        assert_eq!(cfg.read_timeout_ms, Some(1000));
+        assert_eq!(cfg.write_timeout_ms, Some(2000));
+        assert_eq!(cfg.idle_timeout_ms, Some(3000));
+        assert_eq!(cfg.shutdown_grace_ms, Some(4000));
 
+        for flag in [
+            "--max-connections",
+            "--read-timeout-ms",
+            "--write-timeout-ms",
+            "--idle-timeout-ms",
+            "--shutdown-grace-ms",
+        ] {
+            let bad = parse_serve_args(&[flag.to_string(), "nope".to_string()]);
+            assert!(bad.unwrap_err().contains("invalid "), "flag={flag}");
+        }
         let missing = parse_serve_args(&["--config".to_string()]);
         assert!(missing.unwrap_err().contains("missing value for --config"));
         let missing_file = parse_serve_args(&[
@@ -1583,6 +1875,69 @@ mod tests {
         let mut cfg = cfg_with_dir(&dir);
         cfg.data_key_env = Some(format!("AXION_CLI_TEST_MISSING_{}", std::process::id()));
         assert!(prepare_serve(&cfg).unwrap_err().contains("is not set"));
+    }
+
+    #[test]
+    fn ops_config_ranges_and_state_paths_fail_closed() {
+        let dir = TempDir::new("ops");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.max_connections = Some(0);
+        assert!(prepare_serve(&cfg).unwrap_err().contains("max_connections must be > 0"));
+        cfg.max_connections = Some(16);
+        for (key, setter) in [
+            ("read_timeout_ms", 0usize),
+            ("write_timeout_ms", 1),
+            ("idle_timeout_ms", 2),
+        ] {
+            let mut bad = cfg.clone();
+            match setter {
+                0 => bad.read_timeout_ms = Some(0),
+                1 => bad.write_timeout_ms = Some(0),
+                _ => bad.idle_timeout_ms = Some(0),
+            }
+            let err = prepare_serve(&bad).unwrap_err();
+            assert!(err.contains(key) && err.contains("> 0"), "{key}: {err}");
+        }
+        cfg.read_timeout_ms = Some(100);
+        cfg.write_timeout_ms = Some(200);
+        cfg.idle_timeout_ms = Some(300);
+        cfg.shutdown_grace_ms = Some(0);
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(prepared.pg_config.max_connections, Some(16));
+        assert_eq!(prepared.pg_config.read_timeout, Some(Duration::from_millis(100)));
+        assert_eq!(prepared.pg_config.write_timeout, Some(Duration::from_millis(200)));
+        assert_eq!(prepared.pg_config.idle_timeout, Some(Duration::from_millis(300)));
+        assert_eq!(prepared.pg_config.shutdown_grace, Some(Duration::from_millis(0)));
+
+        let mut empty = cfg.clone();
+        empty.audit_file = Some(PathBuf::new());
+        assert!(prepare_serve(&empty).unwrap_err().contains("must not be empty"));
+
+        let mut dir_path = cfg.clone();
+        dir_path.metrics_file = Some(dir.path().to_path_buf());
+        assert!(prepare_serve(&dir_path).unwrap_err().contains("regular file"));
+
+        let parent_file = write_file(&dir, "notadirectory", b"x");
+        let mut bad_parent = cfg.clone();
+        bad_parent.quota_file = Some(parent_file.join("quotas.json"));
+        let err = prepare_serve(&bad_parent).unwrap_err();
+        assert!(err.contains("parent") && err.contains("not a directory"), "{err}");
+
+        let mut duplicate = cfg.clone();
+        duplicate.api_keys_file = Some(dir.path().join("state/state.json"));
+        duplicate.audit_file = Some(dir.path().join("state/state.json"));
+        assert!(prepare_serve(&duplicate).unwrap_err().contains("more than one key"));
+
+        let mut good = cfg.clone();
+        good.api_keys_file = Some(dir.path().join("nested/state/api_keys.json"));
+        good.audit_file = Some(dir.path().join("nested/state/audit.jsonl"));
+        good.quota_file = Some(dir.path().join("nested/state/quotas.json"));
+        good.metrics_file = Some(dir.path().join("nested/state/metrics.json"));
+        let prepared = prepare_serve(&good).unwrap();
+        assert_eq!(prepared.pg_config.api_keys_file, good.api_keys_file);
+        assert_eq!(prepared.pg_config.audit_file, good.audit_file);
+        assert_eq!(prepared.pg_config.quota_file, good.quota_file);
+        assert_eq!(prepared.pg_config.metrics_file, good.metrics_file);
     }
 
     #[test]

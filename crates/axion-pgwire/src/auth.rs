@@ -770,6 +770,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("idle_timeout", &self.idle_timeout)
+            .field("shutdown_grace", &self.shutdown_grace)
             .finish()
     }
 }
@@ -2974,11 +2975,10 @@ mod tests {
             ApiKeyError::Revoked
         );
         // Tampering with one secret byte must fail constant-time verification.
-        let tampered = format!(
-            "{}{}",
-            &first.api_key[..first.api_key.len() - 1],
-            if first.api_key.ends_with('A') { "B" } else { "A" }
-        );
+        let (prefix, secret) = first.api_key.rsplit_once('_').unwrap();
+        let mut chars: Vec<char> = secret.chars().collect();
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+        let tampered = format!("{prefix}_{}", chars.into_iter().collect::<String>());
         assert_eq!(
             reloaded.authenticate(&tampered, 10).unwrap_err(),
             ApiKeyError::Invalid

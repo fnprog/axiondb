@@ -84,7 +84,17 @@ fn print_usage() {
          \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\
          \t--data-key-env <var>              Environment variable holding the 64-hex data key\n\
          \t--require-auth       Refuse startup unless SCRAM users or JWT/OIDC auth is configured\n\
+         \t--api-keys-file <path>            Durable API-key state JSON file (loaded at bind, persisted atomically)\n\
+         \t--audit-file <path>               Durable audit JSONL file (appended durably per record)\n\
+         \t--quota-file <path>               Durable quota state JSON file (loaded/flushed on resets/shutdown)\n\
+         \t--metrics-file <path>             Durable metrics snapshot JSON file (loaded/flushed on shutdown)\n\
+         \t--max-connections <n>             Maximum concurrent PGWire connections (> 0)\n\
+         \t--read-timeout-ms <ms>            Socket read timeout (> 0, default none)\n\
+         \t--write-timeout-ms <ms>           Socket write timeout (> 0, default none)\n\
+         \t--idle-timeout-ms <ms>            Idle socket timeout combined with read timeout (> 0)\n\
+         \t--shutdown-grace-ms <ms>          Drain grace on SIGINT/SIGTERM (default 5000, 0 = immediate)\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
+         \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
          \n\
          OPTIONS (verify):\n\
