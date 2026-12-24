@@ -42,6 +42,7 @@ fn test_shard_router_deterministic_and_batch_partitioning() {
         for op in shard_batch.ops() {
             let key = match op {
                 BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
+                BatchOp::DeleteRange { .. } => continue,
             };
             assert_eq!(router.shard_for_key(key), shard);
         }

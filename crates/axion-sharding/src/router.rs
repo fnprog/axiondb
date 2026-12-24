@@ -41,6 +41,16 @@ impl ShardRouter {
                     let shard = self.shard_for_key(key);
                     per_shard.entry(shard).or_default().delete(key.clone());
                 }
+                BatchOp::DeleteRange { start, end } => {
+                    if start < end {
+                        for shard in 0..self.shard_count() {
+                            per_shard
+                                .entry(shard)
+                                .or_default()
+                                .delete_range(start.clone(), end.clone());
+                        }
+                    }
+                }
             }
         }
         per_shard

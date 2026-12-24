@@ -259,6 +259,9 @@ fn apply_mutation(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, m: &Mutation) {
                     BatchOp::Delete { key } => {
                         map.remove(key);
                     }
+                    BatchOp::DeleteRange { start, end } => {
+                        map.retain(|key, _| key < start || key >= end);
+                    }
                 }
             }
         }

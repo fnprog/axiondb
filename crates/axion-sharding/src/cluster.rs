@@ -503,6 +503,7 @@ impl ShardedCluster {
         for op in batch.ops() {
             let key = match op {
                 BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
+                BatchOp::DeleteRange { .. } => continue,
             };
             if !pending.affects_key(key) {
                 continue;
@@ -515,6 +516,7 @@ impl ShardedCluster {
             match op {
                 BatchOp::Put { key, value } => dest_batch.put(key.clone(), value.clone()),
                 BatchOp::Delete { key } => dest_batch.delete(key.clone()),
+                BatchOp::DeleteRange { .. } => unreachable!("range delete broadcast by partition"),
             }
         }
         partitions

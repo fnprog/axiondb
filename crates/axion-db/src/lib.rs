@@ -10,6 +10,7 @@ const CMD_BATCH: u8 = 3;
 const CMD_TXN_PREPARE: u8 = 4;
 const CMD_TXN_COMMIT: u8 = 5;
 const CMD_TXN_ABORT: u8 = 6;
+const CMD_DELETE_RANGE: u8 = 7;
 const INTERNAL_TXN_PREFIX: &[u8] = b"\x00axion:txn:";
 
 fn txn_pending_key(txn_id: u64) -> Vec<u8> {
@@ -101,6 +102,11 @@ fn encode_batch_body(buf: &mut Vec<u8>, batch: &WriteBatch) -> IoResult<()> {
                 buf.push(CMD_DELETE);
                 encode_bytes(buf, key)?;
             }
+            BatchOp::DeleteRange { start, end } => {
+                buf.push(CMD_DELETE_RANGE);
+                encode_bytes(buf, start)?;
+                encode_bytes(buf, end)?;
+            }
         }
     }
     Ok(())
@@ -120,6 +126,11 @@ fn decode_batch_body(bytes: &[u8], pos: &mut usize) -> IoResult<WriteBatch> {
             CMD_DELETE => {
                 let k = read_bytes(bytes, pos)?;
                 batch.delete(k);
+            }
+            CMD_DELETE_RANGE => {
+                let start = read_bytes(bytes, pos)?;
+                let end = read_bytes(bytes, pos)?;
+                batch.delete_range(start, end);
             }
             other => {
                 return Err(IoError::InvalidInput(format!(
@@ -362,6 +373,9 @@ impl<E: Environment> ReplicatedKvNode<E> {
                                 match op {
                                     BatchOp::Put { key, value } => commit.put(key.clone(), value.clone()),
                                     BatchOp::Delete { key } => commit.delete(key.clone()),
+                                    BatchOp::DeleteRange { start, end } => {
+                                        commit.delete_range(start.clone(), end.clone())
+                                    }
                                 }
                             }
                         }

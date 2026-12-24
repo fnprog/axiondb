@@ -17,6 +17,7 @@ pub use lsm::{
 pub(crate) const OP_PUT: u8 = 0x01;
 pub(crate) const OP_DELETE: u8 = 0x02;
 pub(crate) const OP_BATCH: u8 = 0x03;
+pub(crate) const OP_DELETE_RANGE: u8 = 0x04;
 
 const MANIFEST_MAGIC: u32 = 0x4158_4D4E; // "AXMN"
 const SNAPSHOT_MAGIC: u32 = 0x4158_534E; // "AXSN"
@@ -31,6 +32,8 @@ type VersionList = Vec<(u64, Option<Vec<u8>>)>;
 pub enum BatchOp {
     Put { key: Vec<u8>, value: Vec<u8> },
     Delete { key: Vec<u8> },
+    /// Half-open range tombstone `[start, end)`; empty when `start >= end`.
+    DeleteRange { start: Vec<u8>, end: Vec<u8> },
 }
 
 /// Ordered list of mutations applied atomically as a single WAL frame.
@@ -53,6 +56,14 @@ impl WriteBatch {
 
     pub fn delete(&mut self, key: impl Into<Vec<u8>>) {
         self.ops.push(BatchOp::Delete { key: key.into() });
+    }
+
+    /// Adds an atomic half-open range tombstone deleting all keys in `[start, end)`.
+    pub fn delete_range(&mut self, start: impl Into<Vec<u8>>, end: impl Into<Vec<u8>>) {
+        self.ops.push(BatchOp::DeleteRange {
+            start: start.into(),
+            end: end.into(),
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -336,6 +347,20 @@ pub(crate) fn encode_delete_into(buf: &mut Vec<u8>, key: &[u8]) -> IoResult<()> 
     Ok(())
 }
 
+pub(crate) fn encode_delete_range_into(buf: &mut Vec<u8>, start: &[u8], end: &[u8]) -> IoResult<()> {
+    let start_len = u32::try_from(start.len())
+        .map_err(|_| IoError::InvalidInput("range start exceeds u32::MAX".to_string()))?;
+    let end_len = u32::try_from(end.len())
+        .map_err(|_| IoError::InvalidInput("range end exceeds u32::MAX".to_string()))?;
+
+    buf.push(OP_DELETE_RANGE);
+    buf.extend_from_slice(&start_len.to_le_bytes());
+    buf.extend_from_slice(&end_len.to_le_bytes());
+    buf.extend_from_slice(start);
+    buf.extend_from_slice(end);
+    Ok(())
+}
+
 pub(crate) fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
     let count = u32::try_from(batch.ops.len())
         .map_err(|_| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
@@ -346,6 +371,7 @@ pub(crate) fn encode_batch(batch: &WriteBatch) -> IoResult<Vec<u8>> {
         match op {
             BatchOp::Put { key, value } => encode_put_into(&mut buf, key, value)?,
             BatchOp::Delete { key } => encode_delete_into(&mut buf, key)?,
+            BatchOp::DeleteRange { start, end } => encode_delete_range_into(&mut buf, start, end)?,
         }
     }
     Ok(buf)
@@ -389,25 +415,84 @@ pub(crate) fn parse_single_op(slice: &[u8]) -> IoResult<(BatchOp, usize)> {
             let key = slice[5..total].to_vec();
             Ok((BatchOp::Delete { key }, total))
         }
+        OP_DELETE_RANGE => {
+            if slice.len() < 9 {
+                return Err(IoError::InvalidInput(
+                    "truncated DELETE_RANGE frame".to_string(),
+                ));
+            }
+            let start_len = u32::from_le_bytes(slice[1..5].try_into().unwrap()) as usize;
+            let end_len = u32::from_le_bytes(slice[5..9].try_into().unwrap()) as usize;
+            let total = 9usize
+                .checked_add(start_len)
+                .and_then(|n| n.checked_add(end_len))
+                .ok_or_else(|| IoError::InvalidInput("DELETE_RANGE frame length overflow".to_string()))?;
+            if slice.len() < total {
+                return Err(IoError::InvalidInput(
+                    "corrupt DELETE_RANGE frame length".to_string(),
+                ));
+            }
+            let start = slice[9..9 + start_len].to_vec();
+            let end = slice[9 + start_len..total].to_vec();
+            Ok((BatchOp::DeleteRange { start, end }, total))
+        }
         other => Err(IoError::InvalidInput(format!(
             "unknown mutation op tag: {other:#x}"
         ))),
     }
 }
 
+type ColdIndex = BTreeMap<Vec<u8>, (u64, u32)>;
+
+fn apply_range_delete_versioned(
+    versions: &mut BTreeMap<Vec<u8>, VersionList>,
+    cold_index: Option<&ColdIndex>,
+    ts: u64,
+    start: &[u8],
+    end: &[u8],
+) {
+    if start >= end {
+        return;
+    }
+    let bounds = (Bound::Included(start), Bound::Excluded(end));
+    let mut affected = Vec::new();
+    for (key, entries) in versions.range::<[u8], _>(bounds) {
+        if latest_value(entries).is_some() {
+            affected.push(key.clone());
+        }
+    }
+    if let Some(index) = cold_index {
+        for key in index.range::<[u8], _>(bounds).map(|(key, _)| key) {
+            if !versions.contains_key(key) {
+                affected.push(key.clone());
+            }
+        }
+    }
+    affected.sort();
+    affected.dedup();
+    for key in affected {
+        insert_version(versions, key, ts, None);
+    }
+}
+
 fn apply_op_versioned(
     versions: &mut BTreeMap<Vec<u8>, VersionList>,
+    cold_index: Option<&ColdIndex>,
     ts: u64,
     op: BatchOp,
 ) {
     match op {
         BatchOp::Put { key, value } => insert_version(versions, key, ts, Some(value)),
         BatchOp::Delete { key } => insert_version(versions, key, ts, None),
+        BatchOp::DeleteRange { start, end } => {
+            apply_range_delete_versioned(versions, cold_index, ts, &start, &end)
+        }
     }
 }
 
 fn apply_wal_payload(
     versions: &mut BTreeMap<Vec<u8>, VersionList>,
+    cold_index: Option<&ColdIndex>,
     ts: u64,
     payload: &[u8],
 ) -> IoResult<()> {
@@ -415,14 +500,14 @@ fn apply_wal_payload(
         return Err(IoError::InvalidInput("empty WAL mutation frame".to_string()));
     }
     match payload[0] {
-        OP_PUT | OP_DELETE => {
+        OP_PUT | OP_DELETE | OP_DELETE_RANGE => {
             let (op, consumed) = parse_single_op(payload)?;
             if consumed != payload.len() {
                 return Err(IoError::InvalidInput(
                     "trailing bytes in WAL mutation frame".to_string(),
                 ));
             }
-            apply_op_versioned(versions, ts, op);
+            apply_op_versioned(versions, cold_index, ts, op);
             Ok(())
         }
         OP_BATCH => {
@@ -443,7 +528,7 @@ fn apply_wal_payload(
                 ));
             }
             for op in ops {
-                apply_op_versioned(versions, ts, op);
+                apply_op_versioned(versions, cold_index, ts, op);
             }
             Ok(())
         }
@@ -770,7 +855,231 @@ fn open_cold_snapshot<E: Environment>(
     })
 }
 
+fn prefix_scan_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    if prefix.is_empty() {
+        return (Bound::Included(Vec::new()), Bound::Unbounded);
+    }
+    let mut end = prefix.to_vec();
+    for i in (0..end.len()).rev() {
+        if end[i] < 0xFF {
+            end[i] += 1;
+            end.truncate(i + 1);
+            return (
+                Bound::Included(prefix.to_vec()),
+                Bound::Excluded(end),
+            );
+        }
+    }
+    (Bound::Included(prefix.to_vec()), Bound::Unbounded)
+}
+
+/// Lazy, deterministic MVCC range iterator over a `RowStore`.
+///
+/// Merges post-checkpoint version chains with the checkpointed cold snapshot
+/// baseline in ascending key order, applying snapshot visibility and tombstones
+/// per key. Only the current cold value is read when a key is yielded, keeping
+/// memory bounded to the iterator cursors.
+pub struct RowRangeIter<'a, E: Environment> {
+    store: &'a RowStore<E>,
+    read_ts: u64,
+    versions: std::iter::Peekable<std::collections::btree_map::Range<'a, Vec<u8>, VersionList>>,
+    cold: Option<
+        std::iter::Peekable<
+            std::collections::btree_map::Range<'a, Vec<u8>, (u64, u32)>,
+        >,
+    >,
+    done: bool,
+}
+
+impl<'a, E: Environment> RowRangeIter<'a, E> {
+    /// Collects up to `max_rows` next live rows from the iterator as one page.
+    pub fn next_page(&mut self, max_rows: usize) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut page = Vec::new();
+        while page.len() < max_rows {
+            match self.next() {
+                Some(Ok(kv)) => page.push(kv),
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl<'a, E: Environment> Iterator for RowRangeIter<'a, E> {
+    type Item = IoResult<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done {
+                return None;
+            }
+            let take_versions = match (
+                self.versions.peek().map(|(key, _)| key.as_slice()),
+                self.cold
+                    .as_mut()
+                    .and_then(|iter| iter.peek())
+                    .map(|(key, _)| key.as_slice()),
+            ) {
+                (Some(v), Some(c)) => v <= c,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => {
+                    self.done = true;
+                    return None;
+                }
+            };
+
+            let key = if take_versions {
+                self.versions
+                    .peek()
+                    .expect("versions peek present")
+                    .0
+                    .clone()
+            } else {
+                self.cold
+                    .as_mut()
+                    .expect("cold iterator present")
+                    .peek()
+                    .expect("cold peek present")
+                    .0
+                    .clone()
+            };
+
+            let version_value: Option<Option<Vec<u8>>> = if self
+                .versions
+                .peek()
+                .is_some_and(|(candidate, _)| candidate.as_slice() == key.as_slice())
+            {
+                let (_, entries) = self.versions.next().expect("versions entry present");
+                let idx = entries.partition_point(|(ts, _)| *ts <= self.read_ts);
+                if idx > 0 {
+                    Some(entries[idx - 1].1.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let in_cold = if self
+                .cold
+                .as_mut()
+                .is_some_and(|iter| {
+                    iter.peek()
+                        .is_some_and(|(candidate, _)| candidate.as_slice() == key.as_slice())
+                })
+            {
+                self.cold
+                    .as_mut()
+                    .expect("cold iterator present")
+                    .next();
+                true
+            } else {
+                false
+            };
+
+            if let Some(value) = version_value {
+                match value {
+                    Some(value) => return Some(Ok((key, value))),
+                    None => continue,
+                }
+            }
+            if in_cold {
+                let cold = self
+                    .store
+                    .cold
+                    .as_ref()
+                    .expect("cold iterator implies cold snapshot");
+                match cold.get_value(&key) {
+                    Ok(Some(value)) => return Some(Ok((key, value))),
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.done = true;
+                        return Some(Err(err));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<E: Environment> RowStore<E> {
+    fn range_iter_bounds(
+        &self,
+        read_ts: u64,
+        start_bound: Bound<Vec<u8>>,
+        end_bound: Bound<Vec<u8>>,
+        empty: bool,
+    ) -> RowRangeIter<'_, E> {
+        let (sb, eb) = if empty {
+            (Bound::Included(Vec::new()), Bound::Excluded(Vec::new()))
+        } else {
+            (start_bound, end_bound)
+        };
+        let versions = self
+            .versions
+            .range::<Vec<u8>, _>((sb.clone(), eb.clone()))
+            .peekable();
+        let cold = if !empty && read_ts >= self.cold_lsn {
+            self.cold.as_ref().map(|cold| {
+                cold.index
+                    .range::<Vec<u8>, _>((sb, eb))
+                    .peekable()
+            })
+        } else {
+            None
+        };
+        RowRangeIter {
+            store: self,
+            read_ts,
+            versions,
+            cold,
+            done: empty,
+        }
+    }
+
+    /// Lazy streaming scan of `[start, end)` visible at the latest committed LSN.
+    pub fn iter_range(&self, start: &[u8], end: &[u8]) -> RowRangeIter<'_, E> {
+        self.iter_range_at(self.latest_lsn(), start, end)
+    }
+
+    /// Lazy streaming scan of `[start, end)` visible at snapshot LSN `read_ts`.
+    pub fn iter_range_at(
+        &self,
+        read_ts: u64,
+        start: &[u8],
+        end: &[u8],
+    ) -> RowRangeIter<'_, E> {
+        self.range_iter_bounds(
+            read_ts,
+            Bound::Included(start.to_vec()),
+            Bound::Excluded(end.to_vec()),
+            start >= end,
+        )
+    }
+
+    /// Lazy streaming scan of `[start, end)` visible at a pinned snapshot token.
+    pub fn iter_at(
+        &self,
+        token: &SnapshotToken,
+        start: &[u8],
+        end: &[u8],
+    ) -> RowRangeIter<'_, E> {
+        self.iter_range_at(token.read_ts(), start, end)
+    }
+
+    /// Lazy streaming scan of all keys starting with `prefix` at the latest LSN.
+    pub fn iter_prefix(&self, prefix: &[u8]) -> RowRangeIter<'_, E> {
+        self.iter_prefix_at(self.latest_lsn(), prefix)
+    }
+
+    /// Lazy streaming prefix scan at snapshot LSN `read_ts`.
+    pub fn iter_prefix_at(&self, read_ts: u64, prefix: &[u8]) -> RowRangeIter<'_, E> {
+        let (start, end) = prefix_scan_bounds(prefix);
+        self.range_iter_bounds(read_ts, start, end, false)
+    }
+
     /// Opens a `RowStore` rooted at `prefix`, cleans up any stale `.tmp` files,
     /// loads the latest verified manifest/snapshot, and replays the active WAL segment.
     pub fn open(env: &mut E, prefix: &str) -> IoResult<Self> {
@@ -801,7 +1110,8 @@ impl<E: Environment> RowStore<E> {
         let w_path = wal_segment_path(prefix, wal_generation);
         let (wal, records, _stats) = Wal::open_from(env, &w_path, checkpoint_lsn + 1)?;
         for rec in records {
-            apply_wal_payload(&mut versions, rec.lsn, &rec.payload)?;
+            let cold_index = cold.as_ref().map(|snapshot| &snapshot.index);
+            apply_wal_payload(&mut versions, cold_index, rec.lsn, &rec.payload)?;
         }
 
         Ok(Self {
@@ -851,7 +1161,7 @@ impl<E: Environment> RowStore<E> {
             if rec.lsn > target_lsn {
                 break;
             }
-            apply_wal_payload(&mut versions, rec.lsn, &rec.payload)?;
+            apply_wal_payload(&mut versions, None, rec.lsn, &rec.payload)?;
         }
 
         let mut live = BTreeMap::new();
@@ -905,7 +1215,8 @@ impl<E: Environment> RowStore<E> {
             if rec.lsn > target_lsn {
                 break;
             }
-            apply_wal_payload(&mut versions, rec.lsn, &rec.payload)?;
+            let cold_index = cold.as_ref().map(|snapshot| &snapshot.index);
+            apply_wal_payload(&mut versions, cold_index, rec.lsn, &rec.payload)?;
         }
 
         Ok(Self {
@@ -1336,15 +1647,9 @@ impl<E: Environment> StorageEngine for RowStore<E> {
         }
         let frame = encode_batch(batch)?;
         let lsn = self.wal_mut().append(&frame)?;
+        let cold_index = self.cold.as_ref().map(|snapshot| &snapshot.index);
         for op in &batch.ops {
-            match op {
-                BatchOp::Put { key, value } => {
-                    insert_version(&mut self.versions, key.clone(), lsn, Some(value.clone()));
-                }
-                BatchOp::Delete { key } => {
-                    insert_version(&mut self.versions, key.clone(), lsn, None);
-                }
-            }
+            apply_op_versioned(&mut self.versions, cold_index, lsn, op.clone());
         }
         Ok(())
     }
@@ -1721,6 +2026,9 @@ mod tests {
                         }
                         BatchOp::Delete { key } => {
                             map.remove(key);
+                        }
+                        BatchOp::DeleteRange { start, end } => {
+                            map.retain(|key, _| key < start || key >= end);
                         }
                     }
                 }
