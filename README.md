@@ -123,6 +123,26 @@ cargo test -p axion-wal --test dst_crash_recovery
 - **CLI**: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret` exposes the admin surface for the running server.
 - See [docs/operations.md](docs/operations.md) and [docs/enterprise.md](docs/enterprise.md) for API examples and limitations (OIDC sync-refresh/no redirects/no bundled CA store, LDAP no SASL/referrals/complex filters, no HSM, in-memory key/audit/quota state, rows/bytes charged after execution, QoS preemption boundaries).
 
+## Deployment
+
+Single-node production deployment artifacts and runbook (HA/cluster components are
+library/simulator-only; `axion serve` is the supported single-node deployment):
+
+- [docs/deployment.md](docs/deployment.md) — prerequisites/build, secure config
+  generation, credentials/key permissions, TLS/firewall, data/PVC sizing,
+  backup/verify/restore/rewrap/PITR, repair, upgrades, monitoring, incident recovery,
+  security checklist, and known production limitations.
+- [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), and
+  [deploy/docker-compose.yml](deploy/docker-compose.yml)
+- [deploy/axion.example.json](deploy/axion.example.json) — secure config placeholders
+- [deploy/systemd/axion.service](deploy/systemd/axion.service),
+  [axion-backup.service](deploy/systemd/axion-backup.service), and
+  [axion-backup.timer](deploy/systemd/axion-backup.timer) — hardened unit plus scheduled
+  encrypted incremental backup/verify/prune
+- [deploy/kubernetes/axion.yaml](deploy/kubernetes/axion.yaml) and
+  [deploy/kubernetes/README.md](deploy/kubernetes/README.md) — single-node manifest
+- [deploy/healthcheck.sh](deploy/healthcheck.sh) — dependency-free admin health probe
+
 ## Time Travel, CDC, Lakehouse & Transactions
 
 - **System + valid time**: durable row history with `AS OF <seq>`, plus `WITH VALID TIME (vf, vt)` tables and `FOR VALID_TIME CURRENT|ALL|AS OF` clauses that compose with system-time `AS OF`; schema encoding v8 with v1-v7 decode compatibility. See [docs/bitemporal.md](docs/bitemporal.md).

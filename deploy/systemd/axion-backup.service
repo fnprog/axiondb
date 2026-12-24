@@ -1,0 +1,40 @@
+[Unit]
+Description=AxionDB encrypted incremental backup, verify, and prune
+Documentation=file:/usr/share/doc/axiondb/deployment.md
+RequiresMountsFor=/var/lib/axion /var/backups/axion
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# Root is needed to stop/start axion.service and switch to User=axion for the
+# CLI via runuser; backup files stay owned by axion:axion.
+User=root
+Group=root
+EnvironmentFile=/etc/axion/backup.env
+ExecStart=/usr/local/lib/axion/axion-backup.sh
+TimeoutStartSec=1h
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=axion-backup
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/axion /var/backups/axion
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE

@@ -1,0 +1,262 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: axion
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: axion-config
+  namespace: axion
+data:
+  # The init container replaces __AXION_ADMIN_TOKEN__ from Secret axion-secrets
+  # and writes the rendered file to the config emptyDir at /etc/axion/axion.json.
+  axion.json.tmpl: |
+    {
+      "addr": "0.0.0.0:5432",
+      "data_dir": "/var/lib/axion",
+      "maintenance_interval_ms": 1000,
+      "admin_addr": "127.0.0.1:9090",
+      "admin_token": "__AXION_ADMIN_TOKEN__",
+      "tls_cert": "/etc/axion-tls/tls.crt",
+      "tls_key": "/etc/axion-tls/tls.key",
+      "require_tls": true,
+      "user_file": "/etc/axion-secret/users.json",
+      "data_key_env": "AXION_DATA_KEY",
+      "allow_insecure": false
+    }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: axion-secrets
+  namespace: axion
+type: Opaque
+stringData:
+  # Use hex/base64url characters only; the init container substitutes this
+  # literally with sed. Generate with: openssl rand -hex 32
+  admin-token: "REPLACE_WITH_64_HEX_ADMIN_TOKEN"
+  # Key ring for at-rest encryption: active=k1;k1=<64-hex>.
+  # Generate with: openssl rand -hex 32
+  data-key: "active=k1;k1=REPLACE_WITH_64_HEX_DATA_KEY"
+  # Replace with the users JSON accepted by the serve --config branch.
+  users.json: |
+    {"REPLACE_WITH_USERS_JSON_FOR_SERVE_CONFIG_BRANCH": true}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: axion-tls
+  namespace: axion
+type: kubernetes.io/tls
+stringData:
+  # Replace with a PEM certificate chain and matching private key.
+  tls.crt: |
+    REPLACE_WITH_PEM_CERTIFICATE_CHAIN
+  tls.key: |
+    REPLACE_WITH_PEM_PRIVATE_KEY
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: axion-data
+  namespace: axion
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: REPLACE_WITH_STORAGE_CLASS
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: axion
+  namespace: axion
+  labels:
+    app.kubernetes.io/name: axion
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: axion
+  ports:
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: axion
+  namespace: axion
+spec:
+  replicas: 1
+  # Single writer: never use RollingUpdate with a ReadWriteOnce data volume.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: axion
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: axion
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: render-config
+          image: busybox:1.37
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              sed "s|__AXION_ADMIN_TOKEN__|${AXION_ADMIN_TOKEN:?}|g" \
+                /config-template/axion.json.tmpl > /etc/axion/axion.json
+              chmod 0600 /etc/axion/axion.json
+          env:
+            - name: AXION_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: axion-secrets
+                  key: admin-token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config-template
+              mountPath: /config-template
+              readOnly: true
+            - name: config
+              mountPath: /etc/axion
+      containers:
+        - name: axion
+          image: axiondb:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: pgwire
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: AXION_DATA_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: axion-secrets
+                  key: data-key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/axion-healthcheck
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/axion
+            - name: config
+              mountPath: /etc/axion
+              readOnly: true
+            - name: secret-files
+              mountPath: /etc/axion-secret
+              readOnly: true
+            - name: tls
+              mountPath: /etc/axion-tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: axion-data
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: config-template
+          configMap:
+            name: axion-config
+        - name: secret-files
+          secret:
+            secretName: axion-secrets
+            defaultMode: 0440
+            items:
+              - key: users.json
+                path: users.json
+        - name: tls
+          secret:
+            secretName: axion-tls
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: axion
+  namespace: axion
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: axion
+  policyTypes:
+    - Ingress
+  ingress:
+    # Only PGWire is reachable from the pod network. Admin stays loopback-only
+    # and is used by exec probes. Tighten with namespaceSelector/podSelector
+    # for your cluster; egress is left unrestricted so OIDC/LDAP can work.
+    - ports:
+        - protocol: TCP
+          port: 5432

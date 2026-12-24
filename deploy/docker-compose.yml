@@ -1,0 +1,43 @@
+services:
+  axion:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: axiondb:local
+    restart: unless-stopped
+    # Matches the non-root uid/gid baked into the image.
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    environment:
+      # Key ring for at-rest encryption: active=<id>;<id>=<64-hex>.
+      # Prefer an external secret injection or a root-read env file over
+      # committing AXION_DATA_KEY to a project .env file.
+      AXION_DATA_KEY: ${AXION_DATA_KEY:?set AXION_DATA_KEY or use a secret injection mechanism}
+    volumes:
+      - axion-data:/var/lib/axion
+      # Provision from deploy/axion.example.json; keep admin_token out of git
+      # and set file ownership/mode for uid 10001 (0440 root:10001 or 0600 10001:10001).
+      - ./axion.json:/etc/axion/axion.json:ro
+      - ./users.json:/etc/axion/users.json:ro
+      - ./tls/fullchain.pem:/etc/axion/tls/fullchain.pem:ro
+      - ./tls/privkey.pem:/etc/axion/tls/privkey.pem:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    expose:
+      - "9090"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/axion-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 30s
+
+volumes:
+  axion-data:

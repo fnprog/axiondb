@@ -1,0 +1,60 @@
+# AxionDB on Kubernetes (single-node)
+
+Manifest: [`axion.yaml`](axion.yaml). This is a **single-node** deployment: one
+replica, `ReadWriteOnce` PVC, and `Recreate` strategy. There is no built-in
+leader election or cluster/HA mode.
+
+## Before applying
+
+1. Build and push an image (or set `image:` to your registry reference):
+   ```sh
+   docker build -t your-registry/axiondb:VERSION .
+   docker push your-registry/axiondb:VERSION
+   ```
+2. Replace every `REPLACE_WITH_...` placeholder:
+   - `axion-secrets`: `admin-token` (64 hex chars), `data-key` (key ring
+     `active=k1;k1=<64-hex>`), and `users.json` (the users format of your
+     `serve --config` build).
+   - `axion-tls`: real PEM `tls.crt` / `tls.key` (prefer cert-manager or a
+     sealed-secret/external-secret flow instead of editing this manifest).
+   - PVC `storageClassName` and size; adjust resource requests/limits.
+3. Apply:
+   ```sh
+   kubectl apply -f deploy/kubernetes/axion.yaml
+   kubectl -n axion rollout status deployment/axion
+   ```
+
+## How the secrets are used
+
+- Non-secret config lives in ConfigMap `axion-config` as `axion.json.tmpl`.
+  The `render-config` init container substitutes the admin token from Secret
+  `axion-secrets` into an in-memory `emptyDir` at `/etc/axion/axion.json`
+  (mode 0600). The admin token is never stored in the ConfigMap.
+- `AXION_DATA_KEY` comes from `axion-secrets/data-key`; `users.json` and the
+  TLS key/cert are mounted read-only from Secrets under `/etc/axion/`.
+- Admin listens on `127.0.0.1:9090` only. Probes run
+  `/usr/local/bin/axion-healthcheck` inside the container (exec probes), and
+  the Service publishes only PGWire port 5432. The NetworkPolicy allows only
+  TCP 5432 ingress; add egress restrictions if your cluster does not need
+  OIDC/LDAP egress.
+
+## Operations notes
+
+- **Restarts/upgrades are disruptive**: `Recreate` stops the old pod before
+  starting the new one; there is no graceful drain in `axion serve`. Take and
+  verify an encrypted backup before changing images, and keep the old image
+  digest for rollback.
+- **Backups**: the CLI backup commands need an offline data directory. Do not
+  run a `backup create` Pod/PVC mount concurrently with the running Deployment.
+  Scale to 0 (or use a maintenance window) and run a one-off Pod with the PVC
+  mounted and the backup key in a Secret, or use storage-level volume
+  snapshots consistently; see `docs/deployment.md`.
+- **PVC**: the data directory is a single writer; use a block/local SSD-backed
+  StorageClass with reliable fsync semantics. Do not share the PVC across pods.
+- **TLS/user rotation**: update the Secret and restart the pod
+  (`kubectl -n axion rollout restart deployment/axion`); config/TLS are read at
+  startup only.
+- **Admin access**: use `kubectl -n axion exec deploy/axion -- env AXION_HEALTH_PATH=/metrics AXION_ADMIN_TOKEN=... /usr/local/bin/axion-healthcheck`
+  for a probe check, or attach a temporary debug container in the pod network
+  namespace. Never expose admin HTTP directly on a public Service; it is
+  plaintext HTTP with a bearer token.

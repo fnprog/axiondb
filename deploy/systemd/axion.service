@@ -1,0 +1,59 @@
+[Unit]
+Description=AxionDB single-node PGWire server
+Documentation=file:/usr/share/doc/axiondb/deployment.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=axion
+Group=axion
+# Provides data_key_env (for example AXION_DATA_KEY) when the config uses it.
+# File mode 0600 root:root; systemd reads it before dropping privileges.
+EnvironmentFile=/etc/axion/axion.env
+Environment=RUST_BACKTRACE=1
+ExecStart=/usr/local/bin/axion serve --config /etc/axion/axion.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+LimitNOFILE=65536
+UMask=0077
+
+# State and logs
+StateDirectory=axion
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/axion
+ReadOnlyPaths=/etc/axion
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=axion
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

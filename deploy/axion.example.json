@@ -1,0 +1,13 @@
+{
+  "addr": "0.0.0.0:5432",
+  "data_dir": "/var/lib/axion",
+  "maintenance_interval_ms": 1000,
+  "admin_addr": "127.0.0.1:9090",
+  "admin_token": "REPLACE_WITH_ADMIN_TOKEN_FROM_SECRET_MANAGER",
+  "tls_cert": "/etc/axion/tls/fullchain.pem",
+  "tls_key": "/etc/axion/tls/privkey.pem",
+  "require_tls": true,
+  "user_file": "/etc/axion/users.json",
+  "data_key_env": "AXION_DATA_KEY",
+  "allow_insecure": false
+}
