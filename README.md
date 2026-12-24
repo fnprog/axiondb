@@ -280,7 +280,11 @@ library/simulator-only; `axion serve` is the supported single-node deployment):
 - [scripts/docker_smoke.sh](scripts/docker_smoke.sh) — Docker build + TLS/admin/psql
   smoke test and `--dry-run` static checks
 - [scripts/package_release.sh](scripts/package_release.sh) — release tar.gz +
-  SHA-256 packaging for binary/config/docs/systemd/Kubernetes/Helm
+  `SHA256SUMS` packaging for binary/config/docs/systemd/Kubernetes/Helm, with
+  optional deterministic CycloneDX SBOM (`--sbom`) and detached GPG/OpenSSL
+  signatures (`--sign-gpg`/`--sign-openssl`)
+- [scripts/generate_sbom.py](scripts/generate_sbom.py) — stdlib deterministic
+  CycloneDX 1.5 SBOM generator from `Cargo.lock`
 - [deploy/healthcheck.sh](deploy/healthcheck.sh) — dependency-free admin health probe
 
 ## Time Travel, CDC, Lakehouse & Transactions

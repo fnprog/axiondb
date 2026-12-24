@@ -51,6 +51,60 @@ jobs:
             loadtest-ci.json
           if-no-files-found: ignore
 
+  packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packaging and Docker static dry-runs
+        run: |
+          scripts/package_release.sh --dry-run --sbom
+          scripts/docker_smoke.sh --dry-run
+      - name: Packaging SBOM + ephemeral signature smoke
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'gpgconf --homedir "$work/gnupg" --kill all >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          mkdir -p "$work/gnupg"
+          chmod 700 "$work/gnupg"
+          export GNUPGHOME="$work/gnupg"
+          gpg --batch --passphrase '' --quick-gen-key "Axion CI Test <ci@example.invalid>" default default never
+          key_id="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="sec" {print $5; exit}')"
+          test -n "$key_id"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/sign.pem"
+          openssl pkey -in "$work/sign.pem" -pubout -out "$work/sign.pub.pem"
+          printf '#!/bin/sh\necho axion-ci-stub\n' > "$work/axion"
+          chmod +x "$work/axion"
+          scripts/package_release.sh --skip-build --binary "$work/axion" \
+            --out-dir "$work/dist" --version 0.1.0 \
+            --sbom --sign-gpg "$key_id" --sign-openssl "$work/sign.pem"
+          archive="$(find "$work/dist" -maxdepth 1 -name 'axion-0.1.0-linux-*.tar.gz' | head -n 1)"
+          sbom="${archive%.tar.gz}.sbom.cdx.json"
+          test -f "$archive" && test -f "$sbom"
+          (cd "$work/dist" && sha256sum -c SHA256SUMS)
+          for artifact in "$archive" "$work/dist/SHA256SUMS" "$sbom"; do
+            gpg --batch --verify "$artifact.asc" "$artifact"
+            openssl dgst -sha256 -verify "$work/sign.pub.pem" -signature "$artifact.sig" "$artifact"
+          done
+          python3 scripts/generate_sbom.py --lockfile Cargo.lock --name axiondb \
+            --version 0.1.0 --output "$work/sbom-rerun.json"
+          cmp "$sbom" "$work/sbom-rerun.json"
+          python3 - "$sbom" <<'PY'
+          import json, sys
+          sbom = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert sbom["bomFormat"] == "CycloneDX"
+          assert sbom["specVersion"] == "1.5"
+          packages = [p["name"] for p in __import__("tomllib").load(open("Cargo.lock", "rb"))["package"]]
+          components = sbom["components"]
+          assert len(components) == len(packages)
+          assert all(c["licenses"] == [{"expression": "NOASSERTION"}] for c in components)
+          assert all(c["purl"].startswith("pkg:cargo/") for c in components)
+          assert all({"cargo.source", "cargo.checksum"} <=
+                     {p["name"] for p in c["properties"]} for c in components)
+          keys = [(c["name"], c["version"]) for c in components]
+          assert keys == sorted(keys)
+          PY
+
   feature-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60

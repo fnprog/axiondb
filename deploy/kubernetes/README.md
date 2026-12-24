@@ -9,11 +9,19 @@ leader election or cluster/HA mode.
 
 ## Before applying
 
-1. Build and push an image (or set `image:` to your registry reference):
+1. Build and push an image (or set `image:` to your registry reference).
+   Pass OCI metadata build args and pin the base images to digests for a
+   production build:
    ```sh
-   docker build -t your-registry/axiondb:VERSION .
+   docker build -t your-registry/axiondb:VERSION \
+     --build-arg VERSION=VERSION --build-arg REVISION="$(git rev-parse HEAD)" \
+     --build-arg RUST_IMAGE=rust:1.85-bookworm@sha256:<digest> \
+     --build-arg DEBIAN_IMAGE=debian:bookworm-slim@sha256:<digest> .
    docker push your-registry/axiondb:VERSION
    ```
+   Release tarballs/checksums/SBOM/signatures are built by
+   `scripts/package_release.sh` (see `docs/deployment.md` "Release Packaging");
+   verify them with independently trusted keys.
 2. Replace every `REPLACE_WITH_...` placeholder:
    - `axion-secrets`: `admin-token` (64 hex chars), `data-key` (single 64-hex
      at-rest key, not a key ring), and `users.txt` (line format

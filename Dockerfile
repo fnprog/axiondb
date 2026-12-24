@@ -1,11 +1,36 @@
 # syntax=docker/dockerfile:1
+# Base images are ARGs so release pipelines can pin immutable digests, e.g.:
+#   docker build --build-arg RUST_IMAGE=rust:1.85-bookworm@sha256:<digest> \
+#                --build-arg DEBIAN_IMAGE=debian:bookworm-slim@sha256:<digest> .
+ARG RUST_IMAGE=rust:1.85-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
 
-FROM rust:1.85-bookworm AS builder
+FROM ${RUST_IMAGE} AS builder
+ARG VERSION=0.0.0
+ARG REVISION=unknown
+ARG CREATED=1970-01-01T00:00:00Z
+LABEL org.opencontainers.image.title="AxionDB" \
+      org.opencontainers.image.description="Single-node AxionDB PGWire server workspace build stage" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}" \
+      org.opencontainers.image.licenses="NOASSERTION"
 WORKDIR /src
+# Strip build-host paths from the binary for reproducible builds.
+ENV RUSTFLAGS="--remap-path-prefix=/src=/axion"
 COPY . .
 RUN cargo build --release --locked -p axion-cli --bin axion
 
-FROM debian:bookworm-slim AS runtime
+FROM ${DEBIAN_IMAGE} AS runtime
+ARG VERSION=0.0.0
+ARG REVISION=unknown
+ARG CREATED=1970-01-01T00:00:00Z
+LABEL org.opencontainers.image.title="AxionDB" \
+      org.opencontainers.image.description="Single-node AxionDB PGWire server with TLS, SCRAM/JWT auth, encrypted storage, and admin HTTP" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}" \
+      org.opencontainers.image.licenses="NOASSERTION"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 openssl \
     && rm -rf /var/lib/apt/lists/* \

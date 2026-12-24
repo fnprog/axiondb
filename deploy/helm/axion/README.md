@@ -16,6 +16,8 @@ chart above one replica.
 - An image built from this repository's `Dockerfile` (or compatible image) with
   `/usr/local/bin/axion` and `/usr/local/bin/axion-healthcheck`. The chart sets
   `command: /usr/local/bin/axion` and `args: serve --config /etc/axion/axion.json`.
+  Set `VERSION`/`REVISION`/`CREATED` build args for OCI labels; pin `RUST_IMAGE`
+  and `DEBIAN_IMAGE` to digests for production (see `docs/deployment.md`).
 - A block/local SSD-backed StorageClass for the data PVC (NFS is not validated
   for WAL/fsync correctness).
 - Secrets created before install (or immediately after, before the Pod starts):

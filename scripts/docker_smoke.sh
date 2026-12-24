@@ -93,6 +93,17 @@ static_checks() {
         || fail "Dockerfile entrypoint does not invoke axion serve --config"
     grep -Fq '/usr/local/bin/axion-healthcheck' "$ROOT_DIR/Dockerfile" \
         || fail "Dockerfile does not install axion-healthcheck"
+    grep -Fq 'ARG RUST_IMAGE=' "$ROOT_DIR/Dockerfile" \
+        || fail "Dockerfile must allow pinning RUST_IMAGE"
+    grep -Fq 'ARG DEBIAN_IMAGE=' "$ROOT_DIR/Dockerfile" \
+        || fail "Dockerfile must allow pinning DEBIAN_IMAGE"
+    grep -Fq 'org.opencontainers.image.version' "$ROOT_DIR/Dockerfile" \
+        || fail "Dockerfile is missing OCI image labels"
+    [[ -f "$ROOT_DIR/scripts/generate_sbom.py" ]] \
+        || fail "missing scripts/generate_sbom.py"
+    command -v python3 >/dev/null 2>&1 || fail "python3 is required for static checks"
+    python3 "$ROOT_DIR/scripts/generate_sbom.py" --lockfile "$ROOT_DIR/Cargo.lock" \
+        --output /dev/null || fail "SBOM generator failed on Cargo.lock"
     command -v python3 >/dev/null 2>&1 \
         || fail "python3 is required for static JSON/config checks"
     python3 - "$ROOT_DIR/deploy/axion.example.json" <<'PY'

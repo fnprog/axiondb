@@ -39,8 +39,19 @@ sudo install -o root -g root -m 0755 deploy/healthcheck.sh /usr/local/bin/axion-
 Build the container image (from the repository root):
 
 ```sh
-docker build -t axiondb:local .
+docker build -t axiondb:local \
+  --build-arg VERSION=0.1.0 --build-arg REVISION="$(git rev-parse HEAD)" \
+  --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
 ```
+
+The `Dockerfile` exposes `RUST_IMAGE` and `DEBIAN_IMAGE` build args so release
+pipelines can pin immutable base-image digests
+(`--build-arg RUST_IMAGE=rust:1.85-bookworm@sha256:...`,
+`--build-arg DEBIAN_IMAGE=debian:bookworm-slim@sha256:...`) and stamps OCI
+image labels (`version`, `revision`, `created`, `licenses=NOASSERTION`).
+`RUSTFLAGS=--remap-path-prefix=/src=/axion` strips build-host paths; full image
+bytes are still not bit-reproducible because Debian `apt` resolves current
+package versions (pin a snapshot or the base digest for stricter replay).
 
 Compose example (provides a non-root, read-only-rootfs service; see
 [`deploy/docker-compose.yml`](../deploy/docker-compose.yml)):
@@ -163,18 +174,43 @@ data directory.
 
 ## Release Packaging
 
-Build a release tarball and SHA-256 checksum (default output `dist/`):
+Build a release tarball, checksums, optional SBOM, and optional detached
+signatures (default output `dist/`):
 
 ```sh
 scripts/package_release.sh
 # explicit binary / no rebuild / custom output:
 scripts/package_release.sh --binary target/release/axion --out-dir dist --version 0.1.0
 scripts/package_release.sh --dry-run
+
+# provenance: deterministic SBOM + GPG signature (key must be in secret keyring)
+scripts/package_release.sh --sbom --sign-gpg <key-id>
+# OpenSSL fallback signature instead of (or alongside) GPG:
+scripts/package_release.sh --sbom --sign-openssl /path/to/release-key.pem
 ```
 
 It runs `cargo build --release --locked -p axion-cli --bin axion` unless
-`--skip-build`/`--binary` is supplied and writes
-`axion-<version>-linux-<arch>.tar.gz` plus `.sha256`. The archive contains:
+`--skip-build`/`--binary` is supplied. `--dry-run` validates repository inputs,
+tool availability, SBOM generator presence, GPG secret-key presence, and
+OpenSSL key readability without building, creating keys, or writing artifacts.
+Signing tool/key errors fail before packaging with a clear message.
+
+Outputs in `<out-dir>`:
+
+```text
+axion-<version>-linux-<arch>.tar.gz
+SHA256SUMS                                  # sha256 for tarball + SBOM (when generated)
+axion-<version>-linux-<arch>.tar.gz.sha256  # per-archive checksum (legacy convenience)
+axion-<version>-linux-<arch>.sbom.cdx.json  # with --sbom (CycloneDX 1.5 JSON)
+<artifact>.asc                              # with --sign-gpg (gpg --detach-sign --armor)
+<artifact>.sig                              # with --sign-openssl (openssl dgst -sha256)
+```
+
+With `--sign-gpg`, every artifact (tarball, SBOM when present, and
+`SHA256SUMS`) gets an armored detached `.asc` signature. With
+`--sign-openssl`, every artifact gets a raw detached `.sig` signature using the
+supplied private key (default SHA-256 PKCS#1 v1.5 for RSA keys). The archive
+contains:
 
 ```text
 axion-<version>-linux-<arch>/
@@ -191,11 +227,25 @@ axion-<version>-linux-<arch>/
   README.md
 ```
 
+The SBOM (`scripts/generate_sbom.py`, stdlib Python 3.11+ `tomllib`) lists every
+package in `Cargo.lock` sorted by `(name, version, source, checksum)` with
+`pkg:cargo/<name>@<version>` purls, SHA-256 hashes from the lockfile checksums,
+`cargo.source`/`cargo.checksum` properties (`local`/`none` for workspace
+crates), and license `NOASSERTION` (licenses are not resolved from crate
+metadata). Timestamp defaults to `1970-01-01T00:00:00Z` and the serial number is
+derived from the sorted component set; set `SOURCE_DATE_EPOCH` if a real
+timestamp is required, otherwise reruns are byte-identical:
+
+```sh
+python3 scripts/generate_sbom.py --lockfile Cargo.lock --name axiondb \
+  --version 0.1.0 --output dist/axion-0.1.0.sbom.cdx.json
+```
+
 Install on a host (adapt paths to your policy):
 
 ```sh
 version=0.1.0; arch=x86_64
-sha256sum -c "axion-${version}-linux-${arch}.tar.gz.sha256"
+sha256sum -c SHA256SUMS
 tar -xzf "axion-${version}-linux-${arch}.tar.gz"
 cd "axion-${version}-linux-${arch}"
 sudo install -o root -g root -m 0755 bin/axion /usr/local/bin/axion
@@ -206,9 +256,24 @@ sudo install -m 0644 etc/axion/axion.example.json /etc/axion/axion.example.json
 # then follow the systemd or Kubernetes/Helm steps using deploy/ from the archive
 ```
 
-The package is unsigned (checksum detects corruption, not authenticity); verify the
-checksum against a separately published value and sign/attest artifacts in your
-release pipeline if required.
+Verify signatures out of band (import the release public key first):
+
+```sh
+gpg --verify SHA256SUMS.asc SHA256SUMS
+gpg --verify "axion-${version}-linux-${arch}.tar.gz.asc" \
+  "axion-${version}-linux-${arch}.tar.gz"
+# or OpenSSL with the release public key:
+openssl dgst -sha256 -verify release-key.pub.pem \
+  -signature SHA256SUMS.sig SHA256SUMS
+```
+
+Checksums detect corruption; authenticity comes only from a signature made with
+a key you trust independently (and GPG trust/web-of-trust or OpenSSL public-key
+distribution is an operational responsibility, not bundled here). There is no
+keyless Sigstore/cosign, SLSA provenance, in-toto attestation, transparency-log
+timestamp, or signed container image produced by this repository; treat the
+SBOM as dependency inventory derived from `Cargo.lock`, not a vulnerability
+scan or license audit.
 
 ## Secure Config Generation
 
@@ -1060,7 +1125,11 @@ test client retry/reconnect behavior.
   SQL features/limits remain as documented in `docs/protocols.md`,
   `docs/transactions.md`, and `docs/operations.md`.
 - **Packaging limits**: the Dockerfile builds from source (needs registry/cargo network
-  access at build time); no signed/published image, SBOM, or supply-chain attestations
-  are produced by this repository. Pin/scan images in your registry before production.
-  `scripts/package_release.sh` produces unsigned tar.gz + SHA-256 checksums only; verify
-  checksums out of band or sign/attest in your release pipeline.
+  access at build time); base images default to tags and should be pinned to digests via
+  `RUST_IMAGE`/`DEBIAN_IMAGE` build args, and image builds are not bit-reproducible across
+  apt updates. No signed/published image, keyless Sigstore/cosign, SLSA/in-toto attestation,
+  or transparency log is produced; `scripts/package_release.sh` can generate a deterministic
+  `Cargo.lock` CycloneDX SBOM (`--sbom`, licenses `NOASSERTION`) and optional detached GPG
+  (`--sign-gpg`) or OpenSSL (`--sign-openssl`) signatures over the tarball, SBOM, and
+  `SHA256SUMS`. Verify signatures with independently trusted keys and scan images in your
+  registry before production.
