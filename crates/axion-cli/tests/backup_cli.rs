@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use axion_hal::OsEnv;
+use axion_crypto::EncryptedEnv;
+use axion_hal::{Environment, OsEnv, StorageFile};
 use axion_schema::{QueryResult, TableEngine, Value};
 
 struct TempDirGuard(PathBuf);
@@ -13,10 +14,47 @@ impl Drop for TempDirGuard {
 }
 
 fn run_cli(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_axion"))
-        .args(args)
-        .output()
-        .expect("failed to spawn axion cli")
+    run_cli_env(args, &[])
+}
+
+fn run_cli_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axion"));
+    cmd.args(args);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("failed to spawn axion cli")
+}
+
+fn unique_base(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!(
+        "axion-backup-cli-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    base
+}
+
+fn query_items<E: Environment>(env: &mut E) -> Vec<(i64, String)> {
+    let mut engine = TableEngine::open(env, "axion").unwrap();
+    let mut results = engine
+        .execute_sql("SELECT id, name FROM items ORDER BY id;")
+        .unwrap();
+    match results.remove(0) {
+        QueryResult::Rows { rows, .. } => rows
+            .into_iter()
+            .map(|row| match (row[0].clone(), row[1].clone()) {
+                (Value::Int(id), Value::Text(name)) => (id, name),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect(),
+        _ => panic!("expected rows"),
+    }
 }
 
 #[test]
@@ -314,4 +352,381 @@ fn cli_backup_rewrap_raw_key_and_key_ring_providers() {
         "ring prune failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+
+#[test]
+fn cli_encrypted_data_dir_backup_restore_verify_repair_workflow() {
+    let base = unique_base("encdata");
+    let _guard = TempDirGuard(base.clone());
+    let data = base.join("data");
+    let repo = base.join("repo");
+    let restored = base.join("restored");
+    let data_key = [0x5Au8; 32];
+    let data_key_hex = "5a".repeat(32);
+    let backup_key = "7c".repeat(32);
+    let data_key_file = base.join("data.key");
+    std::fs::write(&data_key_file, format!("{data_key_hex}\n")).unwrap();
+
+    // Seed an encrypted data directory with data readable through EncryptedEnv.
+    {
+        let env = OsEnv::new(data.clone()).unwrap();
+        let mut env = EncryptedEnv::new(env, data_key);
+        let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+        engine
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        engine
+            .execute_sql("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+        engine.checkpoint(&mut env).unwrap();
+    }
+
+    // Backup the encrypted data directory into a separately encrypted repository.
+    let out = run_cli_env(
+        &[
+            "backup",
+            "create",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--prefix",
+            "axion",
+            "--data-key-env",
+            "AXION_DATA_KEY",
+            "--key",
+            &backup_key,
+        ],
+        &[("AXION_DATA_KEY", &data_key_hex)],
+    );
+    assert!(
+        out.status.success(),
+        "encrypted-data backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Created full backup 1"));
+
+    let out = run_cli(&[
+        "backup",
+        "verify",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--key",
+        &backup_key,
+    ]);
+    assert!(
+        out.status.success(),
+        "backup verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("encrypted=true"));
+
+    // Wrong data key must fail closed rather than reading encrypted files as plaintext.
+    let bad_data_key = "99".repeat(32);
+    let out = run_cli_env(
+        &[
+            "backup",
+            "create",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--data-key-env",
+            "AXION_DATA_KEY",
+        ],
+        &[("AXION_DATA_KEY", &bad_data_key)],
+    );
+    assert!(!out.status.success(), "backup with wrong data key succeeded");
+
+    // Restore into a new encrypted target using --data-key-file.
+    let out = run_cli(
+        &[
+            "restore",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--data-dir",
+            restored.to_str().unwrap(),
+            "--prefix",
+            "axion",
+            "--data-key-file",
+            data_key_file.to_str().unwrap(),
+            "--key",
+            &backup_key,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "encrypted restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Restored backup 1"));
+
+    // Raw restored storage files must be encrypted (not plaintext).
+    let mut checked_files = 0usize;
+    for entry in std::fs::read_dir(&restored).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".axion.lock" {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).unwrap();
+        assert!(
+            bytes.starts_with(&axion_crypto::ENCRYPTED_FILE_MAGIC.to_le_bytes()),
+            "restored file {name} is not encrypted"
+        );
+        assert!(
+            !bytes.windows(5).any(|w| w == b"alpha"),
+            "plaintext leaked into {name}"
+        );
+        checked_files += 1;
+    }
+    assert!(checked_files > 0);
+    {
+        let env = OsEnv::new(restored.clone()).unwrap();
+        let mut env = EncryptedEnv::new(env, data_key);
+        assert_eq!(
+            query_items(&mut env),
+            vec![(1, "alpha".to_string()), (2, "beta".to_string())]
+        );
+    }
+
+    // Verify works with the data key (env and file), and fails without/wrong key.
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            restored.to_str().unwrap(),
+            "--prefix",
+            "axion",
+            "--data-key-env",
+            "AXION_DATA_KEY",
+        ],
+        &[("AXION_DATA_KEY", &data_key_hex)],
+    );
+    assert!(
+        out.status.success(),
+        "encrypted verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verify prefix=axion ok=true"));
+    let out = run_cli(&[
+        "verify",
+        "--data-dir",
+        restored.to_str().unwrap(),
+        "--prefix",
+        "axion",
+        "--data-key-file",
+        data_key_file.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    let out = run_cli(&["verify", "--data-dir", restored.to_str().unwrap()]);
+    assert!(!out.status.success(), "verify without data key succeeded");
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            restored.to_str().unwrap(),
+            "--data-key-env",
+            "AXION_DATA_KEY",
+        ],
+        &[("AXION_DATA_KEY", &bad_data_key)],
+    );
+    assert!(!out.status.success(), "verify with wrong data key succeeded");
+
+    // Corrupt the encrypted WAL logically, then repair and verify again.
+    let wal_name = std::fs::read_dir(&restored)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|name| name.starts_with("axion.wal."))
+        .expect("wal file present");
+    {
+        let env = OsEnv::new(restored.clone()).unwrap();
+        let mut env = EncryptedEnv::new(env, data_key);
+        let mut wal = env.open_file(&wal_name).unwrap();
+        let len = wal.len().unwrap();
+        wal.write_all_at(len, b"torn-tail").unwrap();
+        wal.sync_all().unwrap();
+    }
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            restored.to_str().unwrap(),
+            "--data-key-env",
+            "AXION_DATA_KEY",
+        ],
+        &[("AXION_DATA_KEY", &data_key_hex)],
+    );
+    assert!(!out.status.success(), "verify missed torn encrypted WAL tail");
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            restored.to_str().unwrap(),
+            "--repair",
+            "--data-key-env",
+            "AXION_DATA_KEY",
+        ],
+        &[("AXION_DATA_KEY", &data_key_hex)],
+    );
+    assert!(
+        out.status.success(),
+        "encrypted repair failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verify prefix=axion: OK"));
+    {
+        let env = OsEnv::new(restored.clone()).unwrap();
+        let mut env = EncryptedEnv::new(env, data_key);
+        assert_eq!(
+            query_items(&mut env),
+            vec![(1, "alpha".to_string()), (2, "beta".to_string())]
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_invalid_or_conflicting_data_keys() {
+    let base = unique_base("badkey");
+    let _guard = TempDirGuard(base.clone());
+    let data = base.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let repo = base.join("repo");
+    let key_file = base.join("data.key");
+    std::fs::write(&key_file, "33".repeat(32)).unwrap();
+
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--data-key-file",
+        key_file.to_str().unwrap(),
+        "--data-key-env",
+        "AXION_DATA_KEY",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only one"));
+
+    let short_key = base.join("short.key");
+    std::fs::write(&short_key, "abcd").unwrap();
+    let out = run_cli(&[
+        "verify",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--data-key-file",
+        short_key.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("64 hex"));
+
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--data-key-env",
+            "AXION_TEST_BAD_DATA_KEY",
+        ],
+        &[("AXION_TEST_BAD_DATA_KEY", &"zz".repeat(32))],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("non-hex"));
+
+    let out = run_cli_env(
+        &[
+            "verify",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--data-key-env",
+            "AXION_TEST_MISSING_DATA_KEY",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not set"));
+}
+
+#[test]
+fn cli_restore_refuses_non_empty_target_unless_force() {
+    let base = unique_base("restore-safety");
+    let _guard = TempDirGuard(base.clone());
+    let data = base.join("data");
+    let repo = base.join("repo");
+    let target = base.join("target");
+
+    {
+        let mut env = OsEnv::new(data.clone()).unwrap();
+        let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+        engine
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        engine
+            .execute_sql("INSERT INTO items (id, name) VALUES (1, 'alpha');")
+            .unwrap();
+        engine.checkpoint(&mut env).unwrap();
+    }
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--prefix",
+        "axion",
+    ]);
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), b"do not delete").unwrap();
+    std::fs::write(target.join("axion.old.tmp"), b"stale prefix file").unwrap();
+
+    let out = run_cli(&[
+        "restore",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--data-dir",
+        target.to_str().unwrap(),
+        "--prefix",
+        "axion",
+    ]);
+    assert!(!out.status.success(), "restore into non-empty target succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not empty"), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"do not delete");
+    assert_eq!(
+        std::fs::read(target.join("axion.old.tmp")).unwrap(),
+        b"stale prefix file"
+    );
+
+    let out = run_cli(&[
+        "restore",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--data-dir",
+        target.to_str().unwrap(),
+        "--prefix",
+        "axion",
+        "--force",
+    ]);
+    assert!(
+        out.status.success(),
+        "force restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"do not delete");
+    assert!(!target.join("axion.old.tmp").exists());
+
+    let mut env = OsEnv::new(target).unwrap();
+    assert_eq!(query_items(&mut env), vec![(1, "alpha".to_string())]);
 }

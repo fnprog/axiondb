@@ -1,9 +1,10 @@
+mod lock;
 mod search;
 mod serve;
 #[cfg(feature = "lakehouse")]
 mod lakehouse;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,15 +14,17 @@ use axion_backup::{
     prune_backups_with_provider, restore_backup, rewrap_repository_with_options, verify_backup,
     verify_backup_with_provider, BackupOptions, RestoreOptions, RewrapOptions,
 };
-use axion_crypto::{EnvKeyProvider, FileKeyProvider, KeyProvider};
+use axion_crypto::{EncryptedEnv, EnvKeyProvider, FileKeyProvider, KeyProvider};
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
-use axion_hal::OsEnv;
+use axion_hal::{Environment, OsEnv};
 use axion_schema::TableEngine;
 use axion_storage::{
     repair_store, verify_store, RepairOptions, RowStore, StorageEngine, WriteBatch,
 };
 use axion_wal::run_wal_crash_simulation;
+
+use crate::lock::{DataDirLock, LOCK_FILE_NAME};
 
 fn print_usage() {
     eprintln!(
@@ -33,12 +36,17 @@ fn print_usage() {
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
          \taxion serve [--config <path>] [options]\n\
          \taxion verify [--data-dir <path>] [--prefix <name>] [--repair] [--salvage]\n\
+         \t              [--data-key-file <path> | --data-key-env <var>]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
-         \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental] [--key <hex64>]\n\
+         \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental]\n\
+         \t              [--key <hex64> | --key-file <path> | --key-env <var>]\n\
+         \t              [--data-key-file <path> | --data-key-env <var>]\n\
          \taxion backup list|verify|prune --repo <dir> [--backup-id <id>] [--keep <n>] [--key <hex64>]\n\
          \taxion backup rewrap --repo <dir> [--old-key <hex64> | --old-key-file <path> | --old-key-env <var>]\n\
          \t                    (--new-key <hex64> | --new-key-file <path> | --new-key-env <var>)\n\
-         \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
+         \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>]\n\
+         \t              [--key <hex64> | --key-file <path> | --key-env <var>] [--force]\n\
+         \t              [--data-key-file <path> | --data-key-env <var>]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \taxion lakehouse export-parquet|import-parquet|import-table-parquet|query [options]\n\
          \n\
@@ -46,6 +54,9 @@ fn print_usage() {
          \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
          \t--key-file <path>    Key-ring file (active=<id> plus <id>=<64-hex> lines) for envelope backups\n\
          \t--key-env <var>      Environment variable holding a key ring (semicolon or newline separated)\n\
+         \t--data-key-file <path>  64-hex XChaCha20-Poly1305 data key file for an encrypted data dir\n\
+         \t--data-key-env <var>    Environment variable holding the 64-hex data key for an encrypted data dir\n\
+         \t--force              With restore, allow a non-empty target data directory (only target-prefix files are cleaned)\n\
          \t--backup-id <id>     Explicit backup id to restore/verify\n\
          \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
          \t--keep <n>           Retention count for backup prune (must be >= 1)\n\
@@ -102,6 +113,8 @@ fn print_usage() {
          \t--prefix <name>      Store prefix (default: axion)\n\
          \t--repair             Repair torn WAL tails, stale tmp files, and corrupt manifests from backup\n\
          \t--salvage            With --repair, drop corrupt SST tables (reports lost table ids)\n\
+         \t--data-key-file <path>  64-hex data key file for an encrypted data dir\n\
+         \t--data-key-env <var>    Environment variable holding the 64-hex data key\n\
          \n\
          OPTIONS (compile):\n\
          \t--out <file.rs>      Write generated Rust to file instead of stdout\n\
@@ -358,6 +371,9 @@ struct BackupCliArgs {
     backup_id: Option<u64>,
     target_lsn: Option<u64>,
     keep: Option<usize>,
+    data_key_file: Option<PathBuf>,
+    data_key_env: Option<String>,
+    force: bool,
 }
 
 fn parse_backup_key(value: &str) -> Result<[u8; 32], String> {
@@ -423,6 +439,22 @@ fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
                         .clone(),
                 );
             }
+            "--data-key-file" => {
+                i += 1;
+                parsed.data_key_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-key-file".to_string())?,
+                ));
+            }
+            "--data-key-env" => {
+                i += 1;
+                parsed.data_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-key-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--force" => parsed.force = true,
             "--old-key" => {
                 i += 1;
                 let val = args
@@ -549,6 +581,60 @@ enum CliKey {
     Provider(Arc<dyn KeyProvider>),
 }
 
+fn backup_create_with_env<E: Environment>(
+    data_env: &mut E,
+    prefix: &str,
+    repo_dir: PathBuf,
+    options: &BackupOptions,
+) -> Result<axion_backup::BackupResult, String> {
+    let mut engine = TableEngine::open(data_env, prefix).map_err(|e| e.to_string())?;
+    let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+    backup_table_engine(data_env, &mut engine, &mut repo_env, "", options)
+        .map_err(|e| e.to_string())
+}
+
+fn restore_with_env<E: Environment>(
+    data_env: &mut E,
+    repo_dir: PathBuf,
+    prefix: &str,
+    options: &RestoreOptions,
+) -> Result<(axion_backup::RestoreReport, Vec<String>), String> {
+    let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+    let report = restore_backup(&mut repo_env, "", data_env, prefix, options)
+        .map_err(|e| e.to_string())?;
+    let engine = TableEngine::open(data_env, prefix)
+        .map_err(|e| format!("restored files failed to open: {e}"))?;
+    let tables = engine.list_tables().map_err(|e| e.to_string())?;
+    Ok((report, tables))
+}
+
+fn ensure_restore_target_safe(data_dir: &Path, force: bool) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    let check_env = OsEnv::new(data_dir.to_path_buf()).map_err(|e| e.to_string())?;
+    let existing: Vec<String> = check_env
+        .list_files()
+        .into_iter()
+        .filter(|path| path != LOCK_FILE_NAME)
+        .collect();
+    if !existing.is_empty() {
+        let sample = existing
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "restore target data directory {} is not empty ({} existing file(s), e.g. {}); pass --force to overwrite/clean target prefix files",
+            data_dir.display(),
+            existing.len(),
+            sample
+        ));
+    }
+    Ok(())
+}
+
 fn run_backup_command(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first() else {
         return Err(
@@ -565,10 +651,10 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 .repo
                 .ok_or_else(|| "backup create requires --repo".to_string())?;
             let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
-            let mut data_env = OsEnv::new(data_dir).map_err(|e| e.to_string())?;
-            let mut engine =
-                TableEngine::open(&mut data_env, &prefix).map_err(|e| e.to_string())?;
-            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let data_key = serve::load_data_key_sources(
+                parsed.data_key_file.as_deref(),
+                parsed.data_key_env.as_deref(),
+            )?;
             let key_spec = CliKeySpec {
                 raw: parsed.key,
                 file: parsed.key_file.clone(),
@@ -584,9 +670,18 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 key,
                 key_provider,
             };
-            let result =
-                backup_table_engine(&mut data_env, &mut engine, &mut repo_env, "", &options)
-                    .map_err(|e| e.to_string())?;
+            let _lock = DataDirLock::acquire(&data_dir)?;
+            let result = match data_key {
+                Some(data_key) => {
+                    let env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
+                    let mut data_env = EncryptedEnv::new(env, data_key);
+                    backup_create_with_env(&mut data_env, &prefix, repo_dir, &options)?
+                }
+                None => {
+                    let mut data_env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
+                    backup_create_with_env(&mut data_env, &prefix, repo_dir, &options)?
+                }
+            };
             println!(
                 "Created {} backup {} at LSN {} (checkpoint {}, files {}, blobs written {}, reused {})",
                 match result.manifest.kind {
@@ -760,8 +855,10 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
         .data_dir
         .ok_or_else(|| "restore requires --data-dir".to_string())?;
     let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
-    let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-    let mut data_env = OsEnv::new(data_dir).map_err(|e| e.to_string())?;
+    let data_key = serve::load_data_key_sources(
+        parsed.data_key_file.as_deref(),
+        parsed.data_key_env.as_deref(),
+    )?;
     let key_spec = CliKeySpec {
         raw: parsed.key,
         file: parsed.key_file.clone(),
@@ -778,11 +875,19 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
         key,
         key_provider,
     };
-    let report = restore_backup(&mut repo_env, "", &mut data_env, &prefix, &options)
-        .map_err(|e| e.to_string())?;
-    let engine = TableEngine::open(&mut data_env, &prefix)
-        .map_err(|e| format!("restored files failed to open: {e}"))?;
-    let tables = engine.list_tables().map_err(|e| e.to_string())?;
+    let _lock = DataDirLock::acquire(&data_dir)?;
+    ensure_restore_target_safe(&data_dir, parsed.force)?;
+    let (report, tables) = match data_key {
+        Some(data_key) => {
+            let env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
+            let mut data_env = EncryptedEnv::new(env, data_key);
+            restore_with_env(&mut data_env, repo_dir, &prefix, &options)?
+        }
+        None => {
+            let mut data_env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
+            restore_with_env(&mut data_env, repo_dir, &prefix, &options)?
+        }
+    };
     println!(
         "Restored backup {} to prefix \"{}\" at LSN {} ({} files, {} bytes); validated tables: {}",
         report.backup_id,
@@ -980,6 +1085,8 @@ struct VerifyArgs {
     prefix: String,
     repair: bool,
     salvage: bool,
+    data_key_file: Option<PathBuf>,
+    data_key_env: Option<String>,
 }
 
 fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
@@ -987,6 +1094,8 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
     let mut prefix = "axion".to_string();
     let mut repair = false;
     let mut salvage = false;
+    let mut data_key_file = None;
+    let mut data_key_env = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1006,6 +1115,21 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
             }
             "--repair" => repair = true,
             "--salvage" => salvage = true,
+            "--data-key-file" => {
+                i += 1;
+                data_key_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-key-file".to_string())?,
+                ));
+            }
+            "--data-key-env" => {
+                i += 1;
+                data_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-key-env".to_string())?
+                        .clone(),
+                );
+            }
             "-h" | "--help" => {
                 print_usage();
                 process::exit(0);
@@ -1019,6 +1143,8 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
         prefix,
         repair,
         salvage,
+        data_key_file,
+        data_key_env,
     })
 }
 
@@ -1029,16 +1155,46 @@ fn print_verify_issues(issues: &[axion_storage::VerifyIssue]) {
 }
 
 fn run_verify(args: VerifyArgs) {
-    let mut env = OsEnv::new(args.data_dir.clone()).unwrap_or_else(|e| {
+    let data_key = match serve::load_data_key_sources(
+        args.data_key_file.as_deref(),
+        args.data_key_env.as_deref(),
+    ) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("Invalid data key: {err}");
+            process::exit(2);
+        }
+    };
+    let _lock = match DataDirLock::acquire(&args.data_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("Failed to lock data directory: {err}");
+            process::exit(1);
+        }
+    };
+    let env = OsEnv::new(args.data_dir.clone()).unwrap_or_else(|e| {
         eprintln!("Failed to open data directory {}: {e}", args.data_dir.display());
         process::exit(1);
     });
+    match data_key {
+        Some(data_key) => {
+            let mut env = EncryptedEnv::new(env, data_key);
+            verify_store_with_env(&mut env, &args);
+        }
+        None => {
+            let mut env = env;
+            verify_store_with_env(&mut env, &args);
+        }
+    }
+}
+
+fn verify_store_with_env<E: Environment>(env: &mut E, args: &VerifyArgs) {
     if args.repair {
         let options = RepairOptions {
             salvage_corrupt_ssts: args.salvage,
             remove_orphans: true,
         };
-        match repair_store(&mut env, &args.prefix, options) {
+        match repair_store(env, &args.prefix, options) {
             Ok(report) => {
                 println!(
                     "repair prefix={} recovered_from_backup={} removed_tmp={} truncated_wal_bytes={} wal_corruption={} removed_orphans={} dropped_ssts={:?}",
@@ -1068,7 +1224,7 @@ fn run_verify(args: VerifyArgs) {
             }
         }
     } else {
-        match verify_store(&mut env, &args.prefix) {
+        match verify_store(env, &args.prefix) {
             Ok(report) => {
                 println!(
                     "verify prefix={} ok={} manifest_ok={} active_ssts={} checked_ssts={} wal_records={} snapshots={}",

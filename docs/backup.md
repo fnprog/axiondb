@@ -73,12 +73,54 @@ cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./restored --
 # 32-byte key as 64 hex characters for encrypted backup/restore
 cargo run -p axion-cli -- backup create --data-dir ./axion_data --repo ./axion_backup --key <hex64>
 cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./restored --key <hex64>
+
+# encrypted data directory: pass the data-at-rest key (same semantics as axion serve)
+# separately from the backup repository key (--key / --key-file / --key-env)
+cargo run -p axion-cli -- backup create --data-dir ./encrypted_data --repo ./axion_backup \
+  --data-key-env AXION_DATA_KEY --key <separate-backup-hex64>
+cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./restored \
+  --data-key-file ./data.key --key <separate-backup-hex64>
+
+# verify / repair an encrypted data directory offline (must pass the data key)
+cargo run -p axion-cli -- verify --data-dir ./encrypted_data --prefix axion \
+  --data-key-env AXION_DATA_KEY
+cargo run -p axion-cli -- verify --data-dir ./encrypted_data --prefix axion --repair \
+  --data-key-env AXION_DATA_KEY
 ```
+
+`--data-key-file <path>` and `--data-key-env <var>` accept the same single 64-hex
+XChaCha20-Poly1305 key as `axion serve` (`data_key_file` / `data_key_env`); they are mutually
+exclusive and short/non-hex/empty keys are rejected. When a data key is supplied, the data
+`OsEnv` is wrapped in `axion_crypto::EncryptedEnv<OsEnv>` and the generic `TableEngine`,
+backup, restore, verify, and repair paths run unchanged. Backups of an encrypted data
+directory can be stored plaintext or under a separate backup `--key`/`--key-file`/`--key-env`;
+restoring into an encrypted target writes encrypted files readable only with the same data
+key. When no data key is supplied, plaintext behavior is unchanged.
 
 The CLI operates on local directories through `OsEnv`; online server usage should call the
 library while holding the same `TableEngine` lock as the PGWire committer (or snapshot a
 paused/stopped data directory). `axion restore` reopens the restored `TableEngine` to validate
 the catalog/WAL before reporting success.
+
+### Data-directory lock guard
+
+`axion serve` and the offline CLI commands (`backup create`, `restore`, and `verify`/repair)
+acquire a non-blocking exclusive advisory `flock` on `<data_dir>/.axion.lock` and hold it for
+the process lifetime (Unix). A server + offline command, two servers, or two offline commands
+targeting the same data directory fail fast with a clear "locked by another AxionDB process"
+error instead of interleaving writes. `restore` locks its target data directory, and the lock
+file is ignored by verification and restore emptiness/cleanup checks. `axion serve` releases
+the lock on graceful shutdown or process exit. On non-Unix platforms the lock is a no-op
+fallback, so operators must enforce single-writer access there.
+
+### Restore target safety
+
+`axion restore` refuses to write into a non-empty target data directory (any file other than
+`.axion.lock`) unless `--force` is explicitly passed. This prevents accidental overwrites of
+an existing data directory. With `--force`, the existing restore cleanup rules still apply:
+files owned by the target `--prefix` are overwritten or removed as stale, while unrelated files
+in the target directory are left untouched. Restore still stages all verified contents and
+renames files; use a fresh directory for normal restores.
 
 ## Determinism & Testing
 
@@ -92,10 +134,14 @@ scheduling, and byte-identical deterministic backups.
 
 ## Limitations
 
-- Restoring over an existing target prefix replaces files via staged renames and then removes
-  stale prefix-owned files; the multi-file rename/cleanup phase is not a single atomic
-  filesystem transaction. A crash in that narrow window can leave a mixed set, so retry the
-  restore (completed manifests remain self-contained and verified).
+- Restore refuses non-empty target directories unless `--force`; with `--force`, restoring
+  over an existing target prefix replaces files via staged renames and then removes stale
+  prefix-owned (never unrelated) files. The multi-file rename/cleanup phase is not a single
+  atomic filesystem transaction. A crash in that narrow window can leave a mixed set, so retry
+  the restore (completed manifests remain self-contained and verified).
+- The process guard is an advisory `flock` on `<data_dir>/.axion.lock` for `axion serve` and
+  offline CLI commands; it cannot stop non-cooperating processes or filesystems that do not
+  support `flock`, and is a no-op on non-Unix platforms.
 - Restore stages all verified file contents in memory; very large databases may need a
   streaming variant.
 - PITR can only roll back within WAL segments covered by retained backups; a target earlier

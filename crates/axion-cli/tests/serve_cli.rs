@@ -231,6 +231,119 @@ fn sigterm_gracefully_flushes_ops_state_and_exits_zero() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn serve_lock_blocks_offline_cli_and_releases_on_shutdown() {
+    let dir = TempDir::new("lock");
+    let data_dir = dir.path().join("data");
+    let repo_dir = dir.path().join("repo");
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0}}"#,
+            serde_string(data_dir.to_str().unwrap())
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {line:?}"
+    );
+
+    let backup = axion()
+        .args([
+            "backup",
+            "create",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--repo",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!backup.status.success(), "backup succeeded while serve held lock");
+    let stderr = String::from_utf8_lossy(&backup.stderr);
+    assert!(stderr.contains("locked by another AxionDB process"), "{stderr}");
+
+    let verify = axion()
+        .args(["verify", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!verify.status.success(), "verify succeeded while serve held lock");
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("locked by another AxionDB process"), "{stderr}");
+
+    let restore = axion()
+        .args([
+            "restore",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(!restore.status.success(), "restore succeeded while serve held lock");
+    let stderr = String::from_utf8_lossy(&restore.stderr);
+    assert!(stderr.contains("locked by another AxionDB process"), "{stderr}");
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let backup = axion()
+        .args([
+            "backup",
+            "create",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--repo",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "backup failed after lock release: {}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+    let verify = axion()
+        .args(["verify", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "verify failed after lock release: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
 fn serde_string(text: &str) -> String {
     let mut out = String::from("\"");
     for ch in text.chars() {

@@ -177,7 +177,7 @@ Recommended ownership/modes:
 | `/etc/axion` | `root:axion` | `0750` | Directory |
 | `/etc/axion/axion.json` | `root:axion` | `0640` | Contains admin token/secrets; or render at boot |
 | `/etc/axion/users.txt` | `axion:axion` | `0600` | SCRAM users (`user:role:password` lines); owner is the server user so the Unix permission check (no group/other bits) passes |
-| `/etc/axion/axion.env` | `root:root` | `0600` | `AXION_DATA_KEY=<64-hex>`; read by systemd before dropping privileges |
+| `/etc/axion/axion.env` | `root:root` | `0600` | `AXION_DATA_KEY=<64-hex>` data key; read by systemd for `axion.service` and `axion-backup.service` |
 | `/etc/axion/backup.env` | `root:root` | `0600` | Backup key ring + repo settings |
 | `/etc/axion/tls/fullchain.pem` | `root:root` | `0644` | Certificate chain |
 | `/etc/axion/tls/privkey.pem` | `root:axion` | `0640` | Private key; readable only by the server group |
@@ -213,7 +213,9 @@ sudo journalctl -u axion.service -f
 `axion.service` runs as the dedicated `axion` user with `ProtectSystem=strict`,
 `ReadWritePaths=/var/lib/axion`, `NoNewPrivileges=true`, an empty capability bounding set,
 and journald logging. `axion.service` requires `/etc/axion/axion.env` to exist; adapt the
-unit if your config uses only `data_key_file`.
+unit if your config uses only `data_key_file`. `axion-backup.service` loads both
+`/etc/axion/axion.env` (for `AXION_DATA_KEY`, passed to `backup create --data-key-env`) and
+`/etc/axion/backup.env` (backup key ring and repository settings).
 
 Validate JSON before starting:
 
@@ -284,24 +286,34 @@ references. Incremental backups reuse unchanged content-addressed blobs and rema
 self-contained manifests. Encrypted backups encrypt blobs and manifests with
 XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
 
-**Important — offline CLI:** `axion backup create/restore` open the data directory with
-a fresh `TableEngine`. The library API supports online snapshots only when called while
-holding the same lock as the PGWire committer; `axion serve` does not expose an online
-backup endpoint. Therefore the CLI backup must run with the server stopped (or against
-a quiesced copy), and `deploy/systemd/axion-backup.sh` briefly stops `axion.service`
-(bounded graceful shutdown/drain) and restarts it afterward, causing brief downtime.
-Engine backups cover the storage engine files, not the separate operational state files
-(`api_keys_file`, `audit_file`, `quota_file`, `metrics_file`); copy those separately if
-you need them after restore. Restores must always target a new/empty directory.
+**Important — offline CLI and locking:** `axion backup create/restore/verify` open the
+data directory with a fresh `TableEngine` (wrapped in `EncryptedEnv` when
+`--data-key-file`/`--data-key-env` is supplied; same single 64-hex key semantics as
+`axion serve`). `axion serve` and offline CLI commands hold a non-blocking exclusive
+`flock` on `<data_dir>/.axion.lock`, so a server + backup/restore/verify or two offline
+commands on the same data directory fail fast instead of interleaving. The library API
+supports online snapshots only when called while holding the same lock as the PGWire
+committer; `axion serve` does not expose an online backup endpoint. Therefore the CLI
+backup must run with the server stopped (or against a quiesced copy), and
+`deploy/systemd/axion-backup.sh` briefly stops `axion.service` (bounded graceful
+shutdown/drain) and restarts it afterward, causing brief downtime. Restores must target
+a new/empty directory; `axion restore` refuses non-empty targets unless `--force` is
+passed, and `--force` only overwrites/cleans files owned by the target `--prefix`
+(unrelated files are left untouched). The lock is advisory and a no-op on non-Unix
+platforms. Engine backups cover the storage engine files, not the separate operational
+state files (`api_keys_file`, `audit_file`, `quota_file`, `metrics_file`); copy those
+separately if you need them after restore.
 
 Key ring for encrypted backups (`--key-env` reads `active=<id>;<id>=<64-hex>`; keep
 retired IDs while referenced):
 
 ```sh
+export AXION_DATA_KEY='<64-hex-data-key>'      # from /etc/axion/axion.env
 export AXION_BACKUP_KEY='active=b1;b1=<64-hex>'
 sudo -u axion --preserve-environment \
   /usr/local/bin/axion backup create --data-dir /var/lib/axion \
-    --repo /var/backups/axion --prefix axion --incremental --key-env AXION_BACKUP_KEY
+    --repo /var/backups/axion --prefix axion --incremental \
+    --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
 sudo -u axion --preserve-environment \
   /usr/local/bin/axion backup verify --repo /var/backups/axion --key-env AXION_BACKUP_KEY
 sudo -u axion --preserve-environment \
@@ -309,6 +321,11 @@ sudo -u axion --preserve-environment \
 sudo -u axion --preserve-environment \
   /usr/local/bin/axion backup prune --repo /var/backups/axion --keep 7 --key-env AXION_BACKUP_KEY
 ```
+
+The backup repository key (`--key-env AXION_BACKUP_KEY` / `--key-file` / `--key`) is
+separate from the data-directory key (`--data-key-env AXION_DATA_KEY` for
+`backup create`, `restore`, and `verify`/repair). Backups of an encrypted data directory may
+be plaintext or repository-encrypted; never run backups unencrypted in production.
 
 First `--incremental` run creates a full backup; subsequent runs create incrementals.
 Keep `--key-env` values out of shell history on shared hosts (use a key file
@@ -319,11 +336,15 @@ must be stored separately from the backup data so a host compromise does not yie
 **PITR:** restore latest, a specific backup, or a target LSN:
 
 ```sh
-# stop axion first
+# stop axion first; target must be new/empty unless --force is intentional
 axion restore --repo /var/backups/axion --data-dir /var/lib/axion.restore \
-  --prefix axion --key-env AXION_BACKUP_KEY
+  --prefix axion --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
 axion restore --repo /var/backups/axion --data-dir /var/lib/axion.restore \
-  --prefix axion --backup-id 12 --target-lsn 12345 --key-env AXION_BACKUP_KEY
+  --prefix axion --backup-id 12 --target-lsn 12345 \
+  --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
+# replacing an existing directory requires explicit --force; only target-prefix files are cleaned
+axion restore --repo /var/backups/axion --data-dir /var/lib/axion.restore \
+  --prefix axion --force --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
 ```
 
 PITR truncates the restored WAL to `--target-lsn` (if the target predates a backup's
@@ -335,8 +356,10 @@ verifies every schema/blob size, CRC32C, FNV-64, and envelope before staging `.t
 and renames the manifest last. It stages verified contents in memory, so very large
 databases need sufficient RAM and a retry on crash in the narrow multi-file rename
 window. Restore validates the catalog/WAL by reopening the restored engine before
-reporting success. After restore, run `axion verify`, set `axion:axion` ownership, then
-start the server.
+reporting success; for an encrypted data directory it writes encrypted files under the
+provided data key. Restore refuses non-empty targets unless `--force` is passed; `--force`
+still only cleans target-prefix files. After restore, run `axion verify` with the same
+`--data-key-env`/`--data-key-file`, set `axion:axion` ownership, then start the server.
 
 **Backup key rewrap (rotation):**
 
@@ -356,25 +379,29 @@ re-encryption tool.
 
 **Scheduled systemd backup:** `axion-backup.timer` runs daily at 02:30 with
 `RandomizedDelaySec=15m` and `Persistent=true`; it invokes
-`deploy/systemd/axion-backup.sh`, which creates an encrypted incremental backup, verifies
-the repository, and prunes to `AXION_BACKUP_KEEP` (default 7). It stops `axion.service`
-during the run and restarts it if it was active. Logs go to journald
-(`journalctl -u axion-backup.service`). Alert on failed units; periodically run a restore
-drill into a scratch directory.
+`deploy/systemd/axion-backup.sh`, which creates an encrypted incremental backup (passing
+`--data-key-env AXION_DATA_KEY` for the encrypted data directory), verifies the repository,
+and prunes to `AXION_BACKUP_KEEP` (default 7). It stops `axion.service` during the run and
+restarts it if it was active; the CLI also holds the data-directory lock so a concurrent
+offline operation fails fast. Logs go to journald (`journalctl -u axion-backup.service`).
+Alert on failed units; periodically run a restore drill into a fresh scratch directory.
 
 ## Verify and Repair
 
 Run these **offline** (stop `axion.service`; never against a live directory):
 
 ```sh
-axion verify --data-dir /var/lib/axion --prefix axion
-axion verify --data-dir /var/lib/axion --prefix axion --repair
-axion verify --data-dir /var/lib/axion --prefix axion --repair --salvage
+axion verify --data-dir /var/lib/axion --prefix axion --data-key-env AXION_DATA_KEY
+axion verify --data-dir /var/lib/axion --prefix axion --repair --data-key-env AXION_DATA_KEY
+axion verify --data-dir /var/lib/axion --prefix axion --repair --salvage --data-key-env AXION_DATA_KEY
 ```
 
 `verify` checks manifest CRC/format, active SST header/footer/metadata/block CRCs and
 entry counts, WAL headers/frames/torn tails, RowStore snapshot CRCs, and orphan/tmp
-files. `--repair` removes `.tmp` files, truncates torn/corrupt WAL tails, recovers a
+files. For an encrypted data directory, always pass the same `--data-key-env AXION_DATA_KEY`
+(or `--data-key-file`); without/wrong key verification fails closed. `verify`/`--repair`
+acquire the `<data_dir>/.axion.lock` guard and fail fast if the server or another process
+is using the directory. `--repair` removes `.tmp` files, truncates torn/corrupt WAL tails, recovers a
 corrupt manifest from a valid backup manifest when present, and removes orphans; it
 reports remaining issues and exits nonzero if any remain. `--salvage` (with `--repair`)
 drops corrupt SSTs and reports lost table IDs — use only as a last resort after taking a
@@ -544,10 +571,12 @@ test client retry/reconnect behavior.
   proxies; LDAP has no SASL/referrals/compound filters and StartTLS/LDAPS need explicit
   TLS config. LDAP may not be exposed by the `serve --config` schema.
 - **Backup/PITR limits** (see `docs/backup.md`): restore stages files in memory; multi-
-  file rename/cleanup is not a single atomic transaction (retry on crash); PITR only
-  within surviving WAL segments covered by retained backups; manifest schemas are
-  backup-time; no block-level delta/remote object-store transfer; no built-in online
-  backup endpoint in `serve`. Pruning keeps the last N manifests only.
+  file rename/cleanup is not one atomic filesystem transaction; restore refuses non-empty
+  targets unless `--force` (which still only cleans target-prefix files); the data-dir
+  lock is advisory `flock` (no-op on non-Unix, cannot stop non-cooperating processes); PITR
+  can only roll back within surviving WAL segments covered by retained backups; manifest
+  schemas are backup-time; no block-level delta/remote object-store transfer; no built-in
+  online backup endpoint in `serve`. Pruning keeps the last N manifests only.
 - **Storage/engine limits**: no automatic background LSM compaction guarantees/limits
   documented for production scale; no proven NFS/network filesystem support; no hard
   process memory cap in `serve` and `max_connections` is optional (unlimited when
