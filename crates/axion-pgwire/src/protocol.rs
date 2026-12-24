@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -159,6 +160,7 @@ fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()
 type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
 
 struct CommitJob {
+    session: u64,
     sql: String,
     filters: Vec<RowFilter>,
     class: ServiceClass,
@@ -227,8 +229,9 @@ impl GroupCommitter {
         }
     }
 
-    pub(crate) fn execute_with_class(
+    pub(crate) fn execute(
         &self,
+        session: u64,
         sql: &str,
         filters: &[RowFilter],
         class: ServiceClass,
@@ -256,6 +259,7 @@ impl GroupCommitter {
                 );
             }
             queue.jobs.push_back(CommitJob {
+                session,
                 sql: sql.to_string(),
                 filters: filters.to_vec(),
                 class,
@@ -312,16 +316,22 @@ fn committer_loop<E>(
                     let mut per_job = Vec::with_capacity(jobs.len());
                     let mut statuses = Vec::with_capacity(jobs.len());
                     for job in &jobs {
-                        per_job.push(execute_sql_routed(&mut guard, &job.sql, &job.filters));
-                        statuses.push(guard.transaction_status());
+                        let (result, status) = guard.run_in_session(job.session, |engine| {
+                            let result = execute_sql_routed(engine, &job.sql, &job.filters);
+                            (result, engine.transaction_status())
+                        });
+                        per_job.push(result);
+                        statuses.push(status);
                     }
                     Ok((per_job, statuses))
                 } else {
-                    let requests: Vec<(&str, &[RowFilter])> = jobs
+                    let requests: Vec<(u64, &str, &[RowFilter])> = jobs
                         .iter()
-                        .map(|job| (job.sql.as_str(), job.filters.as_slice()))
+                        .map(|job| {
+                            (job.session, job.sql.as_str(), job.filters.as_slice())
+                        })
                         .collect();
-                    guard.execute_sql_group_with_status(&requests)
+                    guard.execute_sql_group_with_sessions_and_status(&requests)
                 }
             }
             Err(_) => Err(SchemaError::Io(IoError::Other(
@@ -367,7 +377,7 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     config: &PgServerConfig,
 ) -> io::Result<()> {
     let audit = AuditLog::new();
-    serve_stream_config_with(stream, config, &audit, None, |sql, filters, _class| {
+    serve_stream_config_with(stream, config, &audit, None, |session, sql, filters, _class| {
         let mut guard = match engine.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -379,9 +389,11 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
                 )
             }
         };
-        let result = execute_sql_routed(&mut guard, sql, filters);
-        let status = guard.transaction_status();
-        (result, status)
+        guard.run_in_session(session, |engine| {
+            let result = execute_sql_routed(engine, sql, filters);
+            let status = engine.transaction_status();
+            (result, status)
+        })
     })
 }
 
@@ -397,7 +409,7 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
         config,
         audit,
         Some(metrics),
-        |sql, filters, class| committer.execute_with_class(sql, filters, class),
+        |session, sql, filters, class| committer.execute(session, sql, filters, class),
     )
 }
 
@@ -764,7 +776,7 @@ fn serve_stream_config_with<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter], ServiceClass) -> ExecOutcome,
+    F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
 {
     loop {
         match read_startup_packet(&mut stream)? {
@@ -1463,8 +1475,10 @@ fn serve_after_startup<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter], ServiceClass) -> ExecOutcome,
+    F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
 {
+    static NEXT_PGWIRE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    let txn_session_id = NEXT_PGWIRE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let params_bytes = loop {
         if let Some(params) = first_startup.take() {
             break params;
@@ -1670,15 +1684,13 @@ where
         .resolve_row_filters(&session, "ROLLBACK")
         .unwrap_or_default();
 
+    let loop_result = (|| -> io::Result<()> {
     while let Some((tag, mut payload)) = read_frontend_message(&mut stream)? {
         if in_extended_error && tag != b'S' && tag != b'X' {
             continue;
         }
         match tag {
             b'X' => {
-                if txn_status != b'I' {
-                    let _ = execute_sql("ROLLBACK", &rollback_filters, service_class);
-                }
                 return Ok(());
             }
             b'Q' => {
@@ -1789,7 +1801,8 @@ where
                         continue;
                     }
                 };
-                let (exec_result, status) = execute_sql(&sql, &row_filters, service_class);
+                let (exec_result, status) =
+                    execute_sql(txn_session_id, &sql, &row_filters, service_class);
                 txn_status = status;
                 match exec_result {
                     Ok(results) => {
@@ -2072,7 +2085,8 @@ where
                                             continue;
                                         }
                                     };
-                                    let (res, status) = execute_sql(&sql, &filters, service_class);
+                                    let (res, status) =
+                                        execute_sql(txn_session_id, &sql, &filters, service_class);
                                     txn_status = status;
                                     match res {
                                         Ok(results) => {
@@ -2127,7 +2141,8 @@ where
                                             continue;
                                         }
                                     };
-                                    let (res, status) = execute_sql(&sql, &filters, service_class);
+                                    let (res, status) =
+                                        execute_sql(txn_session_id, &sql, &filters, service_class);
                                     txn_status = status;
                                     match res {
                                         Ok(results) => {
@@ -2263,7 +2278,8 @@ where
                                     continue;
                                 }
                             };
-                            let (exec_result, status) = execute_sql(&sql, &filters, service_class);
+                            let (exec_result, status) =
+                                execute_sql(txn_session_id, &sql, &filters, service_class);
                             txn_status = status;
                             match exec_result {
                                 Ok(results) => {
@@ -2431,11 +2447,13 @@ where
             }
         }
     }
+    Ok(())
+    })();
     if txn_status != b'I' {
-        let _ = execute_sql("ROLLBACK", &rollback_filters, service_class);
+        let _ = execute_sql(txn_session_id, "ROLLBACK", &rollback_filters, service_class);
     }
 
-    Ok(())
+    loop_result
 }
 
 /// Decoded result of a simple query executed via `PgClient`.

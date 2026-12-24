@@ -10,7 +10,8 @@ use axion_wal::{inspect_wal, Wal};
 
 mod lsm;
 pub use lsm::{
-    repair_lsm_store, verify_lsm_store, CompactionStrategy, LsmConfig, LsmStore, SyncPolicy,
+    repair_lsm_store, verify_lsm_store, CompactionStrategy, IsolationLevel, LsmConfig, LsmStore,
+    SyncPolicy,
 };
 
 pub(crate) const OP_PUT: u8 = 0x01;

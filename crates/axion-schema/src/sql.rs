@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::Environment;
+use axion_storage::IsolationLevel;
 
 use crate::catalog::TableEngine;
 use crate::optimizer::{
@@ -715,12 +716,18 @@ pub(crate) enum Stmt {
         limit: Option<usize>,
         offset: Option<usize>,
     },
-    Begin,
+    Begin {
+        isolation: Option<IsolationLevel>,
+        start: bool,
+    },
     Commit,
     Rollback,
     Savepoint(String),
     RollbackToSavepoint(String),
     ReleaseSavepoint(String),
+    SetTransactionIsolation(IsolationLevel),
+    ShowTransactionIsolation,
+    ShowTransactionStatus,
     NoOpCommand(String),
 }
 
@@ -881,7 +888,20 @@ impl<'a> Parser<'a> {
                 }
             }
             "show" => {
-                if self.eat_ident("tables") {
+                if self.eat_ident("transaction_isolation") {
+                    Ok(Stmt::ShowTransactionIsolation)
+                } else if self.eat_ident("transaction") {
+                    if self.eat_ident("isolation") {
+                        self.expect_kw("level")?;
+                        Ok(Stmt::ShowTransactionIsolation)
+                    } else if self.eat_ident("status") {
+                        Ok(Stmt::ShowTransactionStatus)
+                    } else {
+                        Err(SchemaError::ParseError(
+                            "expected ISOLATION LEVEL or STATUS after SHOW TRANSACTION".to_string(),
+                        ))
+                    }
+                } else if self.eat_ident("tables") {
                     Ok(Stmt::ShowTables)
                 } else if self.eat_ident("views") {
                     Ok(Stmt::ShowViews)
@@ -952,6 +972,15 @@ impl<'a> Parser<'a> {
                 }
             }
             "set" => {
+                let saved = self.pos;
+                if self.eat_ident("transaction") {
+                    if self.eat_ident("isolation") {
+                        self.expect_kw("level")?;
+                        let isolation = self.parse_isolation_level()?;
+                        return Ok(Stmt::SetTransactionIsolation(isolation));
+                    }
+                    self.pos = saved;
+                }
                 while let Some(tok) = self.peek() {
                     if *tok == Token::Semicolon {
                         break;
@@ -960,9 +989,20 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Stmt::NoOpCommand("SET".to_string()))
             }
-            "begin" => {
-                let _ = self.eat_ident("transaction") || self.eat_ident("work");
-                Ok(Stmt::Begin)
+            "begin" | "start" => {
+                let start = kw == "start";
+                if start {
+                    self.expect_kw("transaction")?;
+                } else {
+                    let _ = self.eat_ident("transaction") || self.eat_ident("work");
+                }
+                let isolation = if self.eat_ident("isolation") {
+                    self.expect_kw("level")?;
+                    Some(self.parse_isolation_level()?)
+                } else {
+                    None
+                };
+                Ok(Stmt::Begin { isolation, start })
             }
             "commit" => {
                 let _ = self.eat_ident("transaction") || self.eat_ident("work");
@@ -985,6 +1025,29 @@ impl<'a> Parser<'a> {
             other => Err(SchemaError::ParseError(format!(
                 "unsupported SQL statement starting with '{other}'"
             ))),
+        }
+    }
+
+    fn parse_isolation_level(&mut self) -> Result<IsolationLevel, SchemaError> {
+        if self.eat_ident("read") {
+            if self.eat_ident("committed") || self.eat_ident("uncommitted") {
+                Ok(IsolationLevel::ReadCommitted)
+            } else {
+                Err(SchemaError::ParseError(
+                    "expected COMMITTED or UNCOMMITTED after READ in ISOLATION LEVEL"
+                        .to_string(),
+                ))
+            }
+        } else if self.eat_ident("repeatable") {
+            self.expect_kw("read")?;
+            Ok(IsolationLevel::RepeatableRead)
+        } else if self.eat_ident("serializable") {
+            Ok(IsolationLevel::Serializable)
+        } else {
+            Err(SchemaError::ParseError(
+                "expected READ COMMITTED, REPEATABLE READ, or SERIALIZABLE after ISOLATION LEVEL"
+                    .to_string(),
+            ))
         }
     }
 
@@ -5123,6 +5186,20 @@ impl<E: Environment> TableEngine<E> {
                 {
                     return Err(SchemaError::TransactionAborted);
                 }
+                if !matches!(
+                    stmt,
+                    Stmt::Begin { .. }
+                        | Stmt::Commit
+                        | Stmt::Rollback
+                        | Stmt::Savepoint(_)
+                        | Stmt::RollbackToSavepoint(_)
+                        | Stmt::ReleaseSavepoint(_)
+                        | Stmt::SetTransactionIsolation(_)
+                        | Stmt::ShowTransactionIsolation
+                        | Stmt::ShowTransactionStatus
+                ) {
+                    self.mark_transaction_work();
+                }
                 match self.exec_stmt(stmt, row_filters) {
                     Ok(result) => results.push(result),
                     Err(err) => {
@@ -8733,10 +8810,37 @@ impl<E: Environment> TableEngine<E> {
                 rows: vec![vec![val]],
                 plan: ScanPlan::Literal,
             }),
-            Stmt::Begin => {
-                self.begin_transaction()?;
+            Stmt::Begin { isolation, start } => {
+                self.begin_transaction_with_isolation(isolation.unwrap_or_default())?;
                 Ok(QueryResult::Command {
-                    tag: "BEGIN".to_string(),
+                    tag: if start { "START TRANSACTION" } else { "BEGIN" }.to_string(),
+                })
+            }
+            Stmt::SetTransactionIsolation(isolation) => {
+                self.set_transaction_isolation(isolation)?;
+                Ok(QueryResult::Command {
+                    tag: "SET".to_string(),
+                })
+            }
+            Stmt::ShowTransactionIsolation => {
+                let isolation = self.transaction_isolation();
+                Ok(QueryResult::Rows {
+                    columns: vec![("transaction_isolation".to_string(), ColumnType::Text)],
+                    rows: vec![vec![Value::Text(isolation.as_str().to_string())]],
+                    plan: ScanPlan::Literal,
+                })
+            }
+            Stmt::ShowTransactionStatus => {
+                let status = match self.transaction_status() {
+                    b'I' => "idle",
+                    b'T' => "in transaction",
+                    b'E' => "in failed transaction",
+                    _ => "idle",
+                };
+                Ok(QueryResult::Rows {
+                    columns: vec![("transaction_status".to_string(), ColumnType::Text)],
+                    rows: vec![vec![Value::Text(status.to_string())]],
+                    plan: ScanPlan::Literal,
                 })
             }
             Stmt::Commit => {

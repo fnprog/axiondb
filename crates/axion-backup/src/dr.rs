@@ -8,7 +8,7 @@ use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
 use super::{
     blob_path, encode_manifest_bytes, list_backups, load_blob_entry, load_manifest_at,
     manifest_path, read_storage_file, restore_backup_local, verify_backup, write_file_atomic,
-    BackupError, BackupFileKind, RestoreOptions, RestoreReport, VerificationReport,
+    BackupError, BackupFileKind, KeyRef, RestoreOptions, RestoreReport, VerificationReport,
 };
 
 const DR_STATE_MAGIC: u32 = 0x4158_4452; // "AXDR"
@@ -291,7 +291,7 @@ impl DrReplicator {
         let manifest = load_manifest_at(
             primary_env,
             &manifest_path(&self.config.primary_repo_prefix, pending.backup_id),
-            self.config.key.as_ref(),
+            KeyRef::from_key(self.config.key.as_ref()),
         )?;
         if pending.next_file_index < manifest.files.len() {
             let entry = &manifest.files[pending.next_file_index];
@@ -300,7 +300,7 @@ impl DrReplicator {
                 primary_env,
                 &self.config.primary_repo_prefix,
                 entry,
-                self.config.key.as_ref(),
+                KeyRef::from_key(self.config.key.as_ref()),
             )?;
             let src = blob_path(&self.config.primary_repo_prefix, &entry.blob);
             let dst = blob_path(&self.config.standby_repo_prefix, &entry.blob);

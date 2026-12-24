@@ -1214,6 +1214,8 @@ pub enum SchemaError {
     ForeignKeyViolation { table: String, constraint: String },
     NoActiveTransaction(String),
     TransactionAborted,
+    InvalidTransactionState(String),
+    SerializationFailure(String),
     SavepointNotFound(String),
     PermissionDenied(String),
     ParseError(String),
@@ -1247,6 +1249,8 @@ impl SchemaError {
             SchemaError::ForeignKeyViolation { .. } => "23503",
             SchemaError::NoActiveTransaction(_) => "25P01",
             SchemaError::TransactionAborted => "25P02",
+            SchemaError::InvalidTransactionState(_) => "25001",
+            SchemaError::SerializationFailure(_) => "40001",
             SchemaError::SavepointNotFound(_) => "3B001",
             SchemaError::PermissionDenied(_) => "42501",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
@@ -1320,6 +1324,11 @@ impl fmt::Display for SchemaError {
             SchemaError::TransactionAborted => write!(
                 f,
                 "current transaction is aborted, commands ignored until end of transaction block"
+            ),
+            SchemaError::InvalidTransactionState(msg) => write!(f, "{msg}"),
+            SchemaError::SerializationFailure(msg) => write!(
+                f,
+                "could not serialize access due to concurrent update: {msg}"
             ),
             SchemaError::SavepointNotFound(name) => {
                 write!(f, "savepoint \"{name}\" does not exist")
