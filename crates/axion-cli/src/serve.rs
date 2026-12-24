@@ -42,6 +42,10 @@ pub struct ServeConfig {
     pub jwks_file: Option<PathBuf>,
     pub oidc_discovery_url: Option<String>,
     pub oidc_tls_ca_file: Option<PathBuf>,
+    pub oidc_system_roots: bool,
+    pub oidc_http_proxy: Option<String>,
+    pub oidc_https_proxy: Option<String>,
+    pub oidc_background_refresh_secs: Option<u64>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
     pub data_key_file: Option<PathBuf>,
@@ -92,6 +96,10 @@ impl Default for ServeConfig {
             jwks_file: None,
             oidc_discovery_url: None,
             oidc_tls_ca_file: None,
+            oidc_system_roots: false,
+            oidc_http_proxy: None,
+            oidc_https_proxy: None,
+            oidc_background_refresh_secs: None,
             jwt_issuer: None,
             jwt_audience: None,
             data_key_file: None,
@@ -528,6 +536,16 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "oidc_tls_ca_file" => {
                 cfg.oidc_tls_ca_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
+            "oidc_system_roots" => cfg.oidc_system_roots = json_bool(&value, &key)?,
+            "oidc_http_proxy" => {
+                cfg.oidc_http_proxy = Some(json_string(&value, &key)?)
+            }
+            "oidc_https_proxy" => {
+                cfg.oidc_https_proxy = Some(json_string(&value, &key)?)
+            }
+            "oidc_background_refresh_secs" => {
+                cfg.oidc_background_refresh_secs = Some(json_u64(&value, &key)?)
+            }
             "jwt_issuer" => cfg.jwt_issuer = Some(json_string(&value, &key)?),
             "jwt_audience" => cfg.jwt_audience = Some(json_string(&value, &key)?),
             "data_key_file" => {
@@ -694,6 +712,19 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     &mut i,
                     "--oidc-tls-ca-file",
                 )?))
+            }
+            "--oidc-system-roots" => cfg.oidc_system_roots = true,
+            "--oidc-http-proxy" => {
+                cfg.oidc_http_proxy = Some(require_value(args, &mut i, "--oidc-http-proxy")?)
+            }
+            "--oidc-https-proxy" => {
+                cfg.oidc_https_proxy = Some(require_value(args, &mut i, "--oidc-https-proxy")?)
+            }
+            "--oidc-background-refresh-secs" => {
+                let val = require_value(args, &mut i, "--oidc-background-refresh-secs")?;
+                cfg.oidc_background_refresh_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --oidc-background-refresh-secs value: {val}")
+                })?);
             }
             "--jwt-issuer" => {
                 cfg.jwt_issuer = Some(require_value(args, &mut i, "--jwt-issuer")?)
@@ -1019,6 +1050,10 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
         || cfg.jwks_file.is_some()
         || cfg.oidc_discovery_url.is_some()
         || cfg.oidc_tls_ca_file.is_some()
+        || cfg.oidc_system_roots
+        || cfg.oidc_http_proxy.is_some()
+        || cfg.oidc_https_proxy.is_some()
+        || cfg.oidc_background_refresh_secs.is_some()
         || cfg.jwt_issuer.is_some()
         || cfg.jwt_audience.is_some();
     if !jwt_requested {
@@ -1078,9 +1113,32 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
                 format!("invalid oidc_tls_ca_file {}: {e}", path.display())
             })?;
         }
+        if cfg.oidc_system_roots {
+            // Explicit oidc_tls_ca_file wins; system roots are a fallback.
+            oidc = oidc
+                .with_system_roots()
+                .map_err(|e| format!("invalid oidc_system_roots: {e}"))?;
+        }
+        if let Some(proxy) = &cfg.oidc_http_proxy {
+            oidc = oidc.with_http_proxy(proxy.clone());
+        }
+        if let Some(proxy) = &cfg.oidc_https_proxy {
+            oidc = oidc.with_https_proxy(proxy.clone());
+        }
+        if let Some(secs) = cfg.oidc_background_refresh_secs {
+            oidc = oidc.with_background_refresh(Duration::from_secs(secs));
+        }
         jwt = jwt.with_oidc(oidc);
-    } else if cfg.oidc_tls_ca_file.is_some() {
-        return Err("oidc_tls_ca_file requires oidc_discovery_url".to_string());
+    } else if cfg.oidc_tls_ca_file.is_some()
+        || cfg.oidc_system_roots
+        || cfg.oidc_http_proxy.is_some()
+        || cfg.oidc_https_proxy.is_some()
+        || cfg.oidc_background_refresh_secs.is_some()
+    {
+        return Err(
+            "oidc_tls_ca_file/oidc_system_roots/oidc_http_proxy/oidc_https_proxy/oidc_background_refresh_secs require oidc_discovery_url"
+                .to_string(),
+        );
     }
     if !jwt.has_keys() {
         return Err(
@@ -1446,6 +1504,7 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(addr);
     check_immutable!(data_dir);
     check_immutable!(maintenance_interval_ms);
+    check_immutable!(state_flush_interval_ms);
     check_immutable!(admin_addr);
     check_immutable!(data_key_file);
     check_immutable!(data_key_env);
@@ -1461,6 +1520,8 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(online_backup_repo);
     check_immutable!(online_backup_prefix);
     check_immutable!(online_backup_incremental);
+    check_immutable!(online_backup_async);
+    check_immutable!(online_backup_max_jobs);
     check_immutable!(online_backup_key_file);
     check_immutable!(online_backup_key_env);
     check_immutable!(allow_insecure);
@@ -1786,6 +1847,10 @@ mod tests {
             "jwks_file":"/tmp/jwks.json",
             "oidc_discovery_url":"https://issuer.example/.well-known/openid-configuration",
             "oidc_tls_ca_file":"/tmp/ca.pem",
+            "oidc_system_roots":false,
+            "oidc_http_proxy":"http://proxy.internal:3128",
+            "oidc_https_proxy":"http://proxy.internal:3128",
+            "oidc_background_refresh_secs":300,
             "jwt_issuer":"https://issuer.example",
             "jwt_audience":"axion",
             "data_key_file":"/tmp/data.key",
@@ -1828,6 +1893,10 @@ mod tests {
             Some("https://issuer.example/.well-known/openid-configuration")
         );
         assert_eq!(cfg.oidc_tls_ca_file, Some(PathBuf::from("/tmp/ca.pem")));
+        assert!(!cfg.oidc_system_roots);
+        assert_eq!(cfg.oidc_http_proxy.as_deref(), Some("http://proxy.internal:3128"));
+        assert_eq!(cfg.oidc_https_proxy.as_deref(), Some("http://proxy.internal:3128"));
+        assert_eq!(cfg.oidc_background_refresh_secs, Some(300));
         assert_eq!(cfg.jwt_issuer.as_deref(), Some("https://issuer.example"));
         assert_eq!(cfg.jwt_audience.as_deref(), Some("axion"));
         assert_eq!(cfg.data_key_file, Some(PathBuf::from("/tmp/data.key")));
@@ -1862,6 +1931,11 @@ mod tests {
             (r#"{"api_keys_file":1}"#, "must be a string"),
             (r#"{"admin_tls_cert":1}"#, "must be a string"),
             (r#"{"admin_tls_key":null}"#, "must be a string"),
+            (r#"{"oidc_system_roots":"yes"}"#, "must be a boolean"),
+            (r#"{"oidc_http_proxy":1}"#, "must be a string"),
+            (r#"{"oidc_https_proxy":null}"#, "must be a string"),
+            (r#"{"oidc_background_refresh_secs":"5"}"#, "unsigned integer"),
+            (r#"{"oidc_background_refresh_secs":-1}"#, "unsigned integer"),
             (r#"{"audit_file":null}"#, "must be a string"),
             (r#"{"quota_file":[]}"#, "must be a string"),
             (r#"{"metrics_file":{}}"#, "must be a string"),
@@ -2336,6 +2410,18 @@ mod tests {
         let err = reload_serve_config(&cfg, prepared.data_key).unwrap_err();
         assert!(err.contains("immutable") && err.contains("max_connections"), "{err}");
 
+        let base = ServeConfig::default();
+        for mutate in [
+            |c: &mut ServeConfig| c.state_flush_interval_ms = 6000,
+            |c: &mut ServeConfig| c.online_backup_async = Some(true),
+            |c: &mut ServeConfig| c.online_backup_max_jobs = Some(5),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            let err = validate_reload_immutable(&base, &changed).unwrap_err();
+            assert!(err.contains("immutable"), "{err}");
+        }
+
         // Invalid config file fails closed.
         fs::write(&config_path, b"{not json").unwrap();
         assert!(reload_serve_config(&cfg, prepared.data_key).is_err());
@@ -2398,15 +2484,42 @@ mod tests {
         let ca = write_file(&dir, "ca.pem", include_bytes!("../../axion-cli/tests/fixtures/ca_cert.pem"));
         let mut cfg = cfg_with_dir(&dir);
         cfg.oidc_discovery_url = Some("https://issuer.example/.well-known/openid-configuration".into());
-        cfg.oidc_tls_ca_file = Some(ca);
+        cfg.oidc_tls_ca_file = Some(ca.clone());
         cfg.jwt_issuer = Some("https://issuer.example".into());
+        cfg.oidc_http_proxy = Some("http://proxy.internal:3128".into());
+        cfg.oidc_https_proxy = Some("http://proxy.internal:3128".into());
+        cfg.oidc_background_refresh_secs = Some(3600);
         let prepared = prepare_serve(&cfg).unwrap();
-        assert!(prepared.pg_config.jwt.as_ref().unwrap().oidc.is_some());
+        let oidc = prepared
+            .pg_config
+            .jwt
+            .as_ref()
+            .unwrap()
+            .oidc
+            .as_ref()
+            .unwrap()
+            .config();
+        assert_eq!(oidc.http_proxy.as_deref(), Some("http://proxy.internal:3128"));
+        assert_eq!(oidc.https_proxy.as_deref(), Some("http://proxy.internal:3128"));
+        assert_eq!(oidc.background_refresh, Some(Duration::from_secs(3600)));
+        assert!(oidc.tls_config.is_some());
 
         let mut cfg = cfg_with_dir(&dir);
         cfg.oidc_tls_ca_file = Some(write_file(&dir, "ca2.pem", b"nope"));
         let err = prepare_serve(&cfg).unwrap_err();
-        assert!(err.contains("requires oidc_discovery_url"), "{err}");
+        assert!(err.contains("oidc_discovery_url"), "{err}");
+
+        for mutate in [
+            |c: &mut ServeConfig| c.oidc_system_roots = true,
+            |c: &mut ServeConfig| c.oidc_http_proxy = Some("http://proxy:3128".into()),
+            |c: &mut ServeConfig| c.oidc_https_proxy = Some("http://proxy:3128".into()),
+            |c: &mut ServeConfig| c.oidc_background_refresh_secs = Some(300),
+        ] {
+            let mut cfg = cfg_with_dir(&dir);
+            mutate(&mut cfg);
+            let err = prepare_serve(&cfg).unwrap_err();
+            assert!(err.contains("oidc_discovery_url"), "{err}");
+        }
 
         let bad_ca = write_file(&dir, "bad_ca.pem", b"not a pem");
         let mut cfg = cfg_with_dir(&dir);

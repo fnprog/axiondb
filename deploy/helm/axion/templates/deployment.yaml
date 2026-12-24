@@ -14,6 +14,9 @@
 {{- if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey -}}
 {{- $secretItems = append $secretItems (dict "key" .Values.onlineBackup.keySecretKey "path" "online-backup.key") -}}
 {{- end -}}
+{{- if and .Values.adminTls.enabled .Values.adminTls.caSecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.adminTls.caSecretKey "path" "admin-ca.pem") -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -129,6 +132,14 @@ spec:
               containerPort: {{ include "axion.pgPort" . }}
               protocol: TCP
           env:
+            {{- if .Values.adminTls.enabled }}
+            - name: AXION_ADMIN_SCHEME
+              value: https
+            {{- if .Values.adminTls.caSecretKey }}
+            - name: AXION_ADMIN_TLS_CA_FILE
+              value: /etc/axion-secret/admin-ca.pem
+            {{- end }}
+            {{- end }}
             {{- if .Values.config.dataKeyEnv }}
             - name: {{ .Values.config.dataKeyEnv }}
               valueFrom:

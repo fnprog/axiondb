@@ -71,6 +71,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.config.requireTls (not .Values.tls.enabled) -}}
 {{- fail "tls.enabled must be true when config.requireTls is true" -}}
 {{- end -}}
+{{- if and .Values.adminTls.enabled (not .Values.tls.enabled) -}}
+{{- fail "tls.enabled must be true when adminTls.enabled is true (admin TLS reuses tls.existingSecret)" -}}
+{{- end -}}
 {{- if and .Values.tls.enabled (not .Values.tls.existingSecret) -}}
 {{- fail "tls.existingSecret is required when tls.enabled is true" -}}
 {{- end -}}
@@ -82,6 +85,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if and .Values.auth.requireAuth (not .Values.auth.usersFile.enabled) (not .Values.auth.jwt.enabled) -}}
 {{- fail "auth.requireAuth needs auth.usersFile.enabled or auth.jwt.enabled" -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.oidcSystemRoots (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.oidcSystemRoots requires auth.jwt.oidcDiscoveryUrl" -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.oidcHttpProxy (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.oidcHttpProxy requires auth.jwt.oidcDiscoveryUrl" -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.oidcHttpsProxy (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.oidcHttpsProxy requires auth.jwt.oidcDiscoveryUrl" -}}
 {{- end -}}
 {{- if .Values.onlineBackup.enabled -}}
 {{- if not .Values.onlineBackup.repo -}}
@@ -101,6 +113,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if not (kindIs "invalid" .Values.config.maintenanceIntervalMs) -}}
 {{- $_ := set $cfg "maintenance_interval_ms" (int64 .Values.config.maintenanceIntervalMs) -}}
 {{- end -}}
+{{- if not (kindIs "invalid" .Values.config.stateFlushIntervalMs) -}}
+{{- $_ := set $cfg "state_flush_interval_ms" (int64 .Values.config.stateFlushIntervalMs) -}}
+{{- end -}}
 {{- if .Values.config.adminAddr -}}
 {{- $_ := set $cfg "admin_addr" .Values.config.adminAddr -}}
 {{- $_ := set $cfg "admin_token" "__AXION_ADMIN_TOKEN__" -}}
@@ -109,6 +124,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $mount := trimSuffix "/" .Values.tls.mountPath -}}
 {{- $_ := set $cfg "tls_cert" (printf "%s/%s" $mount .Values.tls.certKey) -}}
 {{- $_ := set $cfg "tls_key" (printf "%s/%s" $mount .Values.tls.privateKeyKey) -}}
+{{- if .Values.adminTls.enabled -}}
+{{- $_ := set $cfg "admin_tls_cert" (printf "%s/%s" $mount .Values.tls.certKey) -}}
+{{- $_ := set $cfg "admin_tls_key" (printf "%s/%s" $mount .Values.tls.privateKeyKey) -}}
+{{- end -}}
 {{- end -}}
 {{- if not (kindIs "invalid" .Values.config.requireTls) -}}
 {{- $_ := set $cfg "require_tls" .Values.config.requireTls -}}
@@ -128,6 +147,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if .Values.auth.jwt.oidcTlsCaSecretKey -}}
 {{- $_ := set $cfg "oidc_tls_ca_file" "/etc/axion/oidc-ca.pem" -}}
+{{- end -}}
+{{- if .Values.auth.jwt.oidcSystemRoots -}}
+{{- $_ := set $cfg "oidc_system_roots" true -}}
+{{- end -}}
+{{- if .Values.auth.jwt.oidcHttpProxy -}}
+{{- $_ := set $cfg "oidc_http_proxy" .Values.auth.jwt.oidcHttpProxy -}}
+{{- end -}}
+{{- if .Values.auth.jwt.oidcHttpsProxy -}}
+{{- $_ := set $cfg "oidc_https_proxy" .Values.auth.jwt.oidcHttpsProxy -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.auth.jwt.oidcBackgroundRefreshSecs) -}}
+{{- if lt (int64 .Values.auth.jwt.oidcBackgroundRefreshSecs) 0 -}}
+{{- fail "auth.jwt.oidcBackgroundRefreshSecs must be >= 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "oidc_background_refresh_secs" (int64 .Values.auth.jwt.oidcBackgroundRefreshSecs) -}}
 {{- end -}}
 {{- if .Values.auth.jwt.issuer -}}
 {{- $_ := set $cfg "jwt_issuer" .Values.auth.jwt.issuer -}}
@@ -174,6 +208,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if not (kindIs "invalid" .Values.onlineBackup.incremental) -}}
 {{- $_ := set $cfg "online_backup_incremental" .Values.onlineBackup.incremental -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.onlineBackup.async) -}}
+{{- $_ := set $cfg "online_backup_async" .Values.onlineBackup.async -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.onlineBackup.maxJobs) -}}
+{{- if le (int64 .Values.onlineBackup.maxJobs) 0 -}}
+{{- fail "onlineBackup.maxJobs must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "online_backup_max_jobs" (int64 .Values.onlineBackup.maxJobs) -}}
 {{- end -}}
 {{- if .Values.onlineBackup.keySecretKey -}}
 {{- $_ := set $cfg "online_backup_key_file" "/etc/axion/online-backup.key" -}}

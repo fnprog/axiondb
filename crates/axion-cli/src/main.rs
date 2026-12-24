@@ -101,6 +101,10 @@ pub(crate) fn print_usage() {
          \t--jwks-file <path>   Static JWKS JSON file for JWT verification\n\
          \t--oidc-discovery-url <url>        OIDC discovery document URL (JWKS via discovery)\n\
          \t--oidc-tls-ca-file <pem>          Optional CA PEM trusted for HTTPS OIDC discovery/JWKS\n\
+         \t--oidc-system-roots               Use system CA roots (SSL_CERT_FILE or /etc/ssl/certs/ca-certificates.crt) when no CA file is set\n\
+         \t--oidc-http-proxy <url>           Plain-HTTP proxy URL for http:// OIDC/JWKS requests (empty string disables env proxy)\n\
+         \t--oidc-https-proxy <url>          Plain-HTTP proxy URL for https:// OIDC/JWKS via CONNECT (empty string disables env proxy)\n\
+         \t--oidc-background-refresh-secs <n> Background OIDC/JWKS refresh interval in seconds (0 disables)\n\
          \t--jwt-issuer <iss>   Expected JWT/OIDC issuer\n\
          \t--jwt-audience <aud> Expected JWT audience\n\
          \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\

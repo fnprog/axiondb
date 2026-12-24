@@ -20,8 +20,12 @@ services:
       # Prefer an external secret injection or a root-read env file over
       # committing AXION_DATA_KEY to a project .env file.
       AXION_DATA_KEY: ${AXION_DATA_KEY:?set AXION_DATA_KEY (64 hex chars) or use a secret injection mechanism}
+      # deploy/axion.example.json enables admin TLS on the loopback listener.
+      AXION_ADMIN_SCHEME: https
+      AXION_ADMIN_TLS_CA_FILE: ${AXION_ADMIN_TLS_CA_FILE:-}
     volumes:
       - axion-data:/var/lib/axion
+      - axion-backups:/var/backups/axion
       # Provision from deploy/axion.example.json; keep admin_token out of git.
       # axion.json may be 0440 root:10001; users.txt must be 0600 owned by 10001
       # so the server's Unix user_file permission check passes.
@@ -34,8 +38,8 @@ services:
     expose:
       - "9090"
     healthcheck:
-      # Admin HTTP is plaintext by default. If axion.json sets admin_tls_cert/admin_tls_key,
-      # add AXION_ADMIN_SCHEME=https (and AXION_ADMIN_TLS_CA_FILE if private CA) here.
+      # Admin HTTPS is enabled by axion.example.json; mount/set AXION_ADMIN_TLS_CA_FILE
+      # (compose override or environment) when using a private CA.
       test: ["CMD", "/usr/local/bin/axion-healthcheck"]
       interval: 30s
       timeout: 5s
@@ -45,3 +49,4 @@ services:
 
 volumes:
   axion-data:
+  axion-backups:

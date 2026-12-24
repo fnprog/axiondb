@@ -74,7 +74,9 @@ dependency in `axion-crypto`.
       and is cancelled/joined when the last `OidcRuntime`/`JwtConfig` clone is dropped.
       `OidcRuntime::refresh_now(now_unix_secs)` exposes deterministic manual refresh for
       tests/injected transports; worker shutdown joins any in-flight request (bounded by
-      transport timeout).
+      transport timeout). `axion serve` config exposes `oidc_tls_ca_file`,
+      `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`, and
+      `oidc_background_refresh_secs` (reloadable on SIGHUP).
   - Claim validation (`JwtConfig::validate(token, now_unix_secs)`):
     - configurable `iss` exact match and `aud` string-or-array membership (configure
       `JwtConfig::with_issuer` for token `iss`; configure `OidcConfig::with_issuer` to
@@ -227,6 +229,7 @@ dependency in `axion-crypto`.
   OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
   documents are cached separately; discovery expiry alone does not force a JWKS refresh
   while the cached JWKS is still fresh.
+- LDAP authentication is library-only: `axion serve --config` has no LDAP fields yet.
 - LDAP: no SASL (EXTERNAL/PLAIN etc.), password change, or recursive referral chasing;
   referrals require opting in and always use anonymous binds on the referral connection.
   Paged search does not reuse the paging cookie across reconnect; search scope is fixed to

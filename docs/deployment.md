@@ -90,7 +90,7 @@ The production chart lives in
 raw manifest remains in [`deploy/kubernetes/axion.yaml`](../deploy/kubernetes/axion.yaml).
 The chart is single-node only (one replica, `Recreate`, `ReadWriteOnce` PVC,
 non-root uid/gid `10001`, read-only root filesystem, dropped capabilities,
-loopback-only admin HTTP).
+loopback-only admin HTTP or optional HTTPS via `adminTls.enabled`).
 
 1. Create the required Secrets (never commit real values; see
    [`deploy/helm/axion/examples/secret.example.yaml`](../deploy/helm/axion/examples/secret.example.yaml)):
@@ -123,35 +123,43 @@ kubectl -n axion rollout status deployment/axion
 ```
 
 The chart renders the current strict `axion serve --config` schema: `addr`,
-`data_dir`, `maintenance_interval_ms`, loopback `admin_addr`/`admin_token`, TLS
-cert/key + `require_tls`, `user_file`, optional JWT/OIDC (`jwt_hs256_secret_file`,
-`jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `jwt_issuer`,
-`jwt_audience`), `data_key_env`, `require_auth`, the four durable operational state
-files under `/var/lib/axion/state/`, connection cap/timeouts,
-`shutdown_grace_ms`, and the `online_backup_*` repository/prefix/incremental/key
-fields. Values marked null/empty are omitted; `config.extra` merges additional
-keys only for binaries that actually support them (the strict parser still
-rejects unknown keys). `allow_insecure` is never rendered. Chart validation fails
-early for missing `existingSecret`/TLS, TLS-disabled with `require_tls`, missing
-auth source with `require_auth`, invalid users-file path, and inconsistent online
-backup key settings; the server performs the remaining fail-closed startup
-validation (schema types, PEM parsing, credentials, state paths, online backup
-repo/key). Admin HTTP has no TLS listener and stays loopback-only in the current
-schema; the chart publishes only PGWire port 5432 through the Service, adds a
-NetworkPolicy allowing only that port ingress, a ServiceAccount with no token
-automount, and a PodDisruptionBudget (`minAvailable: 1`; disable for planned node
-drains). The PVC has `helm.sh/resource-policy: keep` by default.
+`data_dir`, `maintenance_interval_ms`, `state_flush_interval_ms`, loopback
+`admin_addr`/`admin_token`, optional admin TLS (`adminTls.enabled` reuses the TLS
+Secret cert/key as `admin_tls_cert`/`admin_tls_key` and switches the exec probe to
+HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` supplies
+`AXION_ADMIN_TLS_CA_FILE`), TLS cert/key + `require_tls`, `user_file`, optional
+JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
+`oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), `data_key_env`, `require_auth`,
+the four durable operational state files under `/var/lib/axion/state/`, connection
+cap/timeouts, `shutdown_grace_ms`, and the `online_backup_*`
+repository/prefix/incremental/async/max-jobs/key fields. Values marked null/empty
+are omitted; `config.extra` merges additional keys only for binaries that actually
+support them (the strict parser still rejects unknown keys). `allow_insecure` is
+never rendered. Chart validation fails early for missing `existingSecret`/TLS,
+TLS-disabled with `require_tls` or `adminTls.enabled`, missing auth source with
+`require_auth`, invalid users-file path, non-positive `onlineBackup.maxJobs`, and
+inconsistent online backup key settings; the server performs the remaining
+fail-closed startup validation (schema types, PEM parsing, credentials, state
+paths, online backup repo/key). Admin stays loopback-only; the chart publishes only
+PGWire port 5432 through the Service, adds a NetworkPolicy allowing only that port
+ingress, a ServiceAccount with no token automount, and a PodDisruptionBudget
+(`minAvailable: 1`; disable for planned node drains). The PVC has
+`helm.sh/resource-policy: keep` by default.
 
 The chart's probes exec `/usr/local/bin/axion-healthcheck` against loopback
-`/health`; keep `terminationGracePeriodSeconds` (default 30s) above
-`shutdown_grace_ms` (default 5000ms) so SIGTERM drains and flushes operational
-state. Config/TLS/user/JWT changes are read at startup only: update the Secret
-and `kubectl -n axion rollout restart deployment/axion` (Helm's config checksum
-only rolls Pods for ConfigMap changes). Admin `/config`/`/metrics` checks require
-the bearer token and a debug container or `kubectl exec` against the loopback
-listener; never expose admin in a Service/Ingress. Take and verify an encrypted
-backup before upgrades; `Recreate` causes brief downtime and there is no rolling
-upgrade with mixed versions on one data directory.
+`/health` (or HTTPS when `adminTls.enabled`); keep `terminationGracePeriodSeconds`
+(default 30s) above `shutdown_grace_ms` (default 5000ms) so SIGTERM drains and
+flushes operational state. `SIGHUP` reloads TLS/admin TLS, SCRAM user files,
+JWT/OIDC files/settings, and the admin token for new connections without a
+listener restart (`kubectl exec ... -- kill -HUP 1` after the Secret projection
+updates); immutable config changes, ConfigMap changes, and image/TLS-Secret
+rollouts still require `kubectl -n axion rollout restart deployment/axion`
+(Helm's config checksum only rolls Pods for ConfigMap changes). Admin
+`/config`/`/metrics` checks require the bearer token and a debug container or
+`kubectl exec` against the loopback listener; never expose admin in a
+Service/Ingress. Take and verify an encrypted backup before upgrades; `Recreate`
+causes brief downtime and there is no rolling upgrade with mixed versions on one
+data directory.
 
 ## Release Packaging
 
@@ -221,6 +229,8 @@ Example config shape:
   "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
   "admin_token": "REPLACE_WITH_ADMIN_TOKEN",
+  "admin_tls_cert": "/etc/axion/tls/fullchain.pem",
+  "admin_tls_key": "/etc/axion/tls/privkey.pem",
   "tls_cert": "/etc/axion/tls/fullchain.pem",
   "tls_key": "/etc/axion/tls/privkey.pem",
   "require_tls": true,
@@ -263,14 +273,20 @@ Example config shape:
   passwords, or newlines in fields fail startup closed. Assign least-privilege roles and
   do not reuse the admin role for applications. SCRAM-SHA-256 verifies passwords with
   PBKDF2-HMAC-SHA256; use long random passwords.
-- `jwt_*`: optional standalone JWT/OIDC auth. Supported token algorithms are HS256,
-  RS256, and ES256 (P-256 only). Configure issuer/audience/expiry checks; OIDC HTTPS
-  requires an explicit CA trust configuration (`oidc_tls_ca_file`, requires
-  `oidc_discovery_url`; there is no implicit root store), and keys are validated with
-  synchronous refresh on the auth path. `jwt_hs256_secret` and
-  `jwt_hs256_secret_file` are mutually exclusive. Put HMAC secrets in an env/file-backed
-  secret, not in source control. `jwt_*` is an alternative or complement to SCRAM; remove
-  fields your build does not recognize.
+- `jwt_*` / `oidc_*`: optional standalone JWT/OIDC auth. Supported token algorithms are
+  HS256, RS256, and ES256 (P-256 only). Configure issuer/audience/expiry checks; OIDC HTTPS
+  requires explicit CA trust (`oidc_tls_ca_file`, or `oidc_system_roots: true` reading
+  `SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt`; explicit CA wins), and keys are
+  validated with synchronous refresh on the auth path unless
+  `oidc_background_refresh_secs` enables the background refresh worker (`0` disables).
+  OIDC transport supports bounded HTTP redirects (default 5), rejects HTTPS->HTTP
+  downgrades, strips credentials across authority changes, and supports plain-HTTP proxy
+  overrides `oidc_http_proxy`/`oidc_https_proxy` (`""` disables env proxy; `CONNECT` for
+  HTTPS; no HTTPS proxy URLs or proxy auth). All `oidc_*` transport keys require
+  `oidc_discovery_url`. `jwt_hs256_secret` and `jwt_hs256_secret_file` are mutually
+  exclusive. Put HMAC secrets in an env/file-backed secret, not in source control.
+  `jwt_*` is an alternative or complement to SCRAM; LDAP authenticators are library-only
+  and not exposed by this config schema. Remove fields your build does not recognize.
 - `data_key_file` / `data_key_env`: enables at-rest encryption through `EncryptedEnv`.
   Prefer `data_key_env` (for example `AXION_DATA_KEY`) for containers/systemd
   (systemd `EnvironmentFile` or a container secret env var) or `data_key_file` on VMs.
@@ -310,7 +326,10 @@ Example config shape:
   offline CLI. `online_backup_prefix` defaults to `axion`. `online_backup_incremental`
   defaults to `false` (the first incremental request still creates a full backup).
   `online_backup_async` defaults to `false` (request body `{"async":true|false}` overrides per
-  request); `online_backup_max_jobs` caps retained terminal job records (default `100`).
+  request); `online_backup_max_jobs` caps retained terminal job records (default `100`, must be
+  `> 0`). Job records are in-memory and reset on restart; async jobs still pause SQL while the
+  worker holds the engine mutex during the copy, and cancellation is cooperative between
+  files/blobs.
   `online_backup_key_file` or `online_backup_key_env` (mutually exclusive) supplies the
   encrypted backup key ring; the server reuses `data_key_file` / `data_key_env` for an
   encrypted data-directory source environment. Validate the repository path and key ring at
@@ -841,7 +860,10 @@ Admin HTTP is served on `admin_addr` (loopback by default; HTTPS when paired
 | `GET` | `/qos` | QoS policies/active sessions |
 | `POST` | `/keys/{id}/revoke` | Revoke API key |
 | `GET` | `/backups` | List online backup repository manifests (configured key/provider) |
-| `POST` | `/backups` | Create an online backup (optional `{"incremental":true\|false}`); 409 if a transaction is active |
+| `POST` | `/backups` | Create an online backup (optional `{"incremental":true\|false,"async":true\|false}`); 201 sync or 202 job; 409 if a transaction is active |
+| `GET` | `/backups/jobs` | List retained background online-backup jobs |
+| `GET` | `/backups/jobs/{id}` | Fetch one background backup job with progress/result/error |
+| `POST` | `/backups/jobs/{id}/cancel` | Cooperatively request cancellation of a queued/running job |
 | `POST` | `/quotas/reset`, `/quotas/{subject}/reset` | Reset quota counters |
 | `POST` | `/qos/cancel/{id}`, `/qos/clear/{id}`, `/qos/cancel-all` | Cancel/clear sessions |
 
@@ -969,8 +991,10 @@ test client retry/reconnect behavior.
 ## Explicit Known Production Limitations
 
 - **Single node only**: no supported HA/cluster/consensus replication for `axion serve`;
-  Raft, `axion-db`, sharding, sync-server, and DR replication are library/simulator
-  pieces. No automatic failover; DR is restore-from-backup. One writer per data dir.
+  Raft, `axion-db`, sharding, and sync-server are library/simulator pieces. Network DR is
+  the separate std-only `axion-dr-agent` supervisor/standby replicating backup repositories
+  asynchronously (backup-based RPO, plaintext framed TCP + shared token, no TLS/mTLS, no
+  automatic failover; promotion is offline into an empty data dir). One writer per data dir.
 - **Operational state persistence**: API keys, audit, quotas, and metrics persist only
   when the corresponding `api_keys_file`/`audit_file`/`quota_file`/`metrics_file` config
   key is set; without paths they reset on restart. API-key create/revoke and per-record
@@ -988,8 +1012,11 @@ test client retry/reconnect behavior.
   snapshot, immutable fields fail the reload (restart required), and invalid files keep
   the previous config. The offline backup CLI requires the server stopped (the scheduled
   systemd script briefly stops/restarts `axion.service`, causing downtime); online
-  backups are available via `POST /backups` when configured, block SQL for the copy,
-  reject active transactions, and have no background job queue/progress endpoint.
+  backups are available via `POST /backups` when configured and reject active transactions;
+  both synchronous and async background jobs lock the engine mutex during the copy (SQL pauses
+  for the copy), async jobs expose progress/cancellation and bounded in-memory job history
+  (`online_backup_max_jobs`, reset on restart), and there is no durable job queue or scheduled
+  online-backup trigger beyond external curl/systemd timers.
 - **Admin HTTP limits**: TLS is optional (`admin_tls_cert`/`admin_tls_key`) and plaintext
   remains the default when unset; one request per connection, 5 s timeouts, 8 KiB header/
   body limits, a 64-connection concurrency cap, and no authz beyond the optional bearer
@@ -997,22 +1024,35 @@ test client retry/reconnect behavior.
   than answered with plaintext `503`. Bind it to loopback/private networks even with TLS.
   `/metrics` serves JSON and Prometheus text; there is no UI or per-request admin authz.
 - **At-rest/backup crypto limits**: XChaCha20-Poly1305 only, not FIPS 140 validated
-  (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA for OIDC
-  HTTPS (explicit CA required), key providers reload only explicitly, no automated CLI
-  data-directory key rewrap; backup rewrap is manual/resumable. There is no mTLS/client
-  cert auth, OCSP/CRL, or hardware-backed key storage.
-- **JWT/LDAP limits** (see `docs/enterprise.md`): no EdDSA/PS256, no JWE/JTI replay cache,
-  OIDC refresh is synchronous on the auth path with per-process cache, no redirects/
-  proxies; LDAP has no SASL/referrals/compound filters and StartTLS/LDAPS need explicit
-  TLS config. LDAP may not be exposed by the `serve --config` schema.
+  (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA store for
+  OIDC HTTPS (use `oidc_tls_ca_file` or `oidc_system_roots`; explicit config wins), key
+  providers reload only explicitly, no automated CLI data-directory key rewrap; backup
+  rewrap is manual/resumable. There is no PGWire client-certificate (mTLS) auth, OCSP/CRL
+  checking, or hardware-backed key storage (OIDC outbound mTLS client identity exists via
+  library config only).
+- **JWT/LDAP limits** (see `docs/enterprise.md`): no EdDSA/PS256, no JWE/JTI replay cache;
+  OIDC cache is per-process, background refresh uses wall clock and a failed refresh retries
+  on the next interval, proxy support is plain HTTP only (`CONNECT` for HTTPS) with no HTTPS
+  proxy endpoint, proxy auth, HTTP/2, or certificate revocation checking; LDAP supports simple
+  bind, StartTLS/LDAPS, search/bind-or-search, compound filters, RFC 2696 paged search, and
+  opt-in anonymous non-recursive referrals, but no SASL, no recursive referral chasing, and
+  StartTLS/LDAPS require explicit rustls config. LDAP is library-only and not exposed by the
+  `serve --config` schema.
+- **CDC/lakehouse limits**: CDC PostgreSQL/Kafka connectors cover the documented subsets
+  (PostgreSQL TLS/cleartext/MD5/SCRAM-SHA-256 atomic pgoutput transactions; Kafka TLS with
+  SASL PLAIN/SCRAM-SHA-256, no consumer groups, compression, or transaction/InitProducerId);
+  lakehouse HTTP transport/HTTPS/SigV4/multipart are behind opt-in features, uploads are
+  sequential from memory (not streaming), and remote object-store deployments need atomic
+  CAS/versioning support.
 - **Backup/PITR limits** (see `docs/backup.md`): restore stages files in memory; multi-
   file rename/cleanup is not one atomic filesystem transaction; restore refuses non-empty
   targets unless `--force` (which still only cleans target-prefix files); the data-dir
   lock is advisory `flock` (no-op on non-Unix, cannot stop non-cooperating processes); PITR
   can only roll back within surviving WAL segments covered by retained backups; manifest
   schemas are backup-time; no block-level delta/remote object-store transfer; online backups
-  block SQL on the engine mutex, reject active transactions, and have no background queue or
-  progress endpoint. Pruning keeps the last N manifests only.
+  lock the engine mutex during the copy (SQL pauses), reject active transactions, keep job
+  history in memory only, and cancel cooperatively between files/blobs. Pruning keeps the
+  last N manifests only.
 - **Storage/engine limits**: no automatic background LSM compaction guarantees/limits
   documented for production scale; no proven NFS/network filesystem support; no hard
   process memory cap in `serve` and `max_connections` is optional (unlimited when

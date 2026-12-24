@@ -383,7 +383,10 @@ scheduling, and byte-identical deterministic backups.
   `axion-dr-agent` backup-repository polling service above (asynchronous, backup-based RPO).
 - Online backups block SQL execution on the engine mutex for the duration of the copy and
   reject any active session transaction; restore still requires a separate target and offline
-  verification/restore. `POST /backups` is synchronous on the admin request body (bounded by
-  admin read/write timeouts for the request, not the backup duration), so very large
-  databases should be backed up with size/headroom awareness; there is no background backup
-  job queue or progress endpoint.
+  verification/restore. Synchronous `POST /backups` returns `201` with a summary; async jobs
+  return `202` immediately and expose progress/cancellation via `/backups/jobs*`, but the
+  background worker still locks the same engine mutex, so SQL pauses during the copy.
+  Background job records are bounded in memory (default 100) and are lost on server restart;
+  there is no durable job queue/scheduler or resumable cancel, and job cancellation takes
+  effect only between files/blobs. Very large databases should still be backed up with
+  size/headroom awareness.

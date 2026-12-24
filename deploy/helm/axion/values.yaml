@@ -52,14 +52,30 @@ auth:
     jwksSecretKey: ""
     oidcTlsCaSecretKey: ""
     oidcDiscoveryUrl: ""
+    oidcSystemRoots: false
+    # Plain-HTTP proxy URLs for OIDC/JWKS (empty string disables env proxy).
+    oidcHttpProxy: ""
+    oidcHttpsProxy: ""
+    # Background OIDC/JWKS refresh interval in seconds (null/0 disables).
+    oidcBackgroundRefreshSecs: null
     issuer: ""
     audience: ""
+
+adminTls:
+  # Optional HTTPS on the loopback admin listener. Reuses tls.existingSecret's
+  # cert/key (requires tls.enabled=true). Keeps admin off the Service either way.
+  enabled: false
+  # Optional Secret key containing the CA PEM used by the HTTPS health probe
+  # (AXION_ADMIN_TLS_CA_FILE). Leave empty to verify against the system CA store.
+  caSecretKey: ""
 
 config:
   addr: "0.0.0.0:5432"
   dataDir: "/var/lib/axion"
   maintenanceIntervalMs: 1000
-  # Admin HTTP is plaintext; keep it loopback-only (never expose in Service).
+  # Periodic dirty quota/metrics state flush while serving (0 disables).
+  stateFlushIntervalMs: 5000
+  # Admin HTTP is loopback-only; enable adminTls for HTTPS on that listener.
   adminAddr: "127.0.0.1:9090"
   requireTls: true
   # Env var containing the single 64-hex at-rest data key, injected from
@@ -85,6 +101,10 @@ onlineBackup:
   repo: "/var/lib/axion/backups"
   prefix: axion
   incremental: false
+  # Default POST /backups to background jobs (202 + job_id; request body async overrides).
+  async: false
+  # Retained background backup job records (must be > 0).
+  maxJobs: 100
   # File-mode key ring from existingSecret (rendered as online_backup_key_file).
   keySecretKey: ""
   # Env-mode key ring: env var name plus existingSecret key

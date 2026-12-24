@@ -21,7 +21,10 @@ chart above one replica.
 - Secrets created before install (or immediately after, before the Pod starts):
   - `existingSecret` (default `axion-secrets`) with keys:
     - `admin-token` (`secretKeys.adminToken`): single-line bearer token for admin
-      HTTP except `/health`; generate with `openssl rand -hex 32`.
+      HTTP(S) except `/health`; generate with `openssl rand -hex 32`.
+    - Optional `adminTls.caSecretKey`: CA PEM used by the HTTPS exec probe when
+      `adminTls.enabled=true` with a private certificate (mounted as
+      `AXION_ADMIN_TLS_CA_FILE`).
     - `data-key` (`secretKeys.dataKey`): single 64-hex (32-byte)
       XChaCha20-Poly1305 at-rest key, not a backup key ring; generate with
       `openssl rand -hex 32`.
@@ -73,10 +76,12 @@ kubectl -n axion logs deployment/axion -f
 
 Take and verify an encrypted backup first, then apply upgrades in a maintenance
 window. `Recreate` stops the old Pod before starting the new one; keep the old
-image digest for rollback. Restart the Pod after changing secrets/config/TLS
-(`kubectl -n axion rollout restart deployment/axion`) because files are read at
-startup only (the ConfigMap has a checksum annotation, Secrets do not auto-restart
-Pods).
+image digest for rollback. Reloadable TLS/users/JWT/admin-token files can be applied
+with `SIGHUP` (`kubectl -n axion exec deployment/axion -- kill -HUP 1`) after the
+mounted Secret updates; `adminTls.enabled` can be toggled by `helm upgrade` (the
+ConfigMap checksum rolls the Pod). Immutable config/secrets and image changes still
+require `kubectl -n axion rollout restart deployment/axion` (Secrets do not
+auto-restart Pods).
 
 Uninstall keeps the PVC when `persistence.keep=true` (default) via
 `helm.sh/resource-policy: keep`; delete the PVC manually only when you truly want
@@ -105,9 +110,9 @@ to destroy data.
   flush state). `data_dir` is on the PVC; state files default under
   `/var/lib/axion/state/`.
 - **Service**: `ClusterIP` publishing only PGWire (default port 5432). No admin
-  port, no Ingress, and no admin Service: admin HTTP is plaintext and must stay
-  loopback/private (use `kubectl exec` probes or a temporary debug container in
-  the Pod network namespace).
+  port, no Ingress, and no admin Service: admin is loopback/private (plain HTTP
+  by default, optional HTTPS via `adminTls.enabled`; use `kubectl exec` probes or
+  a temporary debug container in the Pod network namespace).
 - **PersistentVolumeClaim**: created unless `persistence.existingClaim` is set;
   `ReadWriteOnce`, `helm.sh/resource-policy: keep` by default. Adjust
   `storageClassName`/size for your workload (plan for live data + WAL + snapshots/
@@ -137,11 +142,13 @@ schema as follows:
 | `config.addr` | `addr` | Default `0.0.0.0:5432`; non-loopback requires TLS with `require_tls`. |
 | `config.dataDir` | `data_dir` | Default `/var/lib/axion`; must match a writable mounted volume (PVC). |
 | `config.maintenanceIntervalMs` | `maintenance_interval_ms` | Default `1000`; `0` disables background maintenance. |
+| `config.stateFlushIntervalMs` | `state_flush_interval_ms` | Default `5000`; periodic dirty quota/metrics flush; `0` disables, max `86400000`. |
 | `config.adminAddr` | `admin_addr` | Default loopback `127.0.0.1:9090`; required by probes. |
 | `existingSecret` / `secretKeys.adminToken` | `admin_token` | Rendered at pod start from Secret via init container; placeholder never stored in ConfigMap. |
+| `adminTls.enabled` / `adminTls.caSecretKey` | `admin_tls_cert`, `admin_tls_key` (+ probe env) | Optional HTTPS on loopback admin; reuses `tls.existingSecret` cert/key (requires `tls.enabled=true`); `caSecretKey` sets `AXION_ADMIN_TLS_CA_FILE` for probes. |
 | `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
 | `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
-| `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap. |
+| `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`, `oidc_background_refresh_secs`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap; OIDC transport keys require `oidcDiscoveryUrl`. |
 | `config.dataKeyEnv` | `data_key_env` | Default `AXION_DATA_KEY`; env injected from `existingSecret/secretKeys.dataKey`. |
 | `auth.requireAuth` | `require_auth` | Default true; requires users file or JWT auth (validated by chart). |
 | `config.apiKeysFile` | `api_keys_file` | Default `/var/lib/axion/state/api_keys.json`; empty omits. |
@@ -151,7 +158,7 @@ schema as follows:
 | `config.maxConnections` | `max_connections` | Default `128`; must be `> 0` when set; null omits. |
 | `config.readTimeoutMs` / `writeTimeoutMs` / `idleTimeoutMs` | `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms` | Defaults 30000/30000/600000; must be `> 0` when set; null omits. |
 | `config.shutdownGraceMs` | `shutdown_grace_ms` | Default `5000`; `0` detaches immediately. Keep `terminationGracePeriodSeconds` above this. |
-| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env. |
+| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; async jobs expose progress/cancel but still pause SQL during copy and keep job history in memory. |
 | `config.extra` | arbitrary keys | Merged into config JSON for forward compatibility; chart rejects overriding chart-managed keys, and the server strict parser still rejects unknown/invalid keys. `allow_insecure` is never rendered (CLI-only). |
 
 Deliberately not in values: `allow_insecure` (CLI-only escape hatch; never
@@ -163,12 +170,12 @@ supports them and understand the secret may land in the ConfigMap.
 ### Validation notes
 
 - The chart validates: non-empty `existingSecret`; non-empty loopback/configured
-  `config.adminAddr` (probes need it); `tls.enabled` when `config.requireTls` is
-  true and `tls.existingSecret` when TLS is enabled; data-key secret key when
-  `config.dataKeyEnv` is set; `auth.usersFile.path` under `/etc/axion/`;
-  authentication source present when `auth.requireAuth` is true; online backup
-  `repo` and key-env Secret key consistency. Values not passing fail `helm
-  template`/`install` before resources are applied.
+  `config.adminAddr` (probes need it); `tls.enabled` when `config.requireTls` or
+  `adminTls.enabled` is true and `tls.existingSecret` when TLS is enabled; data-key
+  secret key when `config.dataKeyEnv` is set; `auth.usersFile.path` under
+  `/etc/axion/`; authentication source present when `auth.requireAuth` is true;
+  online backup `repo`, key-env Secret key consistency, and positive `maxJobs`.
+  Values not passing fail `helm template`/`install` before resources are applied.
 - The server performs the remaining strict validation at startup and fails closed
   before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
   TLS cert/key pairing and PEM load, non-loopback requirements, SCRAM user lines
@@ -176,10 +183,16 @@ supports them and understand the secret may land in the ConfigMap.
   sources, `max_connections > 0`, positive timeouts, state path uniqueness and
   parent-file checks, online backup repo/key validation, and `require_auth`
   without configured auth. Check `kubectl logs` for startup errors.
-- Admin HTTP has **no TLS listener** in the current schema and remains plaintext;
-  bind loopback and use an authenticating proxy if remote access is ever needed.
-  The chart never exposes port 9090 through the Service or Ingress. `/health` is
-  unauthenticated; all other routes need the bearer token.
+- Admin HTTP is plaintext by default; enable `adminTls.enabled` to reuse the TLS
+  Secret for HTTPS on the loopback listener (requires `tls.enabled=true`) and set
+  `adminTls.caSecretKey` for private-CA certs so the HTTPS exec probe verifies.
+  Keep admin loopback/private and use an authenticating proxy if remote access is
+  ever needed; the chart never exposes port 9090 through the Service or Ingress.
+  `/health` is unauthenticated; all other routes need the bearer token.
+- Online backups are opt-in via `onlineBackup.enabled`; both sync and async jobs
+  lock the engine while copying (SQL pauses), job history is in-memory/bounded by
+  `onlineBackup.maxJobs`, and restore still requires an offline CLI run against a
+  fresh target. See `docs/backup.md` for endpoints and the DR agent.
 - Pods need the `users.txt` key in `existingSecret` whenever
   `auth.usersFile.enabled=true` (default); otherwise the pod stays Pending with a
   missing secret key error, which is fail-closed.

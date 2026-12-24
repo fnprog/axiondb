@@ -20,8 +20,10 @@ Check rollout and logs:
 Run a smoke query over TLS from a client Pod/host using the Service:
   {{ include "axion.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
 
-Admin HTTP is loopback-only and plaintext; use exec probes or a debug container
-in the Pod network namespace. Restart the Pod after Secret/TLS/config changes.
+Admin is loopback-only ({{ if .Values.adminTls.enabled }}HTTPS{{ else }}plain HTTP{{ end }}); use exec probes or a debug
+container in the Pod network namespace. Reloadable TLS/users/JWT/admin-token files
+can be applied with SIGHUP (`kubectl exec ... -- kill -HUP 1`); config/immutable
+changes still require a Pod restart.
 
 {{- if .Values.podDisruptionBudget.enabled }}
 The PodDisruptionBudget keeps minAvailable={{ .Values.podDisruptionBudget.minAvailable }}.

@@ -62,23 +62,35 @@ to wrap accepted admin streams with rustls and serve HTTPS):
 | GET | `/keys` | API-key metadata list (no secrets/hashes) |
 | POST | `/keys` | Mint scoped API key from JSON (`201`; secret returned once, never audited) |
 | GET | `/quotas` | Quota usage and configured limits JSON |
+| GET | `/qos` | QoS policies and active sessions JSON |
 | POST | `/keys/{id}/revoke` | Revoke key (404 if missing) |
 | POST | `/quotas/reset` | Reset all counters |
 | POST | `/quotas/{subject}/reset` | Reset one subject (URL-decoded) |
+| GET | `/backups` | Online backup repository manifests (when configured) |
+| POST | `/backups` | Create online backup (`{"incremental":true\|false,"async":true\|false}`; 201/202) |
+| GET | `/backups/jobs`, `/backups/jobs/{id}` | Background online-backup job list/detail with progress |
+| POST | `/backups/jobs/{id}/cancel` | Cooperative cancel of queued/running backup job |
+| POST | `/qos/cancel/{id}`, `/qos/clear/{id}`, `/qos/cancel-all` | Cancel/clear QoS sessions |
 
 If `with_admin_token(token)` is set, all endpoints except `/health` require `Authorization: Bearer <token>`; missing/wrong token returns `401`. Malformed request lines/bodies/fields return `400` (duplicate id `409`, oversized body `413`, persistence failure `500`); wrong methods `405`; unknown paths `404`.
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
+
+Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold engine-locked copies (SQL pauses), keep bounded in-memory job history (`online_backup_max_jobs`, default 100; lost on restart), and are configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_key_*`; see `docs/backup.md` for body/response details.
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
 `axion serve --config <json>` exposes the builders above plus `admin_tls_cert`,
 `admin_tls_key`, `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`,
 `state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`,
-`idle_timeout_ms`, and `shutdown_grace_ms` as strict JSON keys and mirroring CLI flags
+`idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
+`oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
+`oidc_background_refresh_secs`), and `online_backup_*` keys (including
+`online_backup_async`/`online_backup_max_jobs`) as strict JSON keys and mirroring CLI flags
 (`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`,
 `--metrics-file`, `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
-`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`). Types/ranges are
+`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
+`--online-backup-async`, `--online-backup-max-jobs`, and the `--oidc-*` flags). Types/ranges are
 validated before bind; state paths are unique/non-empty/regular and their existing
 parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
 handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds
@@ -87,8 +99,9 @@ atomically reloads PGWire TLS (`tls_cert`/`tls_key`/`require_tls`), admin TLS
 (`admin_tls_cert`/`admin_tls_key`), SCRAM `users`/`user_file`, JWT/OIDC settings, and
 `admin_token` for new connections/admin requests (`PgServer::reload_config`); existing
 connections keep their old snapshot. Invalid reloads or changes to immutable keys
-(`addr`, `data_dir`, `admin_addr`, timeouts, `max_connections`, state/backup paths, data
-key) log an error and keep the previous configuration active. See `README.md` and
+(`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout settings,
+`max_connections`, state/backup paths, online-backup async/max-jobs/key settings, data key)
+log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations (First Slice)
@@ -116,7 +129,9 @@ roots (`with_tls_ca_file`, `with_system_roots` reading `SSL_CERT_FILE` or
 `/etc/ssl/certs/ca-certificates.crt`; explicit TLS config wins), mTLS client identity via
 `load_client_tls_config_with_identity`/`with_tls_ca_pem_and_client_identity`, and optional
 background refresh (`with_background_refresh(interval)` using wall clock, stopped/joined on
-drop) plus deterministic `OidcRuntime::refresh_now(now)`. Limits: no HTTPS proxy endpoints,
+drop) plus deterministic `OidcRuntime::refresh_now(now)`. `axion serve` wires these as
+`oidc_tls_ca_file`, `oidc_system_roots`, `oidc_http_proxy`/`oidc_https_proxy`, and
+`oidc_background_refresh_secs` (all reloadable on SIGHUP). Limits: no HTTPS proxy endpoints,
 proxy authentication, HTTP/2, or certificate revocation checks; in-process cache only.
 
 LDAP now supports RFC 2696 paged results (`with_page_size`, cookie following with
@@ -124,4 +139,5 @@ LDAP now supports RFC 2696 paged results (`with_page_size`, cookie following wit
 (AND/OR/NOT, equality/present/substring/>=/<=/~=, escaped values, depth <= 32, input <= 16 KiB),
 and optional `SearchResultReference` referral following (`with_follow_referrals(true)`,
 `ldap://`/`ldaps://`, max 8, anonymous bind with credentials stripped, TLS downgrade refused,
-no recursion; disabled/ignored by default). SASL remains unimplemented.
+no recursion; disabled/ignored by default). SASL remains unimplemented. LDAP is library-only:
+`axion serve --config` does not expose LDAP fields yet.

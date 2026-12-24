@@ -280,6 +280,14 @@ fn test_reload_config_swaps_scram_tls_and_admin_tls_and_rejects_invalid() {
     let err = server.reload_config(immutable_change).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(err.to_string().contains("immutable"), "{err}");
+    let mut state_flush_change = server.config();
+    state_flush_change.state_flush_interval = Some(Duration::from_millis(250));
+    let err = server.reload_config(state_flush_change).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("immutable") && err.to_string().contains("state_flush_interval"),
+        "{err}"
+    );
     let current = server.config();
     assert_eq!(current.admin_token.as_deref(), Some("tok2"));
     assert_eq!(

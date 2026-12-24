@@ -71,6 +71,30 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - **Cold-backed RowStore**: `dst_mvcc` verifies checkpointed values move to the cold snapshot index (`in_memory_version_keys() == 0`), reads/scans come from disk, active MVCC snapshots survive checkpoints that hydrate the old baseline, and reopen/recovery preserves MVCC state.
 - **At-rest encryption**: `axion-crypto` tests deterministic nonce derivation from `Environment::random_u64`, XChaCha20-Poly1305 file/snapshot roundtrips, tamper/wrong-key/truncation rejection, ciphertext non-disclosure, decoder fuzzing on random envelopes, and transparent `EncryptedEnv` random-access blocks, sparse holes, truncate/grow, RowStore/LsmStore checkpoints, and raw-file plaintext non-disclosure.
 
+## Production Config, Security & Connector Tests
+
+Additional integration suites exercise the production/edge surfaces:
+
+- `axion-cli` `tests/serve_cli.rs` + `serve.rs` unit tests: strict JSON schema/validation,
+  admin HTTPS listener, SIGHUP reload of user/TLS/admin TLS/JWT files, immutable-field
+  rejection, periodic dirty-state flush wiring, and synchronous/async online backup jobs.
+- `axion-pgwire` `tests/reload_and_admin_tls_e2e.rs`, `tests/online_backup_http_e2e.rs`,
+  `tests/oidc_advanced_e2e.rs`, and `tests/ldap_advanced_e2e.rs`: atomic config reload,
+  admin TLS, online backup progress/cancel/metrics, OIDC redirects/proxies/system roots/
+  background refresh, and LDAP paging/compound filters/referral opt-in.
+- `axion-cdc-connectors` `tests/cdc_security.rs` + `tests/pg_kafka.rs`: PG TLS/SCRAM/MD5
+  auth and atomic pgoutput transactions; Kafka TLS/SASL PLAIN/SCRAM-SHA-256 framing and
+  error/retry paths; HTTP NDJSON retry/webhook retry behavior.
+- `axion-lakehouse` `tests/remote.rs`: SigV4 signing, redirect re-signing, retry/backoff,
+  multipart uploads, and `http-transport`/`http-tls` transport tests (feature-gated).
+- `axion-dr-agent` `tests/drnet.rs`: authenticated read-only protocol, standby resume and
+  crash/restart, verification failures, framing/path-safety, and offline promotion.
+- `axion-backup` `tests/progress_cancel.rs`: progress callbacks and cooperative cancel with
+  no committed manifest on cancellation.
+
+These are deterministic/integration checks; they do not replace multi-host production
+soak, TLS/CA interoperability testing, or backup/restore drills.
+
 ## Differential SQL Correctness Against SQLite
 
 `scripts/sql_diff_sqlite.py` is a deterministic, stdlib-only differential SQL harness. It starts `axion serve` on an ephemeral loopback address with a temporary data directory, speaks to it with the minimal PGWire v3 client pattern from `scripts/bench_compare.py`, and runs the same SQL matrix against SQLite (`sqlite3`) on identical schema/data generated from `--seed` and `--rows`.

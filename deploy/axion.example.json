@@ -5,6 +5,8 @@
   "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
   "admin_token": "REPLACE_WITH_ADMIN_TOKEN_FROM_SECRET_MANAGER",
+  "admin_tls_cert": "/etc/axion/tls/fullchain.pem",
+  "admin_tls_key": "/etc/axion/tls/privkey.pem",
   "tls_cert": "/etc/axion/tls/fullchain.pem",
   "tls_key": "/etc/axion/tls/privkey.pem",
   "require_tls": true,
@@ -18,5 +20,10 @@
   "read_timeout_ms": 30000,
   "write_timeout_ms": 30000,
   "idle_timeout_ms": 600000,
-  "shutdown_grace_ms": 5000
+  "shutdown_grace_ms": 5000,
+  "online_backup_repo": "/var/backups/axion",
+  "online_backup_prefix": "axion",
+  "online_backup_incremental": true,
+  "online_backup_async": false,
+  "online_backup_max_jobs": 100
 }

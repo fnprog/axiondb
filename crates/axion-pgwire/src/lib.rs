@@ -138,6 +138,8 @@ fn online_backup_same(
             a.repo_dir == b.repo_dir
                 && a.prefix == b.prefix
                 && a.incremental == b.incremental
+                && a.async_default == b.async_default
+                && a.max_job_history == b.max_job_history
                 && a.key == b.key
                 && a.source_data_dir == b.source_data_dir
                 && a.source_data_key == b.source_data_key
@@ -168,6 +170,7 @@ fn validate_reload_config(
     check_immutable!(write_timeout);
     check_immutable!(idle_timeout);
     check_immutable!(shutdown_grace);
+    check_immutable!(state_flush_interval);
     if !online_backup_same(old.online_backup.as_ref(), new.online_backup.as_ref()) {
         immutable.push("online_backup");
     }
@@ -400,25 +403,27 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
     /// True when a configured durable component (audit/quota/metrics) has unsaved changes.
     pub fn has_dirty_ops_state(&self) -> bool {
-        (self.config.audit_file.is_some() && self.audit.is_dirty())
-            || (self.config.quota_file.is_some() && self.config.quotas.is_dirty())
-            || (self.config.metrics_file.is_some() && self.metrics.is_dirty())
+        let config = self.config_snapshot();
+        (config.audit_file.is_some() && self.audit.is_dirty())
+            || (config.quota_file.is_some() && config.quotas.is_dirty())
+            || (config.metrics_file.is_some() && self.metrics.is_dirty())
     }
 
     /// Persists only dirty configured components; returns true when a write was attempted.
     /// API-key mutations are already synchronous and are not rewritten here.
     pub fn flush_ops_state_if_dirty(&self) -> io::Result<bool> {
+        let config = self.config_snapshot();
         let mut attempted = false;
         let mut first_error = None;
-        if self.config.audit_file.is_some() && self.audit.is_dirty() {
+        if config.audit_file.is_some() && self.audit.is_dirty() {
             attempted = true;
             keep_first(&mut first_error, self.audit.flush_file());
         }
-        if self.config.quota_file.is_some() && self.config.quotas.is_dirty() {
+        if config.quota_file.is_some() && config.quotas.is_dirty() {
             attempted = true;
-            keep_first(&mut first_error, self.config.quotas.persist_configured());
+            keep_first(&mut first_error, config.quotas.persist_configured());
         }
-        if let Some(path) = &self.config.metrics_file {
+        if let Some(path) = &config.metrics_file {
             if self.metrics.is_dirty() {
                 attempted = true;
                 keep_first(&mut first_error, self.metrics.persist_json_file(path));
@@ -530,7 +535,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         E::File: Send,
     {
         let flush_interval = self
-            .config
+            .config_snapshot()
             .state_flush_interval
             .filter(|interval| !interval.is_zero());
         let polled = shutdown.is_some() || flush_interval.is_some();

@@ -42,7 +42,13 @@ leader election or cluster/HA mode.
   `metrics.json`) are rooted at `/var/lib/axion/state/` on the PVC. Parent
   directories are created on persistence; existing corrupt/invalid state fails
   startup closed, and a path that is a directory or has a non-directory parent
-  fails before binding.
+  fails before binding. Dirty quota/metrics snapshots also flush every
+  `state_flush_interval_ms` (5000 in the manifest) while serving.
+- Optional `online_backup_repo` / `online_backup_prefix` / `online_backup_incremental`
+  / `online_backup_async` / `online_backup_max_jobs` / `online_backup_key_file` (or
+  `_key_env`) enable admin `POST /backups`, job progress/cancel, and listing; mount a
+  separate backup volume through an additional PVC/volume and inject key material via
+  Secret if you enable them in production.
 - Admin listens on `127.0.0.1:9090` only. Probes run
   `/usr/local/bin/axion-healthcheck` inside the container (exec probes), and
   the Service publishes only PGWire port 5432. The NetworkPolicy allows only
@@ -59,14 +65,17 @@ leader election or cluster/HA mode.
   `state_flush_interval_ms` (default 5000 ms) while serving; handlers still
   active beyond the grace are detached. Take and verify an encrypted backup before changing images, and
   keep the old image digest for rollback.
-- **Backups**: the CLI backup commands need an offline data directory. Do not
-  run a `backup create` Pod/PVC mount concurrently with the running Deployment.
+- **Backups**: the offline CLI backup commands need an exclusive data directory. Do
+  not run a `backup create` Pod/PVC mount concurrently with the running Deployment.
   Scale to 0 (or use a maintenance window) and run a one-off Pod with the PVC
   mounted and the backup key ring (`active=<id>;<id>=<64-hex>`) in a Secret, or
-  use storage-level volume snapshots consistently; see `docs/deployment.md`.
-  Engine backups cover storage files, not the operational state files under
-  `/var/lib/axion/state/`; copy those separately if audit/quota/metrics history
-  must survive a restore.
+  enable in-process online backups (`online_backup_repo`, sync `POST /backups` or
+  async jobs with progress/cancel) through an exec/debug pod against the loopback
+  admin listener. Online backups pause SQL during the engine-locked copy and reject
+  active transactions; job history is in-memory. Engine backups cover storage files,
+  not the operational state files under `/var/lib/axion/state/`; copy those
+  separately if audit/quota/metrics history must survive a restore. For off-host DR,
+  run `axion-dr-agent` primary/standby as documented in `docs/backup.md`.
 - **PVC**: the data directory is a single writer; use a block/local SSD-backed
   StorageClass with reliable fsync semantics. Do not share the PVC across pods.
 - **TLS/user rotation**: update the Secret/config/user files, then send `SIGHUP` to the
