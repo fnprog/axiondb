@@ -1,12 +1,12 @@
 mod search;
+mod serve;
 #[cfg(feature = "lakehouse")]
 mod lakehouse;
 
 use std::path::PathBuf;
 use std::process;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use axion_backup::{
     backup_table_engine, list_backups, list_backups_with_provider, prune_backups,
@@ -17,7 +17,6 @@ use axion_crypto::{EnvKeyProvider, FileKeyProvider, KeyProvider};
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
 use axion_hal::OsEnv;
-use axion_pgwire::{PgServer, PgServerConfig};
 use axion_schema::TableEngine;
 use axion_storage::{
     repair_store, verify_store, RepairOptions, RowStore, StorageEngine, WriteBatch,
@@ -32,8 +31,7 @@ fn print_usage() {
          \taxion sim [--seed <u64>] [--cycles <usize>]\n\
          \taxion cluster-sim [--nodes <usize>] [--ticks <u64>] [--seed <u64>]\n\
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
-         \taxion serve [--addr <host:port>] [--data-dir <path>] [--maintenance-interval-ms <u64>]\n\
-         \t             [--admin-addr <host:port>] [--admin-token <token>]\n\
+         \taxion serve [--config <path>] [options]\n\
          \taxion verify [--data-dir <path>] [--prefix <name>] [--repair] [--salvage]\n\
          \taxion compile <schema.axion> [--out <file.rs>]\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental] [--key <hex64>]\n\
@@ -66,11 +64,28 @@ fn print_usage() {
          \t--batch-size <usize> Keys per synced WriteBatch (default: 10)\n\
          \n\
          OPTIONS (serve):\n\
+         \t--config <path>      Strict JSON config file (unknown keys/wrong types rejected); CLI flags override it\n\
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
          \t--admin-token <token>             Optional bearer token required by admin endpoints except /health\n\
+         \t--tls-cert <pem> --tls-key <pem>   TLS certificate chain + private key (must be paired)\n\
+         \t--require-tls        Require TLS on all PGWire connections (default: true when TLS cert/key set)\n\
+         \t--user <user:role:password>       SCRAM user (repeatable; role read_only|read_write|admin)\n\
+         \t--user-file <path>   SCRAM user file (lines user:role:password; chmod 600 required on Unix)\n\
+         \t--jwt-hs256-secret <secret>       JWT HS256 shared secret\n\
+         \t--jwt-hs256-secret-file <path>    JWT HS256 shared secret file\n\
+         \t--jwks-file <path>   Static JWKS JSON file for JWT verification\n\
+         \t--oidc-discovery-url <url>        OIDC discovery document URL (JWKS via discovery)\n\
+         \t--oidc-tls-ca-file <pem>          Optional CA PEM trusted for HTTPS OIDC discovery/JWKS\n\
+         \t--jwt-issuer <iss>   Expected JWT/OIDC issuer\n\
+         \t--jwt-audience <aud> Expected JWT audience\n\
+         \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\
+         \t--data-key-env <var>              Environment variable holding the 64-hex data key\n\
+         \t--require-auth       Refuse startup unless SCRAM users or JWT/OIDC auth is configured\n\
+         \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
+         \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
          \n\
          OPTIONS (verify):\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
@@ -869,15 +884,24 @@ fn main() {
             run_bench(ops, batch_size);
         }
         "serve" => {
-            let (addr, data_dir, maintenance_interval_ms, admin_addr, admin_token) =
-                match parse_serve_args(&args[1..]) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(2);
-                    }
-                };
-            run_serve(&addr, data_dir, maintenance_interval_ms, admin_addr, admin_token);
+            let cfg = match serve::parse_serve_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            let prepared = match serve::prepare_serve(&cfg) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(2);
+                }
+            };
+            if let Err(err) = serve::run_serve(&cfg, prepared) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
         }
         "backup" => {
             if let Err(err) = run_backup_command(&args[1..]) {
@@ -938,126 +962,6 @@ fn main() {
             print_usage();
             process::exit(2);
         }
-    }
-}
-
-fn parse_serve_args(
-    args: &[String],
-) -> Result<(String, PathBuf, u64, Option<String>, Option<String>), String> {
-    let mut addr = "127.0.0.1:5432".to_string();
-    let mut data_dir = PathBuf::from("./axion_data");
-    let mut maintenance_interval_ms = 1_000u64;
-    let mut admin_addr: Option<String> = None;
-    let mut admin_token: Option<String> = None;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--addr" => {
-                i += 1;
-                addr = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --addr".to_string())?
-                    .clone();
-            }
-            "--data-dir" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
-                data_dir = PathBuf::from(val);
-            }
-            "--maintenance-interval-ms" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --maintenance-interval-ms".to_string())?;
-                maintenance_interval_ms = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --maintenance-interval-ms value: {val}"))?;
-            }
-            "--admin-addr" => {
-                i += 1;
-                admin_addr = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing value for --admin-addr".to_string())?
-                        .clone(),
-                );
-            }
-            "--admin-token" => {
-                i += 1;
-                admin_token = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing value for --admin-token".to_string())?
-                        .clone(),
-                );
-            }
-            "-h" | "--help" => {
-                print_usage();
-                process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-        i += 1;
-    }
-
-    Ok((addr, data_dir, maintenance_interval_ms, admin_addr, admin_token))
-}
-
-fn run_serve(
-    addr: &str,
-    data_dir: PathBuf,
-    maintenance_interval_ms: u64,
-    admin_addr: Option<String>,
-    admin_token: Option<String>,
-) {
-    let env = OsEnv::new(data_dir.clone()).unwrap_or_else(|e| {
-        eprintln!("Failed to open data directory {}: {e}", data_dir.display());
-        process::exit(1);
-    });
-    let engine = Arc::new(Mutex::new(
-        TableEngine::open_owned(env, "axion").unwrap_or_else(|e| {
-            eprintln!("Failed to open TableEngine: {e}");
-            process::exit(1);
-        }),
-    ));
-    let mut config = PgServerConfig::default();
-    if let Some(token) = admin_token {
-        config = config.with_admin_token(token);
-    }
-    let server = PgServer::bind_with_config(addr, Arc::clone(&engine), config)
-        .unwrap_or_else(|e| {
-            eprintln!("Failed to bind PostgreSQL wire server at {addr}: {e}");
-            process::exit(1);
-        });
-    if maintenance_interval_ms > 0 {
-        let maintenance_engine = Arc::clone(&engine);
-        let interval = Duration::from_millis(maintenance_interval_ms);
-        thread::spawn(move || loop {
-            thread::sleep(interval);
-            if let Ok(mut guard) = maintenance_engine.lock() {
-                let _ = guard.checkpoint_owned();
-            }
-        });
-    }
-    let bound = server.local_addr().unwrap();
-    println!(
-        "AxionDB PGWire v3 listening on {bound} (data-dir: {}, maintenance: {} ms)",
-        data_dir.display(),
-        maintenance_interval_ms
-    );
-    if let Some(admin_addr) = admin_addr {
-        match server.spawn_admin_http_server(&admin_addr) {
-            Ok(admin) => println!("AxionDB admin HTTP listening on {}", admin.local_addr()),
-            Err(e) => {
-                eprintln!("Failed to bind admin HTTP server at {admin_addr}: {e}");
-                process::exit(1);
-            }
-        }
-    }
-    if let Err(e) = server.serve_forever() {
-        eprintln!("Server error: {e}");
-        process::exit(1);
     }
 }
 
@@ -1264,16 +1168,16 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let (addr, _dir, _maint, admin_addr, admin_token) = parse_serve_args(&args).unwrap();
-        assert_eq!(addr, "127.0.0.1:6543");
-        assert_eq!(admin_addr.as_deref(), Some("127.0.0.1:9090"));
-        assert_eq!(admin_token.as_deref(), Some("secret"));
+        let cfg = serve::parse_serve_args(&args).unwrap();
+        assert_eq!(cfg.addr, "127.0.0.1:6543");
+        assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
+        assert_eq!(cfg.admin_token.as_deref(), Some("secret"));
 
-        let missing = parse_serve_args(&["--admin-addr".to_string()]);
+        let missing = serve::parse_serve_args(&["--admin-addr".to_string()]);
         assert!(missing.unwrap_err().contains("missing value for --admin-addr"));
-        let missing = parse_serve_args(&["--admin-token".to_string()]);
+        let missing = serve::parse_serve_args(&["--admin-token".to_string()]);
         assert!(missing.unwrap_err().contains("missing value for --admin-token"));
-        let unknown = parse_serve_args(&["--bogus".to_string()]);
+        let unknown = serve::parse_serve_args(&["--bogus".to_string()]);
         assert!(unknown.unwrap_err().contains("unknown argument"));
     }
 }
