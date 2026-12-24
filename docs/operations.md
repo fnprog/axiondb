@@ -48,7 +48,9 @@ Connection metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit
 
 ## Admin HTTP/JSON & SQL Introspection
 
-`server.spawn_admin_http_server("127.0.0.1:9090")`:
+`server.spawn_admin_http_server("127.0.0.1:9090")` (plain HTTP by default; configure
+`PgServerConfig::with_admin_tls(cert_pem, key_pem)` or CLI `admin_tls_cert`/`admin_tls_key`
+to wrap accepted admin streams with rustls and serve HTTPS):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -70,7 +72,24 @@ SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTAT
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
-`axion serve --config <json>` exposes the builders above plus `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`, `state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, and `shutdown_grace_ms` as strict JSON keys and mirroring CLI flags (`--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`, `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`). Types/ranges are validated before bind; state paths are unique/non-empty/regular and their existing parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds rely on default process termination. See `README.md` and `docs/deployment.md` for the full schema and production runbook.
+`axion serve --config <json>` exposes the builders above plus `admin_tls_cert`,
+`admin_tls_key`, `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`,
+`state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`,
+`idle_timeout_ms`, and `shutdown_grace_ms` as strict JSON keys and mirroring CLI flags
+(`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`,
+`--metrics-file`, `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
+`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`). Types/ranges are
+validated before bind; state paths are unique/non-empty/regular and their existing
+parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
+handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds
+rely on default process termination. On Unix `SIGHUP` re-reads the same config file and
+atomically reloads PGWire TLS (`tls_cert`/`tls_key`/`require_tls`), admin TLS
+(`admin_tls_cert`/`admin_tls_key`), SCRAM `users`/`user_file`, JWT/OIDC settings, and
+`admin_token` for new connections/admin requests (`PgServer::reload_config`); existing
+connections keep their old snapshot. Invalid reloads or changes to immutable keys
+(`addr`, `data_dir`, `admin_addr`, timeouts, `max_connections`, state/backup paths, data
+key) log an error and keep the previous configuration active. See `README.md` and
+`docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations (First Slice)
 
@@ -81,7 +100,7 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
-- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, no TLS termination (terminate TLS in front of it), and no authz beyond the optional admin bearer token.
+- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and no authz beyond the optional admin bearer token. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
 
 ## Second Enterprise Slice
 

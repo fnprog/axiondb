@@ -56,6 +56,8 @@ fn help_documents_serve_flags_and_config_schema() {
     for flag in [
         "--config",
         "--state-flush-interval-ms",
+        "--admin-tls-cert",
+        "--admin-tls-key",
         "--tls-cert",
         "--tls-key",
         "--require-tls",
@@ -171,6 +173,151 @@ fn ephemeral_encrypted_loopback_serve_smoke() {
     );
     assert!(line.contains("storage: encrypted"), "line: {line}");
     assert!(data_dir.exists(), "data dir not created");
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_user_file_preserves_existing_sessions_and_rejects_invalid_config() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = TempDir::new("sighup");
+    let data_dir = dir.path().join("data");
+    let user_file = dir.path().join("users.txt");
+    fs::write(&user_file, "alice:read_only:oldpw\n").unwrap();
+    fs::set_permissions(&user_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"user_file":{}}}"#,
+            serde_string(data_dir.to_str().unwrap()),
+            serde_string(user_file.to_str().unwrap())
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {line:?}"
+    );
+    let pg_addr = line
+        .split("listening on ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    let mut existing = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("oldpw"),
+        false,
+    )
+    .unwrap();
+    assert!(existing.query("SELECT 1;").unwrap().error.is_none());
+
+    // Atomically replace the user file and signal SIGHUP.
+    let new_users = dir.path().join("users.new");
+    fs::write(&new_users, "alice:read_only:newpw\n").unwrap();
+    fs::set_permissions(&new_users, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&new_users, &user_file).unwrap();
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGHUP");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reloaded = loop {
+        match PgClient::connect_with_password(
+            TcpStream::connect(&pg_addr).unwrap(),
+            "alice",
+            "axiondb",
+            Some("newpw"),
+            false,
+        ) {
+            Ok(client) => break client,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(err) => panic!("SIGHUP reload not applied: {err}"),
+        }
+    };
+    assert!(reloaded.query("SELECT 1;").unwrap().error.is_none());
+
+    let old_password = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("oldpw"),
+        false,
+    );
+    assert!(old_password.is_err(), "old password still accepted after SIGHUP reload");
+    // The connection established before the reload remains usable.
+    assert!(existing.query("SELECT 1;").unwrap().error.is_none());
+    reloaded.close().unwrap();
+    existing.close().unwrap();
+
+    // Invalid config file logs an error and keeps the previous config active.
+    fs::write(&config, b"{ not valid json").unwrap();
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send second SIGHUP");
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "server exited on invalid reload config"
+    );
+    let mut after_invalid = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("newpw"),
+        false,
+    )
+    .unwrap();
+    assert!(after_invalid.query("SELECT 1;").unwrap().error.is_none());
+    after_invalid.close().unwrap();
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert!(exit_status.success(), "status={exit_status:?} stderr={stderr}");
+    assert!(stderr.contains("reloaded configuration"), "{stderr}");
+    assert!(stderr.contains("keeping previous configuration"), "{stderr}");
 }
 
 #[cfg(unix)]

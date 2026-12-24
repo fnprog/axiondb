@@ -7,7 +7,7 @@ RUN cargo build --release --locked -p axion-cli --bin axion
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 \
+    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 openssl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 axion \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin axion \

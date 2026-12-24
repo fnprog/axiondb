@@ -15,12 +15,14 @@ Group=axion
 EnvironmentFile=/etc/axion/axion.env
 Environment=RUST_BACKTRACE=1
 ExecStart=/usr/local/bin/axion serve --config /etc/axion/axion.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=60s
 TimeoutStopSec=30s
 KillSignal=SIGTERM
 # serve handles SIGTERM, drains up to shutdown_grace_ms, then flushes ops state.
+# `systemctl reload axion` sends SIGHUP to atomically reload config/TLS/users for new connections.
 LimitNOFILE=65536
 UMask=0077
 
