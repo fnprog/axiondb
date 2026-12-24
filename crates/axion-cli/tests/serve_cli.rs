@@ -55,6 +55,7 @@ fn help_documents_serve_flags_and_config_schema() {
     );
     for flag in [
         "--config",
+        "--state-flush-interval-ms",
         "--tls-cert",
         "--tls-key",
         "--require-tls",

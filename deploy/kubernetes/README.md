@@ -55,8 +55,9 @@ leader election or cluster/HA mode.
   starting the new one. `axion serve` handles `SIGTERM`/`SIGINT`: it stops
   accepting, drains active connections up to `shutdown_grace_ms` (default 5 s;
   set `terminationGracePeriodSeconds` above it), flushes API-key/audit/quota/
-  metrics state, and exits 0; handlers still active beyond the grace are
-  detached. Take and verify an encrypted backup before changing images, and
+  metrics state, and exits 0; dirty quota/metrics state also flushes every
+  `state_flush_interval_ms` (default 5000 ms) while serving; handlers still
+  active beyond the grace are detached. Take and verify an encrypted backup before changing images, and
   keep the old image digest for rollback.
 - **Backups**: the CLI backup commands need an offline data directory. Do not
   run a `backup create` Pod/PVC mount concurrently with the running Deployment.

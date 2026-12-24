@@ -20,11 +20,14 @@ use axion_pgwire::{
 };
 use axion_schema::TableEngine;
 
+const MAX_STATE_FLUSH_INTERVAL_MS: u64 = 86_400_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeConfig {
     pub addr: String,
     pub data_dir: PathBuf,
     pub maintenance_interval_ms: u64,
+    pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
     pub admin_token: Option<String>,
     pub tls_cert: Option<PathBuf>,
@@ -66,6 +69,7 @@ impl Default for ServeConfig {
             addr: "127.0.0.1:5432".to_string(),
             data_dir: PathBuf::from("./axion_data"),
             maintenance_interval_ms: 1_000,
+            state_flush_interval_ms: 5_000,
             admin_addr: None,
             admin_token: None,
             tls_cert: None,
@@ -476,6 +480,9 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "maintenance_interval_ms" => {
                 cfg.maintenance_interval_ms = json_u64(&value, &key)?;
             }
+            "state_flush_interval_ms" => {
+                cfg.state_flush_interval_ms = json_u64(&value, &key)?;
+            }
             "admin_addr" => cfg.admin_addr = Some(json_string(&value, &key)?),
             "admin_token" => cfg.admin_token = Some(json_string(&value, &key)?),
             "tls_cert" => cfg.tls_cert = Some(PathBuf::from(json_string(&value, &key)?)),
@@ -594,6 +601,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 let val = require_value(args, &mut i, "--maintenance-interval-ms")?;
                 cfg.maintenance_interval_ms = val.parse::<u64>().map_err(|_| {
                     format!("invalid --maintenance-interval-ms value: {val}")
+                })?;
+            }
+            "--state-flush-interval-ms" => {
+                let val = require_value(args, &mut i, "--state-flush-interval-ms")?;
+                cfg.state_flush_interval_ms = val.parse::<u64>().map_err(|_| {
+                    format!("invalid --state-flush-interval-ms value: {val}")
                 })?;
             }
             "--admin-addr" => cfg.admin_addr = Some(require_value(args, &mut i, "--admin-addr")?),
@@ -1240,11 +1253,17 @@ fn validate_and_apply_ops_config(
     if let Some(ms) = cfg.shutdown_grace_ms {
         pg = pg.with_shutdown_grace(Duration::from_millis(ms));
     }
+    pg = pg.with_state_flush_interval(Duration::from_millis(cfg.state_flush_interval_ms));
     Ok(pg)
 }
 
 /// Validates and loads all configuration, failing closed before any bind or data-dir open.
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
+    if cfg.state_flush_interval_ms > MAX_STATE_FLUSH_INTERVAL_MS {
+        return Err(format!(
+            "state_flush_interval_ms must be <= {MAX_STATE_FLUSH_INTERVAL_MS}"
+        ));
+    }
     if cfg.data_dir.as_os_str().is_empty() {
         return Err("data_dir must not be empty".to_string());
     }
@@ -1549,6 +1568,7 @@ mod tests {
             "addr":"127.0.0.1:6543",
             "data_dir":"/tmp/axion",
             "maintenance_interval_ms":250,
+            "state_flush_interval_ms":7500,
             "admin_addr":"127.0.0.1:9090",
             "admin_token":"tok",
             "tls_cert":"/tmp/cert.pem",
@@ -1585,6 +1605,7 @@ mod tests {
         assert_eq!(cfg.addr, "127.0.0.1:6543");
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/axion"));
         assert_eq!(cfg.maintenance_interval_ms, 250);
+        assert_eq!(cfg.state_flush_interval_ms, 7500);
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
         assert_eq!(cfg.admin_token.as_deref(), Some("tok"));
         assert_eq!(cfg.tls_cert, Some(PathBuf::from("/tmp/cert.pem")));
@@ -1635,6 +1656,8 @@ mod tests {
             (r#"{"audit_file":null}"#, "must be a string"),
             (r#"{"quota_file":[]}"#, "must be a string"),
             (r#"{"metrics_file":{}}"#, "must be a string"),
+            (r#"{"state_flush_interval_ms":"5"}"#, "unsigned integer"),
+            (r#"{"state_flush_interval_ms":-1}"#, "unsigned integer"),
             (r#"{"maintenance_interval_ms":1.5}"#, "unsigned integer"),
             (r#"{"maintenance_interval_ms":-1}"#, "unsigned integer"),
             (r#"{"users":"alice:admin:pw"}"#, "array of strings"),
@@ -1660,6 +1683,7 @@ mod tests {
                 "addr":"127.0.0.1:6000",
                 "data_dir":"/tmp/from-config",
                 "maintenance_interval_ms":500,
+                "state_flush_interval_ms":9000,
                 "users":["alice:read_only:old"],
                 "require_auth":true,
                 "require_tls":false
@@ -1672,6 +1696,8 @@ mod tests {
             "127.0.0.1:7000".into(),
             "--maintenance-interval-ms".into(),
             "25".into(),
+            "--state-flush-interval-ms".into(),
+            "1500".into(),
             "--user".into(),
             "bob:admin:newpw".into(),
             "--require-tls".into(),
@@ -1700,6 +1726,7 @@ mod tests {
         assert_eq!(cfg.addr, "127.0.0.1:7000");
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/from-config"));
         assert_eq!(cfg.maintenance_interval_ms, 25);
+        assert_eq!(cfg.state_flush_interval_ms, 1500);
         assert_eq!(cfg.users, vec!["bob:admin:newpw"]);
         assert!(cfg.require_auth);
         assert_eq!(cfg.require_tls, Some(true));
@@ -1716,6 +1743,7 @@ mod tests {
 
         for flag in [
             "--max-connections",
+            "--state-flush-interval-ms",
             "--read-timeout-ms",
             "--write-timeout-ms",
             "--idle-timeout-ms",
@@ -2093,6 +2121,14 @@ mod tests {
         cfg.write_timeout_ms = Some(200);
         cfg.idle_timeout_ms = Some(300);
         cfg.shutdown_grace_ms = Some(0);
+        cfg.state_flush_interval_ms = 0;
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(prepared.pg_config.state_flush_interval, Some(Duration::from_millis(0)));
+        cfg.state_flush_interval_ms = MAX_STATE_FLUSH_INTERVAL_MS + 1;
+        assert!(prepare_serve(&cfg)
+            .unwrap_err()
+            .contains("state_flush_interval_ms must be <="));
+        cfg.state_flush_interval_ms = 5_000;
         let prepared = prepare_serve(&cfg).unwrap();
         assert_eq!(prepared.pg_config.max_connections, Some(16));
         assert_eq!(prepared.pg_config.read_timeout, Some(Duration::from_millis(100)));

@@ -173,6 +173,14 @@ impl AuditLog {
         }
     }
 
+    /// True when a synchronous append failed and the file needs an atomic rewrite.
+    pub fn is_dirty(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dirty
+    }
+
     pub fn entries(&self) -> Vec<AuditRecord> {
         self.state
             .lock()
@@ -291,23 +299,23 @@ impl AuditLog {
 
     /// Flushes the full loaded/recorded audit trail to the configured file, if any.
     pub fn flush_file(&self) -> io::Result<()> {
-        let (path, entries) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(path) = state.file_path.clone() else {
-                return Ok(());
-            };
-            state.dirty = false;
-            (path, state.entries.clone())
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(path) = state.file_path.clone() else {
+            return Ok(());
         };
         let mut bytes = String::new();
-        for record in &entries {
+        for record in &state.entries {
             bytes.push_str(&record_json_line(record));
             bytes.push('\n');
         }
-        persist::write_atomic(&path, bytes.as_bytes())
+        // Keep the audit lock across the atomic rewrite so concurrent appends are
+        // serialized before/after the snapshot instead of being overwritten.
+        persist::write_atomic(&path, bytes.as_bytes())?;
+        state.dirty = false;
+        Ok(())
     }
 }
 

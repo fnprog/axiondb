@@ -58,11 +58,18 @@ pub struct MetricSample {
     pub value: u64,
 }
 
+#[derive(Debug, Default)]
+struct MetricsState {
+    samples: BTreeMap<MetricKey, MetricValue>,
+    revision: u64,
+    dirty: bool,
+}
+
 /// Thread-safe deterministic metrics registry. Samples are always emitted in sorted
 /// `(name, labels)` order so snapshots and JSON are reproducible.
 #[derive(Debug, Default)]
 pub struct Metrics {
-    inner: Mutex<BTreeMap<MetricKey, MetricValue>>,
+    inner: Mutex<MetricsState>,
 }
 
 fn label_map(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -86,34 +93,47 @@ impl Metrics {
 
     pub fn inc(&self, name: &str, labels: &[(&str, &str)], delta: u64) {
         let key = Self::key(name, labels);
-        let mut map = self.lock();
-        let entry = map.entry(key).or_insert(MetricValue {
+        let mut state = self.lock();
+        let existing = state.samples.contains_key(&key);
+        let entry = state.samples.entry(key).or_insert(MetricValue {
             kind: MetricKind::Counter,
             value: 0,
         });
         debug_assert_eq!(entry.kind, MetricKind::Counter);
         entry.value = entry.value.saturating_add(delta);
+        if !existing || delta > 0 {
+            mark_dirty(&mut state);
+        }
     }
 
     pub fn set(&self, name: &str, labels: &[(&str, &str)], value: u64) {
         let key = Self::key(name, labels);
-        let mut map = self.lock();
-        let entry = map.entry(key).or_insert(MetricValue {
+        let mut state = self.lock();
+        let previous = state.samples.get(&key).copied();
+        let entry = state.samples.entry(key).or_insert(MetricValue {
             kind: MetricKind::Gauge,
             value,
         });
         debug_assert_eq!(entry.kind, MetricKind::Gauge);
         entry.kind = MetricKind::Gauge;
         entry.value = value;
+        let changed = match previous {
+            Some(old) => old.kind != MetricKind::Gauge || old.value != value,
+            None => true,
+        };
+        if changed {
+            mark_dirty(&mut state);
+        }
     }
 
     pub fn get(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
         let key = Self::key(name, labels);
-        self.lock().get(&key).map_or(0, |v| v.value)
+        self.lock().samples.get(&key).map_or(0, |v| v.value)
     }
 
     pub fn snapshot(&self) -> Vec<MetricSample> {
         self.lock()
+            .samples
             .iter()
             .map(|(key, value)| MetricSample {
                 name: key.name.clone(),
@@ -124,33 +144,22 @@ impl Metrics {
             .collect()
     }
 
+    /// True when counters/gauges changed since the last successful persistence/load.
+    pub fn is_dirty(&self) -> bool {
+        self.lock().dirty
+    }
+
+    fn clear_dirty_if_unchanged(&self, revision: u64) {
+        let mut state = self.lock();
+        if state.revision == revision {
+            state.dirty = false;
+        }
+    }
+
     /// Serializes all metrics as deterministic JSON:
     /// `{"metrics":[{"name":"...","kind":"counter","labels":{...},"value":N},...]}`.
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"metrics\":[");
-        for (idx, sample) in self.snapshot().into_iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":\"");
-            json_escape_into(&mut out, &sample.name);
-            out.push_str("\",\"kind\":\"");
-            out.push_str(sample.kind.as_str());
-            out.push_str("\",\"labels\":{");
-            for (label_idx, (key, value)) in sample.labels.iter().enumerate() {
-                if label_idx > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                json_escape_into(&mut out, key);
-                out.push_str("\":\"");
-                json_escape_into(&mut out, value);
-                out.push('"');
-            }
-            let _ = write!(out, "}},\"value\":{}}}", sample.value);
-        }
-        out.push_str("]}");
-        out
+        render_json(&self.lock())
     }
 
     /// Prometheus text exposition format (deterministic sorted order).
@@ -179,7 +188,10 @@ impl Metrics {
 
     /// Persists a JSON snapshot atomically through the HAL `Environment`.
     pub fn persist_json<E: Environment>(&self, env: &mut E, path: &str) -> IoResult<()> {
-        let bytes = self.to_json();
+        let (bytes, revision) = {
+            let state = self.lock();
+            (render_json(&state), state.revision)
+        };
         let tmp = format!("{path}.tmp");
         {
             let mut file = env.open_file(&tmp)?;
@@ -188,6 +200,7 @@ impl Metrics {
             file.sync_all()?;
         }
         env.rename_file(&tmp, path)?;
+        self.clear_dirty_if_unchanged(revision);
         Ok(())
     }
 
@@ -208,8 +221,13 @@ impl Metrics {
 
     /// Atomically persists a JSON snapshot to an OS file.
     pub fn persist_json_file(&self, path: &Path) -> io::Result<()> {
-        let bytes = self.to_json();
-        write_atomic_file(path, bytes.as_bytes())
+        let (bytes, revision) = {
+            let state = self.lock();
+            (render_json(&state), state.revision)
+        };
+        write_atomic_file(path, bytes.as_bytes())?;
+        self.clear_dirty_if_unchanged(revision);
+        Ok(())
     }
 
     /// Loads a persisted JSON snapshot from an OS file into this registry.
@@ -345,14 +363,49 @@ impl Metrics {
             }
         }
         expect_lit(bytes, &mut pos, b"]}")?;
+        let mut state = self.lock();
+        state.dirty = false;
+        state.revision = state.revision.wrapping_add(1);
         Ok(loaded)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<MetricKey, MetricValue>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MetricsState> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn mark_dirty(state: &mut MetricsState) {
+    state.revision = state.revision.wrapping_add(1);
+    state.dirty = true;
+}
+
+fn render_json(state: &MetricsState) -> String {
+    let mut out = String::from("{\"metrics\":[");
+    for (idx, (key, value)) in state.samples.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":\"");
+        json_escape_into(&mut out, &key.name);
+        out.push_str("\",\"kind\":\"");
+        out.push_str(value.kind.as_str());
+        out.push_str("\",\"labels\":{");
+        for (label_idx, (label_key, label_value)) in key.labels.iter().enumerate() {
+            if label_idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, label_key);
+            out.push_str("\":\"");
+            json_escape_into(&mut out, label_value);
+            out.push('"');
+        }
+        let _ = write!(out, "}},\"value\":{}}}", value.value);
+    }
+    out.push_str("]}");
+    out
 }
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -360,40 +413,40 @@ static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Writes `bytes` atomically (temp file + fsync + rename + parent fsync best effort).
 pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
-        .to_string_lossy();
+    .file_name()
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+    .to_string_lossy();
     let tmp = parent.join(format!(
-        ".{}.tmp.{}.{}",
-        file_name,
-        std::process::id(),
-        ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ".{}.tmp.{}.{}",
+    file_name,
+    std::process::id(),
+    ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| -> io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&tmp);
     }
     result
 }

@@ -88,6 +88,7 @@ pub(crate) fn print_usage() {
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
+         \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
          \t--admin-token <token>             Optional bearer token required by admin endpoints except /health\n\
          \t--tls-cert <pem> --tls-key <pem>   TLS certificate chain + private key (must be paired)\n\
@@ -120,6 +121,7 @@ pub(crate) fn print_usage() {
          \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
+         \tAPI keys and audit appends are synchronous; quota/metrics can lose up to state_flush_interval_ms on hard crash. QoS/session state stays in memory.\n\
          \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
          \n\
          OPTIONS (verify):\n\

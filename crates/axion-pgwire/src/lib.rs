@@ -312,6 +312,56 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         }
     }
 
+    /// True when a configured durable component (audit/quota/metrics) has unsaved changes.
+    pub fn has_dirty_ops_state(&self) -> bool {
+        (self.config.audit_file.is_some() && self.audit.is_dirty())
+            || (self.config.quota_file.is_some() && self.config.quotas.is_dirty())
+            || (self.config.metrics_file.is_some() && self.metrics.is_dirty())
+    }
+
+    /// Persists only dirty configured components; returns true when a write was attempted.
+    /// API-key mutations are already synchronous and are not rewritten here.
+    pub fn flush_ops_state_if_dirty(&self) -> io::Result<bool> {
+        let mut attempted = false;
+        let mut first_error = None;
+        if self.config.audit_file.is_some() && self.audit.is_dirty() {
+            attempted = true;
+            keep_first(&mut first_error, self.audit.flush_file());
+        }
+        if self.config.quota_file.is_some() && self.config.quotas.is_dirty() {
+            attempted = true;
+            keep_first(&mut first_error, self.config.quotas.persist_configured());
+        }
+        if let Some(path) = &self.config.metrics_file {
+            if self.metrics.is_dirty() {
+                attempted = true;
+                keep_first(&mut first_error, self.metrics.persist_json_file(path));
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(attempted),
+        }
+    }
+
+    fn flush_periodic_ops_state(&self) {
+        if let Err(err) = self.flush_ops_state_if_dirty() {
+            self.metrics
+                .inc("pgwire_ops_state_flush_errors_total", &[], 1);
+            eprintln!("axion-pgwire: periodic operational state flush failed: {err}");
+        }
+    }
+
+    fn flush_shutdown_ops_state(&self) -> io::Result<()> {
+        let result = self.flush_ops_state();
+        if let Err(err) = &result {
+            self.metrics
+                .inc("pgwire_ops_state_flush_errors_total", &[], 1);
+            eprintln!("axion-pgwire: shutdown operational state flush failed: {err}");
+        }
+        result
+    }
+
     fn try_acquire_connection(&self) -> Option<ConnectionGuard> {
         if let Some(max) = self.config.max_connections {
             let mut current = self.active_connections.load(Ordering::SeqCst);
@@ -391,13 +441,24 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     where
         E::File: Send,
     {
-        let polled = shutdown.is_some();
+        let flush_interval = self
+            .config
+            .state_flush_interval
+            .filter(|interval| !interval.is_zero());
+        let polled = shutdown.is_some() || flush_interval.is_some();
         self.listener.set_nonblocking(polled)?;
         let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
+        let mut last_flush = Instant::now();
         loop {
             if let Some(flag) = &shutdown {
                 if flag.load(Ordering::SeqCst) {
                     break;
+                }
+            }
+            if let Some(interval) = flush_interval {
+                if last_flush.elapsed() >= interval {
+                    self.flush_periodic_ops_state();
+                    last_flush = Instant::now();
                 }
             }
             match self.listener.accept() {
@@ -446,7 +507,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             }
         }
 
-        if polled {
+        if shutdown.is_some() {
             let grace = self
                 .config
                 .shutdown_grace
@@ -476,6 +537,6 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             }
         }
 
-        self.flush_ops_state()
+        self.flush_shutdown_ops_state()
     }
 }

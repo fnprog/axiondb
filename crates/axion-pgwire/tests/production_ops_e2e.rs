@@ -387,3 +387,138 @@ fn test_corrupt_persistent_files_fail_server_bind_closed() {
     assert_eq!(std::fs::read(&bad_keys).unwrap(), b"{corrupt");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_periodic_state_flush_persists_dirty_quota_and_metrics_while_serving() {
+    let dir = temp_dir("periodic_flush");
+    let quota_path = dir.join("quotas.json");
+    let metrics_path = dir.join("metrics.json");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "periodic_db").unwrap()));
+    let config = PgServerConfig::default()
+        .with_quota_file(&quota_path)
+        .with_metrics_file(&metrics_path)
+        .with_state_flush_interval(Duration::from_millis(25));
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv = Arc::clone(&server);
+    let flag = Arc::clone(&shutdown);
+    let serve_thread = thread::spawn(move || srv.serve_with_shutdown(flag));
+
+    // Metrics gauges are dirty at bind; quota state is clean and must not be written.
+    wait_for(|| metrics_path.exists());
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        !quota_path.exists(),
+        "clean quota state should not be rewritten periodically"
+    );
+
+    // Quota/metrics mutations are persisted while the server stays up.
+    let mut client = PgClient::connect(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    assert!(client.query("SELECT 1;").unwrap().error.is_none());
+    client.close().unwrap();
+    wait_for(|| {
+        std::fs::read_to_string(&quota_path)
+            .map(|text| text.contains("\"queries\":1"))
+            .unwrap_or(false)
+    });
+    wait_for(|| {
+        std::fs::read_to_string(&metrics_path)
+            .map(|text| text.contains("pgwire_queries_total"))
+            .unwrap_or(false)
+    });
+    assert!(!shutdown.load(Ordering::SeqCst));
+
+    shutdown.store(true, Ordering::SeqCst);
+    serve_thread.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_state_flush_disabled_keeps_explicit_flush_behavior() {
+    let dir = temp_dir("flush_disabled");
+    let quota_path = dir.join("quotas.json");
+    let metrics_path = dir.join("metrics.json");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "disabled_db").unwrap()));
+    let config = PgServerConfig::default()
+        .with_quota_file(&quota_path)
+        .with_metrics_file(&metrics_path)
+        .with_state_flush_interval(Duration::ZERO);
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv = Arc::clone(&server);
+    let flag = Arc::clone(&shutdown);
+    let serve_thread = thread::spawn(move || srv.serve_with_shutdown(flag));
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    assert!(client.query("SELECT 1;").unwrap().error.is_none());
+    client.close().unwrap();
+    wait_for(|| server.quotas().usage("admin").queries == 1);
+    thread::sleep(Duration::from_millis(80));
+    assert!(!quota_path.exists(), "disabled interval must not auto-flush quota");
+    assert!(!metrics_path.exists(), "disabled interval must not auto-flush metrics");
+    assert!(server.has_dirty_ops_state());
+    assert!(server.flush_ops_state_if_dirty().unwrap());
+    assert!(quota_path.exists());
+    assert!(metrics_path.exists());
+    assert!(!server.has_dirty_ops_state());
+    assert!(!server.flush_ops_state_if_dirty().unwrap());
+
+    shutdown.store(true, Ordering::SeqCst);
+    serve_thread.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_periodic_state_flush_error_is_counted_without_stopping_server() {
+    let dir = temp_dir("flush_error");
+    let blocked = dir.join("blocked");
+    let metrics_path = blocked.join("metrics.json");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open(&mut env, "flush_err_db").unwrap()));
+    let config = PgServerConfig::default()
+        .with_metrics_file(&metrics_path)
+        .with_state_flush_interval(Duration::from_millis(20));
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    // Make the metrics path unwritable after bind so periodic flush fails.
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv = Arc::clone(&server);
+    let flag = Arc::clone(&shutdown);
+    let serve_thread = thread::spawn(move || srv.serve_with_shutdown(flag));
+
+    wait_for(|| {
+        server.metrics().get("pgwire_ops_state_flush_errors_total", &[]) >= 1
+    });
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(addr).unwrap(),
+        "admin",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    assert!(client.query("SELECT 1;").unwrap().error.is_none());
+    client.close().unwrap();
+
+    std::fs::remove_file(&blocked).unwrap();
+    shutdown.store(true, Ordering::SeqCst);
+    serve_thread.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

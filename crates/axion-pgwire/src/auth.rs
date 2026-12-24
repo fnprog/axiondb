@@ -510,6 +510,9 @@ pub struct PgServerConfig {
     pub idle_timeout: Option<Duration>,
     /// Maximum time to drain active handlers on graceful shutdown (default 5s).
     pub shutdown_grace: Option<Duration>,
+    /// Optional periodic interval for persisting dirty operational state while serving;
+    /// `None` or zero disables automatic background flushes.
+    pub state_flush_interval: Option<Duration>,
     /// Optional online backup repository/encryption/source configuration.
     pub online_backup: Option<crate::OnlineBackupConfig>,
 }
@@ -677,6 +680,13 @@ impl PgServerConfig {
         self
     }
 
+    /// Persists dirty operational state (quota/metrics snapshots) every `interval`
+    /// while serving. Zero disables periodic flushes.
+    pub fn with_state_flush_interval(mut self, interval: Duration) -> Self {
+        self.state_flush_interval = Some(interval);
+        self
+    }
+
     pub fn with_online_backup(mut self, backup: crate::OnlineBackupConfig) -> Self {
         self.online_backup = Some(backup);
         self
@@ -785,6 +795,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("write_timeout", &self.write_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("shutdown_grace", &self.shutdown_grace)
+            .field("state_flush_interval", &self.state_flush_interval)
             .field("online_backup", &self.online_backup)
             .finish()
     }

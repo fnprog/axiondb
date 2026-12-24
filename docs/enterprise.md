@@ -238,4 +238,5 @@ dependency in `axion-crypto`.
   resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.
 - QoS: direct `serve_stream_with_config` (no `PgServer`) uses a per-config `QosRegistry`
   default; timeout cannot interrupt a running engine statement synchronously; concurrency
-  is per process (not distributed).
+  is per process (not distributed). QoS limits and session cancellation/active-count state
+  remain in memory and are not persisted by operational state files.
