@@ -21,6 +21,36 @@ jobs:
       - name: CLI deterministic simulation (100k ops, seed 42)
         run: cargo run -p axion-cli -- sim --cycles 100000 --seed 42
 
+  qa-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI and loadtest
+        run: cargo build -p axion-cli -p axion-loadtest
+      - name: Benchmark harness self-check
+        run: python3 scripts/bench_compare.py --self-check
+      - name: SQL differential harness self-check
+        run: python3 scripts/sql_diff_sqlite.py --self-check
+      - name: Quick SQL differential smoke (Axion vs SQLite)
+        run: python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 --axion-bin target/debug/axion --json-out sql-diff-ci.json
+      - name: Quick embedded loadtest smoke
+        run: >-
+          ./target/debug/axion-loadtest
+          --clients 2 --ops-per-client 100 --workload mixed --seed 42
+          --report-json loadtest-ci.json
+      - name: Upload QA reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-qa-reports
+          path: |
+            sql-diff-ci.json
+            loadtest-ci.json
+          if-no-files-found: ignore
+
   feature-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60

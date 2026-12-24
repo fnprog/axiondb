@@ -78,8 +78,27 @@ cargo test -p axion-schema --test sql_ecosystem_matrix
 
 GitHub Actions workflows live in `.github/workflows/`:
 
-- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
-- `soak.yml` (nightly schedule + manual `workflow_dispatch`): runs the workspace tests and a lightweight multi-seed soak matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`. It is a bounded long-simulation smoke, not a full hardware/long-duration soak; the `axion-loadtest` embedded/remote harness and `scripts/bench_compare.py --self-check` remain the focused load/benchmark tools.
+- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), a `qa-tools` job (builds `axion-cli` and `axion-loadtest`, runs both Python harness self-checks, a 12-row SQL differential smoke, and a 2-client x 100-op embedded mixed loadtest smoke, uploading JSON reports as artifacts), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
+- `soak.yml` (nightly schedule + manual `workflow_dispatch`): runs the workspace tests, a lightweight multi-seed simulation matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`, plus a `qa-soak` job that runs both harness self-checks, the 64-row SQL differential matrix, a bounded release embedded mixed soak via `scripts/soak.sh` (8 clients x 2000 ops), and a small `scripts/bench_compare.py` run (PostgreSQL is skipped unless `--postgres-url` is passed; there is no separate `--skip-postgres` flag), uploading JSON/Markdown reports as artifacts.
+
+Local equivalents of the QA workflow commands:
+
+```sh
+python3 scripts/bench_compare.py --self-check
+python3 scripts/sql_diff_sqlite.py --self-check
+cargo build -p axion-cli -p axion-loadtest
+python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
+  --axion-bin target/debug/axion --json-out sql-diff-ci.json
+./target/debug/axion-loadtest --clients 2 --ops-per-client 100 \
+  --workload mixed --seed 42 --report-json loadtest-ci.json
+
+# bounded local soak equivalent (release in CI; --profile debug also works)
+scripts/soak.sh --runs 1 --profile release -- \
+  --clients 8 --ops-per-client 2000 --workload mixed \
+  --read-pct 70 --rows-prewarm 1000 --seed 42 --fail-fast
+```
+
+Observed locally with a debug build: both self-checks print `self-check: OK`; the SQL differential run at rows=12 and rows=64, seed=42 reports **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**; the 2x100 mixed loadtest reports **200/200 successful ops, 0 errors, invariants `all_ok=true`**; and a debug `scripts/soak.sh --runs 1 -- --clients 2 --ops-per-client 20` reports 40/40 ops and `all_ok=true`. These CI/soak jobs are bounded smoke/regression checks with no latency-threshold assertions, not a long-duration production soak. The SQL matrix is non-exhaustive (six known dialect skips) and `bench_compare.py` is a small, non-authoritative comparison; see [docs/testing-dst.md](docs/testing-dst.md) and [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md).
 
 ## Protocols, Arrow IPC & Clients
 

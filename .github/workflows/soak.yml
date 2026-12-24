@@ -21,6 +21,50 @@ jobs:
           AXION_SEED: "42"
         run: cargo test --workspace
 
+  qa-soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI and loadtest
+        run: cargo build --release -p axion-cli -p axion-loadtest
+      - name: Benchmark harness self-check
+        run: python3 scripts/bench_compare.py --self-check
+      - name: SQL differential harness self-check
+        run: python3 scripts/sql_diff_sqlite.py --self-check
+      - name: SQL differential matrix (Axion vs SQLite, 64 rows)
+        run: >-
+          python3 scripts/sql_diff_sqlite.py
+          --rows 64 --seed 42 --axion-bin target/release/axion
+          --json-out sql-diff-soak.json
+      - name: Bounded embedded mixed soak (8 clients x 2000 ops)
+        env:
+          SOAK_REPORT_DIR: soak-reports
+        run: >-
+          scripts/soak.sh --runs 1 --profile release --
+          --clients 8 --ops-per-client 2000 --workload mixed
+          --read-pct 70 --rows-prewarm 1000 --seed 42 --fail-fast
+      # PostgreSQL is skipped unless --postgres-url is supplied.
+      - name: Reproducible benchmark smoke (Axion vs SQLite)
+        run: >-
+          python3 scripts/bench_compare.py
+          --axion-bin target/release/axion
+          --rows 200 --repeat 50 --seed 42
+          --json-out bench-soak.json --markdown-out bench-soak.md
+      - name: Upload QA and soak reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-qa-reports
+          path: |
+            sql-diff-soak.json
+            soak-reports/*.json
+            bench-soak.json
+            bench-soak.md
+          if-no-files-found: ignore
+
   soak-sim:
     runs-on: ubuntu-latest
     timeout-minutes: 45

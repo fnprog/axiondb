@@ -102,6 +102,26 @@ Known dialect differences are explicitly skipped and reported: `ILIKE` (SQLite l
 
 Verified locally at rows=12/32/64 across multiple seeds (e.g. `--rows 12 --seed 42`: **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**). `--json-out` writes full per-failure details, first differing query/result, and skipped-case reasons; exit code is non-zero on any mismatch. This matrix is a confidence aid, not a complete SQL conformance suite; non-ASCII/locale collation, recursive CTEs, `RIGHT`/`FULL` joins, `NULLS FIRST/LAST`, and broad type/dialect edge cases are not asserted.
 
+### CI/Soak Automation for Differential SQL and QA Tools
+
+`.github/workflows/ci.yml` runs a `qa-tools` job on push/PR:
+
+```sh
+cargo build -p axion-cli -p axion-loadtest
+python3 scripts/bench_compare.py --self-check
+python3 scripts/sql_diff_sqlite.py --self-check
+python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
+  --axion-bin target/debug/axion --json-out sql-diff-ci.json
+./target/debug/axion-loadtest --clients 2 --ops-per-client 100 \
+  --workload mixed --seed 42 --report-json loadtest-ci.json
+```
+
+It uploads `sql-diff-ci.json` and `loadtest-ci.json` as artifacts. `.github/workflows/soak.yml` adds a `qa-soak` job (nightly/manual) that builds release binaries, repeats the 64-row SQL differential run (`--rows 64 --seed 42 --axion-bin target/release/axion --json-out sql-diff-soak.json`), runs `scripts/soak.sh --runs 1 --profile release -- --clients 8 --ops-per-client 2000 --workload mixed --read-pct 70 --rows-prewarm 1000 --seed 42 --fail-fast` (report in `soak-reports/soak-run-1.json`), and runs a small `scripts/bench_compare.py --axion-bin target/release/axion --rows 200 --repeat 50 --seed 42 --json-out bench-soak.json --markdown-out bench-soak.md` (PostgreSQL is skipped unless `--postgres-url` is supplied; there is no separate `--skip-postgres` flag). All JSON/Markdown reports are uploaded as `soak-qa-reports`.
+
+Locally observed with a debug build: both self-checks print `self-check: OK`; SQL differential at rows=12 and rows=64 with seed=42 gives **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**; embedded mixed loadtest at clients=2/ops=100 gives **200/200 ops, 0 errors, invariants `all_ok=true`**; and a debug `scripts/soak.sh --runs 1 -- --clients 2 --ops-per-client 20 --workload mixed --fail-fast` gives 40/40 ops and `all_ok=true`.
+
+Limitations: these are bounded CI/simulation checks, not a long-duration production soak or hardware benchmark. The loadtest/benchmark workflows assert exit status, invariant checks, and no unexpected SQLSTATE errors only — never wall-clock latency thresholds — because timings are host- and load-dependent. The SQL differential job is a non-exhaustive portable-subset matrix with six documented skipped dialect cases, and the benchmark harness runs SQLite in-process versus AxionDB over TCP without result cross-validation.
+
 ## Formal Verification (Kani)
 
 Kani harnesses are compiled only under `#[cfg(kani)]`, so normal workspace builds and tests do not depend on Kani. Run them with Kani 0.68.0 (CBMC 6.11.0):

@@ -94,7 +94,7 @@ python3 scripts/bench_compare.py \
   --rows 100000 --repeat 500 --seed 42 --batch-size 100 \
   --json-out bench.json --markdown-out bench.md
 ```
-Use `--axion-addr host:port` for an already-running server, `--skip-axion`/`--skip-sqlite` to isolate an engine, and `--postgres-url postgresql://user@host:port/db --pg-bin psql` for an optional PostgreSQL run (or rely on installed `psycopg`/`psycopg2`; `--pg-bin psql` alone uses psql default/PG* env). `python3 scripts/bench_compare.py --self-check` runs the stdlib-only determinism/percentile/protocol helper checks. Report repeated runs and pin the machine/build details when comparing changes; do not commit generated benchmark artifacts unless intentionally recording a release baseline.
+Use `--axion-addr host:port` for an already-running server, `--skip-axion`/`--skip-sqlite` to isolate an engine, and `--postgres-url postgresql://user@host:port/db --pg-bin psql` for an optional PostgreSQL run (or rely on installed `psycopg`/`psycopg2`; `--pg-bin psql` alone uses psql default/PG* env). PostgreSQL is skipped whenever `--postgres-url` (and psql/PG* for the fallback) is not supplied; there is no separate `--skip-postgres` flag. `python3 scripts/bench_compare.py --self-check` runs the stdlib-only determinism/percentile/protocol helper checks. Report repeated runs and pin the machine/build details when comparing changes; do not commit generated benchmark artifacts unless intentionally recording a release baseline.
 
 
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
@@ -194,3 +194,81 @@ SOAK_LOOPS=10 SOAK_REPORT_DIR=/tmp/axion-soak scripts/soak.sh -- --clients 2 --o
   default 5 s drain grace, `SUM(id)`/`SUM(val)` rely on i64 aggregate range (very large
   key/rows combinations can overflow SQL `SUM`), and no Prometheus/CSV output or coordinated
   multi-host load generation.
+
+## 6. CI & Soak QA Workflow
+
+The production QA tools are wired into GitHub Actions with bounded runtimes so PRs and nightly
+soaks catch regressions without turning into long hardware runs. Reports are uploaded as GitHub
+Actions artifacts; generated reports are not committed.
+
+### `.github/workflows/ci.yml` (`qa-tools` job)
+
+```sh
+cargo build -p axion-cli -p axion-loadtest
+python3 scripts/bench_compare.py --self-check
+python3 scripts/sql_diff_sqlite.py --self-check
+python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
+  --axion-bin target/debug/axion --json-out sql-diff-ci.json
+./target/debug/axion-loadtest --clients 2 --ops-per-client 100 \
+  --workload mixed --seed 42 --report-json loadtest-ci.json
+```
+
+Artifacts: `sql-diff-ci.json`, `loadtest-ci.json`. No latency thresholds are asserted.
+
+### `.github/workflows/soak.yml` (`qa-soak` job, nightly + `workflow_dispatch`)
+
+```sh
+cargo build --release -p axion-cli -p axion-loadtest
+python3 scripts/bench_compare.py --self-check
+python3 scripts/sql_diff_sqlite.py --self-check
+python3 scripts/sql_diff_sqlite.py --rows 64 --seed 42 \
+  --axion-bin target/release/axion --json-out sql-diff-soak.json
+scripts/soak.sh --runs 1 --profile release -- \
+  --clients 8 --ops-per-client 2000 --workload mixed \
+  --read-pct 70 --rows-prewarm 1000 --seed 42 --fail-fast
+# PostgreSQL is skipped unless --postgres-url is supplied.
+python3 scripts/bench_compare.py --axion-bin target/release/axion \
+  --rows 200 --repeat 50 --seed 42 \
+  --json-out bench-soak.json --markdown-out bench-soak.md
+```
+
+`scripts/soak.sh` writes `soak-reports/soak-run-1.json` (the script builds the release binary
+again from cache and fails on non-zero loadtest exit, `ok != true`, `invariants_ok != true`, or
+any SQLSTATE error for the non-contention workload). Artifacts: `sql-diff-soak.json`,
+`soak-reports/*.json`, `bench-soak.json`, `bench-soak.md`. The existing `soak-sim` matrix still
+runs multi-seed release `axion sim` (500k cycles), `axion cluster-sim` (5 nodes, 20k ticks), and
+the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
+
+### Local validation observed (debug build, Linux x86_64)
+
+- `python3 scripts/bench_compare.py --self-check` and
+  `python3 scripts/sql_diff_sqlite.py --self-check`: both print `self-check: OK`.
+- `sql_diff_sqlite.py --rows 12 --seed 42` and `--rows 64 --seed 42`: **93 cases passed, 0
+  failed, 6 skipped; 146/146 checks passed** (`PASS`).
+- `axion-loadtest --clients 2 --ops-per-client 100 --workload mixed --seed 42`: **200/200
+  successful ops, 0 failed, 0 transport errors, invariants `all_ok=true` (rows=1033/1033,
+  sum_id=48000500791/48000500791, sum_val=512213/512213), result `OK`**.
+- `scripts/soak.sh --runs 1 --profile debug -- --clients 2 --ops-per-client 20 --workload mixed
+  --fail-fast` (via a temp `CARGO_TARGET_DIR`): **40/40 ops, invariants `all_ok=true`
+  (rows=1005/1005), result `OK`**.
+- `scripts/bench_compare.py --axion-bin <debug axion> --rows 100 --repeat 20 --seed 42`:
+  completed all six workloads on both AxionDB and SQLite and recorded skipped `postgres`; this
+  was a small harness validation run, not a benchmark result.
+
+### Limitations
+
+- The CI and nightly QA jobs are bounded smoke/regression checks (simulation and short embedded
+  loadtest/soak runs), not a long-duration production soak, multi-host load test, or
+  representative hardware benchmark.
+- Loadtest and benchmark timings are wall-clock and host-dependent; workflows assert exit codes,
+  invariant checks, and absence of unexpected SQLSTATE errors, never latency/throughput numbers.
+  On this Linux host, per-statement latency was around 42–49 ms in the debug embedded loadtest
+  due to the existing PGWire multi-write framing/delayed-ACK behavior, so CI should not encode
+  timing expectations.
+- `sql_diff_sqlite.py` covers a non-exhaustive portable SQL subset and explicitly skips six
+  known dialect differences (`ILIKE`, raw boolean output, typed date/timestamp literals,
+  `INTERSECT ALL`/`EXCEPT ALL`, `COLLATE NOCASE`, and scalar subqueries in `SELECT` projection).
+- `bench_compare.py` runs AxionDB as a single node over TCP PGWire versus in-process Python
+  SQLite, does not cross-validate query results between engines, and skips PostgreSQL unless
+  `--postgres-url` is supplied (there is no `--skip-postgres` flag). Generated local reports
+  should not be committed as baselines.
