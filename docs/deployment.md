@@ -436,9 +436,8 @@ It defaults to `127.0.0.1:9090` `/health` and uses bash `/dev/tcp` (no curl/wget
 `AXION_ADMIN_HOST`, `AXION_ADMIN_PORT`, `AXION_HEALTH_PATH`, `AXION_ADMIN_TOKEN` or
 `AXION_ADMIN_TOKEN_FILE`, `AXION_HEALTH_TIMEOUT` as needed. `/health` proves only that
 the admin listener responds; monitor a real TLS SQL query and disk space for readiness.
-Admin `/metrics` is JSON; `axion-metrics` also has a Prometheus text formatter, but the
-current admin server does not expose a `/metrics/prometheus` route — scrape/translate
-JSON or use the metrics library/exporter in a sidecar. Users/JWT/TLS config reload at
+Admin `/metrics` is JSON and `/metrics/prometheus` serves Prometheus text exposition
+(protected by the admin bearer token like `/metrics`). Users/JWT/TLS config reload at
 startup only. API keys, audit, quota, and metrics are in memory unless the corresponding
 `*_file` config key is set; when configured, API-key/audit writes are synchronous per
 mutation, quota state persists on resets/explicit flush, and quota/metrics snapshots
