@@ -56,4 +56,32 @@ mod kani_proofs {
         assert_eq!(last.physical(), physical);
         assert_eq!(last.logical(), logical);
     }
+
+    #[kani::proof]
+    fn proof_tx_time_pack_unpack_roundtrip() {
+        let packed: u64 = kani::any();
+        let time = TxTime(packed);
+        let repacked = TxTime::pack(time.physical(), time.logical());
+        assert!(repacked.0 == packed);
+
+        let physical: u64 = kani::any();
+        kani::assume(physical < (1u64 << 46));
+        let logical: u32 = kani::any();
+        kani::assume(logical <= 0x3_FFFF);
+        let time = TxTime::pack(physical, logical);
+        assert!(time.physical() == physical);
+        assert!(time.logical() == logical);
+    }
+
+    #[kani::proof]
+    fn proof_tx_time_next_after_overflow_guard() {
+        let last: u64 = kani::any();
+        let now: u64 = kani::any();
+        let next = TxTime::next_after(TxTime(last), now);
+        if last == u64::MAX {
+            assert!(next.0 == u64::MAX);
+        } else {
+            assert!(next.0 > last);
+        }
+    }
 }

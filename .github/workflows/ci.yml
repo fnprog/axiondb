@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: CLI deterministic simulation (100k ops, seed 42)
+        run: cargo run -p axion-cli -- sim --cycles 100000 --seed 42
+
+  feature-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Arrow bridge
+        run: cargo test -p axion-arrow --features arrow
+      - name: Parquet connector
+        run: cargo test -p axion-arrow --features parquet
+      - name: DataFusion provider
+        run: cargo test -p axion-arrow --features datafusion
+      - name: HTTP object-store transport
+        run: cargo test -p axion-lakehouse --features http-transport
+      - name: Lakehouse CLI
+        run: cargo test -p axion-cli --features lakehouse-parquet,lakehouse-datafusion --test lakehouse_cli
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Kani
+        run: |
+          cargo install --locked --version 0.68.0 kani-verifier
+          cargo kani setup
+      - name: Run bounded Kani proofs
+        run: |
+          cargo kani -p axion-hal
+          cargo kani -p axion-schema
+          cargo kani -p axion-sync

@@ -1,0 +1,44 @@
+name: Soak
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  workspace-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace tests
+        env:
+          AXION_SEED: "42"
+        run: cargo test --workspace
+
+  soak-sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 42, 1337, 424242]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release -p axion-cli
+      - name: WAL crash-recovery simulation (500k ops)
+        run: ./target/release/axion sim --cycles 500000 --seed ${{ matrix.seed }}
+      - name: Raft cluster simulation (20k ticks)
+        run: ./target/release/axion cluster-sim --nodes 5 --ticks 20000 --seed ${{ matrix.seed }}
+      - name: Seeded WAL crash-recovery DST test
+        env:
+          AXION_SEED: ${{ matrix.seed }}
+        run: cargo test -p axion-wal --test dst_crash_recovery
