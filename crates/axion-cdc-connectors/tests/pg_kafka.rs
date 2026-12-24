@@ -10,10 +10,9 @@ use std::time::Duration;
 use axion_cdc_connectors::kafka_protocol::*;
 use axion_cdc_connectors::{
     decode_copy_data, decode_pgoutput_message, ConnectorError, IngestOptions, KafkaClient,
-    KafkaClientConfig, KafkaProducer, KafkaSink, KafkaSource, KafkaSourceConfig,
-    KafkaStartOffset, Lsn, PgCopyData, PgField, PgOutputMessage, PgReplicationConfig,
-    PgReplicationSource, PgTupleKind, RetryPolicy, SinkDispatcher, SourceCheckpoint,
-    SourceMapping,
+    KafkaClientConfig, KafkaProducer, KafkaSink, KafkaSource, KafkaSourceConfig, KafkaStartOffset,
+    Lsn, PgCopyData, PgField, PgOutputMessage, PgReplicationConfig, PgReplicationSource,
+    PgTupleKind, RetryPolicy, SinkDispatcher, SourceCheckpoint, SourceMapping,
 };
 use axion_hal::{FaultConfig, SimEnv};
 use axion_schema::{ChangeSink, TableEngine, Value};
@@ -300,11 +299,7 @@ fn pg_insert(relid: u32, fields: &[Option<&str>]) -> Vec<u8> {
     out
 }
 
-fn pg_update(
-    relid: u32,
-    old_key: Option<&[Option<&str>]>,
-    new_fields: &[Option<&str>],
-) -> Vec<u8> {
+fn pg_update(relid: u32, old_key: Option<&[Option<&str>]>, new_fields: &[Option<&str>]) -> Vec<u8> {
     let mut out = vec![b'U'];
     out.extend_from_slice(&relid.to_be_bytes());
     if let Some(old) = old_key {
@@ -334,7 +329,12 @@ fn pg_truncate(relids: &[u32]) -> Vec<u8> {
     out
 }
 
-fn pg_send_xlog(stream: &mut TcpStream, wal_start: u64, wal_end: u64, msg: &[u8]) -> std::io::Result<()> {
+fn pg_send_xlog(
+    stream: &mut TcpStream,
+    wal_start: u64,
+    wal_end: u64,
+    msg: &[u8],
+) -> std::io::Result<()> {
     let mut payload = vec![b'w'];
     payload.extend_from_slice(&wal_start.to_be_bytes());
     payload.extend_from_slice(&wal_end.to_be_bytes());
@@ -359,7 +359,12 @@ fn pg_send_txn_one(stream: &mut TcpStream, log: &Arc<Mutex<Vec<String>>>) -> std
     if tag == b'd' && !body.is_empty() && body[0] == b'r' {
         log.lock().unwrap().push("standby_status".to_string());
     }
-    pg_send_xlog(stream, 0x100, 0x108, &pg_relation(16384, "orders", ITEMS_COLS))?;
+    pg_send_xlog(
+        stream,
+        0x100,
+        0x108,
+        &pg_relation(16384, "orders", ITEMS_COLS),
+    )?;
     pg_send_xlog(stream, 0x108, 0x110, &pg_begin(0x1A0, 42))?;
     pg_send_xlog(
         stream,
@@ -389,13 +394,17 @@ fn pg_send_txn_one(stream: &mut TcpStream, log: &Arc<Mutex<Vec<String>>>) -> std
         0x138,
         &pg_delete(16384, &[Some("2"), Some("pear"), Some("7")]),
     )?;
-    pg_send_xlog(stream, 0x138, 0x140, &pg_truncate(&[16384]))?;
     pg_send_xlog(stream, 0x198, 0x1A0, &pg_commit(0x198, 0x1A0))?;
     Ok(())
 }
 
 fn pg_send_txn_two(stream: &mut TcpStream) -> std::io::Result<()> {
-    pg_send_xlog(stream, 0x200, 0x208, &pg_relation(16384, "orders", ITEMS_COLS))?;
+    pg_send_xlog(
+        stream,
+        0x200,
+        0x208,
+        &pg_relation(16384, "orders", ITEMS_COLS),
+    )?;
     pg_send_xlog(stream, 0x208, 0x210, &pg_begin(0x220, 43))?;
     pg_send_xlog(
         stream,
@@ -407,10 +416,7 @@ fn pg_send_txn_two(stream: &mut TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
-fn pg_start_stream(
-    stream: &mut TcpStream,
-    log: &Arc<Mutex<Vec<String>>>,
-) -> std::io::Result<bool> {
+fn pg_start_stream(stream: &mut TcpStream, log: &Arc<Mutex<Vec<String>>>) -> std::io::Result<bool> {
     loop {
         let (tag, body) = pg_read_frame(stream)?;
         match tag {
@@ -546,7 +552,11 @@ impl Drop for KafkaMock {
     }
 }
 
-fn kafka_handle_conn(stream: &mut TcpStream, broker_addr: SocketAddr, state: &Arc<Mutex<KafkaMockState>>) {
+fn kafka_handle_conn(
+    stream: &mut TcpStream,
+    broker_addr: SocketAddr,
+    state: &Arc<Mutex<KafkaMockState>>,
+) {
     let payload = match read_frame(stream) {
         Ok(Some(payload)) => payload,
         _ => return,
@@ -644,9 +654,8 @@ fn kafka_handle_conn(stream: &mut TcpStream, broker_addr: SocketAddr, state: &Ar
                     Ok(parsed) => parsed,
                     Err(_) => return,
                 };
-            st.log.push(format!(
-                "list_offsets {topic}[{partition}] ts={timestamp}"
-            ));
+            st.log
+                .push(format!("list_offsets {topic}[{partition}] ts={timestamp}"));
             let len = st
                 .records
                 .get(&format!("{topic}:{partition}"))
@@ -755,17 +764,14 @@ fn kafka_handle_conn(stream: &mut TcpStream, broker_addr: SocketAddr, state: &Ar
                 let max_ts = batch_records.iter().map(|r| r.timestamp).max().unwrap_or(0);
                 encode_record_batch(&batch_records, base, -1, -1, -1, min_ts, max_ts)
             };
-            encode_fetch_response(
-                &fetch.topic,
-                fetch.partition,
-                0,
-                high_watermark,
-                &batch,
-            )
+            encode_fetch_response(&fetch.topic, fetch.partition, 0, high_watermark, &batch)
         }
         _ => return,
     };
-    let _ = write_frame(stream, &encode_response(request.correlation_id, &response_body));
+    let _ = write_frame(
+        stream,
+        &encode_response(request.correlation_id, &response_body),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -805,12 +811,8 @@ fn pg_replication_decoder_malformed_and_copy_frames() {
         }
     );
     // Update with key tuple and Delete decode
-    let upd = decode_pgoutput_message(&pg_update(
-        5,
-        Some(&[Some("1")]),
-        &[Some("1"), Some("x")],
-    ))
-    .unwrap();
+    let upd = decode_pgoutput_message(&pg_update(5, Some(&[Some("1")]), &[Some("1"), Some("x")]))
+        .unwrap();
     match upd {
         PgOutputMessage::Update {
             relation_id,
@@ -904,16 +906,10 @@ fn pg_replication_flow_auth_keepalive_resume_and_dedupe() {
     create_items(&mut engine);
     let mapping = pg_items_mapping();
     let mut source = PgReplicationSource::new(
-        PgReplicationConfig::new(
-            server.addr.to_string(),
-            "axion",
-            "axion",
-            "slot1",
-            "pub1",
-        )
-        .with_password("secret")
-        .with_retry(RetryPolicy::new(2, 5, 20))
-        .with_timeout(Duration::from_millis(1000)),
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_password("secret")
+            .with_retry(RetryPolicy::new(2, 5, 20))
+            .with_timeout(Duration::from_millis(1000)),
     );
     let options = IngestOptions::default();
 
@@ -960,7 +956,10 @@ fn pg_replication_flow_auth_keepalive_resume_and_dedupe() {
         .poll(&mut engine, &mapping, &checkpoint, &options)
         .unwrap();
     assert_eq!(report.applied, 1);
-    assert_eq!(report.outcomes, vec![axion_cdc_connectors::ApplyOutcome::Inserted]);
+    assert_eq!(
+        report.outcomes,
+        vec![axion_cdc_connectors::ApplyOutcome::Inserted]
+    );
     assert_eq!(report.token, "pg:0/220");
     let rows = row_values(&engine);
     assert_eq!(rows.len(), 2);
@@ -973,20 +972,24 @@ fn pg_replication_flow_auth_keepalive_resume_and_dedupe() {
     assert!(saved.seen.contains("pg:528:0")); // 0x210
 
     let log = server.log();
-    assert!(log.iter().any(|l| l.contains("startup user=axion database=axion replication=database")));
+    assert!(log
+        .iter()
+        .any(|l| l.contains("startup user=axion database=axion replication=database")));
     assert_eq!(
-        log.iter().filter(|l| l.as_str() == "password=secret").count(),
+        log.iter()
+            .filter(|l| l.as_str() == "password=secret")
+            .count(),
         3
     );
     assert_eq!(
-        log.iter().filter(|l| l.as_str() == "standby_status").count(),
+        log.iter()
+            .filter(|l| l.as_str() == "standby_status")
+            .count(),
         2
     );
     assert!(log.iter().any(|l| l.contains("LOGICAL 0/0")));
     assert_eq!(
-        log.iter()
-            .filter(|l| l.contains("LOGICAL 0/1A0"))
-            .count(),
+        log.iter().filter(|l| l.contains("LOGICAL 0/1A0")).count(),
         2
     );
 }
@@ -1014,25 +1017,26 @@ fn pg_replication_malformed_stream_fails_without_retry() {
     create_items(&mut engine);
     let mapping = pg_items_mapping();
     let mut source = PgReplicationSource::new(
-        PgReplicationConfig::new(
-            server.addr.to_string(),
-            "axion",
-            "axion",
-            "slot1",
-            "pub1",
-        )
-        .with_retry(RetryPolicy::new(3, 5, 20))
-        .with_timeout(Duration::from_millis(1000)),
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_retry(RetryPolicy::new(3, 5, 20))
+            .with_timeout(Duration::from_millis(1000)),
     );
     let err = source
-        .poll(&mut engine, &mapping, &checkpoint, &IngestOptions::default())
+        .poll(
+            &mut engine,
+            &mapping,
+            &checkpoint,
+            &IngestOptions::default(),
+        )
         .unwrap_err();
     assert!(matches!(err, ConnectorError::Protocol(_)), "{err:?}");
     assert_eq!(source.last_trace().attempts, 1);
     assert!(!checkpoint.exists());
     let log = server.log();
     assert_eq!(
-        log.iter().filter(|l| l.contains("START_REPLICATION")).count(),
+        log.iter()
+            .filter(|l| l.contains("START_REPLICATION"))
+            .count(),
         1
     );
 }
@@ -1072,18 +1076,17 @@ fn pg_replication_retries_connect_and_resumes_from_checkpoint() {
     create_items(&mut engine);
     let mapping = pg_items_mapping();
     let mut source = PgReplicationSource::new(
-        PgReplicationConfig::new(
-            server.addr.to_string(),
-            "axion",
-            "axion",
-            "slot1",
-            "pub1",
-        )
-        .with_retry(RetryPolicy::new(3, 13, 100))
-        .with_timeout(Duration::from_millis(1000)),
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_retry(RetryPolicy::new(3, 13, 100))
+            .with_timeout(Duration::from_millis(1000)),
     );
     let report = source
-        .poll(&mut engine, &mapping, &checkpoint, &IngestOptions::default())
+        .poll(
+            &mut engine,
+            &mapping,
+            &checkpoint,
+            &IngestOptions::default(),
+        )
         .unwrap();
     assert_eq!(report.applied, 1);
     assert_eq!(report.token, "pg:0/330");
@@ -1094,6 +1097,182 @@ fn pg_replication_retries_connect_and_resumes_from_checkpoint() {
         rows[0],
         vec![Value::Int(5), Value::Text("fig".into()), Value::Int(2)]
     );
+}
+
+#[test]
+fn pg_replication_strict_commit_failure_is_atomic_and_keeps_checkpoint() {
+    let dir = TempDir::new("pg_atomic");
+    let checkpoint = dir.0.join("pg.checkpoint");
+    let server = PgMock::start(|_idx, stream, log| {
+        if pg_handshake(stream, log, false).is_err() {
+            return;
+        }
+        if !matches!(pg_start_stream(stream, log), Ok(true)) {
+            return;
+        }
+        let _ = pg_send_xlog(
+            stream,
+            0x100,
+            0x108,
+            &pg_relation(16384, "orders", ITEMS_COLS),
+        );
+        let _ = pg_send_xlog(stream, 0x108, 0x110, &pg_begin(0x140, 9));
+        let _ = pg_send_xlog(
+            stream,
+            0x110,
+            0x118,
+            &pg_insert(16384, &[Some("1"), Some("apple"), Some("5")]),
+        );
+        // Missing primary key column -> record error in strict mode.
+        let _ = pg_send_xlog(
+            stream,
+            0x118,
+            0x120,
+            &pg_insert(16384, &[None, Some("bad"), Some("1")]),
+        );
+        let _ = pg_send_xlog(stream, 0x120, 0x140, &pg_commit(0x120, 0x140));
+    });
+    let mut env = SimEnv::new(8110, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "pg_atomic").unwrap();
+    create_items(&mut engine);
+    engine
+        .execute_sql("INSERT INTO items VALUES (99, 'seed', 1);")
+        .unwrap();
+    let mapping = pg_items_mapping();
+    let mut source = PgReplicationSource::new(
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_retry(RetryPolicy::new(1, 5, 20))
+            .with_timeout(Duration::from_millis(1000)),
+    );
+    let err = source
+        .poll(
+            &mut engine,
+            &mapping,
+            &checkpoint,
+            &IngestOptions { strict: true },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ConnectorError::MalformedRecord { .. }),
+        "{err:?}"
+    );
+    // First insert of the failed transaction must have been rolled back.
+    let rows = row_values(&engine);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0],
+        vec![Value::Int(99), Value::Text("seed".into()), Value::Int(1)]
+    );
+    assert!(!checkpoint.exists());
+}
+
+#[test]
+fn pg_replication_truncate_clears_mapped_table_and_ignores_other_tables() {
+    let dir = TempDir::new("pg_truncate");
+    let checkpoint = dir.0.join("pg.checkpoint");
+    let server = PgMock::start(|_idx, stream, log| {
+        if pg_handshake(stream, log, false).is_err() {
+            return;
+        }
+        if !matches!(pg_start_stream(stream, log), Ok(true)) {
+            return;
+        }
+        let _ = pg_send_xlog(
+            stream,
+            0x400,
+            0x408,
+            &pg_relation(16384, "orders", ITEMS_COLS),
+        );
+        let _ = pg_send_xlog(stream, 0x408, 0x410, &pg_begin(0x430, 12));
+        let _ = pg_send_xlog(stream, 0x410, 0x418, &pg_truncate(&[16384]));
+        let _ = pg_send_xlog(stream, 0x430, 0x438, &pg_commit(0x430, 0x438));
+    });
+    let mut env = SimEnv::new(8111, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "pg_truncate").unwrap();
+    create_items(&mut engine);
+    engine
+        .execute_sql(
+            "INSERT INTO items VALUES (1, 'a', 1), (2, 'b', 2);
+             CREATE TABLE untouched (id INT PRIMARY KEY, v TEXT);
+             INSERT INTO untouched VALUES (1, 'keep');",
+        )
+        .unwrap();
+    let mapping = pg_items_mapping();
+    let mut source = PgReplicationSource::new(
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_retry(RetryPolicy::new(1, 5, 20))
+            .with_timeout(Duration::from_millis(1000)),
+    );
+    let report = source
+        .poll(
+            &mut engine,
+            &mapping,
+            &checkpoint,
+            &IngestOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.token, "pg:0/438");
+    assert!(row_values(&engine).is_empty());
+    assert_eq!(engine.scan_table("untouched").unwrap().len(), 1);
+    assert_eq!(
+        SourceCheckpoint::load(&checkpoint).unwrap().unwrap().token,
+        "pg:0/438"
+    );
+}
+
+#[test]
+fn pg_replication_rejects_oversized_transaction_and_discards_buffer() {
+    let dir = TempDir::new("pg_oversize");
+    let checkpoint = dir.0.join("pg.checkpoint");
+    let server = PgMock::start(|_idx, stream, log| {
+        if pg_handshake(stream, log, false).is_err() {
+            return;
+        }
+        if !matches!(pg_start_stream(stream, log), Ok(true)) {
+            return;
+        }
+        let _ = pg_send_xlog(
+            stream,
+            0x500,
+            0x508,
+            &pg_relation(16384, "orders", ITEMS_COLS),
+        );
+        let _ = pg_send_xlog(stream, 0x508, 0x510, &pg_begin(0x540, 13));
+        let _ = pg_send_xlog(
+            stream,
+            0x510,
+            0x518,
+            &pg_insert(16384, &[Some("1"), Some("apple"), Some("5")]),
+        );
+        let _ = pg_send_xlog(stream, 0x518, 0x540, &pg_commit(0x518, 0x540));
+    });
+    let mut env = SimEnv::new(8112, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "pg_oversize").unwrap();
+    create_items(&mut engine);
+    let mapping = pg_items_mapping();
+    let mut source = PgReplicationSource::new(
+        PgReplicationConfig::new(server.addr.to_string(), "axion", "axion", "slot1", "pub1")
+            .with_max_transaction_bytes(32)
+            .with_retry(RetryPolicy::new(3, 5, 20))
+            .with_timeout(Duration::from_millis(1000)),
+    );
+    let err = source
+        .poll(
+            &mut engine,
+            &mapping,
+            &checkpoint,
+            &IngestOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ConnectorError::Protocol(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("exceeds configured limit"),
+        "{err}"
+    );
+    assert_eq!(source.last_trace().attempts, 1);
+    assert!(row_values(&engine).is_empty());
+    assert!(!checkpoint.exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,7 +1421,9 @@ fn kafka_source_resume_retry_dedupe_strict_and_tombstone() {
     assert!(!saved.seen.contains("kafka:items:1:1"));
     assert!(!saved.seen.contains("kafka:items:1:3"));
     let log = broker.log();
-    assert!(log.iter().any(|l| l.contains("list_offsets items[1] ts=-2")));
+    assert!(log
+        .iter()
+        .any(|l| l.contains("list_offsets items[1] ts=-2")));
     assert!(log.iter().any(|l| l.contains("fetch items[1] offset=0")));
 
     // New source instance resumes from the persisted offset; the broker drops the first fetch
@@ -1360,7 +1541,10 @@ fn kafka_sink_dispatcher_producer_retry_idempotence_and_errors() {
     assert_eq!(report.cursor_after, 2);
     assert_eq!(sink.last_trace().attempts, 3);
     assert_eq!(sink.last_trace().delays, vec![10, 20]);
-    assert_eq!(axion_cdc_connectors::load_cursor(&checkpoint).unwrap(), Some(2));
+    assert_eq!(
+        axion_cdc_connectors::load_cursor(&checkpoint).unwrap(),
+        Some(2)
+    );
     assert_eq!(sink.producer().next_sequence("changes", 0), Some(2));
 
     let log = broker.log();
@@ -1372,16 +1556,20 @@ fn kafka_sink_dispatcher_producer_retry_idempotence_and_errors() {
     let stored = broker.records("changes", 0);
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[0].value.as_deref(), Some(b"existing".as_slice()));
-    let first_event = parse_json_value(
-        std::str::from_utf8(stored[1].value.as_deref().unwrap()).unwrap(),
-    );
-    let second_event = parse_json_value(
-        std::str::from_utf8(stored[2].value.as_deref().unwrap()).unwrap(),
-    );
+    let first_event =
+        parse_json_value(std::str::from_utf8(stored[1].value.as_deref().unwrap()).unwrap());
+    let second_event =
+        parse_json_value(std::str::from_utf8(stored[2].value.as_deref().unwrap()).unwrap());
     let first_obj = first_event.as_object().unwrap();
     let second_obj = second_event.as_object().unwrap();
-    assert!(matches!(first_obj.get("seq"), Some(axion_cdc_connectors::JsonValue::Int(1))));
-    assert!(matches!(second_obj.get("seq"), Some(axion_cdc_connectors::JsonValue::Int(2))));
+    assert!(matches!(
+        first_obj.get("seq"),
+        Some(axion_cdc_connectors::JsonValue::Int(1))
+    ));
+    assert!(matches!(
+        second_obj.get("seq"),
+        Some(axion_cdc_connectors::JsonValue::Int(2))
+    ));
     assert!(!stored[1].key.as_ref().unwrap().is_empty());
 
     // Next batch advances the idempotent producer sequence to 2.
