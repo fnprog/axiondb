@@ -5,7 +5,7 @@ use std::io::Write;
 
 use axion_hal::IoError;
 
-use crate::codec::{decode_row, encode_row, encode_row_selected};
+use crate::codec::{decode_row, encode_row, encode_row_selected_into};
 use crate::types::{ColumnDef, SchemaError, Value};
 
 pub const CDC_META_MAGIC: u32 = 0x4158_444D; // "AXDM"
@@ -311,16 +311,42 @@ pub fn encode_change_event(event: &ChangeEvent) -> Vec<u8> {
 }
 
 /// Encodes an insert event without materializing a `ChangeEvent` or its column map.
+pub(crate) fn encode_insert_value_names(
+    columns: &[ColumnDef],
+    value_order: &[usize],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + value_order.len() * 8);
+    out.extend_from_slice(&(value_order.len() as u32).to_le_bytes());
+    for &idx in value_order {
+        push_str(&mut out, &columns[idx].name);
+    }
+    out
+}
+
 pub(crate) fn encode_insert_change_event(
     seq: u64,
     table: &str,
     table_id: u32,
     row_key: &[u8],
     row: &[Value],
-    columns: &[ColumnDef],
+    encoded_row: &[u8],
     value_order: &[usize],
+    value_names: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(
+        5 + 8
+            + 4
+            + 4
+            + table.len()
+            + 4
+            + row_key.len()
+            + 4
+            + encoded_row.len()
+            + 12
+            + value_names.len()
+            + 4
+            + row.len() * 12,
+    );
     out.extend_from_slice(b"AXCE");
     out.push(1);
     out.extend_from_slice(&seq.to_le_bytes());
@@ -331,14 +357,11 @@ pub(crate) fn encode_insert_change_event(
     out.push(ChangeOp::Insert.tag());
     out.push(0);
     out.push(1);
-    out.extend_from_slice(&encode_row(row));
+    out.extend_from_slice(encoded_row);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(value_order.len() as u32).to_le_bytes());
-    for &idx in value_order {
-        push_str(&mut out, &columns[idx].name);
-    }
-    out.extend_from_slice(&encode_row_selected(row, value_order));
+    out.extend_from_slice(value_names);
+    encode_row_selected_into(&mut out, row, value_order);
     out
 }
 

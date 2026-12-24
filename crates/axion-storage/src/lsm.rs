@@ -1467,9 +1467,106 @@ impl<E: Environment> LsmStore<E> {
         self.base_get_current(key)
     }
 
+    /// Visits the visible value for `key` (honoring the active transaction overlay
+    /// and snapshot isolation) without cloning it out of the memtable.
+    pub fn get_with<T, ErrT, F>(&self, key: &[u8], f: F) -> Result<Option<T>, ErrT>
+    where
+        ErrT: From<IoError>,
+        F: FnOnce(&[u8]) -> Result<T, ErrT>,
+    {
+        if let Some(txn) = self.txns.get(&self.active_session) {
+            if let Some(value) = txn.overlay.get(key) {
+                return match value {
+                    Some(value) => f(value).map(Some),
+                    None => Ok(None),
+                };
+            }
+            if let Some(snapshot_version) = txn.snapshot_version {
+                return match self
+                    .base_get_at_snapshot(key, snapshot_version)
+                    .map_err(ErrT::from)?
+                {
+                    Some(value) => f(&value).map(Some),
+                    None => Ok(None),
+                };
+            }
+        }
+        if let Some(value) = self.memtable.get(key) {
+            return match value {
+                Some(value) => f(value).map(Some),
+                None => Ok(None),
+            };
+        }
+        for table in self.tables.iter().rev() {
+            if let Some(entry) = table.get_entry(key).map_err(ErrT::from)? {
+                return match entry {
+                    Some(value) => f(&value).map(Some),
+                    None => Ok(None),
+                };
+            }
+        }
+        Ok(None)
+    }
+
     /// Scans committed live key/value pairs ignoring any active transaction overlay.
     pub fn scan_committed(&self, start: &[u8], end: &[u8]) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
         self.base_scan_current_live(start, end)
+    }
+
+    /// Visits visible live key/value pairs in `[start, end)` in key order without
+    /// cloning memtable entries when no SST overlaps the range.
+    pub fn scan_visit<ErrT, F>(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        mut visit: F,
+    ) -> Result<(), ErrT>
+    where
+        ErrT: From<IoError>,
+        F: FnMut(&[u8], &[u8]) -> Result<(), ErrT>,
+    {
+        if start >= end {
+            return Ok(());
+        }
+        if !self.txns.contains_key(&self.active_session) {
+            if !self.tables.iter().any(|table| table.overlaps(start, end)) {
+                for (key, value) in self
+                    .memtable
+                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                {
+                    if let Some(value) = value {
+                        visit(key, value)?;
+                    }
+                }
+                return Ok(());
+            }
+            let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            for table in &self.tables {
+                if !table.overlaps(start, end) {
+                    continue;
+                }
+                for (key, value) in table.scan_range(start, end).map_err(ErrT::from)? {
+                    merged.insert(key, value);
+                }
+            }
+            for (key, value) in self
+                .memtable
+                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            {
+                merged.insert(key.clone(), value.clone());
+            }
+            for (key, value) in &merged {
+                if let Some(value) = value {
+                    visit(key, value)?;
+                }
+            }
+            return Ok(());
+        }
+        let pairs = <Self as StorageEngine>::scan(self, start, end).map_err(ErrT::from)?;
+        for (key, value) in &pairs {
+            visit(key, value)?;
+        }
+        Ok(())
     }
 
     fn memtable_scan_live(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -1715,6 +1812,27 @@ impl<E: Environment> LsmStore<E> {
         Ok(())
     }
 
+    fn stage_txn_batch_owned(&mut self, session: u64, batch: WriteBatch) -> IoResult<()> {
+        if !self.txns.contains_key(&session) {
+            return Err(IoError::InvalidInput("transaction not active".to_string()));
+        }
+        for op in batch.into_ops() {
+            match op {
+                BatchOp::DeleteRange { start, end } => {
+                    let keys = self.txn_visible_range_keys(session, &start, &end)?;
+                    for key in keys {
+                        self.stage_txn_op(session, BatchOp::Delete { key })?;
+                    }
+                }
+                other => self.stage_txn_op(session, other)?,
+            }
+        }
+        if let Some(txn) = self.txns.get_mut(&session) {
+            txn.started = true;
+        }
+        Ok(())
+    }
+
     fn apply_committed_batch(&mut self, batch: &WriteBatch) -> IoResult<()> {
         if batch.is_empty() {
             return Ok(());
@@ -1764,6 +1882,63 @@ impl<E: Environment> LsmStore<E> {
             self.commit_version = next_version;
         }
         Ok(())
+    }
+
+    fn apply_committed_batch_owned(&mut self, batch: WriteBatch) -> IoResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let track_history = !self.txns.is_empty();
+        let old_values = if track_history {
+            Some(self.capture_old_values(&batch)?)
+        } else {
+            None
+        };
+        let next_version = self.next_commit_version()?;
+        self.append_wal_with(batch_payload_len(&batch), |buf| {
+            encode_batch_into(buf, &batch)
+        })?;
+        for op in batch.into_ops() {
+            match op {
+                BatchOp::Put { key, value } => {
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        key,
+                        Some(value),
+                    );
+                }
+                BatchOp::Delete { key } => {
+                    memtable_set(&mut self.memtable, &mut self.memtable_bytes, key, None);
+                }
+                BatchOp::DeleteRange { start, end } => {
+                    let keys = visible_range_keys(&self.tables, &self.memtable, &start, &end)?;
+                    for key in keys {
+                        memtable_set(&mut self.memtable, &mut self.memtable_bytes, key, None);
+                    }
+                }
+            }
+        }
+        if let Some(old_values) = old_values {
+            self.record_commit(old_values, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
+        Ok(())
+    }
+
+    /// Applies an atomic batch, consuming it to move keys and values into the
+    /// memtable without cloning. Preserves WAL, MVCC history, and transaction
+    /// staging semantics of `StorageEngine::apply_batch`.
+    pub fn apply_batch_owned(&mut self, batch: WriteBatch) -> IoResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let session = self.active_session;
+        if self.txns.contains_key(&session) {
+            return self.stage_txn_batch_owned(session, batch);
+        }
+        self.apply_committed_batch_owned(batch)
     }
 
     /// Starts buffering writes in memory until commit or rollback for `session`.

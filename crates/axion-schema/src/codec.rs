@@ -174,11 +174,18 @@ pub fn catalog_changefeed_bounds() -> (Vec<u8>, Vec<u8>) {
 
 pub fn row_key(table_id: u32, encoded_pk: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + encoded_pk.len());
+    row_key_into(&mut out, table_id, encoded_pk);
+    out
+}
+
+/// Writes a row key into `out`, reusing its allocation.
+pub fn row_key_into(out: &mut Vec<u8>, table_id: u32, encoded_pk: &[u8]) {
+    out.clear();
+    out.reserve(6 + encoded_pk.len());
     out.push(b'r');
     out.extend_from_slice(&table_id.to_be_bytes());
     out.push(0x00);
     out.extend_from_slice(encoded_pk);
-    out
 }
 
 pub fn row_scan_bounds(table_id: u32) -> (Vec<u8>, Vec<u8>) {
@@ -274,6 +281,12 @@ fn push_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Encodes a `Value` into a self-delimiting, lexicographically order-preserving byte key.
 pub fn encode_key_value(val: &Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
+    encode_key_value_into(&mut out, val);
+    out
+}
+
+/// Appends the order-preserving key encoding of `val` to `out`.
+pub fn encode_key_value_into(out: &mut Vec<u8>, val: &Value) {
     match val {
         Value::Null => out.push(KEY_NULL),
         Value::Bool(b) => {
@@ -298,11 +311,11 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
         }
         Value::Text(s) => {
             out.push(KEY_TEXT);
-            push_escaped_bytes(&mut out, s.as_bytes());
+            push_escaped_bytes(out, s.as_bytes());
         }
         Value::Blob(bytes) => {
             out.push(KEY_BLOB);
-            push_escaped_bytes(&mut out, bytes);
+            push_escaped_bytes(out, bytes);
         }
         Value::Date(days) => {
             out.push(KEY_DATE);
@@ -315,7 +328,6 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
             out.extend_from_slice(&ordered.to_be_bytes());
         }
     }
-    out
 }
 
 /// Returns the byte length of the first self-delimiting key value at the start of `bytes`.
@@ -422,17 +434,15 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
 }
 
 /// Encodes a row whose values are reordered by `order` (column indices).
-pub(crate) fn encode_row_selected(values: &[Value], order: &[usize]) -> Vec<u8> {
+pub(crate) fn encode_row_selected_into(buf: &mut Vec<u8>, values: &[Value], order: &[usize]) {
     assert!(
         u32::try_from(order.len()).is_ok(),
         "row column count exceeds u32::MAX"
     );
-    let mut buf = Vec::with_capacity(4 + order.len() * 12);
     buf.extend_from_slice(&(order.len() as u32).to_le_bytes());
     for &idx in order {
-        push_encoded_value(&mut buf, &values[idx]);
+        push_encoded_value(buf, &values[idx]);
     }
-    buf
 }
 
 pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SchemaError> {

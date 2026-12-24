@@ -47,6 +47,12 @@ impl WriteBatch {
         Self::default()
     }
 
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.ops.push(BatchOp::Put {
             key: key.into(),
@@ -76,6 +82,10 @@ impl WriteBatch {
 
     pub fn ops(&self) -> &[BatchOp] {
         &self.ops
+    }
+
+    pub(crate) fn into_ops(self) -> Vec<BatchOp> {
+        self.ops
     }
 }
 
