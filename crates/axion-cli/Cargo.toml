@@ -16,6 +16,7 @@ lakehouse-datafusion = ["lakehouse", "axion-arrow/datafusion"]
 
 [dependencies]
 axion-backup = { path = "../axion-backup" }
+axion-crypto = { path = "../axion-crypto" }
 axion-codegen = { path = "../axion-codegen" }
 axion-consensus = { path = "../axion-consensus" }
 axion-hal = { path = "../axion-hal" }

@@ -9,9 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axion_backup::{
-    backup_table_engine, list_backups, prune_backups, restore_backup, verify_backup,
-    BackupOptions, RestoreOptions,
+    backup_table_engine, list_backups, list_backups_with_provider, prune_backups,
+    prune_backups_with_provider, restore_backup, rewrap_repository_with_options, verify_backup,
+    verify_backup_with_provider, BackupOptions, RestoreOptions, RewrapOptions,
 };
+use axion_crypto::{EnvKeyProvider, FileKeyProvider, KeyProvider};
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
 use axion_hal::OsEnv;
@@ -36,12 +38,16 @@ fn print_usage() {
          \taxion compile <schema.axion> [--out <file.rs>]\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental] [--key <hex64>]\n\
          \taxion backup list|verify|prune --repo <dir> [--backup-id <id>] [--keep <n>] [--key <hex64>]\n\
+         \taxion backup rewrap --repo <dir> [--old-key <hex64> | --old-key-file <path> | --old-key-env <var>]\n\
+         \t                    (--new-key <hex64> | --new-key-file <path> | --new-key-env <var>)\n\
          \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \taxion lakehouse export-parquet|import-parquet|query [options]\n\
          \n\
          \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
          \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
+         \t--key-file <path>    Key-ring file (active=<id> plus <id>=<64-hex> lines) for envelope backups\n\
+         \t--key-env <var>      Environment variable holding a key ring (semicolon or newline separated)\n\
          \t--backup-id <id>     Explicit backup id to restore/verify\n\
          \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
          \t--keep <n>           Retention count for backup prune (must be >= 1)\n\
@@ -316,6 +322,14 @@ struct BackupCliArgs {
     prefix: Option<String>,
     incremental: bool,
     key: Option<[u8; 32]>,
+    key_file: Option<String>,
+    key_env: Option<String>,
+    old_key: Option<[u8; 32]>,
+    old_key_file: Option<String>,
+    old_key_env: Option<String>,
+    new_key: Option<[u8; 32]>,
+    new_key_file: Option<String>,
+    new_key_env: Option<String>,
     backup_id: Option<u64>,
     target_lsn: Option<u64>,
     keep: Option<usize>,
@@ -368,6 +382,68 @@ fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
                     .ok_or_else(|| "missing value for --key".to_string())?;
                 parsed.key = Some(parse_backup_key(val)?);
             }
+            "--key-file" => {
+                i += 1;
+                parsed.key_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --key-file".to_string())?
+                        .clone(),
+                );
+            }
+            "--key-env" => {
+                i += 1;
+                parsed.key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --key-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--old-key" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --old-key".to_string())?;
+                parsed.old_key = Some(parse_backup_key(val)?);
+            }
+            "--old-key-file" => {
+                i += 1;
+                parsed.old_key_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --old-key-file".to_string())?
+                        .clone(),
+                );
+            }
+            "--old-key-env" => {
+                i += 1;
+                parsed.old_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --old-key-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--new-key" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --new-key".to_string())?;
+                parsed.new_key = Some(parse_backup_key(val)?);
+            }
+            "--new-key-file" => {
+                i += 1;
+                parsed.new_key_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --new-key-file".to_string())?
+                        .clone(),
+                );
+            }
+            "--new-key-env" => {
+                i += 1;
+                parsed.new_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --new-key-env".to_string())?
+                        .clone(),
+                );
+            }
             "--backup-id" => {
                 i += 1;
                 let val = args
@@ -409,9 +485,50 @@ fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
     Ok(parsed)
 }
 
+#[derive(Default)]
+struct CliKeySpec {
+    raw: Option<[u8; 32]>,
+    file: Option<String>,
+    env: Option<String>,
+}
+
+impl CliKeySpec {
+    fn is_empty(&self) -> bool {
+        self.raw.is_none() && self.file.is_none() && self.env.is_none()
+    }
+
+    fn resolve(&self) -> Result<Option<CliKey>, String> {
+        let count = usize::from(self.raw.is_some())
+            + usize::from(self.file.is_some())
+            + usize::from(self.env.is_some());
+        if count > 1 {
+            return Err("specify only one of --key, --key-file, or --key-env".to_string());
+        }
+        if let Some(key) = self.raw {
+            return Ok(Some(CliKey::Raw(key)));
+        }
+        if let Some(path) = &self.file {
+            let provider = FileKeyProvider::from_path(path.clone()).map_err(|e| e.to_string())?;
+            return Ok(Some(CliKey::Provider(Arc::new(provider))));
+        }
+        if let Some(var) = &self.env {
+            let provider = EnvKeyProvider::from_env(var.clone()).map_err(|e| e.to_string())?;
+            return Ok(Some(CliKey::Provider(Arc::new(provider))));
+        }
+        Ok(None)
+    }
+}
+
+enum CliKey {
+    Raw([u8; 32]),
+    Provider(Arc<dyn KeyProvider>),
+}
+
 fn run_backup_command(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first() else {
-        return Err("missing backup subcommand (create, list, verify, prune)".to_string());
+        return Err(
+            "missing backup subcommand (create, list, verify, prune, rewrap)".to_string(),
+        );
     };
     let parsed = parse_backup_cli_args(&args[1..])?;
     match sub.as_str() {
@@ -427,10 +544,20 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
             let mut engine =
                 TableEngine::open(&mut data_env, &prefix).map_err(|e| e.to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let key_spec = CliKeySpec {
+                raw: parsed.key,
+                file: parsed.key_file.clone(),
+                env: parsed.key_env.clone(),
+            };
+            let (key, key_provider) = match key_spec.resolve()? {
+                Some(CliKey::Raw(key)) => (Some(key), None),
+                Some(CliKey::Provider(provider)) => (None, Some(provider)),
+                None => (None, None),
+            };
             let options = BackupOptions {
                 incremental: parsed.incremental,
-                key: parsed.key,
-                key_provider: None,
+                key,
+                key_provider,
             };
             let result =
                 backup_table_engine(&mut data_env, &mut engine, &mut repo_env, "", &options)
@@ -454,8 +581,21 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 .repo
                 .ok_or_else(|| "backup list requires --repo".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let backups =
-                list_backups(&mut repo_env, "", parsed.key.as_ref()).map_err(|e| e.to_string())?;
+            let key_spec = CliKeySpec {
+                raw: parsed.key,
+                file: parsed.key_file.clone(),
+                env: parsed.key_env.clone(),
+            };
+            let backups = match key_spec.resolve()? {
+                Some(CliKey::Raw(key)) => {
+                    list_backups(&mut repo_env, "", Some(&key)).map_err(|e| e.to_string())?
+                }
+                Some(CliKey::Provider(provider)) => {
+                    list_backups_with_provider(&mut repo_env, "", provider.as_ref())
+                        .map_err(|e| e.to_string())?
+                }
+                None => list_backups(&mut repo_env, "", None).map_err(|e| e.to_string())?,
+            };
             if backups.is_empty() {
                 println!("No backups found.");
             }
@@ -478,13 +618,26 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 .repo
                 .ok_or_else(|| "backup verify requires --repo".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let report = verify_backup(
-                &mut repo_env,
-                "",
-                parsed.backup_id,
-                parsed.key.as_ref(),
-            )
-            .map_err(|e| e.to_string())?;
+            let key_spec = CliKeySpec {
+                raw: parsed.key,
+                file: parsed.key_file.clone(),
+                env: parsed.key_env.clone(),
+            };
+            let report = match key_spec.resolve()? {
+                Some(CliKey::Raw(key)) => {
+                    verify_backup(&mut repo_env, "", parsed.backup_id, Some(&key))
+                        .map_err(|e| e.to_string())?
+                }
+                Some(CliKey::Provider(provider)) => verify_backup_with_provider(
+                    &mut repo_env,
+                    "",
+                    parsed.backup_id,
+                    provider.as_ref(),
+                )
+                .map_err(|e| e.to_string())?,
+                None => verify_backup(&mut repo_env, "", parsed.backup_id, None)
+                    .map_err(|e| e.to_string())?,
+            };
             println!(
                 "Backup {} verified: {} files, {} bytes, encrypted={}",
                 report.backup_id, report.files, report.bytes, report.encrypted
@@ -498,12 +651,74 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 .keep
                 .ok_or_else(|| "backup prune requires --keep <n>".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let report =
-                prune_backups(&mut repo_env, "", keep, parsed.key.as_ref())
-                    .map_err(|e| e.to_string())?;
+            let key_spec = CliKeySpec {
+                raw: parsed.key,
+                file: parsed.key_file.clone(),
+                env: parsed.key_env.clone(),
+            };
+            let report = match key_spec.resolve()? {
+                Some(CliKey::Raw(key)) => {
+                    prune_backups(&mut repo_env, "", keep, Some(&key)).map_err(|e| e.to_string())?
+                }
+                Some(CliKey::Provider(provider)) => prune_backups_with_provider(
+                    &mut repo_env,
+                    "",
+                    keep,
+                    provider.as_ref(),
+                )
+                .map_err(|e| e.to_string())?,
+                None => prune_backups(&mut repo_env, "", keep, None).map_err(|e| e.to_string())?,
+            };
             println!(
                 "Pruned backups {:?}, removed {} blobs and {} temp files",
                 report.removed_backups, report.removed_blobs, report.removed_temp_files
+            );
+        }
+        "rewrap" => {
+            let repo_dir = parsed
+                .repo
+                .ok_or_else(|| "backup rewrap requires --repo".to_string())?;
+            let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            let old_spec = CliKeySpec {
+                raw: parsed.old_key,
+                file: parsed.old_key_file.clone(),
+                env: parsed.old_key_env.clone(),
+            };
+            let new_spec = CliKeySpec {
+                raw: parsed.new_key,
+                file: parsed.new_key_file.clone(),
+                env: parsed.new_key_env.clone(),
+            };
+            if new_spec.is_empty() {
+                return Err(
+                    "backup rewrap requires --new-key, --new-key-file, or --new-key-env"
+                        .to_string(),
+                );
+            }
+            let old = old_spec.resolve()?;
+            let new = new_spec.resolve()?;
+            let mut options = RewrapOptions::default();
+            match old {
+                Some(CliKey::Raw(key)) => options.old_key = Some(key),
+                Some(CliKey::Provider(provider)) => options.old_provider = Some(provider),
+                None => {}
+            }
+            match new {
+                Some(CliKey::Raw(key)) => options.new_key = Some(key),
+                Some(CliKey::Provider(provider)) => options.new_provider = Some(provider),
+                None => unreachable!(),
+            }
+            let report = rewrap_repository_with_options(&mut repo_env, "", &options)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Rewrapped repository: rotated {} blobs and {} manifests, skipped {} blobs and {} manifests ({} plaintext, {} already active), failed {}",
+                report.rotated_blobs,
+                report.rotated_manifests,
+                report.skipped_blobs,
+                report.skipped_manifests,
+                report.plaintext_blobs + report.plaintext_manifests,
+                report.already_active_blobs + report.already_active_manifests,
+                report.failed()
             );
         }
         other => return Err(format!("unknown backup subcommand: {other}")),
@@ -522,11 +737,21 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
     let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
     let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
     let mut data_env = OsEnv::new(data_dir).map_err(|e| e.to_string())?;
+    let key_spec = CliKeySpec {
+        raw: parsed.key,
+        file: parsed.key_file.clone(),
+        env: parsed.key_env.clone(),
+    };
+    let (key, key_provider) = match key_spec.resolve()? {
+        Some(CliKey::Raw(key)) => (Some(key), None),
+        Some(CliKey::Provider(provider)) => (None, Some(provider)),
+        None => (None, None),
+    };
     let options = RestoreOptions {
         backup_id: parsed.backup_id,
         target_lsn: parsed.target_lsn,
-        key: parsed.key,
-        key_provider: None,
+        key,
+        key_provider,
     };
     let report = restore_backup(&mut repo_env, "", &mut data_env, &prefix, &options)
         .map_err(|e| e.to_string())?;

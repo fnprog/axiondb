@@ -359,6 +359,7 @@ dependencies = [
  "axion-backup",
  "axion-codegen",
  "axion-consensus",
+ "axion-crypto",
  "axion-hal",
  "axion-lakehouse",
  "axion-pgwire",

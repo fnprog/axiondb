@@ -23,9 +23,13 @@ use axion_storage::{RowStore, StorageEngine};
 use axion_wal::Wal;
 
 pub mod dr;
+mod rewrap;
 
 pub use dr::{
     DrCheckpoint, DrConfig, DrReplicator, PendingBackup, PromotionReport, ReplicationStep,
+};
+pub use rewrap::{
+    rewrap_repository, rewrap_repository_with_options, RewrapOptions, RewrapReport,
 };
 
 pub const MANIFEST_MAGIC: u32 = 0x4158_424B; // "AXBK"
@@ -831,13 +835,29 @@ fn load_manifest_at<R: Environment>(
         return Err(BackupError::NotFound(path.to_string()));
     }
     let bytes = match key {
-        KeyRef::Raw(key) => decrypt_file(repo_env, path, key).map_err(|err| {
-            BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
-        })?,
+        KeyRef::Raw(key) => {
+            let raw = read_storage_file(repo_env, path)?;
+            if is_envelope(&raw) {
+                decrypt_file(repo_env, path, key).map_err(|err| {
+                    BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
+                })?
+            } else {
+                raw
+            }
+        }
         KeyRef::Provider(provider) => {
-            decrypt_file_envelope(repo_env, path, provider, BACKUP_ENVELOPE_AAD).map_err(|err| {
-                BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
-            })?
+            let raw = read_storage_file(repo_env, path)?;
+            if is_envelope(&raw) {
+                decrypt_file_envelope(repo_env, path, provider, BACKUP_ENVELOPE_AAD).map_err(
+                    |err| {
+                        BackupError::Encryption(format!(
+                            "failed to decrypt manifest {path}: {err}"
+                        ))
+                    },
+                )?
+            } else {
+                raw
+            }
         }
         KeyRef::None => {
             let raw = read_storage_file(repo_env, path)?;

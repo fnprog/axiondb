@@ -2,20 +2,24 @@
 //! `Environment`: backup repository blobs/manifests plus an incremental log stream,
 //! with persisted checkpoint/resume tokens and failover promotion.
 
-use axion_crypto::CryptoKey;
+use std::fmt;
+use std::sync::Arc;
+
+use axion_crypto::{CryptoKey, KeyProvider};
 use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
 
 use super::{
-    blob_path, encode_manifest_bytes, list_backups, load_blob_entry, load_manifest_at,
-    manifest_path, read_storage_file, restore_backup_local, verify_backup, write_file_atomic,
-    BackupError, BackupFileKind, KeyRef, RestoreOptions, RestoreReport, VerificationReport,
+    blob_path, encode_manifest_bytes, load_blob_entry, load_manifest_at, manifest_path,
+    prune_backups_keyed, read_storage_file, restore_backup_local, verify_backup_keyed,
+    write_file_atomic, BackupError, BackupFileKind, KeyRef, RestoreOptions, RestoreReport,
+    VerificationReport,
 };
 
 const DR_STATE_MAGIC: u32 = 0x4158_4452; // "AXDR"
 const DR_STATE_VERSION: u32 = 1;
 const READ_CHUNK: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DrConfig {
     pub primary_repo_prefix: String,
     pub standby_repo_prefix: String,
@@ -23,7 +27,46 @@ pub struct DrConfig {
     pub standby_log_path: String,
     pub state_path: String,
     pub key: Option<CryptoKey>,
+    /// Optional envelope key provider (takes precedence over `key`).
+    pub key_provider: Option<Arc<dyn KeyProvider>>,
 }
+
+impl fmt::Debug for DrConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DrConfig")
+            .field("primary_repo_prefix", &self.primary_repo_prefix)
+            .field("standby_repo_prefix", &self.standby_repo_prefix)
+            .field("primary_log_path", &self.primary_log_path)
+            .field("standby_log_path", &self.standby_log_path)
+            .field("state_path", &self.state_path)
+            .field("key", &self.key.is_some())
+            .field(
+                "key_provider",
+                &self.key_provider.as_ref().map(|p| p.active_key_id().ok()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for DrConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary_repo_prefix == other.primary_repo_prefix
+            && self.standby_repo_prefix == other.standby_repo_prefix
+            && self.primary_log_path == other.primary_log_path
+            && self.standby_log_path == other.standby_log_path
+            && self.state_path == other.state_path
+            && self.key == other.key
+            && match (&self.key_provider, &other.key_provider) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.active_key_id().ok() == b.active_key_id().ok() && a.key_ids() == b.key_ids()
+                }
+                _ => false,
+            }
+    }
+}
+
+impl Eq for DrConfig {}
 
 impl DrConfig {
     pub fn new(
@@ -40,12 +83,35 @@ impl DrConfig {
             standby_log_path: standby_log_path.into(),
             state_path: state_path.into(),
             key: None,
+            key_provider: None,
         }
     }
 
     pub fn with_key(mut self, key: CryptoKey) -> Self {
         self.key = Some(key);
         self
+    }
+
+    pub fn with_key_provider(mut self, provider: Arc<dyn KeyProvider>) -> Self {
+        self.key_provider = Some(provider);
+        self
+    }
+
+    fn key_ref(&self) -> KeyRef<'_> {
+        match &self.key_provider {
+            Some(provider) => KeyRef::Provider(provider.as_ref()),
+            None => KeyRef::from_key(self.key.as_ref()),
+        }
+    }
+
+    fn restore_key_ref<'a>(&'a self, options: &'a RestoreOptions) -> KeyRef<'a> {
+        if let Some(provider) = options.key_provider.as_deref() {
+            KeyRef::Provider(provider)
+        } else if options.key.is_some() {
+            KeyRef::from_key(options.key.as_ref())
+        } else {
+            self.key_ref()
+        }
     }
 
     fn validate(&self) -> Result<(), BackupError> {
@@ -267,10 +333,10 @@ impl DrReplicator {
         let pending = match self.checkpoint.pending_backup.clone() {
             Some(pending) => pending,
             None => {
-                let backups = list_backups(
+                let backups = super::list_backups_keyed(
                     primary_env,
                     &self.config.primary_repo_prefix,
-                    self.config.key.as_ref(),
+                    self.config.key_ref(),
                 )?;
                 let next = backups
                     .into_iter()
@@ -291,7 +357,7 @@ impl DrReplicator {
         let manifest = load_manifest_at(
             primary_env,
             &manifest_path(&self.config.primary_repo_prefix, pending.backup_id),
-            KeyRef::from_key(self.config.key.as_ref()),
+            self.config.key_ref(),
         )?;
         if pending.next_file_index < manifest.files.len() {
             let entry = &manifest.files[pending.next_file_index];
@@ -300,7 +366,7 @@ impl DrReplicator {
                 primary_env,
                 &self.config.primary_repo_prefix,
                 entry,
-                KeyRef::from_key(self.config.key.as_ref()),
+                self.config.key_ref(),
             )?;
             let src = blob_path(&self.config.primary_repo_prefix, &entry.blob);
             let dst = blob_path(&self.config.standby_repo_prefix, &entry.blob);
@@ -411,11 +477,40 @@ impl DrReplicator {
         standby_env: &mut S,
         backup_id: Option<u64>,
     ) -> Result<VerificationReport, BackupError> {
-        verify_backup(
+        verify_backup_keyed(
             standby_env,
             &self.config.standby_repo_prefix,
             backup_id,
-            self.config.key.as_ref(),
+            self.config.key_ref(),
+        )
+    }
+
+    /// Verifies a standby repository through an explicit key provider.
+    pub fn verify_standby_with_provider<S: Environment>(
+        &self,
+        standby_env: &mut S,
+        backup_id: Option<u64>,
+        provider: &dyn KeyProvider,
+    ) -> Result<VerificationReport, BackupError> {
+        verify_backup_keyed(
+            standby_env,
+            &self.config.standby_repo_prefix,
+            backup_id,
+            KeyRef::Provider(provider),
+        )
+    }
+
+    /// Prunes retained backups on the standby repository using the DR key configuration.
+    pub fn prune_standby<S: Environment>(
+        &self,
+        standby_env: &mut S,
+        keep_last: usize,
+    ) -> Result<super::PruneReport, BackupError> {
+        prune_backups_keyed(
+            standby_env,
+            &self.config.standby_repo_prefix,
+            keep_last,
+            self.config.key_ref(),
         )
     }
 
@@ -438,15 +533,20 @@ impl DrReplicator {
                 "no replicated backup is available on standby".to_string(),
             ));
         }
-        let key = options.key.or(self.config.key);
         let mut effective = options.clone();
         effective.backup_id = Some(backup_id);
-        effective.key = key;
-        verify_backup(
+        if effective.key_provider.is_none() && effective.key.is_none() {
+            if self.config.key_provider.is_some() {
+                effective.key_provider = self.config.key_provider.clone();
+            } else {
+                effective.key = self.config.key;
+            }
+        }
+        verify_backup_keyed(
             standby_env,
             &self.config.standby_repo_prefix,
             Some(backup_id),
-            effective.key.as_ref(),
+            self.config.restore_key_ref(&effective),
         )?;
         let restore = restore_backup_local(
             standby_env,
