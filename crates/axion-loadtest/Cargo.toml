@@ -1,0 +1,18 @@
+[package]
+name = "axion-loadtest"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only load, soak, and benchmark harness for AxionDB PGWire"
+
+[lib]
+name = "axion_loadtest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axion-loadtest"
+path = "src/main.rs"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-pgwire = { path = "../axion-pgwire" }
+axion-schema = { path = "../axion-schema" }

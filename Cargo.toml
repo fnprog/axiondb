@@ -28,6 +28,7 @@ members = [
     "crates/axion-codegen",
     "crates/axion-cli",
     "crates/axion-tpch-bench",
+    "crates/axion-loadtest",
     "examples/todo-app",
     "examples/expense-ledger",
     "examples/helpdesk-pgwire",
