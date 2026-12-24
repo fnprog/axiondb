@@ -567,7 +567,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                 None => "null".to_string(),
             };
             let body = format!(
-                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{}}}",
+                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{}}}",
                 state.auth_required,
                 state.tls_enabled,
                 state.require_tls,
@@ -576,7 +576,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                 state.api_keys.len(),
                 state.admin_token.is_some(),
                 state.jwt_enabled,
-                auth_method
+                auth_method,
+                state.audit.is_dirty(),
+                state.quotas.is_dirty(),
+                state.metrics.is_dirty()
             );
             respond(&mut stream, "200 OK", "application/json", &body);
         }

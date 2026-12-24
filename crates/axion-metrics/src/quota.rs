@@ -145,6 +145,8 @@ struct QuotaState {
     tenant_limits: BTreeMap<String, QuotaLimits>,
     role_limits: BTreeMap<String, QuotaLimits>,
     usage: BTreeMap<String, QuotaUsage>,
+    revision: u64,
+    dirty: bool,
 }
 
 impl Default for QuotaState {
@@ -154,8 +156,15 @@ impl Default for QuotaState {
             tenant_limits: BTreeMap::new(),
             role_limits: BTreeMap::new(),
             usage: BTreeMap::new(),
+            revision: 0,
+            dirty: false,
         }
     }
+}
+
+fn mark_dirty(state: &mut QuotaState) {
+    state.revision = state.revision.wrapping_add(1);
+    state.dirty = true;
 }
 
 /// Thread-safe deterministic quota counter registry. All state transitions are atomic and
@@ -194,7 +203,10 @@ impl QuotaRegistry {
 
     /// Persists full quota state (usage + limits) through a HAL `Environment`.
     pub fn persist_json<E: Environment>(&self, env: &mut E, path: &str) -> IoResult<()> {
-        let bytes = self.to_json();
+        let (bytes, revision) = {
+            let state = self.lock();
+            (render_json(&state), state.revision)
+        };
         let tmp = format!("{path}.tmp");
         {
             let mut file = env.open_file(&tmp)?;
@@ -203,6 +215,7 @@ impl QuotaRegistry {
             file.sync_all()?;
         }
         env.rename_file(&tmp, path)?;
+        self.clear_dirty_if_unchanged(revision);
         Ok(())
     }
 
@@ -226,15 +239,36 @@ impl QuotaRegistry {
 
     /// Parses and atomically replaces full quota state from canonical JSON.
     pub fn load_json_str(&self, text: &str) -> IoResult<usize> {
-        let (state, loaded) = parse_quota_state(text).map_err(IoError::InvalidInput)?;
-        *self.lock() = state;
+        let (parsed, loaded) = parse_quota_state(text).map_err(IoError::InvalidInput)?;
+        let mut state = self.lock();
+        let revision = state.revision.wrapping_add(1);
+        *state = parsed;
+        state.dirty = false;
+        state.revision = revision;
         Ok(loaded)
     }
 
     /// Atomically persists full quota state to an OS file.
     pub fn persist_json_file(&self, path: &Path) -> io::Result<()> {
-        let bytes = self.to_json();
-        crate::write_atomic_file(path, bytes.as_bytes())
+        let (bytes, revision) = {
+            let state = self.lock();
+            (render_json(&state), state.revision)
+        };
+        crate::write_atomic_file(path, bytes.as_bytes())?;
+        self.clear_dirty_if_unchanged(revision);
+        Ok(())
+    }
+
+    /// True when limits/usage changed since the last successful persistence/load.
+    pub fn is_dirty(&self) -> bool {
+        self.lock().dirty
+    }
+
+    fn clear_dirty_if_unchanged(&self, revision: u64) {
+        let mut state = self.lock();
+        if state.revision == revision {
+            state.dirty = false;
+        }
     }
 
     /// Loads and replaces full quota state from an OS JSON file.
@@ -258,29 +292,53 @@ impl QuotaRegistry {
 
     pub fn set_subject_limit(&self, subject: &str, limits: QuotaLimits) {
         let mut state = self.lock();
-        if limits.is_unlimited() {
-            state.subject_limits.remove(subject);
-        } else {
-            state.subject_limits.insert(subject.to_string(), limits);
+        let next = (!limits.is_unlimited()).then_some(limits);
+        if state.subject_limits.get(subject).copied() == next {
+            return;
         }
+        match next {
+            Some(limits) => {
+                state.subject_limits.insert(subject.to_string(), limits);
+            }
+            None => {
+                state.subject_limits.remove(subject);
+            }
+        }
+        mark_dirty(&mut state);
     }
 
     pub fn set_tenant_limit(&self, tenant: &str, limits: QuotaLimits) {
         let mut state = self.lock();
-        if limits.is_unlimited() {
-            state.tenant_limits.remove(tenant);
-        } else {
-            state.tenant_limits.insert(tenant.to_string(), limits);
+        let next = (!limits.is_unlimited()).then_some(limits);
+        if state.tenant_limits.get(tenant).copied() == next {
+            return;
         }
+        match next {
+            Some(limits) => {
+                state.tenant_limits.insert(tenant.to_string(), limits);
+            }
+            None => {
+                state.tenant_limits.remove(tenant);
+            }
+        }
+        mark_dirty(&mut state);
     }
 
     pub fn set_role_limit(&self, role: &str, limits: QuotaLimits) {
         let mut state = self.lock();
-        if limits.is_unlimited() {
-            state.role_limits.remove(role);
-        } else {
-            state.role_limits.insert(role.to_string(), limits);
+        let next = (!limits.is_unlimited()).then_some(limits);
+        if state.role_limits.get(role).copied() == next {
+            return;
         }
+        match next {
+            Some(limits) => {
+                state.role_limits.insert(role.to_string(), limits);
+            }
+            None => {
+                state.role_limits.remove(role);
+            }
+        }
+        mark_dirty(&mut state);
     }
 
     fn effective_limits(
@@ -360,6 +418,7 @@ impl QuotaRegistry {
         entry.queries = entry.queries.saturating_add(delta.queries);
         entry.rows = entry.rows.saturating_add(delta.rows);
         entry.bytes = entry.bytes.saturating_add(delta.bytes);
+        mark_dirty(&mut state);
         Ok(())
     }
 
@@ -378,7 +437,14 @@ impl QuotaRegistry {
     /// Resets counters for one subject. Returns true if a counter entry existed.
     /// When a persistence path is configured, the quota snapshot is saved immediately.
     pub fn reset(&self, subject: &str) -> bool {
-        let existed = self.lock().usage.remove(subject).is_some();
+        let existed = {
+            let mut state = self.lock();
+            let existed = state.usage.remove(subject).is_some();
+            if existed {
+                mark_dirty(&mut state);
+            }
+            existed
+        };
         if existed {
             let _ = self.persist_configured();
         }
@@ -386,7 +452,11 @@ impl QuotaRegistry {
     }
 
     pub fn reset_all(&self) {
-        self.lock().usage.clear();
+        {
+            let mut state = self.lock();
+            state.usage.clear();
+            mark_dirty(&mut state);
+        }
         let _ = self.persist_configured();
     }
 
@@ -428,51 +498,54 @@ impl QuotaRegistry {
 
     /// Deterministic JSON summary for admin endpoints.
     pub fn to_json(&self) -> String {
-        let state = self.lock();
-        let mut subjects: BTreeMap<String, (QuotaUsage, Option<QuotaLimits>)> = BTreeMap::new();
-        for (subject, usage) in &state.usage {
-            subjects.insert(subject.clone(), (*usage, state.subject_limits.get(subject).copied()));
-        }
-        for (subject, limits) in &state.subject_limits {
-            subjects.entry(subject.clone()).or_insert((QuotaUsage::default(), Some(*limits)));
-        }
-        let mut out = String::from("{\"subjects\":{");
-        for (idx, (subject, (usage, limits))) in subjects.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            json_escape_into(&mut out, subject);
-            let _ = write!(out, "\":{{\"usage\":{},\"limits\":", usage.to_json());
-            match limits {
-                Some(limits) => out.push_str(&limits.to_json()),
-                None => out.push_str("null"),
-            }
-            out.push('}');
-        }
-        out.push_str("},\"tenants\":{");
-        for (idx, (tenant, limits)) in state.tenant_limits.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            json_escape_into(&mut out, tenant);
-            out.push_str("\":");
-            out.push_str(&limits.to_json());
-        }
-        out.push_str("},\"roles\":{");
-        for (idx, (role, limits)) in state.role_limits.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            json_escape_into(&mut out, role);
-            out.push_str("\":");
-            out.push_str(&limits.to_json());
-        }
-        out.push_str("}}");
-        out
+        render_json(&self.lock())
     }
+}
+
+fn render_json(state: &QuotaState) -> String {
+    let mut subjects: BTreeMap<String, (QuotaUsage, Option<QuotaLimits>)> = BTreeMap::new();
+    for (subject, usage) in &state.usage {
+        subjects.insert(subject.clone(), (*usage, state.subject_limits.get(subject).copied()));
+    }
+    for (subject, limits) in &state.subject_limits {
+        subjects.entry(subject.clone()).or_insert((QuotaUsage::default(), Some(*limits)));
+    }
+    let mut out = String::from("{\"subjects\":{");
+    for (idx, (subject, (usage, limits))) in subjects.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        json_escape_into(&mut out, subject);
+        let _ = write!(out, "\":{{\"usage\":{},\"limits\":", usage.to_json());
+        match limits {
+            Some(limits) => out.push_str(&limits.to_json()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("},\"tenants\":{");
+    for (idx, (tenant, limits)) in state.tenant_limits.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        json_escape_into(&mut out, tenant);
+        out.push_str("\":");
+        out.push_str(&limits.to_json());
+    }
+    out.push_str("},\"roles\":{");
+    for (idx, (role, limits)) in state.role_limits.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        json_escape_into(&mut out, role);
+        out.push_str("\":");
+        out.push_str(&limits.to_json());
+    }
+    out.push_str("}}");
+    out
 }
 
 fn parse_quota_limits(value: &JsonValue) -> Result<QuotaLimits, String> {

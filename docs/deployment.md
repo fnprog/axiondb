@@ -78,6 +78,7 @@ Example config shape:
   "addr": "0.0.0.0:5432",
   "data_dir": "/var/lib/axion",
   "maintenance_interval_ms": 1000,
+  "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
   "admin_token": "REPLACE_WITH_ADMIN_TOKEN",
   "tls_cert": "/etc/axion/tls/fullchain.pem",
@@ -100,6 +101,10 @@ Example config shape:
 - `addr` is the PGWire listener; `data_dir` must be dedicated to this process.
 - `maintenance_interval_ms` drives background WAL checkpoint/maintenance; `0` disables
   it. Keep it enabled in production.
+- `state_flush_interval_ms` controls periodic dirty quota/metrics flush while serving
+  (default `5000`, `0` disables, max `86400000`). API-key and audit mutations are
+  synchronous; a hard crash can lose up to roughly this interval of quota/metrics usage.
+  QoS policy/session runtime state remains in memory.
 - `admin_addr` should be loopback (`127.0.0.1:9090`) on VMs, or a private pod/container
   address that is never published. `admin_token` must be a long random secret; generate
   with `openssl rand -hex 32`. The schema has no `admin_token_env` field, so treat the
@@ -137,9 +142,10 @@ Example config shape:
   state files. `api_keys_file` is loaded if present or created atomically at bind; API-key
   create/revoke writes are synchronous and mode `0600` on Unix. `audit_file` loads/appends
   JSONL durably per record (append + fsync) and is atomically rewritten on flush/shutdown.
-  `quota_file` loads at bind and is persisted on admin/API resets and flush/shutdown.
-  `metrics_file` loads at bind and is persisted on flush/shutdown. Corrupt existing state
-  fails bind closed. Paths must be non-empty, unique across these keys, and must not be a
+  `quota_file` loads at bind and is persisted on admin/API resets, periodic dirty flush
+  (`state_flush_interval_ms`), and flush/shutdown. `metrics_file` loads at bind and is
+  persisted on periodic dirty flush and flush/shutdown; clean state is not rewritten.
+  Corrupt existing state fails bind closed. Paths must be non-empty, unique across these keys, and must not be a
   directory; if a parent path exists it must be a directory (missing parent directories
   are created on persistence). Operational state files are outside the engine backup
   manifest; copy them separately if you need them after a restore.
@@ -568,9 +574,10 @@ Admin `/metrics` is JSON and `/metrics/prometheus` serves Prometheus text exposi
 (protected by the admin bearer token like `/metrics`). Users/JWT/TLS config reload at
 startup only. API keys, audit, quota, and metrics are in memory unless the corresponding
 `*_file` config key is set; when configured, API-key/audit writes are synchronous per
-mutation, quota state persists on resets/explicit flush, and quota/metrics snapshots
-flush on explicit `flush_ops_state()` or graceful shutdown (so a hard crash can lose
-updates since the last flush). QoS/session state remains in memory.
+mutation, quota state persists on resets/explicit flush, and dirty quota/metrics snapshots
+flush every `state_flush_interval_ms` (default 5000 ms) and on explicit
+`flush_ops_state()` or graceful shutdown (so a hard crash can lose up to roughly one
+interval plus the in-flight flush). QoS/session state remains in memory.
 
 ## Graceful Restart and Shutdown
 
@@ -578,7 +585,8 @@ On Unix, `axion serve` installs a std-only `SIGINT`/`SIGTERM` handler (no new
 dependencies) and drives `PgServer::serve_with_shutdown`: it stops accepting new
 connections, drains active handlers for up to `shutdown_grace_ms` (default 5000 ms; `0`
 detaches immediately), flushes configured operational state (`api_keys_file`,
-`audit_file`, `quota_file`, `metrics_file`), and exits `0`. Active handlers still blocked
+`audit_file`, `quota_file`, `metrics_file`; dirty quota/metrics also flush periodically
+every `state_flush_interval_ms` while serving), and exits `0`. Active handlers still blocked
 in a long query beyond the grace are detached and may be aborted when the process exits;
 configure read/write/idle timeouts to bound them. Non-Unix builds have no signal handler
 and rely on normal process termination (the accept loop still flushes state if it exits
@@ -653,8 +661,10 @@ retry/reconnect behavior.
   when the corresponding `api_keys_file`/`audit_file`/`quota_file`/`metrics_file` config
   key is set; without paths they reset on restart. API-key create/revoke and per-record
   audit appends are synchronous fsync writes; quota/metrics snapshots persist on resets,
-  explicit flush, or graceful shutdown, not on every counter/query update, so a hard
-  crash can lose recent quota/metrics changes. QoS/session state is always in memory.
+  explicit flush, periodic dirty flush (`state_flush_interval_ms`, default 5000 ms), or
+  graceful shutdown, not on every counter/query update, so a hard crash can lose up to
+  roughly one interval of recent quota/metrics changes. QoS/session state is always in
+  memory.
   Revoking a key blocks new logins but does not terminate existing authenticated
   sessions. Corrupt existing state fails startup closed.
 - **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
