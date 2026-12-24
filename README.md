@@ -73,6 +73,13 @@ cargo test -p axion-pgwire --test protocol_conformance
 cargo test -p axion-schema --test sql_ecosystem_matrix
 ```
 
+## CI & Soak Automation
+
+GitHub Actions workflows live in `.github/workflows/`:
+
+- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
+- `soak.yml` (nightly schedule + manual `workflow_dispatch`): runs the workspace tests and a lightweight multi-seed soak matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`. It intentionally does not depend on an unmerged loadtest crate; it is a bounded long-simulation smoke, not a full hardware/long-duration soak.
+
 ## Protocols, Arrow IPC & Clients
 
 - `axion-sql-http` serves deterministic JSON at `POST /query` and Arrow IPC stream bytes at

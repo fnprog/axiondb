@@ -104,4 +104,31 @@ mod kani_proofs {
         hasher.update(&[b]);
         assert_eq!(hasher.finalize(), crc32c(&[a, b]));
     }
+
+    const MAX_BOUNDED_BYTES: usize = 3;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_crc32c_bounded_slice_matches_oneshot() {
+        let buf: [u8; MAX_BOUNDED_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_BOUNDED_BYTES);
+        let mut hasher = Crc32c::new();
+        hasher.update(&buf[..len]);
+        assert_eq!(hasher.finalize(), crc32c(&buf[..len]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_crc32c_bounded_chunked_matches_oneshot() {
+        let buf: [u8; MAX_BOUNDED_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_BOUNDED_BYTES);
+        let split: usize = kani::any();
+        kani::assume(split <= len);
+        let mut hasher = Crc32c::new();
+        hasher.update(&buf[..split]);
+        hasher.update(&buf[split..len]);
+        assert_eq!(hasher.finalize(), crc32c(&buf[..len]));
+    }
 }

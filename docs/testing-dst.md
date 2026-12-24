@@ -66,10 +66,45 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 - **Byte-for-byte storage check**: after replicated-KV chaos and heal, caught-up replicas' deterministic `storage_image_bytes()` snapshots are compared byte-for-byte.
 - **Time acceleration**: cluster reports expose simulated ticks, wall-clock microseconds, and measured time-acceleration ratio (`simulated ticks / wall ms`).
 - **Decoder fuzzing**: deterministic PRNG-generated and mutated byte streams are fed to WAL recovery, row/schema codecs, snapshot decode, LSM manifest/SST parsing, `.axcol` parsing, and Raft message decoding to catch panics/OOMs.
-- **Kani proofs**: bounded Kani harnesses verify CRC32C streaming equals one-shot and empty CRC is zero (`cargo kani -p axion-hal`), integer key encoding preserves order and `encoded_value_len` agrees with encoded keys (`cargo kani -p axion-schema`), and HLC `TxTime::next_after` monotonicity/packing (`cargo kani -p axion-sync`).
+- **Kani proofs**: bounded Kani harnesses verify CRC32C streaming/chunking equals one-shot, key/row codec ordering/roundtrip/length invariants, and HLC packing/monotonicity/overflow guards; see [Formal Verification (Kani)](#formal-verification-kani) for exact harnesses, commands, and limits.
 - **Multi-Raft sharding**: `axion-sharding` tests deterministic CRC32C routing and batch partitioning, simulated replica faults across independent shard groups with convergence/byte-identical replica images, and cross-shard 2PC commit, explicit abort, and prepare-timeout abort paths with staged writes remaining invisible until commit.
 - **Cold-backed RowStore**: `dst_mvcc` verifies checkpointed values move to the cold snapshot index (`in_memory_version_keys() == 0`), reads/scans come from disk, active MVCC snapshots survive checkpoints that hydrate the old baseline, and reopen/recovery preserves MVCC state.
 - **At-rest encryption**: `axion-crypto` tests deterministic nonce derivation from `Environment::random_u64`, XChaCha20-Poly1305 file/snapshot roundtrips, tamper/wrong-key/truncation rejection, ciphertext non-disclosure, decoder fuzzing on random envelopes, and transparent `EncryptedEnv` random-access blocks, sparse holes, truncate/grow, RowStore/LsmStore checkpoints, and raw-file plaintext non-disclosure.
+
+## Formal Verification (Kani)
+
+Kani harnesses are compiled only under `#[cfg(kani)]`, so normal workspace builds and tests do not depend on Kani. Run them with Kani 0.68.0 (CBMC 6.11.0):
+
+```sh
+cargo kani -p axion-hal
+cargo kani -p axion-schema
+cargo kani -p axion-sync
+```
+
+### Exact Harnesses & Coverage
+
+- **axion-hal (`crates/axion-hal/src/crc.rs`)**
+  - `proof_crc32c_empty_is_zero`: empty input has CRC32C `0`.
+  - `proof_crc32c_streaming_matches_oneshot_two_bytes`: one-byte + one-byte streaming matches `crc32c`.
+  - `proof_crc32c_bounded_slice_matches_oneshot`: for arbitrary symbolic bytes with length `0..=3`, streaming `Crc32c::update` matches one-shot `crc32c`.
+  - `proof_crc32c_bounded_chunked_matches_oneshot`: for arbitrary symbolic bytes with length `0..=3` and any split point in `0..=len`, two chunked updates match one-shot `crc32c`.
+- **axion-schema (`crates/axion-schema/src/lib.rs`)**
+  - `proof_int_key_encoding_preserves_order` / `proof_bool_key_encoding_preserves_order` / `proof_date_key_encoding_preserves_order` / `proof_timestamp_key_encoding_preserves_order`: key encoding is lexicographically order-preserving for each supported scalar type.
+  - `proof_encoded_value_len_matches_key_encoding`: `encoded_value_len` matches the encoded length for arbitrary `Int` keys.
+  - `proof_scalar_key_lengths_match_encoding`: `Bool` (2 bytes), `Date` (5 bytes), and `Timestamp` (9 bytes) key lengths match `encoded_value_len`.
+  - `proof_blob_key_length_matches_encoding`: for an arbitrary symbolic byte in a Blob key (including `0x00` escaping to `0x00 0xFF`), `encode_key_value` produces the canonical bytes and `encoded_value_len` returns the exact encoded length.
+  - `proof_scalar_row_roundtrip`: `encode_row`/`decode_row` round-trips arbitrary `Int`, `Bool`, `Date`, and `Timestamp` scalar rows.
+- **axion-sync (`crates/axion-sync/src/lib.rs`)**
+  - `proof_tx_time_next_after_is_monotonic`: packed `TxTime::next_after` is strictly monotonic for in-range HLC values and `pack`/`physical`/`logical` agree.
+  - `proof_tx_time_pack_unpack_roundtrip`: arbitrary `u64` unpack/repack is identity, and valid physical/logical fields round-trip through `pack`.
+  - `proof_tx_time_next_after_overflow_guard`: for arbitrary `last`/`physical_now_ms`, `next_after` strictly advances unless `last == u64::MAX`, where it saturates at `u64::MAX` without wrapping.
+
+### Limitations
+
+- Bounds are intentionally small to keep CBMC tractable: CRC32C proofs are bounded to 3 symbolic bytes (the 3-byte chunked proof is the slowest, taking on the order of a minute or two locally); Blob key-length coverage uses a single symbolic byte. Scalar numeric/bool/date/timestamp invariants are unbounded.
+- Schema proofs cover scalar keys/rows only. Arbitrary UTF-8 `Text` and NaN-sensitive `Float` row/key encodings are covered by deterministic unit/fuzz tests instead of Kani to avoid state-space blowups.
+- There is no standalone pure WAL frame or manifest encode/decode helper: frame encoding/decoding is inline in `Wal::append`/`Wal::open_from_impl` behind `Environment` I/O, and manifest encode/decode is inline in `write_manifest_atomic`/`read_manifest`. Extracting helpers would touch kernel I/O paths, and a symbolic CRC32C proof over a 20-byte frame header or 24-byte manifest header is not tractable with table-driven CRC32C in CBMC (the bounded byte CRC proofs already show sharp state growth). WAL/manifest corruption behavior remains covered by the deterministic DST crash-recovery and decoder-fuzzing suites.
+- Kani verifies only these pure/isolated properties; it does not model `SimEnv` crash interleavings, SQL execution, or full protocol behavior, which remain covered by DST and integration tests.
 
 ## Client-Local-First Sync DST (Phase 5)
 
