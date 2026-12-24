@@ -215,6 +215,33 @@ Remaining gaps/levers:
   re-run on representative hardware/storage before treating them as production baselines. Generated
   JSON/Markdown reports contain exact `samples_us` arrays and are not committed.
 
+### Integrated results after optimization round 2 (2026-12-24)
+
+After merging `feat/perfengine2` (owned-batch LSM apply, direct index encoding, pre-encoded CDC/history helpers, INT GROUP BY fast path, slice-by-16 CRC32C, `scan_visit`/`get_with`) and `feat/perfserver2` (single-client direct PGWire execution, buffered frontend reads, reduced per-query permission/RLS/audit/QoS allocations), the same release workloads were re-run (`rows=1000`, `repeat=500`, `seed=42`, `batch_size=100`; host load noted in caveats):
+
+| In-process workload | Axion p50 (us) | SQLite prepared p50 (us) | Result |
+| --- | ---: | ---: | --- |
+| point_select | 7.48 | 7.89 | Axion slightly faster |
+| indexed_range | 29.94 | 31.78 | Axion faster |
+| aggregate_group_by | 127.95 | 169.53 | Axion faster |
+| count_star | 1.01 | 2.87 | Axion faster |
+| individual_insert | 4.29 | 18.67 | Axion faster |
+| bulk_insert (100 rows/stmt) | 208.64 | 150.67 | Axion ~1.38x slower |
+| mixed_read_write | 3.57 | 9.03 | Axion faster |
+| pk_range (50 rows) | 12.31 | 15.68 | Axion faster |
+
+All 24 fair-benchmark results verified row counts/checksums (`Verification: OK`). The bulk-insert gap narrowed from ~2.1–3.3x to ~1.38x; per-row CDC/history/index encoding and literal multi-row parsing remain the main levers.
+
+PGWire vs Python-embedded SQLite (same parameters, asymmetrical transport included):
+- `individual_insert`: 21,077/s (p50 41.9us) vs SQLite 51,937/s (18.0us)
+- `point_select`: 17,366/s (56.9us) vs 143,554/s (6.5us)
+- `indexed_range`: 3,202/s (242us) vs 34,158/s (27.7us)
+- `aggregate_group_by`: 2,931/s (337us) vs 6,275/s (157us)
+- `mixed_read_write`: 43,503/s (22.6us) vs 73,522/s (17.7us)
+- `bulk_insert`: 1,993/s (0.499ms) vs 10,809/s (0.089ms)
+
+The remaining PGWire gap is dominated by TCP/loopback + Python client + protocol framing asymmetry (SQLite is embedded in-process), not SQL execution; under the same in-process harness AxionDB is faster on 7/8 workloads. Next performance levers: bulk insert CDC/history/index batching, projection pushdown to avoid decoding unselected TEXT columns, prepared-statement/plan caching for repeated SQL, Unix-socket/shared-memory local transport or a compiled Rust client, and result-row streaming for large result sets.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,
