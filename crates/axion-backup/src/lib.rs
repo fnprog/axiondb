@@ -975,6 +975,19 @@ pub fn list_backups_with_provider<R: Environment>(
     list_backups_keyed(repo_env, repo_prefix, KeyRef::Provider(provider))
 }
 
+/// Lists manifests using the same key/key-provider selection as a backup operation.
+pub fn list_backups_with_options<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+) -> Result<Vec<BackupManifest>, BackupError> {
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
+    list_backups_keyed(repo_env, repo_prefix, key_ref)
+}
+
 fn list_backups_keyed<R: Environment>(
     repo_env: &mut R,
     repo_prefix: &str,
@@ -1129,9 +1142,12 @@ fn create_backup<S: Environment, R: Environment>(
 /// Creates a consistent online backup of an open `TableEngine`. The engine's WAL is synced
 /// and its physical LSM manifest/SST/WAL files plus catalog schemas are captured while the
 /// engine remains open; no shutdown or exclusive dump is required.
-pub fn backup_table_engine<S: Environment, R: Environment>(
+///
+/// `source_env` may be a distinct read environment (plaintext or `EncryptedEnv`) rooted at
+/// the same data directory as `engine`; only physical file reads use it.
+pub fn backup_table_engine<S: Environment, E: Environment, R: Environment>(
     source_env: &mut S,
-    engine: &mut TableEngine<S>,
+    engine: &mut TableEngine<E>,
     repo_env: &mut R,
     repo_prefix: &str,
     options: &BackupOptions,
@@ -1200,6 +1216,25 @@ pub fn backup_table_engine<S: Environment, R: Environment>(
 // environment-level wrapper added below.
 fn table_engine_prefix<E: Environment>(engine: &TableEngine<E>) -> String {
     engine.store().storage_prefix().to_string()
+}
+
+/// Online backup for a `TableEngine` opened with `open_owned*`: temporarily borrows the
+/// engine's own (possibly encrypted) environment for consistent file reads and always
+/// restores it before returning.
+pub fn backup_table_engine_owned<E: Environment, R: Environment>(
+    engine: &mut TableEngine<E>,
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+) -> Result<BackupResult, BackupError> {
+    let mut source_env = engine.take_owned_env().ok_or_else(|| {
+        BackupError::InvalidArgument(
+            "engine does not own an Environment; provide a read source Environment".to_string(),
+        )
+    })?;
+    let result = backup_table_engine(&mut source_env, engine, repo_env, repo_prefix, options);
+    engine.restore_owned_env(source_env);
+    result
 }
 
 /// Creates a consistent backup of an open `RowStore` including its current snapshot

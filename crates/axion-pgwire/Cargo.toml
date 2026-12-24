@@ -5,6 +5,8 @@ edition = "2021"
 description = "PostgreSQL Wire Protocol v3 frontend for AxionDB"
 
 [dependencies]
+axion-backup = { path = "../axion-backup" }
+axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
 axion-metrics = { path = "../axion-metrics" }
 axion-schema = { path = "../axion-schema" }

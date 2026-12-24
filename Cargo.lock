@@ -454,6 +454,8 @@ dependencies = [
 name = "axion-pgwire"
 version = "0.1.0"
 dependencies = [
+ "axion-backup",
+ "axion-crypto",
  "axion-hal",
  "axion-metrics",
  "axion-schema",

@@ -151,6 +151,18 @@ Example config shape:
   the smaller value. Set timeouts to bound slow clients and graceful-shutdown drain time.
 - `shutdown_grace_ms`: maximum drain time for active handlers on graceful shutdown
   (default `5000`; `0` detaches immediately).
+- `online_backup_repo` / `online_backup_prefix` / `online_backup_incremental` /
+  `online_backup_key_file` / `online_backup_key_env`: optional online backup configuration.
+  `online_backup_repo` enables the admin `POST /backups` and `GET /backups` endpoints and
+  points the server at the same repository layout used by the offline CLI. `online_backup_prefix`
+  defaults to `axion`. `online_backup_incremental`
+  defaults to `false` (the first incremental request still creates a full backup).
+  `online_backup_key_file` or `online_backup_key_env` (mutually exclusive) supplies the
+  encrypted backup key ring; the server reuses `data_key_file` / `data_key_env` for an
+  encrypted data-directory source environment. Validate the repository path and key ring at
+  startup; if using `online_backup_key_env`, ensure the variable is present in the server
+  service environment (for example add `EnvironmentFile=/etc/axion/backup.env` to
+  `axion.service` or use `online_backup_key_file` with `0640 root:axion`).
 - `allow_insecure`: CLI-only (`--allow-insecure`); never include in JSON.
 
 Generate secrets and permissions on a VM/systemd host (create the user first):
@@ -286,23 +298,50 @@ references. Incremental backups reuse unchanged content-addressed blobs and rema
 self-contained manifests. Encrypted backups encrypt blobs and manifests with
 XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
 
+**Online backups (no downtime):** `axion serve` can create backups while running when
+`online_backup_repo` is configured. The admin endpoint acquires the same `TableEngine` mutex
+as PGWire SQL execution, flushes/syncs the WAL, and uses `backup_table_engine` (including the
+engine's `EncryptedEnv` when the data directory is encrypted). SQL queries and writes wait for
+the copy to finish; if any session transaction is active the request is rejected with `409`
+instead of taking an inconsistent snapshot. `axion serve` still holds `.axion.lock`, and the
+in-process online backup does not reacquire it, so it works while the server runs. Register the
+required keys before enabling in production; examples:
+
+```sh
+# server config snippet (online_backup_key_file mode, or use online_backup_key_env)
+# "online_backup_repo": "/var/backups/axion",
+# "online_backup_prefix": "axion",
+# "online_backup_incremental": true,
+# "online_backup_key_file": "/etc/axion/backup.key"
+curl -fsS -X POST http://127.0.0.1:9090/backups \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"incremental":true}'
+# -> 201 {"backup_id":1,"kind":"full","checkpoint_lsn":...,"backup_lsn":...,"files":...,"blobs_written":...,"blobs_reused":...}
+curl -fsS http://127.0.0.1:9090/backups \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+```
+
+Online backups write the same repository (`manifests/` + `blobs/`) as the offline CLI, so
+`axion backup verify|list|prune`/`restore` operate on them offline (after stopping the server
+or while targeting a separate restore directory). Restore still requires a new/empty target;
+`axion restore` refuses non-empty targets unless `--force` is passed, and `--force` only
+overwrites/cleans files owned by the target `--prefix` (unrelated files are left untouched).
+
 **Important — offline CLI and locking:** `axion backup create/restore/verify` open the
 data directory with a fresh `TableEngine` (wrapped in `EncryptedEnv` when
 `--data-key-file`/`--data-key-env` is supplied; same single 64-hex key semantics as
 `axion serve`). `axion serve` and offline CLI commands hold a non-blocking exclusive
-`flock` on `<data_dir>/.axion.lock`, so a server + backup/restore/verify or two offline
-commands on the same data directory fail fast instead of interleaving. The library API
-supports online snapshots only when called while holding the same lock as the PGWire
-committer; `axion serve` does not expose an online backup endpoint. Therefore the CLI
-backup must run with the server stopped (or against a quiesced copy), and
-`deploy/systemd/axion-backup.sh` briefly stops `axion.service` (bounded graceful
-shutdown/drain) and restarts it afterward, causing brief downtime. Restores must target
-a new/empty directory; `axion restore` refuses non-empty targets unless `--force` is
-passed, and `--force` only overwrites/cleans files owned by the target `--prefix`
-(unrelated files are left untouched). The lock is advisory and a no-op on non-Unix
-platforms. Engine backups cover the storage engine files, not the separate operational
-state files (`api_keys_file`, `audit_file`, `quota_file`, `metrics_file`); copy those
-separately if you need them after restore.
+`flock` on `<data_dir>/.axion.lock`, so a server + offline backup/restore/verify or two offline
+commands on the same data directory fail fast instead of interleaving. Online backups go
+through the server's admin endpoint above (or the library while holding the same engine lock),
+so they do not conflict with the lock. Offline CLI backups still require the server stopped
+(or a quiesced copy); `deploy/systemd/axion-backup.sh` remains a supported scheduler that
+briefly stops `axion.service` (bounded graceful shutdown/drain), runs encrypted incremental
+backup/verify/prune, and restarts it, causing brief downtime. The lock is advisory and a no-op
+on non-Unix platforms. Engine backups cover the storage engine files, not the separate
+operational state files (`api_keys_file`, `audit_file`, `quota_file`, `metrics_file`); copy
+those separately if you need them after restore.
 
 Key ring for encrypted backups (`--key-env` reads `active=<id>;<id>=<64-hex>`; keep
 retired IDs while referenced):
@@ -383,8 +422,12 @@ re-encryption tool.
 `--data-key-env AXION_DATA_KEY` for the encrypted data directory), verifies the repository,
 and prunes to `AXION_BACKUP_KEEP` (default 7). It stops `axion.service` during the run and
 restarts it if it was active; the CLI also holds the data-directory lock so a concurrent
-offline operation fails fast. Logs go to journald (`journalctl -u axion-backup.service`).
-Alert on failed units; periodically run a restore drill into a fresh scratch directory.
+offline operation fails fast. This offline systemd script remains a valid option; alternatively
+configure `online_backup_*` in `axion.json` and schedule an authenticated `POST /backups` from
+a local timer/script (run verify/prune offline during a maintenance window or via the existing
+script), accepting that online backup blocks SQL while copying. Logs go to journald
+(`journalctl -u axion-backup.service`). Alert on failed units; periodically run a restore
+drill into a fresh scratch directory.
 
 ## Verify and Repair
 
@@ -447,6 +490,8 @@ everything except `/health` requires `Authorization: Bearer <token>`:
 | `GET` | `/quotas` | Quota usage/limits |
 | `GET` | `/qos` | QoS policies/active sessions |
 | `POST` | `/keys/{id}/revoke` | Revoke API key |
+| `GET` | `/backups` | List online backup repository manifests (configured key/provider) |
+| `POST` | `/backups` | Create an online backup (optional `{"incremental":true\|false}`); 409 if a transaction is active |
 | `POST` | `/quotas/reset`, `/quotas/{subject}/reset` | Reset quota counters |
 | `POST` | `/qos/cancel/{id}`, `/qos/clear/{id}`, `/qos/cancel-all` | Cancel/clear sessions |
 
@@ -484,9 +529,11 @@ and rely on normal process termination (the accept loop still flushes state if i
 normally). Shutdown does not force a final storage checkpoint; durability relies on
 committed WAL group-commit syncs and WAL recovery/torn-tail truncation on next open, and
 uncommitted transactions are discarded. Restart still causes a short outage and clients
-must reconnect: there is no zero-downtime restart, rolling deployment, config/TLS/user
-hot reload, or online backup endpoint. Take backups/upgrades during a planned window, and
-test client retry/reconnect behavior.
+must reconnect: there is no zero-downtime restart, rolling deployment, or config/TLS/user
+hot reload. Online backups are available through the configured admin endpoint without
+restarting or stopping the server (they block SQL while the copy runs and reject active
+transactions); upgrades still require a planned restart window, and test client
+retry/reconnect behavior.
 
 ## Incident Recovery
 
@@ -556,8 +603,10 @@ test client retry/reconnect behavior.
 - **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
   bounded by `shutdown_grace_ms`; handlers still blocked beyond the grace are detached.
   Config, TLS certificates, and user/SCRAM/JWT settings reload only on restart. The
-  backup CLI requires the server stopped (scheduled systemd backups briefly stop/restart
-  `axion.service`, causing downtime) and there is no online backup endpoint.
+  offline backup CLI requires the server stopped (the scheduled systemd script briefly
+  stops/restarts `axion.service`, causing downtime); online backups are available via
+  `POST /backups` when configured, block SQL for the copy, reject active transactions, and
+  have no background job queue/progress endpoint.
 - **Admin HTTP is plaintext**: no TLS listener, one request per connection, no body
   parsing/authz beyond bearer token; `/health` is open. Put it behind loopback/private
   network and a TLS proxy if remote. `/metrics` is JSON only; no Prometheus endpoint.
@@ -575,8 +624,9 @@ test client retry/reconnect behavior.
   targets unless `--force` (which still only cleans target-prefix files); the data-dir
   lock is advisory `flock` (no-op on non-Unix, cannot stop non-cooperating processes); PITR
   can only roll back within surviving WAL segments covered by retained backups; manifest
-  schemas are backup-time; no block-level delta/remote object-store transfer; no built-in
-  online backup endpoint in `serve`. Pruning keeps the last N manifests only.
+  schemas are backup-time; no block-level delta/remote object-store transfer; online backups
+  block SQL on the engine mutex, reject active transactions, and have no background queue or
+  progress endpoint. Pruning keeps the last N manifests only.
 - **Storage/engine limits**: no automatic background LSM compaction guarantees/limits
   documented for production scale; no proven NFS/network filesystem support; no hard
   process memory cap in `serve` and `max_connections` is optional (unlimited when

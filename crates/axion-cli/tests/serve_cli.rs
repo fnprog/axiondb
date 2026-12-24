@@ -1,8 +1,13 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use axion_hal::OsEnv;
+use axion_pgwire::PgClient;
+use axion_schema::{QueryResult, TableEngine, Value};
 
 fn axion() -> Command {
     Command::new(env!("CARGO_BIN_EXE_axion"))
@@ -70,6 +75,11 @@ fn help_documents_serve_flags_and_config_schema() {
         "--write-timeout-ms",
         "--idle-timeout-ms",
         "--shutdown-grace-ms",
+        "--online-backup-repo",
+        "--online-backup-prefix",
+        "--online-backup-incremental",
+        "--online-backup-key-file",
+        "--online-backup-key-env",
         "--allow-insecure",
     ] {
         assert!(text.contains(flag), "help missing {flag}:\n{text}");
@@ -342,6 +352,192 @@ fn serve_lock_blocks_offline_cli_and_releases_on_shutdown() {
         "verify failed after lock release: {}",
         String::from_utf8_lossy(&verify.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn online_backup_endpoint_works_while_serve_holds_data_lock() {
+    let dir = TempDir::new("online");
+    let data_dir = dir.path().join("data");
+    let repo_dir = dir.path().join("repo");
+    let restore_dir = dir.path().join("restore");
+    let config_text = format!(
+        concat!(
+            r#"{{"addr":"127.0.0.1:0","admin_addr":"127.0.0.1:0","admin_token":"tok","#,
+            r#""data_dir":{},"maintenance_interval_ms":0,"online_backup_repo":{},"#,
+            r#""online_backup_prefix":"axion","online_backup_incremental":true}}"#
+        ),
+        serde_string(data_dir.to_str().unwrap()),
+        serde_string(repo_dir.to_str().unwrap())
+    );
+    let config = write_config(&dir, &config_text);
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {line:?}"
+    );
+    let pg_addr = line
+        .split("listening on ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("AxionDB admin HTTP listening on "),
+        "unexpected admin startup line: {line:?}"
+    );
+    let admin_addr = line
+        .trim()
+        .strip_prefix("AxionDB admin HTTP listening on ")
+        .unwrap()
+        .to_string();
+    assert!(
+        data_dir.join(".axion.lock").exists(),
+        "serve did not hold .axion.lock"
+    );
+
+    let mut client = PgClient::connect(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "postgres",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    client
+        .query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+        .unwrap();
+    client
+        .query("INSERT INTO items VALUES (1, 'online');")
+        .unwrap();
+
+    let post = tcp_http(
+        &admin_addr,
+        "POST /backups HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(post.starts_with("HTTP/1.1 201 Created"), "{post}");
+    assert!(post.contains("\"backup_id\":1"), "{post}");
+    assert!(post.contains("\"kind\":\"full\""), "{post}");
+    let get = tcp_http(
+        &admin_addr,
+        "GET /backups HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+    );
+    assert!(get.starts_with("HTTP/1.1 200 OK"), "{get}");
+    assert!(get.contains("\"backup_id\":1"), "{get}");
+
+    client
+        .query("INSERT INTO items VALUES (2, 'incremental');")
+        .unwrap();
+    let post2 = tcp_http(
+        &admin_addr,
+        "POST /backups HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(post2.starts_with("HTTP/1.1 201 Created"), "{post2}");
+    assert!(post2.contains("\"backup_id\":2"), "{post2}");
+    assert!(post2.contains("\"kind\":\"incremental\""), "{post2}");
+    client.close().unwrap();
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The online-created repository is compatible with offline list/verify/restore.
+    let list = axion()
+        .args(["backup", "list", "--repo", repo_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "offline list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert!(String::from_utf8_lossy(&list.stdout).contains("backup 2"));
+
+    let verify = axion()
+        .args(["backup", "verify", "--repo", repo_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "offline verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let restore = axion()
+        .args([
+            "restore",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--data-dir",
+            restore_dir.to_str().unwrap(),
+            "--prefix",
+            "axion",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "offline restore failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    let mut env = OsEnv::new(restore_dir).unwrap();
+    let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+    let mut results = engine
+        .execute_sql("SELECT id FROM items ORDER BY id;")
+        .unwrap();
+    match results.remove(0) {
+        QueryResult::Rows { rows, .. } => {
+            let ids: Vec<i64> = rows
+                .into_iter()
+                .map(|mut row| match row.remove(0) {
+                    Value::Int(id) => id,
+                    other => panic!("unexpected id {other:?}"),
+                })
+                .collect();
+            assert_eq!(ids, vec![1, 2]);
+        }
+        _ => panic!("expected rows"),
+    }
+}
+
+fn tcp_http(addr: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    String::from_utf8_lossy(&response).to_string()
 }
 
 fn serde_string(text: &str) -> String {
