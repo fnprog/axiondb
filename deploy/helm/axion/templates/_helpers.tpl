@@ -355,6 +355,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- $_ := set $cfg "online_backup_max_jobs" (int64 .Values.onlineBackup.maxJobs) -}}
 {{- end -}}
+{{- if .Values.onlineBackup.jobsFile -}}
+{{- $_ := set $cfg "online_backup_jobs_file" .Values.onlineBackup.jobsFile -}}
+{{- end -}}
 {{- if .Values.onlineBackup.keySecretKey -}}
 {{- $_ := set $cfg "online_backup_key_file" "/etc/axion/online-backup.key" -}}
 {{- end -}}

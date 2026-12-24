@@ -691,8 +691,19 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 Some(method) => format!("\"{}\"", json_escape(method)),
                 None => "null".to_string(),
             };
+            let online_backup_jobs_file = current
+                .online_backup
+                .as_ref()
+                .and_then(|backup| backup.jobs_file.as_ref())
+                .is_some()
+                || current.online_backup_jobs_file.is_some();
+            let online_backup_jobs = state
+                .online_backup
+                .as_ref()
+                .map(|hook| hook.jobs().len())
+                .unwrap_or(0);
             let body = format!(
-                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{}}}",
+                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{},\"online_backup_configured\":{},\"online_backup_jobs_file_configured\":{},\"online_backup_jobs\":{}}}",
                 current.auth_required(),
                 current.tls.is_some(),
                 current.require_tls,
@@ -704,7 +715,10 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 auth_method,
                 state.audit.is_dirty(),
                 state.quotas.is_dirty(),
-                state.metrics.is_dirty()
+                state.metrics.is_dirty(),
+                state.online_backup.is_some(),
+                online_backup_jobs_file,
+                online_backup_jobs
             );
             respond(&mut stream, "200 OK", "application/json", &body);
         }

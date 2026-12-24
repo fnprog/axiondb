@@ -33,13 +33,29 @@ blobs, which are ignored by listing/restore and cleaned by pruning.
   the active LSM manifest/SSTs/WAL plus catalog schemas. The engine remains open and writable.
   `source_env` may be a separate read environment rooted at the same data dir (plaintext or
   `EncryptedEnv`); it is only used for physical file reads.
+- `prepare_table_engine_backup(&mut engine, source_root, data_key, progress)` /
+  `commit_prepared_backup(prepared, repo_env, repo_prefix, &BackupOptions, progress)` —
+  two-phase split for minimal lock hold. `prepare` runs under the caller's engine exclusive
+  lock: it rejects active transactions, flushes/syncs the WAL, captures snapshot metadata
+  (`BackupMetadata`: LSNs, WAL generation, catalog versions/fingerprint, encoded schemas),
+  creates a per-job staging directory, hardlinks immutable active SSTs (copy fallback when
+  hardlinks are unsupported/cross-device), and copies the mutable `.manifest` and active WAL
+  bytes. For encrypted data directories (`data_key = Some`), raw `EncryptedEnv` bytes are
+  preserved unchanged and read back through an `EncryptedEnv` using the same key; the source
+  directory is never modified. `commit_prepared_backup` runs outside the engine lock:
+  reads the staged snapshot (plaintext or same-key `EncryptedEnv`), writes/encrypts blobs and
+  the manifest, reports `copying`/`committing`/`complete`, and removes the staging directory
+  on success, failure, or cancellation. Dropping a `PreparedBackup` also removes its staging
+  directory; a cancelled prepare cleans up before returning. Restores/verification are
+  unchanged because the committed repository format is identical.
 - `backup_table_engine_owned(&mut engine, repo_env, repo_prefix, &BackupOptions)` — same
   online backup for an engine opened with `open_owned*`; temporarily borrows the engine's own
   (possibly encrypted) environment and always restores it before returning.
 - `backup_table_engine_with_progress` / `backup_table_engine_owned_with_progress` (and
   `backup_row_store_with_progress`) — same signatures plus a progress callback receiving
   `BackupProgress { phase, files, bytes, blobs_written, blobs_reused }` with phases
-  `preparing`, `copying`, `committing`, `complete`. Returning `false` cooperatively cancels
+  `preparing`, `staging` (prepared-snapshot staging), `copying`, `committing`, `complete`.
+  Returning `false` cooperatively cancels
   between files/blobs with `BackupError::Cancelled`; a cancelled or failed backup never writes
   a new manifest (content-addressed blobs may remain for pruning). Existing
   `backup_table_engine*` signatures stay unchanged and always complete.
@@ -112,7 +128,8 @@ restoring into an encrypted target writes encrypted files readable only with the
 key. When no data key is supplied, plaintext behavior is unchanged.
 
 The CLI operates on local directories through `OsEnv`; online server usage calls the library
-while holding the same `TableEngine` mutex as SQL execution (see `POST /backups` below).
+under the same `TableEngine` mutex as SQL execution only for snapshot staging, then commits
+outside that lock (see `POST /backups` below).
 `axion restore` reopens the restored `TableEngine` to validate the catalog/WAL before
 reporting success.
 
@@ -127,8 +144,17 @@ reporting success.
 - `incremental`: default kind for backups when the request does not specify one;
 - `async_default`: default for `POST /backups` when the request omits `async` (default
   `false`, preserving synchronous behavior);
-- `max_job_history`: maximum terminal background job records retained for `/backups/jobs`
-  (default 100; oldest finished jobs are pruned first, never active jobs);
+- `max_job_history`: maximum job records retained for `/backups/jobs` (default 100;
+  oldest finished jobs are pruned first, never active jobs);
+- `jobs_file` (builder `with_jobs_file`; CLI `online_backup_jobs_file` /
+  `--online-backup-jobs-file`; `PgServerConfig::with_online_backup_jobs_file`): optional
+  durable JSON job history file. It is loaded at bind (missing file is initialized empty;
+  corrupt/invalid content fails bind closed and is left untouched for recovery). Writes are
+  atomic temp+fsync+rename with mode `0600` on Unix, bounded by `max_job_history`, and
+  include queued/running progress snapshots. Terminal records are restored as-is; persisted
+  `queued`/`running` records are restored as terminal `failed` with error
+  `"backup job interrupted by server restart"` and a finish timestamp. `next_job_id` remains
+  monotonic across restarts;
 - `key` (raw 32-byte key) or `key_provider` (`Arc<dyn KeyProvider>`) for encrypted backups;
 - optional `source_data_dir` / `source_data_key` for a separate read source environment when
   the engine was not opened with `open_owned*` (for example plaintext `OsEnv` or
@@ -141,27 +167,40 @@ The admin HTTP endpoints require the admin bearer token like other non-health ro
 
 - `POST /backups` — creates a backup. Optional JSON body
   `{"incremental":true|false,"async":true|false}` overrides the configured defaults.
-  * Synchronous (default, `async:false` or omitted): holds the engine mutex during the copy;
-    SQL queries block during the backup, no concurrent mutation. Returns `201 Created` with
+  * Synchronous (default, `async:false` or omitted): acquires the engine mutex for the
+    prepare/staging window (active-transaction check, WAL flush/sync, metadata/catalog
+    capture, hardlink of immutable SSTs, copy of mutable manifest/WAL) and releases it
+    before repository blob copy/encryption/manifest commit. SQL queries and writes pause
+    only during that staging window; the longer copy/commit phase runs concurrently with
+    SQL. If a `source_data_dir` is not configured or staging setup is unavailable, the
+    legacy fallback holds the engine mutex for the entire copy/commit (SQL pauses for the
+    whole backup). Returns `201 Created` with
     `{backup_id, kind, checkpoint_lsn, backup_lsn, files, blobs_written, blobs_reused}`.
     Any active session transaction is rejected with `409 Conflict`.
   * Asynchronous (`async:true`, or omitted when `async_default` is enabled): returns
     `202 Accepted` immediately without locking the engine or blocking HTTP, with a job record
     `{job_id, state, incremental, location, progress:{phase,files,bytes,blobs_written,blobs_reused},
     created_at_ms, started_at_ms, finished_at_ms, result, error}` (`location` is the backup
-    repository directory). A background worker thread then acquires the same engine mutex and
-    runs the copy, so SQL still pauses during the engine-locked copy phase; a queued job waits
-    for the lock. Active transactions are rejected when the worker runs (the job transitions to
-    `failed` with a safe error instead of taking an inconsistent snapshot). Job states are
-    `queued`, `running`, `succeeded`, `failed`, `cancelled` with monotonic numeric `job_id`s and
-    wall-clock millisecond timestamps.
+    repository directory). A background worker thread acquires the same engine mutex for the
+    prepare/staging window, then releases it before repository copy/encrypt/commit, so SQL
+    resumes during the long commit phase; a queued job waits for the lock. Active
+    transactions are rejected when the worker starts (the job transitions to `failed` with
+    a safe error instead of taking an inconsistent snapshot). Job states are `queued`,
+    `running`, `succeeded`, `failed`, `cancelled` with monotonic numeric `job_id`s and
+    wall-clock millisecond timestamps. Progress phases are
+    `preparing`/`staging`/`copying`/`committing`/`complete`.
     Returns `400 Bad Request` when online backup is not configured or the body is invalid.
   * Success/failure/cancellation increments `pgwire_online_backups_total` (success),
     `pgwire_online_backup_failures_total` (failed jobs / synchronous failures),
     `pgwire_online_backup_jobs_created_total`,
-    `pgwire_online_backup_jobs_completed_total{state="succeeded|failed|cancelled"}`, and
-    `pgwire_online_backup_jobs_cancel_requests_total`, and appends secret-free audit entries.
-    Errors never include keys or tokens.
+    `pgwire_online_backup_jobs_completed_total{state="succeeded|failed|cancelled"}`,
+    `pgwire_online_backup_jobs_cancel_requests_total`,
+    `pgwire_online_backup_jobs_restored_total`,
+    `pgwire_online_backup_jobs_interrupted_total`,
+    `pgwire_online_backup_jobs_persisted`, and appends secret-free audit entries.
+    Errors never include keys or tokens. `GET /config` reports
+    `online_backup_configured`, `online_backup_jobs_file_configured`, and
+    `online_backup_jobs` (retained record count).
 - `GET /backups` — lists repository manifests (`{"backups":[...]}` sorted by backup id) using
   the configured key/provider; `404` when online backup is not configured, `500` on repository
   key/I/O errors.
@@ -179,8 +218,10 @@ The admin HTTP endpoints require the admin bearer token like other non-health ro
 CLI configuration (`axion serve --config serve.json` or flags):
 `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`,
 `online_backup_async` (`--online-backup-async`, default `false`), `online_backup_max_jobs`
-(`--online-backup-max-jobs`, default `100`, must be `> 0`),
-`online_backup_key_file` / `online_backup_key_env` (backup key ring; mutually exclusive).
+(`--online-backup-max-jobs`, default `100`, must be `> 0`), `online_backup_jobs_file`
+(`--online-backup-jobs-file <path>`, optional durable job history JSON; validated as a
+regular-file path and unique among state files), `online_backup_key_file` /
+`online_backup_key_env` (backup key ring; mutually exclusive).
 The source environment reuses the server's `data_key_file` / `data_key_env` key. The
 repository directory is validated before bind (must not be a file), and key rings are loaded
 and validated at startup.
@@ -188,7 +229,7 @@ and validated at startup.
 Examples:
 
 ```sh
-# synchronous backup (SQL pauses during copy)
+# synchronous backup (SQL pauses only during the staging window)
 curl -fsS -X POST http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
@@ -196,7 +237,7 @@ curl -fsS -X POST http://127.0.0.1:9090/backups \
 curl -fsS http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
 
-# asynchronous background job (returns 202 immediately; SQL still pauses during lock copy)
+# asynchronous background job (returns 202 immediately; SQL pauses only during staging)
 curl -fsS -X POST http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
@@ -216,8 +257,8 @@ All non-health admin routes, including the backup job endpoints, require the adm
 token when `admin_token` is configured (`401 Unauthorized` otherwise).
 
 `axion serve` still holds the exclusive `.axion.lock` for its lifetime; online backups run
-inside the server process under the engine lock, so they do not try to reacquire that lock
-and do not conflict with it. Offline CLI commands still fail fast while the server is
+inside the server process, acquire the engine lock only for snapshot staging, and do not try
+to reacquire `.axion.lock`, so they do not conflict with it. Offline CLI commands still fail fast while the server is
 running, as intended. The scheduled systemd script (`deploy/systemd/axion-backup.sh`) that
 briefly stops/restarts `axion.service` and runs offline backup/verify/prune remains a valid
 option; online backups can be triggered separately via `POST /backups` (for example from a
@@ -429,12 +470,23 @@ scheduling, and byte-identical deterministic backups.
 - Incremental manifests are self-contained file lists (blob dedupe by content hash); there is
   no block-level delta or synchronous WAL/SQL streaming. Network DR is the separate
   `axion-dr-agent` backup-repository polling service above (asynchronous, backup-based RPO).
-- Online backups block SQL execution on the engine mutex for the duration of the copy and
-  reject any active session transaction; restore still requires a separate target and offline
+- Online backups acquire the engine mutex only for the prepare/staging window (active-tx
+  check, WAL flush/sync, metadata/catalog capture, SST hardlink or copy fallback, mutable
+  manifest/WAL copy) and reject any active session transaction; the repository copy,
+  encryption, and manifest commit run outside the lock while SQL executes. If staging is
+  unavailable (for example no `source_data_dir` is configured or staging setup fails), the
+  legacy fallback holds the engine lock for the entire copy/commit, so SQL pauses for the
+  whole backup. During staging, hardlinking SSTs is fast but copying mutable files and
+  cross-device copy fallback are still proportional to those files; a per-job hidden staging
+  directory is created beside the source data directory (or in the system temp dir) and
+  removed on completion/failure/cancellation, though a hard crash can leave a stale hidden
+  staging directory to clean manually. Restore still requires a separate target and offline
   verification/restore. Synchronous `POST /backups` returns `201` with a summary; async jobs
-  return `202` immediately and expose progress/cancellation via `/backups/jobs*`, but the
-  background worker still locks the same engine mutex, so SQL pauses during the copy.
-  Background job records are bounded in memory (default 100) and are lost on server restart;
-  there is no durable job queue/scheduler or resumable cancel, and job cancellation takes
-  effect only between files/blobs. Very large databases should still be backed up with
-  size/headroom awareness.
+  return `202` immediately and expose progress/cancellation via `/backups/jobs*`. Job
+  records are bounded by `online_backup_max_jobs` (default 100) and can be persisted across
+  restarts with `online_backup_jobs_file` (atomic JSON, mode `0600` Unix, corrupt state fails
+  bind closed; in-progress jobs restore as terminal failed with an interruption note); without
+  that file history is in-memory and lost on restart. There is no durable job queue/scheduler
+  or resumable cancel, and cancellation takes effect cooperatively between files/blobs (and
+  at staging boundaries), never committing a manifest. Very large databases should still be
+  backed up with size/headroom awareness.

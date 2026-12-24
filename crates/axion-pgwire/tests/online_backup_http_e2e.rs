@@ -938,3 +938,274 @@ fn online_backup_async_failed_job_reports_safe_error_state() {
     stop_server(shutdown, worker);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn job_ids(body: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("\"job_id\":") {
+        rest = &rest[pos + "\"job_id\":".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u64>() {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[test]
+fn online_backup_commit_outside_lock_allows_sql_and_keeps_pre_stage_snapshot() {
+    let base = temp_dir("unlocked");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let restore_dir = base.join("restore");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    {
+        let mut guard = engine.lock().unwrap();
+        guard
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        guard
+            .execute_sql("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+    }
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let triggered = AtomicBool::new(false);
+    let phases = Arc::new(Mutex::new(Vec::<String>::new()));
+    let phases_hook = Arc::clone(&phases);
+    let hook = Arc::new(move |progress: &BackupProgress| {
+        phases_hook
+            .lock()
+            .unwrap()
+            .push(progress.phase.as_str().to_string());
+        if progress.phase == BackupPhase::Committing
+            && !triggered.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(
+            OnlineBackupConfig::new(&repo_dir)
+                .with_source_data_dir(&data_dir)
+                .with_progress_hook(hook),
+        );
+    let (_server, pg_addr, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("admin-secret"),
+        r#"{"async":true}"#,
+    );
+    assert!(submitted.starts_with("HTTP/1.1 202 Accepted"), "{submitted}");
+    let job_id = json_u64_field(response_body(&submitted), "job_id");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("backup did not reach commit barrier");
+
+    // The commit stage is paused outside the engine lock: SQL writes/queries must proceed.
+    let (query_tx, query_rx) = mpsc::channel();
+    let query_addr = pg_addr.clone();
+    let query_thread = thread::spawn(move || {
+        let mut client = PgClient::connect(
+            TcpStream::connect(&query_addr).unwrap(),
+            "postgres",
+            "axiondb",
+            false,
+        )
+        .unwrap();
+        let inserted = client
+            .query("INSERT INTO items VALUES (3, 'gamma');")
+            .unwrap();
+        assert!(inserted.error.is_none(), "{:?}", inserted.error);
+        let result = client.query("SELECT id FROM items ORDER BY id;").unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let rows: Vec<String> = result
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().next().flatten().unwrap_or_default())
+            .collect();
+        query_tx.send(rows).unwrap();
+        client.close().unwrap();
+    });
+    let rows = match query_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(rows) => rows,
+        Err(_) => {
+            let _ = release_tx.send(());
+            panic!("SQL blocked while backup commit stage was paused");
+        }
+    };
+    assert_eq!(rows, vec!["1", "2", "3"]);
+    query_thread.join().unwrap();
+    release_tx.send(()).unwrap();
+    let done = wait_job_state(admin_addr, "admin-secret", job_id, "succeeded");
+    assert!(done.contains("\"phase\":\"complete\""), "{done}");
+    let recorded = phases.lock().unwrap().clone();
+    assert!(recorded.iter().any(|p| p == "staging"), "{recorded:?}");
+    assert!(recorded.iter().any(|p| p == "copying"), "{recorded:?}");
+    assert!(recorded.iter().any(|p| p == "committing"), "{recorded:?}");
+    stop_server(shutdown, worker);
+
+    // Restored snapshot reflects the prepare stage (ids 1,2), not concurrent post-stage id 3.
+    let mut repo_env = OsEnv::new(repo_dir).unwrap();
+    let mut restore_env = OsEnv::new(restore_dir).unwrap();
+    restore_backup(
+        &mut repo_env,
+        "",
+        &mut restore_env,
+        "axion",
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let mut restored = TableEngine::open(&mut restore_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_jobs_persist_survive_restart_and_corrupt_fails_closed() {
+    let base = temp_dir("persist");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let jobs_file = base.join("state").join("online_backup_jobs.json");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    {
+        let mut guard = engine.lock().unwrap();
+        guard
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY);")
+            .unwrap();
+    }
+    let make_config = |file: &std::path::Path| {
+        PgServerConfig::default()
+            .with_admin_token("admin-secret")
+            .with_online_backup(
+                OnlineBackupConfig::new(&repo_dir)
+                    .with_source_data_dir(&data_dir)
+                    .with_jobs_file(file)
+                    .with_max_job_history(2),
+            )
+    };
+
+    let config = make_config(&jobs_file);
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+    for expected_id in [1u64, 2, 3] {
+        let submitted = http_request(
+            admin_addr,
+            "POST",
+            "/backups",
+            Some("admin-secret"),
+            r#"{"async":true}"#,
+        );
+        assert!(submitted.starts_with("HTTP/1.1 202 Accepted"), "{submitted}");
+        assert_eq!(json_u64_field(response_body(&submitted), "job_id"), expected_id);
+        wait_job_state(admin_addr, "admin-secret", expected_id, "succeeded");
+    }
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_jobs_persisted", &[]),
+        2
+    );
+    stop_server(shutdown, worker);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&jobs_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "jobs file mode {mode:o}");
+    }
+    let saved = std::fs::read_to_string(&jobs_file).unwrap();
+    assert!(saved.contains("\"version\":1"), "{saved}");
+    assert!(saved.contains("\"job_id\":2"), "{saved}");
+    assert!(saved.contains("\"job_id\":3"), "{saved}");
+    assert!(!saved.contains("\"job_id\":1,"), "{saved}");
+
+    // Restart loads persisted history and continues monotonic job ids.
+    let config = make_config(&jobs_file);
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+    assert!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_jobs_restored_total", &[])
+            >= 2
+    );
+    let listed = http_request(admin_addr, "GET", "/backups/jobs", Some("admin-secret"), "");
+    assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+    let ids = job_ids(response_body(&listed));
+    assert_eq!(ids, vec![2, 3], "{listed}");
+    let config_summary = http_request(admin_addr, "GET", "/config", Some("admin-secret"), "");
+    assert!(
+        config_summary.contains("\"online_backup_jobs_file_configured\":true"),
+        "{config_summary}"
+    );
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("admin-secret"),
+        r#"{"async":true}"#,
+    );
+    assert!(submitted.starts_with("HTTP/1.1 202 Accepted"), "{submitted}");
+    assert_eq!(json_u64_field(response_body(&submitted), "job_id"), 4);
+    wait_job_state(admin_addr, "admin-secret", 4, "succeeded");
+    stop_server(shutdown, worker);
+
+    // An in-progress persisted record is restored as terminal failed with an interruption note.
+    let interrupted_file = base.join("interrupted_jobs.json");
+    std::fs::write(
+        &interrupted_file,
+        format!(
+            r#"{{"version":1,"next_job_id":7,"jobs":[{{"job_id":5,"state":"running","incremental":false,"location":"{}","progress":{{"phase":"copying","files":1,"bytes":10,"blobs_written":1,"blobs_reused":0}},"created_at_ms":1,"started_at_ms":2,"finished_at_ms":null,"result":null,"error":null}}]}}"#,
+            repo_dir.display()
+        ),
+    )
+    .unwrap();
+    let config = make_config(&interrupted_file);
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_jobs_interrupted_total", &[]),
+        1
+    );
+    let job5 = http_request(admin_addr, "GET", "/backups/jobs/5", Some("admin-secret"), "");
+    assert!(job5.starts_with("HTTP/1.1 200 OK"), "{job5}");
+    let body = response_body(&job5);
+    assert!(body.contains("\"state\":\"failed\""), "{body}");
+    assert!(body.contains("interrupted by server restart"), "{body}");
+    assert!(!body.contains("\"finished_at_ms\":null"), "{body}");
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("admin-secret"),
+        r#"{"async":true}"#,
+    );
+    assert!(submitted.starts_with("HTTP/1.1 202 Accepted"), "{submitted}");
+    assert_eq!(json_u64_field(response_body(&submitted), "job_id"), 7);
+    wait_job_state(admin_addr, "admin-secret", 7, "succeeded");
+    stop_server(shutdown, worker);
+
+    // Corrupt job state fails bind closed and is left untouched for operator recovery.
+    let corrupt_file = base.join("corrupt_jobs.json");
+    std::fs::write(&corrupt_file, b"{corrupt").unwrap();
+    let config = make_config(&corrupt_file);
+    let err = match PgServer::bind_with_config("127.0.0.1:0", Arc::clone(&engine), config) {
+        Ok(_) => panic!("corrupt job store must fail bind"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("corrupt online backup job store"), "{err}");
+    assert_eq!(std::fs::read(&corrupt_file).unwrap(), b"{corrupt");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -53,8 +53,10 @@ leader election or cluster/HA mode.
   fails before binding. Dirty quota/metrics snapshots also flush every
   `state_flush_interval_ms` (5000 in the manifest) while serving.
 - Optional `online_backup_repo` / `online_backup_prefix` / `online_backup_incremental`
-  / `online_backup_async` / `online_backup_max_jobs` / `online_backup_key_file` (or
-  `_key_env`) enable admin `POST /backups`, job progress/cancel, and listing; mount a
+  / `online_backup_async` / `online_backup_max_jobs` / `online_backup_jobs_file`
+  / `online_backup_key_file` (or `_key_env`) enable admin `POST /backups`, job
+  progress/cancel, listing, and optional durable job history (atomic JSON, corrupt state
+  fails startup closed); mount a
   separate backup volume through an additional PVC/volume and inject key material via
   Secret if you enable them in production.
 - Admin listens on `127.0.0.1:9090` only. Probes run
@@ -79,8 +81,10 @@ leader election or cluster/HA mode.
   mounted and the backup key ring (`active=<id>;<id>=<64-hex>`) in a Secret, or
   enable in-process online backups (`online_backup_repo`, sync `POST /backups` or
   async jobs with progress/cancel) through an exec/debug pod against the loopback
-  admin listener. Online backups pause SQL during the engine-locked copy and reject
-  active transactions; job history is in-memory. Engine backups cover storage files,
+  admin listener. Online backups hold the engine lock only for snapshot staging and then
+  copy/commit blobs concurrently with SQL (legacy fallback holds the lock for the whole
+  copy, pausing SQL), rejecting active transactions; job history is in-memory unless
+  `online_backup_jobs_file` is configured. Engine backups cover storage files,
   not the operational state files under `/var/lib/axion/state/`; copy those
   separately if audit/quota/metrics history must survive a restore. For off-host DR,
   run `axion-dr-agent` primary/standby as documented in `docs/backup.md`.

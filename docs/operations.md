@@ -76,7 +76,7 @@ If `with_admin_token(token)` is set, all endpoints except `/health` require `Aut
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
 
-Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold engine-locked copies (SQL pauses), keep bounded in-memory job history (`online_backup_max_jobs`, default 100; lost on restart), and are configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_key_*`; see `docs/backup.md` for body/response details.
+Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold the engine lock only for snapshot staging (WAL sync, metadata/catalog capture, SST hardlink/copy, mutable manifest/WAL copy); blob copy/encryption/manifest commit runs outside the lock while SQL executes (legacy lock-held copy fallback when staging is unavailable). Job history is bounded by `online_backup_max_jobs` (default 100) and persisted atomically (mode `0600` Unix) when `online_backup_jobs_file` is configured: loaded at bind, corrupt state fails closed, in-progress records restore as terminal failed with an interruption note. Configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_jobs_file`/`_key_*`; see `docs/backup.md` for body/response details.
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
@@ -86,23 +86,24 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 `idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
 `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
 `oidc_background_refresh_secs`), LDAP (`ldap_*` fields listed above), and `online_backup_*`
-keys (including `online_backup_async`/`online_backup_max_jobs`) as strict JSON keys and
+keys (including `online_backup_async`/`online_backup_max_jobs`/`online_backup_jobs_file`) as strict JSON keys and
 mirroring CLI flags (`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`,
 `--audit-file`, `--quota-file`, `--metrics-file`, `--state-flush-interval-ms`,
 `--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`,
-`--shutdown-grace-ms`, `--online-backup-async`, `--online-backup-max-jobs`, the `--oidc-*`
-flags, and the `--ldap-*` flags). Types/ranges are validated before bind; state paths are
-unique/non-empty/regular and their existing parents must be directories. On Unix `axion
-serve` installs a std-only SIGINT/SIGTERM handler and drives `serve_with_shutdown`, flushing
-state before exit 0; non-Unix builds rely on default process termination. On Unix `SIGHUP`
-re-reads the same config file and atomically reloads PGWire TLS
-(`tls_cert`/`tls_key`/`require_tls`), admin TLS (`admin_tls_cert`/`admin_tls_key`), SCRAM
-`users`/`user_file`, JWT/OIDC settings, all LDAP settings/credentials/TLS files, and
-`admin_token` for new connections/admin requests (`PgServer::reload_config` now swaps the
-authenticator slot); existing connections keep their old snapshot. Invalid reloads or
-changes to immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout
-settings, `max_connections`, state/backup paths, online-backup async/max-jobs/key settings,
-data key) log an error and keep the previous configuration active. See `README.md` and
+`--shutdown-grace-ms`, `--online-backup-async`, `--online-backup-max-jobs`,
+`--online-backup-jobs-file`, the `--oidc-*` flags, and the `--ldap-*` flags). Types/ranges
+are validated before bind; state paths are unique/non-empty/regular and their existing
+parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
+handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds
+rely on default process termination. On Unix `SIGHUP` re-reads the same config file and
+atomically reloads PGWire TLS (`tls_cert`/`tls_key`/`require_tls`), admin TLS
+(`admin_tls_cert`/`admin_tls_key`), SCRAM `users`/`user_file`, JWT/OIDC settings, all LDAP
+settings/credentials/TLS files, and `admin_token` for new connections/admin requests
+(`PgServer::reload_config` now swaps the authenticator slot); existing connections keep
+their old snapshot. Invalid reloads or changes to immutable keys (`addr`, `data_dir`,
+`admin_addr`, maintenance/state-flush/timeout settings, `max_connections`, state/backup
+paths, online-backup async/max-jobs/jobs-file/key settings, data key) log an error and
+keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations (First Slice)

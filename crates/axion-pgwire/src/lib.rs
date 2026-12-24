@@ -143,6 +143,7 @@ fn online_backup_same(
                 && a.key == b.key
                 && a.source_data_dir == b.source_data_dir
                 && a.source_data_key == b.source_data_key
+                && a.jobs_file == b.jobs_file
                 && a.key_provider.is_some() == b.key_provider.is_some()
         }
         _ => false,
@@ -171,6 +172,7 @@ fn validate_reload_config(
     check_immutable!(idle_timeout);
     check_immutable!(shutdown_grace);
     check_immutable!(state_flush_interval);
+    check_immutable!(online_backup_jobs_file);
     if !online_backup_same(old.online_backup.as_ref(), new.online_backup.as_ref()) {
         immutable.push("online_backup");
     }
@@ -256,14 +258,21 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
         let committer = GroupCommitter::spawn_with_metrics(Arc::clone(&engine), Arc::clone(&metrics));
         let online_backup: Option<Arc<dyn OnlineBackupHook>> =
-            config.online_backup.as_ref().map(|backup_config| {
-                Arc::new(EngineOnlineBackup::new(
-                    Arc::clone(&engine),
-                    backup_config.clone(),
-                    Arc::clone(&metrics),
-                    Arc::clone(&audit),
-                )) as Arc<dyn OnlineBackupHook>
-            });
+            match config.online_backup.as_ref() {
+                Some(backup_config) => {
+                    let mut backup_config = backup_config.clone();
+                    if backup_config.jobs_file.is_none() {
+                        backup_config.jobs_file = config.online_backup_jobs_file.clone();
+                    }
+                    Some(Arc::new(EngineOnlineBackup::new(
+                        Arc::clone(&engine),
+                        backup_config,
+                        Arc::clone(&metrics),
+                        Arc::clone(&audit),
+                    )?) as Arc<dyn OnlineBackupHook>)
+                }
+                None => None,
+            };
         Ok(Self {
             listener,
             committer,
