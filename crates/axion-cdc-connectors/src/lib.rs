@@ -5,7 +5,10 @@
 pub mod error;
 pub mod http;
 pub mod json;
+pub mod kafka;
+pub mod kafka_protocol;
 pub mod mapping;
+pub mod pg;
 pub mod sink;
 pub mod source;
 pub mod state;
@@ -19,6 +22,15 @@ pub use mapping::{
 pub use sink::{
     DispatchReport, JsonlSinkState, RotatingJsonlSink, RotatingJsonlSinkConfig, SinkDispatcher,
     WebhookSink,
+};
+pub use kafka::{
+    KafkaClient, KafkaClientConfig, KafkaProducer, KafkaSink, KafkaSource, KafkaSourceConfig,
+    KafkaStartOffset,
+};
+pub use kafka_protocol::{KafkaRecord, MetadataResponse, ProduceResult};
+pub use pg::{
+    decode_copy_data, decode_pgoutput_message, Lsn, PgColumn, PgCopyData, PgField,
+    PgOutputMessage, PgRelation, PgReplicationConfig, PgReplicationSource, PgTuple, PgTupleKind,
 };
 pub use source::{
     ChangeSource, HttpPollSource, IngestOptions, IngestReport, JsonlSource, RecordError,

@@ -15,6 +15,7 @@ pub enum ConnectorError {
     Mapping(String),
     MalformedRecord { line: u64, message: String },
     HttpStatus { status: u16, body: String },
+    Broker { code: i16, message: String },
     RetryExhausted { attempts: u32, last: String },
 }
 
@@ -41,6 +42,9 @@ impl fmt::Display for ConnectorError {
             }
             ConnectorError::HttpStatus { status, body } => {
                 write!(f, "HTTP status {status}: {body}")
+            }
+            ConnectorError::Broker { code, message } => {
+                write!(f, "broker error {code}: {message}")
             }
             ConnectorError::RetryExhausted { attempts, last } => {
                 write!(f, "retry exhausted after {attempts} attempts: {last}")
