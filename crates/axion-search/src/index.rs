@@ -2,12 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use axion_schema::{cmp_value, Value};
+
 use crate::bm25::{Bm25Index, TextQuery};
 use crate::filter_index::{BitmapFilterIndex, Bitset};
 use crate::graph::{HnswConfig, HnswIndex};
+use crate::regex::Regex;
 use crate::types::{
-    validate_vector, Document, Filter, HybridMethod, QueryPlan, QueryStrategy, Result,
-    SearchError, SearchHit, SearchIndexConfig, SearchQuery,
+    validate_vector, Document, FacetBucket, FacetRequest, FacetResult, Filter, HybridMethod,
+    QueryPlan, QueryStrategy, RegexQuery, Result, SearchError, SearchHit, SearchIndexConfig,
+    SearchQuery,
 };
 use crate::vector::VectorIndex;
 
@@ -171,6 +175,9 @@ impl SearchIndex {
 
     fn validate_query(query: &SearchQuery) -> Result<()> {
         query.hybrid.validate()?;
+        if let Some(filter) = &query.filter {
+            filter.validate()?;
+        }
         if query.vector.is_none() && query.text.is_none() {
             return Err(SearchError::InvalidQuery(
                 "query requires a vector or text".to_string(),
@@ -310,6 +317,164 @@ impl SearchIndex {
             }
             (None, None) => unreachable!("validated by caller"),
         }
+    }
+
+    /// Regular expression query over document text, using the bitmap filter index.
+    pub fn search_regex(&mut self, query: &RegexQuery) -> Result<Vec<SearchHit>> {
+        if let Some(filter) = &query.filter {
+            filter.validate()?;
+        }
+        let regex = Regex::compile_with(&query.pattern, query.case_insensitive)?;
+        self.ensure_built()?;
+        if query.limit == 0 || self.docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bitset = match &query.filter {
+            Some(filter) => {
+                let bits = self.filters.evaluate(filter);
+                if bits.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(bits)
+            }
+            None => None,
+        };
+        let mut hits = Vec::new();
+        for (id, doc) in &self.docs {
+            if let Some(bits) = &bitset {
+                let Some(pos) = self.filters.id_position(id) else {
+                    continue;
+                };
+                if !bits.contains(pos) {
+                    continue;
+                }
+            }
+            if doc.text.as_deref().is_some_and(|text| regex.is_match(text)) {
+                hits.push(SearchHit {
+                    id: id.clone(),
+                    score: 1.0,
+                    vector_score: None,
+                    text_score: Some(1.0),
+                });
+            }
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        hits.truncate(query.limit);
+        Ok(hits)
+    }
+
+    /// Counts terms or fixed-width numeric range facets over filtered documents.
+    pub fn facets(
+        &mut self,
+        filter: Option<&Filter>,
+        requests: &[FacetRequest],
+    ) -> Result<Vec<FacetResult>> {
+        self.facets_scoped(filter, None, requests)
+    }
+
+    /// Facet counting restricted to an optional set of allowed document ids (e.g. RLS).
+    pub fn facets_scoped(
+        &mut self,
+        filter: Option<&Filter>,
+        allowed_ids: Option<&BTreeSet<String>>,
+        requests: &[FacetRequest],
+    ) -> Result<Vec<FacetResult>> {
+        if let Some(filter) = filter {
+            filter.validate()?;
+        }
+        for request in requests {
+            request.validate()?;
+        }
+        self.ensure_built()?;
+        let matched: Vec<&Document> = match filter {
+            Some(filter) => {
+                let bits = self.filters.evaluate(filter);
+                bits.iter()
+                    .filter_map(|pos| {
+                        let id = self.filters.doc_ids().get(pos)?;
+                        if allowed_ids.is_some_and(|allowed| !allowed.contains(id)) {
+                            return None;
+                        }
+                        self.docs.get(id)
+                    })
+                    .collect()
+            }
+            None => self
+                .docs
+                .iter()
+                .filter(|(id, _)| allowed_ids.map_or(true, |allowed| allowed.contains(*id)))
+                .map(|(_, doc)| doc)
+                .collect(),
+        };
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let buckets = match request {
+                FacetRequest::Terms { column, limit } => {
+                    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+                    for doc in &matched {
+                        if let Some(value) = doc.attributes.get(column) {
+                            if !value.is_null() {
+                                *counts.entry(value.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    let mut entries: Vec<(Value, usize)> = counts.into_iter().collect();
+                    entries.sort_by(|a, b| {
+                        b.1.cmp(&a.1)
+                            .then_with(|| cmp_value(&a.0, &b.0))
+                    });
+                    entries.truncate(*limit);
+                    entries
+                        .into_iter()
+                        .map(|(key, count)| FacetBucket { key, count })
+                        .collect()
+                }
+                FacetRequest::Range {
+                    column,
+                    start,
+                    end,
+                    width,
+                } => {
+                    let bucket_count = ((*end - *start) / *width).ceil() as usize;
+                    let mut counts = vec![0usize; bucket_count];
+                    for doc in &matched {
+                        let Some(value) = doc.attributes.get(column) else {
+                            continue;
+                        };
+                        let v = match value {
+                            Value::Int(v) => *v as f64,
+                            Value::Float(v) => *v,
+                            _ => continue,
+                        };
+                        if !v.is_finite() || v < *start || v >= *end {
+                            continue;
+                        }
+                        let mut idx = ((v - *start) / *width).floor() as usize;
+                        if idx >= bucket_count {
+                            idx = bucket_count - 1;
+                        }
+                        counts[idx] += 1;
+                    }
+                    counts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, count)| {
+                            let lower = *start + i as f64 * *width;
+                            let upper = (*start + (i + 1) as f64 * *width).min(*end);
+                            FacetBucket {
+                                key: Value::Text(format!("[{lower}, {upper})")),
+                                count,
+                            }
+                        })
+                        .collect()
+                }
+            };
+            results.push(FacetResult {
+                column: request.column().to_string(),
+                buckets,
+            });
+        }
+        Ok(results)
     }
 
     /// Text query with phrase, prefix, substring, boost, and AND options.

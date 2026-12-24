@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use axion_schema::Value;
 
-use crate::types::{Document, Filter};
+use crate::types::{geo_value_matches, Document, Filter};
 
 /// Fixed-length deterministic bitset over document slots.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -210,6 +210,17 @@ impl BitmapFilterIndex {
                 if let Some(col) = self.columns.get(column) {
                     for value in values {
                         if let Some(bits) = col.values.get(value) {
+                            out = out.union(bits);
+                        }
+                    }
+                }
+                out
+            }
+            Filter::GeoRadius { column, .. } | Filter::GeoBoundingBox { column, .. } => {
+                let mut out = Bitset::new(len);
+                if let Some(col) = self.columns.get(column) {
+                    for (value, bits) in &col.values {
+                        if geo_value_matches(filter, value) {
                             out = out.union(bits);
                         }
                     }

@@ -142,6 +142,56 @@ impl Document {
     }
 }
 
+/// A WGS84-style latitude/longitude point used by geospatial filters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoPoint {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl GeoPoint {
+    pub fn new(lat: f64, lon: f64) -> Result<Self> {
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err(SearchError::InvalidQuery(format!(
+                "geo latitude must be finite and between -90 and 90, got {lat}"
+            )));
+        }
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            return Err(SearchError::InvalidQuery(format!(
+                "geo longitude must be finite and between -180 and 180, got {lon}"
+            )));
+        }
+        Ok(Self { lat, lon })
+    }
+
+    /// Parses a text attribute formatted as `"lat,lon"` (whitespace allowed around values).
+    pub fn parse(text: &str) -> Option<Self> {
+        let (lat, lon) = text.trim().split_once(',')?;
+        let lat = lat.trim().parse::<f64>().ok()?;
+        let lon = lon.trim().parse::<f64>().ok()?;
+        Self::new(lat, lon).ok()
+    }
+
+    /// Great-circle distance in kilometers using the haversine formula.
+    pub fn distance_km(self, other: GeoPoint) -> f64 {
+        const EARTH_RADIUS_KM: f64 = 6371.0088;
+        let lat1 = self.lat.to_radians();
+        let lat2 = other.lat.to_radians();
+        let dlat = lat2 - lat1;
+        let dlon = (other.lon - self.lon).to_radians();
+        let a = (dlat / 2.0).sin().powi(2)
+            + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+        2.0 * EARTH_RADIUS_KM * a.clamp(0.0, 1.0).sqrt().asin()
+    }
+}
+
+fn geo_point_from_value(value: &Value) -> Option<GeoPoint> {
+    match value {
+        Value::Text(text) => GeoPoint::parse(text),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
     Eq(String, Value),
@@ -151,6 +201,18 @@ pub enum Filter {
     Gt(String, Value),
     Ge(String, Value),
     In(String, Vec<Value>),
+    /// Matches text attributes containing a `"lat,lon"` point within `radius_km`.
+    GeoRadius {
+        column: String,
+        center: GeoPoint,
+        radius_km: f64,
+    },
+    /// Matches text attributes containing a `"lat,lon"` point inside an inclusive bbox.
+    GeoBoundingBox {
+        column: String,
+        min: GeoPoint,
+        max: GeoPoint,
+    },
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Not(Box<Filter>),
@@ -183,6 +245,64 @@ impl Filter {
 
     pub fn in_list(column: impl Into<String>, values: Vec<Value>) -> Self {
         Filter::In(column.into(), values)
+    }
+
+    pub fn geo_radius(
+        column: impl Into<String>,
+        center: GeoPoint,
+        radius_km: f64,
+    ) -> Result<Self> {
+        let filter = Filter::GeoRadius {
+            column: column.into(),
+            center,
+            radius_km,
+        };
+        filter.validate()?;
+        Ok(filter)
+    }
+
+    pub fn geo_bbox(column: impl Into<String>, min: GeoPoint, max: GeoPoint) -> Result<Self> {
+        let filter = Filter::GeoBoundingBox {
+            column: column.into(),
+            min,
+            max,
+        };
+        filter.validate()?;
+        Ok(filter)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Filter::GeoRadius {
+                center, radius_km, ..
+            } => {
+                GeoPoint::new(center.lat, center.lon)?;
+                if !radius_km.is_finite() || *radius_km < 0.0 {
+                    return Err(SearchError::InvalidQuery(
+                        "geo radius must be finite and non-negative".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Filter::GeoBoundingBox { min, max, .. } => {
+                let min = GeoPoint::new(min.lat, min.lon)?;
+                let max = GeoPoint::new(max.lat, max.lon)?;
+                if min.lat > max.lat || min.lon > max.lon {
+                    return Err(SearchError::InvalidQuery(
+                        "geo bounding box minimum must not exceed maximum".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Filter::And(filters) | Filter::Or(filters) => {
+                for filter in filters {
+                    filter.validate()?;
+                }
+                Ok(())
+            }
+            Filter::Not(filter) => filter.validate(),
+            _ => Ok(()),
+        }
     }
 
     pub fn and(filters: Vec<Filter>) -> Self {
@@ -228,10 +348,63 @@ impl Filter {
                     .iter()
                     .any(|candidate| cmp_value(v, candidate) == std::cmp::Ordering::Equal)
             }),
+            Filter::GeoRadius {
+                column,
+                center,
+                radius_km,
+            } => {
+                if !radius_km.is_finite() || *radius_km < 0.0 {
+                    return false;
+                }
+                doc.attributes
+                    .get(column)
+                    .and_then(geo_point_from_value)
+                    .is_some_and(|point| center.distance_km(point) <= *radius_km)
+            }
+            Filter::GeoBoundingBox { column, min, max } => {
+                if min.lat > max.lat || min.lon > max.lon {
+                    return false;
+                }
+                doc.attributes
+                    .get(column)
+                    .and_then(geo_point_from_value)
+                    .is_some_and(|point| {
+                        point.lat >= min.lat
+                            && point.lat <= max.lat
+                            && point.lon >= min.lon
+                            && point.lon <= max.lon
+                    })
+            }
             Filter::And(filters) => filters.iter().all(|f| f.matches(doc)),
             Filter::Or(filters) => filters.iter().any(|f| f.matches(doc)),
             Filter::Not(filter) => !filter.matches(doc),
         }
+    }
+}
+
+pub(crate) fn geo_value_matches(filter: &Filter, value: &Value) -> bool {
+    match filter {
+        Filter::GeoRadius {
+            center, radius_km, ..
+        } => {
+            if !radius_km.is_finite() || *radius_km < 0.0 {
+                return false;
+            }
+            geo_point_from_value(value)
+                .is_some_and(|point| center.distance_km(point) <= *radius_km)
+        }
+        Filter::GeoBoundingBox { min, max, .. } => {
+            if min.lat > max.lat || min.lon > max.lon {
+                return false;
+            }
+            geo_point_from_value(value).is_some_and(|point| {
+                point.lat >= min.lat
+                    && point.lat <= max.lat
+                    && point.lon >= min.lon
+                    && point.lon <= max.lon
+            })
+        }
+        _ => false,
     }
 }
 
@@ -327,6 +500,142 @@ impl SearchQuery {
         self.hybrid = hybrid;
         self
     }
+}
+
+/// Full-text regular expression query over document text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegexQuery {
+    pub pattern: String,
+    pub case_insensitive: bool,
+    pub filter: Option<Filter>,
+    pub limit: usize,
+}
+
+impl Default for RegexQuery {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            case_insensitive: true,
+            filter: None,
+            limit: 10,
+        }
+    }
+}
+
+impl RegexQuery {
+    pub fn new(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn case_insensitive(mut self, case_insensitive: bool) -> Self {
+        self.case_insensitive = case_insensitive;
+        self
+    }
+
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+}
+
+/// One deterministic facet counting request over metadata attributes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FacetRequest {
+    /// Count attribute values, ordered by count descending then value ascending.
+    Terms { column: String, limit: usize },
+    /// Fixed-width numeric histogram over `[start, end)` with ascending buckets.
+    Range {
+        column: String,
+        start: f64,
+        end: f64,
+        width: f64,
+    },
+}
+
+impl FacetRequest {
+    pub fn terms(column: impl Into<String>, limit: usize) -> Self {
+        FacetRequest::Terms {
+            column: column.into(),
+            limit,
+        }
+    }
+
+    pub fn range(column: impl Into<String>, start: f64, end: f64, width: f64) -> Self {
+        FacetRequest::Range {
+            column: column.into(),
+            start,
+            end,
+            width,
+        }
+    }
+
+    pub fn column(&self) -> &str {
+        match self {
+            FacetRequest::Terms { column, .. } | FacetRequest::Range { column, .. } => column,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            FacetRequest::Terms { limit, .. } => {
+                if *limit == 0 {
+                    return Err(SearchError::InvalidQuery(
+                        "terms facet limit must be >= 1".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            FacetRequest::Range {
+                start,
+                end,
+                width,
+                ..
+            } => {
+                if !start.is_finite() || !end.is_finite() || !width.is_finite() {
+                    return Err(SearchError::InvalidQuery(
+                        "range facet bounds and width must be finite".to_string(),
+                    ));
+                }
+                if *width <= 0.0 {
+                    return Err(SearchError::InvalidQuery(
+                        "range facet width must be > 0".to_string(),
+                    ));
+                }
+                if start >= end {
+                    return Err(SearchError::InvalidQuery(
+                        "range facet start must be < end".to_string(),
+                    ));
+                }
+                let buckets = ((*end - *start) / *width).ceil();
+                if !buckets.is_finite() || buckets < 1.0 || buckets > 1024.0 {
+                    return Err(SearchError::InvalidQuery(
+                        "range facet must produce between 1 and 1024 buckets".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacetBucket {
+    pub key: Value,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacetResult {
+    pub column: String,
+    pub buckets: Vec<FacetBucket>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
