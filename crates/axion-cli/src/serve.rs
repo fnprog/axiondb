@@ -54,6 +54,8 @@ pub struct ServeConfig {
     pub online_backup_repo: Option<PathBuf>,
     pub online_backup_prefix: Option<String>,
     pub online_backup_incremental: Option<bool>,
+    pub online_backup_async: Option<bool>,
+    pub online_backup_max_jobs: Option<u64>,
     pub online_backup_key_file: Option<PathBuf>,
     pub online_backup_key_env: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
@@ -95,6 +97,8 @@ impl Default for ServeConfig {
             online_backup_repo: None,
             online_backup_prefix: None,
             online_backup_incremental: None,
+            online_backup_async: None,
+            online_backup_max_jobs: None,
             online_backup_key_file: None,
             online_backup_key_env: None,
             allow_insecure: false,
@@ -530,6 +534,12 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "online_backup_incremental" => {
                 cfg.online_backup_incremental = Some(json_bool(&value, &key)?)
             }
+            "online_backup_async" => {
+                cfg.online_backup_async = Some(json_bool(&value, &key)?)
+            }
+            "online_backup_max_jobs" => {
+                cfg.online_backup_max_jobs = Some(json_u64(&value, &key)?)
+            }
             "online_backup_key_file" => {
                 cfg.online_backup_key_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
@@ -713,6 +723,13 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     Some(require_value(args, &mut i, "--online-backup-prefix")?)
             }
             "--online-backup-incremental" => cfg.online_backup_incremental = Some(true),
+            "--online-backup-async" => cfg.online_backup_async = Some(true),
+            "--online-backup-max-jobs" => {
+                let val = require_value(args, &mut i, "--online-backup-max-jobs")?;
+                cfg.online_backup_max_jobs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --online-backup-max-jobs value: {val}")
+                })?);
+            }
             "--online-backup-key-file" => {
                 cfg.online_backup_key_file = Some(PathBuf::from(require_value(
                     args,
@@ -1040,11 +1057,13 @@ fn load_online_backup_config(
     let Some(repo_dir) = &cfg.online_backup_repo else {
         if cfg.online_backup_prefix.is_some()
             || cfg.online_backup_incremental.is_some()
+            || cfg.online_backup_async.is_some()
+            || cfg.online_backup_max_jobs.is_some()
             || cfg.online_backup_key_file.is_some()
             || cfg.online_backup_key_env.is_some()
         {
             return Err(
-                "online_backup_prefix/online_backup_incremental/online_backup_key_* require online_backup_repo"
+                "online_backup_prefix/online_backup_incremental/online_backup_async/online_backup_max_jobs/online_backup_key_* require online_backup_repo"
                     .to_string(),
             );
         }
@@ -1127,9 +1146,17 @@ fn load_online_backup_config(
             }
             (None, None) => None,
         };
+    let max_jobs = match cfg.online_backup_max_jobs {
+        Some(0) => return Err("online_backup_max_jobs must be > 0".to_string()),
+        Some(value) => usize::try_from(value)
+            .map_err(|_| "online_backup_max_jobs is too large".to_string())?,
+        None => axion_pgwire::DEFAULT_MAX_JOB_HISTORY,
+    };
     let mut online = OnlineBackupConfig::new(repo_dir.clone())
         .with_prefix(prefix)
         .with_incremental(cfg.online_backup_incremental.unwrap_or(false))
+        .with_async_default(cfg.online_backup_async.unwrap_or(false))
+        .with_max_job_history(max_jobs)
         .with_source_data_dir(cfg.data_dir.clone());
     if let Some(key) = data_key {
         online = online.with_source_data_key(key);
@@ -2144,12 +2171,16 @@ mod tests {
         cfg.online_backup_repo = Some(repo.clone());
         cfg.online_backup_prefix = Some("axion".into());
         cfg.online_backup_incremental = Some(true);
+        cfg.online_backup_async = Some(true);
+        cfg.online_backup_max_jobs = Some(7);
         cfg.online_backup_key_file = Some(key_file.clone());
         let prepared = prepare_serve(&cfg).unwrap();
         let online = prepared.pg_config.online_backup.as_ref().unwrap();
         assert_eq!(online.repo_dir, repo);
         assert_eq!(online.prefix, "axion");
         assert!(online.incremental);
+        assert!(online.async_default);
+        assert_eq!(online.max_job_history, 7);
         assert!(online.key_provider.is_some());
         assert_eq!(online.source_data_dir.as_deref(), Some(data_dir.as_path()));
         let debug = format!("{:?}", prepared.pg_config);
@@ -2163,6 +2194,8 @@ mod tests {
         let online = prepared.pg_config.online_backup.as_ref().unwrap();
         assert_eq!(online.prefix, "axion");
         assert!(!online.incremental);
+        assert!(!online.async_default);
+        assert_eq!(online.max_job_history, 100);
         assert!(online.key.is_none() && online.key_provider.is_none());
 
         // Data key is reused as fallback source key for encrypted data dirs.
@@ -2224,6 +2257,11 @@ mod tests {
             .contains("must be a directory"));
         let mut empty_prefix = defaults.clone();
         empty_prefix.online_backup_prefix = Some(String::new());
+        let mut zero_jobs = defaults.clone();
+        zero_jobs.online_backup_max_jobs = Some(0);
+        assert!(prepare_serve(&zero_jobs)
+            .unwrap_err()
+            .contains("online_backup_max_jobs must be > 0"));
         assert!(prepare_serve(&empty_prefix)
             .unwrap_err()
             .contains("online_backup_prefix must not be empty"));

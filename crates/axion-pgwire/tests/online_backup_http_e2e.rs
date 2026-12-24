@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use axion_backup::{restore_backup, verify_backup, RestoreOptions};
+use axion_backup::{restore_backup, verify_backup, BackupPhase, BackupProgress, RestoreOptions};
 use axion_crypto::{CryptoKey, EncryptedEnv, InMemoryKeyProvider, KeyProvider};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::{OnlineBackupConfig, PgClient, PgServer, PgServerConfig};
@@ -520,5 +520,421 @@ fn online_backup_supports_non_owned_engine_via_source_data_dir() {
     .unwrap();
     let mut restored = TableEngine::open(&mut target_env, "axion").unwrap();
     assert_eq!(item_ids(&mut restored), vec![7]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+fn json_u64_field(body: &str, field: &str) -> u64 {
+    let needle = format!("\"{field}\":");
+    let start = body
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing {field} in {body}"))
+        + needle.len();
+    let digits: String = body[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid {field} in {body}"))
+}
+
+fn wait_job_state(admin_addr: SocketAddr, token: &str, id: u64, state: &str) -> String {
+    let path = format!("/backups/jobs/{id}");
+    for _ in 0..1000 {
+        let response = http_request(admin_addr, "GET", &path, Some(token), "");
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected job response: {response}"
+        );
+        let body = response_body(&response);
+        if body.contains(&format!("\"state\":\"{state}\"")) {
+            return body.to_string();
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("job {id} did not reach state {state}");
+}
+
+#[test]
+fn online_backup_async_jobs_progress_restore_retention_and_errors() {
+    let base = temp_dir("async");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let restore_dir = base.join("restore");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    {
+        let mut guard = engine.lock().unwrap();
+        guard
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        guard
+            .execute_sql("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+    }
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(
+            OnlineBackupConfig::new(&repo_dir)
+                .with_incremental(true)
+                .with_max_job_history(2),
+        );
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    for (method, path) in [
+        ("GET", "/backups/jobs"),
+        ("GET", "/backups/jobs/1"),
+        ("POST", "/backups/jobs/1/cancel"),
+        ("POST", "/backups"),
+    ] {
+        let response = http_request(admin_addr, method, path, None, "");
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{method} {path} yielded {response}"
+        );
+    }
+    let wrong = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs",
+        Some("wrong"),
+        "",
+    );
+    assert!(wrong.starts_with("HTTP/1.1 401 Unauthorized"), "{wrong}");
+
+    let missing = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs/999",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(missing.starts_with("HTTP/1.1 404 Not Found"), "{missing}");
+    let missing_cancel = http_request(
+        admin_addr,
+        "POST",
+        "/backups/jobs/999/cancel",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(
+        missing_cancel.starts_with("HTTP/1.1 404 Not Found"),
+        "{missing_cancel}"
+    );
+    let invalid_id = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs/not-a-number",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(
+        invalid_id.starts_with("HTTP/1.1 400 Bad Request"),
+        "{invalid_id}"
+    );
+
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("admin-secret"),
+        r#"{"incremental":false,"async":true}"#,
+    );
+    assert!(
+        submitted.starts_with("HTTP/1.1 202 Accepted"),
+        "{submitted}"
+    );
+    let submitted_body = response_body(&submitted);
+    assert_eq!(json_u64_field(submitted_body, "job_id"), 1);
+    assert!(submitted_body.contains("\"state\":\"queued\""), "{submitted_body}");
+    assert!(
+        submitted_body.contains(&format!("\"location\":\"{}\"", repo_dir.display())),
+        "{submitted_body}"
+    );
+    let done = wait_job_state(admin_addr, "admin-secret", 1, "succeeded");
+    assert!(done.contains("\"phase\":\"complete\""), "{done}");
+    assert!(json_u64_field(&done, "files") >= 1, "{done}");
+    assert!(json_u64_field(&done, "bytes") > 0, "{done}");
+    assert!(json_u64_field(&done, "blobs_written") >= 1, "{done}");
+    assert!(done.contains("\"result\":{\"backup_id\":1"), "{done}");
+    assert!(!done.contains("\"started_at_ms\":null"), "{done}");
+    assert!(!done.contains("\"finished_at_ms\":null"), "{done}");
+    assert!(done.contains("\"error\":null"), "{done}");
+
+    let listed_jobs = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(listed_jobs.starts_with("HTTP/1.1 200 OK"), "{listed_jobs}");
+    assert!(response_body(&listed_jobs).contains("\"job_id\":1"));
+
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_jobs_created_total", &[]),
+        1
+    );
+    assert_eq!(
+        server.metrics().get(
+            "pgwire_online_backup_jobs_completed_total",
+            &[("state", "succeeded")]
+        ),
+        1
+    );
+    assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 1);
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_failures_total", &[]),
+        0
+    );
+    let audit = http_request(admin_addr, "GET", "/audit", Some("admin-secret"), "");
+    assert!(audit.contains("online backup job 1 succeeded"), "{audit}");
+    assert!(!audit.contains("admin-secret"));
+
+    let cancel_done = http_request(
+        admin_addr,
+        "POST",
+        "/backups/jobs/1/cancel",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(
+        cancel_done.starts_with("HTTP/1.1 409 Conflict"),
+        "{cancel_done}"
+    );
+
+    // Job retention cap keeps the newest records and monotonically increasing IDs.
+    for expected_id in [2u64, 3u64] {
+        let response = http_request(
+            admin_addr,
+            "POST",
+            "/backups",
+            Some("admin-secret"),
+            r#"{"incremental":true,"async":true}"#,
+        );
+        assert!(response.starts_with("HTTP/1.1 202 Accepted"), "{response}");
+        assert_eq!(json_u64_field(response_body(&response), "job_id"), expected_id);
+        let done = wait_job_state(admin_addr, "admin-secret", expected_id, "succeeded");
+        assert!(
+            done.contains(&format!("\"backup_id\":{expected_id}")),
+            "{done}"
+        );
+    }
+    let jobs_after = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs",
+        Some("admin-secret"),
+        "",
+    );
+    let jobs_body = response_body(&jobs_after);
+    assert_eq!(jobs_body.matches("\"job_id\":").count(), 2, "{jobs_body}");
+    assert!(jobs_body.contains("\"job_id\":3"), "{jobs_body}");
+    assert!(jobs_body.contains("\"job_id\":2"), "{jobs_body}");
+    assert!(!jobs_body.contains("\"job_id\":1,"), "{jobs_body}");
+    let pruned = http_request(
+        admin_addr,
+        "GET",
+        "/backups/jobs/1",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(pruned.starts_with("HTTP/1.1 404 Not Found"), "{pruned}");
+
+    stop_server(shutdown, worker);
+
+    let mut repo_env = OsEnv::new(repo_dir.clone()).unwrap();
+    let mut restore_env = OsEnv::new(restore_dir.clone()).unwrap();
+    let report = restore_backup(
+        &mut repo_env,
+        "",
+        &mut restore_env,
+        "axion",
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.backup_id, 3);
+    let mut restored = TableEngine::open(&mut restore_env, "axion").unwrap();
+    assert_eq!(item_ids(&mut restored), vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_async_cancel_mid_backup_leaves_no_manifest() {
+    let base = temp_dir("cancel");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    {
+        let mut guard = engine.lock().unwrap();
+        guard
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        guard
+            .execute_sql("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+    }
+    let (seen_tx, seen_rx) = mpsc::channel::<BackupProgress>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let triggered = AtomicBool::new(false);
+    let hook = Arc::new(move |progress: &BackupProgress| {
+        if progress.phase == BackupPhase::Copying
+            && progress.files >= 1
+            && !triggered.swap(true, Ordering::SeqCst)
+        {
+            let _ = seen_tx.send(progress.clone());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(OnlineBackupConfig::new(&repo_dir).with_progress_hook(hook));
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("admin-secret"),
+        r#"{"async":true}"#,
+    );
+    assert!(
+        submitted.starts_with("HTTP/1.1 202 Accepted"),
+        "{submitted}"
+    );
+    let job_id = json_u64_field(response_body(&submitted), "job_id");
+    let progress = seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("backup did not report progress");
+    assert!(progress.files >= 1);
+    assert!(progress.bytes > 0);
+    assert!(progress.blobs_written >= 1);
+
+    let running = http_request(
+        admin_addr,
+        "GET",
+        &format!("/backups/jobs/{job_id}"),
+        Some("admin-secret"),
+        "",
+    );
+    assert!(running.starts_with("HTTP/1.1 200 OK"), "{running}");
+    let running_body = response_body(&running);
+    assert!(running_body.contains("\"state\":\"running\""), "{running_body}");
+    assert!(running_body.contains("\"phase\":\"copying\""), "{running_body}");
+    assert!(
+        json_u64_field(running_body, "files") >= 1,
+        "{running_body}"
+    );
+
+    let cancel = http_request(
+        admin_addr,
+        "POST",
+        &format!("/backups/jobs/{job_id}/cancel"),
+        Some("admin-secret"),
+        "",
+    );
+    assert!(cancel.starts_with("HTTP/1.1 200 OK"), "{cancel}");
+    release_tx.send(()).unwrap();
+
+    let cancelled = wait_job_state(admin_addr, "admin-secret", job_id, "cancelled");
+    assert!(cancelled.contains("\"error\":null"), "{cancelled}");
+    assert!(cancelled.contains("\"result\":null"), "{cancelled}");
+
+    let backups = http_request(
+        admin_addr,
+        "GET",
+        "/backups",
+        Some("admin-secret"),
+        "",
+    );
+    assert!(
+        response_body(&backups).contains("\"backups\":[]"),
+        "{backups}"
+    );
+    assert_eq!(
+        server.metrics().get(
+            "pgwire_online_backup_jobs_completed_total",
+            &[("state", "cancelled")]
+        ),
+        1
+    );
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_failures_total", &[]),
+        0
+    );
+    let audit = http_request(admin_addr, "GET", "/audit", Some("admin-secret"), "");
+    assert!(audit.contains("online backup job 1 cancelled"), "{audit}");
+    stop_server(shutdown, worker);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn online_backup_async_failed_job_reports_safe_error_state() {
+    let base = temp_dir("job_failed");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let repo_file = base.join("repo_file");
+    std::fs::write(&repo_file, b"not a directory").unwrap();
+    let env = OsEnv::new(data_dir).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    let config = PgServerConfig::default()
+        .with_admin_token("safe-admin-token")
+        .with_online_backup(OnlineBackupConfig::new(&repo_file));
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let submitted = http_request(
+        admin_addr,
+        "POST",
+        "/backups",
+        Some("safe-admin-token"),
+        r#"{"async":true}"#,
+    );
+    assert!(
+        submitted.starts_with("HTTP/1.1 202 Accepted"),
+        "{submitted}"
+    );
+    let job_id = json_u64_field(response_body(&submitted), "job_id");
+    let failed = wait_job_state(admin_addr, "safe-admin-token", job_id, "failed");
+    assert!(
+        failed.contains("\"error\":\"failed to open online backup repository"),
+        "{failed}"
+    );
+    assert!(!failed.contains("safe-admin-token"), "{failed}");
+    assert!(failed.contains("\"result\":null"), "{failed}");
+    assert_eq!(
+        server
+            .metrics()
+            .get("pgwire_online_backup_failures_total", &[]),
+        1
+    );
+    assert_eq!(
+        server.metrics().get(
+            "pgwire_online_backup_jobs_completed_total",
+            &[("state", "failed")]
+        ),
+        1
+    );
+    let audit = http_request(
+        admin_addr,
+        "GET",
+        "/audit",
+        Some("safe-admin-token"),
+        "",
+    );
+    assert!(audit.contains(&format!("online backup job {job_id} failed")));
+    assert!(!audit.contains("safe-admin-token"));
+    stop_server(shutdown, worker);
     let _ = std::fs::remove_dir_all(&base);
 }

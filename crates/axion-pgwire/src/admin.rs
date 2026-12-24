@@ -74,7 +74,7 @@ impl AdminHttpServer {
     }
 }
 
-fn json_escape(text: &str) -> String {
+pub(crate) fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -346,21 +346,41 @@ fn create_key_response(state: &AdminState, body: &[u8]) -> (String, String) {
     }
 }
 
-fn parse_backup_create_request(body: &[u8]) -> Result<Option<bool>, String> {
+struct BackupCreateRequest {
+    incremental: Option<bool>,
+    async_requested: Option<bool>,
+}
+
+fn parse_backup_create_request(body: &[u8]) -> Result<BackupCreateRequest, String> {
     let text = std::str::from_utf8(body).map_err(|_| "request body is not UTF-8".to_string())?;
     if text.trim().is_empty() {
-        return Ok(None);
+        return Ok(BackupCreateRequest {
+            incremental: None,
+            async_requested: None,
+        });
     }
     let value = parse_json(text)?;
     let obj = value.as_object()?;
-    if let Some(unknown) = obj.keys().find(|key| key.as_str() != "incremental") {
+    if let Some(unknown) = obj
+        .keys()
+        .find(|key| !matches!(key.as_str(), "incremental" | "async"))
+    {
         return Err(format!("unknown field {unknown}"));
     }
-    match obj.get("incremental") {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
-        Some(_) => Err("field incremental must be a boolean".to_string()),
-    }
+    let incremental = match obj.get("incremental") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(flag)) => Some(*flag),
+        Some(_) => return Err("field incremental must be a boolean".to_string()),
+    };
+    let async_requested = match obj.get("async") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(flag)) => Some(*flag),
+        Some(_) => return Err("field async must be a boolean".to_string()),
+    };
+    Ok(BackupCreateRequest {
+        incremental,
+        async_requested,
+    })
 }
 
 fn backup_kind_str(kind: axion_backup::BackupKind) -> &'static str {
@@ -394,21 +414,27 @@ fn manifest_json(manifest: &axion_backup::BackupManifest) -> String {
 fn online_backup_error_response(
     state: &AdminState,
     err: OnlineBackupError,
+    action: &str,
+    record_failure_metric: bool,
 ) -> (String, String) {
     let status = match err {
         OnlineBackupError::NotConfigured => "400 Bad Request",
         OnlineBackupError::ActiveTransaction => "409 Conflict",
         OnlineBackupError::InvalidRequest(_) => "400 Bad Request",
+        OnlineBackupError::JobNotFound(_) => "404 Not Found",
+        OnlineBackupError::JobNotCancellable(_) => "409 Conflict",
         OnlineBackupError::Engine(_) | OnlineBackupError::Backup(_) => {
             "500 Internal Server Error"
         }
     };
-    state.metrics.inc("pgwire_online_backup_failures_total", &[], 1);
+    if record_failure_metric {
+        state.metrics.inc("pgwire_online_backup_failures_total", &[], 1);
+    }
     let message = err.to_string();
     state.audit.record(
         "admin",
         PgRole::Admin,
-        "POST /backups",
+        action,
         false,
         format!("online backup failed: {message}"),
     );
@@ -425,11 +451,18 @@ fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
             "{\"error\":\"online backup is not configured\"}".to_string(),
         );
     };
-    let incremental = match parse_backup_create_request(body) {
-        Ok(incremental) => incremental,
+    let request = match parse_backup_create_request(body) {
+        Ok(request) => request,
         Err(message) => return json_field_error(message),
     };
-    match hook.create(incremental) {
+    let async_requested = request.async_requested.unwrap_or_else(|| hook.async_default());
+    if async_requested {
+        return match hook.submit(request.incremental) {
+            Ok(job) => ("202 Accepted".to_string(), job.to_json()),
+            Err(err) => online_backup_error_response(state, err, "POST /backups", true),
+        };
+    }
+    match hook.create(request.incremental) {
         Ok(summary) => {
             state.metrics.inc("pgwire_online_backups_total", &[], 1);
             state.metrics.inc(
@@ -455,7 +488,7 @@ fn create_backup_response(state: &AdminState, body: &[u8]) -> (String, String) {
             );
             ("201 Created".to_string(), summary.to_json())
         }
-        Err(err) => online_backup_error_response(state, err),
+        Err(err) => online_backup_error_response(state, err, "POST /backups", true),
     }
 }
 
@@ -485,6 +518,61 @@ fn list_backups_response(state: &AdminState) -> (String, String) {
                 format!("{{\"error\":\"{}\"}}", json_escape(&message)),
             )
         }
+    }
+}
+
+fn list_backup_jobs_response(state: &AdminState) -> (String, String) {
+    let Some(hook) = &state.online_backup else {
+        return (
+            "404 Not Found".to_string(),
+            "{\"error\":\"online backup is not configured\"}".to_string(),
+        );
+    };
+    let jobs = hook.jobs();
+    let mut out = String::from("{\"jobs\":[");
+    for (idx, job) in jobs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&job.to_json());
+    }
+    out.push_str("]}");
+    ("200 OK".to_string(), out)
+}
+
+fn backup_job_response(state: &AdminState, id: u64) -> (String, String) {
+    let Some(hook) = &state.online_backup else {
+        return (
+            "404 Not Found".to_string(),
+            "{\"error\":\"online backup is not configured\"}".to_string(),
+        );
+    };
+    match hook.job(id) {
+        Some(job) => ("200 OK".to_string(), job.to_json()),
+        None => online_backup_error_response(
+            state,
+            OnlineBackupError::JobNotFound(id),
+            "GET /backups/jobs",
+            false,
+        ),
+    }
+}
+
+fn cancel_backup_job_response(state: &AdminState, id: u64) -> (String, String) {
+    let Some(hook) = &state.online_backup else {
+        return (
+            "400 Bad Request".to_string(),
+            "{\"error\":\"online backup is not configured\"}".to_string(),
+        );
+    };
+    match hook.cancel(id) {
+        Ok(job) => ("200 OK".to_string(), job.to_json()),
+        Err(err) => online_backup_error_response(
+            state,
+            err,
+            "POST /backups/jobs/cancel",
+            false,
+        ),
     }
 }
 
@@ -596,6 +684,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             let (status, body) = create_backup_response(&state, &body);
             respond(&mut stream, &status, "application/json", &body);
         }
+        ("GET", "/backups/jobs") => {
+            let (status, body) = list_backup_jobs_response(&state);
+            respond(&mut stream, &status, "application/json", &body);
+        }
         ("GET", "/quotas") => {
             let body = state.quotas.to_json();
             respond(&mut stream, "200 OK", "application/json", &body);
@@ -625,6 +717,52 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             "{\"error\":\"method not allowed\"}",
         ),
         _ => {
+            if let Some(rest) = path.strip_prefix("/backups/jobs/") {
+                if let Some(id_encoded) = rest.strip_suffix("/cancel") {
+                    if method != "POST" {
+                        respond(
+                            &mut stream,
+                            "405 Method Not Allowed",
+                            "application/json",
+                            "{\"error\":\"method not allowed\"}",
+                        );
+                        return;
+                    }
+                    let Ok(id) = id_encoded.parse::<u64>() else {
+                        respond(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid backup job id\"}",
+                        );
+                        return;
+                    };
+                    let (status, body) = cancel_backup_job_response(&state, id);
+                    respond(&mut stream, &status, "application/json", &body);
+                    return;
+                }
+                if method != "GET" {
+                    respond(
+                        &mut stream,
+                        "405 Method Not Allowed",
+                        "application/json",
+                        "{\"error\":\"method not allowed\"}",
+                    );
+                    return;
+                }
+                let Ok(id) = rest.parse::<u64>() else {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"invalid backup job id\"}",
+                    );
+                    return;
+                };
+                let (status, body) = backup_job_response(&state, id);
+                respond(&mut stream, &status, "application/json", &body);
+                return;
+            }
             if let Some(id_encoded) = path.strip_prefix("/qos/cancel/") {
                 if method != "POST" {
                     respond(
@@ -778,6 +916,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                     | "/config"
                     | "/keys"
                     | "/backups"
+                    | "/backups/jobs"
                     | "/quotas"
                     | "/qos"
             ) {

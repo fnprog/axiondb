@@ -36,6 +36,13 @@ blobs, which are ignored by listing/restore and cleaned by pruning.
 - `backup_table_engine_owned(&mut engine, repo_env, repo_prefix, &BackupOptions)` — same
   online backup for an engine opened with `open_owned*`; temporarily borrows the engine's own
   (possibly encrypted) environment and always restores it before returning.
+- `backup_table_engine_with_progress` / `backup_table_engine_owned_with_progress` (and
+  `backup_row_store_with_progress`) — same signatures plus a progress callback receiving
+  `BackupProgress { phase, files, bytes, blobs_written, blobs_reused }` with phases
+  `preparing`, `copying`, `committing`, `complete`. Returning `false` cooperatively cancels
+  between files/blobs with `BackupError::Cancelled`; a cancelled or failed backup never writes
+  a new manifest (content-addressed blobs may remain for pruning). Existing
+  `backup_table_engine*` signatures stay unchanged and always complete.
 - `backup_row_store(source_env, &mut store, repo_env, repo_prefix, &BackupOptions)` —
   copies the active `RowStore` manifest, snapshot (`.snap.<lsn>`), and WAL segment.
 - `BackupOptions { incremental, key, key_provider }` — `incremental` reuses blobs from
@@ -57,7 +64,7 @@ blobs, which are ignored by listing/restore and cleaned by pruning.
   files), and deterministic tick-based scheduling over `Environment::now`.
 
 Errors are returned as `BackupError` (`Io`, `MalformedManifest`, `UnsupportedVersion`,
-`CorruptBackup`, `NotFound`, `Encryption`, `Schema`, `InvalidArgument`). Manifest decoding is
+`CorruptBackup`, `NotFound`, `Encryption`, `Schema`, `InvalidArgument`, `Cancelled`). Manifest decoding is
 bounds-checked and rejects bad magic/version/CRC, inconsistent kind/parent, duplicate or
 unsafe suffixes, invalid blob names, and trailing bytes.
 
@@ -118,6 +125,10 @@ reporting success.
 - `prefix`: storage prefix metadata (default `axion`; the engine's active storage prefix
   files are captured by `backup_table_engine`);
 - `incremental`: default kind for backups when the request does not specify one;
+- `async_default`: default for `POST /backups` when the request omits `async` (default
+  `false`, preserving synchronous behavior);
+- `max_job_history`: maximum terminal background job records retained for `/backups/jobs`
+  (default 100; oldest finished jobs are pruned first, never active jobs);
 - `key` (raw 32-byte key) or `key_provider` (`Arc<dyn KeyProvider>`) for encrypted backups;
 - optional `source_data_dir` / `source_data_key` for a separate read source environment when
   the engine was not opened with `open_owned*` (for example plaintext `OsEnv` or
@@ -128,35 +139,81 @@ reporting success.
 uses), exposes `run_exclusive` for safe engine-locked work, and `create_online_backup`.
 The admin HTTP endpoints require the admin bearer token like other non-health routes:
 
-- `POST /backups` — creates a backup while holding the engine mutex (SQL queries block during
-  the backup; no concurrent mutation). Optional JSON body `{"incremental":true|false}`
-  overrides the configured default. Returns `201 Created` with
-  `{backup_id, kind, checkpoint_lsn, backup_lsn, files, blobs_written, blobs_reused}`.
-  Returns `409 Conflict` when any session transaction is active, `400 Bad Request` when online
-  backup is not configured or the body is invalid, and `500` with a safe error message on I/O
-  or backup failure. Success/failure increments `pgwire_online_backups_total` /
-  `pgwire_online_backup_failures_total` and appends a secret-free audit entry.
+- `POST /backups` — creates a backup. Optional JSON body
+  `{"incremental":true|false,"async":true|false}` overrides the configured defaults.
+  * Synchronous (default, `async:false` or omitted): holds the engine mutex during the copy;
+    SQL queries block during the backup, no concurrent mutation. Returns `201 Created` with
+    `{backup_id, kind, checkpoint_lsn, backup_lsn, files, blobs_written, blobs_reused}`.
+    Any active session transaction is rejected with `409 Conflict`.
+  * Asynchronous (`async:true`, or omitted when `async_default` is enabled): returns
+    `202 Accepted` immediately without locking the engine or blocking HTTP, with a job record
+    `{job_id, state, incremental, location, progress:{phase,files,bytes,blobs_written,blobs_reused},
+    created_at_ms, started_at_ms, finished_at_ms, result, error}` (`location` is the backup
+    repository directory). A background worker thread then acquires the same engine mutex and
+    runs the copy, so SQL still pauses during the engine-locked copy phase; a queued job waits
+    for the lock. Active transactions are rejected when the worker runs (the job transitions to
+    `failed` with a safe error instead of taking an inconsistent snapshot). Job states are
+    `queued`, `running`, `succeeded`, `failed`, `cancelled` with monotonic numeric `job_id`s and
+    wall-clock millisecond timestamps.
+    Returns `400 Bad Request` when online backup is not configured or the body is invalid.
+  * Success/failure/cancellation increments `pgwire_online_backups_total` (success),
+    `pgwire_online_backup_failures_total` (failed jobs / synchronous failures),
+    `pgwire_online_backup_jobs_created_total`,
+    `pgwire_online_backup_jobs_completed_total{state="succeeded|failed|cancelled"}`, and
+    `pgwire_online_backup_jobs_cancel_requests_total`, and appends secret-free audit entries.
+    Errors never include keys or tokens.
 - `GET /backups` — lists repository manifests (`{"backups":[...]}` sorted by backup id) using
   the configured key/provider; `404` when online backup is not configured, `500` on repository
   key/I/O errors.
+- `GET /backups/jobs` — lists retained background jobs in ascending `job_id` order
+  (`{"jobs":[...]}`); `404` when online backup is not configured.
+- `GET /backups/jobs/{id}` — returns one job record with its latest progress snapshot and
+  result/error; `404` for an unknown or pruned job id, `400` for a non-numeric id.
+- `POST /backups/jobs/{id}/cancel` — requests cooperative cancellation of a `queued` or
+  `running` job (returns `200` with the job record; cancellation takes effect between
+  files/blobs and never commits a new manifest, though unreferenced content-addressed blobs
+  may remain for `backup prune`). Terminal jobs return `409 Conflict`; unknown ids return
+  `404 Not Found`. The job finishes in state `cancelled`. The progress callback observes
+  cancellation cooperatively, so a single in-flight file/blob completes before stopping.
 
 CLI configuration (`axion serve --config serve.json` or flags):
 `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`,
+`online_backup_async` (`--online-backup-async`, default `false`), `online_backup_max_jobs`
+(`--online-backup-max-jobs`, default `100`, must be `> 0`),
 `online_backup_key_file` / `online_backup_key_env` (backup key ring; mutually exclusive).
 The source environment reuses the server's `data_key_file` / `data_key_env` key. The
 repository directory is validated before bind (must not be a file), and key rings are loaded
 and validated at startup.
 
-Example:
+Examples:
 
 ```sh
+# synchronous backup (SQL pauses during copy)
 curl -fsS -X POST http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"incremental":true}'
 curl -fsS http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+
+# asynchronous background job (returns 202 immediately; SQL still pauses during lock copy)
+curl -fsS -X POST http://127.0.0.1:9090/backups \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"incremental":true,"async":true}'
+# -> 202 {"job_id":1,"state":"queued","location":"/var/backups/axion",...}
+curl -fsS http://127.0.0.1:9090/backups/jobs \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+curl -fsS http://127.0.0.1:9090/backups/jobs/1 \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+# -> 200 {"job_id":1,"state":"running","progress":{"phase":"copying","files":...},...}
+curl -fsS -X POST http://127.0.0.1:9090/backups/jobs/1/cancel \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+# -> 200 {...}; job later reports state cancelled and no manifest is committed
 ```
+
+All non-health admin routes, including the backup job endpoints, require the admin bearer
+token when `admin_token` is configured (`401 Unauthorized` otherwise).
 
 `axion serve` still holds the exclusive `.axion.lock` for its lifetime; online backups run
 inside the server process under the engine lock, so they do not try to reacquire that lock
