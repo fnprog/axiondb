@@ -15,7 +15,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-hal` | Hardware Abstraction Layer (`Environment`, `StorageFile`, `AsyncStorageFile`, `Scheduler`, `Network`), `SimEnv` fault-injecting simulator with async buffer-ownership checks, `OsEnv` filesystem + Linux `io_uring` prototype backend, Castagnoli CRC32C, and Xoshiro256++ `DeterministicRng`. |
 | `axion-wal` | Write-Ahead Log with 20-byte CRC32C-framed records, torn-tail truncation recovery, and the DST crash-recovery harness. |
 | `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
-| `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, optional `axion-crypto` envelope/KMS encryption, and primary→standby DR replication with verified promotion. |
+| `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, optional `axion-crypto` envelope/KMS encryption, repository-wide resumable key rewrap (`axion backup rewrap`), and primary→standby DR replication with verified promotion. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
 | `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, query includes/aggregates, shared client groups, and shape coverage/eviction policy, and versioned wire framing over `RowStore`. |
@@ -25,12 +25,12 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sync-sharded` | Deterministic table-sharded multi-authority routing wrapper around `axion-sync` with fan-in reads and metadata fan-out. |
 | `axion-sync-relay` | Std-only HTTP relay tier proxying sync batches to an upstream authority. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, cross-shard two-phase-commit transactions, versioned token routing with split/move/merge resharding, and bounded-staleness follower reads. |
-| `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine with valid/system-time bitemporal queries, per-session interactive transactions/isolation levels, triggers, UDFs, generated columns and CDC/history. |
-| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, scoped salted-hash API keys and tenant tokens, JWT HS256/RS256 and LDAP/password authenticators, RBAC/table/index scopes, claim and tenant-isolation RLS, per-session transactions, deterministic quotas and QoS classes/timeouts/cancellation, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`/`SHOW QOS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
+| `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine with materialized views, `CASE`/`CAST`/arithmetic expressions, valid/system-time bitemporal queries, per-session interactive transactions/isolation levels, triggers, UDFs, generated columns and CDC/history. |
+| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, `COPY TO/FROM` text/CSV, extended-protocol binary result formats, scoped salted-hash API keys and tenant tokens, JWT HS256/RS256/ES256 (static JWKS or OIDC discovery) and LDAP/password authenticators (StartTLS/LDAPS/search), RBAC/table/index scopes, claim and tenant-isolation RLS, per-session transactions, deterministic quotas and QoS classes/timeouts/cancellation, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`/`SHOW QOS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `POST /query-arrow` (alias `/adbc`) deterministic Arrow IPC stream responses, `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, SQLSTATE errors, and a minimal `axion-sql-client` CLI. |
 | `axion-cdc-connectors` | Std-only external CDC sources and sinks: tailed NDJSON files with offset/dedupe checkpoints, HTTP cursor polling, PostgreSQL logical-replication (`pgoutput`) and Kafka wire-protocol source/sink subsets, rotating JSONL sink, retrying HTTP webhook sink, and checkpointed at-least-once `SinkDispatcher` over `ChangeSink`/`deliver_changes`/changefeeds. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
-| `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
+| `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, filter/projection/aggregate scans, and std-only AWS SigV4 signing. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
 | `axion-search` | Optional deterministic search module: BM25 with phrase/prefix/trigram boosts, deterministic HNSW vector index with quantization/incremental persistence, bitset filter planner, exact/IVF vectors with residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
@@ -213,11 +213,14 @@ configure the deterministic BM25/vector index.
 - `POST /search/query`: `{"index":"docs","text":"walrus","vector":[1,0],"filter":"lang = 'en'","hybrid":{"method":"rrf","k":60},"limit":5}`
 - `GET /search/indexes`: `{"indexes":["docs"]}`
 
-Limitations: table-bound SQL indexes are rebuilt explicitly with `SEARCH REFRESH` (no automatic
-trigger/index maintenance); direct CLI/HTTP snapshots are independent of SQL table indexes; SQL
-search statements cannot be mixed with normal statements in one multi-statement query; vector
-columns in SQL tables are text-encoded arrays. SQL and HTTP metadata filters are pushed into the
-deterministic `axion-search` filter evaluator over declared metadata attributes.
+Table-bound SQL indexes support opt-in `WITH (auto_refresh = true)` incremental CDC-backed
+refresh, explicit `SEARCH REFRESH [INCREMENTAL|FULL]`, deterministic regex (`SEARCH ... REGEX`),
+geo filters (`WITHIN ... KM OF`, `IN BBOX`), and term/range `FACET` queries. Limitations: direct
+CLI/HTTP snapshots are independent of SQL table indexes; SQL search statements cannot be mixed
+with normal statements in one multi-statement query; vector columns in SQL tables are
+text-encoded arrays; incremental refresh falls back to a full rebuild if the CDC cursor has been
+pruned. SQL and HTTP metadata filters are pushed into the deterministic `axion-search` filter
+evaluator over declared metadata attributes.
 
 ## Local-First Web Example & TypeScript Client
 
