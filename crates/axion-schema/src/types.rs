@@ -601,6 +601,17 @@ impl ForeignKeyDef {
     }
 }
 
+/// Declares the application-time (valid-time) period columns of a table.
+///
+/// The period is half-open `[from_column, to_column)`; the FROM column is
+/// non-null and must be NOT NULL, while the TO column may be NULL to mean
+/// an open-ended (currently valid) interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidTimeDef {
+    pub from_column: String,
+    pub to_column: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     pub id: u32,
@@ -611,16 +622,19 @@ pub struct TableSchema {
     pub next_index_id: u16,
     pub checks: Vec<CheckDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
+    pub valid_time: Option<ValidTimeDef>,
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 7;
+const SCHEMA_VERSION: u8 = 8;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
 const SCHEMA_VERSION_V4: u8 = 4;
 const SCHEMA_VERSION_V5: u8 = 5;
 const SCHEMA_VERSION_V6: u8 = 6;
+const SCHEMA_VERSION_V7: u8 = 7;
+const SCHEMA_VERSION_V8: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyV5Layout {
@@ -807,6 +821,17 @@ impl TableSchema {
             }
         }
 
+        if version >= SCHEMA_VERSION_V8 {
+            match &self.valid_time {
+                None => buf.push(0),
+                Some(valid_time) => {
+                    buf.push(1);
+                    write_str(&mut buf, &valid_time.from_column);
+                    write_str(&mut buf, &valid_time.to_column);
+                }
+            }
+        }
+
         buf
     }
 
@@ -865,7 +890,9 @@ impl TableSchema {
                 }))
             }
             SCHEMA_VERSION_V6 => Self::decode_with_layout(bytes, V6_LAYOUT),
-            SCHEMA_VERSION => Self::decode_with_layout(bytes, CURRENT_LAYOUT),
+            SCHEMA_VERSION_V7 | SCHEMA_VERSION_V8 => {
+                Self::decode_with_layout(bytes, CURRENT_LAYOUT)
+            }
             _ => Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             )),
@@ -1069,6 +1096,27 @@ impl TableSchema {
             }
         }
 
+        let valid_time = if version >= SCHEMA_VERSION_V8 {
+            match r.read_u8()? {
+                0 => None,
+                1 => {
+                    let from_column = r.read_str()?;
+                    let to_column = r.read_str()?;
+                    Some(ValidTimeDef {
+                        from_column,
+                        to_column,
+                    })
+                }
+                tag => {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "invalid valid-time tag {tag}"
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+
         if r.pos != bytes.len() {
             return Err(SchemaError::CorruptCatalog(
                 "trailing bytes in TableSchema".to_string(),
@@ -1084,6 +1132,7 @@ impl TableSchema {
             next_index_id,
             checks,
             foreign_keys,
+            valid_time,
         })
     }
 }
@@ -1330,6 +1379,7 @@ mod tests {
             next_index_id: 2,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            valid_time: None,
         }
     }
 
@@ -1352,7 +1402,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, generated);
 
-        let mut with_fk = base;
+        let mut with_fk = base.clone();
         with_fk.foreign_keys.push(ForeignKeyDef {
             name: "fk".to_string(),
             column: "id".to_string(),
@@ -1366,8 +1416,20 @@ mod tests {
         let decoded_v6 = TableSchema::decode(&with_fk.encode_version(6)).unwrap();
         assert_eq!(decoded_v6.foreign_keys[0].on_update, FkAction::Restrict);
         assert_eq!(decoded_v6.foreign_keys[0].extra_columns, vec!["name"]);
-        let decoded_v7 = TableSchema::decode(&with_fk.encode()).unwrap();
+        let decoded_v7 = TableSchema::decode(&with_fk.encode_version(7)).unwrap();
         assert_eq!(decoded_v7, with_fk);
+        assert_eq!(decoded_v7.valid_time, None);
+        let decoded_v8 = TableSchema::decode(&with_fk.encode()).unwrap();
+        assert_eq!(decoded_v8, with_fk);
+        assert_eq!(decoded_v8.valid_time, None);
+
+        let mut valid_time = base.clone();
+        valid_time.valid_time = Some(ValidTimeDef {
+            from_column: "id".to_string(),
+            to_column: "name".to_string(),
+        });
+        let decoded = TableSchema::decode(&valid_time.encode()).unwrap();
+        assert_eq!(decoded, valid_time);
 
         let mut composite_v5 = with_fk.clone();
         composite_v5.foreign_keys[0].on_update = FkAction::Restrict;

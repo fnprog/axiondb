@@ -24,7 +24,7 @@ use crate::sql::render_trigger_sql;
 use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
-    RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, Value,
+    RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 /// Maximum number of nested trigger invocations allowed for one SQL statement.
@@ -125,7 +125,7 @@ fn schema_fingerprint_v5_layout(
 }
 
 fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
-    schema_fingerprint_version(schemas, 7)
+    schema_fingerprint_version(schemas, 8)
 }
 
 fn push_len_str(out: &mut Vec<u8>, value: &str) {
@@ -265,6 +265,52 @@ fn tuples_equal(a: &[Value], b: &[Value]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(x, y)| cmp_value(x, y) == std::cmp::Ordering::Equal)
+}
+
+fn validate_valid_time_def(
+    table: &str,
+    columns: &[ColumnDef],
+    valid_time: &ValidTimeDef,
+) -> Result<(), SchemaError> {
+    if valid_time.from_column == valid_time.to_column {
+        return Err(SchemaError::ParseError(format!(
+            "VALID TIME on table \"{table}\" requires two distinct columns"
+        )));
+    }
+    let from_idx = columns
+        .iter()
+        .position(|c| c.name == valid_time.from_column)
+        .ok_or_else(|| SchemaError::ColumnNotFound(valid_time.from_column.clone()))?;
+    let to_idx = columns
+        .iter()
+        .position(|c| c.name == valid_time.to_column)
+        .ok_or_else(|| SchemaError::ColumnNotFound(valid_time.to_column.clone()))?;
+    let from = &columns[from_idx];
+    let to = &columns[to_idx];
+    if !matches!(from.col_type, ColumnType::Date | ColumnType::Timestamp)
+        || !matches!(to.col_type, ColumnType::Date | ColumnType::Timestamp)
+    {
+        return Err(SchemaError::ParseError(format!(
+            "VALID TIME columns on table \"{table}\" must be DATE or TIMESTAMP"
+        )));
+    }
+    if from.col_type != to.col_type {
+        return Err(SchemaError::ParseError(format!(
+            "VALID TIME columns on table \"{table}\" must have the same type"
+        )));
+    }
+    if from.generated.is_some() || to.generated.is_some() {
+        return Err(SchemaError::ParseError(format!(
+            "VALID TIME columns on table \"{table}\" cannot be generated"
+        )));
+    }
+    if from.nullable {
+        return Err(SchemaError::ParseError(format!(
+            "VALID TIME FROM column \"{}\" on table \"{table}\" must be NOT NULL",
+            from.name
+        )));
+    }
+    Ok(())
 }
 
 struct PendingChange {
@@ -530,7 +576,7 @@ impl<E: Environment> TableEngine<E> {
             Some(info) => {
                 let current = schema_fingerprint(&schemas);
                 let legacy_match = info.fingerprint != current
-                    && ((1..=6u8)
+                    && ((1..=7u8)
                         .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v))
                         || [
                             crate::types::LegacyV5Layout::Composite,
@@ -1242,10 +1288,34 @@ impl<E: Environment> TableEngine<E> {
     pub fn create_table_with_unique_constraints(
         &mut self,
         name: &str,
+        columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
+        unique_constraints: Vec<Vec<String>>,
+        foreign_keys: Vec<ForeignKeyDef>,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        self.create_table_with_valid_time_and_constraints(
+            name,
+            columns,
+            checks,
+            unique_constraints,
+            foreign_keys,
+            None,
+            if_not_exists,
+        )
+    }
+
+    /// Creates a table, optionally declaring a valid-time period over two
+    /// DATE/TIMESTAMP columns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_table_with_valid_time_and_constraints(
+        &mut self,
+        name: &str,
         mut columns: Vec<ColumnDef>,
         checks: Vec<CheckDef>,
         unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
+        valid_time: Option<ValidTimeDef>,
         if_not_exists: bool,
     ) -> Result<TableSchema, SchemaError> {
         if self.store.get(&catalog_table_key(name))?.is_some() {
@@ -1331,6 +1401,9 @@ impl<E: Environment> TableEngine<E> {
             self.validate_foreign_key(name, &columns, &fk)?;
             normalized_fks.push(fk);
         }
+        if let Some(valid_time) = &valid_time {
+            validate_valid_time_def(name, &columns, valid_time)?;
+        }
         let table_id = self.next_table_id()?;
 
         let mut indexes = Vec::new();
@@ -1404,6 +1477,7 @@ impl<E: Environment> TableEngine<E> {
             next_index_id,
             checks: normalized_checks,
             foreign_keys: normalized_fks,
+            valid_time,
         };
         for idx in 0..schema.columns.len() {
             if schema.columns[idx].generated.is_some() {
@@ -1949,6 +2023,13 @@ impl<E: Environment> TableEngine<E> {
                 "cannot drop primary key column \"{column_name}\""
             )));
         }
+        if schema.valid_time.as_ref().is_some_and(|vt| {
+            vt.from_column == column_name || vt.to_column == column_name
+        }) {
+            return Err(SchemaError::ParseError(format!(
+                "cannot drop column \"{column_name}\": part of the VALID TIME period"
+            )));
+        }
         if schema.checks.iter().any(|c| c.column == column_name) {
             return Err(SchemaError::ParseError(format!(
                 "cannot drop column \"{column_name}\": referenced by CHECK constraint"
@@ -2069,6 +2150,14 @@ impl<E: Environment> TableEngine<E> {
                         if col == old_name {
                             *col = new_name.to_string();
                         }
+                    }
+                }
+                if let Some(vt) = &mut schema.valid_time {
+                    if vt.from_column == old_name {
+                        vt.from_column = new_name.to_string();
+                    }
+                    if vt.to_column == old_name {
+                        vt.to_column = new_name.to_string();
                     }
                 }
                 changed_names.insert(schema.name.clone());
@@ -2796,6 +2885,33 @@ impl<E: Environment> TableEngine<E> {
                 });
             }
         }
+        if let Some(valid_time) = &schema.valid_time {
+            let from_idx = schema.column_index(&valid_time.from_column).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "VALID TIME FROM column \"{}\" is missing on table \"{}\"",
+                    valid_time.from_column, schema.name
+                ))
+            })?;
+            let to_idx = schema.column_index(&valid_time.to_column).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "VALID TIME TO column \"{}\" is missing on table \"{}\"",
+                    valid_time.to_column, schema.name
+                ))
+            })?;
+            let from = &coerced[from_idx];
+            let to = &coerced[to_idx];
+            if from.is_null() {
+                return Err(SchemaError::NotNullViolation {
+                    column: valid_time.from_column.clone(),
+                });
+            }
+            if !to.is_null() && cmp_value(from, to) != std::cmp::Ordering::Less {
+                return Err(SchemaError::CheckViolation {
+                    table: schema.name.clone(),
+                    constraint: "valid_time_interval".to_string(),
+                });
+            }
+        }
         Ok(coerced)
     }
 
@@ -3328,6 +3444,39 @@ impl<E: Environment> TableEngine<E> {
 mod tests {
     use super::*;
     use axion_hal::{FaultConfig, SimEnv};
+
+    #[test]
+    fn legacy_v7_catalog_with_old_fingerprint_opens() {
+        let mut env = SimEnv::new(9912, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "legacy_v7").unwrap();
+        engine
+            .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        let schema = engine.get_table("t").unwrap();
+        let legacy_bytes = schema.encode_version(7);
+        let legacy_fp = schema_fingerprint_version(std::slice::from_ref(&schema), 7);
+        let meta = CatalogInfo {
+            format_version: 1,
+            schema_version: 1,
+            fingerprint: legacy_fp,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key("t"), legacy_bytes);
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        engine.store.apply_batch(&batch).unwrap();
+        engine.store.flush().unwrap();
+        drop(engine);
+
+        let mut reopened = TableEngine::open(&mut env, "legacy_v7").unwrap();
+        assert_eq!(reopened.get_table("t").unwrap().valid_time, None);
+        reopened
+            .execute_sql("INSERT INTO t VALUES (1, 'ok');")
+            .unwrap();
+        assert_eq!(
+            reopened.scan_table("t").unwrap(),
+            vec![vec![Value::Int(1), Value::Text("ok".into())]]
+        );
+    }
 
     #[test]
     fn legacy_v4_catalog_with_old_fingerprint_opens() {
