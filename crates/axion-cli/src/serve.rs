@@ -27,6 +27,8 @@ pub struct ServeConfig {
     pub maintenance_interval_ms: u64,
     pub admin_addr: Option<String>,
     pub admin_token: Option<String>,
+    pub admin_tls_cert: Option<PathBuf>,
+    pub admin_tls_key: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub require_tls: Option<bool>,
@@ -58,6 +60,10 @@ pub struct ServeConfig {
     pub online_backup_key_env: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
     pub allow_insecure: bool,
+    /// CLI-only path of the startup config file, if any (never read from JSON).
+    pub config_path: Option<PathBuf>,
+    /// CLI-only original `serve` args used to re-read the same config on SIGHUP.
+    pub reload_args: Option<Vec<String>>,
 }
 
 impl Default for ServeConfig {
@@ -68,6 +74,8 @@ impl Default for ServeConfig {
             maintenance_interval_ms: 1_000,
             admin_addr: None,
             admin_token: None,
+            admin_tls_cert: None,
+            admin_tls_key: None,
             tls_cert: None,
             tls_key: None,
             require_tls: None,
@@ -98,6 +106,8 @@ impl Default for ServeConfig {
             online_backup_key_file: None,
             online_backup_key_env: None,
             allow_insecure: false,
+            config_path: None,
+            reload_args: None,
         }
     }
 }
@@ -478,6 +488,12 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "admin_addr" => cfg.admin_addr = Some(json_string(&value, &key)?),
             "admin_token" => cfg.admin_token = Some(json_string(&value, &key)?),
+            "admin_tls_cert" => {
+                cfg.admin_tls_cert = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "admin_tls_key" => {
+                cfg.admin_tls_key = Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "tls_cert" => cfg.tls_cert = Some(PathBuf::from(json_string(&value, &key)?)),
             "tls_key" => cfg.tls_key = Some(PathBuf::from(json_string(&value, &key)?)),
             "require_tls" => cfg.require_tls = Some(json_bool(&value, &key)?),
@@ -599,6 +615,20 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--admin-addr" => cfg.admin_addr = Some(require_value(args, &mut i, "--admin-addr")?),
             "--admin-token" => {
                 cfg.admin_token = Some(require_value(args, &mut i, "--admin-token")?)
+            }
+            "--admin-tls-cert" => {
+                cfg.admin_tls_cert = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--admin-tls-cert",
+                )?))
+            }
+            "--admin-tls-key" => {
+                cfg.admin_tls_key = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--admin-tls-key",
+                )?))
             }
             "--tls-cert" => {
                 cfg.tls_cert = Some(PathBuf::from(require_value(args, &mut i, "--tls-cert")?))
@@ -734,6 +764,8 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
         i += 1;
     }
 
+    cfg.config_path = config_path;
+    cfg.reload_args = Some(args.to_vec());
     Ok(cfg)
 }
 
@@ -1299,6 +1331,30 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             ));
         }
     }
+    let admin_tls = match (&cfg.admin_tls_cert, &cfg.admin_tls_key) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("admin_tls_cert is set without admin_tls_key; both are required".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("admin_tls_key is set without admin_tls_cert; both are required".to_string())
+        }
+        (Some(cert_path), Some(key_path)) => {
+            let cert = fs::read(cert_path).map_err(|e| {
+                format!("failed to read admin_tls_cert {}: {e}", cert_path.display())
+            })?;
+            let key = fs::read(key_path).map_err(|e| {
+                format!("failed to read admin_tls_key {}: {e}", key_path.display())
+            })?;
+            let loaded = load_tls_config(&cert, &key)
+                .map_err(|e| format!("invalid admin TLS cert/key configuration: {e}"))?;
+            Some(loaded)
+        }
+    };
+    if admin_tls.is_some() && cfg.admin_addr.is_none() {
+        return Err("admin_tls_cert and admin_tls_key require admin_addr".to_string());
+    }
+    pg.admin_tls = admin_tls;
     if let Some(token) = &cfg.admin_token {
         if token.is_empty() {
             return Err("admin_token must not be empty".to_string());
@@ -1332,6 +1388,63 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
 // Server startup
 // ---------------------------------------------------------------------------
 
+fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(), String> {
+    let mut changed = Vec::new();
+    macro_rules! check_immutable {
+        ($field:ident) => {
+            if old.$field != new.$field {
+                changed.push(stringify!($field));
+            }
+        };
+    }
+    check_immutable!(addr);
+    check_immutable!(data_dir);
+    check_immutable!(maintenance_interval_ms);
+    check_immutable!(admin_addr);
+    check_immutable!(data_key_file);
+    check_immutable!(data_key_env);
+    check_immutable!(api_keys_file);
+    check_immutable!(audit_file);
+    check_immutable!(quota_file);
+    check_immutable!(metrics_file);
+    check_immutable!(max_connections);
+    check_immutable!(read_timeout_ms);
+    check_immutable!(write_timeout_ms);
+    check_immutable!(idle_timeout_ms);
+    check_immutable!(shutdown_grace_ms);
+    check_immutable!(online_backup_repo);
+    check_immutable!(online_backup_prefix);
+    check_immutable!(online_backup_incremental);
+    check_immutable!(online_backup_key_file);
+    check_immutable!(online_backup_key_env);
+    check_immutable!(allow_insecure);
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot reload immutable config key(s): {} (restart required)",
+            changed.join(", ")
+        ))
+    }
+}
+
+fn reload_serve_config(
+    cfg: &ServeConfig,
+    expected_data_key: Option<CryptoKey>,
+) -> Result<PreparedServe, String> {
+    let args = cfg
+        .reload_args
+        .as_deref()
+        .ok_or_else(|| "no startup arguments captured for reload".to_string())?;
+    let new_cfg = parse_serve_args(args)?;
+    validate_reload_immutable(cfg, &new_cfg)?;
+    let prepared = prepare_serve(&new_cfg)?;
+    if prepared.data_key != expected_data_key {
+        return Err("data key change requires restart".to_string());
+    }
+    Ok(prepared)
+}
+
 pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), String> {
     if cfg.allow_insecure {
         eprintln!(
@@ -1340,17 +1453,24 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     }
     let _data_lock = crate::lock::DataDirLock::acquire(&cfg.data_dir)
         .map_err(|e| format!("cannot start server: {e}"))?;
-    match prepared.data_key {
+    let expected_data_key = prepared.data_key;
+    match expected_data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
             let encrypted = EncryptedEnv::new(env, key);
-            serve_with_env(encrypted, cfg, prepared.pg_config, "encrypted")
+            serve_with_env(
+                encrypted,
+                cfg,
+                prepared.pg_config,
+                "encrypted",
+                expected_data_key,
+            )
         }
         None => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
-            serve_with_env(env, cfg, prepared.pg_config, "plaintext")
+            serve_with_env(env, cfg, prepared.pg_config, "plaintext", None)
         }
     }
 }
@@ -1361,6 +1481,7 @@ mod shutdown_signal {
     use std::ffi::c_void;
 
     static SHUTDOWN_SLOT: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+    static RELOAD_SLOT: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 
     extern "C" {
         fn signal(signum: i32, handler: *mut c_void) -> *mut c_void;
@@ -1376,21 +1497,39 @@ mod shutdown_signal {
         }
     }
 
-    pub fn install(shutdown: Arc<AtomicBool>) {
-        // SIGINT/SIGTERM are 2/15 on Linux and other Unix platforms supported here.
-        const SIGINT: i32 = 2;
-        const SIGTERM: i32 = 15;
-        let raw = Arc::into_raw(shutdown) as *mut AtomicBool;
-        let old = SHUTDOWN_SLOT.swap(raw, Ordering::SeqCst);
+    extern "C" fn handle_reload_signal(_signum: i32) {
+        let ptr = RELOAD_SLOT.load(Ordering::SeqCst);
+        if !ptr.is_null() {
+            // Signal-safe: only an atomic store on the pre-allocated flag.
+            unsafe {
+                (*ptr).store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn install_slot(slot: &AtomicPtr<AtomicBool>, flag: Arc<AtomicBool>) {
+        let raw = Arc::into_raw(flag) as *mut AtomicBool;
+        let old = slot.swap(raw, Ordering::SeqCst);
         if !old.is_null() {
             unsafe {
                 drop(Arc::from_raw(old as *const AtomicBool));
             }
         }
+    }
+
+    pub fn install(shutdown: Arc<AtomicBool>, reload: Arc<AtomicBool>) {
+        // SIGINT/SIGTERM/SIGHUP are 2/15/1 on Linux and other Unix platforms supported here.
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        const SIGHUP: i32 = 1;
+        install_slot(&SHUTDOWN_SLOT, shutdown);
+        install_slot(&RELOAD_SLOT, reload);
         let handler = handle_shutdown_signal as *const () as *mut c_void;
+        let reload_handler = handle_reload_signal as *const () as *mut c_void;
         unsafe {
             signal(SIGINT, handler);
             signal(SIGTERM, handler);
+            signal(SIGHUP, reload_handler);
         }
     }
 }
@@ -1399,29 +1538,33 @@ mod shutdown_signal {
 mod shutdown_signal {
     use super::*;
 
-    pub fn install(_shutdown: Arc<AtomicBool>) {
+    pub fn install(_shutdown: Arc<AtomicBool>, _reload: Arc<AtomicBool>) {
         // Non-Unix builds rely on normal process termination; serve_with_shutdown still
         // flushes state when the accept loop exits.
     }
 }
 
-fn serve_with_env<E: Environment + Send + 'static>(
+fn serve_with_env<E: Environment + Send + Sync + 'static>(
     env: E,
     cfg: &ServeConfig,
     pg_config: PgServerConfig,
     storage_mode: &str,
+    expected_data_key: Option<CryptoKey>,
 ) -> Result<(), String>
 where
     E::File: Send,
 {
     let shutdown = Arc::new(AtomicBool::new(false));
-    shutdown_signal::install(Arc::clone(&shutdown));
+    let reload_requested = Arc::new(AtomicBool::new(false));
+    shutdown_signal::install(Arc::clone(&shutdown), Arc::clone(&reload_requested));
     let engine = Arc::new(Mutex::new(
         TableEngine::open_owned(env, "axion")
             .map_err(|e| format!("failed to open TableEngine: {e}"))?,
     ));
-    let server = PgServer::bind_with_config(&cfg.addr, Arc::clone(&engine), pg_config)
-        .map_err(|e| format!("failed to bind PostgreSQL wire server at {}: {e}", cfg.addr))?;
+    let server = Arc::new(
+        PgServer::bind_with_config(&cfg.addr, Arc::clone(&engine), pg_config)
+            .map_err(|e| format!("failed to bind PostgreSQL wire server at {}: {e}", cfg.addr))?,
+    );
     if cfg.maintenance_interval_ms > 0 {
         let maintenance_engine = Arc::clone(&engine);
         let interval = Duration::from_millis(cfg.maintenance_interval_ms);
@@ -1447,9 +1590,42 @@ where
         })?;
         println!("AxionDB admin HTTP listening on {}", admin.local_addr());
     }
-    server
-        .serve_with_shutdown(shutdown)
-        .map_err(|e| format!("server error: {e}"))
+    let reload_server = Arc::clone(&server);
+    let reload_cfg = cfg.clone();
+    let reload_flag = Arc::clone(&reload_requested);
+    let reload_shutdown = Arc::clone(&shutdown);
+    let reload_thread = thread::spawn(move || loop {
+        if reload_shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if reload_flag.swap(false, Ordering::SeqCst) {
+            let source = reload_cfg
+                .config_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "startup arguments".to_string());
+            match reload_serve_config(&reload_cfg, expected_data_key) {
+                Ok(prepared) => match reload_server.reload_config(prepared.pg_config) {
+                    Ok(()) => {
+                        eprintln!("axion serve: reloaded configuration from {source}");
+                    }
+                    Err(err) => eprintln!(
+                        "axion serve: configuration reload failed: {err}; keeping previous configuration"
+                    ),
+                },
+                Err(err) => eprintln!(
+                    "axion serve: configuration reload failed: {err}; keeping previous configuration"
+                ),
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    });
+    let serve_result = server
+        .serve_with_shutdown(Arc::clone(&shutdown))
+        .map_err(|e| format!("server error: {e}"));
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = reload_thread.join();
+    serve_result
 }
 
 #[cfg(test)]
@@ -1551,6 +1727,8 @@ mod tests {
             "maintenance_interval_ms":250,
             "admin_addr":"127.0.0.1:9090",
             "admin_token":"tok",
+            "admin_tls_cert":"/tmp/admin-cert.pem",
+            "admin_tls_key":"/tmp/admin-key.pem",
             "tls_cert":"/tmp/cert.pem",
             "tls_key":"/tmp/key.pem",
             "require_tls":true,
@@ -1587,6 +1765,8 @@ mod tests {
         assert_eq!(cfg.maintenance_interval_ms, 250);
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
         assert_eq!(cfg.admin_token.as_deref(), Some("tok"));
+        assert_eq!(cfg.admin_tls_cert, Some(PathBuf::from("/tmp/admin-cert.pem")));
+        assert_eq!(cfg.admin_tls_key, Some(PathBuf::from("/tmp/admin-key.pem")));
         assert_eq!(cfg.tls_cert, Some(PathBuf::from("/tmp/cert.pem")));
         assert_eq!(cfg.tls_key, Some(PathBuf::from("/tmp/key.pem")));
         assert_eq!(cfg.require_tls, Some(true));
@@ -1632,6 +1812,8 @@ mod tests {
             (r#"{"idle_timeout_ms":null}"#, "unsigned integer"),
             (r#"{"shutdown_grace_ms":"5"}"#, "unsigned integer"),
             (r#"{"api_keys_file":1}"#, "must be a string"),
+            (r#"{"admin_tls_cert":1}"#, "must be a string"),
+            (r#"{"admin_tls_key":null}"#, "must be a string"),
             (r#"{"audit_file":null}"#, "must be a string"),
             (r#"{"quota_file":[]}"#, "must be a string"),
             (r#"{"metrics_file":{}}"#, "must be a string"),
@@ -1677,6 +1859,10 @@ mod tests {
             "--require-tls".into(),
             "--admin-addr".into(),
             "127.0.0.1:9999".into(),
+            "--admin-tls-cert".into(),
+            "/tmp/admin.crt".into(),
+            "--admin-tls-key".into(),
+            "/tmp/admin.key".into(),
             "--api-keys-file".into(),
             "/tmp/keys-state.json".into(),
             "--audit-file".into(),
@@ -1704,6 +1890,8 @@ mod tests {
         assert!(cfg.require_auth);
         assert_eq!(cfg.require_tls, Some(true));
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(cfg.admin_tls_cert, Some(PathBuf::from("/tmp/admin.crt")));
+        assert_eq!(cfg.admin_tls_key, Some(PathBuf::from("/tmp/admin.key")));
         assert_eq!(cfg.api_keys_file, Some(PathBuf::from("/tmp/keys-state.json")));
         assert_eq!(cfg.audit_file, Some(PathBuf::from("/tmp/audit-state.jsonl")));
         assert_eq!(cfg.quota_file, Some(PathBuf::from("/tmp/quota-state.json")));
@@ -1945,6 +2133,163 @@ mod tests {
         let prepared = prepare_serve(&cfg).unwrap();
         assert!(!prepared.pg_config.require_tls);
         assert!(prepared.pg_config.tls.is_some());
+    }
+
+    #[test]
+    fn admin_tls_config_validates_pair_and_pem_and_requires_admin_addr() {
+        let dir = TempDir::new("admin_tls");
+        let cert = write_file(
+            &dir,
+            "server_cert.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_cert.pem"),
+        );
+        let key = write_file(
+            &dir,
+            "server_key.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_key.pem"),
+        );
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_cert = Some(cert.clone());
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("admin_tls_key"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_key = Some(key.clone());
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("admin_tls_cert"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_cert = Some(dir.path().join("missing-cert.pem"));
+        cfg.admin_tls_key = Some(key.clone());
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("failed to read admin_tls_cert"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_cert = Some(write_file(&dir, "bad-cert.pem", b"not a pem"));
+        cfg.admin_tls_key = Some(write_file(&dir, "bad-key.pem", b"not a pem"));
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("invalid admin TLS"), "{err}");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_cert = Some(cert.clone());
+        cfg.admin_tls_key = Some(key.clone());
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert!(prepared.pg_config.admin_tls.is_some());
+
+        cfg.admin_addr = None;
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("require admin_addr"), "{err}");
+    }
+
+    #[test]
+    fn reload_serve_config_reloads_credentials_and_tls_files_and_rejects_immutable() {
+        let dir = TempDir::new("reload");
+        let user_file = write_file(&dir, "users.txt", b"alice:admin:oldpw\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&user_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cert = write_file(
+            &dir,
+            "server_cert.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_cert.pem"),
+        );
+        let key = write_file(
+            &dir,
+            "server_key.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_key.pem"),
+        );
+        let admin_cert = write_file(
+            &dir,
+            "admin_cert.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_cert.pem"),
+        );
+        let admin_key = write_file(
+            &dir,
+            "admin_key.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_key.pem"),
+        );
+        let config_path = dir.path().join("serve.json");
+        let config_body = format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"admin_addr":"127.0.0.1:0","admin_token":"tok1","admin_tls_cert":{},"admin_tls_key":{},"tls_cert":{},"tls_key":{},"user_file":{},"max_connections":4}}"#,
+            serde_json_string(dir.path().join("data").to_str().unwrap()),
+            serde_json_string(admin_cert.to_str().unwrap()),
+            serde_json_string(admin_key.to_str().unwrap()),
+            serde_json_string(cert.to_str().unwrap()),
+            serde_json_string(key.to_str().unwrap()),
+            serde_json_string(user_file.to_str().unwrap()),
+        );
+        fs::write(&config_path, &config_body).unwrap();
+        let args = vec![
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ];
+        let cfg = parse_serve_args(&args).unwrap();
+        assert_eq!(cfg.config_path.as_deref(), Some(config_path.as_path()));
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert!(prepared.pg_config.admin_tls.is_some());
+        assert!(prepared.pg_config.tls.is_some());
+        let old_tls = prepared.pg_config.tls.clone().unwrap();
+        let old_admin_tls = prepared.pg_config.admin_tls.clone().unwrap();
+
+        // Update user_file contents (same path) and replace the certificate files.
+        fs::write(&user_file, b"alice:admin:newpw\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&user_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(
+            &cert,
+            include_bytes!("../../axion-cli/tests/fixtures/server2_cert.pem"),
+        )
+        .unwrap();
+        fs::write(
+            &key,
+            include_bytes!("../../axion-cli/tests/fixtures/server2_key.pem"),
+        )
+        .unwrap();
+        fs::write(
+            &admin_cert,
+            include_bytes!("../../axion-cli/tests/fixtures/server2_cert.pem"),
+        )
+        .unwrap();
+        fs::write(
+            &admin_key,
+            include_bytes!("../../axion-cli/tests/fixtures/server2_key.pem"),
+        )
+        .unwrap();
+        let reloaded = reload_serve_config(&cfg, prepared.data_key).unwrap();
+        let auth = reloaded.pg_config.auth.as_ref().unwrap();
+        assert_eq!(auth.credentials.get("alice").map(String::as_str), Some("newpw"));
+        assert!(!Arc::ptr_eq(&old_tls, reloaded.pg_config.tls.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(
+            &old_admin_tls,
+            reloaded.pg_config.admin_tls.as_ref().unwrap()
+        ));
+
+        // Immutable key changes are rejected.
+        let immutable_body = config_body.replace("\"max_connections\":4", "\"max_connections\":8");
+        fs::write(&config_path, &immutable_body).unwrap();
+        let err = reload_serve_config(&cfg, prepared.data_key).unwrap_err();
+        assert!(err.contains("immutable") && err.contains("max_connections"), "{err}");
+
+        // Invalid config file fails closed.
+        fs::write(&config_path, b"{not json").unwrap();
+        assert!(reload_serve_config(&cfg, prepared.data_key).is_err());
+
+        // Changing the data key requires a restart.
+        fs::write(&config_path, &config_body).unwrap();
+        let wrong_key = Some([0x55u8; 32]);
+        let err = reload_serve_config(&cfg, wrong_key).unwrap_err();
+        assert!(err.contains("data key"), "{err}");
     }
 
     #[test]

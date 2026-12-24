@@ -15,7 +15,7 @@ pub mod protocol;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,7 @@ pub struct PgServer<E: Environment + Send + 'static> {
     online_backup: Option<Arc<dyn OnlineBackupHook>>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
-    config: PgServerConfig,
+    config: Arc<RwLock<PgServerConfig>>,
     active_connections: Arc<AtomicUsize>,
     _marker: std::marker::PhantomData<E>,
 }
@@ -124,6 +124,61 @@ fn keep_first(slot: &mut Option<io::Error>, result: io::Result<()>) {
             *slot = Some(err);
         }
     }
+}
+
+fn online_backup_same(
+    old: Option<&OnlineBackupConfig>,
+    new: Option<&OnlineBackupConfig>,
+) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.repo_dir == b.repo_dir
+                && a.prefix == b.prefix
+                && a.incremental == b.incremental
+                && a.key == b.key
+                && a.source_data_dir == b.source_data_dir
+                && a.source_data_key == b.source_data_key
+                && a.key_provider.is_some() == b.key_provider.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn validate_reload_config(
+    old: &PgServerConfig,
+    new: &PgServerConfig,
+) -> Result<(), String> {
+    let mut immutable = Vec::new();
+    macro_rules! check_immutable {
+        ($field:ident) => {
+            if old.$field != new.$field {
+                immutable.push(stringify!($field));
+            }
+        };
+    }
+    check_immutable!(api_keys_file);
+    check_immutable!(audit_file);
+    check_immutable!(quota_file);
+    check_immutable!(metrics_file);
+    check_immutable!(max_connections);
+    check_immutable!(read_timeout);
+    check_immutable!(write_timeout);
+    check_immutable!(idle_timeout);
+    check_immutable!(shutdown_grace);
+    if !online_backup_same(old.online_backup.as_ref(), new.online_backup.as_ref()) {
+        immutable.push("online_backup");
+    }
+    if !immutable.is_empty() {
+        return Err(format!(
+            "cannot reload immutable server config field(s): {} (restart required)",
+            immutable.join(", ")
+        ));
+    }
+    if new.require_tls && new.tls.is_none() {
+        return Err("cannot reload require_tls without tls configuration".to_string());
+    }
+    Ok(())
 }
 
 impl<E: Environment + Send + 'static> PgServer<E> {
@@ -209,7 +264,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             online_backup,
             metrics,
             audit,
-            config,
+            config: Arc::new(RwLock::new(config)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             _marker: std::marker::PhantomData,
         })
@@ -229,24 +284,51 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         Arc::clone(&self.audit)
     }
 
+    fn config_snapshot(&self) -> PgServerConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Returns the shared quota registry for inspection or resets.
     pub fn quotas(&self) -> Arc<QuotaRegistry> {
-        Arc::clone(&self.config.quotas)
+        Arc::clone(&self.config_snapshot().quotas)
     }
 
     /// Returns the shared API-key store for revoke/list/inspect operations.
     pub fn api_keys(&self) -> Arc<ApiKeyStore> {
-        Arc::clone(&self.config.api_keys)
+        Arc::clone(&self.config_snapshot().api_keys)
     }
 
     /// Returns the shared QoS registry for cancel/introspection operations.
     pub fn qos(&self) -> Arc<QosRegistry> {
-        Arc::clone(&self.config.qos)
+        Arc::clone(&self.config_snapshot().qos)
     }
 
-    /// Returns the active server configuration.
-    pub fn config(&self) -> &PgServerConfig {
-        &self.config
+    /// Returns a snapshot of the active server configuration.
+    pub fn config(&self) -> PgServerConfig {
+        self.config_snapshot()
+    }
+
+    /// Atomically swaps reloadable settings for new connections.
+    /// Reloadable fields: `auth`, `tls`, `require_tls`, `admin_tls`, `admin_token`, `jwt`.
+    /// All other fields keep their startup values; changes to comparable immutable fields
+    /// (state file paths, timeouts, connection cap, online backup) are rejected with
+    /// `InvalidInput`. Existing connections keep their old snapshot.
+    pub fn reload_config(&self, new_config: PgServerConfig) -> io::Result<()> {
+        let mut guard = self.config.write().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "PgServer config lock poisoned")
+        })?;
+        validate_reload_config(&guard, &new_config)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        guard.auth = new_config.auth;
+        guard.tls = new_config.tls;
+        guard.require_tls = new_config.require_tls;
+        guard.admin_tls = new_config.admin_tls;
+        guard.admin_token = new_config.admin_token;
+        guard.jwt = new_config.jwt;
+        Ok(())
     }
 
     /// Runs `f` while holding the same engine lock used by SQL group execution.
@@ -273,8 +355,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
     /// Spawns the HTTP/JSON admin surface for this server (health/metrics/config/audit/keys/quotas).
     pub fn spawn_admin_http_server(&self, addr: &str) -> io::Result<AdminHttpServer> {
-        let mut state = AdminState::from_config(
-            &self.config,
+        let mut state = AdminState::from_shared_config(
+            Arc::clone(&self.config),
             Arc::clone(&self.metrics),
             Arc::clone(&self.audit),
         );
@@ -286,20 +368,21 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     /// Unconfigured components are skipped. API-key/audit writes already sync per mutation;
     /// quota/metrics snapshots are typically periodic or flushed here and on shutdown.
     pub fn flush_ops_state(&self) -> io::Result<()> {
+        let config = self.config_snapshot();
         let mut first_error = None;
-        if let Some(path) = &self.config.metrics_file {
+        if let Some(path) = &config.metrics_file {
             keep_first(&mut first_error, self.metrics.persist_json_file(path));
         }
-        if self.config.audit_file.is_some() {
+        if config.audit_file.is_some() {
             keep_first(&mut first_error, self.audit.flush_file());
         }
-        if self.config.quota_file.is_some() {
-            keep_first(&mut first_error, self.config.quotas.persist_configured());
+        if config.quota_file.is_some() {
+            keep_first(&mut first_error, config.quotas.persist_configured());
         }
-        if self.config.api_keys_file.is_some() {
+        if config.api_keys_file.is_some() {
             keep_first(
                 &mut first_error,
-                self.config
+                config
                     .api_keys
                     .persist_configured()
                     .map_err(map_api_key_error),
@@ -312,7 +395,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     }
 
     fn try_acquire_connection(&self) -> Option<ConnectionGuard> {
-        if let Some(max) = self.config.max_connections {
+        let max_connections = self.config_snapshot().max_connections;
+        if let Some(max) = max_connections {
             let mut current = self.active_connections.load(Ordering::SeqCst);
             loop {
                 if current >= max {
@@ -354,7 +438,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     /// Accepts and handles a single client connection synchronously on the calling thread.
     pub fn accept_one(&self) -> io::Result<()> {
         let (mut stream, _peer) = self.listener.accept()?;
-        apply_socket_timeouts(&stream, &self.config)?;
+        let config = self.config_snapshot();
+        apply_socket_timeouts(&stream, &config)?;
         let Some(guard) = self.try_acquire_connection() else {
             self.reject_over_limit(&mut stream);
             return Ok(());
@@ -363,7 +448,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         serve_stream_with_committer_config(
             stream,
             &self.committer,
-            &self.config,
+            &config,
             &self.audit,
             &self.metrics,
         )
@@ -407,7 +492,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
                             break;
                         }
                     }
-                    if let Err(_err) = apply_socket_timeouts(&stream, &self.config) {
+                    let config = self.config_snapshot();
+                    if let Err(_err) = apply_socket_timeouts(&stream, &config) {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
@@ -416,7 +502,6 @@ impl<E: Environment + Send + 'static> PgServer<E> {
                         continue;
                     };
                     let committer = self.committer.clone();
-                    let config = self.config.clone();
                     let audit = Arc::clone(&self.audit);
                     let metrics = Arc::clone(&self.metrics);
                     handles.push(thread::spawn(move || {
@@ -447,7 +532,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
         if polled {
             let grace = self
-                .config
+                .config_snapshot()
                 .shutdown_grace
                 .unwrap_or_else(|| Duration::from_secs(5));
             let deadline = Instant::now() + grace;

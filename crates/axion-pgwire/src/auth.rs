@@ -472,6 +472,8 @@ pub struct PgServerConfig {
     pub auth: Option<PgAuthConfig>,
     pub tls: Option<Arc<ServerConfig>>,
     pub require_tls: bool,
+    /// Optional rustls server configuration for the admin HTTP listener (HTTPS when set).
+    pub admin_tls: Option<Arc<ServerConfig>>,
     /// Per-user equality row-level security filters (table -> column = value).
     pub row_policies: BTreeMap<String, Vec<RowFilter>>,
     /// Scoped API keys and tenant tokens (shared across server connections).
@@ -584,6 +586,18 @@ impl PgServerConfig {
 
     pub fn with_role_quota(self, role: PgRole, limits: QuotaLimits) -> Self {
         self.quotas.set_role_limit(role.as_str(), limits);
+        self
+    }
+
+    /// Loads PEM cert/key into a rustls server configuration for the admin HTTP listener.
+    pub fn with_admin_tls(mut self, cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
+        self.admin_tls = Some(load_tls_config(cert_pem, key_pem)?);
+        Ok(self)
+    }
+
+    /// Sets a prebuilt rustls server configuration for the admin HTTP listener.
+    pub fn with_admin_tls_config(mut self, tls: Arc<ServerConfig>) -> Self {
+        self.admin_tls = Some(tls);
         self
     }
 
@@ -765,6 +779,7 @@ impl std::fmt::Debug for PgServerConfig {
         f.debug_struct("PgServerConfig")
             .field("auth_required", &self.auth_required())
             .field("tls_enabled", &self.tls.is_some())
+            .field("admin_tls_enabled", &self.admin_tls.is_some())
             .field("require_tls", &self.require_tls)
             .field("row_policy_users", &self.row_policies.len())
             .field("api_keys", &self.api_keys.len())

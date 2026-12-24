@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ pub struct AdminState {
     pub jwt_enabled: bool,
     pub authenticator_method: Option<&'static str>,
     pub(crate) online_backup: Option<Arc<dyn OnlineBackupHook>>,
+    shared_config: Arc<RwLock<PgServerConfig>>,
 }
 
 impl AdminState {
@@ -45,6 +46,22 @@ impl AdminState {
         metrics: Arc<Metrics>,
         audit: Arc<AuditLog>,
     ) -> Self {
+        Self::from_shared_config(
+            Arc::new(RwLock::new(config.clone())),
+            metrics,
+            audit,
+        )
+    }
+
+    pub(crate) fn from_shared_config(
+        shared_config: Arc<RwLock<PgServerConfig>>,
+        metrics: Arc<Metrics>,
+        audit: Arc<AuditLog>,
+    ) -> Self {
+        let config = shared_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         Self {
             metrics,
             audit,
@@ -60,7 +77,24 @@ impl AdminState {
             jwt_enabled: config.jwt.is_some(),
             authenticator_method: config.authenticator.as_ref().map(|a| a.method()),
             online_backup: None,
+            shared_config,
         }
+    }
+
+    fn current_admin_token(&self) -> Option<String> {
+        self.shared_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admin_token
+            .clone()
+    }
+
+    fn current_admin_tls(&self) -> Option<Arc<rustls::ServerConfig>> {
+        self.shared_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admin_tls
+            .clone()
     }
 }
 
@@ -119,8 +153,8 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn read_request(
-    stream: &mut TcpStream,
+fn read_request<S: Read>(
+    stream: &mut S,
 ) -> Result<(String, Vec<u8>), (&'static str, &'static str)> {
     let mut buf = Vec::with_capacity(1024);
     let header_end = loop {
@@ -488,9 +522,7 @@ fn list_backups_response(state: &AdminState) -> (String, String) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
-    let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
+fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>) {
     let (text, body) = match read_request(&mut stream) {
         Ok(request) => request,
         Err((status, body)) => {
@@ -524,7 +556,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
     });
 
     if path != "/health" {
-        if let Some(expected) = &state.admin_token {
+        let admin_token = state.current_admin_token();
+        if let Some(expected) = &admin_token {
             let expected_header = format!("Bearer {expected}");
             let ok = authorization
                 .as_deref()
@@ -566,15 +599,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                 Some(method) => format!("\"{}\"", json_escape(method)),
                 None => "null".to_string(),
             };
+            let current = state
+                .shared_config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let body = format!(
                 "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{}}}",
                 state.auth_required,
-                state.tls_enabled,
-                state.require_tls,
+                current.tls.is_some(),
+                current.require_tls,
                 state.row_policy_users,
                 state.tenant_policy_count,
                 state.api_keys.len(),
-                state.admin_token.is_some(),
+                current.admin_token.is_some(),
                 state.jwt_enabled,
                 auth_method
             );
@@ -799,7 +836,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+fn respond<S: Write>(stream: &mut S, status: &str, content_type: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -816,8 +853,26 @@ impl Drop for AdminConnectionGuard {
     }
 }
 
+fn serve_admin_stream(stream: TcpStream, state: Arc<AdminState>) {
+    let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
+    if let Some(tls_config) = state.current_admin_tls() {
+        let Ok(conn) = rustls::ServerConnection::new(tls_config) else {
+            return;
+        };
+        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+        handle_connection(&mut tls_stream, state);
+        tls_stream.conn.send_close_notify();
+        let _ = tls_stream.flush();
+    } else {
+        let mut stream = stream;
+        handle_connection(&mut stream, state);
+    }
+}
+
 /// Spawns a background admin HTTP server bound at `addr` (port 0 picks an ephemeral port).
 /// Each connection is single-request, bounded by timeouts and a fixed concurrency cap.
+/// Connections are wrapped with rustls when `PgServerConfig::admin_tls` is configured.
 pub fn spawn_admin_http_server(addr: &str, state: AdminState) -> io::Result<AdminHttpServer> {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
@@ -830,6 +885,9 @@ pub fn spawn_admin_http_server(addr: &str, state: AdminState) -> io::Result<Admi
             };
             if active.fetch_add(1, Ordering::SeqCst) >= MAX_ADMIN_CONNECTIONS {
                 active.fetch_sub(1, Ordering::SeqCst);
+                if state.current_admin_tls().is_some() {
+                    continue;
+                }
                 let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
                 respond(
                     &mut stream,
@@ -843,7 +901,7 @@ pub fn spawn_admin_http_server(addr: &str, state: AdminState) -> io::Result<Admi
             let state = Arc::clone(&state);
             thread::spawn(move || {
                 let _guard = guard;
-                handle_connection(stream, state);
+                serve_admin_stream(stream, state);
             });
         }
     });

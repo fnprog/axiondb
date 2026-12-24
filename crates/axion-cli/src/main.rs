@@ -90,6 +90,7 @@ pub(crate) fn print_usage() {
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
          \t--admin-token <token>             Optional bearer token required by admin endpoints except /health\n\
+         \t--admin-tls-cert <pem> --admin-tls-key <pem>  Optional HTTPS cert/key for admin_addr (must be paired)\n\
          \t--tls-cert <pem> --tls-key <pem>   TLS certificate chain + private key (must be paired)\n\
          \t--require-tls        Require TLS on all PGWire connections (default: true when TLS cert/key set)\n\
          \t--user <user:role:password>       SCRAM user (repeatable; role read_only|read_write|admin)\n\
@@ -120,6 +121,9 @@ pub(crate) fn print_usage() {
          \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
+         \tSIGHUP atomically reloads the same --config file and referenced TLS/user/JWT files;\n\
+         \t  reloadable: TLS cert/key, admin TLS cert/key, users/user_file, JWT/OIDC, admin_token.\n\
+         \t  Invalid reloads or immutable key changes log an error and keep the previous config.\n\
          \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
          \n\
          OPTIONS (verify):\n\

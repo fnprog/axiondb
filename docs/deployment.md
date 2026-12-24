@@ -105,7 +105,11 @@ Example config shape:
   with `openssl rand -hex 32`. The schema has no `admin_token_env` field, so treat the
   config file or a rendered copy as secret material (mode `0640 root:axion`, or in
   Kubernetes render it from a Secret as shown in `deploy/kubernetes/axion.yaml`). Never
-  commit a real config or mount it into a public ConfigMap.
+  commit a real config or mount it into a public ConfigMap. To serve admin over HTTPS,
+  add paired `admin_tls_cert` and `admin_tls_key` PEM paths (validated with
+  `load_tls_config`; both required and `admin_addr` must be set); without them admin is
+  plaintext HTTP as before. When enabling admin TLS, update health probes to
+  `AXION_ADMIN_SCHEME=https` with `AXION_ADMIN_TLS_CA_FILE` or the system CA store.
 - `users` / `user_file`: prefer `user_file` (for example `/etc/axion/users.txt`) outside
   the config JSON. The file is **line-based**, not JSON: `user:role:password` per line,
   with blank lines and `#` comments skipped and roles `read_only`, `read_write`, or
@@ -248,18 +252,24 @@ sudo awk -F: 'NF==0 || /^#/ {next} NF!=3 {bad=1} END {exit bad}' /etc/axion/user
 - **SCRAM / JWT**: enable at least SCRAM users or JWT/OIDC. With neither, the server's
   legacy behavior is unauthenticated plaintext. Existing authenticated sessions are not
   terminated when a key is revoked; revoke and reconnect.
-- **Admin HTTP**: `/health` is intentionally unauthenticated; all other admin routes
+- **Admin HTTP/HTTPS**: `/health` is intentionally unauthenticated; all other admin routes
   require `Authorization: Bearer <admin_token>` when `admin_token` is set. The admin
-  server is plaintext HTTP, handles one request per connection, and has no TLS listener.
-  Bind it to loopback or a private network and front it with a local TLS/authenticating
-  proxy if remote access is needed. Never publish port 9090 in Docker/Kubernetes.
+  server defaults to plaintext HTTP, handles one request per connection, and can be
+  switched to TLS by configuring a paired `admin_tls_cert`/`admin_tls_key` PEM (same
+  `load_tls_config` validation as PGWire; requires `admin_addr`). Prefer HTTPS for any
+  non-loopback admin access, and still restrict it to loopback/private networks or a
+  local authenticating proxy. Never publish port 9090 in Docker/Kubernetes.
 - **Firewall/ACL**: allow TCP 5432 only from application hosts/subnets (or Kubernetes
   pods via NetworkPolicy/Service). Deny inbound 9090 from everything except the local
   proxy/monitoring host. Restrict outbound egress if OIDC/LDAP is not needed. For
   containers, publish only `127.0.0.1:5432:5432` (or a private interface) and keep admin
   on an internal/unpublished port.
 - **Certificate renewal**: replace `fullchain.pem`/`privkey.pem` (or the Kubernetes TLS
-  Secret) and restart the process; certificates and config are read at startup only.
+  Secret, and `admin_tls_cert`/`admin_tls_key` files if configured), then send
+  `SIGHUP` (`systemctl reload axion` with the provided unit, or `kill -HUP <pid>`) to
+  atomically reload TLS for new connections. Existing connections keep their old TLS
+  session until closed; restart if you need to force-terminate them. If renewal files
+  are invalid, the reload logs an error and keeps the previous certificates.
 
 ## Data Directory and PVC Sizing
 
@@ -533,8 +543,9 @@ replica. There is no rolling upgrade with mixed versions on one data directory.
 
 ## Monitoring and Admin Endpoints
 
-Admin HTTP is served on `admin_addr` (loopback by default). When `admin_token` is set,
-everything except `/health` requires `Authorization: Bearer <token>`:
+Admin HTTP is served on `admin_addr` (loopback by default; HTTPS when paired
+`admin_tls_cert`/`admin_tls_key` PEM files are configured, otherwise plain HTTP). When
+`admin_token` is set, everything except `/health` requires `Authorization: Bearer <token>`:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -558,19 +569,34 @@ Use the dependency-free probe script (`deploy/healthcheck.sh`, installed in the 
 /usr/local/bin/axion-healthcheck
 AXION_HEALTH_PATH=/config AXION_ADMIN_TOKEN_FILE=/etc/axion/admin.token \
   /usr/local/bin/axion-healthcheck
+# TLS-enabled admin listener (openssl is installed in the runtime image)
+AXION_ADMIN_SCHEME=https AXION_ADMIN_TLS_CA_FILE=/etc/axion/tls/ca.pem \
+  /usr/local/bin/axion-healthcheck
+curl -fsS --cacert /etc/axion/tls/ca.pem https://127.0.0.1:9090/health
 ```
 
-It defaults to `127.0.0.1:9090` `/health` and uses bash `/dev/tcp` (no curl/wget). Set
+It defaults to `127.0.0.1:9090` `/health` and uses bash `/dev/tcp` (no curl/wget) for
+HTTP; `AXION_ADMIN_SCHEME=https` (or `AXION_ADMIN_TLS=1`) uses `openssl s_client` with
+certificate/hostname verification (`AXION_ADMIN_TLS_CA_FILE` for a private CA). Set
 `AXION_ADMIN_HOST`, `AXION_ADMIN_PORT`, `AXION_HEALTH_PATH`, `AXION_ADMIN_TOKEN` or
 `AXION_ADMIN_TOKEN_FILE`, `AXION_HEALTH_TIMEOUT` as needed. `/health` proves only that
 the admin listener responds; monitor a real TLS SQL query and disk space for readiness.
 Admin `/metrics` is JSON and `/metrics/prometheus` serves Prometheus text exposition
-(protected by the admin bearer token like `/metrics`). Users/JWT/TLS config reload at
-startup only. API keys, audit, quota, and metrics are in memory unless the corresponding
-`*_file` config key is set; when configured, API-key/audit writes are synchronous per
-mutation, quota state persists on resets/explicit flush, and quota/metrics snapshots
-flush on explicit `flush_ops_state()` or graceful shutdown (so a hard crash can lose
-updates since the last flush). QoS/session state remains in memory.
+(protected by the admin bearer token like `/metrics`).
+
+`SIGHUP` hot-reloads the same config file (and files it references) atomically for new
+connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
+`admin_tls_cert`/`admin_tls_key`, SCRAM `users`/`user_file`, JWT/OIDC settings, and
+`admin_token`. Existing connections keep their old TLS/auth snapshot. Invalid config/TLS/
+credential files or changes to immutable keys (`addr`, `data_dir`, `admin_addr`,
+maintenance/timeout/shutdown settings, max_connections, state/backup paths, data key) log
+an error and keep the previous configuration active; `PgServer::reload_config` performs
+the same atomic swap for embedded callers. API keys, audit, quota, and metrics remain in
+memory unless the corresponding `*_file` config key is set; when configured, API-key/
+audit writes are synchronous per mutation, quota state persists on resets/explicit flush,
+and quota/metrics snapshots flush on explicit `flush_ops_state()` or graceful shutdown
+(so a hard crash can lose updates since the last flush). QoS/session state remains in
+memory.
 
 ## Graceful Restart and Shutdown
 
@@ -585,11 +611,19 @@ and rely on normal process termination (the accept loop still flushes state if i
 normally). Shutdown does not force a final storage checkpoint; durability relies on
 committed WAL group-commit syncs and WAL recovery/torn-tail truncation on next open, and
 uncommitted transactions are discarded. Restart still causes a short outage and clients
-must reconnect: there is no zero-downtime restart, rolling deployment, or config/TLS/user
-hot reload. Online backups are available through the configured admin endpoint without
-restarting or stopping the server (they block SQL while the copy runs and reject active
-transactions); upgrades still require a planned restart window, and test client
-retry/reconnect behavior.
+must reconnect: there is no zero-downtime restart or rolling deployment. For certificate,
+SCRAM user, JWT/OIDC, admin TLS/token changes, send `SIGHUP` instead of restarting: the
+same config file is re-read and reloadable settings are swapped atomically for new
+connections without dropping the listener or data directory. Existing connections keep
+their old credentials/TLS session and remain valid; rejected/invalid reloads log an error
+and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_key`,
+`require_tls`, `users`/`user_file`, JWT/OIDC settings, `admin_tls_cert`/`admin_tls_key`,
+and `admin_token`; immutable fields (`addr`, `data_dir`, `admin_addr`, timeouts,
+`max_connections`, state/backup paths, data key, maintenance interval) fail the reload
+and require a restart. Online backups are available through the configured admin
+endpoint without restarting or stopping the server (they block SQL while the copy runs
+and reject active transactions); upgrades still require a planned restart window, and
+test client retry/reconnect behavior.
 
 ## Incident Recovery
 
@@ -607,12 +641,15 @@ retry/reconnect behavior.
   copy beside the data.
 - **Credential compromise**: rotate `admin_token`, SCRAM passwords/user file, JWT keys,
   and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
-  and verify; restart to enforce config changes and terminate existing sessions. For a
+  and verify; send `SIGHUP` (or `systemctl reload axion`) so new connections use updated
+  credentials, and restart when you also need to terminate existing sessions. For a
   compromised data-directory key, stop the server, isolate the host/old copies, perform
   the offline `axion rekey` migration above under a fresh key, verify and swap, then
   rotate/rewrap backup keys and retire old keys only after retained copies are expired.
-- **TLS expiry/rotation**: renew cert/key files (or Secret), restart, and check clients
-  with `sslmode=verify-full`.
+- **TLS expiry/rotation**: renew cert/key files (or Secret), send `SIGHUP` (or
+  `systemctl reload axion`), verify with new connections (`sslmode=verify-full` and
+  HTTPS healthcheck when admin TLS is enabled), then restart if existing connections
+  must be terminated.
 - **Backup timer failure**: check `systemctl status axion-backup.service`,
   `journalctl -u axion-backup`, disk space on repo, key env file, and run the backup
   script/commands manually with the service stopped.
@@ -624,8 +661,9 @@ retry/reconnect behavior.
       key `0640 root:axion` or Secret-mounted `0440`.
 - [ ] SCRAM users (least-privilege roles, strong passwords, file `0640 root:axion`) and/or
       JWT/OIDC with issuer/audience/expiry validation; no default/shared admin account.
-- [ ] `admin_token` is random (≥32 bytes), config/mounted file is not world-readable, and
-      admin HTTP is loopback/private-only behind a TLS proxy if remote.
+- [ ] `admin_token` is random (≥32 bytes), config/mounted file is not world-readable;
+      admin is loopback/private-only, and `admin_tls_cert`/`admin_tls_key` (or a TLS
+      proxy) are used for any non-loopback admin access.
 - [ ] At-rest data key (single 64-hex for `serve`) and backup key ring are distinct,
       stored outside git/images with restricted permissions, and retired backup key IDs
       retained while old backups exist. Operational state files are protected and backed
@@ -659,14 +697,19 @@ retry/reconnect behavior.
   sessions. Corrupt existing state fails startup closed.
 - **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
   bounded by `shutdown_grace_ms`; handlers still blocked beyond the grace are detached.
-  Config, TLS certificates, and user/SCRAM/JWT settings reload only on restart. The
-  offline backup CLI requires the server stopped (the scheduled systemd script briefly
-  stops/restarts `axion.service`, causing downtime); online backups are available via
-  `POST /backups` when configured, block SQL for the copy, reject active transactions, and
-  have no background job queue/progress endpoint.
-- **Admin HTTP is plaintext**: no TLS listener, one request per connection, no body
-  parsing/authz beyond bearer token; `/health` is open. Put it behind loopback/private
-  network and a TLS proxy if remote. `/metrics` is JSON only; no Prometheus endpoint.
+  `SIGHUP` reloads TLS/admin TLS, SCRAM users, JWT/OIDC, and admin token for new
+  connections without dropping the listener; existing connections keep their old
+  snapshot, immutable fields fail the reload (restart required), and invalid files keep
+  the previous config. The offline backup CLI requires the server stopped (the scheduled
+  systemd script briefly stops/restarts `axion.service`, causing downtime); online
+  backups are available via `POST /backups` when configured, block SQL for the copy,
+  reject active transactions, and have no background job queue/progress endpoint.
+- **Admin HTTP limits**: TLS is optional (`admin_tls_cert`/`admin_tls_key`) and plaintext
+  remains the default when unset; one request per connection, 5 s timeouts, 8 KiB header/
+  body limits, a 64-connection concurrency cap, and no authz beyond the optional bearer
+  token; `/health` is open. On TLS admin listeners over-cap connections are closed rather
+  than answered with plaintext `503`. Bind it to loopback/private networks even with TLS.
+  `/metrics` serves JSON and Prometheus text; there is no UI or per-request admin authz.
 - **At-rest/backup crypto limits**: XChaCha20-Poly1305 only, not FIPS 140 validated
   (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA for OIDC
   HTTPS (explicit CA required), key providers reload only explicitly, no automated CLI

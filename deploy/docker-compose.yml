@@ -34,6 +34,8 @@ services:
     expose:
       - "9090"
     healthcheck:
+      # Admin HTTP is plaintext by default. If axion.json sets admin_tls_cert/admin_tls_key,
+      # add AXION_ADMIN_SCHEME=https (and AXION_ADMIN_TLS_CA_FILE if private CA) here.
       test: ["CMD", "/usr/local/bin/axion-healthcheck"]
       interval: 30s
       timeout: 5s

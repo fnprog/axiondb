@@ -65,10 +65,17 @@ leader election or cluster/HA mode.
   must survive a restore.
 - **PVC**: the data directory is a single writer; use a block/local SSD-backed
   StorageClass with reliable fsync semantics. Do not share the PVC across pods.
-- **TLS/user rotation**: update the Secret and restart the pod
-  (`kubectl -n axion rollout restart deployment/axion`); config/TLS are read at
-  startup only.
+- **TLS/user rotation**: update the Secret/config/user files, then send `SIGHUP` to the
+  server process to reload TLS/admin TLS/users/JWT/admin token atomically for new
+  connections (`kubectl -n axion exec deploy/axion -- kill -HUP 1`), or
+  `kubectl -n axion rollout restart deployment/axion` when you also want to drop
+  existing sessions (in that case wait for the Secret volume projection first). Invalid
+  files are logged and the previous configuration stays active. Immutable settings
+  (`addr`, `data_dir`, admin address, state/backup paths, timeouts, data key) require a
+  pod restart.
 - **Admin access**: use `kubectl -n axion exec deploy/axion -- env AXION_HEALTH_PATH=/metrics AXION_ADMIN_TOKEN=... /usr/local/bin/axion-healthcheck`
   for a probe check, or attach a temporary debug container in the pod network
-  namespace. Never expose admin HTTP directly on a public Service; it is
-  plaintext HTTP with a bearer token.
+  namespace. Admin is plaintext HTTP by default; add paired `admin_tls_cert`/
+  `admin_tls_key` (for example the existing `axion-tls` Secret cert/key paths) and
+  probe with `AXION_ADMIN_SCHEME=https` plus `AXION_ADMIN_TLS_CA_FILE` or system CAs for
+  HTTPS. Never expose admin HTTP directly on a public Service.
