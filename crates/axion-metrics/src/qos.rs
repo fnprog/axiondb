@@ -352,6 +352,12 @@ impl QosRegistry {
         tenant: Option<&str>,
         class: ServiceClass,
     ) -> QosLimits {
+        if state.class_limits.is_empty()
+            && state.tenant_limits.is_empty()
+            && state.subject_limits.is_empty()
+        {
+            return QosLimits::default();
+        }
         let mut limits = QosLimits::default();
         if let Some(entry) = state.class_limits.get(&class) {
             limits = limits.tighten(*entry);
@@ -372,6 +378,18 @@ impl QosRegistry {
         tenant: Option<&str>,
         class: ServiceClass,
     ) -> Result<QosLease, QosError> {
+        self.try_acquire_with_limits(subject, tenant, class)
+            .map(|(lease, _)| lease)
+    }
+
+    /// Acquires a concurrency slot and returns the effective per-query limits snapshot
+    /// computed under the same registry lock.
+    pub fn try_acquire_with_limits(
+        &self,
+        subject: &str,
+        tenant: Option<&str>,
+        class: ServiceClass,
+    ) -> Result<(QosLease, QosLimits), QosError> {
         let mut state = self.lock();
         let subject_limits = {
             let mut limits = QosLimits::default();
@@ -411,23 +429,29 @@ impl QosRegistry {
                 }
             }
         }
-        *state
-            .active_subjects
-            .entry(subject.to_string())
-            .or_insert(0) += 1;
+        let effective = self.effective_limits_locked(&state, subject, tenant, class);
+        if let Some(count) = state.active_subjects.get_mut(subject) {
+            *count += 1;
+        } else {
+            state.active_subjects.insert(subject.to_string(), 1);
+        }
         if let Some(tenant_name) = tenant {
-            *state
-                .active_tenants
-                .entry(tenant_name.to_string())
-                .or_insert(0) += 1;
+            if let Some(count) = state.active_tenants.get_mut(tenant_name) {
+                *count += 1;
+            } else {
+                state.active_tenants.insert(tenant_name.to_string(), 1);
+            }
         }
         let tenant_key = tenant.map(str::to_string);
         drop(state);
-        Ok(QosLease {
-            registry: self.clone(),
-            subject_key: subject.to_string(),
-            tenant_key,
-        })
+        Ok((
+            QosLease {
+                registry: self.clone(),
+                subject_key: subject.to_string(),
+                tenant_key,
+            },
+            effective,
+        ))
     }
 
     /// Checks per-query row/byte caps and timeout/cancellation state.

@@ -347,6 +347,12 @@ impl QuotaRegistry {
         tenant: Option<&str>,
         role: &str,
     ) -> QuotaLimits {
+        if state.role_limits.is_empty()
+            && state.tenant_limits.is_empty()
+            && state.subject_limits.is_empty()
+        {
+            return QuotaLimits::default();
+        }
         let mut limits = QuotaLimits::default();
         if let Some(role) = state.role_limits.get(role) {
             limits = limits.tighten(*role);
@@ -414,7 +420,11 @@ impl QuotaRegistry {
             delta.bytes,
             limits.max_bytes,
         )?;
-        let entry = state.usage.entry(subject.to_string()).or_default();
+        let entry = if let Some(entry) = state.usage.get_mut(subject) {
+            entry
+        } else {
+            state.usage.entry(subject.to_string()).or_default()
+        };
         entry.queries = entry.queries.saturating_add(delta.queries);
         entry.rows = entry.rows.saturating_add(delta.rows);
         entry.bytes = entry.bytes.saturating_add(delta.bytes);

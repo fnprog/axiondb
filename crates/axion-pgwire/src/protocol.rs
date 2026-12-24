@@ -68,10 +68,299 @@ fn read_u8_opt<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
 fn write_msg<W: Write>(w: &mut W, tag: u8, body: &[u8]) -> io::Result<()> {
     let len = i32::try_from(4 + body.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "message too large"))?;
-    w.write_all(&[tag])?;
-    w.write_all(&len.to_be_bytes())?;
-    w.write_all(body)?;
-    Ok(())
+    let len_bytes = len.to_be_bytes();
+    // Keep small protocol messages in one stack buffer so raw sockets get one write.
+    const STACK_FRAME: usize = 640;
+    if body.len() <= STACK_FRAME - 5 {
+        let mut frame = [0u8; STACK_FRAME];
+        frame[0] = tag;
+        frame[1..5].copy_from_slice(&len_bytes);
+        frame[5..5 + body.len()].copy_from_slice(body);
+        w.write_all(&frame[..5 + body.len()])
+    } else {
+        let mut header = [0u8; 5];
+        header[0] = tag;
+        header[1..5].copy_from_slice(&len_bytes);
+        w.write_all(&header)?;
+        w.write_all(body)
+    }
+}
+
+/// Reusable per-connection write buffer. All protocol messages for one response are
+/// appended here and sent with a single `write_all` when the protocol boundary flushes.
+struct OutBuf<S> {
+    inner: S,
+    buf: Vec<u8>,
+}
+
+impl<S: Read> Read for OutBuf<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for OutBuf<S> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let result = self.inner.write_all(&self.buf);
+            self.buf.clear();
+            result?;
+            if self.buf.capacity() > 1 << 20 {
+                self.buf.shrink_to(64 * 1024);
+            }
+        }
+        self.inner.flush()
+    }
+}
+
+impl<S: Write> OutBuf<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(8 * 1024),
+        }
+    }
+
+    fn start_msg(&mut self, tag: u8) -> usize {
+        let pos = self.buf.len();
+        self.buf.push(tag);
+        self.buf.extend_from_slice(&[0u8; 4]);
+        pos
+    }
+
+    fn finish_msg(&mut self, pos: usize) -> io::Result<()> {
+        let len = i32::try_from(self.buf.len() - pos - 1)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "message too large"))?;
+        self.buf[pos + 1..pos + 5].copy_from_slice(&len.to_be_bytes());
+        Ok(())
+    }
+
+    fn write_text_row(&mut self, row: &[Value]) -> io::Result<()> {
+        let col_count = i16::try_from(row.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
+        let pos = self.start_msg(b'D');
+        self.buf.extend_from_slice(&col_count.to_be_bytes());
+        for value in row {
+            self.push_text_cell(value)?;
+        }
+        self.finish_msg(pos)
+    }
+
+    fn push_text_cell(&mut self, value: &Value) -> io::Result<()> {
+        if matches!(value, Value::Null) {
+            self.buf.extend_from_slice(&(-1i32).to_be_bytes());
+            return Ok(());
+        }
+        let len_pos = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; 4]);
+        let start = self.buf.len();
+        append_pg_text_value(value, &mut self.buf);
+        let len = i32::try_from(self.buf.len() - start)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "cell too large"))?;
+        self.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
+        Ok(())
+    }
+
+    fn write_mixed_row(
+        &mut self,
+        row: &[Value],
+        columns: &[(String, ColumnType)],
+        formats: &[i16],
+    ) -> Result<(), String> {
+        if row.len() != columns.len() || columns.len() != formats.len() {
+            return Err("result row/column/format count mismatch".to_string());
+        }
+        let col_count =
+            i16::try_from(row.len()).map_err(|_| "too many columns".to_string())?;
+        let pos = self.start_msg(b'D');
+        self.buf.extend_from_slice(&col_count.to_be_bytes());
+        for ((value, (_, column_type)), format) in row.iter().zip(columns).zip(formats) {
+            match format {
+                0 => {
+                    if matches!(value, Value::Null) {
+                        self.buf.extend_from_slice(&(-1i32).to_be_bytes());
+                    } else {
+                        let len_pos = self.buf.len();
+                        self.buf.extend_from_slice(&[0u8; 4]);
+                        let start = self.buf.len();
+                        append_pg_text_value(value, &mut self.buf);
+                        let len = i32::try_from(self.buf.len() - start)
+                            .map_err(|_| "cell too large".to_string())?;
+                        self.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
+                    }
+                }
+                1 => {
+                    if matches!(value, Value::Null) {
+                        self.buf.extend_from_slice(&(-1i32).to_be_bytes());
+                    } else {
+                        let len_pos = self.buf.len();
+                        self.buf.extend_from_slice(&[0u8; 4]);
+                        let start = self.buf.len();
+                        append_pg_binary_value(*column_type, value, &mut self.buf)?;
+                        let len = i32::try_from(self.buf.len() - start)
+                            .map_err(|_| "cell too large".to_string())?;
+                        self.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported result format code {other} for column OID {}",
+                        column_type.pg_oid()
+                    ))
+                }
+            }
+        }
+        self.finish_msg(pos).map_err(|e| e.to_string())
+    }
+
+    fn write_string_row(&mut self, cells: &[Option<String>]) -> io::Result<()> {
+        let col_count = i16::try_from(cells.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
+        let pos = self.start_msg(b'D');
+        self.buf.extend_from_slice(&col_count.to_be_bytes());
+        for cell in cells {
+            match cell {
+                None => self.buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(text) => {
+                    let len = i32::try_from(text.len())
+                        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "cell too large"))?;
+                    self.buf.extend_from_slice(&len.to_be_bytes());
+                    self.buf.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
+        self.finish_msg(pos)
+    }
+}
+
+fn append_pg_text_value(value: &Value, out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    match value {
+        Value::Null => {}
+        Value::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Value::Float(v) => {
+            let norm = if *v == 0.0 { 0.0 } else { *v };
+            let _ = write!(out, "{norm}");
+        }
+        Value::Bool(b) => out.push(if *b { b't' } else { b'f' }),
+        Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+        Value::Blob(bytes) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(b"\\x");
+            for &byte in bytes {
+                out.push(HEX[(byte >> 4) as usize]);
+                out.push(HEX[(byte & 0x0f) as usize]);
+            }
+        }
+        Value::Date(days) => out.extend_from_slice(format_date(*days).as_bytes()),
+        Value::Timestamp(micros) => {
+            out.extend_from_slice(format_timestamp(*micros).as_bytes())
+        }
+    }
+}
+
+fn append_pg_binary_value(
+    column_type: ColumnType,
+    value: &Value,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    const PG_EPOCH_DAYS: i32 = 10_957;
+    const PG_EPOCH_MICROS: i64 = 10_957 * 86_400_000_000;
+    match value {
+        Value::Null => Ok(()),
+        Value::Int(v) => match column_type {
+            ColumnType::Int => {
+                out.extend_from_slice(&v.to_be_bytes());
+                Ok(())
+            }
+            ColumnType::Float => {
+                out.extend_from_slice(&(*v as f64).to_be_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode INT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Float(v) => match column_type {
+            ColumnType::Float => {
+                out.extend_from_slice(&v.to_be_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode FLOAT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Bool(v) => match column_type {
+            ColumnType::Bool => {
+                out.push(u8::from(*v));
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode BOOL value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Text(v) => match column_type {
+            ColumnType::Text => {
+                out.extend_from_slice(v.as_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode TEXT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Blob(v) => match column_type {
+            ColumnType::Blob => {
+                out.extend_from_slice(v);
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode BYTEA value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Date(days) => match column_type {
+            ColumnType::Date => {
+                let pg_days = days.checked_sub(PG_EPOCH_DAYS).ok_or_else(|| {
+                    "date out of range for PostgreSQL binary format".to_string()
+                })?;
+                out.extend_from_slice(&pg_days.to_be_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode DATE value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Timestamp(micros) => match column_type {
+            ColumnType::Timestamp => {
+                let pg_micros = micros.checked_sub(PG_EPOCH_MICROS).ok_or_else(|| {
+                    "timestamp out of range for PostgreSQL binary format".to_string()
+                })?;
+                out.extend_from_slice(&pg_micros.to_be_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode TIMESTAMP value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+    }
 }
 
 fn send_auth_ok<W: Write>(w: &mut W) -> io::Result<()> {
@@ -152,33 +441,6 @@ fn send_row_description_with_formats<W: Write>(
     write_msg(w, b'T', &body)
 }
 
-fn send_data_row_bytes<W: Write>(w: &mut W, cells: &[Option<Vec<u8>>]) -> io::Result<()> {
-    let col_count = i16::try_from(cells.len())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
-    let mut body = Vec::with_capacity(2 + cells.len() * 12);
-    body.extend_from_slice(&col_count.to_be_bytes());
-    for cell in cells {
-        match cell {
-            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(bytes) => {
-                let len = i32::try_from(bytes.len())
-                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "cell too large"))?;
-                body.extend_from_slice(&len.to_be_bytes());
-                body.extend_from_slice(bytes);
-            }
-        }
-    }
-    write_msg(w, b'D', &body)
-}
-
-fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()> {
-    let raw: Vec<Option<Vec<u8>>> = cells
-        .iter()
-        .map(|cell| cell.as_ref().map(|text| text.as_bytes().to_vec()))
-        .collect();
-    send_data_row_bytes(w, &raw)
-}
-
 fn send_copy_out_response<W: Write>(w: &mut W, columns: usize) -> io::Result<()> {
     let col_count = i16::try_from(columns)
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
@@ -225,98 +487,6 @@ fn resolve_result_formats(codes: &[i16], columns: usize) -> Result<Vec<i16>, Str
             columns
         ))
     }
-}
-
-fn encode_pg_binary(column_type: ColumnType, value: &Value) -> Result<Option<Vec<u8>>, String> {
-    const PG_EPOCH_DAYS: i32 = 10_957;
-    const PG_EPOCH_MICROS: i64 = 10_957 * 86_400_000_000;
-    match value {
-        Value::Null => Ok(None),
-        Value::Int(v) => match column_type {
-            ColumnType::Int => Ok(Some(v.to_be_bytes().to_vec())),
-            ColumnType::Float => Ok(Some((*v as f64).to_be_bytes().to_vec())),
-            other => Err(format!(
-                "cannot encode INT value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Float(v) => match column_type {
-            ColumnType::Float => Ok(Some(v.to_be_bytes().to_vec())),
-            other => Err(format!(
-                "cannot encode FLOAT value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Bool(v) => match column_type {
-            ColumnType::Bool => Ok(Some(vec![u8::from(*v)])),
-            other => Err(format!(
-                "cannot encode BOOL value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Text(v) => match column_type {
-            ColumnType::Text => Ok(Some(v.as_bytes().to_vec())),
-            other => Err(format!(
-                "cannot encode TEXT value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Blob(v) => match column_type {
-            ColumnType::Blob => Ok(Some(v.clone())),
-            other => Err(format!(
-                "cannot encode BYTEA value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Date(days) => match column_type {
-            ColumnType::Date => {
-                let pg_days = days.checked_sub(PG_EPOCH_DAYS).ok_or_else(|| {
-                    "date out of range for PostgreSQL binary format".to_string()
-                })?;
-                Ok(Some(pg_days.to_be_bytes().to_vec()))
-            }
-            other => Err(format!(
-                "cannot encode DATE value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-        Value::Timestamp(micros) => match column_type {
-            ColumnType::Timestamp => {
-                let pg_micros = micros.checked_sub(PG_EPOCH_MICROS).ok_or_else(|| {
-                    "timestamp out of range for PostgreSQL binary format".to_string()
-                })?;
-                Ok(Some(pg_micros.to_be_bytes().to_vec()))
-            }
-            other => Err(format!(
-                "cannot encode TIMESTAMP value in binary for OID {}",
-                other.pg_oid()
-            )),
-        },
-    }
-}
-
-fn encode_result_row(
-    row: &[Value],
-    columns: &[(String, ColumnType)],
-    formats: &[i16],
-) -> Result<Vec<Option<Vec<u8>>>, String> {
-    if row.len() != columns.len() || columns.len() != formats.len() {
-        return Err("result row/column/format count mismatch".to_string());
-    }
-    let mut cells = Vec::with_capacity(row.len());
-    for ((value, (_, column_type)), format) in row.iter().zip(columns).zip(formats) {
-        match format {
-            0 => cells.push(value.format_pg_text().map(|text| text.into_bytes())),
-            1 => cells.push(encode_pg_binary(*column_type, value)?),
-            other => {
-                return Err(format!(
-                    "unsupported result format code {other} for column OID {}",
-                    column_type.pg_oid()
-                ))
-            }
-        }
-    }
-    Ok(cells)
 }
 
 type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
@@ -827,12 +997,13 @@ fn begin_qos(
     metrics: Option<&Arc<Metrics>>,
     sql: &str,
 ) -> Result<QosQueryState, (String, String)> {
-    let subject = session.quota_subject();
-    let lease = match config
-        .qos
-        .try_acquire(&subject, session.tenant.as_deref(), class)
-    {
-        Ok(lease) => lease,
+    let subject = session.quota_subject_cow();
+    let (lease, limits) = match config.qos.try_acquire_with_limits(
+        subject.as_ref(),
+        session.tenant.as_deref(),
+        class,
+    ) {
+        Ok(acquired) => acquired,
         Err(err) => {
             return Err(record_qos_failure(
                 audit, metrics, session, sql, "53400", err,
@@ -846,12 +1017,11 @@ fn begin_qos(
             session,
             sql,
             "57014",
-            QosError::Cancelled { subject },
+            QosError::Cancelled {
+                subject: subject.into_owned(),
+            },
         ));
     }
-    let limits = config
-        .qos
-        .effective_limits(&subject, session.tenant.as_deref(), class);
     if limits.query_timeout_ms == Some(0) {
         return Err(record_qos_failure(
             audit,
@@ -860,7 +1030,7 @@ fn begin_qos(
             sql,
             "57014",
             QosError::Timeout {
-                subject,
+                subject: subject.into_owned(),
                 timeout_ms: 0,
                 elapsed_ms: 0,
             },
@@ -874,9 +1044,9 @@ fn begin_qos(
 }
 
 fn finish_qos(
-    config: &PgServerConfig,
+    _config: &PgServerConfig,
     session: &PgSession,
-    class: ServiceClass,
+    _class: ServiceClass,
     cancel: &axion_metrics::CancellationToken,
     sql: &str,
     state: &QosQueryState,
@@ -885,7 +1055,7 @@ fn finish_qos(
     audit: &AuditLog,
     metrics: Option<&Arc<Metrics>>,
 ) -> Result<(), (String, String)> {
-    let subject = session.quota_subject();
+    let subject = session.quota_subject_cow();
     if cancel.is_cancelled() {
         return Err(record_qos_failure(
             audit,
@@ -893,7 +1063,9 @@ fn finish_qos(
             session,
             sql,
             "57014",
-            QosError::Cancelled { subject },
+            QosError::Cancelled {
+                subject: subject.into_owned(),
+            },
         ));
     }
     if let Some(limit) = state.limits.query_timeout_ms {
@@ -906,25 +1078,44 @@ fn finish_qos(
                 sql,
                 "57014",
                 QosError::Timeout {
-                    subject,
+                    subject: subject.into_owned(),
                     timeout_ms: limit,
                     elapsed_ms,
                 },
             ));
         }
     }
-    if let Err(err) =
-        config
-            .qos
-            .check_result(&subject, session.tenant.as_deref(), class, rows, bytes)
-    {
-        let sqlstate = match err {
-            QosError::RowsLimit { .. } | QosError::BytesLimit { .. } => "53400",
-            _ => "57014",
-        };
-        return Err(record_qos_failure(
-            audit, metrics, session, sql, sqlstate, err,
-        ));
+    if let Some(limit) = state.limits.max_rows_per_query {
+        if rows > limit {
+            return Err(record_qos_failure(
+                audit,
+                metrics,
+                session,
+                sql,
+                "53400",
+                QosError::RowsLimit {
+                    subject: subject.into_owned(),
+                    rows,
+                    limit,
+                },
+            ));
+        }
+    }
+    if let Some(limit) = state.limits.max_bytes_per_query {
+        if bytes > limit {
+            return Err(record_qos_failure(
+                audit,
+                metrics,
+                session,
+                sql,
+                "53400",
+                QosError::BytesLimit {
+                    subject: subject.into_owned(),
+                    bytes,
+                    limit,
+                },
+            ));
+        }
     }
     Ok(())
 }
@@ -1779,6 +1970,7 @@ fn unix_now_secs() -> u64 {
 fn result_row_and_byte_counts(results: &[QueryResult]) -> (u64, u64) {
     let mut total_rows = 0u64;
     let mut total_bytes = 0u64;
+    let mut scratch = Vec::new();
     for result in results {
         match result {
             QueryResult::Rows { columns, rows, .. } => {
@@ -1788,9 +1980,17 @@ fn result_row_and_byte_counts(results: &[QueryResult]) -> (u64, u64) {
                 total_rows = total_rows.saturating_add(rows.len() as u64);
                 for row in rows {
                     for value in row {
-                        if let Some(text) = value.format_pg_text() {
-                            total_bytes = total_bytes.saturating_add(text.len() as u64);
-                        }
+                        let len = match value {
+                            Value::Null => 0,
+                            Value::Text(text) => text.len(),
+                            Value::Blob(bytes) => 2 + bytes.len() * 2,
+                            _ => {
+                                scratch.clear();
+                                append_pg_text_value(value, &mut scratch);
+                                scratch.len()
+                            }
+                        };
+                        total_bytes = total_bytes.saturating_add(len as u64);
                     }
                 }
             }
@@ -1810,9 +2010,9 @@ fn charge_quota(
     metrics: Option<&Arc<Metrics>>,
     sql: &str,
 ) -> Result<(), axion_metrics::QuotaExceeded> {
-    let subject = session.quota_subject();
+    let subject = session.quota_subject_cow();
     match config.quotas.consume(
-        &subject,
+        subject.as_ref(),
         session.tenant.as_deref(),
         session.role.as_str(),
         delta,
@@ -1823,7 +2023,7 @@ fn charge_quota(
                 metrics.inc(
                     "pgwire_quota_rejections_total",
                     &[
-                        ("subject", subject.as_str()),
+                        ("subject", subject.as_ref()),
                         ("resource", exceeded.resource.as_str()),
                     ],
                     1,
@@ -2047,7 +2247,7 @@ fn active_for_scope(qos: &QosRegistry, subject: &str, tenant: Option<&str>) -> u
 }
 
 fn serve_after_startup<S, F>(
-    mut stream: S,
+    stream: S,
     config: &PgServerConfig,
     audit: &AuditLog,
     metrics: Option<&Arc<Metrics>>,
@@ -2059,6 +2259,7 @@ where
     S: Read + Write,
     F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
 {
+    let mut stream = OutBuf::new(stream);
     static NEXT_PGWIRE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
     let txn_session_id = NEXT_PGWIRE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let params_bytes = loop {
@@ -2267,7 +2468,15 @@ where
         .unwrap_or_default();
 
     let loop_result = (|| -> io::Result<()> {
-    while let Some((tag, mut payload)) = read_frontend_message(&mut stream)? {
+    let mut pending_flush = false;
+    loop {
+        if pending_flush {
+            stream.flush()?;
+        }
+        let Some((tag, mut payload)) = read_frontend_message(&mut stream)? else {
+            break;
+        };
+        pending_flush = true;
         if in_extended_error && tag != b'S' && tag != b'X' {
             continue;
         }
@@ -2300,7 +2509,7 @@ where
                                 .collect();
                             send_row_description(&mut stream, &col_defs)?;
                             for row in &rows {
-                                send_data_row(&mut stream, row)?;
+                                stream.write_string_row(row)?;
                             }
                             send_command_complete(&mut stream, &format!("SELECT {}", rows.len()))?;
                         }
@@ -2500,9 +2709,7 @@ where
                                         send_row_description(&mut stream, &columns)?;
                                         let row_count = rows.len();
                                         for row in rows {
-                                            let cells: Vec<Option<String>> =
-                                                row.iter().map(|v| v.format_pg_text()).collect();
-                                            send_data_row(&mut stream, &cells)?;
+                                            stream.write_text_row(&row)?;
                                         }
                                         send_command_complete(
                                             &mut stream,
@@ -3042,15 +3249,15 @@ where
                                     } else {
                                         remaining
                                     };
-                                    let mut encoded_rows = Vec::with_capacity(take);
+                                    let checkpoint = stream.buf.len();
                                     let mut encode_error = None;
                                     for row in &rows[start..start + take] {
-                                        match encode_result_row(row, &columns, &formats) {
-                                            Ok(cells) => encoded_rows.push(cells),
-                                            Err(message) => {
-                                                encode_error = Some(message);
-                                                break;
-                                            }
+                                        if let Err(message) =
+                                            stream.write_mixed_row(row, &columns, &formats)
+                                        {
+                                            stream.buf.truncate(checkpoint);
+                                            encode_error = Some(message);
+                                            break;
                                         }
                                     }
                                     if let Some(message) = encode_error {
@@ -3062,9 +3269,6 @@ where
                                         in_extended_error = true;
                                         result_error = true;
                                         break;
-                                    }
-                                    for cells in encoded_rows {
-                                        send_data_row_bytes(&mut stream, &cells)?;
                                     }
                                     portal.cursor = start + take;
                                     if take < remaining {
@@ -4002,5 +4206,144 @@ mod tests {
             pos += 4 + 2 + 4 + 2;
         }
         assert_eq!(pos, body.len());
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        data: Vec<u8>,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.push(buf.to_vec());
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_output_flushes_one_response_in_one_write() {
+        let mut out = OutBuf::new(RecordingWriter::default());
+        write_msg(&mut out, b'T', b"abc").unwrap();
+        send_ready_for_query(&mut out, b'I').unwrap();
+        send_command_complete(&mut out, "SELECT 1").unwrap();
+        assert!(out.inner.writes.is_empty());
+        out.flush().unwrap();
+        assert_eq!(out.inner.writes.len(), 1);
+
+        let mut expected = Vec::new();
+        write_msg(&mut expected, b'T', b"abc").unwrap();
+        send_ready_for_query(&mut expected, b'I').unwrap();
+        send_command_complete(&mut expected, "SELECT 1").unwrap();
+        assert_eq!(out.inner.data, expected);
+
+        // Buffer is reusable across responses without extra writes for small batches.
+        out.write_text_row(&[Value::Int(7)]).unwrap();
+        out.flush().unwrap();
+        assert_eq!(out.inner.writes.len(), 2);
+        assert_eq!(
+            out.inner.data[expected.len()..],
+            {
+                let mut row = Vec::new();
+                row.push(b'D');
+                row.extend_from_slice(&11i32.to_be_bytes());
+                row.extend_from_slice(&1i16.to_be_bytes());
+                row.extend_from_slice(&1i32.to_be_bytes());
+                row.push(b'7');
+                row
+            }
+        );
+    }
+
+    fn expected_data_row(cells: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(cells.len() as i16).to_be_bytes());
+        for cell in cells {
+            match cell {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        let mut msg = Vec::new();
+        msg.push(b'D');
+        msg.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    #[test]
+    fn text_rows_encode_directly_without_intermediate_cells() {
+        let rows = vec![
+            vec![Value::Null],
+            vec![Value::Int(-42)],
+            vec![Value::Bool(true)],
+            vec![Value::Text("a\\b".to_string())],
+            vec![Value::Blob(vec![0, 0xab])],
+        ];
+        let expected = [
+            expected_data_row(&[None]),
+            expected_data_row(&[Some(b"-42")]),
+            expected_data_row(&[Some(b"t")]),
+            expected_data_row(&[Some(b"a\\b")]),
+            expected_data_row(&[Some(b"\\x00ab")]),
+        ];
+        let mut out = OutBuf::new(RecordingWriter::default());
+        for row in &rows {
+            out.write_text_row(row).unwrap();
+        }
+        out.flush().unwrap();
+        let actual = out.inner.data;
+        let mut offset = 0;
+        for expected_msg in expected {
+            assert_eq!(&actual[offset..offset + expected_msg.len()], &expected_msg[..]);
+            offset += expected_msg.len();
+        }
+        assert_eq!(offset, actual.len());
+    }
+
+    #[test]
+    fn mixed_rows_match_protocol_bytes() {
+        let columns = vec![
+            ("i".to_string(), ColumnType::Int),
+            ("t".to_string(), ColumnType::Text),
+            ("n".to_string(), ColumnType::Text),
+            ("b".to_string(), ColumnType::Bool),
+        ];
+        let formats = [1i16, 0, 0, 1];
+        let row = vec![
+            Value::Int(7),
+            Value::Text("hi".to_string()),
+            Value::Null,
+            Value::Bool(true),
+        ];
+        let mut out = OutBuf::new(RecordingWriter::default());
+        out.write_mixed_row(&row, &columns, &formats).unwrap();
+        out.flush().unwrap();
+        assert_eq!(
+            out.inner.data,
+            expected_data_row(&[
+                Some(&7i64.to_be_bytes()),
+                Some(b"hi"),
+                None,
+                Some(&[1u8]),
+            ])
+        );
+
+        // An unsupported format returns an error; the caller truncates the buffer.
+        let mut out = OutBuf::new(RecordingWriter::default());
+        let checkpoint = out.buf.len();
+        assert!(out
+            .write_mixed_row(&row, &columns, &[0, 0, 0, 2])
+            .is_err());
+        out.buf.truncate(checkpoint);
+        assert!(out.buf.is_empty());
     }
 }
