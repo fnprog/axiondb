@@ -433,6 +433,9 @@ dependencies = [
  "axion-columnar",
  "axion-hal",
  "axion-schema",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
 ]
 
 [[package]]

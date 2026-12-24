@@ -33,6 +33,13 @@ and `axion-schema` for typed values and order-preserving primary-key encoding.
 - Remote object-store hook: `HttpObjectStore<T: HttpTransport>` maps the `ObjectStore` contract to
   HTTP verbs with conditional headers and a `RequestSigner` hook. The std-only `AwsSigV4Signer`
   implements SigV4 (SHA-256/HMAC-SHA256, canonical query/headers, service/region/session token,
-  `x-amz-date`, `x-amz-content-sha256`). A deterministic `MockHttpTransport` runs in tests; the
-  optional `http-transport` feature adds a plain-HTTP `TcpHttpTransport` (`std::net`, no TLS/auth)
-  with chunked-response decoding, bounded redirects, and timeouts.
+  `x-amz-date`, `x-amz-content-sha256`). A deterministic `MockHttpTransport` runs in tests and
+  backs the S3 multipart protocol; automatic/explicit multipart uploads (create/upload/complete/
+  abort) handle large puts with deterministic part sizing, and idempotent operations retry
+  transient 429/5xx/network failures with deterministic backoff honoring numeric `Retry-After`.
+  Redirects re-sign every hop, reject HTTPS-to-HTTP downgrades, and reject cross-authority hops
+  unless explicitly enabled. The optional `http-transport` feature adds HTTP/1.1
+  `TcpHttpTransport` (`std::net`, chunked responses, bounded redirects, timeouts); `http-tls`
+  adds optional rustls HTTPS with CA PEM/file or system-root loaders, SNI/hostname verification,
+  optional client cert/key, and rejects certificate/hostname failures. Both features are off by
+  default and live only in this edge crate.

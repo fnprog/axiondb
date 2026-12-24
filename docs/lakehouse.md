@@ -128,9 +128,10 @@ injectable transport and `RequestSigner` hook:
   `key\tversion\tsize` lines. Responses carry `x-axion-version` (and
   `x-axion-actual-version` on conflicts). Keys are percent-encoded in paths and validated
   against control characters.
-- `MockHttpTransport` is a deterministic in-process server backing the whole contract and the
-  lakehouse table layer in tests. `HttpObjectStore::with_signer` runs a `RequestSigner` over the
-  fully-built request before every send.
+- `MockHttpTransport` is a deterministic in-process server backing the whole contract, S3
+  multipart upload protocol (ETag/part checksum validation), scripted fault/redirect responses,
+  and the lakehouse table layer in tests. `HttpObjectStore::with_signer` runs a `RequestSigner`
+  over the fully-built request before every send and redirect hop.
 - AWS SigV4 signer: `AwsSigV4Signer` / `AwsCredentials` are std-only (built-in SHA-256,
   HMAC-SHA256, canonical request/string-to-sign/signing key) and implement `RequestSigner`.
   Configure region/service/credentials, optional session token, optional fixed timestamp via
@@ -142,13 +143,41 @@ injectable transport and `RequestSigner` hook:
   normalized whitespace, and the already percent-encoded request path is used as canonical URI.
   The signer runs after the adapter adds `If-Match`/`If-None-Match`/`Range`. Real S3 ignores the
   custom `x-axion-version` header; a production transport should map object versioning/ETags
-  onto that header or use bucket version IDs. TLS is not bundled.
-- `http-transport` optional feature adds plain-HTTP/1.1 `TcpHttpTransport` using `std::net`
-  (no TLS, no auth, no proxy): supports `Content-Length`, chunked transfer decoding,
-  connection-close bodies, bounded redirects (relative/absolute `http://`; HTTPS redirects are
-  rejected) with credential stripping on cross-authority hops, and configurable
-  connect/read/write timeouts (default 30s). It is off by default and only lives in this edge
-  crate.
+  onto that header or use bucket version IDs.
+- Redirects: `HttpTransport::send_with_signer` receives the signer; `TcpHttpTransport` and
+  `MockHttpTransport` re-sign after every redirect so the signature covers the final URL/query
+  and Host. HTTPS-to-HTTP redirects are always rejected (no downgrade); redirects to a different
+  scheme/host/port are rejected by default unless `with_cross_host_redirects(true)` is set, and
+  an authority change always strips `Authorization`, cookies, and `x-amz-*` auth headers before
+  re-signing. Bounded to 5 hops.
+- Retry/backoff: `HttpObjectStore` retries transient transport I/O errors and HTTP 429/5xx on
+  idempotent operations (`GET`, `HEAD`, `DELETE`, conditional `PUT` with `If-Match` /
+  `If-None-Match`, multipart `UploadPart`, abort) using deterministic exponential backoff
+  (`RetryConfig { max_attempts, initial_backoff, max_backoff }`, default 4 attempts, 100ms
+  doubling to 2s). A numeric `Retry-After` seconds header overrides the delay when longer.
+  Unconditional `put`, multipart create/complete, and other non-idempotent operations are not
+  retried. Use `with_retry_config` / `without_retry` to configure; `RetryConfig::delay_for_attempt`
+  and `parse_retry_after` are pure helpers for deterministic tests.
+- Multipart uploads: automatic in `put`/`put_if_absent`/`cas` above `MultipartConfig.threshold`
+  (default 8 MiB) with deterministic `part_size` chunks (default 8 MiB; keep >= 5 MiB for real
+  AWS S3), or explicit `put_multipart`. Uses S3-compatible `POST ?uploads` (Create),
+  `PUT ?partNumber=N&uploadId=...` (UploadPart, ETag from response), `POST ?uploadId=...` with
+  `<CompleteMultipartUpload>` XML, and `DELETE ?uploadId=...` (AbortMultipartUpload) on any
+  failure; conditional headers are applied on Complete. Mock validates each part's SHA-256 ETag
+  and reassembles the object. Parts are uploaded sequentially from the in-memory payload (one
+  part body buffered at a time; this is not a streaming file uploader yet). XML parsing is a
+  small subset for UploadId/Part/ETag/Error; 10,000-part S3 limit enforced.
+- `http-transport` optional feature adds HTTP/1.1 `TcpHttpTransport` using `std::net` (no auth,
+  no proxy): supports `Content-Length`, chunked transfer decoding, connection-close bodies,
+  bounded redirects, and configurable connect/read/write timeouts (default 30s). `http-tls`
+  (implies `http-transport`) adds optional `rustls` HTTPS using `ring` and `rustls-pemfile`:
+  `load_tls_client_config` (CA PEM), `load_tls_client_config_from_file`, optional
+  `load_tls_client_config_from_system_roots` (common Unix CA bundle paths, no extra crate), and
+  `load_tls_client_config_with_identity` (client cert/key PEM). `TcpHttpTransport::with_tls`
+  enables HTTPS with default SNI/hostname verification against the connect host;
+  `with_tls_server_name` overrides SNI/cert name for the base host. Certificate/hostname
+  failures are rejected by rustls. Both features are off by default and live only in this edge
+  crate; default builds remain std-only and kernel crates stay free of `std::net`/OS I/O.
 
 ## CLI (`axion` features `lakehouse`, `lakehouse-parquet`, `lakehouse-datafusion`)
 
