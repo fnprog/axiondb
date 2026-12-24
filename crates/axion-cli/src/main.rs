@@ -42,7 +42,7 @@ fn print_usage() {
          \t                    (--new-key <hex64> | --new-key-file <path> | --new-key-env <var>)\n\
          \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
-         \taxion lakehouse export-parquet|import-parquet|query [options]\n\
+         \taxion lakehouse export-parquet|import-parquet|import-table-parquet|query [options]\n\
          \n\
          \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
          \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\

@@ -38,7 +38,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes, transparent `EncryptedEnv` block encryption, and KMS-style key providers (`KeyProvider`, in-memory/env/file, rotation, envelope seal/open/rewrap, FIPS fail-closed policy), with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`), and QoS service-class limits/cancellation (`QosRegistry`, `CancellationToken`). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with optional `--admin-addr`/`--admin-token`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`, `axion verify`, plus feature-gated `axion lakehouse export-parquet|import-parquet|query`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with optional `--admin-addr`/`--admin-token`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`, `axion verify`, plus feature-gated `axion lakehouse export-parquet|import-parquet|import-table-parquet|query`). |
 
 ## Quickstart
 

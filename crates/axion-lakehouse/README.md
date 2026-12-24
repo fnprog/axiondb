@@ -31,6 +31,8 @@ and `axion-schema` for typed values and order-preserving primary-key encoding.
   DataFusion SQL queries are provided by the sibling `axion-arrow` crate behind its off-by-default
   `parquet` and `datafusion` features, so this crate stays std-only by default.
 - Remote object-store hook: `HttpObjectStore<T: HttpTransport>` maps the `ObjectStore` contract to
-  HTTP verbs with conditional headers and a `RequestSigner` hook for S3 SigV4 signing. A
-  deterministic `MockHttpTransport` runs in tests; the optional `http-transport` feature adds a
-  plain-HTTP `TcpHttpTransport` (`std::net`, no TLS/auth).
+  HTTP verbs with conditional headers and a `RequestSigner` hook. The std-only `AwsSigV4Signer`
+  implements SigV4 (SHA-256/HMAC-SHA256, canonical query/headers, service/region/session token,
+  `x-amz-date`, `x-amz-content-sha256`). A deterministic `MockHttpTransport` runs in tests; the
+  optional `http-transport` feature adds a plain-HTTP `TcpHttpTransport` (`std::net`, no TLS/auth)
+  with chunked-response decoding, bounded redirects, and timeouts.

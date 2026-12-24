@@ -190,3 +190,117 @@ fn cli_exports_imports_and_queries_lakehouse_parquet() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_imports_parquet_into_table_engine_and_persists() {
+    use axion_arrow::{export_table_engine_parquet, ParquetExportOptions};
+    use axion_hal::OsEnv;
+    use axion_schema::{TableEngine, Value};
+
+    let root = temp_dir("table-parquet");
+    let data_dir = root.join("data");
+    let parquet_path = root.join("metrics.parquet");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let prefix = "cli_table";
+    {
+        let mut env = OsEnv::new(data_dir.clone()).unwrap();
+        let mut engine = TableEngine::open(&mut env, prefix).unwrap();
+        engine
+            .execute_sql(
+                "CREATE TABLE metrics (id INT PRIMARY KEY, label TEXT, amount FLOAT, day DATE, ts TIMESTAMP);",
+            )
+            .unwrap();
+        engine
+            .insert_rows(
+                "metrics",
+                vec![
+                    vec![
+                        Value::Int(1),
+                        Value::Text("cpu".to_string()),
+                        Value::Float(1.5),
+                        Value::Date(19723),
+                        Value::Timestamp(42),
+                    ],
+                    vec![Value::Int(2), Value::Null, Value::Null, Value::Null, Value::Null],
+                ],
+            )
+            .unwrap();
+        let bytes = export_table_engine_parquet(&engine, "metrics", None, &ParquetExportOptions::default())
+            .unwrap();
+        std::fs::write(&parquet_path, bytes).unwrap();
+    }
+
+    let imported = run_ok(&[
+        "lakehouse",
+        "import-table-parquet",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--prefix",
+        prefix,
+        "--table",
+        "metrics_copy",
+        "--in",
+        parquet_path.to_str().unwrap(),
+        "--mode",
+        "append",
+    ]);
+    assert!(
+        imported.contains("created=true, inserted=2, updated=0, skipped=0"),
+        "{imported}"
+    );
+
+    // Append skips existing primary keys rather than failing.
+    let appended = run_ok(&[
+        "lakehouse",
+        "import-table-parquet",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--prefix",
+        prefix,
+        "--table",
+        "metrics_copy",
+        "--in",
+        parquet_path.to_str().unwrap(),
+        "--mode",
+        "append",
+    ]);
+    assert!(
+        appended.contains("created=false, inserted=0, updated=0, skipped=2"),
+        "{appended}"
+    );
+
+    // Upsert replaces existing rows; data and schema persist on reopen.
+    {
+        let mut env = OsEnv::new(data_dir.clone()).unwrap();
+        let engine = TableEngine::open(&mut env, prefix).unwrap();
+        let rows = engine.scan_table("metrics_copy").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], Value::Int(1));
+        assert_eq!(rows[0][3], Value::Date(19723));
+        assert_eq!(rows[0][4], Value::Timestamp(42));
+        let schema = engine.get_table("metrics_copy").unwrap();
+        assert_eq!(schema.columns[schema.pk_idx].name, "id");
+        assert!(!schema.columns[schema.pk_idx].nullable);
+    }
+
+    let bad = axle()
+        .args([
+            "lakehouse",
+            "import-table-parquet",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--prefix",
+            prefix,
+            "--table",
+            "metrics_copy",
+            "--in",
+            parquet_path.to_str().unwrap(),
+            "--mode",
+            "insert",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
