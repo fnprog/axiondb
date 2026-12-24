@@ -5,9 +5,11 @@ process writing to one local data directory. Artifacts live in the repository ro
 (`Dockerfile`, `.dockerignore`), `deploy/`, and this document.
 
 > **Support status:** `axion serve` is single-node only. Raft, `axion-db` replicas,
-> sharding, sync authorities/relays, and the backup DR replicator are library/simulator
-> components; there is no production cluster, automatic failover, or multi-node service
-> today. Do not run two `axion serve` processes against the same data directory.
+> sharding, and sync authorities/relays are library/simulator components. Remote backup DR
+> is available as the std-only `axion-dr-agent` service (asynchronous backup-repository
+> replication to a standby host with manual offline promotion); there is no synchronous
+> WAL/SQL replication, automatic failover, or multi-node write cluster today. Do not run
+> two `axion serve` processes against the same data directory.
 
 Production configuration is the strict JSON `axion serve --config <path>` schema implemented
 in this tree: unknown/duplicate keys, wrong types or out-of-range values, bad TLS/credential/
@@ -484,6 +486,111 @@ a local timer/script (run verify/prune offline during a maintenance window or vi
 script), accepting that online backup blocks SQL while copying. Logs go to journald
 (`journalctl -u axion-backup.service`). Alert on failed units; periodically run a restore
 drill into a fresh scratch directory.
+
+## Network DR Replication Agent (`axion-dr-agent`)
+
+`axion-dr-agent` provides backup-repository DR across hosts without changing the single-node
+`axion serve` shape. It is a std-only binary with two daemons and a promotion command:
+
+- **Primary host** (runs beside `axion serve` and its `online_backup_repo`, or beside the
+  systemd backup script): `axion-dr-agent primary --repo /var/backups/axion --listen
+  10.0.0.10:7654 --token '<long-random-secret>' [--max-clients 16] [--io-timeout-secs 30]`.
+  It serves the repository read-only over authenticated framed TCP; it never writes or
+  takes the data-dir lock. Atomic backup manifest/blob renames make concurrent reads safe
+  while online backups run. Only committed `manifests/<id>.manifest` and `blobs/*` files
+  are exposed; `.tmp` files are ignored.
+- **Standby host**: `axion-dr-agent standby --primary 10.0.0.10:7654 --token
+  '<long-random-secret>' --repo /var/backups/axion-standby --state /var/lib/axion-dr/state
+  --interval-secs 30 [--key-file /etc/axion/backup.key]`. It polls, streams missing
+  manifests/blobs into a local content-addressed repo with size/CRC + manifest metadata
+  verification, commits manifests atomically last, persists resume state, and verifies
+  backup chain/latest backup locally. Loop mode reconnects and retries with exponential
+  backoff; `--once` performs a single poll for timers/tests. Encrypted repositories require
+  the backup key (`--key`, `--key-file`, or `--key-env`) on the standby as well.
+- **Standby data and state**: put the standby repository on separate storage from the
+  primary; state is single-writer (one standby process per repo/state). The standby does
+  not prune; keep retention on the primary (`axion backup prune`) and periodically verify
+  the standby repository (`verify_local_repo` via the agent/tests) and test restores.
+
+Build/install the agent next to the CLI:
+
+```sh
+cargo build --release --locked -p axion-dr-agent --bin axion-dr-agent
+sudo install -o root -g root -m 0755 target/release/axion-dr-agent /usr/local/bin/axion-dr-agent
+openssl rand -hex 32   # shared DR token; keep out of shell history, pass via unit environment
+```
+
+Example hardened systemd units (install with your own `EnvironmentFile` containing
+`AXION_DR_TOKEN` so the token is not in unit files; the CLI itself takes `--token` argv, so
+restrict process visibility and prefer a private network):
+
+```ini
+# /etc/systemd/system/axion-dr-primary.service (on the primary host)
+[Service]
+User=axion
+EnvironmentFile=/etc/axion/dr.env
+ExecStart=/usr/local/bin/axion-dr-agent primary --repo /var/backups/axion \
+  --listen 10.0.0.10:7654 --token ${AXION_DR_TOKEN} --max-clients 16
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/backups/axion
+```
+
+```ini
+# /etc/systemd/system/axion-dr-standby.service (on the standby host)
+[Service]
+User=axion
+EnvironmentFile=/etc/axion/dr.env
+ExecStart=/usr/local/bin/axion-dr-agent standby --primary 10.0.0.10:7654 \
+  --token ${AXION_DR_TOKEN} --repo /var/backups/axion-standby \
+  --state /var/lib/axion-dr/state --interval-secs 30 \
+  --key-file /etc/axion/backup.key
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/axion-standby /var/lib/axion-dr
+```
+
+Start the primary agent after validating the repository and backup keys (any valid
+read-only account can serve it); start the standby agent with the same token/key. Alert on
+standby sync failures/backoff messages (stderr/journal) and check that the standby state
+file mtime/last backup id advances. Both agents use std-only TCP with a bearer token and no
+TLS: bind `--listen` to a private interface and/or tunnel traffic (WireGuard/SSH); do not
+expose the port to the internet.
+
+### Promotion runbook (manual, offline)
+
+1. Declare the primary unavailable and **fence** it (stop `axion.service`, prevent failback
+   writing). Stop `axion-dr-standby.service` on the standby host so nothing writes the
+   standby repository during promotion.
+2. Confirm you have the backup key ring (`--key-file`/`--key-env`) and, if the data
+   directory was encrypted at rest, the data key (`--data-key-file`/`--data-key-env`).
+3. Promote into a **new empty** directory on the standby host (never point promote at a
+   live/old data directory; restore refuses non-empty targets and takes `.axion.lock`):
+   ```sh
+   sudo -u axion --preserve-environment /usr/local/bin/axion-dr-agent promote \
+     --repo /var/backups/axion-standby --data-dir /var/lib/axion.promoted \
+     --prefix axion --key-file /etc/axion/backup.key \
+     --data-key-file /etc/axion/axion.data.key
+   ```
+   Add `--backup-id <id>` to select a specific verified backup instead of the latest.
+4. Validate the promoted directory offline with `axion verify --data-dir
+   /var/lib/axion.promoted --prefix axion` (plus data key flags), then swap it into place
+   after stopping any old service instance, restore ownership/modes (`axion:axion`), and
+   start `axion serve` against the new directory. Keep the old primary directory and standby
+   repo/state until the recovered site is verified.
+5. Before re-enabling replication, rebuild/repoint the backup repository topology (a stale
+   standby repo with re-used backup ids is refused by conflict checks; seed a fresh
+   standby or clear state intentionally after operator review).
+
+**RPO/limits (honest):** this is asynchronous backup-based DR. Data after the last
+completed backup replicated to the standby is lost; RPO >= backup interval + poll interval +
+transfer time. It is not synchronous SQL/WAL streaming, has no automatic failover or
+split-brain guard, no TLS/mTLS (use private network/tunnel), and the primary agent must be
+able to read the live backup repository while backups atomically create manifests/blobs.
+Prune on the primary can remove old objects before a slow standby copies them; run
+`verify`/restore drills regularly.
 
 ## Verify and Repair
 

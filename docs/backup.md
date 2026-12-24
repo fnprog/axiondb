@@ -187,6 +187,114 @@ files owned by the target `--prefix` are overwritten or removed as stale, while 
 in the target directory are left untouched. Restore still stages all verified contents and
 renames files; use a fresh directory for normal restores.
 
+## Network DR Agent (`axion-dr-agent`)
+
+`axion-dr-agent` is a std-only edge crate/binary providing backup-repository replication
+over TCP without adding dependencies to `axion-backup` or any kernel crate. The primary
+host runs the read-only repository server next to its backup writer (for example `axion
+serve` with `online_backup_repo`); the standby host polls it and keeps a local repository
+plus resume state. Both processes can run on separate hosts.
+
+```sh
+# Primary (read-only server for a repository; atomic manifest writes are safe while backups run)
+cargo run -p axion-dr-agent -- primary --repo ./axion_backup \
+  --listen 0.0.0.0:7654 --token '<long-random-secret>' \
+  [--max-clients 16] [--io-timeout-secs 30] [--max-manifest-bytes 67108864]
+
+# Standby (poll loop; key flags are required to verify/decrypt encrypted repositories)
+cargo run -p axion-dr-agent -- standby --primary primary-host:7654 \
+  --token '<long-random-secret>' --repo ./axion_backup_standby --state ./standby.state \
+  [--interval-secs 30] [--once] \
+  [--key <hex64> | --key-file <path> | --key-env <var>]
+
+# Promotion (offline on the standby host; target directory must be empty)
+cargo run -p axion-dr-agent -- promote --repo ./axion_backup_standby \
+  --data-dir ./axion_promoted --prefix axion [--backup-id <id>] \
+  [--key <hex64> | --key-file <path> | --key-env <var>] \
+  [--data-key-file <path> | --data-key-env <var>]
+```
+
+### Protocol (version 1)
+
+The protocol is authenticated, framed, and read-only from the client side. Every frame is
+`u32` big-endian payload length (`1..=1 MiB`), one message-type byte, then the payload;
+integers are big-endian and strings are `u32` length + UTF-8 bytes. Rejected/oversized
+frames, malformed payloads, and trailing bytes close or error the request.
+
+1. Client `HELLO` (`0x01`): magic `AXDR`, protocol version `1`, token (`u32` length +
+   bytes). Server compares the token in constant time and replies `HELLO_OK` (`0x81`) with
+   protocol version, max chunk (`64 KiB`), and max manifest bytes, or `ERROR` (`0x7f`).
+2. `HEALTH` (`0x02`) -> `HEALTH_OK` (`0x82`): protocol version, read-only flag, agent
+   version, uptime seconds.
+3. `LIST_MANIFESTS` (`0x03`) -> `LIST_OK` (`0x83`): count then sorted `(backup_id, raw
+   manifest length, CRC32C)` entries. Only `manifests/<16-hex>.manifest` files are listed;
+   `.tmp` files and unreferenced blobs are ignored.
+4. `GET_MANIFEST` (`0x04`, `u64` id) -> `MANIFEST_START` (`0x84`: size, CRC32C), `CHUNK`
+   (`0x06`, up to 64 KiB), `END` (`0x07`), or `ERROR`.
+5. `GET_BLOB` (`0x05`, blob name) -> `BLOB_START` (`0x85`: raw stored size, CRC32C),
+   `CHUNK`, `END`, or `ERROR`. Blob names are validated against path traversal; blobs are
+   streamed from the opened file handle (atomic renames/pruning do not corrupt reads).
+
+Server limits: one authenticated request loop per connection, `--max-clients` cap (busy
+error when full), socket read/write timeouts, 1 MiB maximum frame, 512-byte token, 64 MiB
+default max manifest size, and a 50,000 manifest list cap. Only the frame types above are
+accepted; there are no write/delete requests.
+
+### Standby behavior
+
+Each poll reconnects, authenticates, lists remote manifests, and processes them in id
+order. Manifests already valid locally are compared byte-for-byte with the primary's copy
+(conflict error instead of overwriting a valid local manifest); corrupt local manifests are
+replaced only after the remote manifest validates and all blobs verify. Blobs are fetched
+only when missing or failing verification; existing valid local objects are never
+overwritten with corrupt or different bytes (encrypted blobs are content-verified by
+decrypting with the configured key). Received blobs stream to a hidden `.tmp` file in
+`blobs/`, are checked for exact declared size + protocol CRC32C, then verified against the
+manifest entry (plaintext size, CRC32C, FNV-64, and envelope authentication for encrypted
+repositories), synced, and atomically renamed. Manifests are committed last via a synced
+temp file + atomic rename after every referenced blob is durable/verified. Binary
+state in `--state` records `last_backup_id`, `pending_backup_id`, and
+`next_file_index` with a CRC; each completed blob and commit updates it atomically so a
+crash/restart resumes without re-downloading completed blobs. After each poll the standby
+runs local `list_backups`/`backup_chain`/`verify_backup` checks (with keys/providers when
+configured) and requires the latest backup to pass. In loop mode (without `--once`), failed
+connections/transfers are retried with exponential backoff (`1s..60s`) and successful
+polls wait `--interval-secs`.
+
+Manifest/list CRC alone is not relied on for conflict decisions: manifest bytes are fetched
+and compared, and manifest internal CRC, schema decoding, blob-name/checksum metadata, and
+blob content checks all fail closed. Partial/truncated transfers delete their temp files and
+never create a manifest commit marker.
+
+### Promotion
+
+`promote` is offline: it acquires the exclusive advisory `<data-dir>/.axion.lock`, refuses a
+non-empty target (ignoring `.axion.lock`), verifies the selected/latest manifest and backup
+chain plus all target blobs, then restores with `axion-backup::restore_backup` into the new
+prefix (backup keys or key file/env, and optional `--data-key-file`/`--data-key-env` for an
+encrypted data directory). It reopens the restored `TableEngine` and lists tables before
+reporting success. Stop the standby agent (or ensure it is not writing the repository) and
+fence the old primary before pointing clients at the promoted instance; there is no
+automatic failover or split-brain prevention.
+
+### Limits / security
+
+- Replication is **asynchronous backup-based DR**, not synchronous SQL/WAL streaming. RPO
+  is at least the backup schedule interval plus poll interval and transfer time; the most
+  recent writes after the last completed backup are not on the standby.
+- The protocol is plaintext TCP with a shared bearer token and constant-time comparison.
+  There is no TLS/mTLS or token rotation in the agent: run it on a private network or
+  inside a WireGuard/SSH tunnel, and beware that `--token` is visible in process args.
+- The primary does not lock the repository; it only reads committed files. Online backups
+  use atomic renames so readers see complete manifests/blobs, but pruning on the primary
+  can remove old objects before a slow standby fetches them (retry/re-seed if needed).
+- The standby does not prune its local repository; retention must be managed separately.
+  Encrypted repositories require the decryption key/key ring on the standby for
+  verification/promotion; without a key the standby refuses encrypted manifests.
+- Single standby writer per repository/state file; no multi-primary or backup-push mode.
+  Promotion restores a full backup (latest or `--backup-id`), not PITR/`--target-lsn`, and
+  multi-file restore is verified/atomic per staged file as documented above.
+
 ## Determinism & Testing
 
 All repository I/O goes through `Environment` and `StorageFile`; retries handle
@@ -214,7 +322,8 @@ scheduling, and byte-identical deterministic backups.
 - Manifest `schemas` reflect catalog state at backup time, not earlier PITR schema versions;
   restored physical files hold the authoritative catalog for the selected LSN.
 - Incremental manifests are self-contained file lists (blob dedupe by content hash); there is
-  no block-level delta encoding or remote object-store transfer layer.
+  no block-level delta or synchronous WAL/SQL streaming. Network DR is the separate
+  `axion-dr-agent` backup-repository polling service above (asynchronous, backup-based RPO).
 - Online backups block SQL execution on the engine mutex for the duration of the copy and
   reject any active session transaction; restore still requires a separate target and offline
   verification/restore. `POST /backups` is synchronous on the admin request body (bounded by

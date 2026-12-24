@@ -1,0 +1,19 @@
+[package]
+name = "axion-dr-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only network DR replication agent for AxionDB backup repositories"
+
+[lib]
+name = "axion_dr_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axion-dr-agent"
+path = "src/main.rs"
+
+[dependencies]
+axion-backup = { path = "../axion-backup" }
+axion-crypto = { path = "../axion-crypto" }
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }

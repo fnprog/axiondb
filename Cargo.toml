@@ -5,6 +5,7 @@ members = [
     "crates/axion-wal",
     "crates/axion-storage",
     "crates/axion-backup",
+    "crates/axion-dr-agent",
     "crates/axion-consensus",
     "crates/axion-db",
     "crates/axion-sync",
