@@ -97,6 +97,29 @@ python3 scripts/bench_compare.py \
 Use `--axion-addr host:port` for an already-running server, `--skip-axion`/`--skip-sqlite` to isolate an engine, and `--postgres-url postgresql://user@host:port/db --pg-bin psql` for an optional PostgreSQL run (or rely on installed `psycopg`/`psycopg2`; `--pg-bin psql` alone uses psql default/PG* env). PostgreSQL is skipped whenever `--postgres-url` (and psql/PG* for the fallback) is not supplied; there is no separate `--skip-postgres` flag. `python3 scripts/bench_compare.py --self-check` runs the stdlib-only determinism/percentile/protocol helper checks. Report repeated runs and pin the machine/build details when comparing changes; do not commit generated benchmark artifacts unless intentionally recording a release baseline.
 
 
+## 4.1 Release Performance Optimization Pass (2026-12-24)
+
+A release-build profiling pass identified repeated catalog/schema/stat lookups, snapshot-history capture on idle LSM stores, BTreeMap merge/clone overhead on memtable scans, 3-syscall PGWire message framing, per-row String/Vec conversions, and the full joined-source path for simple single-table GROUP BY queries. The optimized build was measured on the same host (Linux x86_64, rows=1000, repeat=500, seed=42, batch_size=100) against the pre-optimization release build and SQLite:
+
+| Workload | Axion before | Axion after | Speedup | SQLite | Axion/SQLite (after) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bulk_insert (100 rows/stmt) | 752 stmt/s | 1,704 stmt/s | 2.27x | 11,242 | 6.6x slower |
+| individual_insert | 9,063/s | 18,290/s | 2.02x | 57,862 | 3.2x slower |
+| point_select | 7,118/s | 25,480/s | 3.58x | 164,200 | 6.4x slower |
+| indexed_range | 1,797/s | 4,406/s | 2.45x | 37,253 | 8.5x slower |
+| aggregate_group_by | 666/s | 1,835/s | 2.76x | 6,485 | 3.5x slower |
+| mixed_read_write | 11,866/s | 16,699/s | 1.41x | 73,641 | 4.4x slower |
+
+The comparison remains asymmetrical (AxionDB over TCP PGWire with a Python stdlib client vs embedded SQLite C API). The in-process relational SQL engine probe (release, 1000-row table) showed larger gains and is now comparable to or faster than embedded SQLite on several point/insert workloads:
+- point select: 55.8 us -> 2.16 us p50
+- indexed range: 103.2 us -> 13.7 us p50
+- `COUNT(*)`: 373 us -> 0.8 us p50 (maintained row-count fast path)
+- `GROUP BY` aggregate: 436 us -> 141 us p50
+- single insert: 10.5 us -> 4.73 us p50
+- batch 100-row insert: 5294 us -> 262 us p50
+
+Optimizations landed: schema-aware catalog/lookup/stats helpers and single-table grouped/COUNT fast paths (`feat/perfsql`), memtable scan fast paths and idle snapshot-history skip (`feat/perfstorage`), buffered single-write PGWire responses / direct text-row encoding / reduced per-query allocations / TCP_NODELAY (`feat/perfwire`). Further work to beat SQLite end-to-end over PGWire is dominated by transport/client IPC, network round trips and protocol framing rather than SQL execution; in-process SQL gaps remain mainly in bulk inserts (CDC/history/index fan-out) and range result serialization.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,
