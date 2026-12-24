@@ -107,9 +107,35 @@ pub(crate) fn print_usage() {
          \t--oidc-background-refresh-secs <n> Background OIDC/JWKS refresh interval in seconds (0 disables)\n\
          \t--jwt-issuer <iss>   Expected JWT/OIDC issuer\n\
          \t--jwt-audience <aud> Expected JWT audience\n\
+         \t--ldap-url <ldap://host[:port]|ldaps://host[:port]> LDAP directory URL (default ports 389/636)\n\
+         \t--ldap-base-dn <dn>                 LDAP base DN (required with LDAP)\n\
+         \t--ldap-tls-mode <mode>              plain|start_tls|ldaps (default: plain for ldap://, ldaps for ldaps://)\n\
+         \t--ldap-tls-ca-file <pem>            CA PEM trusted for LDAP StartTLS/LDAPS (explicit CA wins over system roots)\n\
+         \t--ldap-tls-system-roots             Use system CA roots (SSL_CERT_FILE or /etc/ssl/certs/ca-certificates.crt) for LDAP TLS\n\
+         \t--ldap-tls-client-cert <pem>        Optional client certificate PEM for LDAP mTLS (paired with --ldap-tls-client-key)\n\
+         \t--ldap-tls-client-key <pem>         Optional client private key PEM for LDAP mTLS\n\
+         \t--ldap-tls-server-name <name>       Optional LDAP TLS SNI/verification server name (default: URL host)\n\
+         \t--ldap-connect-timeout-secs <n>     LDAP TCP connect timeout in seconds (> 0, default 5)\n\
+         \t--ldap-io-timeout-secs <n>          LDAP socket read/write timeout in seconds (> 0, default 5)\n\
+         \t--ldap-bind-dn-template <tmpl>      Direct bind DN template with {{user}}/{{base_dn}} (default: uid={{user}},{{base_dn}})\n\
+         \t--ldap-search-bind-dn <dn>          Optional service-account bind DN for user/group search\n\
+         \t--ldap-search-bind-password <pw>    Service-account bind password (required with --ldap-search-bind-dn)\n\
+         \t--ldap-user-search-base <dn>        Search base for user entries; enables search-then-bind\n\
+         \t--ldap-user-search-filter <filter>  User search filter template {{user}}/{{base_dn}} (default: (uid={{user}}))\n\
+         \t--ldap-user-groups-attribute <attr> User entry attribute listing groups (default: memberOf)\n\
+         \t--ldap-group-search-base <dn>       Optional group search base\n\
+         \t--ldap-group-search-filter <filter> Group search filter template {{dn}}/{{user}}/{{base_dn}} (default: (member={{dn}}))\n\
+         \t--ldap-group-attribute <attr>       Group entry name attribute or dn (default: cn)\n\
+         \t--ldap-group-role <group=role>      Repeatable group to role map override (read_only|read_write|admin)\n\
+         \t--ldap-group-tenant <group=tenant>  Repeatable group to tenant map override\n\
+         \t--ldap-tenant-attribute <attr>      Optional user entry attribute supplying the tenant\n\
+         \t--ldap-page-size <n>                LDAP RFC 2696 paged-results page size (0 disables paging)\n\
+         \t--ldap-max-search-entries <n>       Maximum LDAP search entries (> 0, default 1024)\n\
+         \t--ldap-max-search-pages <n>         Maximum LDAP paged-search pages (> 0, default 64)\n\
+         \t--ldap-follow-referrals             Follow ldap:// / ldaps:// referrals anonymously (default: ignore)\n\
          \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\
          \t--data-key-env <var>              Environment variable holding the 64-hex data key\n\
-         \t--require-auth       Refuse startup unless SCRAM users or JWT/OIDC auth is configured\n\
+         \t--require-auth       Refuse startup unless SCRAM users, JWT/OIDC, or LDAP auth is configured\n\
          \t--api-keys-file <path>            Durable API-key state JSON file (loaded at bind, persisted atomically)\n\
          \t--audit-file <path>               Durable audit JSONL file (appended durably per record)\n\
          \t--quota-file <path>               Durable quota state JSON file (loaded/flushed on resets/shutdown)\n\
@@ -129,9 +155,11 @@ pub(crate) fn print_usage() {
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tAPI keys and audit appends are synchronous; quota/metrics can lose up to state_flush_interval_ms on hard crash. QoS/session state stays in memory.\n\
-         \tSIGHUP atomically reloads the same --config file and referenced TLS/user/JWT files;\n\
-         \t  reloadable: TLS cert/key, admin TLS cert/key, users/user_file, JWT/OIDC, admin_token.\n\
-         \t  Invalid reloads or immutable key changes log an error and keep the previous config.\n\
+         \tSIGHUP atomically reloads the same --config file and referenced TLS/user/JWT/LDAP files;\n\
+         \t  reloadable: TLS cert/key, admin TLS cert/key, users/user_file, JWT/OIDC, LDAP (URLs/credentials/TLS),\n\
+         \t  admin_token. Invalid reloads or immutable key changes log an error and keep the previous config.\n\
+         \tAuth precedence: API key/tenant token, then JWT startup token, then LDAP password auth,\n\
+         \t  then SCRAM password auth (LDAP shadows SCRAM for password logins when both are configured).\n\
          \tNon-loopback admin_addr requires admin_token; invalid configs exit before binding.\n\
          \n\
          OPTIONS (verify):\n\

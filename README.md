@@ -40,7 +40,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes, transparent `EncryptedEnv` block encryption, and KMS-style key providers (`KeyProvider`, in-memory/env/file, rotation, envelope seal/open/rewrap, FIPS fail-closed policy), with deterministic Environment-sourced nonces. |
 | `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`), and QoS service-class limits/cancellation (`QosRegistry`, `CancellationToken`). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with strict JSON config, TLS/SCRAM/JWT/OIDC, admin HTTP(S), SIGHUP hot reload, durable state, online backups, `axion compile`, `axion backup ...`, `axion restore ...`, `axion rekey`, `axion search`, `axion verify`, plus feature-gated `axion lakehouse export-parquet|import-parquet|import-table-parquet|query`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with strict JSON config, TLS/SCRAM/JWT/OIDC/LDAP, admin HTTP(S), SIGHUP hot reload, durable state, online backups, `axion compile`, `axion backup ...`, `axion restore ...`, `axion rekey`, `axion search`, `axion verify`, plus feature-gated `axion lakehouse export-parquet|import-parquet|import-table-parquet|query`). |
 
 ## Quickstart
 
@@ -253,8 +253,8 @@ soak examples.
 - **Admin HTTP/JSON** (`PgServer::spawn_admin_http_server`): `GET /health`, `/metrics`, `/metrics/prometheus`, `/config`, `/audit`, `/keys`, `/backups`, `/backups/jobs`, `/backups/jobs/{id}`, `/quotas`, `/qos`; `POST /keys`, `POST /keys/{id}/revoke`, `POST /backups`, `POST /backups/jobs/{id}/cancel`, `POST /quotas/reset`, `POST /quotas/{subject}/reset`, `/qos/cancel|clear/*`, `/qos/cancel-all`. Optional bearer token via `with_admin_token` is required on everything except `/health`. Optional admin TLS via `with_admin_tls(cert_pem, key_pem)` wraps accepted admin connections with rustls (HTTPS); plaintext remains the default when unset. `POST /backups` runs an online backup while holding the engine lock (optional body `{"incremental":true|false,"async":true|false}`, `201` summary or `202` job record; 409 active transaction; 400 no backup configured); async workers report progress/cancellation and still pause SQL during the engine-locked copy. `GET /backups` lists repository manifests with the configured key/provider. SQL introspection: `SHOW API_KEYS` (admin), `SHOW QUOTAS` (own subject; admin sees all), `SHOW QOS`.
 - **Enterprise auth & key management**: JWT HS256/RS256/ES256 validation with static keys/JWKS or OIDC discovery/JWKS fetch over std HTTP(S) with ETag/expiry/NextUpdate caching, unknown-kid refresh/rotation, optional background refresh (`with_background_refresh`, wall clock, stopped on drop) + `refresh_now`, bounded redirects (5 default, HTTPS->HTTP downgrade rejected, credential stripping), plain-HTTP proxies (`HTTP_PROXY`/`HTTPS_PROXY`, CONNECT for HTTPS), CA file/system roots (`SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt`, explicit wins), mTLS client identity, and fail-closed errors; issuer/audience/expiry/nbf checks, role/tenant/RLS/service-class claim mapping; pluggable password and LDAP v3 authenticators with simple bind, StartTLS/LDAPS via rustls, search/bind-or-search group lookup, compound AND/OR/NOT/equality/present/substring/range filters, RFC 2696 paged results with entry/page limits, and opt-in anonymous referral following; KMS-style key providers (in-memory/env/file) with envelope encryption, rotation/rewrap hooks, and FIPS fail-closed policy. See [docs/enterprise.md](docs/enterprise.md).
 - **QoS & service classes**: `ServiceClass::{Low,Normal,High}` per-tenant/subject concurrency, rows/bytes, timeouts and cancellation tokens, with SQLSTATEs `53400`/`57014`, `SHOW QOS`, admin `/qos` endpoints, metrics, and audit entries.
-- **CLI**: `axion serve --config serve.json` configures production PGWire, TLS, SCRAM users, JWT/OIDC (including CA file/system roots, HTTP(S) proxies, redirect limit defaults, and optional background refresh), encrypted storage, admin HTTP/TLS (optional `admin_tls_cert`/`admin_tls_key`), durable operational state files (`api_keys_file`/`audit_file`/`quota_file`/`metrics_file`), online backup repository/key (`online_backup_*` plus `online_backup_async`/`online_backup_max_jobs`), connection cap/socket timeouts, graceful SIGINT/SIGTERM drain (`shutdown_grace_ms`), periodic dirty-state flush (`state_flush_interval_ms`, default `5000`, `0` disables), and SIGHUP hot reload of TLS/users/admin TLS/admin token/JWT/OIDC settings; CLI flags override config values. LDAP authenticators are library-only (not wired into `serve` config). See the schema below for the fail-closed startup rules and `docs/deployment.md` for the production runbook.
-- See [docs/operations.md](docs/operations.md) and [docs/enterprise.md](docs/enterprise.md) for API examples and limitations (OIDC in-process cache, plain-HTTP-only proxies/no proxy auth/HTTPS proxy or revocation, LDAP no SASL/recursive referrals and library-only CLI wiring, no HSM or FIPS-validated cipher, operational state persisted only when `*_file` paths are configured, quota/metrics flushed on reset/periodic `state_flush_interval_ms`/flush/shutdown rather than every query, rows/bytes charged after execution, QoS/session runtime state stays in memory, QoS preemption boundaries).
+- **CLI**: `axion serve --config serve.json` configures production PGWire, TLS, SCRAM users, JWT/OIDC (including CA file/system roots, HTTP(S) proxies, redirect limit defaults, and optional background refresh), LDAP v3 (URL/TLS CA/system roots/mTLS, direct or search bind, group/tenant maps, paging/referral policy), encrypted storage, admin HTTP/TLS (optional `admin_tls_cert`/`admin_tls_key`), durable operational state files (`api_keys_file`/`audit_file`/`quota_file`/`metrics_file`), online backup repository/key (`online_backup_*` plus `online_backup_async`/`online_backup_max_jobs`), connection cap/socket timeouts, graceful SIGINT/SIGTERM drain (`shutdown_grace_ms`), periodic dirty-state flush (`state_flush_interval_ms`, default `5000`, `0` disables), and SIGHUP hot reload of TLS/users/admin TLS/admin token/JWT/OIDC/LDAP settings; CLI flags override config values. See the schema below for the fail-closed startup rules and `docs/deployment.md` for the production runbook.
+- See [docs/operations.md](docs/operations.md) and [docs/enterprise.md](docs/enterprise.md) for API examples and limitations (OIDC in-process cache, plain-HTTP-only proxies/no proxy auth/HTTPS proxy or revocation, LDAP no SASL/recursive referrals, no HSM or FIPS-validated cipher, operational state persisted only when `*_file` paths are configured, quota/metrics flushed on reset/periodic `state_flush_interval_ms`/flush/shutdown rather than every query, rows/bytes charged after execution, QoS/session runtime state stays in memory, QoS preemption boundaries).
 
 ## Deployment
 
@@ -393,8 +393,27 @@ The config parser is std-only; no new dependencies were added.
 | `oidc_http_proxy`, `oidc_https_proxy` | string | Optional plain-HTTP proxy URL overrides for OIDC/JWKS (`""` disables env proxy; HTTPS uses CONNECT); require `oidc_discovery_url` |
 | `oidc_background_refresh_secs` | u64 | Optional background OIDC/JWKS refresh interval in seconds (`0` disables); requires `oidc_discovery_url` |
 | `jwt_issuer`, `jwt_audience` | string | Expected JWT issuer (also OIDC discovery issuer) and audience |
+| `ldap_url` | string | LDAP URL `ldap://host[:port]` or `ldaps://host[:port]` (default ports 389/636; no path, query, fragment, or credentials) |
+| `ldap_base_dn` | string | LDAP base DN (required with LDAP configuration) |
+| `ldap_tls_mode` | string | `plain`, `start_tls`, or `ldaps` (default `plain` for `ldap://`, `ldaps` for `ldaps://`; must match the URL scheme) |
+| `ldap_tls_ca_file` | string | CA PEM trusted for LDAP StartTLS/LDAPS (explicit CA wins over `ldap_tls_system_roots`) |
+| `ldap_tls_system_roots` | bool | Use system CA roots (`SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt`) when no `ldap_tls_ca_file` is set |
+| `ldap_tls_client_cert`, `ldap_tls_client_key` | string | Optional paired client certificate/key PEM paths for LDAP mTLS |
+| `ldap_tls_server_name` | string | Optional TLS SNI/verification server name override (default: URL host) |
+| `ldap_connect_timeout_secs`, `ldap_io_timeout_secs` | u64 | LDAP TCP connect and socket read/write timeouts in seconds (`> 0`, default `5`) |
+| `ldap_bind_dn_template` | string | Direct simple-bind DN template with `{user}`/`{base_dn}` (default `uid={user},{base_dn}`) |
+| `ldap_search_bind_dn`, `ldap_search_bind_password` | string | Service-account bind DN and non-empty password for search (paired; requires a user or group search base) |
+| `ldap_user_search_base`, `ldap_user_search_filter` | string | Search-then-bind base and filter template (`{user}`/`{base_dn}` filter-escaped; filter syntax validated at startup) |
+| `ldap_user_groups_attribute` | string | User-entry attribute listing groups (default `memberOf`; requires `ldap_user_search_base`) |
+| `ldap_group_search_base`, `ldap_group_search_filter`, `ldap_group_attribute` | string | Group search base/filter/attribute (`{dn}`/`{user}`/`{base_dn}` filter-escaped; defaults `(member={dn})` and `cn`; `dn` uses entry DN) |
+| `ldap_group_roles` | object | Group to role map (`read_only`, `read_write`, `admin`); highest mapped role wins, unmapped groups ignored, default `read_only` |
+| `ldap_group_tenants` | object | Group to tenant map (lexicographically first matching group wins; `ldap_tenant_attribute` takes precedence) |
+| `ldap_tenant_attribute` | string | User-entry attribute supplying the tenant (requires `ldap_user_search_base`) |
+| `ldap_page_size` | u64 | RFC 2696 paged-results page size (`0` disables paging) |
+| `ldap_max_search_entries`, `ldap_max_search_pages` | u64 | LDAP search entry/page caps (`> 0`, defaults `1024`/`64`) |
+| `ldap_follow_referrals` | bool | Follow `ldap://`/`ldaps://` referrals with anonymous bind (default `false`: ignored, never followed) |
 | `data_key_file` / `data_key_env` | string | Single 64-hex XChaCha20-Poly1305 key (file or env var; mutually exclusive) enabling `EncryptedEnv` storage |
-| `require_auth` | bool | Refuse startup unless SCRAM users or JWT/OIDC auth is configured |
+| `require_auth` | bool | Refuse startup unless SCRAM users, JWT/OIDC, API keys, or LDAP auth is configured |
 | `api_keys_file` | string | Optional durable API-key state JSON file (loaded/created atomically at bind, persisted per create/revoke) |
 | `audit_file` | string | Optional durable audit JSONL file (loaded at bind, append+fsync per record, atomic rewrite on flush/shutdown) |
 | `quota_file` | string | Optional durable quota state JSON file (loaded at bind, persisted on resets/periodic dirty flush/flush/shutdown) |
@@ -416,14 +435,22 @@ CLI override flags mirror the keys: `--addr`, `--data-dir`, `--maintenance-inter
 `--user user:role:password` (replaces config `users`), `--user-file`,
 `--jwt-hs256-secret`, `--jwt-hs256-secret-file`, `--jwks-file`, `--oidc-discovery-url`,
 `--oidc-tls-ca-file`, `--oidc-system-roots`, `--oidc-http-proxy`, `--oidc-https-proxy`,
-`--oidc-background-refresh-secs`, `--jwt-issuer`, `--jwt-audience`, `--data-key-file`,
-`--data-key-env`, `--require-auth`, `--api-keys-file`, `--audit-file`, `--quota-file`,
-`--metrics-file`, `--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`,
-`--idle-timeout-ms`, `--shutdown-grace-ms`, `--online-backup-repo`,
-`--online-backup-prefix`, `--online-backup-incremental`, `--online-backup-async`,
-`--online-backup-max-jobs`, `--online-backup-key-file`, `--online-backup-key-env`, and
-`--allow-insecure`. `allow_insecure` is
-CLI-only and is rejected as an unknown key if placed in JSON.
+`--oidc-background-refresh-secs`, `--jwt-issuer`, `--jwt-audience`, `--ldap-url`,
+`--ldap-base-dn`, `--ldap-tls-mode`, `--ldap-tls-ca-file`, `--ldap-tls-system-roots`,
+`--ldap-tls-client-cert`, `--ldap-tls-client-key`, `--ldap-tls-server-name`,
+`--ldap-connect-timeout-secs`, `--ldap-io-timeout-secs`, `--ldap-bind-dn-template`,
+`--ldap-search-bind-dn`, `--ldap-search-bind-password`, `--ldap-user-search-base`,
+`--ldap-user-search-filter`, `--ldap-user-groups-attribute`, `--ldap-group-search-base`,
+`--ldap-group-search-filter`, `--ldap-group-attribute`, repeatable
+`--ldap-group-role group=role` / `--ldap-group-tenant group=tenant` (each replaces the
+config map), `--ldap-tenant-attribute`, `--ldap-page-size`, `--ldap-max-search-entries`,
+`--ldap-max-search-pages`, `--ldap-follow-referrals`, `--data-key-file`, `--data-key-env`,
+`--require-auth`, `--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`,
+`--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`,
+`--shutdown-grace-ms`, `--online-backup-repo`, `--online-backup-prefix`,
+`--online-backup-incremental`, `--online-backup-async`, `--online-backup-max-jobs`,
+`--online-backup-key-file`, `--online-backup-key-env`, and `--allow-insecure`.
+`allow_insecure` is CLI-only and is rejected as an unknown key if placed in JSON.
 
 Fail-closed behavior:
 
@@ -446,10 +473,25 @@ Fail-closed behavior:
   must be `> 0`; `state_flush_interval_ms` must be `<= 86400000` (`0` disables periodic
   flush); wrong JSON types/negatives/floats fail parsing. `shutdown_grace_ms: 0` is
   accepted (immediate detach).
-- JWT settings without a key source or OIDC discovery fail; `require_auth` without SCRAM/JWT
-  fails. OIDC CA/system-roots/proxy/background-refresh keys require `oidc_discovery_url`;
-  `online_backup_max_jobs` must be `> 0` and every `online_backup_*` key except the repo
-  requires `online_backup_repo`. Errors exit non-zero before bind.
+- JWT settings without a key source or OIDC discovery fail; `require_auth` without
+  SCRAM/JWT/API-key/LDAP auth fails. OIDC CA/system-roots/proxy/background-refresh keys
+  require `oidc_discovery_url`; `online_backup_max_jobs` must be `> 0` and every
+  `online_backup_*` key except the repo requires `online_backup_repo`. Errors exit non-zero
+  before bind.
+- Any `ldap_*` setting requires `ldap_url` (`ldap://` or `ldaps://`, strict host/port, no
+  path/query/credentials) and non-empty `ldap_base_dn`. `ldap_tls_mode` must agree with the
+  scheme (`ldaps://` requires `ldaps`; `ldap://` allows `plain`/`start_tls`). StartTLS/LDAPS
+  require `ldap_tls_ca_file` or `ldap_tls_system_roots` and reject TLS fields with plain
+  mode; client cert/key must be paired PEM and readable. Search bind DN/password must be
+  paired, non-empty, and backed by a search base; user/group filter templates and
+  `ldap_group_roles`/`ldap_group_tenants` entries are validated at startup (filters via the
+  LDAP `encode_filter` parser). Timeouts and max entry/page caps must be `> 0`;
+  `ldap_page_size` must fit `u32`; unbracketed IPv6 and port `0` URLs are rejected.
+- Authentication precedence when several sources are configured: API key/tenant token
+  startup parameter first, then JWT startup parameter, then the pluggable password
+  authenticator (LDAP when configured), then SCRAM password auth. LDAP can be combined with
+  JWT and SCRAM in config, but LDAP shadows SCRAM for password logins; remove LDAP to use
+  SCRAM password logins.
 - Without `data_key_file`/`data_key_env`, storage stays plaintext. With a key, the server
   runs `PgServer<EncryptedEnv<OsEnv>>` with the same `TableEngine` schema. The key is used
   directly (single 64-hex key), not as a multi-key ring; use a separate backup key ring.
@@ -468,13 +510,14 @@ Fail-closed behavior:
   state is in memory and is not persisted by these files.
 - On Unix, `SIGHUP` re-reads the same `--config` file (re-applying startup CLI overrides) and
   atomically reloads `tls_cert`/`tls_key`, `require_tls`, `users`/`user_file`, JWT/OIDC keys
-  and issuer/audience/transport settings, `admin_tls_cert`/`admin_tls_key`, and `admin_token`
-  for new connections/admin requests via `PgServer::reload_config`. Existing connections keep
-  their old TLS/auth snapshot. Invalid config/TLS/credential files or immutable key changes
-  (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush timers/timeouts,
-  max_connections, state/backup paths, online-backup async/max-jobs/key settings, data key)
-  log an error and leave the previous config active. `require_auth` is validated on reload;
-  `addr` listener and data directory never change without a restart.
+  and issuer/audience/transport settings, all `ldap_*` settings (URL, bind/search config,
+  maps, credentials, timeouts, TLS CA/client files), `admin_tls_cert`/`admin_tls_key`, and
+  `admin_token` for new connections/admin requests via `PgServer::reload_config`. Existing
+  connections keep their old TLS/auth snapshot. Invalid config/TLS/credential/LDAP files or
+  immutable key changes (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush
+  timers/timeouts, max_connections, state/backup paths, online-backup async/max-jobs/key
+  settings, data key) log an error and leave the previous config active. `require_auth` is
+  validated on reload; `addr` listener and data directory never change without a restart.
 
 ### HTTP (`axion-sync-server`)
 

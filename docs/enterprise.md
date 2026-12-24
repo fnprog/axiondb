@@ -158,6 +158,27 @@ dependency in `axion-crypto`.
       `connect_timeout`/`io_timeout` (builders `with_connect_timeout`/`with_io_timeout`).
   - Result codes map to PGWire `28000` login rejection; metrics label method `ldap` or
     `static_password`; audit records the failed authentication.
+- `axion serve` wires this authenticator through strict JSON/CLI settings: `ldap_url`
+  (`ldap://` or `ldaps://`, default ports 389/636), required `ldap_base_dn`, optional
+  `ldap_tls_mode` (`plain`/`start_tls`/`ldaps`, consistent with the URL scheme),
+  `ldap_tls_ca_file`, `ldap_tls_system_roots` (falls back to `SSL_CERT_FILE` or
+  `/etc/ssl/certs/ca-certificates.crt`; explicit CA wins), paired `ldap_tls_client_cert`/
+  `ldap_tls_client_key` (mTLS via `load_client_tls_config_with_identity` or
+  `load_system_client_tls_config_with_identity`), `ldap_tls_server_name`,
+  `ldap_connect_timeout_secs`/`ldap_io_timeout_secs`, `ldap_bind_dn_template` or paired
+  `ldap_search_bind_dn`/`ldap_search_bind_password`, `ldap_user_search_base`/
+  `ldap_user_search_filter`/`ldap_user_groups_attribute`, `ldap_group_search_base`/
+  `ldap_group_search_filter`/`ldap_group_attribute`, `ldap_group_roles`, `ldap_group_tenants`,
+  `ldap_tenant_attribute`, `ldap_page_size`, `ldap_max_search_entries`,
+  `ldap_max_search_pages`, and `ldap_follow_referrals`. Filters, maps, timeouts, caps, TLS
+  files, and URL/pairing rules fail closed during `prepare_serve`. All `ldap_*` fields are
+  mutable on SIGHUP (authenticator is rebuilt and swapped for new connections; clients keep
+  the old `Arc`). `require_auth` accepts LDAP alone or combined with JWT/API keys/SCRAM.
+  Precedence for a startup packet: API key/tenant token, then JWT startup token, then the
+  pluggable password authenticator (LDAP), then SCRAM password; LDAP therefore shadows SCRAM
+  for password logins if both are configured. Library callers still build TLS configs
+  explicitly (`load_client_tls_config`/`load_client_tls_config_with_identity`/
+  `load_system_client_tls_config*`).
 
 ## KMS / Key Provider & Envelope Encryption (`axion-crypto::kms`, `axion-backup`)
 
@@ -229,13 +250,17 @@ dependency in `axion-crypto`.
   OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
   documents are cached separately; discovery expiry alone does not force a JWKS refresh
   while the cached JWKS is still fresh.
-- LDAP authentication is library-only: `axion serve --config` has no LDAP fields yet.
 - LDAP: no SASL (EXTERNAL/PLAIN etc.), password change, or recursive referral chasing;
   referrals require opting in and always use anonymous binds on the referral connection.
   Paged search does not reuse the paging cookie across reconnect; search scope is fixed to
   wholeSubtree for primary searches (referral URLs may specify base/one/sub). StartTLS/LDAPS
-  require an explicit rustls `ClientConfig` (no implicit system CA store; client certs only
-  via `load_client_tls_config_with_identity`/custom config); no nested groups.
+  require an explicit rustls `ClientConfig` at the library layer; `axion serve` builds it
+  from `ldap_tls_ca_file` or `ldap_tls_system_roots` (no implicit system roots without the
+  flag), with client certs via paired `ldap_tls_client_cert`/`ldap_tls_client_key` or
+  library `load_client_tls_config_with_identity`/custom config. No nested groups; default
+  role is `read_only`. LDAP shadows SCRAM password auth when both are configured (JWT and
+  API-key startup parameters still work). No `base_dn` search-scope override, SASL, or
+  password-change operations. SIGHUP swaps the whole authenticator for new connections only.
 - KMS: envelope keys are XChaCha20-Poly1305 (not FIPS approved); no HSM/KMS network client;
   file/env providers reload only on explicit `reload()`. Backup repository rewrap is a manual
   resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.

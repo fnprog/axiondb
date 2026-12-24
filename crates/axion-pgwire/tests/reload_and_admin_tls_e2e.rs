@@ -9,7 +9,7 @@ use std::time::Duration;
 use axion_hal::OsEnv;
 use axion_pgwire::{
     load_client_tls_config, load_tls_config, PgAuthConfig, PgClient, PgRole, PgServer,
-    PgServerConfig,
+    PgServerConfig, StaticAuthenticator,
 };
 use axion_schema::TableEngine;
 
@@ -321,6 +321,92 @@ fn test_reload_config_swaps_scram_tls_and_admin_tls_and_rejects_invalid() {
     still_valid.close().unwrap();
     existing_client.close().unwrap();
 
+    shutdown.store(true, Ordering::SeqCst);
+    serve_thread.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_reload_config_swaps_pluggable_authenticator() {
+    let dir = temp_dir("reload_authenticator");
+    let mut env = OsEnv::new(dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(
+        TableEngine::open(&mut env, "reload_auth_db").unwrap(),
+    ));
+    let old_auth = StaticAuthenticator::new()
+        .with_user("alice", "oldpw", PgRole::ReadOnly);
+    let config = PgServerConfig::default()
+        .with_admin_token("tok")
+        .with_authenticator(Arc::new(old_auth));
+    let server = Arc::new(PgServer::bind_with_config("127.0.0.1:0", engine, config).unwrap());
+    let addr = server.local_addr().unwrap();
+    let admin = server.spawn_admin_http_server("127.0.0.1:0").unwrap();
+    let admin_addr = admin.local_addr();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let serve_server = Arc::clone(&server);
+    let serve_flag = Arc::clone(&shutdown);
+    let serve_thread = thread::spawn(move || serve_server.serve_with_shutdown(serve_flag));
+
+    let mut old_login = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("oldpw"),
+        false,
+    )
+    .unwrap();
+    assert!(old_login.query("SELECT 1;").unwrap().error.is_none());
+
+    let new_auth = StaticAuthenticator::new()
+        .with_user("alice", "newpw", PgRole::Admin);
+    let mut new_config = server.config();
+    new_config.authenticator = Some(Arc::new(new_auth));
+    server.reload_config(new_config).unwrap();
+
+    // Existing session keeps the old authenticator snapshot.
+    assert!(old_login.query("SELECT 1;").unwrap().error.is_none());
+    let old_login_again = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("oldpw"),
+        false,
+    );
+    assert!(old_login_again.is_err(), "old authenticator credential still accepted");
+    let mut new_login = PgClient::connect_with_password(
+        TcpStream::connect(addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("newpw"),
+        false,
+    )
+    .unwrap();
+    assert!(new_login
+        .query("CREATE TABLE reloaded_auth_ok (id INT PRIMARY KEY);")
+        .unwrap()
+        .error
+        .is_none());
+
+    let config_http = http_request(
+        admin_addr,
+        "GET /config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+    );
+    assert!(config_http.contains("\"authenticator\":\"static_password\""), "{config_http}");
+    assert!(config_http.contains("\"auth_required\":true"), "{config_http}");
+
+    // Removing the authenticator on reload is reflected in /config too.
+    let mut removed = server.config();
+    removed.authenticator = None;
+    server.reload_config(removed).unwrap();
+    let config_http = http_request(
+        admin_addr,
+        "GET /config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+    );
+    assert!(config_http.contains("\"authenticator\":null"), "{config_http}");
+    assert!(config_http.contains("\"auth_required\":false"), "{config_http}");
+
+    new_login.close().unwrap();
+    old_login.close().unwrap();
     shutdown.store(true, Ordering::SeqCst);
     serve_thread.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

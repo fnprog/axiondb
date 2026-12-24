@@ -129,15 +129,18 @@ Secret cert/key as `admin_tls_cert`/`admin_tls_key` and switches the exec probe 
 HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` supplies
 `AXION_ADMIN_TLS_CA_FILE`), TLS cert/key + `require_tls`, `user_file`, optional
 JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
-`oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), `data_key_env`, `require_auth`,
-the four durable operational state files under `/var/lib/axion/state/`, connection
-cap/timeouts, `shutdown_grace_ms`, and the `online_backup_*`
+`oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), LDAP (`auth.ldap.*` mapping the
+`ldap_*` schema with Secret-file CA/client cert files and a Secret-substituted
+search-bind password), `data_key_env`, `require_auth`, the four durable operational
+state files under `/var/lib/axion/state/`, connection cap/timeouts,
+`shutdown_grace_ms`, and the `online_backup_*`
 repository/prefix/incremental/async/max-jobs/key fields. Values marked null/empty
 are omitted; `config.extra` merges additional keys only for binaries that actually
 support them (the strict parser still rejects unknown keys). `allow_insecure` is
 never rendered. Chart validation fails early for missing `existingSecret`/TLS,
 TLS-disabled with `require_tls` or `adminTls.enabled`, missing auth source with
-`require_auth`, invalid users-file path, non-positive `onlineBackup.maxJobs`, and
+`require_auth`, invalid users-file path, LDAP URL/base DN/TLS/pairing/timeout
+errors, non-positive `onlineBackup.maxJobs`, and
 inconsistent online backup key settings; the server performs the remaining
 fail-closed startup validation (schema types, PEM parsing, credentials, state
 paths, online backup repo/key). Admin stays loopback-only; the chart publishes only
@@ -150,10 +153,11 @@ The chart's probes exec `/usr/local/bin/axion-healthcheck` against loopback
 `/health` (or HTTPS when `adminTls.enabled`); keep `terminationGracePeriodSeconds`
 (default 30s) above `shutdown_grace_ms` (default 5000ms) so SIGTERM drains and
 flushes operational state. `SIGHUP` reloads TLS/admin TLS, SCRAM user files,
-JWT/OIDC files/settings, and the admin token for new connections without a
-listener restart (`kubectl exec ... -- kill -HUP 1` after the Secret projection
-updates); immutable config changes, ConfigMap changes, and image/TLS-Secret
-rollouts still require `kubectl -n axion rollout restart deployment/axion`
+JWT/OIDC files/settings, LDAP URL/bind credentials/TLS files, and the admin token
+for new connections without a listener restart (`kubectl exec ... -- kill -HUP 1`
+after the Secret projection updates); immutable config changes, ConfigMap changes,
+and image/TLS-Secret rollouts still require
+`kubectl -n axion rollout restart deployment/axion`
 (Helm's config checksum only rolls Pods for ConfigMap changes). Admin
 `/config`/`/metrics` checks require the bearer token and a debug container or
 `kubectl exec` against the loopback listener; never expose admin in a
@@ -285,8 +289,31 @@ Example config shape:
   HTTPS; no HTTPS proxy URLs or proxy auth). All `oidc_*` transport keys require
   `oidc_discovery_url`. `jwt_hs256_secret` and `jwt_hs256_secret_file` are mutually
   exclusive. Put HMAC secrets in an env/file-backed secret, not in source control.
-  `jwt_*` is an alternative or complement to SCRAM; LDAP authenticators are library-only
-  and not exposed by this config schema. Remove fields your build does not recognize.
+  `jwt_*` is an alternative or complement to SCRAM and LDAP. Remove fields your build does
+  not recognize.
+- `ldap_*`: optional LDAP v3 password authentication. `ldap_url` must be `ldap://host[:port]`
+  or `ldaps://host[:port]` (defaults 389/636; no path/query/credentials) and requires
+  `ldap_base_dn`. `ldap_tls_mode` is `plain`, `start_tls`, or `ldaps` and defaults from the
+  URL scheme (must agree with it). StartTLS/LDAPS fail closed unless `ldap_tls_ca_file` or
+  `ldap_tls_system_roots: true` is set (explicit CA wins; system roots read `SSL_CERT_FILE` or
+  `/etc/ssl/certs/ca-certificates.crt`); optional paired `ldap_tls_client_cert`/
+  `ldap_tls_client_key` enable mTLS, and `ldap_tls_server_name` overrides SNI/verification.
+  Direct bind uses `ldap_bind_dn_template` (`{user}`/`{base_dn}`, default
+  `uid={user},{base_dn}`); search-then-bind uses `ldap_user_search_base`/`filter` with an
+  optional paired `ldap_search_bind_dn`/`ldap_search_bind_password` service account.
+  Groups come from `ldap_user_groups_attribute` (default `memberOf`) and/or
+  `ldap_group_search_base`/`filter`/`attribute`, mapped via `ldap_group_roles`
+  (`{group: "read_only"|"read_write"|"admin"}`) and `ldap_group_tenants`; optional
+  `ldap_tenant_attribute` overrides group tenant mapping. `ldap_connect_timeout_secs`/
+  `ldap_io_timeout_secs` default 5, `ldap_page_size` enables RFC 2696 paging (0 disables),
+  `ldap_max_search_entries`/`ldap_max_search_pages` default 1024/64, and
+  `ldap_follow_referrals` (default false) follows `ldap://`/`ldaps://` referrals
+  anonymously. Keep `ldap_search_bind_password` out of world-readable config files
+  (mode `0640 root:axion` or a Secret-rendered config; prefer a read-only service account).
+  Invalid URLs/TLS modes/CA/client files/filters/maps/timeouts/caps fail startup before bind.
+  Auth precedence: API key/tenant token, JWT startup token, LDAP password (pluggable
+  authenticator), then SCRAM password; LDAP shadows SCRAM for password logins when both are
+  configured, while JWT/API keys still work. `require_auth` accepts LDAP alone or combined.
 - `data_key_file` / `data_key_env`: enables at-rest encryption through `EncryptedEnv`.
   Prefer `data_key_env` (for example `AXION_DATA_KEY`) for containers/systemd
   (systemd `EnvironmentFile` or a container secret env var) or `data_key_file` on VMs.
@@ -891,12 +918,13 @@ Admin `/metrics` is JSON and `/metrics/prometheus` serves Prometheus text exposi
 
 `SIGHUP` hot-reloads the same config file (and files it references) atomically for new
 connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
-`admin_tls_cert`/`admin_tls_key`, SCRAM `users`/`user_file`, JWT/OIDC settings, and
-`admin_token`. Existing connections keep their old TLS/auth snapshot. Invalid config/TLS/
-credential files or changes to immutable keys (`addr`, `data_dir`, `admin_addr`,
-maintenance/timeout/shutdown settings, max_connections, state/backup paths, data key) log
-an error and keep the previous configuration active; `PgServer::reload_config` performs
-the same atomic swap for embedded callers. API keys, audit, quota, and metrics remain in
+`admin_tls_cert`/`admin_tls_key`, SCRAM `users`/`user_file`, JWT/OIDC settings, all
+`ldap_*` config/credentials/TLS files, and `admin_token`. Existing connections keep their
+old TLS/auth snapshot. Invalid config/TLS/credential/LDAP files or changes to immutable
+keys (`addr`, `data_dir`, `admin_addr`, maintenance/timeout/shutdown settings,
+max_connections, state/backup paths, data key) log an error and keep the previous
+configuration active; `PgServer::reload_config` performs the same atomic swap (including
+the pluggable authenticator slot) for embedded callers. API keys, audit, quota, and metrics remain in
 memory unless the corresponding `*_file` config key is set; when configured, API-key/
 audit writes are synchronous per mutation, quota state persists on resets/explicit flush,
 and dirty quota/metrics snapshots flush every `state_flush_interval_ms` (default 5000 ms)
@@ -918,13 +946,14 @@ normally). Shutdown does not force a final storage checkpoint; durability relies
 committed WAL group-commit syncs and WAL recovery/torn-tail truncation on next open, and
 uncommitted transactions are discarded. Restart still causes a short outage and clients
 must reconnect: there is no zero-downtime restart or rolling deployment. For certificate,
-SCRAM user, JWT/OIDC, admin TLS/token changes, send `SIGHUP` instead of restarting: the
-same config file is re-read and reloadable settings are swapped atomically for new
+SCRAM user, JWT/OIDC, LDAP, admin TLS/token changes, send `SIGHUP` instead of restarting:
+the same config file is re-read and reloadable settings are swapped atomically for new
 connections without dropping the listener or data directory. Existing connections keep
 their old credentials/TLS session and remain valid; rejected/invalid reloads log an error
 and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_key`,
-`require_tls`, `users`/`user_file`, JWT/OIDC settings, `admin_tls_cert`/`admin_tls_key`,
-and `admin_token`; immutable fields (`addr`, `data_dir`, `admin_addr`, timeouts,
+`require_tls`, `users`/`user_file`, JWT/OIDC settings, all `ldap_*` settings (including
+bind/search credentials and TLS CA/client files), `admin_tls_cert`/`admin_tls_key`, and
+`admin_token`; immutable fields (`addr`, `data_dir`, `admin_addr`, timeouts,
 `max_connections`, state/backup paths, data key, maintenance interval) fail the reload
 and require a restart. Online backups are available through the configured admin
 endpoint without restarting or stopping the server (they block SQL while the copy runs
@@ -946,7 +975,7 @@ test client retry/reconnect behavior.
   the referenced key IDs. Keep off-host escrow copies of key rings; never store the only
   copy beside the data.
 - **Credential compromise**: rotate `admin_token`, SCRAM passwords/user file, JWT keys,
-  and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
+  LDAP service-account bind password, and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
   and verify; send `SIGHUP` (or `systemctl reload axion`) so new connections use updated
   credentials, and restart when you also need to terminate existing sessions. For a
   compromised data-directory key, stop the server, isolate the host/old copies, perform
@@ -1007,10 +1036,10 @@ test client retry/reconnect behavior.
   sessions. Corrupt existing state fails startup closed.
 - **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
   bounded by `shutdown_grace_ms`; handlers still blocked beyond the grace are detached.
-  `SIGHUP` reloads TLS/admin TLS, SCRAM users, JWT/OIDC, and admin token for new
-  connections without dropping the listener; existing connections keep their old
-  snapshot, immutable fields fail the reload (restart required), and invalid files keep
-  the previous config. The offline backup CLI requires the server stopped (the scheduled
+  `SIGHUP` reloads TLS/admin TLS, SCRAM users, JWT/OIDC, LDAP settings/bind credentials/TLS
+  files, and admin token for new connections without dropping the listener; existing
+  connections keep their old snapshot, immutable fields fail the reload (restart required),
+  and invalid files keep the previous config. The offline backup CLI requires the server stopped (the scheduled
   systemd script briefly stops/restarts `axion.service`, causing downtime); online
   backups are available via `POST /backups` when configured and reject active transactions;
   both synchronous and async background jobs lock the engine mutex during the copy (SQL pauses
@@ -1035,9 +1064,12 @@ test client retry/reconnect behavior.
   on the next interval, proxy support is plain HTTP only (`CONNECT` for HTTPS) with no HTTPS
   proxy endpoint, proxy auth, HTTP/2, or certificate revocation checking; LDAP supports simple
   bind, StartTLS/LDAPS, search/bind-or-search, compound filters, RFC 2696 paged search, and
-  opt-in anonymous non-recursive referrals, but no SASL, no recursive referral chasing, and
-  StartTLS/LDAPS require explicit rustls config. LDAP is library-only and not exposed by the
-  `serve --config` schema.
+  opt-in anonymous non-recursive referrals, but no SASL, no recursive referral chasing, no
+  nested groups, and default role `read_only`. `axion serve` exposes LDAP in the `serve`
+  schema (strict fail-closed validation, CA/system-roots/mTLS, SIGHUP reload); library
+  callers must still supply an explicit rustls `ClientConfig`. When LDAP and SCRAM are both
+  configured, LDAP shadows SCRAM password authentication (JWT/API-key startup params are
+  unaffected).
 - **CDC/lakehouse limits**: CDC PostgreSQL/Kafka connectors cover the documented subsets
   (PostgreSQL TLS/cleartext/MD5/SCRAM-SHA-256 atomic pgoutput transactions; Kafka TLS with
   SASL PLAIN/SCRAM-SHA-256, no consumer groups, compression, or transaction/InitProducerId);

@@ -11,6 +11,15 @@
 {{- if and .Values.auth.jwt.enabled .Values.auth.jwt.oidcTlsCaSecretKey -}}
 {{- $secretItems = append $secretItems (dict "key" .Values.auth.jwt.oidcTlsCaSecretKey "path" "oidc-ca.pem") -}}
 {{- end -}}
+{{- if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsCaSecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.ldap.tlsCaSecretKey "path" "ldap-ca.pem") -}}
+{{- end -}}
+{{- if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsClientCertSecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.ldap.tlsClientCertSecretKey "path" "ldap-client.pem") -}}
+{{- end -}}
+{{- if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsClientKeySecretKey -}}
+{{- $secretItems = append $secretItems (dict "key" .Values.auth.ldap.tlsClientKeySecretKey "path" "ldap-client.key") -}}
+{{- end -}}
 {{- if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey -}}
 {{- $secretItems = append $secretItems (dict "key" .Values.onlineBackup.keySecretKey "path" "online-backup.key") -}}
 {{- end -}}
@@ -69,7 +78,11 @@ spec:
             - |
               set -eu
               escaped=$(printf '%s' "$AXION_ADMIN_TOKEN" | sed 's/[\\&|]/\\&/g')
-              sed "s|__AXION_ADMIN_TOKEN__|${escaped}|g" /config-template/axion.json.tmpl > /etc/axion/axion.json
+              escaped_ldap=""
+              {{ if and .Values.auth.ldap.enabled .Values.auth.ldap.searchBindDn }}
+              escaped_ldap=$(printf '%s' "$AXION_LDAP_SEARCH_BIND_PASSWORD" | sed 's/[\\&|]/\\&/g')
+              {{ end }}
+              sed -e "s|__AXION_ADMIN_TOKEN__|${escaped}|g" -e "s|__AXION_LDAP_SEARCH_BIND_PASSWORD__|${escaped_ldap}|g" /config-template/axion.json.tmpl > /etc/axion/axion.json
               chmod 0600 /etc/axion/axion.json
               {{ if .Values.auth.usersFile.enabled }}
               cp /etc/axion-secret/users.txt {{ .Values.auth.usersFile.path }}
@@ -87,6 +100,18 @@ spec:
               cp /etc/axion-secret/oidc-ca.pem /etc/axion/oidc-ca.pem
               chmod 0644 /etc/axion/oidc-ca.pem
               {{ end }}
+              {{ if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsCaSecretKey }}
+              cp /etc/axion-secret/ldap-ca.pem /etc/axion/ldap-ca.pem
+              chmod 0644 /etc/axion/ldap-ca.pem
+              {{ end }}
+              {{ if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsClientCertSecretKey }}
+              cp /etc/axion-secret/ldap-client.pem /etc/axion/ldap-client.pem
+              chmod 0644 /etc/axion/ldap-client.pem
+              {{ end }}
+              {{ if and .Values.auth.ldap.enabled .Values.auth.ldap.tlsClientKeySecretKey }}
+              cp /etc/axion-secret/ldap-client.key /etc/axion/ldap-client.key
+              chmod 0600 /etc/axion/ldap-client.key
+              {{ end }}
               {{ if and .Values.onlineBackup.enabled .Values.onlineBackup.keySecretKey }}
               cp /etc/axion-secret/online-backup.key /etc/axion/online-backup.key
               chmod 0600 /etc/axion/online-backup.key
@@ -97,6 +122,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret }}
                   key: {{ .Values.secretKeys.adminToken }}
+            {{- if and .Values.auth.ldap.enabled .Values.auth.ldap.searchBindDn }}
+            - name: AXION_LDAP_SEARCH_BIND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: {{ .Values.auth.ldap.searchBindPasswordSecretKey }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

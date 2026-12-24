@@ -85,23 +85,24 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 `state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`,
 `idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
 `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
-`oidc_background_refresh_secs`), and `online_backup_*` keys (including
-`online_backup_async`/`online_backup_max_jobs`) as strict JSON keys and mirroring CLI flags
-(`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`,
-`--metrics-file`, `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
-`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
-`--online-backup-async`, `--online-backup-max-jobs`, and the `--oidc-*` flags). Types/ranges are
-validated before bind; state paths are unique/non-empty/regular and their existing
-parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
-handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds
-rely on default process termination. On Unix `SIGHUP` re-reads the same config file and
-atomically reloads PGWire TLS (`tls_cert`/`tls_key`/`require_tls`), admin TLS
-(`admin_tls_cert`/`admin_tls_key`), SCRAM `users`/`user_file`, JWT/OIDC settings, and
-`admin_token` for new connections/admin requests (`PgServer::reload_config`); existing
-connections keep their old snapshot. Invalid reloads or changes to immutable keys
-(`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout settings,
-`max_connections`, state/backup paths, online-backup async/max-jobs/key settings, data key)
-log an error and keep the previous configuration active. See `README.md` and
+`oidc_background_refresh_secs`), LDAP (`ldap_*` fields listed above), and `online_backup_*`
+keys (including `online_backup_async`/`online_backup_max_jobs`) as strict JSON keys and
+mirroring CLI flags (`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`,
+`--audit-file`, `--quota-file`, `--metrics-file`, `--state-flush-interval-ms`,
+`--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`,
+`--shutdown-grace-ms`, `--online-backup-async`, `--online-backup-max-jobs`, the `--oidc-*`
+flags, and the `--ldap-*` flags). Types/ranges are validated before bind; state paths are
+unique/non-empty/regular and their existing parents must be directories. On Unix `axion
+serve` installs a std-only SIGINT/SIGTERM handler and drives `serve_with_shutdown`, flushing
+state before exit 0; non-Unix builds rely on default process termination. On Unix `SIGHUP`
+re-reads the same config file and atomically reloads PGWire TLS
+(`tls_cert`/`tls_key`/`require_tls`), admin TLS (`admin_tls_cert`/`admin_tls_key`), SCRAM
+`users`/`user_file`, JWT/OIDC settings, all LDAP settings/credentials/TLS files, and
+`admin_token` for new connections/admin requests (`PgServer::reload_config` now swaps the
+authenticator slot); existing connections keep their old snapshot. Invalid reloads or
+changes to immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout
+settings, `max_connections`, state/backup paths, online-backup async/max-jobs/key settings,
+data key) log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations (First Slice)
@@ -139,5 +140,18 @@ LDAP now supports RFC 2696 paged results (`with_page_size`, cookie following wit
 (AND/OR/NOT, equality/present/substring/>=/<=/~=, escaped values, depth <= 32, input <= 16 KiB),
 and optional `SearchResultReference` referral following (`with_follow_referrals(true)`,
 `ldap://`/`ldaps://`, max 8, anonymous bind with credentials stripped, TLS downgrade refused,
-no recursion; disabled/ignored by default). SASL remains unimplemented. LDAP is library-only:
-`axion serve --config` does not expose LDAP fields yet.
+no recursion; disabled/ignored by default). SASL remains unimplemented. `axion serve` exposes
+LDAP through strict JSON/CLI fields (`ldap_url`, `ldap_base_dn`, `ldap_tls_mode`,
+`ldap_tls_ca_file`, `ldap_tls_system_roots`, paired `ldap_tls_client_cert`/`ldap_tls_client_key`,
+`ldap_tls_server_name`, `ldap_connect_timeout_secs`/`ldap_io_timeout_secs`,
+`ldap_bind_dn_template` or `ldap_search_bind_dn`/`ldap_search_bind_password`,
+`ldap_user_search_base`/`ldap_user_search_filter`/`ldap_user_groups_attribute`,
+`ldap_group_search_base`/`ldap_group_search_filter`/`ldap_group_attribute`,
+`ldap_group_roles`/`ldap_group_tenants`, `ldap_tenant_attribute`, `ldap_page_size`,
+`ldap_max_search_entries`/`ldap_max_search_pages`, `ldap_follow_referrals`). Configuration
+validation is fail-closed before bind (URL scheme/TLS consistency, CA or system roots for
+TLS modes, paired client identity, paired search bind, filter syntax, roles/tenants, positive
+timeouts/caps). `require_auth` accepts LDAP plus JWT/API keys/SCRAM. Startup auth precedence
+is API key/tenant token, JWT startup token, LDAP password (pluggable authenticator), then
+SCRAM password; LDAP shadows SCRAM password logins when both are configured. All LDAP fields
+reload atomically on SIGHUP for new connections.

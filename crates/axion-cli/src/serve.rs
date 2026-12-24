@@ -14,9 +14,12 @@ use std::time::Duration;
 
 use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
 use axion_hal::{Environment, OsEnv};
+use axion_pgwire::ldap::encode_filter;
 use axion_pgwire::{
-    load_tls_config, JwtConfig, OidcConfig, OnlineBackupConfig, PgAuthConfig, PgRole, PgServer,
-    PgServerConfig,
+    load_client_tls_config, load_client_tls_config_with_identity, load_system_client_tls_config,
+    load_system_client_tls_config_with_identity, load_tls_config, JwtConfig, LdapAuthenticator,
+    LdapConfig, LdapTlsMode, OidcConfig, OnlineBackupConfig, PasswordAuthenticator, PgAuthConfig,
+    PgRole, PgServer, PgServerConfig,
 };
 use axion_schema::TableEngine;
 
@@ -48,6 +51,32 @@ pub struct ServeConfig {
     pub oidc_background_refresh_secs: Option<u64>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
+    pub ldap_url: Option<String>,
+    pub ldap_base_dn: Option<String>,
+    pub ldap_tls_mode: Option<String>,
+    pub ldap_tls_ca_file: Option<PathBuf>,
+    pub ldap_tls_system_roots: bool,
+    pub ldap_tls_client_cert: Option<PathBuf>,
+    pub ldap_tls_client_key: Option<PathBuf>,
+    pub ldap_tls_server_name: Option<String>,
+    pub ldap_connect_timeout_secs: Option<u64>,
+    pub ldap_io_timeout_secs: Option<u64>,
+    pub ldap_bind_dn_template: Option<String>,
+    pub ldap_search_bind_dn: Option<String>,
+    pub ldap_search_bind_password: Option<String>,
+    pub ldap_user_search_base: Option<String>,
+    pub ldap_user_search_filter: Option<String>,
+    pub ldap_user_groups_attribute: Option<String>,
+    pub ldap_group_search_base: Option<String>,
+    pub ldap_group_search_filter: Option<String>,
+    pub ldap_group_attribute: Option<String>,
+    pub ldap_group_roles: BTreeMap<String, String>,
+    pub ldap_group_tenants: BTreeMap<String, String>,
+    pub ldap_tenant_attribute: Option<String>,
+    pub ldap_page_size: Option<u64>,
+    pub ldap_max_search_entries: Option<u64>,
+    pub ldap_max_search_pages: Option<u64>,
+    pub ldap_follow_referrals: bool,
     pub data_key_file: Option<PathBuf>,
     pub data_key_env: Option<String>,
     pub require_auth: bool,
@@ -102,6 +131,32 @@ impl Default for ServeConfig {
             oidc_background_refresh_secs: None,
             jwt_issuer: None,
             jwt_audience: None,
+            ldap_url: None,
+            ldap_base_dn: None,
+            ldap_tls_mode: None,
+            ldap_tls_ca_file: None,
+            ldap_tls_system_roots: false,
+            ldap_tls_client_cert: None,
+            ldap_tls_client_key: None,
+            ldap_tls_server_name: None,
+            ldap_connect_timeout_secs: None,
+            ldap_io_timeout_secs: None,
+            ldap_bind_dn_template: None,
+            ldap_search_bind_dn: None,
+            ldap_search_bind_password: None,
+            ldap_user_search_base: None,
+            ldap_user_search_filter: None,
+            ldap_user_groups_attribute: None,
+            ldap_group_search_base: None,
+            ldap_group_search_filter: None,
+            ldap_group_attribute: None,
+            ldap_group_roles: BTreeMap::new(),
+            ldap_group_tenants: BTreeMap::new(),
+            ldap_tenant_attribute: None,
+            ldap_page_size: None,
+            ldap_max_search_entries: None,
+            ldap_max_search_pages: None,
+            ldap_follow_referrals: false,
             data_key_file: None,
             data_key_env: None,
             require_auth: false,
@@ -489,6 +544,20 @@ fn json_u64(value: &JsonValue, key: &str) -> Result<u64, String> {
     }
 }
 
+fn json_string_map(value: &JsonValue, key: &str) -> Result<BTreeMap<String, String>, String> {
+    let JsonValue::Object(map) = value else {
+        return Err(format!(
+            "config key {key:?} must be an object mapping strings to strings"
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for (entry, raw) in map {
+        let text = json_string(raw, &format!("{key}.{entry}"))?;
+        out.insert(entry.clone(), text);
+    }
+    Ok(out)
+}
+
 fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
     let root = JsonParser::parse(text)?;
     let JsonValue::Object(map) = root else {
@@ -548,6 +617,68 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "jwt_issuer" => cfg.jwt_issuer = Some(json_string(&value, &key)?),
             "jwt_audience" => cfg.jwt_audience = Some(json_string(&value, &key)?),
+            "ldap_url" => cfg.ldap_url = Some(json_string(&value, &key)?),
+            "ldap_base_dn" => cfg.ldap_base_dn = Some(json_string(&value, &key)?),
+            "ldap_tls_mode" => cfg.ldap_tls_mode = Some(json_string(&value, &key)?),
+            "ldap_tls_ca_file" => {
+                cfg.ldap_tls_ca_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ldap_tls_system_roots" => {
+                cfg.ldap_tls_system_roots = json_bool(&value, &key)?
+            }
+            "ldap_tls_client_cert" => {
+                cfg.ldap_tls_client_cert = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ldap_tls_client_key" => {
+                cfg.ldap_tls_client_key = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ldap_tls_server_name" => {
+                cfg.ldap_tls_server_name = Some(json_string(&value, &key)?)
+            }
+            "ldap_connect_timeout_secs" => {
+                cfg.ldap_connect_timeout_secs = Some(json_u64(&value, &key)?)
+            }
+            "ldap_io_timeout_secs" => cfg.ldap_io_timeout_secs = Some(json_u64(&value, &key)?),
+            "ldap_bind_dn_template" => {
+                cfg.ldap_bind_dn_template = Some(json_string(&value, &key)?)
+            }
+            "ldap_search_bind_dn" => {
+                cfg.ldap_search_bind_dn = Some(json_string(&value, &key)?)
+            }
+            "ldap_search_bind_password" => {
+                cfg.ldap_search_bind_password = Some(json_string(&value, &key)?)
+            }
+            "ldap_user_search_base" => {
+                cfg.ldap_user_search_base = Some(json_string(&value, &key)?)
+            }
+            "ldap_user_search_filter" => {
+                cfg.ldap_user_search_filter = Some(json_string(&value, &key)?)
+            }
+            "ldap_user_groups_attribute" => {
+                cfg.ldap_user_groups_attribute = Some(json_string(&value, &key)?)
+            }
+            "ldap_group_search_base" => {
+                cfg.ldap_group_search_base = Some(json_string(&value, &key)?)
+            }
+            "ldap_group_search_filter" => {
+                cfg.ldap_group_search_filter = Some(json_string(&value, &key)?)
+            }
+            "ldap_group_attribute" => {
+                cfg.ldap_group_attribute = Some(json_string(&value, &key)?)
+            }
+            "ldap_group_roles" => cfg.ldap_group_roles = json_string_map(&value, &key)?,
+            "ldap_group_tenants" => cfg.ldap_group_tenants = json_string_map(&value, &key)?,
+            "ldap_tenant_attribute" => {
+                cfg.ldap_tenant_attribute = Some(json_string(&value, &key)?)
+            }
+            "ldap_page_size" => cfg.ldap_page_size = Some(json_u64(&value, &key)?),
+            "ldap_max_search_entries" => {
+                cfg.ldap_max_search_entries = Some(json_u64(&value, &key)?)
+            }
+            "ldap_max_search_pages" => {
+                cfg.ldap_max_search_pages = Some(json_u64(&value, &key)?)
+            }
+            "ldap_follow_referrals" => cfg.ldap_follow_referrals = json_bool(&value, &key)?,
             "data_key_file" => {
                 cfg.data_key_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
@@ -631,6 +762,8 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
     };
 
     let mut cli_users_seen = false;
+    let mut cli_ldap_group_roles_seen = false;
+    let mut cli_ldap_group_tenants_seen = false;
     i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -732,6 +865,146 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--jwt-audience" => {
                 cfg.jwt_audience = Some(require_value(args, &mut i, "--jwt-audience")?)
             }
+            "--ldap-url" => cfg.ldap_url = Some(require_value(args, &mut i, "--ldap-url")?),
+            "--ldap-base-dn" => {
+                cfg.ldap_base_dn = Some(require_value(args, &mut i, "--ldap-base-dn")?)
+            }
+            "--ldap-tls-mode" => {
+                cfg.ldap_tls_mode = Some(require_value(args, &mut i, "--ldap-tls-mode")?)
+            }
+            "--ldap-tls-ca-file" => {
+                cfg.ldap_tls_ca_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ldap-tls-ca-file",
+                )?))
+            }
+            "--ldap-tls-system-roots" => cfg.ldap_tls_system_roots = true,
+            "--ldap-tls-client-cert" => {
+                cfg.ldap_tls_client_cert = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ldap-tls-client-cert",
+                )?))
+            }
+            "--ldap-tls-client-key" => {
+                cfg.ldap_tls_client_key = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ldap-tls-client-key",
+                )?))
+            }
+            "--ldap-tls-server-name" => {
+                cfg.ldap_tls_server_name =
+                    Some(require_value(args, &mut i, "--ldap-tls-server-name")?)
+            }
+            "--ldap-connect-timeout-secs" => {
+                let val = require_value(args, &mut i, "--ldap-connect-timeout-secs")?;
+                cfg.ldap_connect_timeout_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ldap-connect-timeout-secs value: {val}")
+                })?);
+            }
+            "--ldap-io-timeout-secs" => {
+                let val = require_value(args, &mut i, "--ldap-io-timeout-secs")?;
+                cfg.ldap_io_timeout_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ldap-io-timeout-secs value: {val}")
+                })?);
+            }
+            "--ldap-bind-dn-template" => {
+                cfg.ldap_bind_dn_template =
+                    Some(require_value(args, &mut i, "--ldap-bind-dn-template")?)
+            }
+            "--ldap-search-bind-dn" => {
+                cfg.ldap_search_bind_dn =
+                    Some(require_value(args, &mut i, "--ldap-search-bind-dn")?)
+            }
+            "--ldap-search-bind-password" => {
+                cfg.ldap_search_bind_password =
+                    Some(require_value(args, &mut i, "--ldap-search-bind-password")?)
+            }
+            "--ldap-user-search-base" => {
+                cfg.ldap_user_search_base =
+                    Some(require_value(args, &mut i, "--ldap-user-search-base")?)
+            }
+            "--ldap-user-search-filter" => {
+                cfg.ldap_user_search_filter =
+                    Some(require_value(args, &mut i, "--ldap-user-search-filter")?)
+            }
+            "--ldap-user-groups-attribute" => {
+                cfg.ldap_user_groups_attribute = Some(require_value(
+                    args,
+                    &mut i,
+                    "--ldap-user-groups-attribute",
+                )?)
+            }
+            "--ldap-group-search-base" => {
+                cfg.ldap_group_search_base =
+                    Some(require_value(args, &mut i, "--ldap-group-search-base")?)
+            }
+            "--ldap-group-search-filter" => {
+                cfg.ldap_group_search_filter =
+                    Some(require_value(args, &mut i, "--ldap-group-search-filter")?)
+            }
+            "--ldap-group-attribute" => {
+                cfg.ldap_group_attribute =
+                    Some(require_value(args, &mut i, "--ldap-group-attribute")?)
+            }
+            "--ldap-group-role" => {
+                if !cli_ldap_group_roles_seen {
+                    cfg.ldap_group_roles.clear();
+                    cli_ldap_group_roles_seen = true;
+                }
+                let raw = require_value(args, &mut i, "--ldap-group-role")?;
+                let (group, role) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --ldap-group-role value (expected group=role): {raw}"))?;
+                if group.is_empty() || role.is_empty() {
+                    return Err(format!(
+                        "invalid --ldap-group-role value (expected group=role): {raw}"
+                    ));
+                }
+                cfg.ldap_group_roles.insert(group.to_string(), role.to_string());
+            }
+            "--ldap-group-tenant" => {
+                if !cli_ldap_group_tenants_seen {
+                    cfg.ldap_group_tenants.clear();
+                    cli_ldap_group_tenants_seen = true;
+                }
+                let raw = require_value(args, &mut i, "--ldap-group-tenant")?;
+                let (group, tenant) = raw.split_once('=').ok_or_else(|| {
+                    format!("invalid --ldap-group-tenant value (expected group=tenant): {raw}")
+                })?;
+                if group.is_empty() || tenant.is_empty() {
+                    return Err(format!(
+                        "invalid --ldap-group-tenant value (expected group=tenant): {raw}"
+                    ));
+                }
+                cfg.ldap_group_tenants
+                    .insert(group.to_string(), tenant.to_string());
+            }
+            "--ldap-tenant-attribute" => {
+                cfg.ldap_tenant_attribute =
+                    Some(require_value(args, &mut i, "--ldap-tenant-attribute")?)
+            }
+            "--ldap-page-size" => {
+                let val = require_value(args, &mut i, "--ldap-page-size")?;
+                cfg.ldap_page_size = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ldap-page-size value: {val}")
+                })?);
+            }
+            "--ldap-max-search-entries" => {
+                let val = require_value(args, &mut i, "--ldap-max-search-entries")?;
+                cfg.ldap_max_search_entries = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ldap-max-search-entries value: {val}")
+                })?);
+            }
+            "--ldap-max-search-pages" => {
+                let val = require_value(args, &mut i, "--ldap-max-search-pages")?;
+                cfg.ldap_max_search_pages = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ldap-max-search-pages value: {val}")
+                })?);
+            }
+            "--ldap-follow-referrals" => cfg.ldap_follow_referrals = true,
             "--data-key-file" => {
                 cfg.data_key_file = Some(PathBuf::from(require_value(
                     args,
@@ -1149,6 +1422,408 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
     Ok(Some(jwt))
 }
 
+fn ldap_config_string(value: &Option<String>, key: &str) -> Result<Option<String>, String> {
+    match value {
+        Some(text) => {
+            if text.is_empty() {
+                return Err(format!("{key} must not be empty"));
+            }
+            if text.contains(['\0', '\r', '\n']) {
+                return Err(format!("{key} must not contain NUL or newline characters"));
+            }
+            Ok(Some(text.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn ldap_config_nonblank(value: &Option<String>, key: &str) -> Result<Option<String>, String> {
+    let value = ldap_config_string(value, key)?;
+    if let Some(text) = &value {
+        if text.trim().is_empty() {
+            return Err(format!("{key} must not be blank"));
+        }
+    }
+    Ok(value)
+}
+
+fn parse_ldap_tls_mode(raw: &str) -> Result<LdapTlsMode, String> {
+    match raw {
+        "plain" => Ok(LdapTlsMode::Plain),
+        "start_tls" => Ok(LdapTlsMode::StartTls),
+        "ldaps" => Ok(LdapTlsMode::Ldaps),
+        other => Err(format!(
+            "invalid ldap_tls_mode {other:?} (expected plain, start_tls, or ldaps)"
+        )),
+    }
+}
+
+fn parse_ldap_url_config(raw: &str) -> Result<(String, LdapTlsMode), String> {
+    let (rest, scheme_mode, default_port) =
+        if let Some(rest) = raw.strip_prefix("ldap://") {
+            (rest, LdapTlsMode::Plain, 389u16)
+        } else if let Some(rest) = raw.strip_prefix("ldaps://") {
+            (rest, LdapTlsMode::Ldaps, 636u16)
+        } else {
+            return Err(format!(
+                "invalid ldap_url {raw:?} (expected ldap:// or ldaps:// URL)"
+            ));
+        };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "invalid ldap_url {raw:?} (expected scheme://host[:port] without path, query, fragment, or credentials)"
+        ));
+    }
+    let (host, port) = if let Some(after) = rest.strip_prefix('[') {
+        let (host, tail) = after
+            .split_once(']')
+            .ok_or_else(|| format!("invalid ldap_url {raw:?} (unclosed IPv6 bracket)"))?;
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port) = tail.strip_prefix(':') {
+            port.parse::<u16>()
+                .map_err(|_| format!("invalid ldap_url {raw:?} port"))?
+        } else {
+            return Err(format!("invalid ldap_url {raw:?} after IPv6 bracket"));
+        };
+        (host, port)
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(format!(
+                "invalid ldap_url {raw:?} (IPv6 addresses require brackets)"
+            ));
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| format!("invalid ldap_url {raw:?} port"))?;
+        (host, port)
+    } else {
+        (rest, default_port)
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("invalid ldap_url {raw:?} host"));
+    }
+    if port == 0 {
+        return Err(format!("invalid ldap_url {raw:?} port must be > 0"));
+    }
+    let server = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((server, scheme_mode))
+}
+
+fn validate_ldap_filter(
+    template: &str,
+    replacements: &[(&str, &str)],
+    key: &str,
+) -> Result<(), String> {
+    let mut expanded = template.to_string();
+    for (token, value) in replacements {
+        expanded = expanded.replace(token, value);
+    }
+    encode_filter(&expanded)
+        .map_err(|err| format!("{key}: invalid LDAP filter template: {err}"))?;
+    Ok(())
+}
+
+fn load_ldap(cfg: &ServeConfig) -> Result<Option<Arc<dyn PasswordAuthenticator>>, String> {
+    let requested = cfg.ldap_url.is_some()
+        || cfg.ldap_base_dn.is_some()
+        || cfg.ldap_tls_mode.is_some()
+        || cfg.ldap_tls_ca_file.is_some()
+        || cfg.ldap_tls_system_roots
+        || cfg.ldap_tls_client_cert.is_some()
+        || cfg.ldap_tls_client_key.is_some()
+        || cfg.ldap_tls_server_name.is_some()
+        || cfg.ldap_connect_timeout_secs.is_some()
+        || cfg.ldap_io_timeout_secs.is_some()
+        || cfg.ldap_bind_dn_template.is_some()
+        || cfg.ldap_search_bind_dn.is_some()
+        || cfg.ldap_search_bind_password.is_some()
+        || cfg.ldap_user_search_base.is_some()
+        || cfg.ldap_user_search_filter.is_some()
+        || cfg.ldap_user_groups_attribute.is_some()
+        || cfg.ldap_group_search_base.is_some()
+        || cfg.ldap_group_search_filter.is_some()
+        || cfg.ldap_group_attribute.is_some()
+        || !cfg.ldap_group_roles.is_empty()
+        || !cfg.ldap_group_tenants.is_empty()
+        || cfg.ldap_tenant_attribute.is_some()
+        || cfg.ldap_page_size.is_some()
+        || cfg.ldap_max_search_entries.is_some()
+        || cfg.ldap_max_search_pages.is_some()
+        || cfg.ldap_follow_referrals;
+    if !requested {
+        return Ok(None);
+    }
+    let url = cfg
+        .ldap_url
+        .as_deref()
+        .ok_or_else(|| "ldap_url is required when LDAP settings are configured".to_string())?;
+    if url.is_empty() {
+        return Err("ldap_url must not be empty".to_string());
+    }
+    let (server, scheme_mode) = parse_ldap_url_config(url)?;
+    let base_dn = ldap_config_nonblank(&cfg.ldap_base_dn, "ldap_base_dn")?
+        .ok_or_else(|| "ldap_base_dn is required with ldap_url".to_string())?;
+    let tls_mode = match &cfg.ldap_tls_mode {
+        Some(raw) => {
+            let mode = parse_ldap_tls_mode(raw)?;
+            if scheme_mode == LdapTlsMode::Ldaps && mode != LdapTlsMode::Ldaps {
+                return Err(format!(
+                    "ldap_tls_mode {raw:?} conflicts with ldaps:// ldap_url (use ldap:// for start_tls/plain)"
+                ));
+            }
+            if scheme_mode == LdapTlsMode::Plain && mode == LdapTlsMode::Ldaps {
+                return Err(
+                    "ldap_tls_mode \"ldaps\" requires an ldaps:// ldap_url (or use start_tls with ldap://)"
+                        .to_string(),
+                );
+            }
+            mode
+        }
+        None => scheme_mode,
+    };
+    let tls_fields_requested = cfg.ldap_tls_ca_file.is_some()
+        || cfg.ldap_tls_system_roots
+        || cfg.ldap_tls_client_cert.is_some()
+        || cfg.ldap_tls_client_key.is_some()
+        || cfg.ldap_tls_server_name.is_some();
+    if tls_mode == LdapTlsMode::Plain && tls_fields_requested {
+        return Err(
+            "ldap_tls_* settings require ldap_tls_mode start_tls or an ldaps:// ldap_url"
+                .to_string(),
+        );
+    }
+    let tls_server_name = ldap_config_nonblank(&cfg.ldap_tls_server_name, "ldap_tls_server_name")?;
+    let client_identity = match (&cfg.ldap_tls_client_cert, &cfg.ldap_tls_client_key) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("ldap_tls_client_key is required when ldap_tls_client_cert is set".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("ldap_tls_client_cert is required when ldap_tls_client_key is set".to_string())
+        }
+        (Some(cert_path), Some(key_path)) => {
+            if cert_path.as_os_str().is_empty() || key_path.as_os_str().is_empty() {
+                return Err("ldap_tls_client_cert and ldap_tls_client_key must not be empty".to_string());
+            }
+            let cert = fs::read(cert_path).map_err(|e| {
+                format!(
+                    "failed to read ldap_tls_client_cert {}: {e}",
+                    cert_path.display()
+                )
+            })?;
+            let key = fs::read(key_path).map_err(|e| {
+                format!("failed to read ldap_tls_client_key {}: {e}", key_path.display())
+            })?;
+            Some((cert, key))
+        }
+    };
+    let tls_config = if tls_mode == LdapTlsMode::Plain {
+        None
+    } else if let Some(ca_path) = &cfg.ldap_tls_ca_file {
+        if ca_path.as_os_str().is_empty() {
+            return Err("ldap_tls_ca_file must not be empty".to_string());
+        }
+        let ca = fs::read(ca_path)
+            .map_err(|e| format!("failed to read ldap_tls_ca_file {}: {e}", ca_path.display()))?;
+        let loaded = match &client_identity {
+            Some((cert, key)) => load_client_tls_config_with_identity(&ca, cert, key),
+            None => load_client_tls_config(&ca),
+        }
+        .map_err(|e| format!("invalid LDAP TLS CA/client certificate configuration: {e}"))?;
+        Some(loaded)
+    } else if cfg.ldap_tls_system_roots {
+        let loaded = match &client_identity {
+            Some((cert, key)) => {
+                load_system_client_tls_config_with_identity(Some((cert.as_slice(), key.as_slice())))
+            }
+            None => load_system_client_tls_config(),
+        }
+        .map_err(|e| format!("invalid LDAP TLS system roots/client certificate configuration: {e}"))?;
+        Some(loaded)
+    } else {
+        return Err(
+            "LDAP TLS requires ldap_tls_ca_file or ldap_tls_system_roots (explicit CA file wins; system roots read SSL_CERT_FILE or /etc/ssl/certs/ca-certificates.crt)"
+                .to_string(),
+        );
+    };
+    let connect_timeout = match cfg.ldap_connect_timeout_secs {
+        Some(0) => return Err("ldap_connect_timeout_secs must be > 0".to_string()),
+        Some(secs) => Duration::from_secs(secs),
+        None => Duration::from_secs(5),
+    };
+    let io_timeout = match cfg.ldap_io_timeout_secs {
+        Some(0) => return Err("ldap_io_timeout_secs must be > 0".to_string()),
+        Some(secs) => Duration::from_secs(secs),
+        None => Duration::from_secs(5),
+    };
+    let bind_dn_template = ldap_config_nonblank(&cfg.ldap_bind_dn_template, "ldap_bind_dn_template")?;
+    let search_bind_dn = ldap_config_nonblank(&cfg.ldap_search_bind_dn, "ldap_search_bind_dn")?;
+    let search_bind_password =
+        ldap_config_string(&cfg.ldap_search_bind_password, "ldap_search_bind_password")?;
+    match (&search_bind_dn, &search_bind_password) {
+        (Some(_), None) => {
+            return Err("ldap_search_bind_password is required with ldap_search_bind_dn".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("ldap_search_bind_dn is required with ldap_search_bind_password".to_string())
+        }
+        _ => {}
+    }
+    let user_search_base = ldap_config_nonblank(&cfg.ldap_user_search_base, "ldap_user_search_base")?;
+    let user_search_filter =
+        ldap_config_nonblank(&cfg.ldap_user_search_filter, "ldap_user_search_filter")?;
+    let user_groups_attribute =
+        ldap_config_nonblank(&cfg.ldap_user_groups_attribute, "ldap_user_groups_attribute")?;
+    let group_search_base =
+        ldap_config_nonblank(&cfg.ldap_group_search_base, "ldap_group_search_base")?;
+    let group_search_filter =
+        ldap_config_nonblank(&cfg.ldap_group_search_filter, "ldap_group_search_filter")?;
+    let group_attribute = ldap_config_nonblank(&cfg.ldap_group_attribute, "ldap_group_attribute")?;
+    let tenant_attribute =
+        ldap_config_nonblank(&cfg.ldap_tenant_attribute, "ldap_tenant_attribute")?;
+    if search_bind_dn.is_some() && user_search_base.is_none() && group_search_base.is_none() {
+        return Err(
+            "ldap_search_bind_dn requires ldap_user_search_base or ldap_group_search_base"
+                .to_string(),
+        );
+    }
+    if user_search_filter.is_some() && user_search_base.is_none() {
+        return Err("ldap_user_search_filter requires ldap_user_search_base".to_string());
+    }
+    if (user_groups_attribute.is_some() || tenant_attribute.is_some())
+        && user_search_base.is_none()
+    {
+        return Err(
+            "ldap_user_groups_attribute/ldap_tenant_attribute require ldap_user_search_base"
+                .to_string(),
+        );
+    }
+    if (group_search_filter.is_some() || group_attribute.is_some()) && group_search_base.is_none()
+    {
+        return Err(
+            "ldap_group_search_filter/ldap_group_attribute require ldap_group_search_base"
+                .to_string(),
+        );
+    }
+    if let Some(filter) = &user_search_filter {
+        validate_ldap_filter(
+            filter,
+            &[("{user}", "alice"), ("{base_dn}", &base_dn)],
+            "ldap_user_search_filter",
+        )?;
+    }
+    if let Some(filter) = group_search_filter.as_deref() {
+        let sample_dn = format!("uid=alice,{base_dn}");
+        validate_ldap_filter(
+            filter,
+            &[
+                ("{dn}", &sample_dn),
+                ("{user}", "alice"),
+                ("{base_dn}", &base_dn),
+            ],
+            "ldap_group_search_filter",
+        )?;
+    }
+    let group_roles = cfg
+        .ldap_group_roles
+        .iter()
+        .map(|(group, raw_role)| {
+            if group.trim().is_empty() {
+                return Err("ldap_group_roles: group name must not be empty".to_string());
+            }
+            let role = parse_user_role(raw_role, &format!("ldap_group_roles[{group:?}]"))?;
+            Ok((group.clone(), role))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let group_tenants = cfg
+        .ldap_group_tenants
+        .iter()
+        .map(|(group, tenant)| {
+            if group.trim().is_empty() {
+                return Err("ldap_group_tenants: group name must not be empty".to_string());
+            }
+            if tenant.trim().is_empty() {
+                return Err(format!(
+                    "ldap_group_tenants[{group:?}]: tenant name must not be empty"
+                ));
+            }
+            Ok((group.clone(), tenant.clone()))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let page_size = match cfg.ldap_page_size {
+        Some(value) => u32::try_from(value)
+            .map_err(|_| format!("ldap_page_size value {value} is too large"))?,
+        None => 0,
+    };
+    let max_search_entries = match cfg.ldap_max_search_entries {
+        Some(0) => return Err("ldap_max_search_entries must be > 0".to_string()),
+        Some(value) => usize::try_from(value)
+            .map_err(|_| format!("ldap_max_search_entries value {value} is too large"))?,
+        None => 1024,
+    };
+    let max_search_pages = match cfg.ldap_max_search_pages {
+        Some(0) => return Err("ldap_max_search_pages must be > 0".to_string()),
+        Some(value) => usize::try_from(value)
+            .map_err(|_| format!("ldap_max_search_pages value {value} is too large"))?,
+        None => 64,
+    };
+
+    let mut ldap = LdapConfig::new(server, base_dn)
+        .with_tls_mode(tls_mode, tls_config)
+        .with_connect_timeout(connect_timeout)
+        .with_io_timeout(io_timeout)
+        .with_follow_referrals(cfg.ldap_follow_referrals)
+        .with_page_size(page_size)
+        .with_max_search_entries(max_search_entries)
+        .with_max_search_pages(max_search_pages);
+    if let Some(template) = bind_dn_template {
+        ldap = ldap.with_bind_template(template);
+    }
+    if let Some(name) = tls_server_name {
+        ldap = ldap.with_tls_server_name(name);
+    }
+    if let (Some(dn), Some(password)) = (search_bind_dn, search_bind_password) {
+        ldap = ldap.with_search_bind(dn, password);
+    }
+    if let Some(base) = user_search_base {
+        ldap = ldap.with_user_search(
+            base,
+            user_search_filter.unwrap_or_else(|| "(uid={user})".to_string()),
+        );
+    }
+    if let Some(attribute) = user_groups_attribute {
+        ldap = ldap.with_user_groups_attribute(attribute);
+    }
+    if let Some(base) = group_search_base {
+        ldap = ldap.with_group_search(
+            base,
+            group_search_filter.unwrap_or_else(|| "(member={dn})".to_string()),
+            group_attribute.unwrap_or_else(|| "cn".to_string()),
+        );
+    }
+    if let Some(attribute) = tenant_attribute {
+        ldap = ldap.with_tenant_attribute(attribute);
+    }
+    for (group, role) in group_roles {
+        ldap = ldap.with_group_role(group, role);
+    }
+    for (group, tenant) in group_tenants {
+        ldap = ldap.with_group_tenant(group, tenant);
+    }
+    Ok(Some(
+        Arc::new(LdapAuthenticator::new(ldap)) as Arc<dyn PasswordAuthenticator>
+    ))
+}
+
 fn load_data_key(cfg: &ServeConfig) -> Result<Option<CryptoKey>, String> {
     load_data_key_sources(cfg.data_key_file.as_deref(), cfg.data_key_env.as_deref())
 }
@@ -1472,9 +2147,12 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if let Some(jwt) = load_jwt(cfg)? {
         pg = pg.with_jwt(jwt);
     }
+    if let Some(ldap) = load_ldap(cfg)? {
+        pg = pg.with_authenticator(ldap);
+    }
     if cfg.require_auth && !pg.auth_required() {
         return Err(
-            "require_auth is enabled but no authentication is configured (users/user_file or JWT/OIDC)"
+            "require_auth is enabled but no authentication is configured (users/user_file, JWT/OIDC, or LDAP)"
                 .to_string(),
         );
     }
@@ -1853,6 +2531,32 @@ mod tests {
             "oidc_background_refresh_secs":300,
             "jwt_issuer":"https://issuer.example",
             "jwt_audience":"axion",
+            "ldap_url":"ldaps://ldap.example:636",
+            "ldap_base_dn":"dc=example,dc=org",
+            "ldap_tls_mode":"ldaps",
+            "ldap_tls_ca_file":"/tmp/ldap-ca.pem",
+            "ldap_tls_system_roots":false,
+            "ldap_tls_client_cert":"/tmp/ldap-client.pem",
+            "ldap_tls_client_key":"/tmp/ldap-client.key",
+            "ldap_tls_server_name":"ldap.example",
+            "ldap_connect_timeout_secs":5,
+            "ldap_io_timeout_secs":6,
+            "ldap_bind_dn_template":"uid={user},{base_dn}",
+            "ldap_search_bind_dn":"cn=svc,dc=example,dc=org",
+            "ldap_search_bind_password":"svc-pw",
+            "ldap_user_search_base":"ou=people,dc=example,dc=org",
+            "ldap_user_search_filter":"(uid={user})",
+            "ldap_user_groups_attribute":"memberOf",
+            "ldap_group_search_base":"ou=groups,dc=example,dc=org",
+            "ldap_group_search_filter":"(member={dn})",
+            "ldap_group_attribute":"cn",
+            "ldap_group_roles":{"editors":"read_write"},
+            "ldap_group_tenants":{"editors":"acme"},
+            "ldap_tenant_attribute":"tenant",
+            "ldap_page_size":0,
+            "ldap_max_search_entries":2048,
+            "ldap_max_search_pages":32,
+            "ldap_follow_referrals":true,
             "data_key_file":"/tmp/data.key",
             "data_key_env":"AXION_KEY",
             "require_auth":true,
@@ -1899,6 +2603,50 @@ mod tests {
         assert_eq!(cfg.oidc_background_refresh_secs, Some(300));
         assert_eq!(cfg.jwt_issuer.as_deref(), Some("https://issuer.example"));
         assert_eq!(cfg.jwt_audience.as_deref(), Some("axion"));
+        assert_eq!(cfg.ldap_url.as_deref(), Some("ldaps://ldap.example:636"));
+        assert_eq!(cfg.ldap_base_dn.as_deref(), Some("dc=example,dc=org"));
+        assert_eq!(cfg.ldap_tls_mode.as_deref(), Some("ldaps"));
+        assert_eq!(cfg.ldap_tls_ca_file, Some(PathBuf::from("/tmp/ldap-ca.pem")));
+        assert!(!cfg.ldap_tls_system_roots);
+        assert_eq!(
+            cfg.ldap_tls_client_cert,
+            Some(PathBuf::from("/tmp/ldap-client.pem"))
+        );
+        assert_eq!(
+            cfg.ldap_tls_client_key,
+            Some(PathBuf::from("/tmp/ldap-client.key"))
+        );
+        assert_eq!(cfg.ldap_tls_server_name.as_deref(), Some("ldap.example"));
+        assert_eq!(cfg.ldap_connect_timeout_secs, Some(5));
+        assert_eq!(cfg.ldap_io_timeout_secs, Some(6));
+        assert_eq!(
+            cfg.ldap_bind_dn_template.as_deref(),
+            Some("uid={user},{base_dn}")
+        );
+        assert_eq!(
+            cfg.ldap_search_bind_dn.as_deref(),
+            Some("cn=svc,dc=example,dc=org")
+        );
+        assert_eq!(cfg.ldap_search_bind_password.as_deref(), Some("svc-pw"));
+        assert_eq!(
+            cfg.ldap_user_search_base.as_deref(),
+            Some("ou=people,dc=example,dc=org")
+        );
+        assert_eq!(cfg.ldap_user_search_filter.as_deref(), Some("(uid={user})"));
+        assert_eq!(cfg.ldap_user_groups_attribute.as_deref(), Some("memberOf"));
+        assert_eq!(
+            cfg.ldap_group_search_base.as_deref(),
+            Some("ou=groups,dc=example,dc=org")
+        );
+        assert_eq!(cfg.ldap_group_search_filter.as_deref(), Some("(member={dn})"));
+        assert_eq!(cfg.ldap_group_attribute.as_deref(), Some("cn"));
+        assert_eq!(cfg.ldap_group_roles.get("editors").map(String::as_str), Some("read_write"));
+        assert_eq!(cfg.ldap_group_tenants.get("editors").map(String::as_str), Some("acme"));
+        assert_eq!(cfg.ldap_tenant_attribute.as_deref(), Some("tenant"));
+        assert_eq!(cfg.ldap_page_size, Some(0));
+        assert_eq!(cfg.ldap_max_search_entries, Some(2048));
+        assert_eq!(cfg.ldap_max_search_pages, Some(32));
+        assert!(cfg.ldap_follow_referrals);
         assert_eq!(cfg.data_key_file, Some(PathBuf::from("/tmp/data.key")));
         assert_eq!(cfg.data_key_env.as_deref(), Some("AXION_KEY"));
         assert!(cfg.require_auth);
@@ -1945,6 +2693,18 @@ mod tests {
             (r#"{"maintenance_interval_ms":-1}"#, "unsigned integer"),
             (r#"{"users":"alice:admin:pw"}"#, "array of strings"),
             (r#"{"users":[1]}"#, "must be a string"),
+            (r#"{"require_tls":1}"#, "must be a boolean"),
+            (r#"{"ldap_url":1}"#, "must be a string"),
+            (r#"{"ldap_base_dn":null}"#, "must be a string"),
+            (r#"{"ldap_tls_mode":[]}"#, "must be a string"),
+            (r#"{"ldap_tls_system_roots":"yes"}"#, "must be a boolean"),
+            (r#"{"ldap_follow_referrals":1}"#, "must be a boolean"),
+            (r#"{"ldap_connect_timeout_secs":"5"}"#, "unsigned integer"),
+            (r#"{"ldap_io_timeout_secs":-1}"#, "unsigned integer"),
+            (r#"{"ldap_page_size":1.5}"#, "unsigned integer"),
+            (r#"{"ldap_group_roles":[]}"#, "object mapping strings to strings"),
+            (r#"{"ldap_group_roles":{"editors":1}}"#, "must be a string"),
+            (r#"{"ldap_group_tenants":{"editors":null}}"#, "must be a string"),
             (r#"{"require_tls":1}"#, "must be a boolean"),
             (r#"{"addr":123}"#, "must be a string"),
             (r#"{"addr":null}"#, "must be a string"),
@@ -2527,6 +3287,490 @@ mod tests {
         cfg.oidc_tls_ca_file = Some(bad_ca);
         let err = prepare_serve(&cfg).unwrap_err();
         assert!(err.contains("invalid oidc_tls_ca_file"), "{err}");
+    }
+
+    #[test]
+    fn ldap_config_cli_overrides_and_validation_fail_closed() {
+        let dir = TempDir::new("ldap");
+        let ca = write_file(
+            &dir,
+            "ca.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/ca_cert.pem"),
+        );
+        let client_cert = write_file(
+            &dir,
+            "client_cert.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_cert.pem"),
+        );
+        let client_key = write_file(
+            &dir,
+            "client_key.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_key.pem"),
+        );
+        let data_dir = dir.path().join("data");
+        let config_path = write_file(
+            &dir,
+            "serve.json",
+            format!(
+                r#"{{"addr":"127.0.0.1:0","data_dir":{},"require_auth":true,"ldap_url":"ldap://old.example:389","ldap_base_dn":"dc=old,dc=org","ldap_group_roles":{{"old":"read_only"}},"ldap_group_tenants":{{"old":"oldtenant"}}}}"#,
+                serde_json_string(data_dir.to_str().unwrap())
+            )
+            .as_bytes(),
+        );
+        let args: Vec<String> = vec![
+            "--config".into(),
+            config_path.to_string_lossy().into_owned(),
+            "--ldap-url".into(),
+            "ldap://127.0.0.1:1389".into(),
+            "--ldap-base-dn".into(),
+            "dc=example,dc=org".into(),
+            "--ldap-tls-mode".into(),
+            "start_tls".into(),
+            "--ldap-tls-ca-file".into(),
+            ca.to_string_lossy().into_owned(),
+            "--ldap-tls-client-cert".into(),
+            client_cert.to_string_lossy().into_owned(),
+            "--ldap-tls-client-key".into(),
+            client_key.to_string_lossy().into_owned(),
+            "--ldap-tls-server-name".into(),
+            "ldap.example".into(),
+            "--ldap-connect-timeout-secs".into(),
+            "2".into(),
+            "--ldap-io-timeout-secs".into(),
+            "3".into(),
+            "--ldap-bind-dn-template".into(),
+            "cn={user},{base_dn}".into(),
+            "--ldap-search-bind-dn".into(),
+            "cn=svc,dc=example,dc=org".into(),
+            "--ldap-search-bind-password".into(),
+            "svc-pw".into(),
+            "--ldap-user-search-base".into(),
+            "ou=people,dc=example,dc=org".into(),
+            "--ldap-user-search-filter".into(),
+            "(&(uid={user})(objectClass=person))".into(),
+            "--ldap-user-groups-attribute".into(),
+            "memberOf".into(),
+            "--ldap-group-search-base".into(),
+            "ou=groups,dc=example,dc=org".into(),
+            "--ldap-group-search-filter".into(),
+            "(member={dn})".into(),
+            "--ldap-group-attribute".into(),
+            "cn".into(),
+            "--ldap-group-role".into(),
+            "editors=read_write".into(),
+            "--ldap-group-role".into(),
+            "ops=admin".into(),
+            "--ldap-group-tenant".into(),
+            "editors=acme".into(),
+            "--ldap-tenant-attribute".into(),
+            "tenant".into(),
+            "--ldap-page-size".into(),
+            "100".into(),
+            "--ldap-max-search-entries".into(),
+            "50".into(),
+            "--ldap-max-search-pages".into(),
+            "4".into(),
+            "--ldap-follow-referrals".into(),
+        ];
+        let cfg = parse_serve_args(&args).unwrap();
+        assert_eq!(cfg.ldap_url.as_deref(), Some("ldap://127.0.0.1:1389"));
+        assert_eq!(cfg.ldap_base_dn.as_deref(), Some("dc=example,dc=org"));
+        assert_eq!(cfg.ldap_tls_mode.as_deref(), Some("start_tls"));
+        assert_eq!(cfg.ldap_tls_ca_file.as_deref(), Some(ca.as_path()));
+        assert_eq!(cfg.ldap_tls_client_cert.as_deref(), Some(client_cert.as_path()));
+        assert_eq!(cfg.ldap_tls_client_key.as_deref(), Some(client_key.as_path()));
+        assert_eq!(cfg.ldap_tls_server_name.as_deref(), Some("ldap.example"));
+        assert_eq!(cfg.ldap_connect_timeout_secs, Some(2));
+        assert_eq!(cfg.ldap_io_timeout_secs, Some(3));
+        assert_eq!(cfg.ldap_bind_dn_template.as_deref(), Some("cn={user},{base_dn}"));
+        assert_eq!(cfg.ldap_search_bind_dn.as_deref(), Some("cn=svc,dc=example,dc=org"));
+        assert_eq!(cfg.ldap_search_bind_password.as_deref(), Some("svc-pw"));
+        assert_eq!(cfg.ldap_user_search_base.as_deref(), Some("ou=people,dc=example,dc=org"));
+        assert_eq!(
+            cfg.ldap_user_search_filter.as_deref(),
+            Some("(&(uid={user})(objectClass=person))")
+        );
+        assert_eq!(cfg.ldap_user_groups_attribute.as_deref(), Some("memberOf"));
+        assert_eq!(cfg.ldap_group_search_base.as_deref(), Some("ou=groups,dc=example,dc=org"));
+        assert_eq!(cfg.ldap_group_search_filter.as_deref(), Some("(member={dn})"));
+        assert_eq!(cfg.ldap_group_attribute.as_deref(), Some("cn"));
+        assert_eq!(cfg.ldap_group_roles.len(), 2);
+        assert_eq!(cfg.ldap_group_roles.get("editors").map(String::as_str), Some("read_write"));
+        assert_eq!(cfg.ldap_group_roles.get("ops").map(String::as_str), Some("admin"));
+        assert_eq!(cfg.ldap_group_tenants.get("editors").map(String::as_str), Some("acme"));
+        assert_eq!(cfg.ldap_tenant_attribute.as_deref(), Some("tenant"));
+        assert_eq!(cfg.ldap_page_size, Some(100));
+        assert_eq!(cfg.ldap_max_search_entries, Some(50));
+        assert_eq!(cfg.ldap_max_search_pages, Some(4));
+        assert!(cfg.ldap_follow_referrals);
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(
+            prepared.pg_config.authenticator.as_ref().map(|a| a.method()),
+            Some("ldap")
+        );
+        assert!(prepared.pg_config.auth_required());
+
+        // Valid ldaps/system-roots/client identity configuration builds.
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.ldap_url = Some("ldaps://[::1]:636/".into());
+        cfg.ldap_base_dn = Some("dc=example,dc=org".into());
+        cfg.ldap_tls_system_roots = true;
+        cfg.ldap_follow_referrals = true;
+        cfg.require_auth = true;
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(
+            prepared.pg_config.authenticator.as_ref().map(|a| a.method()),
+            Some("ldap")
+        );
+        // Explicit CA wins over system roots and supports mTLS client identity.
+        cfg.ldap_tls_ca_file = Some(ca.clone());
+        cfg.ldap_tls_server_name = Some("ldap.example".into());
+        cfg.ldap_tls_client_cert = Some(client_cert.clone());
+        cfg.ldap_tls_client_key = Some(client_key.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+
+        // CLI syntax/numeric floor errors.
+        for (args, needle) in [
+            (vec!["--ldap-group-role", "editors"], "group=role"),
+            (vec!["--ldap-group-role", "=admin"], "group=role"),
+            (vec!["--ldap-group-tenant", "editors"], "group=tenant"),
+            (vec!["--ldap-connect-timeout-secs", "nope"], "invalid --ldap-connect-timeout-secs"),
+            (vec!["--ldap-io-timeout-secs", "-1"], "invalid --ldap-io-timeout-secs"),
+            (vec!["--ldap-page-size", "x"], "invalid --ldap-page-size"),
+            (vec!["--ldap-max-search-entries", "1.5"], "invalid --ldap-max-search-entries"),
+            (vec!["--ldap-max-search-pages", "x"], "invalid --ldap-max-search-pages"),
+        ] {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let err = parse_serve_args(&owned).unwrap_err();
+            assert!(err.contains(needle), "args={args:?} err={err}");
+        }
+
+        // Config validation failures.
+        let base = cfg_with_dir(&dir);
+        let cases: Vec<(&str, Box<dyn Fn(&mut ServeConfig)>, &str)> = vec![
+            (
+                "missing url",
+                Box::new(|c: &mut ServeConfig| c.ldap_base_dn = Some("dc=example,dc=org".into())),
+                "ldap_url is required",
+            ),
+            (
+                "bad scheme",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("http://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "ldap:// or ldaps://",
+            ),
+            (
+                "missing base dn",
+                Box::new(|c: &mut ServeConfig| c.ldap_url = Some("ldap://ldap.example".into())),
+                "ldap_base_dn is required",
+            ),
+            (
+                "blank base dn",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("   ".into());
+                }),
+                "must not be blank",
+            ),
+            (
+                "bad url path",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example/dc=x".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "without path",
+            ),
+            (
+                "bad url credentials",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://user:pass@ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "without path",
+            ),
+            (
+                "bad url port",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example:0".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "port must be > 0",
+            ),
+            (
+                "unbracketed ipv6",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://::1:389".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "IPv6 addresses require brackets",
+            ),
+            (
+                "bad tls mode",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_mode = Some("tls".into());
+                }),
+                "invalid ldap_tls_mode",
+            ),
+            (
+                "ldaps conflict",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldaps://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_mode = Some("start_tls".into());
+                }),
+                "conflicts with ldaps://",
+            ),
+            (
+                "ldap ldaps mismatch",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_mode = Some("ldaps".into());
+                }),
+                "requires an ldaps:// ldap_url",
+            ),
+            (
+                "tls fields with plain",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_ca_file = Some(PathBuf::from("/tmp/ca.pem"));
+                }),
+                "require ldap_tls_mode start_tls",
+            ),
+            (
+                "tls missing trust",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldaps://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                }),
+                "requires ldap_tls_ca_file or ldap_tls_system_roots",
+            ),
+            (
+                "missing ca file",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldaps://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_ca_file = Some(PathBuf::from("/nonexistent/ldap-ca.pem"));
+                }),
+                "failed to read ldap_tls_ca_file",
+            ),
+            (
+                "client cert without key",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldaps://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tls_system_roots = true;
+                    c.ldap_tls_client_cert = Some(PathBuf::from("/tmp/client.pem"));
+                }),
+                "ldap_tls_client_key is required",
+            ),
+            (
+                "zero connect timeout",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_connect_timeout_secs = Some(0);
+                }),
+                "ldap_connect_timeout_secs must be > 0",
+            ),
+            (
+                "zero io timeout",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_io_timeout_secs = Some(0);
+                }),
+                "ldap_io_timeout_secs must be > 0",
+            ),
+            (
+                "blank bind template",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_bind_dn_template = Some(" ".into());
+                }),
+                "ldap_bind_dn_template must not be blank",
+            ),
+            (
+                "search bind dn without password",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_user_search_base = Some("ou=people,dc=example,dc=org".into());
+                    c.ldap_search_bind_dn = Some("cn=svc,dc=example,dc=org".into());
+                }),
+                "ldap_search_bind_password is required",
+            ),
+            (
+                "search bind password without dn",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_user_search_base = Some("ou=people,dc=example,dc=org".into());
+                    c.ldap_search_bind_password = Some("svc-pw".into());
+                }),
+                "ldap_search_bind_dn is required",
+            ),
+            (
+                "search bind without search base",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_search_bind_dn = Some("cn=svc,dc=example,dc=org".into());
+                    c.ldap_search_bind_password = Some("svc-pw".into());
+                }),
+                "requires ldap_user_search_base or ldap_group_search_base",
+            ),
+            (
+                "user filter without base",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_user_search_filter = Some("(uid={user})".into());
+                }),
+                "ldap_user_search_filter requires ldap_user_search_base",
+            ),
+            (
+                "tenant attribute without user search base",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_tenant_attribute = Some("tenant".into());
+                }),
+                "require ldap_user_search_base",
+            ),
+            (
+                "bad user filter",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_user_search_base = Some("ou=people,dc=example,dc=org".into());
+                    c.ldap_user_search_filter = Some("(uid={user}".into());
+                }),
+                "invalid LDAP filter",
+            ),
+            (
+                "group filter without base",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_group_search_filter = Some("(member={dn})".into());
+                }),
+                "require ldap_group_search_base",
+            ),
+            (
+                "bad group filter",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_group_search_base = Some("ou=groups,dc=example,dc=org".into());
+                    c.ldap_group_search_filter = Some("(&(member={dn})".into());
+                }),
+                "invalid LDAP filter",
+            ),
+            (
+                "bad group role",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_group_roles.insert("editors".into(), "owner".into());
+                }),
+                "invalid role",
+            ),
+            (
+                "empty group tenant",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_group_tenants.insert("editors".into(), " ".into());
+                }),
+                "tenant name must not be empty",
+            ),
+            (
+                "zero max entries",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_max_search_entries = Some(0);
+                }),
+                "ldap_max_search_entries must be > 0",
+            ),
+            (
+                "zero max pages",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_max_search_pages = Some(0);
+                }),
+                "ldap_max_search_pages must be > 0",
+            ),
+            (
+                "page size overflow",
+                Box::new(|c: &mut ServeConfig| {
+                    c.ldap_url = Some("ldap://ldap.example".into());
+                    c.ldap_base_dn = Some("dc=example,dc=org".into());
+                    c.ldap_page_size = Some(u64::from(u32::MAX) + 1);
+                }),
+                "ldap_page_size",
+            ),
+        ];
+        for (name, mutate, needle) in cases {
+            let mut cfg = base.clone();
+            mutate(&mut cfg);
+            let err = prepare_serve(&cfg).unwrap_err();
+            assert!(err.contains(needle), "case={name} err={err}");
+        }
+        let bad_ca = write_file(&dir, "bad-ca.pem", b"not a pem");
+        let mut cfg = base.clone();
+        cfg.ldap_url = Some("ldap://ldap.example".into());
+        cfg.ldap_base_dn = Some("dc=example,dc=org".into());
+        cfg.ldap_tls_mode = Some("start_tls".into());
+        cfg.ldap_tls_ca_file = Some(bad_ca);
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("invalid LDAP TLS"), "{err}");
+
+        // LDAP reload config rebuilds authenticator; immutable fields stay rejected.
+        let config_file = write_file(
+            &dir,
+            "reload.json",
+            format!(
+                r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"ldap_url":"ldap://127.0.0.1:1389","ldap_base_dn":"dc=example,dc=org","ldap_group_roles":{{"editors":"read_only"}}}}"#,
+                serde_json_string(data_dir.to_str().unwrap())
+            )
+            .as_bytes(),
+        );
+        let reload_args = vec![
+            "--config".to_string(),
+            config_file.to_string_lossy().into_owned(),
+        ];
+        let startup = parse_serve_args(&reload_args).unwrap();
+        let prepared = prepare_serve(&startup).unwrap();
+        assert_eq!(
+            prepared.pg_config.authenticator.as_ref().map(|a| a.method()),
+            Some("ldap")
+        );
+        fs::write(
+            &config_file,
+            format!(
+                r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"ldap_url":"ldap://127.0.0.1:1389","ldap_base_dn":"dc=example,dc=org","ldap_group_roles":{{"editors":"admin"}}}}"#,
+                serde_json_string(data_dir.to_str().unwrap())
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let reloaded = reload_serve_config(&startup, prepared.data_key).unwrap();
+        assert_eq!(
+            reloaded.pg_config.authenticator.as_ref().map(|a| a.method()),
+            Some("ldap")
+        );
+        let changed = reloaded.pg_config.authenticator.as_ref().unwrap();
+        let old = prepared.pg_config.authenticator.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(old, changed), "LDAP reload reused old authenticator");
     }
 
     #[test]

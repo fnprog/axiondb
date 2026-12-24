@@ -83,8 +83,55 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.auth.usersFile.enabled (not (hasPrefix "/etc/axion/" .Values.auth.usersFile.path)) -}}
 {{- fail "auth.usersFile.path must be under /etc/axion/ (the memory-backed config volume)" -}}
 {{- end -}}
-{{- if and .Values.auth.requireAuth (not .Values.auth.usersFile.enabled) (not .Values.auth.jwt.enabled) -}}
-{{- fail "auth.requireAuth needs auth.usersFile.enabled or auth.jwt.enabled" -}}
+{{- if and .Values.auth.requireAuth (not .Values.auth.usersFile.enabled) (not .Values.auth.jwt.enabled) (not .Values.auth.ldap.enabled) -}}
+{{- fail "auth.requireAuth needs auth.usersFile.enabled, auth.jwt.enabled, or auth.ldap.enabled" -}}
+{{- end -}}
+{{- if .Values.auth.ldap.enabled -}}
+{{- $ldap := .Values.auth.ldap -}}
+{{- if not $ldap.url -}}
+{{- fail "auth.ldap.url is required when auth.ldap.enabled is true" -}}
+{{- end -}}
+{{- if not (or (hasPrefix "ldap://" $ldap.url) (hasPrefix "ldaps://" $ldap.url)) -}}
+{{- fail "auth.ldap.url must start with ldap:// or ldaps://" -}}
+{{- end -}}
+{{- if not $ldap.baseDn -}}
+{{- fail "auth.ldap.baseDn is required when auth.ldap.enabled is true" -}}
+{{- end -}}
+{{- if not (has $ldap.tlsMode (list "" "plain" "start_tls" "ldaps")) -}}
+{{- fail "auth.ldap.tlsMode must be plain, start_tls, or ldaps" -}}
+{{- end -}}
+{{- $ldapTls := $ldap.tlsMode -}}
+{{- if not $ldapTls -}}
+{{- if hasPrefix "ldaps://" $ldap.url -}}
+{{- $ldapTls = "ldaps" -}}
+{{- else -}}
+{{- $ldapTls = "plain" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasPrefix "ldaps://" $ldap.url) (ne $ldapTls "ldaps") -}}
+{{- fail "auth.ldap.tlsMode must be ldaps for ldaps:// URLs" -}}
+{{- end -}}
+{{- if and (hasPrefix "ldap://" $ldap.url) (eq $ldapTls "ldaps") -}}
+{{- fail "auth.ldap.tlsMode ldaps requires an ldaps:// auth.ldap.url" -}}
+{{- end -}}
+{{- if and (ne $ldapTls "plain") (not $ldap.tlsCaSecretKey) (not $ldap.tlsSystemRoots) -}}
+{{- fail "auth.ldap.tlsCaSecretKey or auth.ldap.tlsSystemRoots is required for LDAP StartTLS/LDAPS" -}}
+{{- end -}}
+{{- if and (eq $ldapTls "plain") (or $ldap.tlsCaSecretKey $ldap.tlsSystemRoots $ldap.tlsClientCertSecretKey $ldap.tlsClientKeySecretKey $ldap.tlsServerName) -}}
+{{- fail "auth.ldap TLS settings require tlsMode start_tls or an ldaps:// URL" -}}
+{{- end -}}
+{{- if and $ldap.tlsClientCertSecretKey (not $ldap.tlsClientKeySecretKey) -}}
+{{- fail "auth.ldap.tlsClientKeySecretKey is required with tlsClientCertSecretKey" -}}
+{{- end -}}
+{{- if and $ldap.tlsClientKeySecretKey (not $ldap.tlsClientCertSecretKey) -}}
+{{- fail "auth.ldap.tlsClientCertSecretKey is required with tlsClientKeySecretKey" -}}
+{{- end -}}
+{{- if and $ldap.searchBindDn (not $ldap.searchBindPasswordSecretKey) -}}
+{{- fail "auth.ldap.searchBindPasswordSecretKey is required when searchBindDn is set" -}}
+{{- end -}}
+{{- if and (not $ldap.searchBindDn) $ldap.searchBindPasswordSecretKey -}}
+{{- fail "auth.ldap.searchBindDn is required when searchBindPasswordSecretKey is set" -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.auth.jwt.oidcSystemRoots (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
 {{- fail "auth.jwt.oidcSystemRoots requires auth.jwt.oidcDiscoveryUrl" -}}
@@ -168,6 +215,96 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if .Values.auth.jwt.audience -}}
 {{- $_ := set $cfg "jwt_audience" .Values.auth.jwt.audience -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.auth.ldap.enabled -}}
+{{- $ldap := .Values.auth.ldap -}}
+{{- $_ := set $cfg "ldap_url" $ldap.url -}}
+{{- $_ := set $cfg "ldap_base_dn" $ldap.baseDn -}}
+{{- if $ldap.tlsMode -}}
+{{- $_ := set $cfg "ldap_tls_mode" $ldap.tlsMode -}}
+{{- end -}}
+{{- if $ldap.tlsCaSecretKey -}}
+{{- $_ := set $cfg "ldap_tls_ca_file" "/etc/axion/ldap-ca.pem" -}}
+{{- end -}}
+{{- if $ldap.tlsSystemRoots -}}
+{{- $_ := set $cfg "ldap_tls_system_roots" true -}}
+{{- end -}}
+{{- if $ldap.tlsClientCertSecretKey -}}
+{{- $_ := set $cfg "ldap_tls_client_cert" "/etc/axion/ldap-client.pem" -}}
+{{- end -}}
+{{- if $ldap.tlsClientKeySecretKey -}}
+{{- $_ := set $cfg "ldap_tls_client_key" "/etc/axion/ldap-client.key" -}}
+{{- end -}}
+{{- if $ldap.tlsServerName -}}
+{{- $_ := set $cfg "ldap_tls_server_name" $ldap.tlsServerName -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $ldap.connectTimeoutSecs) -}}
+{{- if lt (int64 $ldap.connectTimeoutSecs) 1 -}}
+{{- fail "auth.ldap.connectTimeoutSecs must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "ldap_connect_timeout_secs" (int64 $ldap.connectTimeoutSecs) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $ldap.ioTimeoutSecs) -}}
+{{- if lt (int64 $ldap.ioTimeoutSecs) 1 -}}
+{{- fail "auth.ldap.ioTimeoutSecs must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "ldap_io_timeout_secs" (int64 $ldap.ioTimeoutSecs) -}}
+{{- end -}}
+{{- if $ldap.bindDnTemplate -}}
+{{- $_ := set $cfg "ldap_bind_dn_template" $ldap.bindDnTemplate -}}
+{{- end -}}
+{{- if $ldap.searchBindDn -}}
+{{- $_ := set $cfg "ldap_search_bind_dn" $ldap.searchBindDn -}}
+{{- $_ := set $cfg "ldap_search_bind_password" "__AXION_LDAP_SEARCH_BIND_PASSWORD__" -}}
+{{- end -}}
+{{- if $ldap.userSearchBase -}}
+{{- $_ := set $cfg "ldap_user_search_base" $ldap.userSearchBase -}}
+{{- end -}}
+{{- if $ldap.userSearchFilter -}}
+{{- $_ := set $cfg "ldap_user_search_filter" $ldap.userSearchFilter -}}
+{{- end -}}
+{{- if $ldap.userGroupsAttribute -}}
+{{- $_ := set $cfg "ldap_user_groups_attribute" $ldap.userGroupsAttribute -}}
+{{- end -}}
+{{- if $ldap.groupSearchBase -}}
+{{- $_ := set $cfg "ldap_group_search_base" $ldap.groupSearchBase -}}
+{{- end -}}
+{{- if $ldap.groupSearchFilter -}}
+{{- $_ := set $cfg "ldap_group_search_filter" $ldap.groupSearchFilter -}}
+{{- end -}}
+{{- if $ldap.groupAttribute -}}
+{{- $_ := set $cfg "ldap_group_attribute" $ldap.groupAttribute -}}
+{{- end -}}
+{{- if $ldap.groupRoles -}}
+{{- $_ := set $cfg "ldap_group_roles" $ldap.groupRoles -}}
+{{- end -}}
+{{- if $ldap.groupTenants -}}
+{{- $_ := set $cfg "ldap_group_tenants" $ldap.groupTenants -}}
+{{- end -}}
+{{- if $ldap.tenantAttribute -}}
+{{- $_ := set $cfg "ldap_tenant_attribute" $ldap.tenantAttribute -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $ldap.pageSize) -}}
+{{- if lt (int64 $ldap.pageSize) 0 -}}
+{{- fail "auth.ldap.pageSize must be >= 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "ldap_page_size" (int64 $ldap.pageSize) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $ldap.maxSearchEntries) -}}
+{{- if lt (int64 $ldap.maxSearchEntries) 1 -}}
+{{- fail "auth.ldap.maxSearchEntries must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "ldap_max_search_entries" (int64 $ldap.maxSearchEntries) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $ldap.maxSearchPages) -}}
+{{- if lt (int64 $ldap.maxSearchPages) 1 -}}
+{{- fail "auth.ldap.maxSearchPages must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "ldap_max_search_pages" (int64 $ldap.maxSearchPages) -}}
+{{- end -}}
+{{- if $ldap.followReferrals -}}
+{{- $_ := set $cfg "ldap_follow_referrals" true -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.config.dataKeyEnv -}}
