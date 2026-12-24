@@ -16,7 +16,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-wal` | Write-Ahead Log with 20-byte CRC32C-framed records, torn-tail truncation recovery, and the DST crash-recovery harness. |
 | `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
 | `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, optional `axion-crypto` envelope/KMS encryption, repository-wide resumable key rewrap (`axion backup rewrap`), and primary→standby DR replication with verified promotion. |
-| `axion-dr-agent` | Std-only network DR agent for backup repositories: read-only authenticated framed-TCP primary server, polling standby replicator with atomic blob/manifest commits, CRC/size verification, resume state and reconnects, plus offline `promote` restore into a new empty data directory. |
+| `axion-dr-agent` | Edge network DR agent for backup repositories: read-only authenticated framed-TCP primary server with optional TLS/mTLS, token file/env support, persisted epochs/fencing/lease state and opt-in auto-promotion, polling standby replicator with atomic blob/manifest commits, CRC/size verification, resume state and reconnects, plus offline `promote` restore into a new empty data directory with durable epoch increment. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
 | `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, query includes/aggregates, shared client groups, and shape coverage/eviction policy, and versioned wire framing over `RowStore`. |
@@ -168,26 +168,32 @@ Both modes write the same repository layout readable by offline
 `backup list|verify|restore`. See `docs/backup.md` for repository layout, online backup
 APIs/endpoints, PITR, encryption, and limitations.
 
-Network disaster recovery (`axion-dr-agent`, std-only, no external dependencies) can poll a
-backup repository from a separate standby host:
+Network disaster recovery (`axion-dr-agent`, blocking TLS/mTLS via rustls, no async runtime)
+can poll a backup repository from a separate standby host:
 
 ```sh
 # on the primary host, alongside axion serve's online_backup_repo
+# (prefer --token-file with mode 0600 or --token-env; --token is visible in argv)
 cargo run -p axion-dr-agent -- primary --repo ./axion_backup \
-  --listen 0.0.0.0:7654 --token '<long-random-secret>'
+  --listen 10.0.0.10:7654 --token-file /etc/axion/dr.token \
+  [--tls-cert server-chain.pem --tls-key server-key.pem [--tls-ca client-ca.pem]]
 # on the standby host (add --key/--key-file/--key-env for encrypted repositories)
 cargo run -p axion-dr-agent -- standby --primary primary-host:7654 \
-  --token '<long-random-secret>' --repo ./axion_backup --state ./standby.state \
-  --interval-secs 30
+  --token-file /etc/axion/dr.token --repo ./axion_backup --state ./standby.state \
+  --interval-secs 30 --tls-ca ca.pem --tls-server-name primary.example.com \
+  [--tls-client-cert client.pem --tls-client-key client-key.pem]
 # during an outage, offline: verify the standby repo and restore into a new empty dir
+# (increments the durable promotion epoch/fence marker in the repository)
 cargo run -p axion-dr-agent -- promote --repo ./axion_backup \
   --data-dir ./axion_promoted --prefix axion
 ```
 
 Replication is **asynchronous and backup-based** (RPO is bounded by backup cadence + poll
-interval + transfer time; it is not SQL/WAL streaming and there is no automatic failover).
-See `docs/backup.md` and `docs/deployment.md` for the protocol, promotion runbook, and
-security/transport limits.
+interval + transfer time; it is not SQL/WAL streaming). Optional `--auto-promote` requires a
+shared `--lease-file` (advisory flock, not a quorum/consensus protocol) and increments the
+persisted epoch/fence marker; old primaries are fenced on next contact and should also be
+fenced externally. See `docs/backup.md` and `docs/deployment.md` for the protocol, TLS/mTLS,
+token, fencing/auto-promotion semantics, runbooks, and limits.
 
 Offline data-directory key rotation (stop server; source stays untouched; output must be
 absent/empty unless `--force` cleans only a prior marked rekey output):

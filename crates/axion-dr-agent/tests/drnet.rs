@@ -15,8 +15,9 @@ use axion_backup::{
 };
 use axion_crypto::{EncryptedEnv, FileKeyProvider};
 use axion_dr_agent::{
-    health_check, promote, verify_local_repo, AgentError, BackupKeys, PrimaryConfig, PrimaryServer,
-    PromoteConfig, Standby, StandbyConfig,
+    health_check, promote, read_fence, token_from_env, token_from_file, verify_local_repo,
+    write_fence, AgentError, BackupKeys, FenceRecord, LeaseLock, PrimaryConfig, PrimaryServer,
+    PrimaryTlsConfig, PromoteConfig, Standby, StandbyConfig, StandbyRun, StandbyTlsConfig,
 };
 use axion_hal::{crc32c, OsEnv};
 use axion_schema::{QueryResult, TableEngine, Value};
@@ -180,6 +181,7 @@ fn full_and_incremental_replication_health_and_promotion() {
     assert_eq!(health.protocol_version, axion_dr_agent::PROTOCOL_VERSION);
     assert!(health.read_only);
     assert_eq!(health.agent_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(health.epoch, 1);
 
     let standby = plain_standby(addr, &standby_repo, &state);
     let report = standby.sync_once().unwrap();
@@ -487,9 +489,10 @@ fn resume_after_interrupted_transfer_skips_completed_blobs() {
         let (msg, _) = read_frame_raw(&mut stream).unwrap();
         assert_eq!(msg, 0x01);
         let mut hello = Vec::new();
-        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&2u16.to_be_bytes());
         hello.extend_from_slice(&(64u32 * 1024).to_be_bytes());
         hello.extend_from_slice(&(64u64 * 1024 * 1024).to_be_bytes());
+        hello.extend_from_slice(&1u64.to_be_bytes());
         write_frame_raw(&mut stream, 0x81, &hello).unwrap();
         let mut blob_requests = 0usize;
         loop {
@@ -737,6 +740,661 @@ fn cli_help_lists_commands() {
     assert!(text.contains("standby"));
     assert!(text.contains("promote"));
     assert!(text.contains("--once"));
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn tls_primary(repo: &Path, cert: &str, key: &str, client_ca: Option<&str>) -> PrimaryConfig {
+    let mut config = PrimaryConfig::new(repo, "127.0.0.1:0", TOKEN);
+    config.io_timeout = Duration::from_secs(5);
+    config.tls = Some(PrimaryTlsConfig {
+        cert_file: fixture(cert),
+        key_file: fixture(key),
+        client_ca_file: client_ca.map(fixture),
+    });
+    config
+}
+
+fn tls_standby_config(
+    addr: SocketAddr,
+    repo: &Path,
+    state: &Path,
+    ca: Option<&str>,
+    server_name: Option<&str>,
+    identity: Option<(&str, &str)>,
+    insecure: bool,
+) -> StandbyConfig {
+    let mut config = StandbyConfig::new(addr.to_string(), TOKEN, repo, state);
+    config.connect_timeout = Duration::from_secs(2);
+    config.io_timeout = Duration::from_secs(5);
+    config.interval = Duration::from_millis(50);
+    config.backoff_base = Duration::from_millis(10);
+    config.backoff_max = Duration::from_millis(50);
+    config.tls = Some(StandbyTlsConfig {
+        ca_file: ca.map(fixture),
+        server_name: server_name.map(str::to_string),
+        client_cert_file: identity.map(|(c, _)| fixture(c)),
+        client_key_file: identity.map(|(_, k)| fixture(k)),
+        insecure,
+    });
+    config
+}
+
+fn backup_one(tmp: &TempDir, data_name: &str, repo_name: &str) -> PathBuf {
+    let data = tmp.join(data_name);
+    let repo = tmp.join(repo_name);
+    let (mut env, mut engine) = init_source(&data);
+    make_backup(&mut env, &mut engine, &repo, BackupOptions::default());
+    drop(engine);
+    repo
+}
+
+#[test]
+fn tls_server_auth_rejects_plaintext_wrong_ca_and_wrong_hostname() {
+    let tmp = TempDir::new("tls-auth");
+    let repo = backup_one(&tmp, "data", "repo");
+    let server = PrimaryServer::start(tls_primary(
+        &repo,
+        "server_cert.pem",
+        "server_key.pem",
+        None,
+    ))
+    .unwrap();
+    let addr = server.local_addr();
+
+    // Plaintext client fails closed against a TLS primary.
+    let plain_repo = tmp.join("plain-standby");
+    let plain_state = tmp.join("plain.state");
+    let plain = plain_standby(addr, &plain_repo, &plain_state);
+    assert!(plain.sync_once().is_err());
+    assert!(repo_files(&plain_repo.join("manifests")).is_empty());
+
+    // Wrong CA fails certificate verification.
+    let wrong_ca_repo = tmp.join("wrong-ca-standby");
+    let wrong_ca_state = tmp.join("wrong-ca.state");
+    let wrong_ca = Standby::new(tls_standby_config(
+        addr,
+        &wrong_ca_repo,
+        &wrong_ca_state,
+        Some("wrong_ca_cert.pem"),
+        Some("localhost"),
+        None,
+        false,
+    ));
+    let err = wrong_ca.sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::Auth(_)), "{err}");
+    assert!(repo_files(&wrong_ca_repo.join("manifests")).is_empty());
+
+    // Correct CA but wrong server name fails hostname verification.
+    let wrong_name_repo = tmp.join("wrong-name-standby");
+    let wrong_name_state = tmp.join("wrong-name.state");
+    let wrong_name = Standby::new(tls_standby_config(
+        addr,
+        &wrong_name_repo,
+        &wrong_name_state,
+        Some("ca_cert.pem"),
+        Some("wrong.example.com"),
+        None,
+        false,
+    ));
+    let err = wrong_name.sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::Auth(_)), "{err}");
+    assert!(repo_files(&wrong_name_repo.join("manifests")).is_empty());
+
+    // Missing CA without the explicit insecure test hook fails closed before trusting.
+    let no_ca_repo = tmp.join("no-ca-standby");
+    let no_ca_state = tmp.join("no-ca.state");
+    let no_ca = Standby::new(tls_standby_config(
+        addr,
+        &no_ca_repo,
+        &no_ca_state,
+        None,
+        None,
+        None,
+        false,
+    ));
+    let err = no_ca.sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::InvalidArgument(_)), "{err}");
+    assert!(repo_files(&no_ca_repo.join("manifests")).is_empty());
+
+    // Valid CA + hostname succeeds, both default IP SAN and explicit localhost SNI.
+    let ok_repo = tmp.join("ok-standby");
+    let ok_state = tmp.join("ok.state");
+    let ok = Standby::new(tls_standby_config(
+        addr,
+        &ok_repo,
+        &ok_state,
+        Some("ca_cert.pem"),
+        Some("localhost"),
+        None,
+        false,
+    ));
+    let report = ok.sync_once().unwrap();
+    assert_eq!(report.latest_verified, Some(1));
+    verify_local_repo(&ok_repo, &BackupKeys::default(), Some(1)).unwrap();
+
+    // Explicit --tls-insecure test hook accepts even an untrusted CA/hostname.
+    let insecure_repo = tmp.join("insecure-standby");
+    let insecure_state = tmp.join("insecure.state");
+    let insecure = Standby::new(tls_standby_config(
+        addr,
+        &insecure_repo,
+        &insecure_state,
+        Some("wrong_ca_cert.pem"),
+        Some("wrong.example.com"),
+        None,
+        true,
+    ));
+    assert_eq!(insecure.sync_once().unwrap().latest_verified, Some(1));
+    server.shutdown();
+}
+
+#[test]
+fn mtls_requires_trusted_client_certificate() {
+    let tmp = TempDir::new("mtls");
+    let repo = backup_one(&tmp, "data", "repo");
+    let server = PrimaryServer::start(tls_primary(
+        &repo,
+        "server_cert.pem",
+        "server_key.pem",
+        Some("ca_cert.pem"),
+    ))
+    .unwrap();
+    let addr = server.local_addr();
+
+    // No client certificate: handshake rejected.
+    let no_cert_repo = tmp.join("no-cert-standby");
+    let no_cert_state = tmp.join("no-cert.state");
+    let no_cert = Standby::new(tls_standby_config(
+        addr,
+        &no_cert_repo,
+        &no_cert_state,
+        Some("ca_cert.pem"),
+        Some("localhost"),
+        None,
+        false,
+    ));
+    let err = no_cert.sync_once().unwrap_err();
+    assert!(
+        matches!(err, AgentError::Auth(_)) || err.to_string().contains("CertificateRequired"),
+        "{err}"
+    );
+    assert!(repo_files(&no_cert_repo.join("manifests")).is_empty());
+
+    // Client certificate signed by an untrusted CA: rejected.
+    let wrong_ca_server = PrimaryServer::start(tls_primary(
+        &repo,
+        "server_cert.pem",
+        "server_key.pem",
+        Some("wrong_ca_cert.pem"),
+    ))
+    .unwrap();
+    let wrong_identity_repo = tmp.join("wrong-id-standby");
+    let wrong_identity_state = tmp.join("wrong-id.state");
+    let wrong_identity = Standby::new(tls_standby_config(
+        wrong_ca_server.local_addr(),
+        &wrong_identity_repo,
+        &wrong_identity_state,
+        Some("ca_cert.pem"),
+        Some("localhost"),
+        Some(("client_cert.pem", "client_key.pem")),
+        false,
+    ));
+    assert!(wrong_identity.sync_once().is_err());
+    assert!(repo_files(&wrong_identity_repo.join("manifests")).is_empty());
+    wrong_ca_server.shutdown();
+
+    // Matching client cert/key succeeds; missing key is rejected before use.
+    let ok_repo = tmp.join("mtls-ok-standby");
+    let ok_state = tmp.join("mtls-ok.state");
+    let ok = Standby::new(tls_standby_config(
+        addr,
+        &ok_repo,
+        &ok_state,
+        Some("ca_cert.pem"),
+        Some("localhost"),
+        Some(("client_cert.pem", "client_key.pem")),
+        false,
+    ));
+    assert_eq!(ok.sync_once().unwrap().latest_verified, Some(1));
+
+    let mut missing_config = tls_standby_config(
+        addr,
+        &tmp.join("missing-key-standby"),
+        &tmp.join("missing-key.state"),
+        Some("ca_cert.pem"),
+        Some("localhost"),
+        None,
+        false,
+    );
+    missing_config.tls = Some(StandbyTlsConfig {
+        ca_file: Some(fixture("ca_cert.pem")),
+        server_name: Some("localhost".to_string()),
+        client_cert_file: Some(fixture("client_cert.pem")),
+        client_key_file: None,
+        insecure: false,
+    });
+    let missing_key = Standby::new(missing_config);
+    assert!(matches!(
+        missing_key.sync_once().unwrap_err(),
+        AgentError::InvalidArgument(_)
+    ));
+    server.shutdown();
+}
+
+#[test]
+fn invalid_server_tls_files_fail_closed() {
+    let tmp = TempDir::new("tls-bad-config");
+    let repo = backup_one(&tmp, "data", "repo");
+    let bad = tmp.join("bad.pem");
+    fs::write(&bad, b"not a pem").unwrap();
+    let mut config = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+    config.tls = Some(PrimaryTlsConfig {
+        cert_file: bad.clone(),
+        key_file: fixture("server_key.pem"),
+        client_ca_file: None,
+    });
+    assert!(PrimaryServer::start(config).is_err());
+    let mut config = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+    config.tls = Some(PrimaryTlsConfig {
+        cert_file: fixture("server_cert.pem"),
+        key_file: bad,
+        client_ca_file: None,
+    });
+    assert!(PrimaryServer::start(config).is_err());
+}
+
+#[test]
+fn token_file_permissions_and_env_sources() {
+    let tmp = TempDir::new("tokens");
+    let token_file = tmp.join("dr.token");
+    fs::write(&token_file, "file-secret\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = token_from_file(&token_file).unwrap_err();
+        assert!(err.to_string().contains("insecure mode"), "{err}");
+        assert!(!err.to_string().contains("file-secret"));
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            token_from_file(&token_file),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(token_from_file(&token_file).unwrap(), "file-secret");
+
+    let dir = tmp.join("dir-token");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(token_from_file(&dir).is_err());
+    assert!(token_from_file(&tmp.join("missing.token")).is_err());
+
+    let var = format!("AXION_DR_TEST_TOKEN_{}", std::process::id());
+    std::env::set_var(&var, "env-secret\r\n");
+    assert_eq!(token_from_env(&var).unwrap(), "env-secret");
+    std::env::remove_var(&var);
+    let err = token_from_env(&var).unwrap_err();
+    assert!(err.to_string().contains(&var), "{err}");
+    std::env::set_var(&var, "\n");
+    assert!(token_from_env(&var).is_err());
+    std::env::remove_var(&var);
+
+    let standby_cfg = StandbyConfig::new("127.0.0.1:1", TOKEN, tmp.join("r"), tmp.join("s"));
+    let debug = format!("{standby_cfg:?}");
+    assert!(!debug.contains(TOKEN), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    let primary_cfg = PrimaryConfig::new(tmp.join("r"), "127.0.0.1:0", TOKEN);
+    let debug = format!("{primary_cfg:?}");
+    assert!(!debug.contains(TOKEN), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+#[test]
+fn cli_token_sources_reject_conflicts_and_insecure_files() {
+    let tmp = TempDir::new("cli-token");
+    let repo = tmp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let bad = tmp.join("bad.token");
+    fs::write(&bad, "cli-secret\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_axion-dr-agent"))
+        .args([
+            "primary",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--token-file",
+            bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("insecure mode"), "{stderr}");
+    assert!(!stderr.contains("cli-secret"), "{stderr}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_axion-dr-agent"))
+        .args([
+            "primary",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--token",
+            "one",
+            "--token-file",
+            bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("specify only one"), "{stderr}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_axion-dr-agent"))
+        .args([
+            "standby",
+            "--primary",
+            "127.0.0.1:1",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--state",
+            tmp.join("state").to_str().unwrap(),
+            "--token-env",
+            "AXION_DR_TEST_UNSET_VAR",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not set"), "{stderr}");
+}
+
+#[test]
+fn primary_lease_excludes_second_primary_and_releases_on_shutdown() {
+    let tmp = TempDir::new("primary-lease");
+    let repo = backup_one(&tmp, "data", "repo");
+    let lease = tmp.join("dr.lease");
+    let mut config = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+    config.lease_file = Some(lease.clone());
+    let server = PrimaryServer::start(config).unwrap();
+    let mut config2 = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+    config2.lease_file = Some(lease.clone());
+    let err = match PrimaryServer::start(config2) {
+        Ok(_) => panic!("second primary acquired held lease"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, AgentError::Conflict(_)), "{err}");
+    server.shutdown();
+    let mut config3 = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+    config3.lease_file = Some(lease);
+    let server3 = PrimaryServer::start(config3).unwrap();
+    server3.shutdown();
+}
+
+#[test]
+fn auto_promote_requires_failures_free_lease_and_holds_it() {
+    let tmp = TempDir::new("auto-promote");
+    let repo = backup_one(&tmp, "data", "repo");
+    let standby_repo = tmp.join("standby-repo");
+    let state = tmp.join("standby.state");
+    let lease = tmp.join("dr.lease");
+
+    // Authentication/configuration failures on a reachable primary must never auto-promote.
+    let auth_server = start_primary(&repo);
+    let auth_lease = tmp.join("auth.lease");
+    let mut auth_cfg = StandbyConfig::new(
+        auth_server.local_addr().to_string(),
+        "wrong-token",
+        tmp.join("auth-standby"),
+        tmp.join("auth.state"),
+    );
+    auth_cfg.connect_timeout = Duration::from_secs(2);
+    auth_cfg.io_timeout = Duration::from_secs(2);
+    auth_cfg.auto_promote = true;
+    auth_cfg.auto_promote_after_failures = 1;
+    auth_cfg.lease_file = Some(auth_lease.clone());
+    let auth_standby = Standby::new(auth_cfg);
+    let err = auth_standby.run_once_auto().unwrap_err();
+    assert!(matches!(err, AgentError::Auth(_)), "{err}");
+    assert!(read_fence(&axion_dr_agent::default_fence_path(
+        &tmp.join("auth-standby")
+    ))
+    .unwrap()
+    .is_none());
+    assert!(LeaseLock::acquire(&auth_lease).is_ok());
+    auth_server.shutdown();
+    // Grab a port with no listener.
+    let dead_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let mut config = StandbyConfig::new(dead_addr.to_string(), TOKEN, &standby_repo, &state);
+    config.connect_timeout = Duration::from_millis(200);
+    config.io_timeout = Duration::from_millis(200);
+    config.interval = Duration::from_millis(10);
+    config.backoff_base = Duration::from_millis(10);
+    config.backoff_max = Duration::from_millis(20);
+    config.auto_promote = true;
+    config.auto_promote_after_failures = 2;
+    config.lease_file = Some(lease.clone());
+    let standby = Standby::new(config);
+
+    // Below threshold: failure only, no promotion.
+    assert!(standby.run_once_auto().is_err());
+    assert!(
+        read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+            .unwrap()
+            .map(|rec| rec.promoted)
+            .unwrap_or(false)
+            == false
+    );
+
+    // Threshold reached but lease held by another process: still no promotion.
+    let held = LeaseLock::acquire(&lease).unwrap();
+    let err = standby.run_once_auto().unwrap_err();
+    assert!(err.to_string().contains("lease file"), "{err}");
+    assert!(
+        !read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+            .unwrap()
+            .map(|rec| rec.promoted)
+            .unwrap_or(false)
+    );
+    drop(held);
+
+    // Lease free: promote, increment epoch past default primary epoch 1, hold lease.
+    match standby.run_once_auto().unwrap() {
+        StandbyRun::AutoPromoted { epoch } => assert_eq!(epoch, 2),
+        other => panic!("expected auto-promotion, got {other:?}"),
+    }
+    let rec = read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec,
+        FenceRecord {
+            epoch: 2,
+            promoted: true
+        }
+    );
+    assert!(matches!(
+        LeaseLock::acquire(&lease),
+        Err(AgentError::Conflict(_))
+    ));
+    // Repeated auto attempts do not increment the epoch again while promoted.
+    assert!(standby.run_once_auto().is_err());
+    assert_eq!(
+        read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+            .unwrap()
+            .unwrap()
+            .epoch,
+        2
+    );
+    drop(standby);
+    assert!(LeaseLock::acquire(&lease).is_ok());
+    let _ = repo;
+}
+
+#[test]
+fn auto_promote_requires_lease_file_configuration() {
+    let tmp = TempDir::new("auto-promote-no-lease");
+    let mut config = StandbyConfig::new(
+        "127.0.0.1:1",
+        TOKEN,
+        tmp.join("standby-repo"),
+        tmp.join("state"),
+    );
+    config.auto_promote = true;
+    config.auto_promote_after_failures = 1;
+    let err = Standby::new(config).sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::InvalidArgument(_)), "{err}");
+    let mut config = StandbyConfig::new(
+        "127.0.0.1:1",
+        TOKEN,
+        tmp.join("standby-repo2"),
+        tmp.join("state2"),
+    );
+    config.auto_promote = true;
+    config.auto_promote_after_failures = 0;
+    config.lease_file = Some(tmp.join("lease"));
+    let err = Standby::new(config).sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::InvalidArgument(_)), "{err}");
+}
+
+#[test]
+fn promotion_increments_epoch_and_fences_old_primary_protocol() {
+    let tmp = TempDir::new("fence-old");
+    let repo = backup_one(&tmp, "data", "repo");
+    let standby_repo = tmp.join("standby-repo");
+    let state = tmp.join("standby.state");
+    let server = start_primary(&repo);
+    assert_eq!(server.epoch(), 1);
+    let addr = server.local_addr();
+    let standby = plain_standby(addr, &standby_repo, &state);
+    assert_eq!(standby.sync_once().unwrap().latest_verified, Some(1));
+    assert_eq!(
+        read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+            .unwrap()
+            .unwrap(),
+        FenceRecord {
+            epoch: 1,
+            promoted: false
+        }
+    );
+    server.shutdown();
+
+    let promoted = promote(&PromoteConfig {
+        repo_dir: standby_repo.clone(),
+        data_dir: tmp.join("promoted"),
+        prefix: "axion".to_string(),
+        backup_id: None,
+        keys: BackupKeys::default(),
+        data_key: None,
+    })
+    .unwrap();
+    assert_eq!(promoted.epoch, 2);
+    assert_eq!(
+        read_fence(&axion_dr_agent::default_fence_path(&standby_repo))
+            .unwrap()
+            .unwrap(),
+        FenceRecord {
+            epoch: 2,
+            promoted: true
+        }
+    );
+
+    // Old primary restarts at epoch 1, then a promoted standby contacts it with epoch 2.
+    let old_primary = start_primary(&repo);
+    let old_addr = old_primary.local_addr();
+    assert_eq!(old_primary.epoch(), 1);
+    let promoted_standby = plain_standby(old_addr, &standby_repo, &state);
+    let err = promoted_standby.sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::Fenced(_)), "{err}");
+    assert_eq!(
+        read_fence(&axion_dr_agent::default_fence_path(&repo))
+            .unwrap()
+            .unwrap(),
+        FenceRecord {
+            epoch: 2,
+            promoted: true
+        }
+    );
+
+    // Old primary now rejects all clients, including health checks.
+    let err = health_check(
+        &old_addr.to_string(),
+        TOKEN,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AgentError::Fenced(_)), "{err}");
+
+    // And a restarted primary on the fenced repo refuses to start/serve.
+    let err = match PrimaryServer::start({
+        let mut c = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
+        c.io_timeout = Duration::from_secs(5);
+        c
+    }) {
+        Ok(_) => panic!("fenced primary started"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, AgentError::Conflict(_)), "{err}");
+    old_primary.shutdown();
+}
+
+#[test]
+fn split_brain_equal_epoch_promoted_standby_refuses_primary_replication() {
+    let tmp = TempDir::new("split-brain");
+    let repo = backup_one(&tmp, "data", "repo");
+    let fence = axion_dr_agent::default_fence_path(&repo);
+    write_fence(
+        &fence,
+        &FenceRecord {
+            epoch: 2,
+            promoted: false,
+        },
+    )
+    .unwrap();
+    let server = start_primary(&repo);
+    assert_eq!(server.epoch(), 2);
+
+    let standby_repo = tmp.join("standby-repo");
+    let state = tmp.join("standby.state");
+    write_fence(
+        &axion_dr_agent::default_fence_path(&standby_repo),
+        &FenceRecord {
+            epoch: 2,
+            promoted: true,
+        },
+    )
+    .unwrap();
+    let standby = plain_standby(server.local_addr(), &standby_repo, &state);
+    let err = standby.sync_once().unwrap_err();
+    assert!(matches!(err, AgentError::Conflict(_)), "{err}");
+    assert!(err.to_string().contains("promoted"), "{err}");
+    assert!(repo_files(&standby_repo.join("manifests")).is_empty());
+    // Primary itself was not fenced (equal epoch), only replication refused.
+    let health = health_check(
+        &server.local_addr().to_string(),
+        TOKEN,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(health.epoch, 2);
+    server.shutdown();
 }
 
 fn read_frame_raw(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {

@@ -3,24 +3,38 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use axion_dr_agent::{
-    parse_hex_key, promote, BackupKeys, PrimaryConfig, PrimaryServer, PromoteConfig, Standby,
-    StandbyConfig,
+    parse_hex_key, promote, token_from_env, token_from_file, BackupKeys, PrimaryConfig,
+    PrimaryServer, PrimaryTlsConfig, PromoteConfig, Standby, StandbyConfig, StandbyTlsConfig,
 };
 
 const USAGE: &str = "\
 Usage: axion-dr-agent <command> [options]
 
 Commands:
-  primary --repo <dir> --listen <host:port> --token <secret>
+  primary --repo <dir> --listen <host:port>
+          (--token <secret> | --token-file <path> | --token-env <var>)
           [--max-clients <n>] [--io-timeout-secs <n>] [--max-manifest-bytes <n>]
-      Serve a backup repository read-only over authenticated framed TCP.
+          [--tls-cert <pem> --tls-key <pem> [--tls-ca <client-ca-pem>]]
+          [--fence-file <path>] [--lease-file <path>]
+      Serve a backup repository over authenticated framed TCP (PLAIN or TLS/mTLS).
+      Prefer --token-file (mode 0600) or --token-env; --token exposes secrets in argv.
+      --tls-ca enables required client certificate (mTLS). --fence-file defaults to
+      <repo>/.axion-fence; --lease-file is held exclusively while serving.
 
-  standby --primary <host:port> --token <secret> --repo <dir> --state <file>
+  standby --primary <host:port> --repo <dir> --state <file>
+          (--token <secret> | --token-file <path> | --token-env <var>)
           [--interval-secs <n>] [--once]
           [--key <hex64> | --key-file <path> | --key-env <var>]
           [--connect-timeout-secs <n>] [--io-timeout-secs <n>]
+          [--tls-ca <pem> [--tls-server-name <name>]
+           [--tls-client-cert <pem> --tls-client-key <pem>] | --tls-insecure]
+          [--fence-file <path>] [--lease-file <path>]
+          [--auto-promote [--auto-promote-failures <n>]]
       Poll primary and replicate missing manifests/blobs into a local repo.
       Without --once, retries/reconnects with exponential backoff forever.
+      --tls-insecure is a test-only hook that disables certificate verification.
+      --auto-promote requires --lease-file; after N failures it takes the free lease,
+      increments the durable epoch and refuses old-primary replication.
 
   promote --repo <dir> --data-dir <dir> --prefix <axion>
           [--backup-id <id>]
@@ -28,6 +42,7 @@ Commands:
           [--data-key-file <path> | --data-key-env <var>]
       Verify a standby repository and restore the latest or selected backup
       offline into a new empty data directory (uses the .axion.lock guard).
+      Also increments the durable promotion epoch/fence marker in the repository.
 
   -h, --help    Show this help
 ";
@@ -74,6 +89,116 @@ impl KeyFlags {
             self.file.as_ref().map(PathBuf::from).as_deref(),
             self.env.as_deref(),
         )
+    }
+}
+
+#[derive(Default)]
+struct TokenFlags {
+    raw: Option<String>,
+    file: Option<String>,
+    env: Option<String>,
+}
+
+impl TokenFlags {
+    fn resolve(&self, command: &str) -> Result<String, String> {
+        let count = usize::from(self.raw.is_some())
+            + usize::from(self.file.is_some())
+            + usize::from(self.env.is_some());
+        if count > 1 {
+            return Err("specify only one of --token, --token-file, or --token-env".to_string());
+        }
+        if let Some(raw) = &self.raw {
+            eprintln!(
+                "warning: --token on the command line is visible in process listings; prefer --token-file or --token-env"
+            );
+            if raw.is_empty() {
+                return Err("--token must not be empty".to_string());
+            }
+            return Ok(raw.clone());
+        }
+        if let Some(path) = &self.file {
+            return token_from_file(PathBuf::from(path).as_path())
+                .map_err(|e| format!("--token-file: {e}"));
+        }
+        if let Some(var) = &self.env {
+            return token_from_env(var).map_err(|e| format!("--token-env: {e}"));
+        }
+        Err(format!(
+            "{command} requires --token, --token-file, or --token-env"
+        ))
+    }
+}
+
+#[derive(Default)]
+struct PrimaryTlsFlags {
+    cert: Option<String>,
+    key: Option<String>,
+    ca: Option<String>,
+}
+
+impl PrimaryTlsFlags {
+    fn resolve(&self) -> Result<Option<PrimaryTlsConfig>, String> {
+        if self.cert.is_none() && self.key.is_none() && self.ca.is_none() {
+            return Ok(None);
+        }
+        let cert = self
+            .cert
+            .clone()
+            .ok_or_else(|| "--tls-cert is required with primary TLS options".to_string())?;
+        let key = self
+            .key
+            .clone()
+            .ok_or_else(|| "--tls-key is required with primary TLS options".to_string())?;
+        Ok(Some(PrimaryTlsConfig {
+            cert_file: PathBuf::from(cert),
+            key_file: PathBuf::from(key),
+            client_ca_file: self.ca.as_ref().map(PathBuf::from),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct StandbyTlsFlags {
+    ca: Option<String>,
+    server_name: Option<String>,
+    client_cert: Option<String>,
+    client_key: Option<String>,
+    insecure: bool,
+}
+
+impl StandbyTlsFlags {
+    fn is_set(&self) -> bool {
+        self.ca.is_some()
+            || self.server_name.is_some()
+            || self.client_cert.is_some()
+            || self.client_key.is_some()
+            || self.insecure
+    }
+
+    fn resolve(&self) -> Result<Option<StandbyTlsConfig>, String> {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            return Err(
+                "--tls-client-cert and --tls-client-key must be provided together".to_string(),
+            );
+        }
+        if !self.insecure && self.ca.is_none() {
+            return Err(
+                "standby TLS requires --tls-ca (or explicit --tls-insecure test hook)".to_string(),
+            );
+        }
+        if self.insecure {
+            eprintln!("warning: --tls-insecure disables TLS certificate verification (test only)");
+        }
+        Ok(Some(StandbyTlsConfig {
+            ca_file: self.ca.as_ref().map(PathBuf::from),
+            server_name: self.server_name.clone(),
+            client_cert_file: self.client_cert.as_ref().map(PathBuf::from),
+            client_key_file: self.client_key.as_ref().map(PathBuf::from),
+            insecure: self.insecure,
+        }))
     }
 }
 
@@ -130,16 +255,26 @@ fn parse_secs(value: &str, flag: &str) -> Result<Duration, String> {
 fn run_primary(args: &[String]) -> Result<(), String> {
     let mut repo = None;
     let mut listen = None;
-    let mut token = None;
+    let mut token = TokenFlags::default();
     let mut max_clients = 16usize;
     let mut io_timeout = Duration::from_secs(30);
     let mut max_manifest_bytes = axion_dr_agent::MAX_MANIFEST_BYTES;
+    let mut tls = PrimaryTlsFlags::default();
+    let mut fence_file = None;
+    let mut lease_file = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--repo" => repo = Some(next_value(args, &mut i, "--repo")?),
             "--listen" => listen = Some(next_value(args, &mut i, "--listen")?),
-            "--token" => token = Some(next_value(args, &mut i, "--token")?),
+            "--token" => token.raw = Some(next_value(args, &mut i, "--token")?),
+            "--token-file" => token.file = Some(next_value(args, &mut i, "--token-file")?),
+            "--token-env" => token.env = Some(next_value(args, &mut i, "--token-env")?),
+            "--tls-cert" => tls.cert = Some(next_value(args, &mut i, "--tls-cert")?),
+            "--tls-key" => tls.key = Some(next_value(args, &mut i, "--tls-key")?),
+            "--tls-ca" => tls.ca = Some(next_value(args, &mut i, "--tls-ca")?),
+            "--fence-file" => fence_file = Some(next_value(args, &mut i, "--fence-file")?),
+            "--lease-file" => lease_file = Some(next_value(args, &mut i, "--lease-file")?),
             "--max-clients" => {
                 let v = next_value(args, &mut i, "--max-clients")?;
                 max_clients = v
@@ -162,18 +297,23 @@ fn run_primary(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let token = token.resolve("primary")?;
     let mut config = PrimaryConfig::new(
         required(repo, "--repo", "primary")?,
         required(listen, "--listen", "primary")?,
-        required(token, "--token", "primary")?,
+        token,
     );
     config.max_clients = max_clients;
     config.io_timeout = io_timeout;
     config.max_manifest_bytes = max_manifest_bytes;
+    config.tls = tls.resolve()?;
+    config.fence_file = fence_file.map(PathBuf::from);
+    config.lease_file = lease_file.map(PathBuf::from);
     let server = PrimaryServer::start(config).map_err(|e| e.to_string())?;
     println!(
-        "axion-dr-agent primary listening on {}",
-        server.local_addr()
+        "axion-dr-agent primary listening on {} (epoch {})",
+        server.local_addr(),
+        server.epoch()
     );
     loop {
         std::thread::sleep(Duration::from_secs(3600));
@@ -182,7 +322,7 @@ fn run_primary(args: &[String]) -> Result<(), String> {
 
 fn run_standby(args: &[String]) -> Result<(), String> {
     let mut primary = None;
-    let mut token = None;
+    let mut token = TokenFlags::default();
     let mut repo = None;
     let mut state = None;
     let mut interval = Duration::from_secs(30);
@@ -190,11 +330,18 @@ fn run_standby(args: &[String]) -> Result<(), String> {
     let mut keys = KeyFlags::default();
     let mut connect_timeout = Duration::from_secs(10);
     let mut io_timeout = Duration::from_secs(30);
+    let mut tls = StandbyTlsFlags::default();
+    let mut fence_file = None;
+    let mut lease_file = None;
+    let mut auto_promote = false;
+    let mut auto_promote_failures = 3u32;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--primary" => primary = Some(next_value(args, &mut i, "--primary")?),
-            "--token" => token = Some(next_value(args, &mut i, "--token")?),
+            "--token" => token.raw = Some(next_value(args, &mut i, "--token")?),
+            "--token-file" => token.file = Some(next_value(args, &mut i, "--token-file")?),
+            "--token-env" => token.env = Some(next_value(args, &mut i, "--token-env")?),
             "--repo" => repo = Some(next_value(args, &mut i, "--repo")?),
             "--state" => state = Some(next_value(args, &mut i, "--state")?),
             "--interval-secs" => {
@@ -213,6 +360,26 @@ fn run_standby(args: &[String]) -> Result<(), String> {
                 let v = next_value(args, &mut i, "--io-timeout-secs")?;
                 io_timeout = parse_secs(&v, "--io-timeout-secs")?;
             }
+            "--tls-ca" => tls.ca = Some(next_value(args, &mut i, "--tls-ca")?),
+            "--tls-server-name" => {
+                tls.server_name = Some(next_value(args, &mut i, "--tls-server-name")?)
+            }
+            "--tls-client-cert" => {
+                tls.client_cert = Some(next_value(args, &mut i, "--tls-client-cert")?)
+            }
+            "--tls-client-key" => {
+                tls.client_key = Some(next_value(args, &mut i, "--tls-client-key")?)
+            }
+            "--tls-insecure" => tls.insecure = true,
+            "--fence-file" => fence_file = Some(next_value(args, &mut i, "--fence-file")?),
+            "--lease-file" => lease_file = Some(next_value(args, &mut i, "--lease-file")?),
+            "--auto-promote" => auto_promote = true,
+            "--auto-promote-failures" => {
+                let v = next_value(args, &mut i, "--auto-promote-failures")?;
+                auto_promote_failures = v
+                    .parse::<u32>()
+                    .map_err(|_| "--auto-promote-failures must be >= 1".to_string())?;
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -221,9 +388,10 @@ fn run_standby(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let token = token.resolve("standby")?;
     let mut config = StandbyConfig::new(
         required(primary, "--primary", "standby")?,
-        required(token, "--token", "standby")?,
+        token,
         required(repo, "--repo", "standby")?,
         required(state, "--state", "standby")?,
     );
@@ -231,6 +399,11 @@ fn run_standby(args: &[String]) -> Result<(), String> {
     config.keys = keys.resolve()?;
     config.connect_timeout = connect_timeout;
     config.io_timeout = io_timeout;
+    config.tls = tls.resolve()?;
+    config.fence_file = fence_file.map(PathBuf::from);
+    config.lease_file = lease_file.map(PathBuf::from);
+    config.auto_promote = auto_promote;
+    config.auto_promote_after_failures = auto_promote_failures;
     let standby = Standby::new(config);
     if once {
         let report = standby
@@ -296,12 +469,13 @@ fn run_promote(args: &[String]) -> Result<(), String> {
     };
     let report = promote(&config).map_err(|e| format!("promote failed: {e}"))?;
     println!(
-        "Promoted backup {} to prefix \"{}\" at LSN {} ({} files, {} bytes); validated tables: {}",
+        "Promoted backup {} to prefix \"{}\" at LSN {} ({} files, {} bytes) at epoch {}; validated tables: {}",
         report.restore.backup_id,
         report.restore.target_prefix,
         report.restore.restored_lsn,
         report.restore.files_written,
         report.restore.bytes_written,
+        report.epoch,
         if report.tables.is_empty() {
             "<none>".to_string()
         } else {

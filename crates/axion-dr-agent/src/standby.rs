@@ -5,6 +5,8 @@ use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axion_backup::{
@@ -13,17 +15,20 @@ use axion_backup::{
 };
 use axion_hal::{crc32c, Crc32c, OsEnv};
 
+use crate::tls::{build_client_config, connect_tls, host_from_addr, plain_client, ClientTransport};
 use crate::{
-    decode_error, manifest_file_name, map_server_error, persist_state, put_bytes, put_u16, put_u64,
-    read_frame, valid_blob_name, write_atomic, AgentError, BackupKeys, Cursor, StandbyState,
-    MAX_MANIFEST_BYTES, MAX_MANIFEST_COUNT, MAX_TOKEN_LEN, MSG_BLOB_START, MSG_CHUNK, MSG_END,
-    MSG_ERROR, MSG_GET_BLOB, MSG_GET_MANIFEST, MSG_HEALTH, MSG_HEALTH_OK, MSG_HELLO, MSG_HELLO_OK,
-    MSG_LIST_MANIFESTS, MSG_LIST_MANIFESTS_OK, MSG_MANIFEST_START, PROTOCOL_VERSION,
+    decode_error, default_fence_path, load_state, manifest_file_name, map_server_error,
+    mark_repository_promoted, persist_state, put_bytes, put_u16, put_u64, read_fence, read_frame,
+    valid_blob_name, write_atomic, write_fence, AgentError, BackupKeys, Cursor, FenceRecord,
+    LeaseLock, StandbyState, StandbyTlsConfig, DEFAULT_EPOCH, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_COUNT, MAX_TOKEN_LEN, MSG_BLOB_START, MSG_CHUNK, MSG_END, MSG_ERROR, MSG_GET_BLOB,
+    MSG_GET_MANIFEST, MSG_HEALTH, MSG_HEALTH_OK, MSG_HELLO, MSG_HELLO_OK, MSG_LIST_MANIFESTS,
+    MSG_LIST_MANIFESTS_OK, MSG_MANIFEST_START, PROTOCOL_VERSION,
 };
 
 const MAX_CHUNK_RECEIVE: usize = 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StandbyConfig {
     pub primary: String,
     pub token: String,
@@ -35,6 +40,36 @@ pub struct StandbyConfig {
     pub io_timeout: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    pub tls: Option<StandbyTlsConfig>,
+    pub auto_promote: bool,
+    pub auto_promote_after_failures: u32,
+    pub lease_file: Option<PathBuf>,
+    pub fence_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for StandbyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandbyConfig")
+            .field("primary", &self.primary)
+            .field("token", &"<redacted>")
+            .field("repo_dir", &self.repo_dir)
+            .field("state_path", &self.state_path)
+            .field("keys", &self.keys)
+            .field("interval", &self.interval)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .field("backoff_base", &self.backoff_base)
+            .field("backoff_max", &self.backoff_max)
+            .field("tls", &self.tls)
+            .field("auto_promote", &self.auto_promote)
+            .field(
+                "auto_promote_after_failures",
+                &self.auto_promote_after_failures,
+            )
+            .field("lease_file", &self.lease_file)
+            .field("fence_file", &self.fence_file)
+            .finish()
+    }
 }
 
 impl StandbyConfig {
@@ -55,6 +90,11 @@ impl StandbyConfig {
             io_timeout: Duration::from_secs(30),
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
+            tls: None,
+            auto_promote: false,
+            auto_promote_after_failures: 3,
+            lease_file: None,
+            fence_file: None,
         }
     }
 }
@@ -77,19 +117,43 @@ pub struct HealthInfo {
     pub read_only: bool,
     pub agent_version: String,
     pub uptime_secs: u64,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum StandbyRun {
+    Synced(SyncReport),
+    AutoPromoted { epoch: u64 },
 }
 
 struct Connection {
-    stream: TcpStream,
+    stream: ClientTransport,
+    server_epoch: u64,
 }
 
 impl Connection {
-    fn connect(config: &StandbyConfig) -> Result<Self, AgentError> {
+    fn connect(config: &StandbyConfig, client_epoch: u64) -> Result<Self, AgentError> {
         if config.primary.is_empty() {
             return Err(AgentError::InvalidArgument(
                 "--primary must not be empty".to_string(),
             ));
         }
+        let tls_ready = match &config.tls {
+            Some(tls) => {
+                let tls_config = build_client_config(tls)?;
+                let server_name = tls
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| host_from_addr(&config.primary).to_string());
+                if server_name.is_empty() {
+                    return Err(AgentError::InvalidArgument(
+                        "TLS server name is empty; configure --tls-server-name".to_string(),
+                    ));
+                }
+                Some((tls_config, server_name))
+            }
+            None => None,
+        };
         let addrs: Vec<SocketAddr> = config
             .primary
             .to_socket_addrs()
@@ -111,7 +175,7 @@ impl Connection {
                 Err(err) => last_err = Some(err),
             }
         }
-        let mut stream = stream_opt.ok_or_else(|| {
+        let stream = stream_opt.ok_or_else(|| {
             AgentError::Io(last_err.unwrap_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::Other, "connect failed")
             }))
@@ -119,10 +183,18 @@ impl Connection {
         stream.set_read_timeout(Some(config.io_timeout))?;
         stream.set_write_timeout(Some(config.io_timeout))?;
 
+        let mut stream = match &tls_ready {
+            Some((tls_config, server_name)) => {
+                connect_tls(stream, Arc::clone(tls_config), server_name)?
+            }
+            None => plain_client(stream),
+        };
+
         let mut hello = Vec::new();
         hello.extend_from_slice(b"AXDR");
         put_u16(&mut hello, PROTOCOL_VERSION);
         put_bytes(&mut hello, config.token.as_bytes())?;
+        put_u64(&mut hello, client_epoch);
         crate::write_frame(&mut stream, MSG_HELLO, &hello)?;
         let (msg_type, payload) = read_frame(&mut stream)?;
         if msg_type == MSG_ERROR {
@@ -138,13 +210,17 @@ impl Connection {
         let version = c.u16()?;
         let _max_chunk = c.u32()?;
         let _max_manifest = c.u64()?;
+        let server_epoch = c.u64()?;
         c.finish()?;
         if version != PROTOCOL_VERSION {
             return Err(AgentError::Protocol(format!(
                 "server speaks unsupported protocol version {version}"
             )));
         }
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            server_epoch,
+        })
     }
 
     fn request(&mut self, msg_type: u8, payload: &[u8]) -> Result<(), AgentError> {
@@ -166,12 +242,14 @@ impl Connection {
         let read_only = c.u8()? != 0;
         let agent_version = c.string(128)?;
         let uptime_secs = c.u64()?;
+        let epoch = c.u64()?;
         c.finish()?;
         Ok(HealthInfo {
             protocol_version,
             read_only,
             agent_version,
             uptime_secs,
+            epoch,
         })
     }
 
@@ -387,29 +465,26 @@ pub fn health_check(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<HealthInfo, AgentError> {
-    let config = StandbyConfig {
-        primary: primary.to_string(),
-        token: token.to_string(),
-        repo_dir: PathBuf::new(),
-        state_path: PathBuf::new(),
-        keys: BackupKeys::default(),
-        interval: Duration::from_secs(1),
-        connect_timeout,
-        io_timeout,
-        backoff_base: Duration::from_secs(1),
-        backoff_max: Duration::from_secs(1),
-    };
-    let mut conn = Connection::connect(&config)?;
+    let mut config = StandbyConfig::new(primary, token, PathBuf::new(), PathBuf::new());
+    config.connect_timeout = connect_timeout;
+    config.io_timeout = io_timeout;
+    let mut conn = Connection::connect(&config, 0)?;
     conn.health()
 }
 
 pub struct Standby {
     config: StandbyConfig,
+    lease: Mutex<Option<LeaseLock>>,
+    consecutive_failures: AtomicU32,
 }
 
 impl Standby {
     pub fn new(config: StandbyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            lease: Mutex::new(None),
+            consecutive_failures: AtomicU32::new(0),
+        }
     }
 
     pub fn config(&self) -> &StandbyConfig {
@@ -428,9 +503,62 @@ impl Standby {
         fs::create_dir_all(self.config.repo_dir.join("manifests"))?;
         fs::create_dir_all(self.config.repo_dir.join("blobs"))?;
 
-        let mut state = crate::load_state(&self.config.state_path)?;
+        let fence_path = self
+            .config
+            .fence_file
+            .clone()
+            .unwrap_or_else(|| default_fence_path(&self.config.repo_dir));
+        let mut state = load_state(&self.config.state_path)?;
+        let fence = read_fence(&fence_path)?;
+        let mut local_epoch = state.epoch.max(fence.map(|rec| rec.epoch).unwrap_or(0));
+        let mut local_promoted = state.promoted || fence.map(|rec| rec.promoted).unwrap_or(false);
         let mut report = SyncReport::default();
-        let mut conn = Connection::connect(&self.config)?;
+        let mut conn = match Connection::connect(&self.config, local_epoch) {
+            Ok(conn) => conn,
+            Err(AgentError::Fenced(msg)) => {
+                if let Some(remote_epoch) = parse_fenced_epoch(&msg) {
+                    if remote_epoch > local_epoch {
+                        local_epoch = remote_epoch;
+                        state.epoch = local_epoch;
+                        persist_state(&self.config.state_path, &state)?;
+                        write_fence(
+                            &fence_path,
+                            &FenceRecord {
+                                epoch: local_epoch,
+                                promoted: local_promoted,
+                            },
+                        )?;
+                    }
+                }
+                return Err(AgentError::Fenced(msg));
+            }
+            Err(err) => return Err(err),
+        };
+        let server_epoch = conn.server_epoch;
+        if server_epoch > local_epoch {
+            local_epoch = server_epoch;
+            local_promoted = false;
+        } else if server_epoch < local_epoch {
+            return Err(AgentError::Conflict(format!(
+                "primary epoch {server_epoch} is older than local standby epoch {local_epoch}; refusing replication"
+            )));
+        } else if local_promoted {
+            return Err(AgentError::Conflict(format!(
+                "standby repository was promoted at epoch {local_epoch}; refusing replication from primary"
+            )));
+        }
+        if state.epoch != local_epoch || state.promoted != local_promoted || fence.is_none() {
+            state.epoch = local_epoch;
+            state.promoted = local_promoted;
+            persist_state(&self.config.state_path, &state)?;
+            write_fence(
+                &fence_path,
+                &FenceRecord {
+                    epoch: local_epoch,
+                    promoted: local_promoted,
+                },
+            )?;
+        }
         let remote = conn.list_manifests()?;
         report.manifests_seen = remote.len();
         let mut env = OsEnv::new(self.config.repo_dir.clone())?;
@@ -542,6 +670,62 @@ impl Standby {
         Ok(report)
     }
 
+    /// Runs one sync attempt; on consecutive failures with `--auto-promote`, takes the
+    /// lease (if not held by another process) and promotes the local repository epoch.
+    pub fn run_once_auto(&self) -> Result<StandbyRun, AgentError> {
+        match self.sync_once() {
+            Ok(report) => {
+                self.consecutive_failures.store(0, Ordering::SeqCst);
+                Ok(StandbyRun::Synced(report))
+            }
+            Err(err) => {
+                if !self.config.auto_promote {
+                    return Err(err);
+                }
+                // Only repeated unreachable/IO failures trigger promotion; auth/config/
+                // protocol/conflict/fenced errors never promote a standby.
+                if !matches!(err, AgentError::Io(_)) {
+                    self.consecutive_failures.store(0, Ordering::SeqCst);
+                    return Err(err);
+                }
+                let failures = self
+                    .consecutive_failures
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                if failures < self.config.auto_promote_after_failures {
+                    return Err(err);
+                }
+                let fence_path = self
+                    .config
+                    .fence_file
+                    .clone()
+                    .unwrap_or_else(|| default_fence_path(&self.config.repo_dir));
+                let mut state = load_state(&self.config.state_path)?;
+                let existing_fence = read_fence(&fence_path)?;
+                if state.promoted || existing_fence.map(|rec| rec.promoted).unwrap_or(false) {
+                    return Err(AgentError::Conflict(
+                        "standby repository is already promoted; refusing to auto-promote again"
+                            .to_string(),
+                    ));
+                }
+                let lease_path = self.config.lease_file.as_ref().ok_or_else(|| {
+                    AgentError::InvalidArgument("--auto-promote requires --lease-file".to_string())
+                })?;
+                let lease = LeaseLock::acquire(lease_path)?;
+                let min_epoch = state
+                    .epoch
+                    .max(existing_fence.map(|rec| rec.epoch).unwrap_or(DEFAULT_EPOCH));
+                let rec = mark_repository_promoted(&fence_path, min_epoch)?;
+                state.epoch = rec.epoch;
+                state.promoted = true;
+                persist_state(&self.config.state_path, &state)?;
+                *self.lease.lock().unwrap() = Some(lease);
+                self.consecutive_failures.store(0, Ordering::SeqCst);
+                Ok(StandbyRun::AutoPromoted { epoch: rec.epoch })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_manifest_blobs(
         &self,
@@ -645,14 +829,29 @@ impl Standby {
                 "interval/timeouts/backoff must be > 0".to_string(),
             ));
         }
+        if self.config.auto_promote {
+            if self.config.auto_promote_after_failures == 0 {
+                return Err(AgentError::InvalidArgument(
+                    "--auto-promote-failures must be >= 1".to_string(),
+                ));
+            }
+            match &self.config.lease_file {
+                Some(path) if !path.as_os_str().is_empty() => {}
+                _ => {
+                    return Err(AgentError::InvalidArgument(
+                        "--auto-promote requires --lease-file".to_string(),
+                    ))
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn run_forever(&self) -> ! {
         let mut backoff = self.config.backoff_base;
         loop {
-            match self.sync_once() {
-                Ok(report) => {
+            match self.run_once_auto() {
+                Ok(StandbyRun::Synced(report)) => {
                     println!(
                         "sync ok: manifests_seen={} transferred={} blobs_fetched={} skipped_valid={} bytes_fetched={} last_backup_id={} verified={:?}",
                         report.manifests_seen,
@@ -666,6 +865,14 @@ impl Standby {
                     backoff = self.config.backoff_base;
                     std::thread::sleep(self.config.interval);
                 }
+                Ok(StandbyRun::AutoPromoted { epoch }) => {
+                    println!(
+                        "auto-promoted standby repository at epoch {epoch}; holding lease and refusing old primary replication"
+                    );
+                    loop {
+                        std::thread::sleep(self.config.interval);
+                    }
+                }
                 Err(err) => {
                     eprintln!(
                         "sync failed ({err}); retrying in {} ms",
@@ -677,6 +884,11 @@ impl Standby {
             }
         }
     }
+}
+
+fn parse_fenced_epoch(msg: &str) -> Option<u64> {
+    msg.rsplit_once("epoch ")
+        .and_then(|(_, tail)| tail.trim().parse::<u64>().ok())
 }
 
 /// Verifies that all manifests decode (with the configured keys), that the parent

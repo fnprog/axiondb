@@ -9,7 +9,10 @@ use axion_hal::{Environment, OsEnv};
 use axion_schema::TableEngine;
 
 use crate::standby::verify_local_repo;
-use crate::{AgentError, BackupKeys, DataDirLock, LOCK_FILE_NAME};
+use crate::{
+    default_fence_path, mark_repository_promoted, AgentError, BackupKeys, DataDirLock,
+    LOCK_FILE_NAME,
+};
 
 #[derive(Debug, Clone)]
 pub struct PromoteConfig {
@@ -25,6 +28,7 @@ pub struct PromoteConfig {
 pub struct PromoteReport {
     pub restore: RestoreReport,
     pub tables: Vec<String>,
+    pub epoch: u64,
 }
 
 pub fn promote(config: &PromoteConfig) -> Result<PromoteReport, AgentError> {
@@ -90,7 +94,12 @@ pub fn promote(config: &PromoteConfig) -> Result<PromoteReport, AgentError> {
             restore_and_validate(&config.repo_dir, &mut data_env, &config.prefix, &options)?
         }
     };
-    Ok(PromoteReport { restore, tables })
+    let fence = mark_repository_promoted(&default_fence_path(&config.repo_dir), 0)?;
+    Ok(PromoteReport {
+        restore,
+        tables,
+        epoch: fence.epoch,
+    })
 }
 
 fn restore_and_validate<E: Environment>(
