@@ -105,6 +105,8 @@ onlineBackup:
   async: false
   # Retained background backup job records (must be > 0).
   maxJobs: 100
+  # Durable job history JSON path on the PVC (empty disables persistence).
+  jobsFile: "/var/lib/axion/state/online_backup_jobs.json"
   # File-mode key ring from existingSecret (rendered as online_backup_key_file).
   keySecretKey: ""
   # Env-mode key ring: env var name plus existingSecret key

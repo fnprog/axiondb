@@ -515,14 +515,17 @@ fn online_backup_endpoint_works_while_serve_holds_data_lock() {
     let data_dir = dir.path().join("data");
     let repo_dir = dir.path().join("repo");
     let restore_dir = dir.path().join("restore");
+    let jobs_file = dir.path().join("state/online_backup_jobs.json");
     let config_text = format!(
         concat!(
             r#"{{"addr":"127.0.0.1:0","admin_addr":"127.0.0.1:0","admin_token":"tok","#,
             r#""data_dir":{},"maintenance_interval_ms":0,"online_backup_repo":{},"#,
-            r#""online_backup_prefix":"axion","online_backup_incremental":true}}"#
+            r#""online_backup_prefix":"axion","online_backup_incremental":true,"#,
+            r#""online_backup_jobs_file":{}}}"#
         ),
         serde_string(data_dir.to_str().unwrap()),
-        serde_string(repo_dir.to_str().unwrap())
+        serde_string(repo_dir.to_str().unwrap()),
+        serde_string(jobs_file.to_str().unwrap())
     );
     let config = write_config(&dir, &config_text);
     let mut child = axion()
@@ -562,6 +565,10 @@ fn online_backup_endpoint_works_while_serve_holds_data_lock() {
     assert!(
         data_dir.join(".axion.lock").exists(),
         "serve did not hold .axion.lock"
+    );
+    assert!(
+        jobs_file.exists(),
+        "serve did not initialize configured job history file"
     );
 
     let mut client = PgClient::connect(

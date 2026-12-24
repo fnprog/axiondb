@@ -132,7 +132,7 @@ JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
 `oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), `data_key_env`, `require_auth`,
 the four durable operational state files under `/var/lib/axion/state/`, connection
 cap/timeouts, `shutdown_grace_ms`, and the `online_backup_*`
-repository/prefix/incremental/async/max-jobs/key fields. Values marked null/empty
+repository/prefix/incremental/async/max-jobs/jobs-file/key fields. Values marked null/empty
 are omitted; `config.extra` merges additional keys only for binaries that actually
 support them (the strict parser still rejects unknown keys). `allow_insecure` is
 never rendered. Chart validation fails early for missing `existingSecret`/TLS,
@@ -319,7 +319,7 @@ Example config shape:
 - `shutdown_grace_ms`: maximum drain time for active handlers on graceful shutdown
   (default `5000`; `0` detaches immediately).
 - `online_backup_repo` / `online_backup_prefix` / `online_backup_incremental` /
-  `online_backup_async` / `online_backup_max_jobs` /
+  `online_backup_async` / `online_backup_max_jobs` / `online_backup_jobs_file` /
   `online_backup_key_file` / `online_backup_key_env`: optional online backup configuration.
   `online_backup_repo` enables the admin `POST /backups`, `GET /backups`, and
   `/backups/jobs` endpoints and points the server at the same repository layout used by the
@@ -327,9 +327,16 @@ Example config shape:
   defaults to `false` (the first incremental request still creates a full backup).
   `online_backup_async` defaults to `false` (request body `{"async":true|false}` overrides per
   request); `online_backup_max_jobs` caps retained terminal job records (default `100`, must be
-  `> 0`). Job records are in-memory and reset on restart; async jobs still pause SQL while the
-  worker holds the engine mutex during the copy, and cancellation is cooperative between
-  files/blobs.
+  `> 0`). `online_backup_jobs_file` optionally persists job records atomically (JSON, mode
+  `0600` Unix, loaded at bind, missing file initialized empty, corrupt state fails startup
+  closed and is left untouched for recovery); queued/running records restore as terminal
+  `failed` with an interruption note and monotonic `job_id`s continue. Without that file job
+  history is in-memory and resets on restart. The engine mutex is held only for snapshot
+  staging (flush/sync, metadata/catalog capture, SST hardlink/copy, mutable manifest/WAL copy);
+  repository blob copy/encryption/manifest commit runs outside the lock while SQL executes.
+  Legacy fallback (no `source_data_dir` or staging unavailable) holds the engine lock for the
+  whole copy, so SQL pauses for the entire backup. Cancellation is cooperative between
+  files/blobs and staging boundaries.
   `online_backup_key_file` or `online_backup_key_env` (mutually exclusive) supplies the
   encrypted backup key ring; the server reuses `data_key_file` / `data_key_env` for an
   encrypted data-directory source environment. Validate the repository path and key ring at
@@ -479,14 +486,20 @@ XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
 
 **Online backups (no downtime):** `axion serve` can create backups while running when
 `online_backup_repo` is configured. The admin endpoint or background backup worker acquires
-the same `TableEngine` mutex as PGWire SQL execution, flushes/syncs the WAL, and uses
-`backup_table_engine` (including the engine's `EncryptedEnv` when the data directory is
-encrypted). SQL queries and writes wait for the copy to finish; if any session transaction is
-active the synchronous request is rejected with `409` (an asynchronous job fails with a safe
-error) instead of taking an inconsistent snapshot. `POST /backups` defaults to synchronous
-(`201` after the copy); `{"async":true}` returns `202` immediately with a `job_id` plus the
-repository `location` and does not block the HTTP handler, while the job runs on a worker
-thread and SQL still pauses during the engine-locked copy. `GET /backups/jobs` /
+the same `TableEngine` mutex as PGWire SQL execution, flushes/syncs the WAL, captures
+metadata/catalog, and stages a consistent snapshot: immutable active SSTs are hardlinked (or
+copied on cross-device/permission fallback) and mutable manifest/WAL files are copied into a
+per-job hidden staging directory beside the data directory (or system temp); encrypted data
+directories keep raw `EncryptedEnv` bytes unchanged and are read back with the same key.
+The engine lock is then released and repository blob copy/encryption/manifest commit runs in
+the background while SQL queries and writes execute; post-stage writes are not part of the
+restored snapshot. If staging is unavailable (for example no `source_data_dir` configured or
+staging setup fails), the legacy path holds the engine lock for the entire copy/commit, so
+SQL pauses for the whole backup. If any session transaction is active at prepare time the
+synchronous request is rejected with `409` (an asynchronous job fails with a safe error)
+instead of taking an inconsistent snapshot. `POST /backups` defaults to synchronous
+(`201` after commit); `{"async":true}` returns `202` immediately with a `job_id` plus the
+repository `location` and does not block the HTTP handler. `GET /backups/jobs` /
 `GET /backups/jobs/{id}` expose monotonic job ids, states
 (`queued|running|succeeded|failed|cancelled`), progress (`phase/files/bytes/blobs_written/
 blobs_reused`), timestamps, result, and safe error; `POST /backups/jobs/{id}/cancel`
@@ -503,6 +516,7 @@ production; examples:
 # "online_backup_incremental": true,
 # "online_backup_async": false,
 # "online_backup_max_jobs": 100,
+# "online_backup_jobs_file": "/var/lib/axion/state/online_backup_jobs.json",
 # "online_backup_key_file": "/etc/axion/backup.key"
 curl -fsS -X POST http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
@@ -526,9 +540,13 @@ curl -fsS http://127.0.0.1:9090/backups \
 
 Backup job metrics: `pgwire_online_backup_jobs_created_total`,
 `pgwire_online_backup_jobs_completed_total{state="succeeded|failed|cancelled"}`,
-`pgwire_online_backup_jobs_cancel_requests_total`, plus existing
+`pgwire_online_backup_jobs_cancel_requests_total`,
+`pgwire_online_backup_jobs_restored_total`, `pgwire_online_backup_jobs_interrupted_total`,
+`pgwire_online_backup_jobs_persisted`, plus existing
 `pgwire_online_backups_total` / `pgwire_online_backup_failures_total`; job state
-transitions are appended to the audit log with secret-free messages.
+transitions are appended to the audit log with secret-free messages. `GET /config`
+summarizes `online_backup_configured`, `online_backup_jobs_file_configured`, and
+`online_backup_jobs` count.
 
 Online backups write the same repository (`manifests/` + `blobs/`) as the offline CLI, so
 `axion backup verify|list|prune`/`restore` operate on them offline (after stopping the server
@@ -1013,10 +1031,12 @@ test client retry/reconnect behavior.
   the previous config. The offline backup CLI requires the server stopped (the scheduled
   systemd script briefly stops/restarts `axion.service`, causing downtime); online
   backups are available via `POST /backups` when configured and reject active transactions;
-  both synchronous and async background jobs lock the engine mutex during the copy (SQL pauses
-  for the copy), async jobs expose progress/cancellation and bounded in-memory job history
-  (`online_backup_max_jobs`, reset on restart), and there is no durable job queue or scheduled
-  online-backup trigger beyond external curl/systemd timers.
+  both synchronous and async jobs hold the engine mutex only for snapshot staging and then
+  copy/commit outside the lock (legacy fallback holds it for the whole copy, pausing SQL);
+  async jobs expose progress/cancellation and bounded job history (`online_backup_max_jobs`,
+  in-memory unless `online_backup_jobs_file` persists it atomically across restarts with
+  interruption notes for in-progress jobs), and there is no durable job queue/resumable
+  cancel or scheduled online-backup trigger beyond external curl/systemd timers.
 - **Admin HTTP limits**: TLS is optional (`admin_tls_cert`/`admin_tls_key`) and plaintext
   remains the default when unset; one request per connection, 5 s timeouts, 8 KiB header/
   body limits, a 64-connection concurrency cap, and no authz beyond the optional bearer
@@ -1050,8 +1070,11 @@ test client retry/reconnect behavior.
   lock is advisory `flock` (no-op on non-Unix, cannot stop non-cooperating processes); PITR
   can only roll back within surviving WAL segments covered by retained backups; manifest
   schemas are backup-time; no block-level delta/remote object-store transfer; online backups
-  lock the engine mutex during the copy (SQL pauses), reject active transactions, keep job
-  history in memory only, and cancel cooperatively between files/blobs. Pruning keeps the
+  hold the engine mutex only for snapshot staging (legacy fallback holds it for the whole copy,
+  pausing SQL), reject active transactions, keep job history in memory unless
+  `online_backup_jobs_file` is configured (atomic JSON, corrupt fails closed, interrupted jobs
+  restore failed with a note), and cancel cooperatively between files/blobs; a hard crash can
+  leave a hidden per-job staging directory to clean manually. Pruning keeps the
   last N manifests only.
 - **Storage/engine limits**: no automatic background LSM compaction guarantees/limits
   documented for production scale; no proven NFS/network filesystem support; no hard

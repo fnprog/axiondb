@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
@@ -10,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axion_backup::{
     backup_table_engine_with_progress, backup_table_engine_owned_with_progress,
-    list_backups_with_options, BackupError, BackupKind, BackupManifest, BackupOptions,
-    BackupProgress, BackupResult,
+    commit_prepared_backup, list_backups_with_options, prepare_table_engine_backup, BackupError,
+    BackupKind, BackupManifest, BackupOptions, BackupProgress, BackupResult,
 };
 use axion_crypto::{CryptoKey, EncryptedEnv, KeyProvider};
 use axion_hal::{Environment, OsEnv};
@@ -21,6 +23,8 @@ use axion_schema::TableEngine;
 use crate::admin::json_escape;
 use crate::audit::AuditLog;
 use crate::auth::PgRole;
+use crate::json::{parse_json, JsonValue};
+use crate::persist;
 
 pub const DEFAULT_MAX_JOB_HISTORY: usize = 100;
 
@@ -43,6 +47,8 @@ pub struct OnlineBackupConfig {
     pub source_data_dir: Option<PathBuf>,
     /// Optional at-rest data key for the fallback encrypted source environment.
     pub source_data_key: Option<CryptoKey>,
+    /// Optional durable job history JSON file (loaded at bind, persisted atomically).
+    pub jobs_file: Option<PathBuf>,
     /// Optional observer invoked with each backup progress update (tests/telemetry).
     pub progress_hook: Option<Arc<dyn Fn(&BackupProgress) + Send + Sync>>,
 }
@@ -59,6 +65,7 @@ impl fmt::Debug for OnlineBackupConfig {
             .field("key_provider", &self.key_provider.is_some())
             .field("source_data_dir", &self.source_data_dir)
             .field("source_data_key_configured", &self.source_data_key.is_some())
+            .field("jobs_file", &self.jobs_file)
             .field("progress_hook", &self.progress_hook.is_some())
             .finish()
     }
@@ -76,6 +83,7 @@ impl OnlineBackupConfig {
             key_provider: None,
             source_data_dir: None,
             source_data_key: None,
+            jobs_file: None,
             progress_hook: None,
         }
     }
@@ -119,6 +127,11 @@ impl OnlineBackupConfig {
 
     pub fn with_source_data_key(mut self, key: CryptoKey) -> Self {
         self.source_data_key = Some(key);
+        self
+    }
+
+    pub fn with_jobs_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.jobs_file = Some(path.into());
         self
     }
 
@@ -358,11 +371,250 @@ impl JobRecord {
     }
 }
 
+const MAX_JOBS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const JOB_INTERRUPTED_ERROR: &str = "backup job interrupted by server restart";
+
+fn jobs_state_json(
+    jobs: &BTreeMap<u64, JobRecord>,
+    location: &str,
+    next_job_id: u64,
+) -> String {
+    let mut out = format!(
+        "{{\"version\":1,\"next_job_id\":{},\"jobs\":[",
+        next_job_id.max(1)
+    );
+    for (idx, record) in jobs.values().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&record.to_public(location).to_json());
+    }
+    out.push_str("]}");
+    out
+}
+
+fn persist_jobs_file(
+    path: &Path,
+    jobs: &BTreeMap<u64, JobRecord>,
+    location: &str,
+    next_job_id: u64,
+) -> io::Result<()> {
+    let json = jobs_state_json(jobs, location, next_job_id);
+    persist::write_atomic(path, json.as_bytes())
+}
+
+fn corrupt_jobs(msg: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("corrupt online backup job store: {}", msg.into()),
+    )
+}
+
+fn json_field<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<&'a JsonValue, io::Error> {
+    obj.get(key)
+        .ok_or_else(|| corrupt_jobs(format!("missing field {key}")))
+}
+
+fn json_u64_field(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, io::Error> {
+    json_field(obj, key)?
+        .as_u64()
+        .map_err(|err| corrupt_jobs(format!("{key}: {err}")))
+}
+
+fn json_bool_field(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<bool, io::Error> {
+    json_field(obj, key)?
+        .as_bool()
+        .map_err(|err| corrupt_jobs(format!("{key}: {err}")))
+}
+
+fn json_string_field(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<String, io::Error> {
+    json_field(obj, key)?
+        .as_str()
+        .map(String::from)
+        .map_err(|err| corrupt_jobs(format!("{key}: {err}")))
+}
+
+fn json_opt_u64_field(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<u64>, io::Error> {
+    match json_field(obj, key)? {
+        JsonValue::Null => Ok(None),
+        value => value
+            .as_u64()
+            .map(Some)
+            .map_err(|err| corrupt_jobs(format!("{key}: {err}"))),
+    }
+}
+
+fn parse_job_state(value: &str) -> Result<OnlineBackupJobState, io::Error> {
+    match value {
+        "queued" => Ok(OnlineBackupJobState::Queued),
+        "running" => Ok(OnlineBackupJobState::Running),
+        "succeeded" => Ok(OnlineBackupJobState::Succeeded),
+        "failed" => Ok(OnlineBackupJobState::Failed),
+        "cancelled" => Ok(OnlineBackupJobState::Cancelled),
+        other => Err(corrupt_jobs(format!("unknown job state {other}"))),
+    }
+}
+
+fn parse_backup_kind(value: &str) -> Result<BackupKind, io::Error> {
+    match value {
+        "full" => Ok(BackupKind::Full),
+        "incremental" => Ok(BackupKind::Incremental),
+        other => Err(corrupt_jobs(format!("unknown backup kind {other}"))),
+    }
+}
+
+fn parse_summary(value: &JsonValue) -> Result<Option<OnlineBackupSummary>, io::Error> {
+    if matches!(value, JsonValue::Null) {
+        return Ok(None);
+    }
+    let obj = value
+        .as_object()
+        .map_err(|err| corrupt_jobs(format!("result: {err}")))?;
+    Ok(Some(OnlineBackupSummary {
+        backup_id: json_u64_field(obj, "backup_id")?,
+        kind: parse_backup_kind(&json_string_field(obj, "kind")?)?,
+        checkpoint_lsn: json_u64_field(obj, "checkpoint_lsn")?,
+        backup_lsn: json_u64_field(obj, "backup_lsn")?,
+        files: usize::try_from(json_u64_field(obj, "files")?)
+            .map_err(|_| corrupt_jobs("files too large"))?,
+        blobs_written: usize::try_from(json_u64_field(obj, "blobs_written")?)
+            .map_err(|_| corrupt_jobs("blobs_written too large"))?,
+        blobs_reused: usize::try_from(json_u64_field(obj, "blobs_reused")?)
+            .map_err(|_| corrupt_jobs("blobs_reused too large"))?,
+    }))
+}
+
+fn parse_progress(value: &JsonValue) -> Result<OnlineBackupJobProgress, io::Error> {
+    let obj = value
+        .as_object()
+        .map_err(|err| corrupt_jobs(format!("progress: {err}")))?;
+    Ok(OnlineBackupJobProgress {
+        phase: json_string_field(obj, "phase")?,
+        files: usize::try_from(json_u64_field(obj, "files")?)
+            .map_err(|_| corrupt_jobs("progress.files too large"))?,
+        bytes: json_u64_field(obj, "bytes")?,
+        blobs_written: usize::try_from(json_u64_field(obj, "blobs_written")?)
+            .map_err(|_| corrupt_jobs("progress.blobs_written too large"))?,
+        blobs_reused: usize::try_from(json_u64_field(obj, "blobs_reused")?)
+            .map_err(|_| corrupt_jobs("progress.blobs_reused too large"))?,
+    })
+}
+
+fn parse_job(value: &JsonValue) -> Result<(JobRecord, bool), io::Error> {
+    let obj = value
+        .as_object()
+        .map_err(|err| corrupt_jobs(format!("job: {err}")))?;
+    let job_id = json_u64_field(obj, "job_id")?;
+    let mut state = parse_job_state(&json_string_field(obj, "state")?)?;
+    let incremental = json_bool_field(obj, "incremental")?;
+    let _location = json_string_field(obj, "location")?;
+    let progress = parse_progress(json_field(obj, "progress")?)?;
+    let created_at_ms = json_u64_field(obj, "created_at_ms")?;
+    let mut started_at_ms = json_opt_u64_field(obj, "started_at_ms")?;
+    let mut finished_at_ms = json_opt_u64_field(obj, "finished_at_ms")?;
+    let mut summary = parse_summary(json_field(obj, "result")?)?;
+    let mut error = match json_field(obj, "error")? {
+        JsonValue::Null => None,
+        value => Some(
+            value
+                .as_str()
+                .map(String::from)
+                .map_err(|err| corrupt_jobs(format!("error: {err}")))?,
+        ),
+    };
+    let interrupted = !state.is_terminal();
+    if interrupted {
+        state = OnlineBackupJobState::Failed;
+        error = Some(JOB_INTERRUPTED_ERROR.to_string());
+        summary = None;
+        if started_at_ms.is_none() {
+            started_at_ms = Some(created_at_ms);
+        }
+        if finished_at_ms.is_none() {
+            finished_at_ms = Some(now_millis());
+        }
+    }
+    Ok((
+        JobRecord {
+            job_id,
+            state,
+            incremental,
+            progress,
+            created_at_ms,
+            started_at_ms,
+            finished_at_ms,
+            summary,
+            error,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        interrupted,
+    ))
+}
+
+fn load_jobs_file(
+    path: &Path,
+    cap: usize,
+) -> io::Result<(BTreeMap<u64, JobRecord>, u64, usize)> {
+    let meta = fs::metadata(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("online backup job store {}: {err}", path.display()),
+        )
+    })?;
+    if meta.len() > MAX_JOBS_FILE_BYTES {
+        return Err(corrupt_jobs("file exceeds size limit"));
+    }
+    let bytes = fs::read(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("online backup job store {}: {err}", path.display()),
+        )
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| corrupt_jobs("invalid UTF-8"))?;
+    let root = parse_json(text).map_err(corrupt_jobs)?;
+    let root = root.as_object().map_err(corrupt_jobs)?;
+    let version = json_u64_field(root, "version")?;
+    if version != 1 {
+        return Err(corrupt_jobs(format!("unsupported version {version}")));
+    }
+    let persisted_next = json_u64_field(root, "next_job_id")?;
+    if persisted_next == 0 {
+        return Err(corrupt_jobs("next_job_id must be > 0"));
+    }
+    let jobs_value = json_field(root, "jobs")?;
+    let jobs_array = jobs_value.as_array().map_err(corrupt_jobs)?;
+    let mut jobs = BTreeMap::new();
+    let mut interrupted = 0usize;
+    for value in jobs_array {
+        let (record, was_interrupted) = parse_job(value)?;
+        if jobs.insert(record.job_id, record).is_some() {
+            return Err(corrupt_jobs("duplicate job_id"));
+        }
+        if was_interrupted {
+            interrupted += 1;
+        }
+    }
+    prune_jobs(&mut jobs, cap);
+    let max_plus_one = jobs
+        .keys()
+        .next_back()
+        .and_then(|id| id.checked_add(1))
+        .unwrap_or(1);
+    let next_job_id = persisted_next.max(max_plus_one).max(1);
+    Ok((jobs, next_job_id, interrupted))
+}
+
 pub(crate) struct EngineOnlineBackup<E: Environment + Send + 'static> {
     engine: Arc<Mutex<TableEngine<E>>>,
     config: OnlineBackupConfig,
     jobs: Arc<Mutex<BTreeMap<u64, JobRecord>>>,
-    next_job_id: AtomicU64,
+    next_job_id: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
 }
@@ -399,15 +651,60 @@ where
         config: OnlineBackupConfig,
         metrics: Arc<Metrics>,
         audit: Arc<AuditLog>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let location = config.location();
+        let mut jobs = BTreeMap::new();
+        let mut next_job_id = 1u64;
+        if let Some(path) = &config.jobs_file {
+            if path.exists() {
+                let (loaded, loaded_next, interrupted) =
+                    load_jobs_file(path, config.max_job_history)?;
+                let restored = loaded.len() as u64;
+                jobs = loaded;
+                next_job_id = loaded_next;
+                if interrupted > 0 {
+                    persist_jobs_file(path, &jobs, &location, next_job_id).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!(
+                                "online backup job store {}: {err}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                }
+                if restored > 0 {
+                    metrics.inc("pgwire_online_backup_jobs_restored_total", &[], restored);
+                }
+                if interrupted > 0 {
+                    metrics.inc(
+                        "pgwire_online_backup_jobs_interrupted_total",
+                        &[],
+                        interrupted as u64,
+                    );
+                }
+            } else {
+                persist_jobs_file(path, &jobs, &location, next_job_id).map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("online backup job store {}: {err}", path.display()),
+                    )
+                })?;
+            }
+        }
+        metrics.set(
+            "pgwire_online_backup_jobs_persisted",
+            &[],
+            jobs.len() as u64,
+        );
+        Ok(Self {
             engine,
             config,
-            jobs: Arc::new(Mutex::new(BTreeMap::new())),
-            next_job_id: AtomicU64::new(1),
+            jobs: Arc::new(Mutex::new(jobs)),
+            next_job_id: Arc::new(AtomicU64::new(next_job_id.max(1))),
             metrics,
             audit,
-        }
+        })
     }
 
     fn backup_options(&self, incremental: bool) -> BackupOptions {
@@ -504,6 +801,80 @@ fn execute_backup_locked<E: Environment>(
     }
 }
 
+fn map_backup_error(err: BackupError) -> OnlineBackupError {
+    match err {
+        BackupError::InvalidArgument(message) if message.contains("transaction is active") => {
+            OnlineBackupError::ActiveTransaction
+        }
+        BackupError::InvalidArgument(message) => OnlineBackupError::InvalidRequest(message),
+        other => OnlineBackupError::Backup(other),
+    }
+}
+
+fn map_backup_result(result: Result<BackupResult, BackupError>) -> Result<OnlineBackupSummary, OnlineBackupError> {
+    result
+        .map(summary_from_result)
+        .map_err(map_backup_error)
+}
+
+/// Runs one backup with the engine lock already acquired. When a source data directory
+/// is configured, prepare a staged snapshot under the lock and release it before the
+/// potentially long repository copy/encryption/commit phase; otherwise keep the legacy
+/// lock-held path (and safely fall back to it if staging preparation fails).
+fn execute_backup_with_guard<E: Environment + Send + 'static>(
+    mut guard: std::sync::MutexGuard<'_, TableEngine<E>>,
+    config: &OnlineBackupConfig,
+    incremental: bool,
+    progress: &mut dyn FnMut(&BackupProgress) -> bool,
+) -> Result<OnlineBackupSummary, OnlineBackupError>
+where
+    E::File: Send,
+{
+    if let Some(data_dir) = config.source_data_dir.clone() {
+        let prepared = match prepare_table_engine_backup(
+            &mut *guard,
+            &data_dir,
+            config.source_data_key,
+            progress,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let mapped = map_backup_error(err);
+                match &mapped {
+                    OnlineBackupError::ActiveTransaction
+                    | OnlineBackupError::Backup(BackupError::Cancelled) => return Err(mapped),
+                    _ => {
+                        // Stage setup unavailable: preserve the legacy lock-held path.
+                        return execute_backup_locked(
+                            &mut *guard,
+                            config,
+                            incremental,
+                            progress,
+                        );
+                    }
+                }
+            }
+        };
+        drop(guard);
+        let mut repo_env = OsEnv::new(config.repo_dir.clone()).map_err(|err| {
+            OnlineBackupError::Engine(format!(
+                "failed to open online backup repository {}: {err}",
+                config.repo_dir.display()
+            ))
+        })?;
+        let options = config.backup_options(incremental);
+        let result = commit_prepared_backup(
+            prepared,
+            &mut repo_env,
+            "",
+            &options,
+            &mut *progress,
+        );
+        return map_backup_result(result);
+    }
+    execute_backup_locked(&mut *guard, config, incremental, progress)
+}
+
 fn lock_engine_cancellable<'a, E: Environment + Send + 'static>(
     engine: &'a Mutex<TableEngine<E>>,
     cancel: &AtomicBool,
@@ -532,6 +903,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
     engine: Arc<Mutex<TableEngine<E>>>,
     config: OnlineBackupConfig,
     jobs: Arc<Mutex<BTreeMap<u64, JobRecord>>>,
+    next_job_id: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
     job_id: u64,
@@ -548,26 +920,51 @@ fn run_backup_job<E: Environment + Send + 'static>(
                 record.started_at_ms = Some(now_millis());
             }
         }
+        if let Some(path) = &config.jobs_file {
+            let _ = persist_jobs_file(
+                path,
+                &map,
+                &config.location(),
+                next_job_id.load(Ordering::SeqCst),
+            );
+        }
     }
 
     let result = if cancelled_early {
         Err(OnlineBackupError::Backup(BackupError::Cancelled))
     } else {
         match lock_engine_cancellable(&engine, &cancel) {
-            Ok(mut guard) => {
+            Ok(guard) => {
                 if cancel.load(Ordering::SeqCst) {
                     Err(OnlineBackupError::Backup(BackupError::Cancelled))
                 } else {
+                    let mut last_persisted_phase: Option<String> = None;
                     let mut on_progress = |progress: &BackupProgress| {
+                        let phase_name = progress.phase.as_str();
+                        let phase_changed =
+                            last_persisted_phase.as_deref() != Some(phase_name);
+                        if phase_changed {
+                            last_persisted_phase = Some(phase_name.to_string());
+                        }
                         if let Ok(mut map) = jobs.lock() {
                             if let Some(record) = map.get_mut(&job_id) {
                                 record.progress = OnlineBackupJobProgress {
-                                    phase: progress.phase.as_str().to_string(),
+                                    phase: phase_name.to_string(),
                                     files: progress.files,
                                     bytes: progress.bytes,
                                     blobs_written: progress.blobs_written,
                                     blobs_reused: progress.blobs_reused,
                                 };
+                            }
+                            if phase_changed {
+                                if let Some(path) = &config.jobs_file {
+                                    let _ = persist_jobs_file(
+                                        path,
+                                        &map,
+                                        &config.location(),
+                                        next_job_id.load(Ordering::SeqCst),
+                                    );
+                                }
                             }
                         }
                         if let Some(hook) = &config.progress_hook {
@@ -575,7 +972,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
                         }
                         !cancel.load(Ordering::SeqCst)
                     };
-                    execute_backup_locked(&mut guard, &config, incremental, &mut on_progress)
+                    execute_backup_with_guard(guard, &config, incremental, &mut on_progress)
                 }
             }
             Err(err) => Err(err),
@@ -610,6 +1007,15 @@ fn run_backup_job<E: Environment + Send + 'static>(
             }
         }
         prune_jobs(&mut map, cap);
+        if let Some(path) = &config.jobs_file {
+            let _ = persist_jobs_file(
+                path,
+                &map,
+                &config.location(),
+                next_job_id.load(Ordering::SeqCst),
+            );
+        }
+        metrics.set("pgwire_online_backup_jobs_persisted", &[], map.len() as u64);
     }
 
     match &result {
@@ -683,8 +1089,14 @@ where
         incremental: Option<bool>,
     ) -> Result<OnlineBackupSummary, OnlineBackupError> {
         let incremental = incremental.unwrap_or(self.config.incremental);
-        let mut engine = self.lock_engine()?;
-        execute_backup_locked(&mut engine, &self.config, incremental, &mut |_| true)
+        let guard = self.lock_engine()?;
+        let mut on_progress = |progress: &BackupProgress| {
+            if let Some(hook) = &self.config.progress_hook {
+                hook(progress);
+            }
+            true
+        };
+        execute_backup_with_guard(guard, &self.config, incremental, &mut on_progress)
     }
 
     fn list(&self) -> Result<Vec<BackupManifest>, OnlineBackupError> {
@@ -724,6 +1136,26 @@ where
             let mut map = self.jobs_lock()?;
             map.insert(job_id, record);
             prune_jobs(&mut map, self.config.max_job_history);
+            if let Some(path) = &self.config.jobs_file {
+                persist_jobs_file(
+                    path,
+                    &map,
+                    &self.config.location(),
+                    self.next_job_id.load(Ordering::SeqCst),
+                )
+                .map_err(|err| {
+                    map.remove(&job_id);
+                    OnlineBackupError::Engine(format!(
+                        "failed to persist online backup job store {}: {err}",
+                        path.display()
+                    ))
+                })?;
+            }
+            self.metrics.set(
+                "pgwire_online_backup_jobs_persisted",
+                &[],
+                map.len() as u64,
+            );
         }
         self.metrics
             .inc("pgwire_online_backup_jobs_created_total", &[], 1);
@@ -741,6 +1173,7 @@ where
         let engine = Arc::clone(&self.engine);
         let config = self.config.clone();
         let jobs = Arc::clone(&self.jobs);
+        let next_job_id = Arc::clone(&self.next_job_id);
         let metrics = Arc::clone(&self.metrics);
         let audit = Arc::clone(&self.audit);
         let spawned = thread::Builder::new()
@@ -750,6 +1183,7 @@ where
                     engine,
                     config,
                     jobs,
+                    next_job_id,
                     metrics,
                     audit,
                     job_id,
@@ -763,6 +1197,14 @@ where
                 record.state = OnlineBackupJobState::Failed;
                 record.finished_at_ms = Some(now_millis());
                 record.error = Some("failed to spawn backup worker thread".to_string());
+            }
+            if let Some(path) = &self.config.jobs_file {
+                let _ = persist_jobs_file(
+                    path,
+                    &map,
+                    &self.config.location(),
+                    self.next_job_id.load(Ordering::SeqCst),
+                );
             }
             self.metrics.inc("pgwire_online_backup_failures_total", &[], 1);
             self.metrics.inc(

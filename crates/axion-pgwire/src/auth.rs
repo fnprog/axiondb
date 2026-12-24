@@ -517,6 +517,8 @@ pub struct PgServerConfig {
     pub state_flush_interval: Option<Duration>,
     /// Optional online backup repository/encryption/source configuration.
     pub online_backup: Option<crate::OnlineBackupConfig>,
+    /// Optional durable online-backup job history file (overrides/attaches to online_backup).
+    pub online_backup_jobs_file: Option<PathBuf>,
 }
 
 impl PgServerConfig {
@@ -701,7 +703,10 @@ impl PgServerConfig {
         self
     }
 
-    pub fn with_online_backup(mut self, backup: crate::OnlineBackupConfig) -> Self {
+    pub fn with_online_backup(mut self, mut backup: crate::OnlineBackupConfig) -> Self {
+        if backup.jobs_file.is_none() {
+            backup.jobs_file = self.online_backup_jobs_file.clone();
+        }
         self.online_backup = Some(backup);
         self
     }
@@ -709,7 +714,21 @@ impl PgServerConfig {
     /// Convenience builder: enable online backups rooted at `repo_dir` with defaults
     /// (prefix `axion`, full backups, no encryption).
     pub fn with_online_backup_repo(mut self, repo_dir: impl Into<PathBuf>) -> Self {
-        self.online_backup = Some(crate::OnlineBackupConfig::new(repo_dir));
+        let mut backup = crate::OnlineBackupConfig::new(repo_dir);
+        backup.jobs_file = self.online_backup_jobs_file.clone();
+        self.online_backup = Some(backup);
+        self
+    }
+
+    /// Sets the durable background online-backup job history file. Existing/corrupt files
+    /// are validated and loaded at bind (corrupt files fail bind closed); mutations are
+    /// persisted atomically with mode `0600` on Unix.
+    pub fn with_online_backup_jobs_file(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.online_backup_jobs_file = Some(path.clone());
+        if let Some(backup) = &mut self.online_backup {
+            backup.jobs_file = Some(path);
+        }
         self
     }
 
@@ -812,6 +831,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("shutdown_grace", &self.shutdown_grace)
             .field("state_flush_interval", &self.state_flush_interval)
             .field("online_backup", &self.online_backup)
+            .field("online_backup_jobs_file", &self.online_backup_jobs_file.is_some())
             .finish()
     }
 }

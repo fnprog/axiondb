@@ -76,7 +76,7 @@ If `with_admin_token(token)` is set, all endpoints except `/health` require `Aut
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
 
-Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold engine-locked copies (SQL pauses), keep bounded in-memory job history (`online_backup_max_jobs`, default 100; lost on restart), and are configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_key_*`; see `docs/backup.md` for body/response details.
+Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold the engine lock only for snapshot staging (WAL sync, metadata/catalog capture, SST hardlink/copy, mutable manifest/WAL copy); blob copy/encryption/manifest commit runs outside the lock while SQL executes (legacy lock-held copy fallback when staging is unavailable). Job history is bounded by `online_backup_max_jobs` (default 100) and persisted atomically (mode `0600` Unix) when `online_backup_jobs_file` is configured: loaded at bind, corrupt state fails closed, in-progress records restore as terminal failed with an interruption note. Configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_jobs_file`/`_key_*`; see `docs/backup.md` for body/response details.
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
@@ -86,11 +86,11 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 `idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
 `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
 `oidc_background_refresh_secs`), and `online_backup_*` keys (including
-`online_backup_async`/`online_backup_max_jobs`) as strict JSON keys and mirroring CLI flags
+`online_backup_async`/`online_backup_max_jobs`/`online_backup_jobs_file`) as strict JSON keys and mirroring CLI flags
 (`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`,
 `--metrics-file`, `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
 `--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
-`--online-backup-async`, `--online-backup-max-jobs`, and the `--oidc-*` flags). Types/ranges are
+`--online-backup-async`, `--online-backup-max-jobs`, `--online-backup-jobs-file`, and the `--oidc-*` flags). Types/ranges are
 validated before bind; state paths are unique/non-empty/regular and their existing
 parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
 handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds

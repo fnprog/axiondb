@@ -25,5 +25,6 @@
   "online_backup_prefix": "axion",
   "online_backup_incremental": true,
   "online_backup_async": false,
-  "online_backup_max_jobs": 100
+  "online_backup_max_jobs": 100,
+  "online_backup_jobs_file": "/var/lib/axion/state/online_backup_jobs.json"
 }

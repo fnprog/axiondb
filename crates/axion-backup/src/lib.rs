@@ -11,13 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axion_crypto::{
     decrypt_file, decrypt_file_envelope, encrypt_file, encrypt_file_envelope, CryptoKey,
-    KeyProvider, ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    EncryptedEnv, KeyProvider, ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC,
+    ENVELOPE_VERSION,
 };
-use axion_hal::{crc32c, Environment, IoError, IoResult, StorageFile, VirtualTimestamp};
+use axion_hal::{crc32c, Environment, IoError, IoResult, OsEnv, StorageFile, VirtualTimestamp};
 use axion_schema::{SchemaError, TableEngine, TableSchema};
 use axion_storage::{RowStore, StorageEngine};
 use axion_wal::Wal;
@@ -238,6 +242,7 @@ pub struct BackupResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupPhase {
     Preparing,
+    Staging,
     Copying,
     Committing,
     Complete,
@@ -247,6 +252,7 @@ impl BackupPhase {
     pub fn as_str(self) -> &'static str {
         match self {
             BackupPhase::Preparing => "preparing",
+            BackupPhase::Staging => "staging",
             BackupPhase::Copying => "copying",
             BackupPhase::Committing => "committing",
             BackupPhase::Complete => "complete",
@@ -1049,21 +1055,24 @@ fn list_backups_keyed<R: Environment>(
     Ok(out)
 }
 
+#[derive(Clone)]
 struct SourceFileSpec {
     suffix: String,
     kind: BackupFileKind,
     path: String,
 }
 
-struct BackupMetadata {
-    checkpoint_lsn: u64,
-    backup_lsn: u64,
-    wal_generation: u64,
-    created_at_tick: u64,
-    catalog_format_version: u32,
-    schema_version: u64,
-    catalog_fingerprint: u64,
-    schemas: Vec<BackupSchema>,
+/// Snapshot metadata captured under the engine lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupMetadata {
+    pub checkpoint_lsn: u64,
+    pub backup_lsn: u64,
+    pub wal_generation: u64,
+    pub created_at_tick: u64,
+    pub catalog_format_version: u32,
+    pub schema_version: u64,
+    pub catalog_fingerprint: u64,
+    pub schemas: Vec<BackupSchema>,
 }
 
 fn report_progress(
@@ -1096,6 +1105,7 @@ fn create_backup<S: Environment, R: Environment>(
     mut source_files: Vec<SourceFileSpec>,
     options: &BackupOptions,
     progress: &mut dyn FnMut(&BackupProgress) -> bool,
+    emit_preparing: bool,
 ) -> Result<BackupResult, BackupError> {
     let key_ref = match &options.key_provider {
         Some(provider) => KeyRef::Provider(provider.as_ref()),
@@ -1131,7 +1141,9 @@ fn create_backup<S: Environment, R: Environment>(
     let mut blobs_reused = 0usize;
     let mut processed_files = 0usize;
     let mut processed_bytes = 0u64;
-    report_progress(progress, BackupPhase::Preparing, 0, 0, 0, 0)?;
+    if emit_preparing {
+        report_progress(progress, BackupPhase::Preparing, 0, 0, 0, 0)?;
+    }
     for spec in source_files {
         if !valid_suffix(&spec.suffix) {
             return Err(BackupError::InvalidArgument(format!(
@@ -1325,7 +1337,313 @@ where
         files,
         options,
         &mut progress,
+        true,
     )
+}
+
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fs_error(context: &str, err: std::io::Error) -> BackupError {
+    BackupError::Io(IoError::Other(format!("{context}: {err}")))
+}
+
+struct StageDir {
+    path: PathBuf,
+}
+
+impl StageDir {
+    fn create(source_root: &Path) -> Result<Self, BackupError> {
+        let mut candidates = Vec::new();
+        if let Some(parent) = source_root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            candidates.push(parent.to_path_buf());
+        }
+        candidates.push(std::env::temp_dir());
+        let name_root = source_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("axion");
+        for attempt in 0..32 {
+            let seq = STAGE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let parent = &candidates[(attempt as usize) % candidates.len()];
+            let candidate = parent.join(format!(
+                ".{name_root}.backup-stage-{}-{seq}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => continue,
+            }
+        }
+        Err(fs_error(
+            "failed to create backup staging directory",
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "no writable staging location",
+            ),
+        ))
+    }
+}
+
+impl StageDir {
+    fn into_path(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// A consistent, staged on-disk snapshot of an engine's active files and metadata.
+///
+/// Created under the engine lock by [`prepare_table_engine_backup`]; the staging
+/// directory is removed automatically when this value is dropped (including on
+/// cancellation or failed commit).
+pub struct PreparedBackup {
+    metadata: BackupMetadata,
+    files: Vec<SourceFileSpec>,
+    staging_dir: PathBuf,
+    data_key: Option<CryptoKey>,
+}
+
+impl fmt::Debug for PreparedBackup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedBackup")
+            .field("metadata", &self.metadata)
+            .field("files", &self.files.len())
+            .field("staging_dir", &self.staging_dir)
+            .field("data_key_configured", &self.data_key.is_some())
+            .finish()
+    }
+}
+
+impl PreparedBackup {
+    pub fn metadata(&self) -> &BackupMetadata {
+        &self.metadata
+    }
+
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+}
+
+impl Drop for PreparedBackup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.staging_dir);
+    }
+}
+
+fn stage_engine_file(
+    source_root: &Path,
+    staging_root: &Path,
+    spec: &SourceFileSpec,
+    immutable: bool,
+) -> Result<u64, BackupError> {
+    let src = source_root.join(&spec.path);
+    let dst = staging_root.join(&spec.path);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            fs_error(&format!("failed to create staging directory {}", parent.display()), err)
+        })?;
+    }
+    let meta = fs::metadata(&src).map_err(|err| {
+        BackupError::CorruptBackup(format!(
+            "failed to stat source file {}: {err}",
+            src.display()
+        ))
+    })?;
+    if immutable {
+        match fs::hard_link(&src, &dst) {
+            Ok(()) => return Ok(meta.len()),
+            Err(_) => {}
+        }
+    }
+    fs::copy(&src, &dst).map_err(|err| {
+        BackupError::CorruptBackup(format!(
+            "failed to stage source file {}: {err}",
+            src.display()
+        ))
+    })?;
+    // Mutable files (WAL/manifest) and copy fallbacks are self-contained staged copies.
+    if !immutable {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&dst) {
+            let _ = file.sync_all();
+        }
+    }
+    Ok(meta.len())
+}
+
+/// Captures a consistent snapshot of an engine's active physical files while the caller
+/// holds the engine exclusive lock, without copying blob contents into the repository.
+///
+/// The engine WAL is flushed/synced, metadata/catalog are captured, immutable SSTs are
+/// hardlinked (or copied on cross-device/permission fallback) and mutable manifest/WAL
+/// files are copied into a per-job staging directory. For an encrypted data directory
+/// (`data_key = Some`), raw encrypted file bytes are preserved untouched and read back
+/// through an `EncryptedEnv` using the same key at commit time.
+pub fn prepare_table_engine_backup<E: Environment>(
+    engine: &mut TableEngine<E>,
+    source_root: &Path,
+    data_key: Option<CryptoKey>,
+    progress: &mut dyn FnMut(&BackupProgress) -> bool,
+) -> Result<PreparedBackup, BackupError> {
+    if engine.any_transaction_active() {
+        return Err(BackupError::InvalidArgument(
+            "cannot create a backup while a transaction is active".to_string(),
+        ));
+    }
+    if !source_root.is_dir() {
+        return Err(BackupError::InvalidArgument(format!(
+            "backup source directory {} is not a directory",
+            source_root.display()
+        )));
+    }
+    report_progress(progress, BackupPhase::Preparing, 0, 0, 0, 0)?;
+    engine.store_mut().flush()?;
+    let checkpoint_lsn = engine.store().checkpoint_lsn();
+    let backup_lsn = engine.store().latest_lsn();
+    let wal_generation = engine.store().wal_generation();
+    let catalog = engine.catalog_info()?;
+    let mut schemas = Vec::new();
+    for name in engine.list_tables()? {
+        let schema = engine.get_table(&name)?;
+        schemas.push(BackupSchema {
+            name,
+            encoded: schema.encode(),
+        });
+    }
+    schemas.sort_by(|a, b| a.name.cmp(&b.name));
+    let prefix = table_engine_prefix(engine);
+    let mut files = Vec::new();
+    let manifest_suffix = ".manifest";
+    let manifest_source = format!("{prefix}{manifest_suffix}");
+    if source_root.join(&manifest_source).is_file() {
+        files.push(SourceFileSpec {
+            suffix: manifest_suffix.to_string(),
+            kind: BackupFileKind::Manifest,
+            path: manifest_source,
+        });
+    }
+    for id in engine.store().active_sst_ids() {
+        let suffix = format!(".sst.{id:016x}");
+        let path = format!("{prefix}{suffix}");
+        files.push(SourceFileSpec {
+            suffix,
+            kind: BackupFileKind::Sst,
+            path,
+        });
+    }
+    let wal_suffix = format!(".wal.{wal_generation:016x}");
+    files.push(SourceFileSpec {
+        suffix: wal_suffix.clone(),
+        kind: BackupFileKind::Wal,
+        path: format!("{prefix}{wal_suffix}"),
+    });
+    let metadata = BackupMetadata {
+        checkpoint_lsn,
+        backup_lsn,
+        wal_generation,
+        created_at_tick: 0,
+        catalog_format_version: catalog.format_version,
+        schema_version: catalog.schema_version,
+        catalog_fingerprint: catalog.fingerprint,
+        schemas,
+    };
+    let stage_dir = StageDir::create(source_root)?;
+    let total = files.len();
+    let mut staged_bytes = 0u64;
+    for (idx, spec) in files.iter().enumerate() {
+        let immutable = spec.kind == BackupFileKind::Sst;
+        staged_bytes = staged_bytes.saturating_add(stage_engine_file(
+            source_root,
+            &stage_dir.path,
+            spec,
+            immutable,
+        )?);
+        report_progress(
+            progress,
+            BackupPhase::Staging,
+            idx + 1,
+            staged_bytes,
+            0,
+            0,
+        )?;
+    }
+    if total == 0 {
+        report_progress(progress, BackupPhase::Staging, 0, 0, 0, 0)?;
+    }
+    // Disarm the guard: PreparedBackup now owns staging cleanup.
+    let staging_dir = stage_dir.into_path();
+    Ok(PreparedBackup {
+        metadata,
+        files,
+        staging_dir,
+        data_key,
+    })
+}
+
+/// Copies a [`PreparedBackup`] into the backup repository outside the engine lock.
+///
+/// Progress reports `copying`, `committing`, and `complete`; cancellation returns
+/// `BackupError::Cancelled` without committing a manifest. The staged snapshot is
+/// always removed before returning.
+pub fn commit_prepared_backup<R: Environment, F>(
+    prepared: PreparedBackup,
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+    mut progress: F,
+) -> Result<BackupResult, BackupError>
+where
+    F: FnMut(&BackupProgress) -> bool,
+{
+    let metadata = prepared.metadata.clone();
+    let files = prepared.files.clone();
+    let staging_dir = prepared.staging_dir.clone();
+    let data_key = prepared.data_key;
+    let result = if let Some(key) = data_key {
+        let os = OsEnv::new(staging_dir.clone())?;
+        let mut staged_env = EncryptedEnv::new(os, key);
+        create_backup(
+            &mut staged_env,
+            repo_env,
+            repo_prefix,
+            metadata,
+            files,
+            options,
+            &mut progress,
+            false,
+        )
+    } else {
+        let mut staged_env = OsEnv::new(staging_dir.clone())?;
+        create_backup(
+            &mut staged_env,
+            repo_env,
+            repo_prefix,
+            metadata,
+            files,
+            options,
+            &mut progress,
+            false,
+        )
+    };
+    drop(prepared);
+    result
 }
 
 // Prefixes are not exposed on TableEngine; keep the path built in one place via an
@@ -1445,6 +1763,7 @@ where
         files,
         options,
         &mut progress,
+        true,
     )
 }
 

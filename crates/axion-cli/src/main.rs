@@ -124,6 +124,7 @@ pub(crate) fn print_usage() {
          \t--online-backup-incremental       Default online backups to incremental (reuse unchanged blobs)\n\
          \t--online-backup-async             Default POST /backups to background jobs (202 + job_id)\n\
          \t--online-backup-max-jobs <n>      Retained online backup job records (default 100)\n\
+         \t--online-backup-jobs-file <path>  Durable online backup job history JSON file\n\
          \t--online-backup-key-file <path>   Backup key-ring file for online backup encryption (active=<id>;<id>=<64-hex>)\n\
          \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\

@@ -65,6 +65,7 @@ pub struct ServeConfig {
     pub online_backup_incremental: Option<bool>,
     pub online_backup_async: Option<bool>,
     pub online_backup_max_jobs: Option<u64>,
+    pub online_backup_jobs_file: Option<PathBuf>,
     pub online_backup_key_file: Option<PathBuf>,
     pub online_backup_key_env: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
@@ -119,6 +120,7 @@ impl Default for ServeConfig {
             online_backup_incremental: None,
             online_backup_async: None,
             online_backup_max_jobs: None,
+            online_backup_jobs_file: None,
             online_backup_key_file: None,
             online_backup_key_env: None,
             allow_insecure: false,
@@ -581,6 +583,10 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "online_backup_max_jobs" => {
                 cfg.online_backup_max_jobs = Some(json_u64(&value, &key)?)
             }
+            "online_backup_jobs_file" => {
+                cfg.online_backup_jobs_file =
+                    Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "online_backup_key_file" => {
                 cfg.online_backup_key_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
@@ -803,6 +809,13 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.online_backup_max_jobs = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --online-backup-max-jobs value: {val}")
                 })?);
+            }
+            "--online-backup-jobs-file" => {
+                cfg.online_backup_jobs_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-jobs-file",
+                )?))
             }
             "--online-backup-key-file" => {
                 cfg.online_backup_key_file = Some(PathBuf::from(require_value(
@@ -1162,11 +1175,12 @@ fn load_online_backup_config(
             || cfg.online_backup_incremental.is_some()
             || cfg.online_backup_async.is_some()
             || cfg.online_backup_max_jobs.is_some()
+            || cfg.online_backup_jobs_file.is_some()
             || cfg.online_backup_key_file.is_some()
             || cfg.online_backup_key_env.is_some()
         {
             return Err(
-                "online_backup_prefix/online_backup_incremental/online_backup_async/online_backup_max_jobs/online_backup_key_* require online_backup_repo"
+                "online_backup_prefix/online_backup_incremental/online_backup_async/online_backup_max_jobs/online_backup_jobs_file/online_backup_key_* require online_backup_repo"
                     .to_string(),
             );
         }
@@ -1261,6 +1275,9 @@ fn load_online_backup_config(
         .with_async_default(cfg.online_backup_async.unwrap_or(false))
         .with_max_job_history(max_jobs)
         .with_source_data_dir(cfg.data_dir.clone());
+    if let Some(path) = &cfg.online_backup_jobs_file {
+        online = online.with_jobs_file(path.clone());
+    }
     if let Some(key) = data_key {
         online = online.with_source_data_key(key);
     }
@@ -1318,6 +1335,7 @@ fn validate_and_apply_ops_config(
         ("audit_file", cfg.audit_file.as_deref()),
         ("quota_file", cfg.quota_file.as_deref()),
         ("metrics_file", cfg.metrics_file.as_deref()),
+        ("online_backup_jobs_file", cfg.online_backup_jobs_file.as_deref()),
     ];
     let mut seen = BTreeSet::new();
     for (key, path) in state_paths {
@@ -1522,6 +1540,7 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(online_backup_incremental);
     check_immutable!(online_backup_async);
     check_immutable!(online_backup_max_jobs);
+    check_immutable!(online_backup_jobs_file);
     check_immutable!(online_backup_key_file);
     check_immutable!(online_backup_key_env);
     check_immutable!(allow_insecure);
@@ -1868,6 +1887,7 @@ mod tests {
             "online_backup_repo":"/tmp/backups",
             "online_backup_prefix":"axion",
             "online_backup_incremental":true,
+            "online_backup_jobs_file":"/tmp/state/online_backup_jobs.json",
             "online_backup_key_file":"/tmp/backup.key",
             "online_backup_key_env":"AXION_BACKUP_KEY"
         }"#;
@@ -1914,6 +1934,10 @@ mod tests {
         assert_eq!(cfg.online_backup_repo, Some(PathBuf::from("/tmp/backups")));
         assert_eq!(cfg.online_backup_prefix.as_deref(), Some("axion"));
         assert_eq!(cfg.online_backup_incremental, Some(true));
+        assert_eq!(
+            cfg.online_backup_jobs_file,
+            Some(PathBuf::from("/tmp/state/online_backup_jobs.json"))
+        );
         assert_eq!(cfg.online_backup_key_file, Some(PathBuf::from("/tmp/backup.key")));
         assert_eq!(cfg.online_backup_key_env.as_deref(), Some("AXION_BACKUP_KEY"));
         assert!(!cfg.allow_insecure);
@@ -2415,6 +2439,7 @@ mod tests {
             |c: &mut ServeConfig| c.state_flush_interval_ms = 6000,
             |c: &mut ServeConfig| c.online_backup_async = Some(true),
             |c: &mut ServeConfig| c.online_backup_max_jobs = Some(5),
+            |c: &mut ServeConfig| c.online_backup_jobs_file = Some(PathBuf::from("/tmp/jobs.json")),
         ] {
             let mut changed = base.clone();
             mutate(&mut changed);
@@ -2639,6 +2664,13 @@ mod tests {
         duplicate.api_keys_file = Some(dir.path().join("state/state.json"));
         duplicate.audit_file = Some(dir.path().join("state/state.json"));
         assert!(prepare_serve(&duplicate).unwrap_err().contains("more than one key"));
+        let mut duplicate_jobs = cfg.clone();
+        duplicate_jobs.online_backup_repo = Some(dir.path().join("backups"));
+        duplicate_jobs.metrics_file = Some(dir.path().join("state/state.json"));
+        duplicate_jobs.online_backup_jobs_file = Some(dir.path().join("state/state.json"));
+        assert!(prepare_serve(&duplicate_jobs)
+            .unwrap_err()
+            .contains("more than one key"));
 
         let mut good = cfg.clone();
         good.api_keys_file = Some(dir.path().join("nested/state/api_keys.json"));
@@ -2667,6 +2699,7 @@ mod tests {
         cfg.online_backup_incremental = Some(true);
         cfg.online_backup_async = Some(true);
         cfg.online_backup_max_jobs = Some(7);
+        cfg.online_backup_jobs_file = Some(dir.path().join("state/jobs.json"));
         cfg.online_backup_key_file = Some(key_file.clone());
         let prepared = prepare_serve(&cfg).unwrap();
         let online = prepared.pg_config.online_backup.as_ref().unwrap();
@@ -2675,6 +2708,10 @@ mod tests {
         assert!(online.incremental);
         assert!(online.async_default);
         assert_eq!(online.max_job_history, 7);
+        assert_eq!(
+            online.jobs_file.as_deref(),
+            Some(dir.path().join("state/jobs.json").as_path())
+        );
         assert!(online.key_provider.is_some());
         assert_eq!(online.source_data_dir.as_deref(), Some(data_dir.as_path()));
         let debug = format!("{:?}", prepared.pg_config);
@@ -2721,6 +2758,8 @@ mod tests {
             "--online-backup-prefix".into(),
             "custom".into(),
             "--online-backup-incremental".into(),
+            "--online-backup-jobs-file".into(),
+            dir.path().join("cli-jobs.json").to_string_lossy().into_owned(),
             "--online-backup-key-file".into(),
             key_file.to_string_lossy().into_owned(),
         ];
@@ -2728,6 +2767,10 @@ mod tests {
         assert_eq!(parsed.online_backup_repo.as_deref(), Some(repo.as_path()));
         assert_eq!(parsed.online_backup_prefix.as_deref(), Some("custom"));
         assert_eq!(parsed.online_backup_incremental, Some(true));
+        assert_eq!(
+            parsed.online_backup_jobs_file.as_deref(),
+            Some(dir.path().join("cli-jobs.json").as_path())
+        );
         assert_eq!(parsed.online_backup_key_file.as_deref(), Some(key_file.as_path()));
         let prepared = prepare_serve(&parsed).unwrap();
         assert!(prepared.pg_config.online_backup.is_some());

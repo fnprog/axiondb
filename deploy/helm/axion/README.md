@@ -158,7 +158,7 @@ schema as follows:
 | `config.maxConnections` | `max_connections` | Default `128`; must be `> 0` when set; null omits. |
 | `config.readTimeoutMs` / `writeTimeoutMs` / `idleTimeoutMs` | `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms` | Defaults 30000/30000/600000; must be `> 0` when set; null omits. |
 | `config.shutdownGraceMs` | `shutdown_grace_ms` | Default `5000`; `0` detaches immediately. Keep `terminationGracePeriodSeconds` above this. |
-| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; async jobs expose progress/cancel but still pause SQL during copy and keep job history in memory. |
+| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_jobs_file`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; `jobsFile` defaults to `/var/lib/axion/state/online_backup_jobs.json` on the PVC (empty omits durable history; corrupt state fails startup closed, in-progress jobs restore failed with interruption note); async jobs expose progress/cancel; engine lock is held only for snapshot staging while blob copy/commit runs concurrently with SQL (legacy fallback pauses SQL for the whole copy). |
 | `config.extra` | arbitrary keys | Merged into config JSON for forward compatibility; chart rejects overriding chart-managed keys, and the server strict parser still rejects unknown/invalid keys. `allow_insecure` is never rendered (CLI-only). |
 
 Deliberately not in values: `allow_insecure` (CLI-only escape hatch; never
@@ -189,9 +189,13 @@ supports them and understand the secret may land in the ConfigMap.
   Keep admin loopback/private and use an authenticating proxy if remote access is
   ever needed; the chart never exposes port 9090 through the Service or Ingress.
   `/health` is unauthenticated; all other routes need the bearer token.
-- Online backups are opt-in via `onlineBackup.enabled`; both sync and async jobs
-  lock the engine while copying (SQL pauses), job history is in-memory/bounded by
-  `onlineBackup.maxJobs`, and restore still requires an offline CLI run against a
+- Online backups are opt-in via `onlineBackup.enabled`; sync and async jobs hold the engine
+  lock only for snapshot staging (WAL sync, metadata/catalog capture, SST hardlink/copy,
+  mutable manifest/WAL copy) and copy/commit blobs outside the lock so SQL continues
+  (legacy fallback holds the lock for the whole copy, pausing SQL). Job history is bounded by
+  `onlineBackup.maxJobs` and persisted atomically under the PVC at `onlineBackup.jobsFile`
+  when non-empty (mode 0600, corrupt state fails startup closed, in-progress jobs restore as
+  failed with an interruption note); restore still requires an offline CLI run against a
   fresh target. See `docs/backup.md` for endpoints and the DR agent.
 - Pods need the `users.txt` key in `existingSecret` whenever
   `auth.usersFile.enabled=true` (default); otherwise the pod stays Pending with a
