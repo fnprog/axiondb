@@ -49,6 +49,7 @@ pub struct Wal<E: Environment> {
     next_lsn: u64,
     record_end_offsets: Vec<u64>,
     deferred_tail: bool,
+    frame_buf: Vec<u8>,
 }
 
 impl<E: Environment> std::fmt::Debug for Wal<E> {
@@ -304,6 +305,7 @@ impl<E: Environment> Wal<E> {
                 next_lsn: expected_lsn,
                 record_end_offsets,
                 deferred_tail,
+                frame_buf: Vec::new(),
             },
             records,
             stats,
@@ -357,20 +359,22 @@ impl<E: Environment> Wal<E> {
             self.deferred_tail = false;
         }
         let lsn = self.next_lsn;
-        let mut frame = Vec::with_capacity(HEADER_SIZE.saturating_add(payload_capacity));
-        frame.extend_from_slice(&WAL_MAGIC.to_le_bytes());
-        frame.extend_from_slice(&lsn.to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes());
-        encode_payload(&mut frame)?;
-        let len = u32::try_from(frame.len() - HEADER_SIZE)
+        self.frame_buf.clear();
+        self.frame_buf
+            .reserve(HEADER_SIZE.saturating_add(payload_capacity));
+        self.frame_buf.extend_from_slice(&WAL_MAGIC.to_le_bytes());
+        self.frame_buf.extend_from_slice(&lsn.to_le_bytes());
+        self.frame_buf.extend_from_slice(&0u32.to_le_bytes());
+        self.frame_buf.extend_from_slice(&0u32.to_le_bytes());
+        encode_payload(&mut self.frame_buf)?;
+        let len = u32::try_from(self.frame_buf.len() - HEADER_SIZE)
             .map_err(|_| IoError::InvalidInput("payload exceeds u32::MAX".to_string()))?;
-        frame[12..16].copy_from_slice(&len.to_le_bytes());
-        let crc = compute_frame_crc(WAL_MAGIC, lsn, len, &frame[HEADER_SIZE..]);
-        frame[16..20].copy_from_slice(&crc.to_le_bytes());
+        self.frame_buf[12..16].copy_from_slice(&len.to_le_bytes());
+        let crc = compute_frame_crc(WAL_MAGIC, lsn, len, &self.frame_buf[HEADER_SIZE..]);
+        self.frame_buf[16..20].copy_from_slice(&crc.to_le_bytes());
 
-        self.file.write_all_at(self.offset, &frame)?;
-        self.offset += frame.len() as u64;
+        self.file.write_all_at(self.offset, &self.frame_buf)?;
+        self.offset += self.frame_buf.len() as u64;
         self.record_end_offsets.push(self.offset);
         self.next_lsn += 1;
         Ok(lsn)

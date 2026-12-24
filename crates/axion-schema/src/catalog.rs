@@ -17,10 +17,10 @@ use crate::codec::{
     catalog_mv_row_bounds, catalog_mv_row_key, catalog_mv_row_prefix, catalog_next_id_key,
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
-    column_stats_key, decode_row, encode_key_value, encode_row, encoded_value_len, history_key,
-    history_scan_bounds, history_seq_key, history_table_bounds, index_scan_bounds,
-    non_unique_index_key, non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds,
-    table_stats_key, unique_index_key,
+    column_stats_key, decode_row, encode_key_value, encode_key_value_into, encode_row,
+    encoded_value_len, history_key, history_scan_bounds, history_seq_key, history_table_bounds,
+    index_scan_bounds, non_unique_index_prefix_bounds, prefix_end, row_key, row_key_into,
+    row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
@@ -386,19 +386,44 @@ fn decode_row_for_schema(
 }
 
 fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(idx.column_count() * 16);
     for col_idx in idx.all_column_indices() {
-        out.extend_from_slice(&encode_key_value(&row[col_idx]));
+        encode_key_value_into(&mut out, &row[col_idx]);
     }
     out
 }
 
 fn unique_key_for_row(table_id: u32, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
     if idx.all_column_indices().any(|col_idx| row[col_idx].is_null()) {
-        None
-    } else {
-        Some(unique_index_key(table_id, idx.id, &index_key_bytes(idx, row)))
+        return None;
     }
+    let mut out = Vec::with_capacity(8 + idx.column_count() * 16);
+    out.push(b'u');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&idx.id.to_be_bytes());
+    out.push(0x00);
+    for col_idx in idx.all_column_indices() {
+        encode_key_value_into(&mut out, &row[col_idx]);
+    }
+    Some(out)
+}
+
+fn non_unique_key_for_row(
+    table_id: u32,
+    idx: &IndexDef,
+    row: &[Value],
+    encoded_pk: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + idx.column_count() * 16 + encoded_pk.len());
+    out.push(b'i');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&idx.id.to_be_bytes());
+    out.push(0x00);
+    for col_idx in idx.all_column_indices() {
+        encode_key_value_into(&mut out, &row[col_idx]);
+    }
+    out.extend_from_slice(encoded_pk);
+    out
 }
 
 fn resolve_fk_columns(
@@ -1379,11 +1404,10 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    fn stage_changes_begin(
+    fn prepare_changes_begin(
         &self,
-        batch: &mut WriteBatch,
         event_count: usize,
-    ) -> Result<(CdcMeta, u64), SchemaError> {
+    ) -> Result<(CdcMeta, u64, u64, u64), SchemaError> {
         let mut meta = self.cdc_meta_state()?;
         let original_pruned = meta.pruned_through;
         let original_head = meta.head_seq();
@@ -1403,12 +1427,19 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         let delete_through = meta.pruned_through.min(original_head);
+        Ok((meta, first_seq, original_pruned, delete_through))
+    }
+
+    fn push_pruned_cdc_deletes(
+        batch: &mut WriteBatch,
+        original_pruned: u64,
+        delete_through: u64,
+    ) {
         if delete_through > original_pruned {
             for seq in (original_pruned + 1)..=delete_through {
                 batch.delete(cdc_log_key(seq));
             }
         }
-        Ok((meta, first_seq))
     }
 
     fn stage_changes(
@@ -1419,7 +1450,9 @@ impl<E: Environment> TableEngine<E> {
         if pending.is_empty() {
             return Ok(());
         }
-        let (meta, first_seq) = self.stage_changes_begin(batch, pending.len())?;
+        let (meta, first_seq, original_pruned, delete_through) =
+            self.prepare_changes_begin(pending.len())?;
+        Self::push_pruned_cdc_deletes(batch, original_pruned, delete_through);
         for (offset, p) in pending.into_iter().enumerate() {
             let seq = first_seq + offset as u64;
             if seq <= meta.pruned_through {
@@ -1438,39 +1471,6 @@ impl<E: Environment> TableEngine<E> {
                 new_values: p.new_values,
             };
             batch.put(cdc_log_key(seq), encode_change_event(&event));
-        }
-        batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
-        Ok(())
-    }
-
-    fn stage_insert_changes(
-        &self,
-        batch: &mut WriteBatch,
-        schema: &TableSchema,
-        rows: &[Vec<Value>],
-    ) -> Result<(), SchemaError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let (meta, first_seq) = self.stage_changes_begin(batch, rows.len())?;
-        let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
-        value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
-        for (offset, row) in rows.iter().enumerate() {
-            let seq = first_seq + offset as u64;
-            if seq <= meta.pruned_through {
-                continue;
-            }
-            let row_key = encode_key_value(&row[schema.pk_idx]);
-            let encoded = crate::cdc::encode_insert_change_event(
-                seq,
-                &schema.name,
-                schema.id,
-                &row_key,
-                row,
-                &schema.columns,
-                &value_order,
-            );
-            batch.put(cdc_log_key(seq), encoded);
         }
         batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
         Ok(())
@@ -1513,13 +1513,13 @@ impl<E: Environment> TableEngine<E> {
                 batch.delete(cdc_log_key(seq));
             }
             batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
-            self.store.apply_batch(&batch)?;
+            self.store.apply_batch_owned(batch)?;
             self.finish_write()?;
             count
         } else {
             let mut batch = WriteBatch::new();
             batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
-            self.store.apply_batch(&batch)?;
+            self.store.apply_batch_owned(batch)?;
             self.finish_write()?;
             0
         };
@@ -1547,7 +1547,7 @@ impl<E: Environment> TableEngine<E> {
         }
         meta.pruned_through = target;
         batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(count)
     }
@@ -1686,7 +1686,7 @@ impl<E: Environment> TableEngine<E> {
         };
         let mut batch = WriteBatch::new();
         batch.put(catalog_changefeed_key(name), encode_changefeed(&def));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(def)
     }
@@ -1700,7 +1700,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.delete(catalog_changefeed_key(name));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2096,7 +2096,7 @@ impl<E: Environment> TableEngine<E> {
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         batch.put(table_stats_key(table_id), 0u64.to_le_bytes().to_vec());
         batch.delete(column_stats_key(table_id));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(schema)
     }
@@ -2152,7 +2152,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.put(catalog_view_key(name), query_sql.as_bytes().to_vec());
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2172,7 +2172,7 @@ impl<E: Environment> TableEngine<E> {
         self.ensure_mv_dependencies_not_referencing(name)?;
         let mut batch = WriteBatch::new();
         batch.delete(catalog_view_key(name));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2330,7 +2330,7 @@ impl<E: Environment> TableEngine<E> {
             batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
         }
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2361,7 +2361,7 @@ impl<E: Environment> TableEngine<E> {
         for (idx, row) in rows.iter().enumerate() {
             batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
         }
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2427,7 +2427,7 @@ impl<E: Environment> TableEngine<E> {
         }
         batch.delete(catalog_mv_key(name));
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2499,7 +2499,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.put(catalog_trigger_key(&def.name), encode_trigger_def(&def));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.has_triggers = true;
         self.finish_write()?;
         Ok(())
@@ -2514,7 +2514,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.delete(catalog_trigger_key(name));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2566,7 +2566,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.put(catalog_function_key(&def.name), def.encode());
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.has_functions = true;
         self.finish_write()?;
         Ok(())
@@ -2581,7 +2581,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut batch = WriteBatch::new();
         batch.delete(catalog_function_key(name));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -2689,7 +2689,7 @@ impl<E: Environment> TableEngine<E> {
         }
         batch.put(catalog_table_key(&schema.name), schema.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(schema)
     }
@@ -2736,7 +2736,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.put(catalog_table_key(&updated.name), updated.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(updated)
     }
@@ -2886,7 +2886,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.put(catalog_table_key(&updated.name), updated.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(updated)
     }
@@ -2987,7 +2987,7 @@ impl<E: Environment> TableEngine<E> {
         let meta = self.next_catalog_info(updated.clone())?;
         batch.put(catalog_table_key(&updated.name), updated.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(updated)
     }
@@ -3095,7 +3095,7 @@ impl<E: Environment> TableEngine<E> {
             batch.put(column_stats_key(original.id), stats.encode());
         }
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(updated_table)
     }
@@ -3108,7 +3108,7 @@ impl<E: Environment> TableEngine<E> {
             let mut batch = WriteBatch::new();
             batch.put(table_stats_key(schema.id), 0u64.to_le_bytes().to_vec());
             batch.delete(column_stats_key(schema.id));
-            self.store.apply_batch(&batch)?;
+            self.store.apply_batch_owned(batch)?;
             self.finish_write()?;
         } else {
             self.delete_rows(table, &rows)?;
@@ -3144,13 +3144,7 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, row);
-                    batch.delete(non_unique_index_key(
-                        schema.id,
-                        idx.id,
-                        &enc_col,
-                        &encoded_pk,
-                    ));
+                    batch.delete(non_unique_key_for_row(schema.id, idx, row, &encoded_pk));
                 }
             }
         }
@@ -3178,7 +3172,7 @@ impl<E: Environment> TableEngine<E> {
             fingerprint: fingerprint_with_mvs(&remaining, &mvs),
         };
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -3234,9 +3228,8 @@ impl<E: Environment> TableEngine<E> {
                 }
             } else {
                 let encoded_pk = encode_key_value(&row[schema.pk_idx]);
-                let encoded_col = index_key_bytes(&idx_def, &row);
                 batch.put(
-                    non_unique_index_key(schema.id, idx_def.id, &encoded_col, &encoded_pk),
+                    non_unique_key_for_row(schema.id, &idx_def, &row, &encoded_pk),
                     Vec::new(),
                 );
             }
@@ -3246,7 +3239,7 @@ impl<E: Environment> TableEngine<E> {
         let meta = self.next_catalog_info(schema.clone())?;
         batch.put(catalog_table_key(&schema.name), schema.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(idx_def)
     }
@@ -3278,7 +3271,7 @@ impl<E: Environment> TableEngine<E> {
         let meta = self.next_catalog_info(schema.clone())?;
         batch.put(catalog_table_key(&schema.name), schema.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(())
     }
@@ -3804,6 +3797,33 @@ impl<E: Environment> TableEngine<E> {
         Ok(coerced)
     }
 
+    fn validate_row_fast(
+        &self,
+        schema: &TableSchema,
+        mut values: Vec<Value>,
+    ) -> Result<Vec<Value>, SchemaError> {
+        if values.len() != schema.columns.len() {
+            return Err(SchemaError::ParseError(format!(
+                "column count mismatch for \"{}\": expected {}, got {}",
+                schema.name,
+                schema.columns.len(),
+                values.len()
+            )));
+        }
+        for (val, col) in values.iter_mut().zip(&schema.columns) {
+            let taken = std::mem::replace(val, Value::Null);
+            *val = taken.coerce_for_column_owned(col.col_type)?;
+        }
+        for (v, col) in values.iter().zip(&schema.columns) {
+            if v.is_null() && !col.nullable {
+                return Err(SchemaError::NotNullViolation {
+                    column: col.name.clone(),
+                });
+            }
+        }
+        Ok(values)
+    }
+
     fn validate_and_coerce_row(
         &self,
         schema: &TableSchema,
@@ -3864,24 +3884,46 @@ impl<E: Environment> TableEngine<E> {
         if rows.is_empty() {
             return Ok(());
         }
+        let has_generated = schema.columns.iter().any(|col| col.generated.is_some());
+        let fast_validation =
+            !has_generated && schema.checks.is_empty() && schema.valid_time.is_none();
         let mut coerced_rows = Vec::with_capacity(rows.len());
-        let mut parents = BTreeMap::new();
-        for row in rows {
-            coerced_rows.push(
-                self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
-            );
+        if !schema.foreign_keys.is_empty() {
+            let mut parents = BTreeMap::new();
+            for row in rows {
+                coerced_rows.push(
+                    self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
+                );
+            }
+        } else if fast_validation {
+            for row in rows {
+                coerced_rows.push(self.validate_row_fast(schema, row)?);
+            }
+        } else {
+            for row in rows {
+                coerced_rows.push(self.validate_row_constraints(schema, row)?);
+            }
         }
 
-        let mut batch = WriteBatch::new();
+        let estimated_ops = coerced_rows.len() * (3 + schema.indexes.len()) + 3;
+        let mut batch = WriteBatch::with_capacity(estimated_ops);
         let history_seq = self.allocate_history_seq(&mut batch)?;
         let mut batch_pks = BTreeSet::new();
         let mut batch_unique_keys: Vec<BTreeSet<Vec<u8>>> =
             vec![BTreeSet::new(); schema.indexes.len()];
+        let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
+        value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
+        let value_names =
+            crate::cdc::encode_insert_value_names(&schema.columns, &value_order);
+        let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
+            self.prepare_changes_begin(coerced_rows.len())?;
+        let mut pending_cdc: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(coerced_rows.len());
 
-        for row in &coerced_rows {
+        for (row_index, row) in coerced_rows.iter().enumerate() {
             let encoded_pk = encode_key_value(&row[schema.pk_idx]);
             let rk = row_key(schema.id, &encoded_pk);
-            if !batch_pks.insert(encoded_pk.clone()) || self.store.get(&rk)?.is_some() {
+            if batch_pks.contains(&encoded_pk) || self.store.get(&rk)?.is_some() {
                 return Err(SchemaError::PrimaryKeyViolation {
                     table: schema.name.clone(),
                 });
@@ -3901,15 +3943,26 @@ impl<E: Environment> TableEngine<E> {
                         batch.put(uk, encoded_pk.clone());
                     }
                 } else {
-                    let encoded_col = index_key_bytes(idx, row);
-                    batch.put(
-                        non_unique_index_key(schema.id, idx.id, &encoded_col, &encoded_pk),
-                        Vec::new(),
-                    );
+                    let key = non_unique_key_for_row(schema.id, idx, row, &encoded_pk);
+                    batch.put(key, Vec::new());
                 }
             }
 
             let encoded_row = encode_row(row);
+            let seq = cdc_first_seq + row_index as u64;
+            if seq > cdc_meta.pruned_through {
+                let encoded = crate::cdc::encode_insert_change_event(
+                    seq,
+                    &schema.name,
+                    schema.id,
+                    &encoded_pk,
+                    row,
+                    &encoded_row,
+                    &value_order,
+                    &value_names,
+                );
+                pending_cdc.push((cdc_log_key(seq), encoded));
+            }
             let history_value =
                 Self::history_value_encoded(HistoryOp::Insert, &encoded_row);
             batch.put(rk, encoded_row);
@@ -3917,14 +3970,19 @@ impl<E: Environment> TableEngine<E> {
                 history_key(schema.id, history_seq, &encoded_pk),
                 history_value,
             );
+            batch_pks.insert(encoded_pk);
         }
 
         let current = self.table_row_count_by_schema(schema)?;
         let updated = current.saturating_add(coerced_rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));
-        self.stage_insert_changes(&mut batch, schema, &coerced_rows)?;
-        self.store.apply_batch(&batch)?;
+        Self::push_pruned_cdc_deletes(&mut batch, cdc_original_pruned, cdc_delete_through);
+        for (key, value) in pending_cdc {
+            batch.put(key, value);
+        }
+        batch.put(cdc_meta_key(), encode_cdc_meta(&cdc_meta));
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         for row in &coerced_rows {
             self.fire_triggers(&schema.name, TriggerEvent::Insert, None, Some(row))?;
@@ -3944,10 +4002,9 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Option<Vec<Value>>, SchemaError> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_key_value(&coerced);
-        match self.store.get(&row_key(schema.id, &encoded_pk))? {
-            Some(bytes) => Ok(Some(decode_row_for_schema(schema, &bytes)?)),
-            None => Ok(None),
-        }
+        let rk = row_key(schema.id, &encoded_pk);
+        self.store
+            .get_with(&rk, |bytes| decode_row_for_schema(schema, bytes))
     }
 
     pub fn lookup_by_index(
@@ -3982,29 +4039,43 @@ impl<E: Environment> TableEngine<E> {
             let Some(encoded_pk) = self.store.get(&uk)? else {
                 return Ok(Vec::new());
             };
-            let Some(row_bytes) = self.store.get(&row_key(schema.id, &encoded_pk))? else {
-                return Err(SchemaError::CorruptCatalog(format!(
+            let rk = row_key(schema.id, &encoded_pk);
+            return match self
+                .store
+                .get_with::<Vec<Value>, SchemaError, _>(&rk, |raw| {
+                    decode_row_for_schema(schema, raw)
+                })? {
+                Some(row) => Ok(vec![row]),
+                None => Err(SchemaError::CorruptCatalog(format!(
                     "dangling unique index entry on {}.{}",
                     schema.name, idx.name
-                )));
+                ))),
             };
-            return Ok(vec![decode_row_for_schema(schema, &row_bytes)?]);
         }
 
         let (start, end) = non_unique_index_prefix_bounds(schema.id, idx.id, &encoded_col);
         let prefix_len = start.len();
-        let entries = self.store.scan(&start, &end)?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for (k, _) in entries {
-            let encoded_pk = &k[prefix_len..];
-            let Some(row_bytes) = self.store.get(&row_key(schema.id, encoded_pk))? else {
-                return Err(SchemaError::CorruptCatalog(format!(
-                    "dangling non-unique index entry on {}.{}",
-                    schema.name, idx.name
-                )));
-            };
-            rows.push(decode_row_for_schema(schema, &row_bytes)?);
-        }
+        let mut rows = Vec::new();
+        let mut rk_buf = Vec::with_capacity(32);
+        self.store
+            .scan_visit::<SchemaError, _>(&start, &end, |k, _v| {
+                let encoded_pk = &k[prefix_len..];
+                row_key_into(&mut rk_buf, schema.id, encoded_pk);
+                match self
+                    .store
+                    .get_with::<Vec<Value>, SchemaError, _>(&rk_buf, |raw| {
+                        decode_row_for_schema(schema, raw)
+                    })? {
+                    Some(row) => rows.push(row),
+                    None => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "dangling non-unique index entry on {}.{}",
+                            schema.name, idx.name
+                        )))
+                    }
+                }
+                Ok(())
+            })?;
         Ok(rows)
     }
 
@@ -4070,7 +4141,7 @@ impl<E: Environment> TableEngine<E> {
             stats.row_count.to_le_bytes().to_vec(),
         );
         batch.put(column_stats_key(schema.id), stats.encode());
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(stats)
     }
@@ -4083,7 +4154,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.delete(table_stats_key(schema.id));
         batch.delete(column_stats_key(schema.id));
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(had)
     }
@@ -4134,11 +4205,12 @@ impl<E: Environment> TableEngine<E> {
             }
             None => prefix_end(&prefix),
         };
-        let pairs = self.store.scan(&start, &end)?;
-        let mut rows = Vec::with_capacity(pairs.len());
-        for (_, raw) in pairs {
-            rows.push(decode_row_for_schema(schema, &raw)?);
-        }
+        let mut rows = Vec::new();
+        self.store
+            .scan_visit::<SchemaError, _>(&start, &end, |_key, raw| {
+                rows.push(decode_row_for_schema(schema, raw)?);
+                Ok(())
+            })?;
         Ok(rows)
     }
 
@@ -4189,24 +4261,34 @@ impl<E: Environment> TableEngine<E> {
             }
             None => prefix_end(&prefix),
         };
-        let entries = self.store.scan(&start, &end)?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for (k, v) in entries {
-            let encoded_pk = if idx.unique {
-                v
-            } else {
-                let suffix = &k[prefix.len()..];
-                let col_len = encoded_value_len(suffix)?;
-                suffix[col_len..].to_vec()
-            };
-            let Some(row_bytes) = self.store.get(&row_key(schema.id, &encoded_pk))? else {
-                return Err(SchemaError::CorruptCatalog(format!(
-                    "dangling index entry on {}.{}",
-                    schema.name, idx.name
-                )));
-            };
-            rows.push(decode_row_for_schema(schema, &row_bytes)?);
-        }
+        let prefix_len = prefix.len();
+        let mut rows = Vec::new();
+        let mut rk_buf = Vec::with_capacity(32);
+        self.store
+            .scan_visit::<SchemaError, _>(&start, &end, |k, v| {
+                let encoded_pk = if idx.unique {
+                    v
+                } else {
+                    let suffix = &k[prefix_len..];
+                    let col_len = encoded_value_len(suffix)?;
+                    &suffix[col_len..]
+                };
+                row_key_into(&mut rk_buf, schema.id, encoded_pk);
+                match self
+                    .store
+                    .get_with::<Vec<Value>, SchemaError, _>(&rk_buf, |raw| {
+                        decode_row_for_schema(schema, raw)
+                    })? {
+                    Some(row) => rows.push(row),
+                    None => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "dangling index entry on {}.{}",
+                            schema.name, idx.name
+                        )))
+                    }
+                }
+                Ok(())
+            })?;
         Ok(rows)
     }
 
@@ -4263,11 +4345,12 @@ impl<E: Environment> TableEngine<E> {
 
     fn scan_schema_rows(&self, schema: &TableSchema) -> Result<Vec<Vec<Value>>, SchemaError> {
         let (start, end) = row_scan_bounds(schema.id);
-        let pairs = self.store.scan(&start, &end)?;
-        let mut rows = Vec::with_capacity(pairs.len());
-        for (_, raw) in pairs {
-            rows.push(decode_row_for_schema(&schema, &raw)?);
-        }
+        let mut rows = Vec::with_capacity(32);
+        self.store
+            .scan_visit::<SchemaError, _>(&start, &end, |_key, raw| {
+                rows.push(decode_row_for_schema(schema, raw)?);
+                Ok(())
+            })?;
         Ok(rows)
     }
 
@@ -4304,13 +4387,7 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, old_row);
-                    batch.delete(non_unique_index_key(
-                        schema.id,
-                        idx.id,
-                        &enc_col,
-                        &old_pk,
-                    ));
+                    batch.delete(non_unique_key_for_row(schema.id, idx, old_row, &old_pk));
                 }
             }
         }
@@ -4324,9 +4401,8 @@ impl<E: Environment> TableEngine<E> {
                         batch.put(uk, new_pk.clone());
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, new_row);
                     batch.put(
-                        non_unique_index_key(schema.id, idx.id, &enc_col, &new_pk),
+                        non_unique_key_for_row(schema.id, idx, new_row, &new_pk),
                         Vec::new(),
                     );
                 }
@@ -4353,7 +4429,7 @@ impl<E: Environment> TableEngine<E> {
             })
             .collect();
         self.stage_changes(&mut batch, pending)?;
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         for ((planned_table, _), (old_row, new_row)) in &plan {
             self.fire_triggers(
@@ -4420,13 +4496,7 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    let enc_col = index_key_bytes(idx, row);
-                    batch.delete(non_unique_index_key(
-                        schema.id,
-                        idx.id,
-                        &enc_col,
-                        &encoded_pk,
-                    ));
+                    batch.delete(non_unique_key_for_row(schema.id, idx, row, &encoded_pk));
                 }
             }
             Self::record_history(&mut batch, &schema, history_seq, HistoryOp::Delete, row);
@@ -4440,7 +4510,7 @@ impl<E: Environment> TableEngine<E> {
             .map(|row| pending_change(&schema, ChangeOp::Delete, Some(row), None))
             .collect();
         self.stage_changes(&mut batch, pending)?;
-        self.store.apply_batch(&batch)?;
+        self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         for row in rows {
             self.fire_triggers(table, TriggerEvent::Delete, Some(row), None)?;

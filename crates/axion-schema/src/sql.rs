@@ -4817,12 +4817,14 @@ impl AggAcc {
         }
     }
 
-    fn update(&mut self, value: Option<&Value>) {
+    fn update_arg(&mut self, arg_idx: Option<usize>, row: &[Value]) {
         match self {
             AggAcc::CountStar(count) => *count += 1,
             AggAcc::Count(count) => {
-                if value.is_some_and(|v| !v.is_null()) {
-                    *count += 1;
+                if let Some(idx) = arg_idx {
+                    if !row[idx].is_null() {
+                        *count += 1;
+                    }
                 }
             }
             AggAcc::Sum {
@@ -4831,25 +4833,29 @@ impl AggAcc {
                 int_sum,
                 float_sum,
             } => {
-                if let Some(value) = value {
-                    if !value.is_null() {
-                        *count += 1;
-                        match value {
-                            Value::Int(x) => {
-                                *int_sum += *x;
-                                *float_sum += *x as f64;
-                            }
-                            Value::Float(x) => {
-                                *all_int = false;
-                                *float_sum += *x;
-                            }
-                            _ => *all_int = false,
+                if let Some(idx) = arg_idx {
+                    match &row[idx] {
+                        Value::Null => {}
+                        Value::Int(x) => {
+                            *count += 1;
+                            *int_sum += *x;
+                            *float_sum += *x as f64;
+                        }
+                        Value::Float(x) => {
+                            *count += 1;
+                            *all_int = false;
+                            *float_sum += *x;
+                        }
+                        _ => {
+                            *count += 1;
+                            *all_int = false;
                         }
                     }
                 }
             }
             AggAcc::Min(best) => {
-                if let Some(value) = value {
+                if let Some(idx) = arg_idx {
+                    let value = &row[idx];
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -4863,7 +4869,8 @@ impl AggAcc {
                 }
             }
             AggAcc::Max(best) => {
-                if let Some(value) = value {
+                if let Some(idx) = arg_idx {
+                    let value = &row[idx];
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -4877,8 +4884,8 @@ impl AggAcc {
                 }
             }
             AggAcc::Avg { count, sum } => {
-                if let Some(value) = value {
-                    match value {
+                if let Some(idx) = arg_idx {
+                    match &row[idx] {
                         Value::Int(x) => {
                             *count += 1;
                             *sum += *x as f64;
@@ -4928,6 +4935,7 @@ impl AggAcc {
 struct GroupData {
     rep_idx: Option<usize>,
     accs: Vec<AggAcc>,
+    args: Vec<Option<usize>>,
 }
 
 impl GroupData {
@@ -4935,12 +4943,13 @@ impl GroupData {
         Self {
             rep_idx,
             accs: specs.iter().map(|spec| AggAcc::new(*spec)).collect(),
+            args: specs.iter().map(|spec| spec.arg_idx).collect(),
         }
     }
 
-    fn update(&mut self, specs: &[AggSpec], row: &[Value]) {
-        for (acc, spec) in self.accs.iter_mut().zip(specs) {
-            acc.update(spec.arg_idx.map(|idx| &row[idx]));
+    fn update(&mut self, row: &[Value]) {
+        for (acc, arg_idx) in self.accs.iter_mut().zip(&self.args) {
+            acc.update_arg(*arg_idx, row);
         }
     }
 
@@ -9834,23 +9843,79 @@ impl<E: Environment> TableEngine<E> {
             let rep_idx = if matched.is_empty() { None } else { Some(0) };
             let mut group = GroupData::new(rep_idx, &agg_specs);
             for row in matched {
-                group.update(&agg_specs, row);
+                group.update(row);
             }
             vec![group]
         } else if let [BoundGroupKey::Column(col_idx)] = group_keys.as_slice() {
             let col_idx = *col_idx;
             let mut by_key: BTreeMap<Value, GroupData> = BTreeMap::new();
-            for (row_idx, row) in matched.iter().enumerate() {
-                let key = &row[col_idx];
-                if let Some(group) = by_key.get_mut(key) {
-                    group.update(&agg_specs, row);
-                } else {
-                    let mut group = GroupData::new(Some(row_idx), &agg_specs);
-                    group.update(&agg_specs, row);
-                    by_key.insert(key.clone(), group);
+            if columns[col_idx].col_type == ColumnType::Int {
+                // Common single-INT group key: avoid per-row Value comparisons/clones.
+                let mut int_groups: BTreeMap<Option<i64>, GroupData> = BTreeMap::new();
+                let mut fallback: Option<BTreeMap<Value, GroupData>> = None;
+                for (row_idx, row) in matched.iter().enumerate() {
+                    if let Some(map) = fallback.as_mut() {
+                        let key = &row[col_idx];
+                        if let Some(group) = map.get_mut(key) {
+                            group.update(row);
+                        } else {
+                            let mut group = GroupData::new(Some(row_idx), &agg_specs);
+                            group.update(row);
+                            map.insert(key.clone(), group);
+                        }
+                        continue;
+                    }
+                    let key = match &row[col_idx] {
+                        Value::Null => None,
+                        Value::Int(v) => Some(*v),
+                        other => {
+                            let mut map: BTreeMap<Value, GroupData> =
+                                std::mem::take(&mut int_groups)
+                                    .into_iter()
+                                    .map(|(key, group)| {
+                                        let key = match key {
+                                            None => Value::Null,
+                                            Some(v) => Value::Int(v),
+                                        };
+                                        (key, group)
+                                    })
+                                    .collect();
+                            if let Some(group) = map.get_mut(other) {
+                                group.update(row);
+                            } else {
+                                let mut group = GroupData::new(Some(row_idx), &agg_specs);
+                                group.update(row);
+                                map.insert(other.clone(), group);
+                            }
+                            fallback = Some(map);
+                            continue;
+                        }
+                    };
+                    if let Some(group) = int_groups.get_mut(&key) {
+                        group.update(row);
+                    } else {
+                        let mut group = GroupData::new(Some(row_idx), &agg_specs);
+                        group.update(row);
+                        int_groups.insert(key, group);
+                    }
                 }
+                match fallback {
+                    Some(map) => map.into_values().collect(),
+                    None => int_groups.into_values().collect(),
+                }
+            } else {
+                for (row_idx, row) in matched.iter().enumerate() {
+                    let key = &row[col_idx];
+                    if let Some(group) = by_key.get_mut(key) {
+                        group.update(row);
+                    } else {
+                        let mut group = GroupData::new(Some(row_idx), &agg_specs);
+                        group.update(row);
+                        by_key.insert(key.clone(), group);
+                    }
+                }
+                by_key.into_values().collect()
             }
-            by_key.into_values().collect()
         } else {
             let mut by_key: BTreeMap<Vec<Value>, GroupData> = BTreeMap::new();
             for (row_idx, row) in matched.iter().enumerate() {
@@ -9861,7 +9926,7 @@ impl<E: Environment> TableEngine<E> {
                 let group = by_key
                     .entry(key)
                     .or_insert_with(|| GroupData::new(Some(row_idx), &agg_specs));
-                group.update(&agg_specs, row);
+                group.update(row);
             }
             by_key.into_values().collect()
         };
@@ -10233,11 +10298,13 @@ impl<E: Environment> TableEngine<E> {
                 } else {
                     rows
                 };
-                for row in &mapped_rows {
-                    if !row_satisfies_filters(&table, &schema, row, filters)? {
-                        return Err(SchemaError::PermissionDenied(format!(
-                            "new row violates row-level security policy for table \"{table}\""
-                        )));
+                if !filters.is_empty() {
+                    for row in &mapped_rows {
+                        if !row_satisfies_filters(&table, &schema, row, filters)? {
+                            return Err(SchemaError::PermissionDenied(format!(
+                                "new row violates row-level security policy for table \"{table}\""
+                            )));
+                        }
                     }
                 }
                 if let Some(conflict) = on_conflict {
