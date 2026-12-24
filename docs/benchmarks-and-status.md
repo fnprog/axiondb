@@ -1,6 +1,6 @@
 # AxionDB Status, Benchmarks & Comparison
 
-This document captures an honest engineering assessment of where AxionDB stands at the end of Phase 3 compared to established production databases, along with measured baselines on Windows (`OsEnv`).
+This document captures an honest engineering assessment of where AxionDB stands today compared to established production databases, along with measured baselines on Windows (`OsEnv`) and a reproducible external comparison harness.
 
 ## 1. Where AxionDB Is Strong Today
 
@@ -14,7 +14,7 @@ This document captures an honest engineering assessment of where AxionDB stands 
 
 ## 2. Where Production Databases Are Ahead
 
-| Dimension | Production DBs (Postgres, SQLite, TigerBeetle, DuckDB) | AxionDB (End of Phase 3) |
+| Dimension | Production DBs (Postgres, SQLite, TigerBeetle, DuckDB) | AxionDB (current status) |
 | --- | --- | --- |
 | **Scale Beyond RAM** | Buffer pools / LSM SSTables page cold data to disk (terabytes on modest RAM). | `TableEngine` / `axion serve` now use `LsmStore`: WAL-backed memtable flushes to checksummed, Bloom-filtered SSTables on checkpoint, clearing the memtable. Supports multiple SSTables with tombstone shadowing, threshold-triggered streaming k-way compaction (default >4 tables), and automatic memtable flushing when an owned `TableEngine`/`axion serve` instance reaches its memtable-byte threshold (default 4 MiB; default thresholded flushes happen inline at commit). Background maintenance in `axion serve` schedules periodic checkpoint/compaction. `RowStore` (MVCC/PITR/Raft) now spills checkpointed values to a cold snapshot file with a key→offset index and serves reads/scans from disk, keeping only post-checkpoint version chains in RAM (key index metadata still memory-resident). |
 | **SQL & Query Optimizer** | — (core SQL surface now broad; remaining work is query depth/scale). | Single-table `SELECT` with cost-based planner (persisted row stats; PK/secondary-index equality and range scans vs full scans), inner/left equi-`JOIN`s, aliases/qualified columns, correlated/uncorrelated `IN`/scalar/`EXISTS` subqueries and column-to-column `WHERE` comparisons, non-recursive `WITH` CTEs, multi-column `ORDER BY`, projection aliases, and `ROW_NUMBER`/`RANK`/`SUM`/`COUNT`/`MIN`/`MAX`/`AVG` window functions over partitions/frames (plus `WHERE` ANDs, `LIMIT`, `INSERT`/`UPDATE`/`DELETE`); PGWire Simple + Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`, text/binary scalar params, portal suspension). Optional `axion-arrow` `datafusion` feature exports tables to DataFusion `SessionContext` for external analytical SQL. |
@@ -37,5 +37,61 @@ This document captures an honest engineering assessment of where AxionDB stands 
 - **Columnar `GROUP BY` (`1,000` rows)**: `0.40 ms`
 
 ### Interpretation
-- **Reads & columnar analytics** are already competitive with embedded in-memory/hybrid engines due to zero IPC/deserialization overhead on `RowStore` and contiguous `.axcol` buffers.
-- **Synced writes** (~`2.4k–3.5k` ops/s) match single-writer `fsync`-per-operation storage (~`300 us` p50 per `sync_all()`). Adding **group commit** and **`io_uring`** (Phase 4) is the primary lever for 10x+ synced write throughput, alongside **LSM/SSTable disk paging** for datasets larger than RAM.
+- **In-process reads & columnar analytics** are already competitive with embedded in-memory/hybrid engines due to zero IPC/deserialization overhead on `RowStore` and contiguous `.axcol` buffers. External wire-protocol numbers (Section 4) include client/IPC overhead and are much lower.
+- **Synced writes** (~`2.4k–3.5k` ops/s) match single-writer `fsync`-per-operation storage (~`300 us` p50 per `sync_all()`). Group commit (`PgServer`), Linux `io_uring` backends (`OsEnv`), and LSM/SSTable paging (`LsmStore`) are now implemented; the next levers are release-build and wire-protocol efficiency (including PGWire framing/coalescing), connection concurrency, and storage-engine tuning at larger dataset sizes.
+
+## 4. Reproducible External Comparison (`scripts/bench_compare.py`)
+
+`scripts/bench_compare.py` is a stdlib-only harness comparing AxionDB against SQLite (`sqlite3`) on identical schemas, indexes, and SQL text. It implements a minimal PostgreSQL wire v3 client for AxionDB (`StartupMessage`, simple `Query`, `RowDescription`/`DataRow`/`CommandComplete`/`ErrorResponse`; unauthenticated local or optional cleartext password, no SCRAM/TLS) and can launch `axion serve` on an ephemeral port with a temporary data directory, wait for readiness, and shut it down.
+
+### Methodology
+- Deterministic parameters from `--seed`, `--rows`, `--repeat`, and `--batch-size`; JSON records the parameters, per-workload SQL-plan SHA-256, and environment details.
+- Same schema and secondary index for every workload: `(id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)` plus an index on `grp`.
+- Workloads: `bulk_insert` (multi-row `INSERT` of `--batch-size` rows), `individual_insert` (one-row `INSERT`), `point_select` (primary-key lookup), `indexed_range` (indexed `grp >= low AND grp <= low+span`), `aggregate_group_by` (`COUNT(*)`, `SUM(val)`, `AVG(val)` by `grp`), and `mixed_read_write` (alternating 50/50 point SELECT and one-row INSERT).
+- Schema creation and read-workload preload are untimed; insert workloads time inserts into an empty indexed table. Both engines run in autocommit (one durable statement per transaction): SQLite defaults (`isolation_level=None`, default journal/synchronous), AxionDB `axion serve` defaults. No tuning is applied.
+- `ops/s` counts timed statements; p50/p95/p99 are nearest-rank percentiles of per-statement client-observed latency in ms. For `bulk_insert`, the op is one multi-row statement (JSON also reports `rows_per_sec`).
+- Optional PostgreSQL comparison uses `psycopg`/`psycopg2` when installed with `--postgres-url`, otherwise a single-session `psql \timing` fallback via `--pg-bin` (using `--postgres-url` or psql default/PG* env) or `psql` on PATH with `--postgres-url`; if neither is available it is cleanly skipped and recorded.
+
+### Local small-run results (non-authoritative)
+Run on a local Linux x86_64 host with Python 3.14.10 and SQLite 3.54.1 against a **dev (unoptimized) build** of `axion` from this branch:
+```bash
+python3 scripts/bench_compare.py \
+  --axion-bin /tmp/opencode/axion-t-benchcompare/debug/axion \
+  --rows 500 --repeat 200 --seed 42 \
+  --json-out /tmp/opencode/bench-small.json \
+  --markdown-out /tmp/opencode/bench-small.md
+```
+Parameters: `rows=500`, `repeat=200`, `seed=42`, `batch_size=100`; query plan SHA-256 `dec8638cacdd6c24422a325b0d5fad13be82de942040551f19f60824e54e971c`. Optional PostgreSQL was skipped (not requested; no local server).
+
+| Workload | Engine | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Ops | Unit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bulk_insert | axion | 166.40 | 5.6151 | 7.6641 | 7.6641 | 5 | batch statement (100 rows max) |
+| bulk_insert | sqlite | 5,935.41 | 0.1574 | 0.2266 | 0.2266 | 5 | batch statement (100 rows max) |
+| individual_insert | axion | 1,973.53 | 0.4713 | 0.8368 | 1.0942 | 500 | single-row insert statement |
+| individual_insert | sqlite | 24,615.62 | 0.0391 | 0.0457 | 0.0645 | 500 | single-row insert statement |
+| point_select | axion | 1,032.15 | 0.8081 | 1.5710 | 2.0812 | 200 | query |
+| point_select | sqlite | 67,200.78 | 0.0138 | 0.0232 | 0.0379 | 200 | query |
+| indexed_range | axion | 623.21 | 1.5212 | 2.3414 | 2.6467 | 200 | query |
+| indexed_range | sqlite | 28,700.51 | 0.0327 | 0.0440 | 0.0751 | 200 | query |
+| aggregate_group_by | axion | 156.41 | 5.4360 | 9.0418 | 9.5378 | 200 | query |
+| aggregate_group_by | sqlite | 4,824.43 | 0.1909 | 0.3096 | 0.3350 | 200 | query |
+| mixed_read_write | axion | 727.10 | 1.1602 | 2.1840 | 5.4116 | 200 | mixed operation |
+| mixed_read_write | sqlite | 30,977.71 | 0.0386 | 0.0534 | 0.0652 | 200 | mixed operation |
+
+**Caveats (do not treat these as authoritative benchmarks):**
+- Local, very small scale (`500` rows; only `5` bulk-insert statements, so its percentiles are coarse); AxionDB is a single node and was a debug/dev build, while SQLite is embedded via Python's C `sqlite3` extension (no IPC).
+- AxionDB is reached over TCP PGWire, so client/serialization/round-trip overhead is included; SQLite's numbers are in-process. Durability/journal defaults differ by engine (both autocommit, untuned).
+- Queries were executed successfully, but result sets were not cross-validated between engines.
+- The Python client sets `TCP_NODELAY` and best-effort Linux `TCP_QUICKACK` while reading. Without `TCP_QUICKACK`, this host showed ~40 ms delayed-ACK stalls per AxionDB statement (also reproduced with `psql`) due to the server's current multi-write PGWire framing; those stalls are a transport/framing artifact, not pure engine compute time.
+- This small run is for validating the harness and capturing a reproducible baseline; environment, hardware, build profile, concurrency/load, dataset size, and SQL complexity will change results substantially (a repeat during a busy shared-host build showed much higher latency variance).
+
+### Running larger comparisons
+Build an optimized CLI and run a larger deterministic workload (temporary data dir / ephemeral port are handled by the script):
+```bash
+cargo build --release -p axion-cli
+python3 scripts/bench_compare.py \
+  --axion-bin target/release/axion \
+  --rows 100000 --repeat 500 --seed 42 --batch-size 100 \
+  --json-out bench.json --markdown-out bench.md
+```
+Use `--axion-addr host:port` for an already-running server, `--skip-axion`/`--skip-sqlite` to isolate an engine, and `--postgres-url postgresql://user@host:port/db --pg-bin psql` for an optional PostgreSQL run (or rely on installed `psycopg`/`psycopg2`; `--pg-bin psql` alone uses psql default/PG* env). `python3 scripts/bench_compare.py --self-check` runs the stdlib-only determinism/percentile/protocol helper checks. Report repeated runs and pin the machine/build details when comparing changes; do not commit generated benchmark artifacts unless intentionally recording a release baseline.
