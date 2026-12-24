@@ -13,20 +13,22 @@ use crate::cdc::{
 };
 use crate::codec::{
     catalog_changefeed_bounds, catalog_changefeed_key, catalog_function_bounds,
-    catalog_function_key, catalog_meta_key, catalog_next_id_key, catalog_table_bounds,
-    catalog_table_key, catalog_trigger_bounds, catalog_trigger_key, catalog_view_bounds,
-    catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key, column_stats_key, decode_row,
-    encode_key_value, encode_row, encoded_value_len, history_key, history_scan_bounds,
-    history_seq_key, history_table_bounds, index_scan_bounds, non_unique_index_key,
-    non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds, table_stats_key,
-    unique_index_key,
+    catalog_function_key, catalog_meta_key, catalog_mv_bounds, catalog_mv_key,
+    catalog_mv_row_bounds, catalog_mv_row_key, catalog_mv_row_prefix, catalog_next_id_key,
+    catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
+    catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
+    column_stats_key, decode_row, encode_key_value, encode_row, encoded_value_len, history_key,
+    history_scan_bounds, history_seq_key, history_table_bounds, index_scan_bounds,
+    non_unique_index_key, non_unique_index_prefix_bounds, prefix_end, row_key, row_scan_bounds,
+    table_stats_key, unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
 use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
-    RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    MaterializedViewDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent,
+    ValidTimeDef, Value,
 };
 
 /// Maximum number of nested trigger invocations allowed for one SQL statement.
@@ -146,6 +148,148 @@ fn schema_fingerprint_v5_layout(
 
 fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
     schema_fingerprint_version(schemas, 8)
+}
+
+fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
+    TableSchema {
+        id: 0,
+        name: def.name.clone(),
+        columns: def
+            .columns
+            .iter()
+            .map(|(name, col_type)| ColumnDef {
+                name: name.clone(),
+                col_type: *col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+            })
+            .collect(),
+        pk_idx: 0,
+        indexes: Vec::new(),
+        next_index_id: 1,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        valid_time: None,
+    }
+}
+
+const MV_DEF_MAGIC: &[u8; 4] = b"AXMV";
+const MV_DEF_VERSION: u8 = 1;
+
+fn encode_materialized_view_def(def: &MaterializedViewDef) -> Vec<u8> {
+    let schema_bytes = materialized_view_schema(def).encode();
+    let mut out = Vec::with_capacity(32 + schema_bytes.len() + def.query_sql.len());
+    out.extend_from_slice(MV_DEF_MAGIC);
+    out.push(MV_DEF_VERSION);
+    out.extend_from_slice(&(schema_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_bytes);
+    push_len_str(&mut out, &def.query_sql);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn read_mv_str<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    what: &str,
+) -> Result<&'a str, SchemaError> {
+    let len_end = pos
+        .checked_add(4)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| SchemaError::CorruptCatalog(format!("truncated {what}")))?;
+    let len = u32::from_le_bytes(bytes[*pos..len_end].try_into().unwrap()) as usize;
+    *pos = len_end;
+    let end = pos
+        .checked_add(len)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| SchemaError::CorruptCatalog(format!("truncated {what}")))?;
+    let s = std::str::from_utf8(&bytes[*pos..end])
+        .map_err(|_| SchemaError::CorruptCatalog(format!("invalid UTF-8 in {what}")))?;
+    *pos = end;
+    Ok(s)
+}
+
+fn decode_materialized_view_def(bytes: &[u8]) -> Result<MaterializedViewDef, SchemaError> {
+    if bytes.len() < 4 + 1 + 4 + 4 {
+        return Err(SchemaError::CorruptCatalog(
+            "truncated materialized view definition".to_string(),
+        ));
+    }
+    if &bytes[..4] != MV_DEF_MAGIC || bytes[4] != MV_DEF_VERSION {
+        return Err(SchemaError::CorruptCatalog(
+            "invalid materialized view definition magic or version".to_string(),
+        ));
+    }
+    let body_end = bytes.len() - 4;
+    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+    if crc32c(&bytes[..body_end]) != stored_crc {
+        return Err(SchemaError::CorruptCatalog(
+            "materialized view definition CRC32C mismatch".to_string(),
+        ));
+    }
+    let mut pos = 5usize;
+    let schema_len_end = pos
+        .checked_add(4)
+        .filter(|end| *end <= body_end)
+        .ok_or_else(|| {
+            SchemaError::CorruptCatalog("truncated materialized view schema length".to_string())
+        })?;
+    let schema_len = u32::from_le_bytes(bytes[pos..schema_len_end].try_into().unwrap()) as usize;
+    pos = schema_len_end;
+    let schema_end = pos.checked_add(schema_len).filter(|end| *end <= body_end).ok_or_else(|| {
+        SchemaError::CorruptCatalog("truncated materialized view schema".to_string())
+    })?;
+    let schema = TableSchema::decode(&bytes[pos..schema_end])?;
+    pos = schema_end;
+    let query_sql = read_mv_str(
+        &bytes[..body_end],
+        &mut pos,
+        "materialized view query",
+    )?
+    .to_string();
+    if pos != body_end {
+        return Err(SchemaError::CorruptCatalog(
+            "trailing bytes in materialized view definition".to_string(),
+        ));
+    }
+    let columns = schema
+        .columns
+        .into_iter()
+        .map(|col| (col.name, col.col_type))
+        .collect();
+    Ok(MaterializedViewDef {
+        name: schema.name,
+        query_sql,
+        columns,
+    })
+}
+
+fn fingerprint_with_mvs(schemas: &[TableSchema], mvs: &[MaterializedViewDef]) -> u64 {
+    let mut hash = schema_fingerprint(schemas);
+    let mut ordered: Vec<&MaterializedViewDef> = mvs.iter().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in ordered.windows(2) {
+        assert!(
+            pair[0].name != pair[1].name,
+            "catalog cannot contain duplicate materialized view names"
+        );
+    }
+    for def in ordered {
+        let encoded = encode_materialized_view_def(def);
+        for byte in (encoded.len() as u64)
+            .to_le_bytes()
+            .iter()
+            .chain(encoded.iter())
+        {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 fn push_len_str(out: &mut Vec<u8>, value: &str) {
@@ -583,6 +727,30 @@ impl<E: Environment> TableEngine<E> {
         Ok(schemas)
     }
 
+    fn all_materialized_view_defs(&self) -> Result<Vec<MaterializedViewDef>, SchemaError> {
+        let (start, end) = catalog_mv_bounds();
+        let prefix = b"__cat:mv:";
+        let pairs = self.store.scan(&start, &end)?;
+        let mut defs = Vec::with_capacity(pairs.len());
+        for (key, raw) in pairs {
+            let name_bytes = key.get(prefix.len()..).ok_or_else(|| {
+                SchemaError::CorruptCatalog("invalid materialized view catalog key".to_string())
+            })?;
+            let name = std::str::from_utf8(name_bytes).map_err(|_| {
+                SchemaError::CorruptCatalog("invalid materialized view name UTF-8".to_string())
+            })?;
+            let def = decode_materialized_view_def(&raw)?;
+            if def.name != name {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "materialized view catalog key/name mismatch: key \"{name}\" contains \"{}\"",
+                    def.name
+                )));
+            }
+            defs.push(def);
+        }
+        Ok(defs)
+    }
+
     fn stored_catalog_info(&self) -> Result<Option<CatalogInfo>, SchemaError> {
         match self.store.get(&catalog_meta_key())? {
             Some(bytes) => Ok(Some(decode_catalog_info(&bytes)?)),
@@ -592,10 +760,12 @@ impl<E: Environment> TableEngine<E> {
 
     fn validate_catalog(&self) -> Result<(), SchemaError> {
         let schemas = self.all_schemas()?;
+        let mvs = self.all_materialized_view_defs()?;
         match self.stored_catalog_info()? {
             Some(info) => {
-                let current = schema_fingerprint(&schemas);
-                let legacy_match = info.fingerprint != current
+                let current = fingerprint_with_mvs(&schemas, &mvs);
+                let legacy_match = mvs.is_empty()
+                    && info.fingerprint != current
                     && ((1..=7u8)
                         .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v))
                         || [
@@ -613,7 +783,7 @@ impl<E: Environment> TableEngine<E> {
                     ));
                 }
             }
-            None if !schemas.is_empty() => {
+            None if !schemas.is_empty() || !mvs.is_empty() => {
                 return Err(SchemaError::CorruptCatalog(
                     "missing catalog metadata".to_string(),
                 ));
@@ -629,10 +799,11 @@ impl<E: Environment> TableEngine<E> {
             Some(info) => Ok(info),
             None => {
                 let schemas = self.all_schemas()?;
+                let mvs = self.all_materialized_view_defs()?;
                 Ok(CatalogInfo {
                     format_version: CATALOG_FORMAT_VERSION,
                     schema_version: 0,
-                    fingerprint: schema_fingerprint(&schemas),
+                    fingerprint: fingerprint_with_mvs(&schemas, &mvs),
                 })
             }
         }
@@ -650,6 +821,7 @@ impl<E: Environment> TableEngine<E> {
         } else {
             schemas.push(updated);
         }
+        let mvs = self.all_materialized_view_defs()?;
         let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
         let schema_version = previous
             .checked_add(1)
@@ -659,7 +831,7 @@ impl<E: Environment> TableEngine<E> {
         Ok(CatalogInfo {
             format_version: CATALOG_FORMAT_VERSION,
             schema_version,
-            fingerprint: schema_fingerprint(&schemas),
+            fingerprint: fingerprint_with_mvs(&schemas, &mvs),
         })
     }
 
@@ -1583,10 +1755,14 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub fn get_table(&self, name: &str) -> Result<TableSchema, SchemaError> {
-        let bytes = self
-            .store
-            .get(&catalog_table_key(name))?
-            .ok_or_else(|| SchemaError::TableNotFound(name.to_string()))?;
+        let Some(bytes) = self.store.get(&catalog_table_key(name))? else {
+            if self.store.get(&catalog_mv_key(name))?.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "\"{name}\" is a materialized view, not a table; use DROP/REFRESH MATERIALIZED VIEW or query it with SELECT"
+                )));
+            }
+            return Err(SchemaError::TableNotFound(name.to_string()));
+        };
         TableSchema::decode(&bytes)
     }
 
@@ -1676,6 +1852,13 @@ impl<E: Environment> TableEngine<E> {
                 return self.get_table(name);
             }
             return Err(SchemaError::TableAlreadyExists(name.to_string()));
+        }
+        if self.store.get(&catalog_view_key(name))?.is_some()
+            || self.store.get(&catalog_mv_key(name))?.is_some()
+        {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create table \"{name}\": a view or materialized view with that name exists"
+            )));
         }
 
         if columns.is_empty() {
@@ -1887,6 +2070,11 @@ impl<E: Environment> TableEngine<E> {
                 "cannot create view \"{name}\": a table with that name exists"
             )));
         }
+        if self.store.get(&catalog_mv_key(name))?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create view \"{name}\": a materialized view with that name exists"
+            )));
+        }
         let existed = self.store.get(&catalog_view_key(name))?.is_some();
         if existed && !replace {
             if if_not_exists {
@@ -1903,13 +2091,274 @@ impl<E: Environment> TableEngine<E> {
 
     pub fn drop_view(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
         if self.store.get(&catalog_view_key(name))?.is_none() {
+            if self.store.get(&catalog_mv_key(name))?.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "\"{name}\" is a materialized view; use DROP MATERIALIZED VIEW"
+                )));
+            }
             if if_exists {
                 return Ok(());
             }
             return Err(SchemaError::ViewNotFound(name.to_string()));
         }
+        self.ensure_mv_dependencies_not_referencing(name)?;
         let mut batch = WriteBatch::new();
         batch.delete(catalog_view_key(name));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    fn ensure_mv_dependencies_not_referencing(&self, object_name: &str) -> Result<(), SchemaError> {
+        for def in self.all_materialized_view_defs()? {
+            if crate::sql::sql_references_table(&def.query_sql, object_name)? {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot drop \"{object_name}\": referenced by materialized view \"{}\"",
+                    def.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_no_mv_dependency_for_schema_change(
+        &self,
+        table: &str,
+        action: &str,
+    ) -> Result<(), SchemaError> {
+        for def in self.all_materialized_view_defs()? {
+            if crate::sql::sql_references_table(&def.query_sql, table)? {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot {action} on table \"{table}\": referenced by materialized view \"{}\"; drop the materialized view first",
+                    def.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_materialized_view(
+        &self,
+        name: &str,
+    ) -> Result<Option<MaterializedViewDef>, SchemaError> {
+        let Some(bytes) = self.store.get(&catalog_mv_key(name))? else {
+            return Ok(None);
+        };
+        let def = decode_materialized_view_def(&bytes)?;
+        if def.name != name {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "materialized view catalog key/name mismatch: key \"{name}\" contains \"{}\"",
+                def.name
+            )));
+        }
+        Ok(Some(def))
+    }
+
+    pub fn list_materialized_views(&self) -> Result<Vec<String>, SchemaError> {
+        Ok(self
+            .all_materialized_view_defs()?
+            .into_iter()
+            .map(|def| def.name)
+            .collect())
+    }
+
+    pub fn load_materialized_view_rows(
+        &self,
+        def: &MaterializedViewDef,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let (start, end) = catalog_mv_row_bounds(&def.name);
+        let pairs = self.store.scan(&start, &end)?;
+        let prefix = catalog_mv_row_prefix(&def.name);
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (expected_idx, (key, raw)) in pairs.into_iter().enumerate() {
+            let suffix = key.get(prefix.len()..).ok_or_else(|| {
+                SchemaError::CorruptCatalog("invalid materialized view row key".to_string())
+            })?;
+            if suffix.len() != 8 {
+                return Err(SchemaError::CorruptCatalog(
+                    "invalid materialized view row key".to_string(),
+                ));
+            }
+            let idx = u64::from_be_bytes(suffix.try_into().unwrap());
+            if idx != expected_idx as u64 {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "materialized view \"{}\" has a row index gap at {expected_idx}",
+                    def.name
+                )));
+            }
+            let row = decode_row(&raw)?;
+            if row.len() != def.columns.len() {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "materialized view \"{}\" row has {} columns, expected {}",
+                    def.name,
+                    row.len(),
+                    def.columns.len()
+                )));
+            }
+            for (value, (_, col_type)) in row.iter().zip(&def.columns) {
+                if !value.matches_type(*col_type) {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "materialized view \"{}\" row value {value:?} does not match column type {col_type:?}",
+                        def.name
+                    )));
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    pub fn create_materialized_view(
+        &mut self,
+        def: &MaterializedViewDef,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_table_key(&def.name))?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create materialized view \"{}\": a table with that name exists",
+                def.name
+            )));
+        }
+        if self.store.get(&catalog_view_key(&def.name))?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "cannot create materialized view \"{}\": a view with that name exists",
+                def.name
+            )));
+        }
+        if self.store.get(&catalog_mv_key(&def.name))?.is_some() {
+            return Err(SchemaError::MaterializedViewAlreadyExists(
+                def.name.clone(),
+            ));
+        }
+        if def.columns.is_empty() {
+            return Err(SchemaError::ParseError(format!(
+                "materialized view \"{}\" must have at least one column",
+                def.name
+            )));
+        }
+        for row in rows {
+            if row.len() != def.columns.len() {
+                return Err(SchemaError::ParseError(format!(
+                    "materialized view \"{}\" row width does not match its schema",
+                    def.name
+                )));
+            }
+        }
+        let mut mvs = self.all_materialized_view_defs()?;
+        mvs.push(def.clone());
+        let schemas = self.all_schemas()?;
+        let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
+        let schema_version = previous
+            .checked_add(1)
+            .ok_or_else(|| SchemaError::CorruptCatalog("schema version overflow".to_string()))?;
+        let meta = CatalogInfo {
+            format_version: CATALOG_FORMAT_VERSION,
+            schema_version,
+            fingerprint: fingerprint_with_mvs(&schemas, &mvs),
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_mv_key(&def.name), encode_materialized_view_def(def));
+        for (idx, row) in rows.iter().enumerate() {
+            batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
+        }
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn refresh_materialized_view(
+        &mut self,
+        def: &MaterializedViewDef,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_mv_key(&def.name))?.is_none() {
+            return Err(SchemaError::MaterializedViewNotFound(def.name.clone()));
+        }
+        for row in rows {
+            if row.len() != def.columns.len() {
+                return Err(SchemaError::ParseError(format!(
+                    "materialized view \"{}\" row width does not match its schema",
+                    def.name
+                )));
+            }
+        }
+        let (start, end) = catalog_mv_row_bounds(&def.name);
+        let existing = self.store.scan(&start, &end)?;
+        let mut batch = WriteBatch::new();
+        for (key, _) in existing {
+            batch.delete(key);
+        }
+        batch.put(catalog_mv_key(&def.name), encode_materialized_view_def(def));
+        for (idx, row) in rows.iter().enumerate() {
+            batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
+        }
+        self.store.apply_batch(&batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn drop_materialized_view(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        if self.store.get(&catalog_mv_key(name))?.is_none() {
+            if self.store.get(&catalog_table_key(name))?.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot drop materialized view \"{name}\": a table with that name exists"
+                )));
+            }
+            if self.store.get(&catalog_view_key(name))?.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot drop materialized view \"{name}\": a view with that name exists"
+                )));
+            }
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::MaterializedViewNotFound(name.to_string()));
+        }
+        for def in self.all_materialized_view_defs()? {
+            if def.name != name && crate::sql::sql_references_table(&def.query_sql, name)? {
+                return Err(SchemaError::ParseError(format!(
+                    "cannot drop materialized view \"{name}\": referenced by materialized view \"{}\"",
+                    def.name
+                )));
+            }
+        }
+        for view_name in self.list_views()? {
+            if let Some(sql) = self.get_view_sql(&view_name)? {
+                if crate::sql::sql_references_table(&sql, name)? {
+                    return Err(SchemaError::ParseError(format!(
+                        "cannot drop materialized view \"{name}\": referenced by view \"{view_name}\""
+                    )));
+                }
+            }
+        }
+        let remaining: Vec<MaterializedViewDef> = self
+            .all_materialized_view_defs()?
+            .into_iter()
+            .filter(|def| def.name != name)
+            .collect();
+        let schemas = self.all_schemas()?;
+        let previous = self.stored_catalog_info()?.map_or(0, |i| i.schema_version);
+        let schema_version = previous
+            .checked_add(1)
+            .ok_or_else(|| SchemaError::CorruptCatalog("schema version overflow".to_string()))?;
+        let meta = CatalogInfo {
+            format_version: CATALOG_FORMAT_VERSION,
+            schema_version,
+            fingerprint: fingerprint_with_mvs(&schemas, &remaining),
+        };
+        let (start, end) = catalog_mv_row_bounds(name);
+        let existing = self.store.scan(&start, &end)?;
+        let mut batch = WriteBatch::new();
+        for (key, _) in existing {
+            batch.delete(key);
+        }
+        batch.delete(catalog_mv_key(name));
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         Ok(())
@@ -2376,6 +2825,10 @@ impl<E: Environment> TableEngine<E> {
                 "cannot drop primary key column \"{column_name}\""
             )));
         }
+        self.ensure_no_mv_dependency_for_schema_change(
+            table,
+            &format!("drop column \"{column_name}\""),
+        )?;
         if schema.valid_time.as_ref().is_some_and(|vt| {
             vt.from_column == column_name || vt.to_column == column_name
         }) {
@@ -2479,6 +2932,10 @@ impl<E: Environment> TableEngine<E> {
         if original.column_index(new_name).is_some() {
             return Err(SchemaError::DuplicateColumn(new_name.to_string()));
         }
+        self.ensure_no_mv_dependency_for_schema_change(
+            table,
+            &format!("rename column \"{old_name}\""),
+        )?;
         if crate::sql::generated_columns_reference(&original, old_name)? {
             return Err(SchemaError::ParseError(format!(
                 "cannot rename column \"{old_name}\": referenced by generated column"
@@ -2542,10 +2999,11 @@ impl<E: Environment> TableEngine<E> {
         let schema_version = previous.checked_add(1).ok_or_else(|| {
             SchemaError::CorruptCatalog("schema version overflow".to_string())
         })?;
+        let mvs = self.all_materialized_view_defs()?;
         let meta = CatalogInfo {
             format_version: CATALOG_FORMAT_VERSION,
             schema_version,
-            fingerprint: schema_fingerprint(&schemas),
+            fingerprint: fingerprint_with_mvs(&schemas, &mvs),
         };
         let mut batch = WriteBatch::new();
         for schema in &schemas {
@@ -2588,6 +3046,7 @@ impl<E: Environment> TableEngine<E> {
             Err(SchemaError::TableNotFound(_)) if if_exists => return Ok(()),
             Err(err) => return Err(err),
         };
+        self.ensure_mv_dependencies_not_referencing(table)?;
         for child in self.all_schemas()? {
             for fk in &child.foreign_keys {
                 if fk.ref_table == table {
@@ -2636,10 +3095,11 @@ impl<E: Environment> TableEngine<E> {
         let schema_version = previous.checked_add(1).ok_or_else(|| {
             SchemaError::CorruptCatalog("schema version overflow".to_string())
         })?;
+        let mvs = self.all_materialized_view_defs()?;
         let meta = CatalogInfo {
             format_version: CATALOG_FORMAT_VERSION,
             schema_version,
-            fingerprint: schema_fingerprint(&remaining),
+            fingerprint: fingerprint_with_mvs(&remaining, &mvs),
         };
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         self.store.apply_batch(&batch)?;

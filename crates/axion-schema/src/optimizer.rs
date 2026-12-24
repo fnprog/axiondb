@@ -438,6 +438,7 @@ fn predicate_selectivity(predicate: &Predicate) -> f64 {
             (values.len() as f64 * 0.1).min(0.5).max(0.01)
         }
         Predicate::Between { .. } => 0.1,
+        Predicate::ExprBool { .. } => 0.5,
         Predicate::And(subs) => subs
             .iter()
             .map(predicate_selectivity)
@@ -534,6 +535,86 @@ fn scalar_arg_key(arg: &ScalarArg) -> String {
             func,
             args.iter().map(scalar_arg_key).collect::<Vec<_>>().join(",")
         ),
+        ScalarArg::Binary { op, left, right } => format!(
+            "b:{op:?}({},{})",
+            scalar_arg_key(left),
+            scalar_arg_key(right)
+        ),
+        ScalarArg::Neg(expr) => format!("neg({})", scalar_arg_key(expr)),
+        ScalarArg::Cast { expr, target } => {
+            format!("cast:{}:{}", scalar_arg_key(expr), target.to_tag())
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => format!(
+            "case({};{};{})",
+            operand.as_ref().map_or_else(String::new, |e| scalar_arg_key(e)),
+            whens
+                .iter()
+                .map(|(c, r)| format!("{}:{}", scalar_arg_key(c), scalar_arg_key(r)))
+                .collect::<Vec<_>>()
+                .join(","),
+            else_expr
+                .as_ref()
+                .map_or_else(String::new, |e| scalar_arg_key(e))
+        ),
+        ScalarArg::Compare { left, op, right } => format!(
+            "cmp:{}:{}:{}",
+            scalar_arg_key(left),
+            cmp_op_key(op),
+            scalar_arg_key(right)
+        ),
+        ScalarArg::LogicalAnd(left, right) => {
+            format!("and({},{})", scalar_arg_key(left), scalar_arg_key(right))
+        }
+        ScalarArg::LogicalOr(left, right) => {
+            format!("or({},{})", scalar_arg_key(left), scalar_arg_key(right))
+        }
+        ScalarArg::LogicalNot(expr) => format!("not({})", scalar_arg_key(expr)),
+        ScalarArg::IsNull { expr, negated } => {
+            format!("isnull:{negated}:{}", scalar_arg_key(expr))
+        }
+        ScalarArg::IsBool {
+            expr,
+            value,
+            negated,
+        } => format!("isbool:{value}:{negated}:{}", scalar_arg_key(expr)),
+        ScalarArg::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => format!(
+            "like:{case_insensitive}:{negated}:{}:{}",
+            scalar_arg_key(expr),
+            scalar_arg_key(pattern)
+        ),
+        ScalarArg::InList {
+            expr,
+            values,
+            negated,
+        } => format!(
+            "in:{negated}:{}:{}",
+            scalar_arg_key(expr),
+            values
+                .iter()
+                .map(scalar_arg_key)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        ScalarArg::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => format!(
+            "between:{negated}:{}:{}:{}",
+            scalar_arg_key(expr),
+            scalar_arg_key(low),
+            scalar_arg_key(high)
+        ),
     }
 }
 
@@ -615,6 +696,7 @@ pub(crate) fn predicate_key(predicate: &Predicate) -> String {
             format!("cmpsub:{col}:{}:{stmt:?}", cmp_op_key(op))
         }
         Predicate::Exists { negated, stmt } => format!("exists:{negated}:{stmt:?}"),
+        Predicate::ExprBool { expr } => format!("expr:{}", scalar_arg_key(expr)),
     }
 }
 
@@ -1345,12 +1427,58 @@ fn resolve_column_source_ids(sources: &[&SourceNode], col: &str) -> Option<Vec<u
 fn collect_scalar_arg_columns(arg: &ScalarArg, out: &mut Vec<String>) {
     match arg {
         ScalarArg::Column(name) => out.push(name.clone()),
+        ScalarArg::Literal(_) | ScalarArg::Param(_) => {}
         ScalarArg::Scalar { args, .. } => {
             for arg in args {
                 collect_scalar_arg_columns(arg, out);
             }
         }
-        ScalarArg::Literal(_) | ScalarArg::Param(_) => {}
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            collect_scalar_arg_columns(left, out);
+            collect_scalar_arg_columns(right, out);
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            collect_scalar_arg_columns(left, out);
+            collect_scalar_arg_columns(right, out);
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => collect_scalar_arg_columns(expr, out),
+        ScalarArg::Like { expr, pattern, .. } => {
+            collect_scalar_arg_columns(expr, out);
+            collect_scalar_arg_columns(pattern, out);
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            collect_scalar_arg_columns(expr, out);
+            for value in values {
+                collect_scalar_arg_columns(value, out);
+            }
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            collect_scalar_arg_columns(expr, out);
+            collect_scalar_arg_columns(low, out);
+            collect_scalar_arg_columns(high, out);
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(expr) = operand {
+                collect_scalar_arg_columns(expr, out);
+            }
+            for (cond, result) in whens {
+                collect_scalar_arg_columns(cond, out);
+                collect_scalar_arg_columns(result, out);
+            }
+            if let Some(expr) = else_expr {
+                collect_scalar_arg_columns(expr, out);
+            }
+        }
     }
 }
 
@@ -1373,6 +1501,7 @@ fn collect_key_columns(key: &KeyExpr, out: &mut Vec<String>) {
                 collect_scalar_arg_columns(arg, out);
             }
         }
+        KeyExpr::Expr(expr) => collect_scalar_arg_columns(expr, out),
         KeyExpr::Ordinal(_) => {}
     }
 }
@@ -1404,6 +1533,7 @@ fn collect_shape_columns(shape: &PlanShape, out: &mut Vec<String>, all: &mut boo
                             collect_scalar_arg_columns(arg, out);
                         }
                     }
+                    SelectItem::Expr { expr, .. } => collect_scalar_arg_columns(expr, out),
                     SelectItem::Window { expr, .. } => {
                         collect_window_columns(&expr.func, out);
                         out.extend(expr.partition_by.iter().cloned());
@@ -1455,6 +1585,10 @@ fn predicate_columns_into(predicate: &Predicate, out: &mut Vec<String>) -> bool 
             for arg in args {
                 collect_scalar_arg_columns(arg, out);
             }
+            true
+        }
+        Predicate::ExprBool { expr } => {
+            collect_scalar_arg_columns(expr, out);
             true
         }
         Predicate::And(subs) | Predicate::Or(subs) => {
@@ -1509,6 +1643,7 @@ fn is_pushdown_safe(predicate: &Predicate) -> bool {
         | Predicate::Between { .. } => true,
         Predicate::Const(_) => false,
         Predicate::ScalarCmp { .. } => false,
+        Predicate::ExprBool { .. } => false,
         Predicate::And(subs) | Predicate::Or(subs) => subs.iter().all(is_pushdown_safe),
         Predicate::Not(sub) => is_pushdown_safe(sub),
         Predicate::InSubquery { .. }

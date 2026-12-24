@@ -90,6 +90,37 @@ pub fn catalog_view_bounds() -> (Vec<u8>, Vec<u8>) {
     (b"__cat:view:".to_vec(), b"__cat:view;".to_vec())
 }
 
+pub fn catalog_mv_key(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + name.len());
+    out.extend_from_slice(b"__cat:mv:");
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+pub fn catalog_mv_bounds() -> (Vec<u8>, Vec<u8>) {
+    (b"__cat:mv:".to_vec(), b"__cat:mv;".to_vec())
+}
+
+pub fn catalog_mv_row_prefix(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + name.len());
+    out.extend_from_slice(b"__cat:mvrow:");
+    out.extend_from_slice(name.as_bytes());
+    out.push(b':');
+    out
+}
+
+pub fn catalog_mv_row_key(name: &str, row_idx: u64) -> Vec<u8> {
+    let mut out = catalog_mv_row_prefix(name);
+    out.extend_from_slice(&row_idx.to_be_bytes());
+    out
+}
+
+pub fn catalog_mv_row_bounds(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let start = catalog_mv_row_prefix(name);
+    let end = prefix_end(&start);
+    (start, end)
+}
+
 pub fn catalog_trigger_key(name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + name.len());
     out.extend_from_slice(b"__cat:trigger:");

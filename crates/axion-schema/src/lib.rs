@@ -20,7 +20,8 @@ pub use stats::{
 };
 pub use types::{
     cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef,
-    IndexDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    IndexDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent,
+    ValidTimeDef, Value,
 };
 pub use axion_storage::IsolationLevel;
 

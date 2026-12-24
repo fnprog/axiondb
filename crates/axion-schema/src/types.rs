@@ -397,6 +397,14 @@ pub struct ColumnDef {
     pub generated: Option<String>,
 }
 
+/// Catalog definition of a materialized SQL query and its column schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedViewDef {
+    pub name: String,
+    pub query_sql: String,
+    pub columns: Vec<(String, ColumnType)>,
+}
+
 /// Catalog definition of a SQL user-defined function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDef {
@@ -1190,6 +1198,8 @@ pub enum SchemaError {
     TableNotFound(String),
     ViewAlreadyExists(String),
     ViewNotFound(String),
+    MaterializedViewAlreadyExists(String),
+    MaterializedViewNotFound(String),
     TriggerAlreadyExists(String),
     TriggerNotFound(String),
     TriggerRecursionExceeded(usize),
@@ -1229,11 +1239,14 @@ impl SchemaError {
             SchemaError::TableAlreadyExists(_)
             | SchemaError::IndexAlreadyExists(_)
             | SchemaError::ViewAlreadyExists(_)
+            | SchemaError::MaterializedViewAlreadyExists(_)
             | SchemaError::TriggerAlreadyExists(_)
             | SchemaError::ChangefeedAlreadyExists(_) => "42P07",
             SchemaError::FunctionAlreadyExists(_) => "42723",
             SchemaError::FunctionNotFound(_) => "42883",
-            SchemaError::TableNotFound(_) | SchemaError::ViewNotFound(_) => "42P01",
+            SchemaError::TableNotFound(_)
+            | SchemaError::ViewNotFound(_)
+            | SchemaError::MaterializedViewNotFound(_) => "42P01",
             SchemaError::TriggerNotFound(_) | SchemaError::ChangefeedNotFound(_) => "42704",
             SchemaError::ChangeCursorExpired { .. } => "22023",
             SchemaError::TriggerRecursionExceeded(_) => "54001",
@@ -1265,6 +1278,12 @@ impl fmt::Display for SchemaError {
             SchemaError::TableNotFound(t) => write!(f, "table \"{t}\" does not exist"),
             SchemaError::ViewAlreadyExists(v) => write!(f, "view \"{v}\" already exists"),
             SchemaError::ViewNotFound(v) => write!(f, "view \"{v}\" does not exist"),
+            SchemaError::MaterializedViewAlreadyExists(v) => {
+                write!(f, "materialized view \"{v}\" already exists")
+            }
+            SchemaError::MaterializedViewNotFound(v) => {
+                write!(f, "materialized view \"{v}\" does not exist")
+            }
             SchemaError::TriggerAlreadyExists(t) => write!(f, "trigger \"{t}\" already exists"),
             SchemaError::TriggerNotFound(t) => write!(f, "trigger \"{t}\" does not exist"),
             SchemaError::TriggerRecursionExceeded(max) => write!(
