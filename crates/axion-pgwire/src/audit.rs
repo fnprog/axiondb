@@ -1,11 +1,16 @@
 //! Deterministic structured audit trail for SQL executions.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use axion_hal::{Environment, IoResult, StorageFile};
+use axion_hal::{Environment, IoError, IoResult, StorageFile};
 
 use crate::auth::PgRole;
+use crate::json::{parse_json, JsonValue};
+use crate::persist;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
@@ -18,8 +23,15 @@ pub struct AuditRecord {
 }
 
 #[derive(Debug, Default)]
+struct AuditState {
+    entries: Vec<AuditRecord>,
+    file_path: Option<PathBuf>,
+    dirty: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct AuditLog {
-    entries: Mutex<Vec<AuditRecord>>,
+    state: Mutex<AuditState>,
 }
 
 fn escape_json(value: &str) -> String {
@@ -40,9 +52,92 @@ fn escape_json(value: &str) -> String {
     out
 }
 
+fn record_json_line(record: &AuditRecord) -> String {
+    format!(
+        "{{\"seq\":{},\"user\":\"{}\",\"role\":\"{}\",\"sql\":\"{}\",\"success\":{},\"detail\":\"{}\"}}",
+        record.seq,
+        escape_json(&record.user),
+        escape_json(&record.role),
+        escape_json(&record.sql),
+        record.success,
+        escape_json(&record.detail)
+    )
+}
+
+fn parse_jsonl(text: &str) -> Result<Vec<AuditRecord>, String> {
+    let mut records = Vec::new();
+    let mut last_seq = 0u64;
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = parse_json(trimmed)
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?;
+        let obj = value
+            .as_object()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?;
+        let field = |name: &str| -> Result<&JsonValue, String> {
+            obj.get(name)
+                .ok_or_else(|| format!("line {}: missing field {name}", line_idx + 1))
+        };
+        let seq = field("seq")?.as_u64().map_err(|err| format!("line {}: {err}", line_idx + 1))?;
+        if seq == 0 || seq <= last_seq {
+            return Err(format!(
+                "line {}: audit seq must be positive and strictly increasing",
+                line_idx + 1
+            ));
+        }
+        last_seq = seq;
+        let user = field("user")?
+            .as_str()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?
+            .to_string();
+        let role = field("role")?
+            .as_str()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?
+            .to_string();
+        let sql = field("sql")?
+            .as_str()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?
+            .to_string();
+        let success = field("success")?
+            .as_bool()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?;
+        let detail = field("detail")?
+            .as_str()
+            .map_err(|err| format!("line {}: {err}", line_idx + 1))?
+            .to_string();
+        records.push(AuditRecord {
+            seq,
+            user,
+            role,
+            sql,
+            success,
+            detail,
+        });
+    }
+    Ok(records)
+}
+
 impl AuditLog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_file_path(&self, path: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .file_path = Some(path.into());
+    }
+
+    pub fn file_path(&self) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .file_path
+            .clone()
     }
 
     pub fn record(
@@ -53,41 +148,44 @@ impl AuditLog {
         success: bool,
         detail: impl Into<String>,
     ) {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let seq = entries.len() as u64 + 1;
-        entries.push(AuditRecord {
+        let seq = state
+            .entries
+            .last()
+            .map_or(1, |record| record.seq.saturating_add(1));
+        let record = AuditRecord {
             seq,
             user: user.to_string(),
             role: role.as_str().to_string(),
             sql: sql.to_string(),
             success,
             detail: detail.into(),
-        });
+        };
+        state.entries.push(record.clone());
+        if let Some(path) = state.file_path.clone() {
+            let line = format!("{}\n", record_json_line(&record));
+            if persist::append_line_atomic(&path, &line).is_err() {
+                state.dirty = true;
+            }
+        }
     }
 
     pub fn entries(&self) -> Vec<AuditRecord> {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
             .clone()
     }
 
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
         for record in self.entries() {
-            let _ = writeln!(
-                out,
-                "{{\"seq\":{},\"user\":\"{}\",\"role\":\"{}\",\"sql\":\"{}\",\"success\":{},\"detail\":\"{}\"}}",
-                record.seq,
-                escape_json(&record.user),
-                escape_json(&record.role),
-                escape_json(&record.sql),
-                record.success,
-                escape_json(&record.detail)
-            );
+            out.push_str(&record_json_line(&record));
+            out.push('\n');
         }
         out
     }
@@ -98,19 +196,77 @@ impl AuditLog {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"seq\":{},\"user\":\"{}\",\"role\":\"{}\",\"sql\":\"{}\",\"success\":{},\"detail\":\"{}\"}}",
-                record.seq,
-                escape_json(&record.user),
-                escape_json(&record.role),
-                escape_json(&record.sql),
-                record.success,
-                escape_json(&record.detail)
-            );
+            out.push_str(&record_json_line(&record));
         }
         out.push_str("]}");
         out
+    }
+
+    /// Replaces the in-memory audit entries from JSON Lines text, failing closed on corruption.
+    pub fn load_jsonl_str(&mut self, text: &str) -> IoResult<usize> {
+        let records = parse_jsonl(text).map_err(IoError::InvalidInput)?;
+        let count = records.len();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries = records;
+        state.dirty = false;
+        Ok(count)
+    }
+
+    /// Loads audit entries from a HAL `Environment` file.
+    pub fn load_jsonl<E: Environment>(&mut self, env: &mut E, path: &str) -> IoResult<usize> {
+        if !env.file_exists(path) {
+            return Err(IoError::NotFound);
+        }
+        let file = env.open_file(path)?;
+        let len = file.len()?;
+        let len = usize::try_from(len)
+            .map_err(|_| IoError::InvalidInput("audit file too large".to_string()))?;
+        let mut bytes = vec![0u8; len];
+        if len > 0 {
+            file.read_exact_at(0, &mut bytes)?;
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| IoError::InvalidInput("audit file is not UTF-8".to_string()))?;
+        self.load_jsonl_str(text)
+    }
+
+    /// Loads audit JSONL from an OS file and configures future records to append to it.
+    pub fn load_jsonl_file(&mut self, path: &Path) -> io::Result<usize> {
+        let text = fs::read_to_string(path)?;
+        let records = parse_jsonl(&text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let count = records.len();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries = records;
+        state.file_path = Some(path.to_path_buf());
+        state.dirty = false;
+        Ok(count)
+    }
+
+    /// Appends one record as a durable JSONL line through a HAL environment.
+    pub fn append_jsonl<E: Environment>(
+        &self,
+        env: &mut E,
+        path: &str,
+        record: &AuditRecord,
+    ) -> IoResult<()> {
+        let mut file = env.open_file(path)?;
+        let len = file.len()?;
+        let line = format!("{}\n", record_json_line(record));
+        file.write_all_at(len, line.as_bytes())?;
+        file.sync_all()
+    }
+
+    /// Appends one record as a durable JSONL line to an OS file.
+    pub fn append_jsonl_file(path: &Path, record: &AuditRecord) -> io::Result<()> {
+        let line = format!("{}\n", record_json_line(record));
+        persist::append_line_atomic(path, &line)
     }
 
     /// Atomically persists the audit trail as JSON Lines through the HAL environment.
@@ -125,6 +281,33 @@ impl AuditLog {
         }
         env.rename_file(&tmp, path)?;
         Ok(())
+    }
+
+    /// Atomically rewrites the full audit JSONL snapshot to an OS file.
+    pub fn persist_jsonl_file(&self, path: &Path) -> io::Result<()> {
+        let bytes = self.to_jsonl();
+        persist::write_atomic(path, bytes.as_bytes())
+    }
+
+    /// Flushes the full loaded/recorded audit trail to the configured file, if any.
+    pub fn flush_file(&self) -> io::Result<()> {
+        let (path, entries) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(path) = state.file_path.clone() else {
+                return Ok(());
+            };
+            state.dirty = false;
+            (path, state.entries.clone())
+        };
+        let mut bytes = String::new();
+        for record in &entries {
+            bytes.push_str(&record_json_line(record));
+            bytes.push('\n');
+        }
+        persist::write_atomic(&path, bytes.as_bytes())
     }
 }
 
@@ -146,10 +329,47 @@ mod tests {
 
         let mut env = SimEnv::new(6100, FaultConfig::lossless());
         log.persist_jsonl(&mut env, "audit.jsonl").unwrap();
-        let file = env.open_file("audit.jsonl").unwrap();
-        let len = file.len().unwrap() as usize;
-        let mut bytes = vec![0u8; len];
-        file.read_exact_at(0, &mut bytes).unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), jsonl);
+        let mut loaded = AuditLog::new();
+        assert_eq!(loaded.load_jsonl(&mut env, "audit.jsonl").unwrap(), 2);
+        assert_eq!(loaded.entries(), log.entries());
+        loaded.record("carol", PgRole::Admin, "SELECT 1;", true, "ok");
+        assert_eq!(loaded.entries().last().unwrap().seq, 3);
+
+        let mut bad = AuditLog::new();
+        assert!(bad.load_jsonl_str("{\"seq\":1}\n").is_err());
+        assert!(bad.load_jsonl_str("not json").is_err());
+        assert!(bad.load_jsonl_str(&jsonl.replace("\"seq\":2", "\"seq\":1")).is_err());
+    }
+
+    #[test]
+    fn audit_file_append_and_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiondb_audit_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let log = AuditLog::new();
+        log.set_file_path(&path);
+        log.record("alice", PgRole::Admin, "SELECT 1;", true, "ok");
+        log.record("bob", PgRole::ReadOnly, "SELECT 2;", true, "ok");
+
+        let mut reopened = AuditLog::new();
+        assert_eq!(reopened.load_jsonl_file(&path).unwrap(), 2);
+        reopened.record("carol", PgRole::Admin, "SELECT 3;", false, "boom");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("\"seq\":3"));
+
+        // Atomic flush writes the same canonical snapshot.
+        reopened.flush_file().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), reopened.to_jsonl());
+
+        let mut corrupt = AuditLog::new();
+        let bad_path = dir.join("bad.jsonl");
+        fs::write(&bad_path, "{\"seq\":1,\"user\":\"a\"}\n").unwrap();
+        assert!(corrupt.load_jsonl_file(&bad_path).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

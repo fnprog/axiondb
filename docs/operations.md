@@ -27,6 +27,23 @@ This slice adds enterprise-style controls to `axion-pgwire`, `axion-metrics`, an
 
 Effective limits take the component-wise minimum of matching role, tenant, and subject limits. `consume` atomically checks and charges; rejections leave counters unchanged. PGWire rejects with SQLSTATE `53400` (`configuration_limit_exceeded`), writes an audit failure `53400: quota exceeded ...`, and increments `pgwire_quota_rejections_total{subject,resource}`. Reset via `server.quotas().reset(subject)` / `reset_all()` or admin HTTP.
 
+Persistence: `QuotaRegistry::persist_json(env, path)` / `load_json(env, path)` and `persist_json_file` / `load_json_file` store usage plus subject/tenant/role limits as deterministic JSON (corrupt files fail closed). `PgServerConfig::with_quota_file(path)` loads at startup, persists immediately on admin/API resets, and persists on `PgServer::flush_ops_state()` or graceful shutdown. `consume` does not write on every query: quota snapshots are periodic/explicit-flush only.
+
+## Durable Audit & Metrics State
+
+- `AuditLog`: `load_jsonl`/`load_jsonl_file`/`load_jsonl_str`, `append_jsonl`/`append_jsonl_file`, and `persist_jsonl`/`persist_jsonl_file`; `PgServerConfig::with_audit_file(path)` appends each audit record durably (append + fsync) and rewrites atomically on shutdown/flush. Corrupt JSONL fails startup closed.
+- `Metrics`: existing `persist_json`/`load_json` over HAL plus `persist_json_file`/`load_json_file` and `PgServerConfig::with_metrics_file(path)`. Metrics are flushed on `PgServer::flush_ops_state()` and graceful shutdown, not on every counter update.
+- `PgServer::flush_ops_state()` persists every configured component (API keys, audit, quota, metrics) atomically; it is also called at the end of `serve_with_shutdown`.
+- Performance semantics: API-key create/revoke and per-record audit appends are synchronous fsync writes (audit writes do not rewrite the full file; shutdown flush does). Quota usage and metrics are in memory and are flushed explicitly or at shutdown. Use a periodic `flush_ops_state()` if crash durability between shutdowns is required for quota/metrics.
+
+## Server Lifecycle, Limits & Admin Hardening
+
+`PgServerConfig` builders: `with_max_connections(n)` (excess connections receive a PostgreSQL `53300 too many connections` error and close, incrementing `pgwire_connections_rejected_total{reason="max_connections"}`), `with_read_timeout(d)`, `with_write_timeout(d)`, `with_idle_timeout(d)` (idle timeout is applied as a read timeout combined with `read_timeout` using the smaller value), `with_shutdown_grace(d)`, and state path builders `with_api_keys_file`, `with_audit_file`, `with_quota_file`, `with_metrics_file`.
+
+Connection metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit` gauge (`0` means unlimited), `pgwire_connections_total` counter, and `pgwire_connections_rejected_total{reason="max_connections"}`.
+
+`PgServer::serve_with_shutdown(Arc<AtomicBool>)` polls a nonblocking listener (5 ms sleep when idle), stops accepting when the flag is set, drains active handlers up to `shutdown_grace` (default 5 s; handlers still blocked beyond the grace are detached), flushes operational state, and returns. `serve_forever()` keeps the legacy blocking behavior. The admin HTTP server sets 5 s read/write timeouts, bounds each request to 8 KiB, and caps concurrent admin connections at 64 (excess return `503`).
+
 ## Admin HTTP/JSON & SQL Introspection
 
 `server.spawn_admin_http_server("127.0.0.1:9090")`:
@@ -51,12 +68,14 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
 ## Known Limitations (First Slice)
 
-- API keys, quota counters, and audit/metrics are in memory; only existing audit JSONL and metrics JSON persistence helpers support reopen. Keys must be re-minted after restart. (Revocation/expiry metadata is not persisted.)
+- Persistence is configured per component/path; without a configured path keys/quota/audit/metrics remain in memory. API-key/audit writes are synchronous per mutation (latency/throughput tradeoff); quota/metrics require explicit/periodic/shutdown flush for crash durability. `flush_ops_state()` on shutdown rewrites the full audit JSONL atomically rather than relying only on prior appends.
 - Revoking a key blocks new logins but does not terminate existing authenticated sessions.
+- Shutdown drain is bounded; an active handler still blocked in a long query beyond `shutdown_grace` is detached and may finish after `serve_with_shutdown` returns (configure socket timeouts to bound this).
+- OS-file persistence APIs use temp+fsync+rename; HAL `Environment` persistence relies on the environment's rename semantics and does not enforce POSIX file modes. File permissions (`0600`) apply to OS files on Unix.
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
-- Admin HTTP is synchronous std-only with one request per connection, no TLS termination (terminate TLS in front of it), and no body/authz beyond optional bearer token.
+- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, an 8 KiB request buffer, a 64-connection concurrency cap, no TLS termination (terminate TLS in front of it), and no body/authz beyond optional bearer token.
 
 ## Second Enterprise Slice
 
