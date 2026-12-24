@@ -4,10 +4,14 @@
 //! (explicit decision recorded in AGENT.md); core storage/consensus/schema crates stay `std`-only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axion_hal::{Environment, IoResult, StorageFile};
 use axion_metrics::{QosLimits, QosRegistry, QuotaLimits, QuotaRegistry, ServiceClass};
 use axion_schema::{RowFilter, Value};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -18,8 +22,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use subtle::ConstantTimeEq;
 
+use crate::json::{parse_json, JsonValue};
 use crate::jwt::{JwtConfig, JwtIdentity};
 use crate::ldap::{AuthenticatedIdentity, PasswordAuthenticator};
+use crate::persist;
 
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 /// PostgreSQL SQLSTATE used when a per-user/tenant/role quota is exceeded.
@@ -486,6 +492,24 @@ pub struct PgServerConfig {
     pub qos: Arc<QosRegistry>,
     /// Service class used when a session has no `service_class` claim.
     pub default_service_class: ServiceClass,
+    /// Optional durable API-key state file (rewritten atomically on create/revoke).
+    pub api_keys_file: Option<PathBuf>,
+    /// Optional durable audit JSONL file (appended durably per record).
+    pub audit_file: Option<PathBuf>,
+    /// Optional durable quota state file (persisted on admin reset/flush/shutdown).
+    pub quota_file: Option<PathBuf>,
+    /// Optional durable metrics snapshot file (persisted on flush/shutdown).
+    pub metrics_file: Option<PathBuf>,
+    /// Optional cap on concurrently active client connections.
+    pub max_connections: Option<usize>,
+    /// Optional socket read timeout applied to accepted connections.
+    pub read_timeout: Option<Duration>,
+    /// Optional socket write timeout applied to accepted connections.
+    pub write_timeout: Option<Duration>,
+    /// Optional idle timeout between client messages (combined with `read_timeout`).
+    pub idle_timeout: Option<Duration>,
+    /// Maximum time to drain active handlers on graceful shutdown (default 5s).
+    pub shutdown_grace: Option<Duration>,
 }
 
 impl PgServerConfig {
@@ -596,6 +620,61 @@ impl PgServerConfig {
         self
     }
 
+    /// Configures durable API-key persistence. Existing files are loaded eagerly when valid;
+    /// a corrupt file is left untouched so `PgServer::bind_with_config` fails closed.
+    pub fn with_api_keys_file(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.api_keys_file = Some(path.clone());
+        match ApiKeyStore::load_file(&path) {
+            Ok(store) => self.api_keys = Arc::new(store),
+            Err(_) if !path.exists() => {
+                self.api_keys.set_persist_path(&path);
+            }
+            Err(_) => {}
+        }
+        self
+    }
+
+    pub fn with_audit_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.audit_file = Some(path.into());
+        self
+    }
+
+    pub fn with_quota_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.quota_file = Some(path.into());
+        self
+    }
+
+    pub fn with_metrics_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.metrics_file = Some(path.into());
+        self
+    }
+
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = Some(max_connections);
+        self
+    }
+
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = Some(grace);
+        self
+    }
+
     /// True when SCRAM, API keys, JWT bearer tokens, or a password authenticator are configured.
     pub fn auth_required(&self) -> bool {
         self.auth.is_some()
@@ -683,6 +762,14 @@ impl std::fmt::Debug for PgServerConfig {
                 &self.authenticator.as_ref().map(|a| a.method()),
             )
             .field("default_service_class", &self.default_service_class)
+            .field("api_keys_file", &self.api_keys_file.is_some())
+            .field("audit_file", &self.audit_file.is_some())
+            .field("quota_file", &self.quota_file.is_some())
+            .field("metrics_file", &self.metrics_file.is_some())
+            .field("max_connections", &self.max_connections)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("idle_timeout", &self.idle_timeout)
             .finish()
     }
 }
@@ -1258,6 +1345,7 @@ impl std::fmt::Debug for StoredApiKey {
 struct ApiKeyState {
     keys: BTreeMap<String, StoredApiKey>,
     next_id: u64,
+    persist_path: Option<PathBuf>,
 }
 
 /// Thread-safe scoped API-key/tenant-token store. Keys are stored only as
@@ -1272,6 +1360,7 @@ impl std::fmt::Debug for ApiKeyStore {
         f.debug_struct("ApiKeyStore")
             .field("len", &self.len())
             .field("iterations", &self.iterations)
+            .field("persist_path", &self.persist_path())
             .finish()
     }
 }
@@ -1296,6 +1385,247 @@ fn validate_key_id(id: &str) -> Result<(), ApiKeyError> {
     Ok(())
 }
 
+fn corrupt_store(msg: impl Into<String>) -> ApiKeyError {
+    ApiKeyError::Storage(format!("corrupt API key store: {}", msg.into()))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str, expected_len: usize) -> Result<Vec<u8>, ApiKeyError> {
+    if text.len() != expected_len * 2 {
+        return Err(corrupt_store("hex field has wrong length"));
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(expected_len);
+    for chunk in bytes.chunks_exact(2) {
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let hi = nibble(chunk[0]).ok_or_else(|| corrupt_store("invalid hex in key material"))?;
+        let lo = nibble(chunk[1]).ok_or_else(|| corrupt_store("invalid hex in key material"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn serialize_api_key_state(state: &ApiKeyState, default_iterations: u32) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("{\"version\":1,\"next_id\":");
+    let _ = write!(out, "{}", state.next_id);
+    let _ = write!(out, ",\"iterations\":{}", default_iterations);
+    out.push_str(",\"keys\":[");
+    for (idx, (_, stored)) in state.keys.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let meta = &stored.metadata;
+        out.push_str("{\"id\":\"");
+        json_escape_into(&mut out, &meta.id);
+        out.push_str("\",\"user\":\"");
+        json_escape_into(&mut out, &meta.user);
+        out.push_str("\",\"role\":\"");
+        out.push_str(meta.role.as_str());
+        out.push_str("\",\"tenant\":");
+        match &meta.tenant {
+            Some(tenant) => {
+                out.push('"');
+                json_escape_into(&mut out, tenant);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"claims\":{");
+        for (claim_idx, (k, v)) in meta.claims.iter().enumerate() {
+            if claim_idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, k);
+            out.push_str("\":\"");
+            json_escape_into(&mut out, v);
+            out.push('"');
+        }
+        out.push_str("},\"tables\":[");
+        for (table_idx, table) in meta.tables.iter().enumerate() {
+            if table_idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, table);
+            out.push('"');
+        }
+        out.push_str("],\"indexes\":[");
+        for (index_idx, index) in meta.indexes.iter().enumerate() {
+            if index_idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(&mut out, index);
+            out.push('"');
+        }
+        let _ = write!(
+            out,
+            "],\"created_at\":{},\"expires_at\":",
+            meta.created_at
+        );
+        match meta.expires_at {
+            Some(ts) => {
+                let _ = write!(out, "{}", ts);
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"revoked\":");
+        out.push_str(if meta.revoked { "true" } else { "false" });
+        out.push_str(",\"salt\":\"");
+        out.push_str(&encode_hex(&stored.salt));
+        out.push_str("\",\"hash\":\"");
+        out.push_str(&encode_hex(&stored.hash));
+        out.push_str("\",\"iterations\":");
+        let _ = write!(out, "{}", stored.iterations);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn parse_api_key_state(text: &str, persist_path: Option<PathBuf>) -> Result<ApiKeyState, ApiKeyError> {
+    let root = parse_json(text).map_err(corrupt_store)?;
+    let root = root.as_object().map_err(corrupt_store)?;
+    let version = root
+        .get("version")
+        .ok_or_else(|| corrupt_store("missing version"))
+        .and_then(|v| v.as_u64().map_err(corrupt_store))?;
+    if version != 1 {
+        return Err(corrupt_store(format!("unsupported version {version}")));
+    }
+    let next_id = root
+        .get("next_id")
+        .ok_or_else(|| corrupt_store("missing next_id"))
+        .and_then(|v| v.as_u64().map_err(corrupt_store))?;
+    let iterations = root
+        .get("iterations")
+        .ok_or_else(|| corrupt_store("missing iterations"))
+        .and_then(|v| v.as_u64().map_err(corrupt_store))?;
+    let _ = u32::try_from(iterations)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| corrupt_store("invalid default iterations"))?;
+    let keys = root
+        .get("keys")
+        .ok_or_else(|| corrupt_store("missing keys"))
+        .and_then(|v| v.as_array().map_err(corrupt_store))?;
+    let mut parsed = BTreeMap::new();
+    for value in keys {
+        let obj = value.as_object().map_err(corrupt_store)?;
+        let get = |name: &str| -> Result<&JsonValue, ApiKeyError> {
+            obj.get(name)
+                .ok_or_else(|| corrupt_store(format!("key missing field {name}")))
+        };
+        let id = get("id")?
+            .as_str()
+            .map_err(corrupt_store)?
+            .to_string();
+        validate_key_id(&id).map_err(|e| corrupt_store(e.to_string()))?;
+        if parsed.contains_key(&id) {
+            return Err(corrupt_store(format!("duplicate key id {id}")));
+        }
+        let user = get("user")?.as_str().map_err(corrupt_store)?.to_string();
+        if user.is_empty() {
+            return Err(corrupt_store("empty user"));
+        }
+        let role = match get("role")?.as_str().map_err(corrupt_store)? {
+            "read_only" => PgRole::ReadOnly,
+            "read_write" => PgRole::ReadWrite,
+            "admin" => PgRole::Admin,
+            other => return Err(corrupt_store(format!("unknown role {other}"))),
+        };
+        let tenant = match get("tenant")? {
+            JsonValue::Null => None,
+            JsonValue::String(s) => Some(s.clone()),
+            _ => return Err(corrupt_store("invalid tenant")),
+        };
+        let mut claims = BTreeMap::new();
+        for (k, v) in get("claims")?
+            .as_object()
+            .map_err(corrupt_store)?
+        {
+            let value = v.as_str().map_err(corrupt_store)?;
+            claims.insert(k.clone(), value.to_string());
+        }
+        let parse_string_array = |name: &str| -> Result<Vec<String>, ApiKeyError> {
+            get(name)?
+                .as_array()
+                .map_err(corrupt_store)?
+                .iter()
+                .map(|v| v.as_str().map(|s| s.to_string()).map_err(corrupt_store))
+                .collect()
+        };
+        let tables = parse_string_array("tables")?;
+        let indexes = parse_string_array("indexes")?;
+        let created_at = get("created_at")?.as_u64().map_err(corrupt_store)?;
+        let expires_at = match get("expires_at")? {
+            JsonValue::Null => None,
+            JsonValue::Number(ts) => Some(*ts),
+            _ => return Err(corrupt_store("invalid expires_at")),
+        };
+        let revoked = get("revoked")?.as_bool().map_err(corrupt_store)?;
+        let salt_vec = decode_hex(get("salt")?.as_str().map_err(corrupt_store)?, 16)?;
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
+        let hash_vec = decode_hex(get("hash")?.as_str().map_err(corrupt_store)?, 32)?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&hash_vec);
+        let key_iterations = get("iterations")?
+            .as_u64()
+            .map_err(corrupt_store)
+            .and_then(|v| {
+                u32::try_from(v)
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| corrupt_store("invalid key iterations"))
+            })?;
+        let metadata = ApiKeyMetadata {
+            id: id.clone(),
+            user,
+            role,
+            tenant,
+            claims,
+            tables,
+            indexes,
+            created_at,
+            expires_at,
+            revoked,
+        };
+        parsed.insert(
+            id,
+            StoredApiKey {
+                metadata,
+                salt,
+                hash,
+                iterations: key_iterations,
+            },
+        );
+    }
+    Ok(ApiKeyState {
+        keys: parsed,
+        next_id,
+        persist_path,
+    })
+}
+
 impl ApiKeyStore {
     pub fn new() -> Self {
         Self::with_iterations(4_096)
@@ -1306,6 +1636,7 @@ impl ApiKeyStore {
             state: Mutex::new(ApiKeyState {
                 keys: BTreeMap::new(),
                 next_id: 0,
+                persist_path: None,
             }),
             iterations: iterations.max(1),
         }
@@ -1315,6 +1646,16 @@ impl ApiKeyStore {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Associates an OS file path so subsequent create/revoke operations are persisted
+    /// atomically and durably. Does not load existing content.
+    pub fn set_persist_path(&self, path: impl Into<PathBuf>) {
+        self.lock().persist_path = Some(path.into());
+    }
+
+    pub fn persist_path(&self) -> Option<PathBuf> {
+        self.lock().persist_path.clone()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1331,6 +1672,7 @@ impl ApiKeyStore {
             return Err(ApiKeyError::Malformed("user must not be empty".to_string()));
         }
         let mut state = self.lock();
+        let previous_next_id = state.next_id;
         let id = match spec.id {
             Some(id) => {
                 validate_key_id(&id)?;
@@ -1376,6 +1718,17 @@ impl ApiKeyStore {
             iterations: self.iterations,
         };
         state.keys.insert(id.clone(), stored);
+        if let Some(path) = state.persist_path.clone() {
+            let json = serialize_api_key_state(&state, self.iterations);
+            if let Err(err) = persist::write_atomic(&path, json.as_bytes()) {
+                state.keys.remove(&id);
+                state.next_id = previous_next_id;
+                return Err(ApiKeyError::Storage(format!(
+                    "persist {}: {err}",
+                    path.display()
+                )));
+            }
+        }
         Ok(CreatedApiKey {
             id,
             api_key,
@@ -1408,14 +1761,33 @@ impl ApiKeyStore {
     }
 
     pub fn revoke(&self, id: &str) -> bool {
+        matches!(self.revoke_checked(id), Ok(true))
+    }
+
+    /// Revokes a key and persists when a file path is configured. Persistence failure
+    /// rolls back the in-memory revocation and is returned as an error.
+    pub fn revoke_checked(&self, id: &str) -> Result<bool, ApiKeyError> {
         let mut state = self.lock();
-        match state.keys.get_mut(id) {
-            Some(stored) => {
-                stored.metadata.revoked = true;
-                true
-            }
-            None => false,
+        let Some(stored) = state.keys.get_mut(id) else {
+            return Ok(false);
+        };
+        if stored.metadata.revoked {
+            return Ok(true);
         }
+        stored.metadata.revoked = true;
+        if let Some(path) = state.persist_path.clone() {
+            let json = serialize_api_key_state(&state, self.iterations);
+            if let Err(err) = persist::write_atomic(&path, json.as_bytes()) {
+                if let Some(stored) = state.keys.get_mut(id) {
+                    stored.metadata.revoked = false;
+                }
+                return Err(ApiKeyError::Storage(format!(
+                    "persist {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(true)
     }
 
     pub fn get(&self, id: &str) -> Option<ApiKeyMetadata> {
@@ -1444,6 +1816,136 @@ impl ApiKeyStore {
         out.push_str("]}");
         out
     }
+
+    /// Full durable state (metadata + salt/hash/iterations/next_id; never plaintext secrets).
+    pub fn to_persisted_json(&self) -> String {
+        let state = self.lock();
+        serialize_api_key_state(&state, self.iterations)
+    }
+
+    /// Persists full API-key state atomically through a HAL `Environment`.
+    pub fn persist<E: Environment>(&self, env: &mut E, path: &str) -> Result<(), ApiKeyError> {
+        let bytes = self.to_persisted_json();
+        let tmp = format!("{path}.tmp");
+        let write = (|| -> IoResult<()> {
+            let mut file = env.open_file(&tmp)?;
+            file.set_len(0)?;
+            file.write_all_at(0, bytes.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            env.rename_file(&tmp, path)
+        })();
+        match write {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = env.remove_file(&tmp);
+                Err(ApiKeyError::Storage(err.to_string()))
+            }
+        }
+    }
+
+    /// Loads full API-key state from a HAL `Environment` file.
+    pub fn load<E: Environment>(env: &mut E, path: &str) -> Result<Self, ApiKeyError> {
+        if !env.file_exists(path) {
+            return Err(ApiKeyError::Storage(format!("not found: {path}")));
+        }
+        let file = env
+            .open_file(path)
+            .map_err(|err| ApiKeyError::Storage(err.to_string()))?;
+        let len = file
+            .len()
+            .map_err(|err| ApiKeyError::Storage(err.to_string()))?;
+        if len > 16 * 1024 * 1024 {
+            return Err(corrupt_store("file exceeds size limit"));
+        }
+        let len = usize::try_from(len).map_err(|_| corrupt_store("file too large"))?;
+        let mut bytes = vec![0u8; len];
+        if len > 0 {
+            file.read_exact_at(0, &mut bytes)
+                .map_err(|err| ApiKeyError::Storage(err.to_string()))?;
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| corrupt_store("invalid UTF-8"))?;
+        let state = parse_api_key_state(text, None)?;
+        Ok(Self {
+            state: Mutex::new(state),
+            iterations: root_iterations(text)?,
+        })
+    }
+
+    /// Loads an existing env file, or creates and persists a fresh empty store if absent.
+    pub fn load_or_create<E: Environment>(
+        env: &mut E,
+        path: &str,
+        iterations: u32,
+    ) -> Result<Self, ApiKeyError> {
+        if env.file_exists(path) {
+            Self::load(env, path)
+        } else {
+            let store = Self::with_iterations(iterations);
+            store.persist(env, path)?;
+            Ok(store)
+        }
+    }
+
+    /// Atomically persists full API-key state to an OS file (mode 0600 on Unix).
+    pub fn persist_file(&self, path: &Path) -> Result<(), ApiKeyError> {
+        let bytes = self.to_persisted_json();
+        persist::write_atomic(path, bytes.as_bytes())
+            .map_err(|err| ApiKeyError::Storage(format!("persist {}: {err}", path.display())))
+    }
+
+    /// Persists to the configured path when one is set.
+    pub fn persist_configured(&self) -> Result<(), ApiKeyError> {
+        let state = self.lock();
+        let Some(path) = state.persist_path.clone() else {
+            return Ok(());
+        };
+        let bytes = serialize_api_key_state(&state, self.iterations);
+        drop(state);
+        persist::write_atomic(&path, bytes.as_bytes())
+            .map_err(|err| ApiKeyError::Storage(format!("persist {}: {err}", path.display())))
+    }
+
+    /// Loads full API-key state from an OS file and ties future mutations to it.
+    pub fn load_file(path: &Path) -> Result<Self, ApiKeyError> {
+        let bytes = fs::read(path)
+            .map_err(|err| ApiKeyError::Storage(format!("read {}: {err}", path.display())))?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(corrupt_store("file exceeds size limit"));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| corrupt_store("invalid UTF-8"))?;
+        let iterations = root_iterations(text)?;
+        let state = parse_api_key_state(text, Some(path.to_path_buf()))?;
+        Ok(Self {
+            state: Mutex::new(state),
+            iterations,
+        })
+    }
+
+    /// Loads an existing OS file or creates and atomically writes a fresh empty store.
+    pub fn load_or_create_file(path: &Path, iterations: u32) -> Result<Self, ApiKeyError> {
+        if path.exists() {
+            Self::load_file(path)
+        } else {
+            let store = Self::with_iterations(iterations);
+            store.set_persist_path(path);
+            store.persist_file(path)?;
+            Ok(store)
+        }
+    }
+}
+
+fn root_iterations(text: &str) -> Result<u32, ApiKeyError> {
+    let root = parse_json(text).map_err(corrupt_store)?;
+    let root = root.as_object().map_err(corrupt_store)?;
+    let iterations = root
+        .get("iterations")
+        .ok_or_else(|| corrupt_store("missing iterations"))
+        .and_then(|v| v.as_u64().map_err(corrupt_store))?;
+    u32::try_from(iterations)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| corrupt_store("invalid default iterations"))
 }
 
 fn parse_api_key(api_key: &str) -> Result<(String, Vec<u8>), ApiKeyError> {
@@ -2413,4 +2915,166 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+    #[test]
+    fn test_api_key_env_roundtrip_next_id_and_corrupt_fail_closed() {
+        let mut env = axion_hal::SimEnv::new(7301, axion_hal::FaultConfig::lossless());
+        let store = ApiKeyStore::load_or_create(&mut env, "keys.json", 64).unwrap();
+        let first = store
+            .create(ApiKeySpec::new("alice", PgRole::ReadWrite))
+            .unwrap();
+        assert_eq!(first.id, "key-000001");
+        let explicit = store
+            .create(
+                ApiKeySpec::new("bob", PgRole::ReadOnly)
+                    .with_id("bob-key")
+                    .with_tenant("acme")
+                    .with_claim("region", "eu")
+                    .with_tables(["docs", "aud_*"])
+                    .with_indexes(["idx_docs"])
+                    .with_created_at(12)
+                    .with_expires_at(2_000),
+            )
+            .unwrap();
+        assert!(store.revoke("bob-key"));
+        let second_auto = store
+            .create(ApiKeySpec::new("carol", PgRole::Admin))
+            .unwrap();
+        assert_eq!(second_auto.id, "key-000002");
+        store.persist(&mut env, "keys.json").unwrap();
+
+        let persisted = store.to_persisted_json();
+        assert!(!persisted.contains(&first.api_key));
+        assert!(!persisted.contains(&explicit.api_key));
+        assert!(!persisted.contains("\"api_key\""));
+        assert!(persisted.contains("\"salt\""));
+        assert!(persisted.contains("\"hash\""));
+        assert!(persisted.contains("\"next_id\":2"));
+
+        let reloaded = ApiKeyStore::load_or_create(&mut env, "keys.json", 1).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        let meta = reloaded.get("bob-key").unwrap();
+        assert_eq!(meta.user, "bob");
+        assert_eq!(meta.tenant.as_deref(), Some("acme"));
+        assert_eq!(meta.claims.get("region").map(String::as_str), Some("eu"));
+        assert_eq!(meta.tables, vec!["docs", "aud_*"]);
+        assert_eq!(meta.indexes, vec!["idx_docs"]);
+        assert_eq!(meta.created_at, 12);
+        assert_eq!(meta.expires_at, Some(2_000));
+        assert!(meta.revoked);
+        assert_eq!(
+            reloaded.authenticate(&first.api_key, 10).unwrap().user,
+            "alice"
+        );
+        assert_eq!(
+            reloaded.authenticate(&second_auto.api_key, 10).unwrap().id,
+            "key-000002"
+        );
+        assert_eq!(
+            reloaded.authenticate(&explicit.api_key, 10).unwrap_err(),
+            ApiKeyError::Revoked
+        );
+        // Tampering with one secret byte must fail constant-time verification.
+        let tampered = format!(
+            "{}{}",
+            &first.api_key[..first.api_key.len() - 1],
+            if first.api_key.ends_with('A') { "B" } else { "A" }
+        );
+        assert_eq!(
+            reloaded.authenticate(&tampered, 10).unwrap_err(),
+            ApiKeyError::Invalid
+        );
+        // next_id survived reopen (no reuse of key-000003).
+        let third = reloaded
+            .create(ApiKeySpec::new("dave", PgRole::ReadOnly))
+            .unwrap();
+        assert_eq!(third.id, "key-000003");
+
+        let bad_cases = [
+            "not json".to_string(),
+            persisted.replace("\"version\":1", "\"version\":2"),
+            persisted.replace("read_only", "superuser"),
+            persisted.replace("\"salt\":\"", "\"salt\":\"zz"),
+            persisted.replace("\"next_id\":2", "\"next_id\":\"2\""),
+            persisted.replace(",\"iterations\":64", ",\"iterations\":0"),
+            persisted.replacen("key-000001", "duplicate", 1).replacen("key-000002", "duplicate", 1),
+        ];
+        for (idx, bad) in bad_cases.iter().enumerate() {
+            let path = format!("bad-{idx}.json");
+            let tmp = format!("{path}.tmp");
+            let mut file = env.open_file(&tmp).unwrap();
+            file.set_len(0).unwrap();
+            file.write_all_at(0, bad.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            env.rename_file(&tmp, &path).unwrap();
+            assert!(
+                ApiKeyStore::load(&mut env, &path).is_err(),
+                "case {idx} should fail closed"
+            );
+        }
+        // load_or_create must not overwrite an existing corrupt file.
+        let mut file = env.open_file("corrupt-existing.json").unwrap();
+        file.set_len(0).unwrap();
+        file.write_all_at(0, b"{bad").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(ApiKeyStore::load_or_create(&mut env, "corrupt-existing.json", 64).is_err());
+    }
+
+    #[test]
+    fn test_api_key_file_auto_persist_permissions_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiondb_apikey_persist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api_keys.json");
+
+        let store = ApiKeyStore::load_or_create_file(&path, 64).unwrap();
+        let created = store
+            .create(
+                ApiKeySpec::new("alice", PgRole::Admin)
+                    .with_id("persist1")
+                    .with_tables(["docs"])
+                    .with_expires_at(9_999_999_999),
+            )
+            .unwrap();
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "API key file must be owner-only");
+        }
+        assert!(!fs::read_to_string(&path).unwrap().contains(&created.api_key));
+        assert!(store.revoke("persist1"));
+        assert!(store.revoke_checked("persist1").unwrap());
+
+        let reopened = ApiKeyStore::load_file(&path).unwrap();
+        assert_eq!(reopened.get("persist1").unwrap().tables, vec!["docs"]);
+        assert!(reopened.get("persist1").unwrap().revoked);
+        assert_eq!(
+            reopened.authenticate(&created.api_key, 0).unwrap_err(),
+            ApiKeyError::Revoked
+        );
+        let auto = reopened
+            .create(ApiKeySpec::new("bob", PgRole::ReadOnly))
+            .unwrap();
+        assert_eq!(auto.id, "key-000001");
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic temp files must be renamed/cleaned");
+
+        fs::write(&path, b"{corrupt").unwrap();
+        assert!(ApiKeyStore::load_file(&path).is_err());
+        assert!(ApiKeyStore::load_or_create_file(&path, 64).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

@@ -2,9 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
+
+mod json;
 
 pub mod http;
 pub mod qos;
@@ -200,7 +206,23 @@ impl Metrics {
         self.load_json_str(text)
     }
 
-    fn load_json_str(&self, text: &str) -> IoResult<usize> {
+    /// Atomically persists a JSON snapshot to an OS file.
+    pub fn persist_json_file(&self, path: &Path) -> io::Result<()> {
+        let bytes = self.to_json();
+        write_atomic_file(path, bytes.as_bytes())
+    }
+
+    /// Loads a persisted JSON snapshot from an OS file into this registry.
+    pub fn load_json_file(&self, path: &Path) -> io::Result<usize> {
+        let bytes = fs::read(path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metrics snapshot is not UTF-8"))?;
+        self.load_json_str(text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+    }
+
+    /// Parses and merges a canonical metrics JSON snapshot into this registry.
+    pub fn load_json_str(&self, text: &str) -> IoResult<usize> {
         // Minimal parser for our own canonical JSON structure.
         let mut pos = 0usize;
         let bytes = text.as_bytes();
@@ -331,6 +353,49 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` atomically (temp file + fsync + rename + parent fsync best effort).
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn json_escape_into(out: &mut String, text: &str) {

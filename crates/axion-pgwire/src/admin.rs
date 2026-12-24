@@ -2,8 +2,10 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 
@@ -11,6 +13,9 @@ use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 
 use crate::audit::AuditLog;
 use crate::auth::{ApiKeyStore, PgServerConfig};
+
+const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ADMIN_CONNECTIONS: usize = 64;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -105,6 +110,8 @@ fn token_matches(expected: &str, provided: &str) -> bool {
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
+    let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
     let mut request = [0u8; 8192];
     let n = match stream.read(&mut request) {
         Ok(n) if n > 0 => n,
@@ -303,16 +310,34 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                             "application/json",
                             "{\"error\":\"invalid key id\"}",
                         );
-                    } else if state.api_keys.revoke(&id) {
-                        let body = format!("{{\"revoked\":true,\"id\":\"{}\"}}", json_escape(&id));
-                        respond(&mut stream, "200 OK", "application/json", &body);
                     } else {
-                        respond(
-                            &mut stream,
-                            "404 Not Found",
-                            "application/json",
-                            "{\"error\":\"key not found\"}",
-                        );
+                        match state.api_keys.revoke_checked(&id) {
+                            Ok(true) => {
+                                let body = format!(
+                                    "{{\"revoked\":true,\"id\":\"{}\"}}",
+                                    json_escape(&id)
+                                );
+                                respond(&mut stream, "200 OK", "application/json", &body);
+                            }
+                            Ok(false) => respond(
+                                &mut stream,
+                                "404 Not Found",
+                                "application/json",
+                                "{\"error\":\"key not found\"}",
+                            ),
+                            Err(err) => {
+                                let body = format!(
+                                    "{{\"error\":\"{}\"}}",
+                                    json_escape(&err.to_string())
+                                );
+                                respond(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    "application/json",
+                                    &body,
+                                );
+                            }
+                        }
                     }
                     return;
                 }
@@ -379,18 +404,43 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str)
     let _ = stream.flush();
 }
 
+struct AdminConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for AdminConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Spawns a background admin HTTP server bound at `addr` (port 0 picks an ephemeral port).
+/// Each connection is single-request, bounded by timeouts and a fixed concurrency cap.
 pub fn spawn_admin_http_server(addr: &str, state: AdminState) -> io::Result<AdminHttpServer> {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
     let state = Arc::new(state);
     thread::spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
         for incoming in listener.incoming() {
-            let Ok(stream) = incoming else {
+            let Ok(mut stream) = incoming else {
                 continue;
             };
+            if active.fetch_add(1, Ordering::SeqCst) >= MAX_ADMIN_CONNECTIONS {
+                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    "{\"error\":\"too many connections\"}",
+                );
+                continue;
+            }
+            let guard = AdminConnectionGuard(Arc::clone(&active));
             let state = Arc::clone(&state);
-            thread::spawn(move || handle_connection(stream, state));
+            thread::spawn(move || {
+                let _guard = guard;
+                handle_connection(stream, state);
+            });
         }
     });
     Ok(AdminHttpServer { addr: local_addr })
