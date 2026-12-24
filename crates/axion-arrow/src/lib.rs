@@ -6,23 +6,39 @@
 //!
 //! - `--features arrow`: convert Axion `ColumnBatch` / `ColumnarExport` data to Arrow
 //!   `RecordBatch` without touching kernel traits.
-//! - `--features datafusion`: additionally register exported batches with a DataFusion
-//!   `SessionContext` for external SQL/analytical execution.
+//! - `--features parquet`: export/import lakehouse tables, `ColumnBatch`es, and Axion tables as
+//!   Parquet with typed schema mapping, metadata, row-group stats, and SNAPPY compression.
+//! - `--features datafusion`: additionally register exported batches and lakehouse tables
+//!   (`TableProvider` with projection/filter/limit pushdown) with a DataFusion `SessionContext`.
 
 #[cfg(feature = "arrow")]
 mod arrow_bridge;
 #[cfg(feature = "datafusion")]
 mod datafusion_bridge;
+#[cfg(feature = "parquet")]
+mod parquet_bridge;
 
 #[cfg(feature = "arrow")]
 pub use arrow_bridge::{
     column_batch_to_record_batch, export_columnar_to_record_batch, kv_columns_to_record_batch,
     table_to_record_batch,
 };
+#[cfg(feature = "parquet")]
+pub use parquet_bridge::{
+    export_column_batch_parquet, export_column_batch_parquet_with_specs,
+    export_lakehouse_parquet, export_record_batch_parquet, export_table_engine_parquet,
+    import_lakehouse_parquet, parquet_file_summary, parquet_to_column_batch,
+    read_parquet_table, ParquetCompression, ParquetConnectorError, ParquetExportOptions,
+    ParquetFileSummary, ParquetImportMode, ParquetImportOptions, ParquetTableData,
+    PARQUET_FORMAT_KEY, PARQUET_FORMAT_VERSION, PARQUET_PRIMARY_KEY_KEY,
+};
 #[cfg(feature = "datafusion")]
 pub use datafusion_bridge::{
-    register_column_batch, register_columnar_export, register_table_engine,
+    query_lakehouse_sql, query_lakehouse_sql_sync, register_column_batch,
+    register_columnar_export, register_lakehouse_table, register_table_engine,
+    LakehouseQueryResult, LakehouseTableProvider,
 };
 
 pub const ARROW_BRIDGE_ENABLED: bool = cfg!(feature = "arrow");
 pub const DATAFUSION_BRIDGE_ENABLED: bool = cfg!(feature = "datafusion");
+pub const PARQUET_BRIDGE_ENABLED: bool = cfg!(feature = "parquet");

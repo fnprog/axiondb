@@ -44,6 +44,11 @@ pub(crate) fn validate_key(key: &str) -> Result<(), StoreError> {
             "invalid object key {key:?}"
         )));
     }
+    if key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StoreError::InvalidInput(format!(
+            "invalid object key {key:?}"
+        )));
+    }
     for part in key.split('/') {
         if part.is_empty() || part == "." || part == ".." {
             return Err(StoreError::InvalidInput(format!(

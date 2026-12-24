@@ -27,5 +27,10 @@ and `axion-schema` for typed values and order-preserving primary-key encoding.
   missing columns from the manifest column default (or `NULL`). Drop/rename/type change unsupported.
 - Single-writer per table/branch practical CAS; `LocalObjectStore`/`EnvObjectStore` rely on
   `Environment` operations and are not multi-process locking stores.
-- No Parquet/Arrow dependency: segments use a deterministic CRC32C-framed columnar byte format;
-  Parquet export/metadata hooks are design-only (see `docs/lakehouse.md`).
+- Segments use a deterministic CRC32C-framed columnar byte format. Parquet export/import and
+  DataFusion SQL queries are provided by the sibling `axion-arrow` crate behind its off-by-default
+  `parquet` and `datafusion` features, so this crate stays std-only by default.
+- Remote object-store hook: `HttpObjectStore<T: HttpTransport>` maps the `ObjectStore` contract to
+  HTTP verbs with conditional headers and a `RequestSigner` hook for S3 SigV4 signing. A
+  deterministic `MockHttpTransport` runs in tests; the optional `http-transport` feature adds a
+  plain-HTTP `TcpHttpTransport` (`std::net`, no TLS/auth).
