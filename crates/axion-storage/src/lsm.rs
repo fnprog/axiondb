@@ -10,7 +10,7 @@ use axion_wal::{inspect_wal, Wal};
 use crate::{
     encode_batch, encode_delete_into, encode_put_into, parse_single_op, BatchOp, CheckpointStats,
     RepairOptions, RepairReport, StorageEngine, StorageVerifyReport, VerifyIssue, WriteBatch,
-    OP_BATCH, OP_DELETE, OP_PUT,
+    OP_BATCH, OP_DELETE, OP_DELETE_RANGE, OP_PUT,
 };
 
 pub(crate) const LSM_MANIFEST_MAGIC: u32 = 0x4158_4C4D; // "AXLM"
@@ -1087,6 +1087,14 @@ fn txn_apply_op(txn: &mut StoreTxn, op: BatchOp) {
         BatchOp::Delete { key } => {
             txn.overlay.insert(key.clone(), None);
         }
+        BatchOp::DeleteRange { start, end } => {
+            for (_, value) in txn
+                .overlay
+                .range_mut::<[u8], _>((Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice())))
+            {
+                *value = None;
+            }
+        }
     }
     txn.ops.push(op);
 }
@@ -1100,6 +1108,14 @@ fn rebuild_txn_overlay(txn: &mut StoreTxn) {
             }
             BatchOp::Delete { key } => {
                 txn.overlay.insert(key.clone(), None);
+            }
+            BatchOp::DeleteRange { start, end } => {
+                for (_, value) in txn.overlay.range_mut::<[u8], _>((
+                    Bound::Included(start.as_slice()),
+                    Bound::Excluded(end.as_slice()),
+                )) {
+                    *value = None;
+                }
             }
         }
     }
@@ -1143,7 +1159,7 @@ fn decode_wal_payload(payload: &[u8]) -> IoResult<Vec<BatchOp>> {
         return Err(IoError::InvalidInput("empty WAL mutation frame".to_string()));
     }
     match payload[0] {
-        OP_PUT | OP_DELETE => {
+        OP_PUT | OP_DELETE | OP_DELETE_RANGE => {
             let (op, consumed) = parse_single_op(payload)?;
             if consumed != payload.len() {
                 return Err(IoError::InvalidInput(
@@ -1205,7 +1221,35 @@ fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &
         BatchOp::Delete { key } => {
             memtable_set(memtable, memtable_bytes, key, None);
         }
+        BatchOp::DeleteRange { .. } => {
+            unreachable!("range deletes are materialized by the caller")
+        }
     }
+}
+
+fn visible_range_keys<E: Environment>(
+    tables: &[SstTable<E>],
+    memtable: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    start: &[u8],
+    end: &[u8],
+) -> IoResult<Vec<Vec<u8>>> {
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let bounds = (Bound::Included(start), Bound::Excluded(end));
+    let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    for table in tables {
+        for (key, value) in table.scan_range(start, end)? {
+            merged.insert(key, value);
+        }
+    }
+    for (key, value) in memtable.range::<[u8], _>(bounds) {
+        merged.insert(key.clone(), value.clone());
+    }
+    Ok(merged
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|_| key))
+        .collect())
 }
 
 impl<E: Environment> LsmStore<E> {
@@ -1308,7 +1352,15 @@ impl<E: Environment> LsmStore<E> {
         let mut replay_bytes = 0usize;
         for rec in records {
             for op in decode_wal_payload(&rec.payload)? {
-                apply_op(&mut memtable, &mut replay_bytes, op);
+                match op {
+                    BatchOp::DeleteRange { start, end } => {
+                        let keys = visible_range_keys(&tables, &memtable, &start, &end)?;
+                        for key in keys {
+                            memtable_set(&mut memtable, &mut replay_bytes, key, None);
+                        }
+                    }
+                    other => apply_op(&mut memtable, &mut replay_bytes, other),
+                }
             }
         }
 
@@ -1466,11 +1518,19 @@ impl<E: Environment> LsmStore<E> {
     fn capture_old_values(&self, batch: &WriteBatch) -> IoResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
         let mut old = BTreeMap::new();
         for op in batch.ops() {
-            let key = match op {
-                BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
-            };
-            if !old.contains_key(key) {
-                old.insert(key.clone(), self.base_get_current(key)?);
+            match op {
+                BatchOp::Put { key, .. } | BatchOp::Delete { key } => {
+                    if !old.contains_key(key) {
+                        old.insert(key.clone(), self.base_get_current(key)?);
+                    }
+                }
+                BatchOp::DeleteRange { start, end } => {
+                    for (key, value) in self.base_scan_current(start, end)? {
+                        if value.is_some() && !old.contains_key(&key) {
+                            old.insert(key, value);
+                        }
+                    }
+                }
             }
         }
         Ok(old)
@@ -1479,6 +1539,11 @@ impl<E: Environment> LsmStore<E> {
     fn stage_txn_op(&mut self, session: u64, op: BatchOp) -> IoResult<()> {
         let key = match &op {
             BatchOp::Put { key, .. } | BatchOp::Delete { key } => key.clone(),
+            BatchOp::DeleteRange { .. } => {
+                return Err(IoError::InvalidInput(
+                    "range delete must be expanded before staging".to_string(),
+                ))
+            }
         };
         let needs_base = self
             .txns
@@ -1501,31 +1566,52 @@ impl<E: Environment> LsmStore<E> {
         Ok(())
     }
 
-    fn stage_txn_batch(&mut self, session: u64, batch: &WriteBatch) -> IoResult<()> {
-        let mut missing = Vec::new();
-        for op in batch.ops() {
-            let key = match op {
-                BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
-            };
-            let exists = self
-                .txns
-                .get(&session)
-                .is_some_and(|txn| txn.first_bases.contains_key(key))
-                || missing.iter().any(|(k, _): &(Vec<u8>, Option<Vec<u8>>)| k == key);
-            if !exists {
-                missing.push((key.clone(), self.base_get_current(key)?));
-            }
+    fn txn_visible_range_keys(
+        &self,
+        session: u64,
+        start: &[u8],
+        end: &[u8],
+    ) -> IoResult<Vec<Vec<u8>>> {
+        if start >= end {
+            return Ok(Vec::new());
         }
         let txn = self
             .txns
-            .get_mut(&session)
+            .get(&session)
             .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
-        for (key, old) in missing {
-            txn.first_bases.insert(key, old);
+        let mut visible = match txn.snapshot_version {
+            Some(version) => self.base_scan_at_snapshot(start, end, version)?,
+            None => self.base_scan_current(start, end)?,
+        };
+        for (key, value) in txn.overlay.range::<[u8], _>((
+            Bound::Included(start),
+            Bound::Excluded(end),
+        )) {
+            visible.insert(key.clone(), value.clone());
         }
-        txn.started = true;
+        Ok(visible
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|_| key))
+            .collect())
+    }
+
+    fn stage_txn_batch(&mut self, session: u64, batch: &WriteBatch) -> IoResult<()> {
+        if !self.txns.contains_key(&session) {
+            return Err(IoError::InvalidInput("transaction not active".to_string()));
+        }
         for op in batch.ops() {
-            txn_apply_op(txn, op.clone());
+            match op {
+                BatchOp::DeleteRange { start, end } => {
+                    let keys = self.txn_visible_range_keys(session, start, end)?;
+                    for key in keys {
+                        self.stage_txn_op(session, BatchOp::Delete { key })?;
+                    }
+                }
+                other => self.stage_txn_op(session, other.clone())?,
+            }
+        }
+        if let Some(txn) = self.txns.get_mut(&session) {
+            txn.started = true;
         }
         Ok(())
     }
@@ -1555,6 +1641,17 @@ impl<E: Environment> LsmStore<E> {
                         key.clone(),
                         None,
                     );
+                }
+                BatchOp::DeleteRange { start, end } => {
+                    let keys = visible_range_keys(&self.tables, &self.memtable, start, end)?;
+                    for key in keys {
+                        memtable_set(
+                            &mut self.memtable,
+                            &mut self.memtable_bytes,
+                            key,
+                            None,
+                        );
+                    }
                 }
             }
         }
