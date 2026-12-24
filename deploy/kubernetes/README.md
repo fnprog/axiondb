@@ -63,7 +63,10 @@ leader election or cluster/HA mode.
   `/usr/local/bin/axion-healthcheck` inside the container (exec probes), and
   the Service publishes only PGWire port 5432. The NetworkPolicy allows only
   TCP 5432 ingress; add egress restrictions if your cluster does not need
-  OIDC/LDAP egress.
+  OIDC/LDAP egress. This raw manifest uses only the legacy `admin_token`; scoped
+  `admin_tokens` (route-level `read`/`ops`/`keys`/`backup`/`full`), LDAP, admin TLS,
+  and durable online-backup job history are available through the Helm chart
+  (`deploy/helm/axion`) or by extending the ConfigMap/Secrets manually.
 
 ## Operations notes
 

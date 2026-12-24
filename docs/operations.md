@@ -101,18 +101,21 @@ Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_t
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
-`axion serve --config <json>` exposes the builders above plus `admin_tls_cert`,
+`axion serve --config <json>` exposes the builders above plus `admin_token`/
+`admin_token_file`/`admin_token_env`/`admin_tokens`/`admin_tokens_file`, `admin_tls_cert`,
 `admin_tls_key`, `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`,
 `state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`,
 `idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
 `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
 `oidc_background_refresh_secs`), LDAP (`ldap_*` fields listed above), and `online_backup_*`
 keys (including `online_backup_async`/`online_backup_max_jobs`/`online_backup_jobs_file`) as strict JSON keys and
-mirroring CLI flags (`--admin-tls-cert`, `--admin-tls-key`, `--api-keys-file`,
-`--audit-file`, `--quota-file`, `--metrics-file`, `--state-flush-interval-ms`,
-`--max-connections`, `--read-timeout-ms`, `--write-timeout-ms`, `--idle-timeout-ms`,
-`--shutdown-grace-ms`, `--online-backup-async`, `--online-backup-max-jobs`,
-`--online-backup-jobs-file`, the `--oidc-*` flags, and the `--ldap-*` flags). Types/ranges
+mirroring CLI flags (`--admin-token`, `--admin-token-file`, `--admin-token-env`,
+`--admin-tokens-file`, repeatable `--admin-readonly-token`, `--admin-tls-cert`,
+`--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`,
+`--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
+`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
+`--online-backup-async`, `--online-backup-max-jobs`, `--online-backup-jobs-file`, the
+`--oidc-*` flags, and the `--ldap-*` flags). Types/ranges
 are validated before bind; state paths are unique/non-empty/regular and their existing
 parents must be directories. On Unix `axion serve` installs a std-only SIGINT/SIGTERM
 handler and drives `serve_with_shutdown`, flushing state before exit 0; non-Unix builds
@@ -128,7 +131,7 @@ immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeou
 data key) log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
-## Known Limitations (First Slice)
+## Known Limitations
 
 - Persistence is configured per component/path; without a configured path keys/quota/audit/metrics remain in memory. API-key/audit writes are synchronous per mutation (latency/throughput tradeoff); quota/metrics require periodic (`state_flush_interval_ms`)/explicit/shutdown flush for crash durability and can lose up to roughly one interval on a hard crash. `flush_ops_state()` on shutdown rewrites the full audit JSONL atomically rather than relying only on prior appends. QoS policy/session runtime state remains in memory; it is not covered by these state files.
 - Revoking a key blocks new logins but does not terminate existing authenticated sessions.
@@ -138,6 +141,9 @@ data key) log an error and keep the previous configuration active. See `README.m
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
 - Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and route-level scope authz (`read`/`ops`/`keys`/`backup`/`full`) for admin bearer tokens. There are no per-resource or per-key ACLs, and token labels are operator-supplied or default `token-N`; tokens are compared in constant time but length differences are not hidden. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
+- Online backups hold the engine lock only for snapshot staging (WAL flush/sync, metadata/catalog capture, SST hardlink/copy fallback, mutable manifest/WAL copy) and reject active transactions; blob copy/encryption/commit runs outside the lock with a lock-held legacy fallback when staging is unavailable. Job history is bounded by `online_backup_max_jobs` and persisted only when `online_backup_jobs_file` is configured (atomic JSON, corrupt state fails bind closed, in-progress jobs restore as failed with an interruption note); cancel is cooperative between files/blobs, there is no durable job queue or resumable cancel, and scheduling is external (curl/systemd timer).
+- The remote DR agent (`axion-dr-agent`) is asynchronous backup-repository replication with optional TLS/mTLS, token file/env sources, epoch/fence metadata, and optional advisory `flock` lease-gated auto-promotion; it is not quorum/consensus HA or synchronous SQL/WAL streaming, RPO is bounded by backup cadence + poll/transfer time, and critical failover needs external fencing and manual promotion.
+- At-rest/backup encryption is XChaCha20-Poly1305 only (no FIPS-validated cipher/module or HSM/KMS client); FIPS strict mode fails closed. OIDC/LDAP/Kafka connector limits are detailed in `docs/enterprise.md`, `docs/cdc-connectors.md`, and `docs/deployment.md` (OIDC no HTTPS proxy/proxy auth/revocation, LDAP no SASL/recursive referrals, Kafka at-least-once with limited transactions/no lz4-zstd/SASLprep/background heartbeat).
 
 ## Second Enterprise Slice
 

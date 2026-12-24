@@ -100,6 +100,9 @@ The production chart lives in
 [`deploy/helm/axion/`](../deploy/helm/axion/) with full values/schema notes in
 [`deploy/helm/axion/README.md`](../deploy/helm/axion/README.md); the standalone
 raw manifest remains in [`deploy/kubernetes/axion.yaml`](../deploy/kubernetes/axion.yaml).
+Chart template rendering/validation is performed with the `helm` CLI (`helm template`/install);
+if `helm` is not installed, only static YAML/shell checks are possible and the chart is not
+rendered in that environment.
 The chart is single-node only (one replica, `Recreate`, `ReadWriteOnce` PVC,
 non-root uid/gid `10001`, read-only root filesystem, dropped capabilities,
 loopback-only admin HTTP or optional HTTPS via `adminTls.enabled`).
@@ -812,7 +815,9 @@ restarts it if it was active; the CLI also holds the data-directory lock so a co
 offline operation fails fast. This offline systemd script remains a valid option; alternatively
 configure `online_backup_*` in `axion.json` and schedule an authenticated `POST /backups` from
 a local timer/script (run verify/prune offline during a maintenance window or via the existing
-script), accepting that online backup blocks SQL while copying. Logs go to journald
+script); online backups pause SQL only during snapshot staging, then copy/commit outside the
+engine lock (legacy fallback pauses SQL for the whole copy), and job history is persisted only
+when `online_backup_jobs_file` is configured. Logs go to journald
 (`journalctl -u axion-backup.service`). Alert on failed units; periodically run a restore
 drill into a fresh scratch directory.
 
@@ -1106,9 +1111,11 @@ bind/search credentials and TLS CA/client files), `admin_tls_cert`/`admin_tls_ke
 `data_dir`, `admin_addr`, timeouts,
 `max_connections`, state/backup paths, data key, maintenance interval) fail the reload
 and require a restart. Online backups are available through the configured admin
-endpoint without restarting or stopping the server (they block SQL while the copy runs
-and reject active transactions); upgrades still require a planned restart window, and
-test client retry/reconnect behavior.
+endpoint without restarting or stopping the server (the engine lock is held only for
+snapshot staging, copy/commit runs outside the lock with a lock-held fallback, and active
+transactions are rejected; async job history persists only with `online_backup_jobs_file`
+and there is no durable job queue or resumable cancel); upgrades still require a planned
+restart window, and test client retry/reconnect behavior.
 
 ## Incident Recovery
 
@@ -1204,10 +1211,14 @@ test client retry/reconnect behavior.
   cancel or scheduled online-backup trigger beyond external curl/systemd timers.
 - **Admin HTTP limits**: TLS is optional (`admin_tls_cert`/`admin_tls_key`) and plaintext
   remains the default when unset; one request per connection, 5 s timeouts, 8 KiB header/
-  body limits, a 64-connection concurrency cap, and no authz beyond the optional bearer
-  token; `/health` is open. On TLS admin listeners over-cap connections are closed rather
-  than answered with plaintext `503`. Bind it to loopback/private networks even with TLS.
-  `/metrics` serves JSON and Prometheus text; there is no UI or per-request admin authz.
+  body limits, a 64-connection concurrency cap, and optional bearer auth via legacy
+  `admin_token` or scoped `admin_tokens` (`read`, `ops`, `keys`, `backup`, `full`/`admin`);
+  `/health` is open. Scopes are route-level only, not per-resource or per-key ACLs; token
+  values are compared in constant time but length differences are not hidden, labels are
+  operator-supplied or default `token-N`, and tokens are never logged. On TLS admin
+  listeners over-cap connections are closed rather than answered with plaintext `503`.
+  Bind it to loopback/private networks even with TLS. `/metrics` serves JSON and Prometheus
+  text; there is no admin UI.
 - **At-rest/backup crypto limits**: XChaCha20-Poly1305 only, not FIPS 140 validated
   (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA store for
   OIDC HTTPS (use `oidc_tls_ca_file` or `oidc_system_roots`; explicit config wins), key
@@ -1228,10 +1239,14 @@ test client retry/reconnect behavior.
   unaffected).
 - **CDC/lakehouse limits**: CDC PostgreSQL/Kafka connectors cover the documented subsets
   (PostgreSQL TLS/cleartext/MD5/SCRAM-SHA-256 atomic pgoutput transactions; Kafka TLS with
-  SASL PLAIN/SCRAM-SHA-256, no consumer groups, compression, or transaction/InitProducerId);
-  lakehouse HTTP transport/HTTPS/SigV4/multipart are behind opt-in features, uploads are
-  sequential from memory (not streaming), and remote object-store deployments need atomic
-  CAS/versioning support.
+  SASL PLAIN/SCRAM-SHA-256, gzip/snappy batch compression only (no lz4/zstd), single-topic
+  consumer groups with heartbeats sent only during `poll` (no background heartbeat thread),
+  and a transaction-v0 producer subset with no TxnOffsetCommit/read_committed offset
+  filtering, multi-broker transaction-coordinator lookup, or KIP-890 epoch fencing; no
+  SASLprep/NFC credential normalization; delivery remains at-least-once, not exactly-once,
+  with no cloud queue source or HTTP chunked/gzip/TLS). Lakehouse HTTP transport/HTTPS/SigV4/
+  multipart are behind opt-in features, uploads are sequential from memory (not streaming),
+  and remote object-store deployments need atomic CAS/versioning support.
 - **Backup/PITR limits** (see `docs/backup.md`): restore stages files in memory; multi-
   file rename/cleanup is not one atomic filesystem transaction; restore refuses non-empty
   targets unless `--force` (which still only cleans target-prefix files); the data-dir
@@ -1253,9 +1268,13 @@ test client retry/reconnect behavior.
 - **Packaging limits**: the Dockerfile builds from source (needs registry/cargo network
   access at build time); base images default to tags and should be pinned to digests via
   `RUST_IMAGE`/`DEBIAN_IMAGE` build args, and image builds are not bit-reproducible across
-  apt updates. No signed/published image, keyless Sigstore/cosign, SLSA/in-toto attestation,
-  or transparency log is produced; `scripts/package_release.sh` can generate a deterministic
-  `Cargo.lock` CycloneDX SBOM (`--sbom`, licenses `NOASSERTION`) and optional detached GPG
-  (`--sign-gpg`) or OpenSSL (`--sign-openssl`) signatures over the tarball, SBOM, and
-  `SHA256SUMS`. Verify signatures with independently trusted keys and scan images in your
-  registry before production.
+  apt updates. `scripts/docker_smoke.sh --dry-run` performs static checks only; a full Docker
+  build and container smoke test requires a reachable Docker daemon plus `openssl`/`psql` and
+  is not verified where Docker is unavailable. Helm chart rendering/validation requires the
+  `helm` CLI and is not performed when `helm` is absent. No signed/published image, keyless
+  Sigstore/cosign, SLSA/in-toto attestation, or transparency log is produced;
+  `scripts/package_release.sh` can generate a deterministic `Cargo.lock` CycloneDX SBOM
+  (`--sbom`, licenses `NOASSERTION`) and optional detached GPG (`--sign-gpg`) or OpenSSL
+  (`--sign-openssl`) signatures over the tarball, SBOM, and `SHA256SUMS` using
+  operator-provided keys (signatures are optional, not keyless). Verify signatures with
+  independently trusted keys and scan images in your registry before production.

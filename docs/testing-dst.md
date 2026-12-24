@@ -75,16 +75,21 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 
 Additional integration suites exercise the production/edge surfaces:
 
-- `axion-cli` `tests/serve_cli.rs` + `serve.rs` unit tests: strict JSON schema/validation,
-  admin HTTPS listener, SIGHUP reload of user/TLS/admin TLS/JWT files, immutable-field
-  rejection, periodic dirty-state flush wiring, and synchronous/async online backup jobs.
-- `axion-pgwire` `tests/reload_and_admin_tls_e2e.rs`, `tests/online_backup_http_e2e.rs`,
-  `tests/oidc_advanced_e2e.rs`, and `tests/ldap_advanced_e2e.rs`: atomic config reload,
-  admin TLS, online backup progress/cancel/metrics, OIDC redirects/proxies/system roots/
-  background refresh, and LDAP paging/compound filters/referral opt-in.
-- `axion-cdc-connectors` `tests/cdc_security.rs` + `tests/pg_kafka.rs`: PG TLS/SCRAM/MD5
-  auth and atomic pgoutput transactions; Kafka TLS/SASL PLAIN/SCRAM-SHA-256 framing and
-  error/retry paths; HTTP NDJSON retry/webhook retry behavior.
+- `axion-cli` `tests/serve_cli.rs` + `serve.rs` unit tests: strict JSON schema/validation
+  (including LDAP/admin token/online-backup flags), admin HTTPS listener, SIGHUP reload of
+  user/TLS/admin TLS/JWT/LDAP/admin-token files, immutable-field rejection, periodic
+  dirty-state flush wiring, and synchronous/async/staged online backup jobs (including
+  durable `online_backup_jobs_file` reload).
+- `axion-pgwire` `tests/reload_and_admin_tls_e2e.rs`, `tests/admin_scopes_e2e.rs`,
+  `tests/online_backup_http_e2e.rs`, `tests/oidc_advanced_e2e.rs`, and
+  `tests/ldap_advanced_e2e.rs`: atomic config reload, admin TLS, scoped admin token
+  401/403/audit/metrics behavior, online backup staging/progress/cancel/persisted jobs,
+  OIDC redirects/proxies/system roots/background refresh, and LDAP paging/compound
+  filters/referral opt-in.
+- `axion-cdc-connectors` `tests/cdc_security.rs`, `tests/pg_kafka.rs`, and
+  `tests/kafka_limits.rs`: PG TLS/SCRAM/MD5 auth and atomic pgoutput transactions; Kafka
+  TLS/SASL PLAIN/SCRAM-SHA-256 framing, gzip/snappy compression, consumer groups,
+  transactional producer subset and limit/error paths; HTTP NDJSON retry/webhook retry.
 - `axion-lakehouse` `tests/remote.rs`: SigV4 signing, redirect re-signing, retry/backoff,
   multipart uploads, and `http-transport`/`http-tls` transport tests (feature-gated).
 - `axion-dr-agent` `tests/drnet.rs`: authenticated read-only protocol, TLS/mTLS server and
@@ -92,11 +97,17 @@ Additional integration suites exercise the production/edge surfaces:
   conflicts and redaction, standby resume and crash/restart, verification failures,
   framing/path-safety, offline promotion epoch/marker, lease-gated auto-promotion, and
   old-primary fencing/split-brain refusal.
-- `axion-backup` `tests/progress_cancel.rs`: progress callbacks and cooperative cancel with
-  no committed manifest on cancellation.
+- `axion-backup` `tests/prepared_backup.rs` + `tests/progress_cancel.rs`: staged prepare/
+  commit snapshots (lock-split, hardlink/copy, encrypted data-dir staging, cleanup) and
+  progress callbacks/cooperative cancel with no committed manifest on cancellation.
+- Release packaging checks: `scripts/package_release.sh --dry-run`, deterministic SBOM
+  self-check (`scripts/generate_sbom.py`), optional GPG/OpenSSL sign+verify smoke in CI,
+  and `scripts/docker_smoke.sh --dry-run` static checks.
 
 These are deterministic/integration checks; they do not replace multi-host production
-soak, TLS/CA interoperability testing, or backup/restore drills.
+soak, TLS/CA interoperability testing, or backup/restore drills. A full Docker build/run
+smoke requires a Docker daemon plus `openssl`/`psql`; Helm chart template validation
+requires the `helm` CLI, so where `helm` is absent only static YAML/shell checks apply.
 
 ## Differential SQL Correctness Against SQLite
 
