@@ -427,6 +427,7 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
             let options = BackupOptions {
                 incremental: parsed.incremental,
                 key: parsed.key,
+                key_provider: None,
             };
             let result =
                 backup_table_engine(&mut data_env, &mut engine, &mut repo_env, "", &options)
@@ -522,6 +523,7 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
         backup_id: parsed.backup_id,
         target_lsn: parsed.target_lsn,
         key: parsed.key,
+        key_provider: None,
     };
     let report = restore_backup(&mut repo_env, "", &mut data_env, &prefix, &options)
         .map_err(|e| e.to_string())?;

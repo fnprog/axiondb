@@ -129,10 +129,7 @@ fn table_engine_full_backup_restore_and_online_use() {
 
     let mut restored_engine = TableEngine::open(&mut target, "restored").unwrap();
     assert_eq!(item_ids(&mut restored_engine), vec![1, 2]);
-    let rows = query_rows(
-        &mut restored_engine,
-        "SELECT name FROM items WHERE id = 2;",
-    );
+    let rows = query_rows(&mut restored_engine, "SELECT name FROM items WHERE id = 2;");
     assert_eq!(rows, vec![vec![Value::Text("beta".to_string())]]);
 }
 
@@ -174,6 +171,7 @@ fn incremental_chain_reuses_blobs_and_prunes_retention() {
     let incremental_opts = BackupOptions {
         incremental: true,
         key: None,
+        key_provider: None,
     };
     let second = backup_table_engine(
         &mut source,
@@ -286,6 +284,7 @@ fn point_in_time_restore_and_chain_selection() {
         &BackupOptions {
             incremental: true,
             key: None,
+            key_provider: None,
         },
     )
     .unwrap();
@@ -510,6 +509,7 @@ fn encrypted_backups_require_matching_key() {
     let opts = BackupOptions {
         incremental: false,
         key: Some(key1),
+        key_provider: None,
     };
     let first = backup_table_engine(&mut source, &mut engine, &mut repo, "repo", &opts).unwrap();
     assert!(first.manifest.files.iter().all(|f| f.encrypted));
@@ -560,6 +560,7 @@ fn encrypted_backups_require_matching_key() {
         &BackupOptions {
             incremental: true,
             key: Some(key1),
+            key_provider: None,
         },
     )
     .unwrap();
@@ -720,6 +721,7 @@ fn row_store_snapshot_backup_restore_and_incremental() {
         &BackupOptions {
             incremental: true,
             key: None,
+            key_provider: None,
         },
     )
     .unwrap();
@@ -778,6 +780,7 @@ fn deterministic_backup_bytes_with_fixed_seed_and_key() {
             &BackupOptions {
                 incremental: false,
                 key: Some(key),
+                key_provider: None,
             },
         )
         .unwrap();
@@ -796,12 +799,8 @@ fn schedule_runs_due_backups_and_retains_latest() {
     let mut engine = table_engine(&mut source, "data");
     insert_item(&mut engine, 1, "alpha");
     let mut repo = SimEnv::new(1102, FaultConfig::lossless());
-    let mut schedule = BackupSchedule::new(
-        VirtualTimestamp::ZERO,
-        10,
-        RetentionPolicy::new(2),
-    )
-    .unwrap();
+    let mut schedule =
+        BackupSchedule::new(VirtualTimestamp::ZERO, 10, RetentionPolicy::new(2)).unwrap();
     assert_eq!(schedule.next_due_tick, 10);
 
     source.advance_time(5);
@@ -840,6 +839,7 @@ fn schedule_runs_due_backups_and_retains_latest() {
         &BackupOptions {
             incremental: true,
             key: None,
+            key_provider: None,
         },
         &mut schedule,
     )
@@ -857,6 +857,7 @@ fn schedule_runs_due_backups_and_retains_latest() {
         &BackupOptions {
             incremental: true,
             key: None,
+            key_provider: None,
         },
         &mut schedule,
     )
@@ -927,6 +928,7 @@ fn os_env_full_and_incremental_restore_roundtrip() {
         &BackupOptions {
             incremental: true,
             key: None,
+            key_provider: None,
         },
     )
     .unwrap();

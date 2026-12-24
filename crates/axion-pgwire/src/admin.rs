@@ -7,7 +7,7 @@ use std::thread;
 
 use subtle::ConstantTimeEq;
 
-use axion_metrics::{Metrics, QuotaRegistry};
+use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 
 use crate::audit::AuditLog;
 use crate::auth::{ApiKeyStore, PgServerConfig};
@@ -24,6 +24,9 @@ pub struct AdminState {
     pub row_policy_users: usize,
     pub tenant_policy_count: usize,
     pub admin_token: Option<String>,
+    pub qos: Arc<QosRegistry>,
+    pub jwt_enabled: bool,
+    pub authenticator_method: Option<&'static str>,
 }
 
 impl AdminState {
@@ -43,6 +46,9 @@ impl AdminState {
             row_policy_users: config.row_policies.len(),
             tenant_policy_count: config.tenant_policies.len(),
             admin_token: config.admin_token.clone(),
+            qos: Arc::clone(&config.qos),
+            jwt_enabled: config.jwt.is_some(),
+            authenticator_method: config.authenticator.as_ref().map(|a| a.method()),
         }
     }
 }
@@ -95,8 +101,7 @@ fn url_decode(text: &str) -> String {
 }
 
 fn token_matches(expected: &str, provided: &str) -> bool {
-    expected.len() == provided.len()
-        && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+    expected.len() == provided.len() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
@@ -113,7 +118,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
     let raw_path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     if method.is_empty() || !raw_path.starts_with('/') || !version.starts_with("HTTP/") {
-        respond(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"bad request\"}");
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"bad request\"}",
+        );
         return;
     }
     let (path, _query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
@@ -161,15 +171,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             respond(&mut stream, "200 OK", "application/json", &body);
         }
         ("GET", "/config") => {
+            let auth_method = match state.authenticator_method {
+                Some(method) => format!("\"{}\"", json_escape(method)),
+                None => "null".to_string(),
+            };
             let body = format!(
-                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{}}}",
+                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{}}}",
                 state.auth_required,
                 state.tls_enabled,
                 state.require_tls,
                 state.row_policy_users,
                 state.tenant_policy_count,
                 state.api_keys.len(),
-                state.admin_token.is_some()
+                state.admin_token.is_some(),
+                state.jwt_enabled,
+                auth_method
             );
             respond(&mut stream, "200 OK", "application/json", &body);
         }
@@ -179,6 +195,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
         }
         ("GET", "/quotas") => {
             let body = state.quotas.to_json();
+            respond(&mut stream, "200 OK", "application/json", &body);
+        }
+        ("GET", "/qos") => {
+            let body = state.qos.to_json();
+            respond(&mut stream, "200 OK", "application/json", &body);
+        }
+        ("POST", "/qos/cancel-all") => {
+            let cancelled = state.qos.cancel_all_sessions();
+            let body = format!("{{\"cancelled\":{cancelled}}}");
             respond(&mut stream, "200 OK", "application/json", &body);
         }
         ("POST", "/quotas/reset") => {
@@ -197,6 +222,70 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             "{\"error\":\"method not allowed\"}",
         ),
         _ => {
+            if let Some(id_encoded) = path.strip_prefix("/qos/cancel/") {
+                if method != "POST" {
+                    respond(
+                        &mut stream,
+                        "405 Method Not Allowed",
+                        "application/json",
+                        "{\"error\":\"method not allowed\"}",
+                    );
+                    return;
+                }
+                let Ok(id) = url_decode(id_encoded).parse::<u64>() else {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"invalid session id\"}",
+                    );
+                    return;
+                };
+                if state.qos.cancel_session(id) {
+                    let body = format!("{{\"cancelled\":true,\"session_id\":{id}}}");
+                    respond(&mut stream, "200 OK", "application/json", &body);
+                } else {
+                    respond(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        "{\"error\":\"session not found\"}",
+                    );
+                }
+                return;
+            }
+            if let Some(id_encoded) = path.strip_prefix("/qos/clear/") {
+                if method != "POST" {
+                    respond(
+                        &mut stream,
+                        "405 Method Not Allowed",
+                        "application/json",
+                        "{\"error\":\"method not allowed\"}",
+                    );
+                    return;
+                }
+                let Ok(id) = url_decode(id_encoded).parse::<u64>() else {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"invalid session id\"}",
+                    );
+                    return;
+                };
+                if state.qos.clear_session_cancel(id) {
+                    let body = format!("{{\"cleared\":true,\"session_id\":{id}}}");
+                    respond(&mut stream, "200 OK", "application/json", &body);
+                } else {
+                    respond(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        "{\"error\":\"session not found\"}",
+                    );
+                }
+                return;
+            }
             if let Some(rest) = path.strip_prefix("/keys/") {
                 if let Some(id_encoded) = rest.strip_suffix("/revoke") {
                     let id = url_decode(id_encoded);
@@ -215,10 +304,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
                             "{\"error\":\"invalid key id\"}",
                         );
                     } else if state.api_keys.revoke(&id) {
-                        let body = format!(
-                            "{{\"revoked\":true,\"id\":\"{}\"}}",
-                            json_escape(&id)
-                        );
+                        let body = format!("{{\"revoked\":true,\"id\":\"{}\"}}", json_escape(&id));
                         respond(&mut stream, "200 OK", "application/json", &body);
                     } else {
                         respond(
@@ -264,7 +350,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AdminState>) {
             }
             if matches!(
                 path,
-                "/health" | "/metrics" | "/audit" | "/config" | "/keys" | "/quotas"
+                "/health" | "/metrics" | "/audit" | "/config" | "/keys" | "/quotas" | "/qos"
             ) {
                 respond(
                     &mut stream,

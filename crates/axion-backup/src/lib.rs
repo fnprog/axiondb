@@ -11,9 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use axion_crypto::{
-    decrypt_file, encrypt_file, CryptoKey, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    decrypt_file, decrypt_file_envelope, encrypt_file, encrypt_file_envelope, CryptoKey,
+    KeyProvider, ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC, ENVELOPE_VERSION,
 };
 use axion_hal::{crc32c, Environment, IoError, IoResult, StorageFile, VirtualTimestamp};
 use axion_schema::{SchemaError, TableEngine, TableSchema};
@@ -172,11 +174,13 @@ pub struct BackupManifest {
     pub files: Vec<BackupFileEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct BackupOptions {
     /// Reuse unchanged blobs from the latest backup in the repository when possible.
     pub incremental: bool,
     pub key: Option<CryptoKey>,
+    /// Optional envelope-encryption key provider (takes precedence over `key`).
+    pub key_provider: Option<Arc<dyn KeyProvider>>,
 }
 
 impl Default for BackupOptions {
@@ -184,9 +188,39 @@ impl Default for BackupOptions {
         Self {
             incremental: false,
             key: None,
+            key_provider: None,
         }
     }
 }
+
+impl fmt::Debug for BackupOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupOptions")
+            .field("incremental", &self.incremental)
+            .field("key", &self.key.is_some())
+            .field(
+                "key_provider",
+                &self.key_provider.as_ref().map(|p| p.active_key_id().ok()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for BackupOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.incremental == other.incremental
+            && self.key == other.key
+            && match (&self.key_provider, &other.key_provider) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.active_key_id().ok() == b.active_key_id().ok() && a.key_ids() == b.key_ids()
+                }
+                _ => false,
+            }
+    }
+}
+
+impl Eq for BackupOptions {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupResult {
@@ -195,13 +229,69 @@ pub struct BackupResult {
     pub blobs_reused: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct RestoreOptions {
     pub backup_id: Option<u64>,
     /// Restore to this WAL LSN (truncates the restored WAL segment if needed).
     pub target_lsn: Option<u64>,
     pub key: Option<CryptoKey>,
+    /// Optional envelope-decryption key provider (takes precedence over `key`).
+    pub key_provider: Option<Arc<dyn KeyProvider>>,
 }
+
+impl fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field("backup_id", &self.backup_id)
+            .field("target_lsn", &self.target_lsn)
+            .field("key", &self.key.is_some())
+            .field(
+                "key_provider",
+                &self.key_provider.as_ref().map(|p| p.active_key_id().ok()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for RestoreOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.backup_id == other.backup_id
+            && self.target_lsn == other.target_lsn
+            && self.key == other.key
+            && match (&self.key_provider, &other.key_provider) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.active_key_id().ok() == b.active_key_id().ok() && a.key_ids() == b.key_ids()
+                }
+                _ => false,
+            }
+    }
+}
+
+impl Eq for RestoreOptions {}
+
+/// Internal encryption source resolved from backup options or legacy raw keys.
+#[derive(Clone, Copy)]
+enum KeyRef<'a> {
+    None,
+    Raw(&'a CryptoKey),
+    Provider(&'a dyn KeyProvider),
+}
+
+impl<'a> KeyRef<'a> {
+    fn from_key(key: Option<&'a CryptoKey>) -> Self {
+        match key {
+            Some(key) => KeyRef::Raw(key),
+            None => KeyRef::None,
+        }
+    }
+
+    fn is_some(self) -> bool {
+        !matches!(self, KeyRef::None)
+    }
+}
+
+const BACKUP_ENVELOPE_AAD: &[u8] = b"axion-backup-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -346,22 +436,30 @@ fn write_file_atomic<E: Environment>(env: &mut E, path: &str, bytes: &[u8]) -> I
 }
 
 fn is_envelope(bytes: &[u8]) -> bool {
-    bytes.len() >= 8
-        && u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == ENVELOPE_MAGIC
-        && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == ENVELOPE_VERSION
+    if bytes.len() < 8 {
+        return false;
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    (magic == ENVELOPE_MAGIC && version == ENVELOPE_VERSION)
+        || (magic == ENVELOPE_KEY_MAGIC && version == ENVELOPE_KEY_VERSION)
 }
 
 fn write_maybe_encrypted<E: Environment>(
     env: &mut E,
     path: &str,
-    key: Option<&CryptoKey>,
+    key: KeyRef<'_>,
     plaintext: &[u8],
 ) -> IoResult<()> {
-    if let Some(key) = key {
-        let key = *key;
-        retry_interrupted(|| encrypt_file(env, path, &key, plaintext).map(|_| ()))
-    } else {
-        write_file_atomic(env, path, plaintext)
+    match key {
+        KeyRef::Raw(key) => {
+            let key = *key;
+            retry_interrupted(|| encrypt_file(env, path, &key, plaintext).map(|_| ()))
+        }
+        KeyRef::Provider(provider) => retry_interrupted(|| {
+            encrypt_file_envelope(env, path, provider, BACKUP_ENVELOPE_AAD, plaintext).map(|_| ())
+        }),
+        KeyRef::None => write_file_atomic(env, path, plaintext),
     }
 }
 
@@ -639,7 +737,11 @@ pub fn decode_manifest_bytes(bytes: &[u8]) -> Result<BackupManifest, BackupError
     }
     let backup_id = cursor.u64()?;
     let parent_raw = cursor.u64()?;
-    let parent_id = if parent_raw == 0 { None } else { Some(parent_raw) };
+    let parent_id = if parent_raw == 0 {
+        None
+    } else {
+        Some(parent_raw)
+    };
     let chain_id = cursor.u64()?;
     let kind = BackupKind::from_tag(cursor.u8()?)?;
     let checkpoint_lsn = cursor.u64()?;
@@ -723,23 +825,29 @@ pub fn decode_manifest_bytes(bytes: &[u8]) -> Result<BackupManifest, BackupError
 fn load_manifest_at<R: Environment>(
     repo_env: &mut R,
     path: &str,
-    key: Option<&CryptoKey>,
+    key: KeyRef<'_>,
 ) -> Result<BackupManifest, BackupError> {
     if !repo_env.file_exists(path) {
         return Err(BackupError::NotFound(path.to_string()));
     }
-    let bytes = if let Some(key) = key {
-        decrypt_file(repo_env, path, key).map_err(|err| {
+    let bytes = match key {
+        KeyRef::Raw(key) => decrypt_file(repo_env, path, key).map_err(|err| {
             BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
-        })?
-    } else {
-        let raw = read_storage_file(repo_env, path)?;
-        if is_envelope(&raw) {
-            return Err(BackupError::Encryption(format!(
-                "manifest {path} is encrypted; provide decryption key"
-            )));
+        })?,
+        KeyRef::Provider(provider) => {
+            decrypt_file_envelope(repo_env, path, provider, BACKUP_ENVELOPE_AAD).map_err(|err| {
+                BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
+            })?
         }
-        raw
+        KeyRef::None => {
+            let raw = read_storage_file(repo_env, path)?;
+            if is_envelope(&raw) {
+                return Err(BackupError::Encryption(format!(
+                    "manifest {path} is encrypted; provide decryption key"
+                )));
+            }
+            raw
+        }
     };
     decode_manifest_bytes(&bytes)
 }
@@ -748,7 +856,7 @@ fn read_blob_plain<R: Environment>(
     repo_env: &mut R,
     blob_file: &str,
     encrypted: bool,
-    key: Option<&CryptoKey>,
+    key: KeyRef<'_>,
 ) -> Result<Vec<u8>, BackupError> {
     if !repo_env.file_exists(blob_file) {
         return Err(BackupError::CorruptBackup(format!(
@@ -756,14 +864,25 @@ fn read_blob_plain<R: Environment>(
         )));
     }
     if encrypted {
-        let key = key.ok_or_else(|| {
-            BackupError::Encryption(format!("blob {blob_file} is encrypted; provide key"))
-        })?;
-        decrypt_file(repo_env, blob_file, key).map_err(|err| {
-            BackupError::CorruptBackup(format!(
-                "encrypted blob {blob_file} failed authentication: {err}"
-            ))
-        })
+        match key {
+            KeyRef::Raw(key) => decrypt_file(repo_env, blob_file, key).map_err(|err| {
+                BackupError::CorruptBackup(format!(
+                    "encrypted blob {blob_file} failed authentication: {err}"
+                ))
+            }),
+            KeyRef::Provider(provider) => {
+                decrypt_file_envelope(repo_env, blob_file, provider, BACKUP_ENVELOPE_AAD).map_err(
+                    |err| {
+                        BackupError::CorruptBackup(format!(
+                            "encrypted blob {blob_file} failed authentication: {err}"
+                        ))
+                    },
+                )
+            }
+            KeyRef::None => Err(BackupError::Encryption(format!(
+                "blob {blob_file} is encrypted; provide key"
+            ))),
+        }
     } else {
         read_storage_file(repo_env, blob_file).map_err(BackupError::Io)
     }
@@ -773,7 +892,7 @@ fn load_blob_entry<R: Environment>(
     repo_env: &mut R,
     repo_prefix: &str,
     entry: &BackupFileEntry,
-    key: Option<&CryptoKey>,
+    key: KeyRef<'_>,
 ) -> Result<Vec<u8>, BackupError> {
     let expected_blob = blob_key(entry.size, entry.crc32c, entry.fnv64, entry.encrypted);
     if expected_blob != entry.blob {
@@ -824,6 +943,23 @@ pub fn list_backups<R: Environment>(
     repo_prefix: &str,
     key: Option<&CryptoKey>,
 ) -> Result<Vec<BackupManifest>, BackupError> {
+    list_backups_keyed(repo_env, repo_prefix, KeyRef::from_key(key))
+}
+
+/// Lists manifests decrypting envelope-encrypted manifests through `provider`.
+pub fn list_backups_with_provider<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    provider: &dyn KeyProvider,
+) -> Result<Vec<BackupManifest>, BackupError> {
+    list_backups_keyed(repo_env, repo_prefix, KeyRef::Provider(provider))
+}
+
+fn list_backups_keyed<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    key: KeyRef<'_>,
+) -> Result<Vec<BackupManifest>, BackupError> {
     let dir = manifests_dir(repo_prefix);
     let dir_prefix = format!("{dir}/");
     let mut paths: Vec<String> = repo_env
@@ -873,7 +1009,11 @@ fn create_backup<S: Environment, R: Environment>(
     mut source_files: Vec<SourceFileSpec>,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
-    let existing = list_backups(repo_env, repo_prefix, options.key.as_ref())?;
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
+    let existing = list_backups_keyed(repo_env, repo_prefix, key_ref)?;
     let latest = existing.last();
     let next_id = match latest {
         Some(m) => m
@@ -895,7 +1035,7 @@ fn create_backup<S: Environment, R: Environment>(
         (None, next_id, BackupKind::Full)
     };
     let reuse_existing = kind == BackupKind::Incremental;
-    let encrypted = options.key.is_some();
+    let encrypted = options.key.is_some() || options.key_provider.is_some();
 
     source_files.sort_by(|a, b| a.suffix.cmp(&b.suffix));
     let mut entries = Vec::with_capacity(source_files.len());
@@ -918,16 +1058,14 @@ fn create_backup<S: Environment, R: Environment>(
         let dest = blob_path(repo_prefix, &key_name);
         let mut write = true;
         if reuse_existing && repo_env.file_exists(&dest) {
-            if let Ok(existing_data) =
-                read_blob_plain(repo_env, &dest, encrypted, options.key.as_ref())
-            {
+            if let Ok(existing_data) = read_blob_plain(repo_env, &dest, encrypted, key_ref) {
                 if existing_data == data {
                     write = false;
                 }
             }
         }
         if write {
-            write_maybe_encrypted(repo_env, &dest, options.key.as_ref(), &data)?;
+            write_maybe_encrypted(repo_env, &dest, key_ref, &data)?;
             blobs_written += 1;
         } else {
             blobs_reused += 1;
@@ -960,7 +1098,7 @@ fn create_backup<S: Environment, R: Environment>(
     };
     let encoded = encode_manifest_bytes(&manifest)?;
     let path = manifest_path(repo_prefix, next_id);
-    write_maybe_encrypted(repo_env, &path, options.key.as_ref(), &encoded)?;
+    write_maybe_encrypted(repo_env, &path, key_ref, &encoded)?;
     Ok(BackupResult {
         manifest,
         blobs_written,
@@ -1100,13 +1238,29 @@ fn select_manifest_for_restore<R: Environment>(
     repo_prefix: &str,
     options: &RestoreOptions,
 ) -> Result<BackupManifest, BackupError> {
-    if let Some(backup_id) = options.backup_id {
-        let manifest = load_manifest_at(
-            repo_env,
-            &manifest_path(repo_prefix, backup_id),
-            options.key.as_ref(),
-        )?;
-        if let Some(target_lsn) = options.target_lsn {
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
+    select_manifest_for_restore_keyed(
+        repo_env,
+        repo_prefix,
+        options.backup_id,
+        options.target_lsn,
+        key_ref,
+    )
+}
+
+fn select_manifest_for_restore_keyed<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    backup_id: Option<u64>,
+    target_lsn: Option<u64>,
+    key_ref: KeyRef<'_>,
+) -> Result<BackupManifest, BackupError> {
+    if let Some(backup_id) = backup_id {
+        let manifest = load_manifest_at(repo_env, &manifest_path(repo_prefix, backup_id), key_ref)?;
+        if let Some(target_lsn) = target_lsn {
             if target_lsn < manifest.checkpoint_lsn || target_lsn > manifest.backup_lsn {
                 return Err(BackupError::InvalidArgument(format!(
                     "target LSN {target_lsn} is outside backup {} range [{}..={}]",
@@ -1116,8 +1270,8 @@ fn select_manifest_for_restore<R: Environment>(
         }
         return Ok(manifest);
     }
-    if let Some(target_lsn) = options.target_lsn {
-        let all = list_backups(repo_env, repo_prefix, options.key.as_ref())?;
+    if let Some(target_lsn) = target_lsn {
+        let all = list_backups_keyed(repo_env, repo_prefix, key_ref)?;
         let mut best: Option<BackupManifest> = None;
         for manifest in all {
             if manifest.checkpoint_lsn <= target_lsn && target_lsn <= manifest.backup_lsn {
@@ -1135,10 +1289,9 @@ fn select_manifest_for_restore<R: Environment>(
             ))
         });
     }
-    let mut all = list_backups(repo_env, repo_prefix, options.key.as_ref())?;
-    all.pop().ok_or_else(|| {
-        BackupError::NotFound("repository contains no backups".to_string())
-    })
+    let mut all = list_backups_keyed(repo_env, repo_prefix, key_ref)?;
+    all.pop()
+        .ok_or_else(|| BackupError::NotFound("repository contains no backups".to_string()))
 }
 
 /// Restores a backup (or selected PITR LSN) into `target_prefix` on `target_env`.
@@ -1169,9 +1322,7 @@ fn restore_manifest_payload<T: Environment>(
     let mut order: Vec<usize> = (0..staged.len())
         .filter(|&idx| staged[idx].2 != BackupFileKind::Manifest)
         .collect();
-    order.extend(
-        (0..staged.len()).filter(|&idx| staged[idx].2 == BackupFileKind::Manifest),
-    );
+    order.extend((0..staged.len()).filter(|&idx| staged[idx].2 == BackupFileKind::Manifest));
     for idx in order {
         let (tmp, final_path, _) = &staged[idx];
         if let Err(err) = rename_retry(target_env, tmp, final_path) {
@@ -1196,9 +1347,10 @@ fn restore_manifest_payload<T: Environment>(
                     )
                 })?;
             let wal_path = format!("{target_prefix}{}", wal_entry.suffix);
-            let start_lsn = manifest.checkpoint_lsn.checked_add(1).ok_or_else(|| {
-                BackupError::CorruptBackup("checkpoint LSN overflow".to_string())
-            })?;
+            let start_lsn = manifest
+                .checkpoint_lsn
+                .checked_add(1)
+                .ok_or_else(|| BackupError::CorruptBackup("checkpoint LSN overflow".to_string()))?;
             let (mut wal, _records, _stats) = Wal::open_from(target_env, &wal_path, start_lsn)?;
             wal.truncate_after(target_lsn)?;
         }
@@ -1246,9 +1398,13 @@ pub fn restore_backup<R: Environment, T: Environment>(
     let manifest = select_manifest_for_restore(repo_env, repo_prefix, options)?;
     validate_manifest_schemas(&manifest)?;
 
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
     let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
-        let data = load_blob_entry(repo_env, repo_prefix, entry, options.key.as_ref())?;
+        let data = load_blob_entry(repo_env, repo_prefix, entry, key_ref)?;
         loaded.push((
             format!("{target_prefix}{}", entry.suffix),
             entry.kind,
@@ -1280,9 +1436,13 @@ pub fn restore_backup_local<E: Environment>(
     let manifest = select_manifest_for_restore(env, repo_prefix, options)?;
     validate_manifest_schemas(&manifest)?;
 
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
     let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
-        let data = load_blob_entry(env, repo_prefix, entry, options.key.as_ref())?;
+        let data = load_blob_entry(env, repo_prefix, entry, key_ref)?;
         loaded.push((
             format!("{target_prefix}{}", entry.suffix),
             entry.kind,
@@ -1298,15 +1458,26 @@ pub fn verify_backup<R: Environment>(
     backup_id: Option<u64>,
     key: Option<&CryptoKey>,
 ) -> Result<VerificationReport, BackupError> {
-    let manifest = select_manifest_for_restore(
-        repo_env,
-        repo_prefix,
-        &RestoreOptions {
-            backup_id,
-            target_lsn: None,
-            key: key.copied(),
-        },
-    )?;
+    verify_backup_keyed(repo_env, repo_prefix, backup_id, KeyRef::from_key(key))
+}
+
+/// Verifies an envelope-encrypted backup through `provider`.
+pub fn verify_backup_with_provider<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    backup_id: Option<u64>,
+    provider: &dyn KeyProvider,
+) -> Result<VerificationReport, BackupError> {
+    verify_backup_keyed(repo_env, repo_prefix, backup_id, KeyRef::Provider(provider))
+}
+
+fn verify_backup_keyed<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    backup_id: Option<u64>,
+    key: KeyRef<'_>,
+) -> Result<VerificationReport, BackupError> {
+    let manifest = select_manifest_for_restore_keyed(repo_env, repo_prefix, backup_id, None, key)?;
     validate_manifest_schemas(&manifest)?;
     let mut bytes = 0u64;
     let mut any_encrypted = false;
@@ -1329,12 +1500,31 @@ pub fn prune_backups<R: Environment>(
     keep_last: usize,
     key: Option<&CryptoKey>,
 ) -> Result<PruneReport, BackupError> {
+    prune_backups_keyed(repo_env, repo_prefix, keep_last, KeyRef::from_key(key))
+}
+
+/// Prunes an envelope-encrypted repository through `provider`.
+pub fn prune_backups_with_provider<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    keep_last: usize,
+    provider: &dyn KeyProvider,
+) -> Result<PruneReport, BackupError> {
+    prune_backups_keyed(repo_env, repo_prefix, keep_last, KeyRef::Provider(provider))
+}
+
+fn prune_backups_keyed<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    keep_last: usize,
+    key: KeyRef<'_>,
+) -> Result<PruneReport, BackupError> {
     if keep_last == 0 {
         return Err(BackupError::InvalidArgument(
             "retention keep_last must be >= 1".to_string(),
         ));
     }
-    let all = list_backups(repo_env, repo_prefix, key)?;
+    let all = list_backups_keyed(repo_env, repo_prefix, key)?;
     let remove_count = all.len().saturating_sub(keep_last);
     let mut removed_backups = Vec::with_capacity(remove_count);
     for manifest in &all[..remove_count] {
@@ -1395,9 +1585,27 @@ pub fn backup_chain<R: Environment>(
     backup_id: Option<u64>,
     key: Option<&CryptoKey>,
 ) -> Result<Vec<BackupManifest>, BackupError> {
-    let all = list_backups(repo_env, repo_prefix, key)?;
-    let map: BTreeMap<u64, BackupManifest> =
-        all.into_iter().map(|m| (m.backup_id, m)).collect();
+    backup_chain_keyed(repo_env, repo_prefix, backup_id, KeyRef::from_key(key))
+}
+
+/// Returns the manifest chain for an envelope-encrypted repository via `provider`.
+pub fn backup_chain_with_provider<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    backup_id: Option<u64>,
+    provider: &dyn KeyProvider,
+) -> Result<Vec<BackupManifest>, BackupError> {
+    backup_chain_keyed(repo_env, repo_prefix, backup_id, KeyRef::Provider(provider))
+}
+
+fn backup_chain_keyed<R: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    backup_id: Option<u64>,
+    key: KeyRef<'_>,
+) -> Result<Vec<BackupManifest>, BackupError> {
+    let all = list_backups_keyed(repo_env, repo_prefix, key)?;
+    let map: BTreeMap<u64, BackupManifest> = all.into_iter().map(|m| (m.backup_id, m)).collect();
     let start_id = match backup_id {
         Some(id) => id,
         None => *map
@@ -1445,12 +1653,11 @@ pub fn scheduled_table_backup<S: Environment, R: Environment>(
         return Ok(None);
     }
     let result = backup_table_engine(source_env, engine, repo_env, repo_prefix, options)?;
-    let prune = prune_backups(
-        repo_env,
-        repo_prefix,
-        schedule.retention.keep_last,
-        options.key.as_ref(),
-    )?;
+    let key_ref = match &options.key_provider {
+        Some(provider) => KeyRef::Provider(provider.as_ref()),
+        None => KeyRef::from_key(options.key.as_ref()),
+    };
+    let prune = prune_backups_keyed(repo_env, repo_prefix, schedule.retention.keep_last, key_ref)?;
     schedule.record_run(now);
     Ok(Some((result, prune)))
 }

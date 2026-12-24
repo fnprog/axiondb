@@ -3,6 +3,8 @@
 pub mod admin;
 pub mod audit;
 pub mod auth;
+pub mod jwt;
+pub mod ldap;
 pub mod protocol;
 
 use std::io;
@@ -17,19 +19,23 @@ pub use admin::{spawn_admin_http_server, AdminHttpServer, AdminState};
 pub use audit::{AuditLog, AuditRecord};
 use axion_schema::TableEngine;
 
-pub use axion_metrics::{
-    MetricKind, MetricSample, Metrics as StructuredMetrics, QuotaExceeded, QuotaLimits,
-    QuotaRegistry, QuotaResource, QuotaUsage,
-};
 pub use auth::{
     check_session_sql_permission, check_sql_permission, extract_index_refs, extract_table_refs,
     load_client_tls_config, load_tls_config, ApiKeyError, ApiKeyMetadata, ApiKeySpec, ApiKeyStore,
     ClaimRowPolicy, CreatedApiKey, PgAuthConfig, PgRole, PgServerConfig, PgSession, SCRAM_SHA_256,
     SQLSTATE_QUOTA_EXCEEDED,
 };
-pub use protocol::{
-    serve_stream, serve_stream_with_config, PgClient, PgQueryOutput,
+pub use axion_metrics::{
+    timeout_exceeded, CancellationToken, MetricKind, MetricSample, Metrics as StructuredMetrics,
+    QosError, QosLease, QosLimits, QosRegistry, QuotaExceeded, QuotaLimits, QuotaRegistry,
+    QuotaResource, QuotaUsage, ServiceClass,
 };
+pub use jwt::{JwtAlgorithm, JwtConfig, JwtError, JwtIdentity};
+pub use ldap::{
+    resolve_group_role, AuthError, AuthenticatedIdentity, LdapAuthenticator, LdapConfig,
+    PasswordAuthenticator, StaticAuthenticator,
+};
+pub use protocol::{serve_stream, serve_stream_with_config, PgClient, PgQueryOutput};
 use protocol::{serve_stream_with_committer_config, GroupCommitter};
 
 pub struct PgServer<E: Environment + Send + 'static> {
@@ -93,6 +99,11 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     /// Returns the shared API-key store for revoke/list/inspect operations.
     pub fn api_keys(&self) -> Arc<ApiKeyStore> {
         Arc::clone(&self.config.api_keys)
+    }
+
+    /// Returns the shared QoS registry for cancel/introspection operations.
+    pub fn qos(&self) -> Arc<QosRegistry> {
+        Arc::clone(&self.config.qos)
     }
 
     /// Returns the active server configuration.

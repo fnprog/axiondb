@@ -11,6 +11,7 @@ use axion_hal::{
     Environment, IoError, IoResult, Network, Scheduler, StorageFile, VirtualTimestamp,
 };
 
+use crate::kms::{CryptoAlgorithm, FipsPolicy};
 use crate::{generate_nonce, open_bytes, seal_bytes, CryptoKey, Nonce, NONCE_SIZE};
 
 pub const ENCRYPTED_FILE_MAGIC: u32 = 0x4158_4546; // "AXEF"
@@ -23,8 +24,7 @@ const HEADER_SIZE: usize = PREFIX_SIZE + AEAD_TAG_SIZE; // 56
 
 fn block_nonce(base: &Nonce, block_index: u64) -> Nonce {
     let mut nonce = *base;
-    let tail = u64::from_le_bytes(nonce[16..24].try_into().unwrap())
-        ^ block_index.wrapping_add(1);
+    let tail = u64::from_le_bytes(nonce[16..24].try_into().unwrap()) ^ block_index.wrapping_add(1);
     nonce[16..24].copy_from_slice(&tail.to_le_bytes());
     nonce
 }
@@ -51,7 +51,11 @@ fn make_prefix(binding: &[u8; BINDING_SIZE], logical_len: u64) -> [u8; PREFIX_SI
     prefix
 }
 
-fn header_tag(key: &CryptoKey, nonce: &Nonce, prefix: &[u8; PREFIX_SIZE]) -> IoResult<[u8; AEAD_TAG_SIZE]> {
+fn header_tag(
+    key: &CryptoKey,
+    nonce: &Nonce,
+    prefix: &[u8; PREFIX_SIZE],
+) -> IoResult<[u8; AEAD_TAG_SIZE]> {
     let tag = seal_bytes(key, nonce, prefix, &[])?;
     if tag.len() != AEAD_TAG_SIZE {
         return Err(IoError::InvalidInput(
@@ -132,8 +136,7 @@ fn physical_len(logical_len: u64) -> u64 {
 }
 
 fn block_physical_offset(block_index: u64) -> u64 {
-    HEADER_SIZE as u64
-        + block_index * (BLOCK_PLAINTEXT_SIZE as u64 + AEAD_TAG_SIZE as u64)
+    HEADER_SIZE as u64 + block_index * (BLOCK_PLAINTEXT_SIZE as u64 + AEAD_TAG_SIZE as u64)
 }
 
 fn write_initial_header<F: StorageFile>(
@@ -314,11 +317,26 @@ impl<F: StorageFile> StorageFile for EncryptedFile<F> {
 pub struct EncryptedEnv<E: Environment> {
     inner: E,
     key: CryptoKey,
+    policy: FipsPolicy,
 }
 
 impl<E: Environment> EncryptedEnv<E> {
     pub fn new(inner: E, key: CryptoKey) -> Self {
-        Self { inner, key }
+        Self {
+            inner,
+            key,
+            policy: FipsPolicy::standard(),
+        }
+    }
+
+    /// Constructs an encrypted environment after enforcing the supplied FIPS policy.
+    pub fn new_with_policy(inner: E, key: CryptoKey, policy: FipsPolicy) -> IoResult<Self> {
+        policy.ensure_allowed(CryptoAlgorithm::XChaCha20Poly1305)?;
+        Ok(Self { inner, key, policy })
+    }
+
+    pub fn policy(&self) -> FipsPolicy {
+        self.policy
     }
 
     pub fn inner(&self) -> &E {

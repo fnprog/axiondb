@@ -3,9 +3,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use axion_hal::{Environment, IoError};
-use axion_metrics::{Metrics, QuotaUsage};
+use axion_metrics::{
+    timeout_exceeded, Metrics, QosError, QosLease, QosLimits, QosRegistry, QuotaUsage, ServiceClass,
+};
 use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
 use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
 use axion_search::sql::{execute_search_sql, is_search_sql};
@@ -13,9 +16,10 @@ use axion_search::sql::{execute_search_sql, is_search_sql};
 use crate::audit::AuditLog;
 use crate::auth::{
     check_session_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
-    scram_server_start, scram_verify_server_final, ApiKeyError, PgAuthConfig, PgRole, PgSession,
-    PgServerConfig, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
+    scram_server_start, scram_verify_server_final, ApiKeyError, PgAuthConfig, PgRole,
+    PgServerConfig, PgSession, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
 };
+use crate::ldap::PasswordAuthenticator;
 
 fn execute_sql_routed<E: Environment>(
     engine: &mut TableEngine<E>,
@@ -157,6 +161,7 @@ type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
 struct CommitJob {
     sql: String,
     filters: Vec<RowFilter>,
+    class: ServiceClass,
     reply: mpsc::SyncSender<ExecOutcome>,
 }
 
@@ -222,8 +227,18 @@ impl GroupCommitter {
         }
     }
 
-    pub(crate) fn execute(&self, sql: &str, filters: &[RowFilter]) -> ExecOutcome {
+    pub(crate) fn execute_with_class(
+        &self,
+        sql: &str,
+        filters: &[RowFilter],
+        class: ServiceClass,
+    ) -> ExecOutcome {
         self.metrics.inc("pgwire_queries_total", &[], 1);
+        self.metrics.inc(
+            "pgwire_queries_by_class_total",
+            &[("class", class.as_str())],
+            1,
+        );
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut queue = self
@@ -243,6 +258,7 @@ impl GroupCommitter {
             queue.jobs.push_back(CommitJob {
                 sql: sql.to_string(),
                 filters: filters.to_vec(),
+                class,
                 reply: tx,
             });
             self.control.shared.cv.notify_one();
@@ -281,7 +297,10 @@ fn committer_loop<E>(
             if queue.jobs.is_empty() && queue.closed {
                 return;
             }
-            queue.jobs.drain(..).collect::<Vec<_>>()
+            let mut jobs: Vec<CommitJob> = queue.jobs.drain(..).collect();
+            // Higher service classes are executed first within each group-commit batch.
+            jobs.sort_by(|a, b| b.class.priority().cmp(&a.class.priority()));
+            jobs
         };
         metrics.inc("group_commit_batches_total", &[], 1);
         metrics.inc("group_commit_jobs_total", &[], jobs.len() as u64);
@@ -348,7 +367,7 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     config: &PgServerConfig,
 ) -> io::Result<()> {
     let audit = AuditLog::new();
-    serve_stream_config_with(stream, config, &audit, None, |sql, filters| {
+    serve_stream_config_with(stream, config, &audit, None, |sql, filters, _class| {
         let mut guard = match engine.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -373,9 +392,13 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write>(
     audit: &AuditLog,
     metrics: &Arc<Metrics>,
 ) -> io::Result<()> {
-    serve_stream_config_with(stream, config, audit, Some(metrics), |sql, filters| {
-        committer.execute(sql, filters)
-    })
+    serve_stream_config_with(
+        stream,
+        config,
+        audit,
+        Some(metrics),
+        |sql, filters, class| committer.execute_with_class(sql, filters, class),
+    )
 }
 
 enum StartupPacket {
@@ -537,6 +560,201 @@ fn authenticate_scram<S: Read + Write>(
     Ok(true)
 }
 
+fn read_cleartext_password<S: Read + Write>(stream: &mut S) -> io::Result<Option<String>> {
+    let body = 3i32.to_be_bytes();
+    write_msg(stream, b'R', &body)?;
+    stream.flush()?;
+    let Some((tag, payload)) = read_frontend_message(stream)? else {
+        return Ok(None);
+    };
+    if tag != b'p' {
+        return Ok(None);
+    }
+    let bytes = if payload.last() == Some(&0) {
+        &payload[..payload.len() - 1]
+    } else {
+        &payload[..]
+    };
+    Ok(std::str::from_utf8(bytes).ok().map(str::to_string))
+}
+
+fn pilot_authenticate_password(
+    stream: &mut (impl Read + Write),
+    authenticator: &dyn PasswordAuthenticator,
+    user: &str,
+) -> io::Result<Result<crate::ldap::AuthenticatedIdentity, crate::ldap::AuthError>> {
+    let Some(password) = read_cleartext_password(stream)? else {
+        return Ok(Err(crate::ldap::AuthError::Malformed(
+            "expected cleartext password message".to_string(),
+        )));
+    };
+    Ok(authenticator.authenticate(user, &password))
+}
+
+struct SessionQosGuard {
+    qos: Arc<QosRegistry>,
+    session_id: u64,
+}
+
+impl Drop for SessionQosGuard {
+    fn drop(&mut self) {
+        self.qos.unregister_session(self.session_id);
+    }
+}
+
+struct QosQueryState {
+    _lease: QosLease,
+    limits: QosLimits,
+    started: Instant,
+}
+
+fn record_qos_failure(
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+    session: &PgSession,
+    sql: &str,
+    sqlstate: &str,
+    err: QosError,
+) -> (String, String) {
+    let message = err.to_string();
+    let subject = session.quota_subject();
+    if let Some(metrics) = metrics {
+        metrics.inc(
+            "pgwire_qos_rejections_total",
+            &[("reason", err.reason()), ("subject", subject.as_str())],
+            1,
+        );
+        match err {
+            QosError::Timeout { .. } => {
+                metrics.inc("pgwire_query_timeouts_total", &[], 1);
+            }
+            QosError::Cancelled { .. } => {
+                metrics.inc("pgwire_query_cancelled_total", &[], 1);
+            }
+            _ => {}
+        }
+    }
+    audit.record(
+        &session.user,
+        session.role,
+        sql,
+        false,
+        format!("{sqlstate}: {message}"),
+    );
+    (sqlstate.to_string(), message)
+}
+
+fn begin_qos(
+    config: &PgServerConfig,
+    session: &PgSession,
+    class: ServiceClass,
+    cancel: &axion_metrics::CancellationToken,
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+    sql: &str,
+) -> Result<QosQueryState, (String, String)> {
+    let subject = session.quota_subject();
+    let lease = match config
+        .qos
+        .try_acquire(&subject, session.tenant.as_deref(), class)
+    {
+        Ok(lease) => lease,
+        Err(err) => {
+            return Err(record_qos_failure(
+                audit, metrics, session, sql, "53400", err,
+            ))
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(record_qos_failure(
+            audit,
+            metrics,
+            session,
+            sql,
+            "57014",
+            QosError::Cancelled { subject },
+        ));
+    }
+    let limits = config
+        .qos
+        .effective_limits(&subject, session.tenant.as_deref(), class);
+    if limits.query_timeout_ms == Some(0) {
+        return Err(record_qos_failure(
+            audit,
+            metrics,
+            session,
+            sql,
+            "57014",
+            QosError::Timeout {
+                subject,
+                timeout_ms: 0,
+                elapsed_ms: 0,
+            },
+        ));
+    }
+    Ok(QosQueryState {
+        _lease: lease,
+        limits,
+        started: Instant::now(),
+    })
+}
+
+fn finish_qos(
+    config: &PgServerConfig,
+    session: &PgSession,
+    class: ServiceClass,
+    cancel: &axion_metrics::CancellationToken,
+    sql: &str,
+    state: &QosQueryState,
+    rows: u64,
+    bytes: u64,
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+) -> Result<(), (String, String)> {
+    let subject = session.quota_subject();
+    if cancel.is_cancelled() {
+        return Err(record_qos_failure(
+            audit,
+            metrics,
+            session,
+            sql,
+            "57014",
+            QosError::Cancelled { subject },
+        ));
+    }
+    if let Some(limit) = state.limits.query_timeout_ms {
+        let elapsed_ms = state.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if timeout_exceeded(elapsed_ms, limit) {
+            return Err(record_qos_failure(
+                audit,
+                metrics,
+                session,
+                sql,
+                "57014",
+                QosError::Timeout {
+                    subject,
+                    timeout_ms: limit,
+                    elapsed_ms,
+                },
+            ));
+        }
+    }
+    if let Err(err) =
+        config
+            .qos
+            .check_result(&subject, session.tenant.as_deref(), class, rows, bytes)
+    {
+        let sqlstate = match err {
+            QosError::RowsLimit { .. } | QosError::BytesLimit { .. } => "53400",
+            _ => "57014",
+        };
+        return Err(record_qos_failure(
+            audit, metrics, session, sql, sqlstate, err,
+        ));
+    }
+    Ok(())
+}
+
 fn serve_stream_config_with<S, F>(
     mut stream: S,
     config: &PgServerConfig,
@@ -546,7 +764,7 @@ fn serve_stream_config_with<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter]) -> ExecOutcome,
+    F: FnMut(&str, &[RowFilter], ServiceClass) -> ExecOutcome,
 {
     loop {
         match read_startup_packet(&mut stream)? {
@@ -558,7 +776,15 @@ where
                     let connector = rustls::ServerConnection::new(Arc::clone(tls))
                         .map_err(|e| io::Error::new(ErrorKind::Other, e.to_string()))?;
                     let tls_stream = rustls::StreamOwned::new(connector, stream);
-                    return serve_after_startup(tls_stream, config, audit, metrics, execute_sql, None, true);
+                    return serve_after_startup(
+                        tls_stream,
+                        config,
+                        audit,
+                        metrics,
+                        execute_sql,
+                        None,
+                        true,
+                    );
                 }
                 stream.write_all(b"N")?;
                 stream.flush()?;
@@ -574,7 +800,15 @@ where
                     stream.flush()?;
                     return Ok(());
                 }
-                return serve_after_startup(stream, config, audit, metrics, execute_sql, Some(params), false);
+                return serve_after_startup(
+                    stream,
+                    config,
+                    audit,
+                    metrics,
+                    execute_sql,
+                    Some(params),
+                    false,
+                );
             }
         }
     }
@@ -725,12 +959,8 @@ fn literal_for_binary(oid: i32, bytes: &[u8]) -> Result<String, String> {
         20 | 26 if bytes.len() == 8 => {
             Ok(i64::from_be_bytes(bytes.try_into().unwrap()).to_string())
         }
-        21 if bytes.len() == 2 => {
-            Ok(i16::from_be_bytes(bytes.try_into().unwrap()).to_string())
-        }
-        23 if bytes.len() == 4 => {
-            Ok(i32::from_be_bytes(bytes.try_into().unwrap()).to_string())
-        }
+        21 if bytes.len() == 2 => Ok(i16::from_be_bytes(bytes.try_into().unwrap()).to_string()),
+        23 if bytes.len() == 4 => Ok(i32::from_be_bytes(bytes.try_into().unwrap()).to_string()),
         700 if bytes.len() == 4 => {
             let v = f32::from_be_bytes(bytes.try_into().unwrap()) as f64;
             if !v.is_finite() {
@@ -1023,7 +1253,9 @@ fn show_introspection(
     config: &PgServerConfig,
 ) -> Option<Result<(Vec<String>, Vec<Vec<Option<String>>>), (String, String)>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let mut parts = trimmed.split_whitespace().map(|part| part.to_ascii_uppercase());
+    let mut parts = trimmed
+        .split_whitespace()
+        .map(|part| part.to_ascii_uppercase());
     let first = parts.next()?;
     if first != "SHOW" {
         return None;
@@ -1128,8 +1360,96 @@ fn show_introspection(
                 Some(Ok((columns, rows)))
             }
         }
+        "QOS" => {
+            let columns = vec![
+                "scope".to_string(),
+                "name".to_string(),
+                "max_concurrent".to_string(),
+                "max_rows_per_query".to_string(),
+                "max_bytes_per_query".to_string(),
+                "query_timeout_ms".to_string(),
+                "active".to_string(),
+            ];
+            let opt = |value: Option<u64>| value.map(|v| v.to_string());
+            let class = session
+                .service_class()
+                .unwrap_or(config.default_service_class);
+            if session.role == PgRole::Admin {
+                let (active_subjects, active_tenants) = config.qos.active_counts();
+                let mut rows = Vec::new();
+                for (class, limits) in config.qos.class_limits() {
+                    rows.push(vec![
+                        Some("class".to_string()),
+                        Some(class.as_str().to_string()),
+                        limits.max_concurrent.map(|v| v.to_string()),
+                        opt(limits.max_rows_per_query),
+                        opt(limits.max_bytes_per_query),
+                        opt(limits.query_timeout_ms),
+                        Some("0".to_string()),
+                    ]);
+                }
+                for (tenant, limits) in config.qos.tenant_limits() {
+                    rows.push(vec![
+                        Some("tenant".to_string()),
+                        Some(tenant.clone()),
+                        limits.max_concurrent.map(|v| v.to_string()),
+                        opt(limits.max_rows_per_query),
+                        opt(limits.max_bytes_per_query),
+                        opt(limits.query_timeout_ms),
+                        Some(
+                            active_tenants
+                                .get(&tenant)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        ),
+                    ]);
+                }
+                for (subject, limits) in config.qos.subject_limits() {
+                    rows.push(vec![
+                        Some("subject".to_string()),
+                        Some(subject.clone()),
+                        limits.max_concurrent.map(|v| v.to_string()),
+                        opt(limits.max_rows_per_query),
+                        opt(limits.max_bytes_per_query),
+                        opt(limits.query_timeout_ms),
+                        Some(
+                            active_subjects
+                                .get(&subject)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        ),
+                    ]);
+                }
+                Some(Ok((columns, rows)))
+            } else {
+                let subject = session.quota_subject();
+                let limits =
+                    config
+                        .qos
+                        .effective_limits(&subject, session.tenant.as_deref(), class);
+                let active = active_for_scope(&config.qos, &subject, session.tenant.as_deref());
+                let row = vec![
+                    Some("effective".to_string()),
+                    Some(subject),
+                    limits.max_concurrent.map(|v| v.to_string()),
+                    opt(limits.max_rows_per_query),
+                    opt(limits.max_bytes_per_query),
+                    opt(limits.query_timeout_ms),
+                    Some(active.to_string()),
+                ];
+                Some(Ok((columns, vec![row])))
+            }
+        }
         _ => None,
     }
+}
+
+fn active_for_scope(qos: &QosRegistry, subject: &str, tenant: Option<&str>) -> u32 {
+    let subject_active = qos.active_for_subject(subject);
+    let tenant_active = tenant.map(|t| qos.active_for_tenant(t)).unwrap_or(0);
+    subject_active.max(tenant_active)
 }
 
 fn serve_after_startup<S, F>(
@@ -1143,7 +1463,7 @@ fn serve_after_startup<S, F>(
 ) -> io::Result<()>
 where
     S: Read + Write,
-    F: FnMut(&str, &[RowFilter]) -> ExecOutcome,
+    F: FnMut(&str, &[RowFilter], ServiceClass) -> ExecOutcome,
 {
     let params_bytes = loop {
         if let Some(params) = first_startup.take() {
@@ -1176,13 +1496,23 @@ where
     let key_param = params
         .get("api_key")
         .map(|value| (value.as_str(), false))
-        .or_else(|| params.get("tenant_token").map(|value| (value.as_str(), true)));
+        .or_else(|| {
+            params
+                .get("tenant_token")
+                .map(|value| (value.as_str(), true))
+        });
+    let jwt_param = params.get("jwt").map(String::as_str);
+    let mut send_auth_ok_flag = !config.auth_required();
     let session = if let Some((token, is_tenant_token)) = key_param {
         match config.api_keys.authenticate(token, unix_now_secs()) {
             Ok(metadata) => {
                 if is_tenant_token && metadata.tenant.is_none() {
                     if let Some(metrics) = metrics {
-                        metrics.inc("pgwire_auth_failures_total", &[("method", "tenant_token")], 1);
+                        metrics.inc(
+                            "pgwire_auth_failures_total",
+                            &[("method", "tenant_token")],
+                            1,
+                        );
                     }
                     audit.record(
                         &user,
@@ -1197,6 +1527,7 @@ where
                 if let Some(metrics) = metrics {
                     metrics.inc("pgwire_auth_success_total", &[("method", "api_key")], 1);
                 }
+                send_auth_ok_flag = true;
                 PgSession::from_api_key(&metadata)
             }
             Err(err) => {
@@ -1210,6 +1541,68 @@ where
                 };
                 audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, detail);
                 reject_auth(&mut stream, "28000", detail)?;
+                return Ok(());
+            }
+        }
+    } else if let Some(token) = jwt_param {
+        match &config.jwt {
+            Some(jwt) => match jwt.validate(token, unix_now_secs()) {
+                Ok(identity) => {
+                    if let Some(metrics) = metrics {
+                        metrics.inc("pgwire_auth_success_total", &[("method", "jwt")], 1);
+                    }
+                    send_auth_ok_flag = true;
+                    PgSession::from_jwt(&identity)
+                }
+                Err(err) => {
+                    if let Some(metrics) = metrics {
+                        metrics.inc("pgwire_auth_failures_total", &[("method", "jwt")], 1);
+                    }
+                    let detail = format!("28000: JWT authentication failed: {err}");
+                    audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, &detail);
+                    reject_auth(&mut stream, "28000", &detail)?;
+                    return Ok(());
+                }
+            },
+            None => {
+                if let Some(metrics) = metrics {
+                    metrics.inc("pgwire_auth_failures_total", &[("method", "jwt")], 1);
+                }
+                audit.record(
+                    &user,
+                    PgRole::ReadOnly,
+                    "<authenticate>",
+                    false,
+                    "28000: JWT authentication is not configured",
+                );
+                reject_auth(&mut stream, "28000", "JWT authentication is not configured")?;
+                return Ok(());
+            }
+        }
+    } else if let Some(authenticator) = &config.authenticator {
+        match pilot_authenticate_password(&mut stream, authenticator.as_ref(), &user)? {
+            Ok(identity) => {
+                if let Some(metrics) = metrics {
+                    metrics.inc(
+                        "pgwire_auth_success_total",
+                        &[("method", authenticator.method())],
+                        1,
+                    );
+                }
+                send_auth_ok_flag = true;
+                PgSession::from_authenticator(&identity)
+            }
+            Err(err) => {
+                if let Some(metrics) = metrics {
+                    metrics.inc(
+                        "pgwire_auth_failures_total",
+                        &[("method", authenticator.method())],
+                        1,
+                    );
+                }
+                let detail = format!("28000: authentication failed: {err}");
+                audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, &detail);
+                reject_auth(&mut stream, "28000", "authentication failed")?;
                 return Ok(());
             }
         }
@@ -1250,13 +1643,21 @@ where
             key_id: None,
         }
     };
-    if key_param.is_some() || !config.auth_required() {
+    if send_auth_ok_flag {
         send_auth_ok(&mut stream)?;
     }
+    let service_class = session
+        .service_class()
+        .unwrap_or(config.default_service_class);
+    let (session_id, cancel_token) = config.qos.register_session(service_class);
+    let _session_guard = SessionQosGuard {
+        qos: Arc::clone(&config.qos),
+        session_id,
+    };
     send_param_status(&mut stream, "server_version", "16.0 (AxionDB)")?;
     send_param_status(&mut stream, "client_encoding", "UTF8")?;
     send_param_status(&mut stream, "standard_conforming_strings", "on")?;
-    send_backend_key_data(&mut stream, 1, 42)?;
+    send_backend_key_data(&mut stream, session_id.min(i32::MAX as u64) as i32, 42)?;
     send_ready_for_query(&mut stream, b'I')?;
     stream.flush()?;
 
@@ -1276,7 +1677,7 @@ where
         match tag {
             b'X' => {
                 if txn_status != b'I' {
-                    let _ = execute_sql("ROLLBACK", &rollback_filters);
+                    let _ = execute_sql("ROLLBACK", &rollback_filters, service_class);
                 }
                 return Ok(());
             }
@@ -1307,10 +1708,7 @@ where
                             for row in &rows {
                                 send_data_row(&mut stream, row)?;
                             }
-                            send_command_complete(
-                                &mut stream,
-                                &format!("SELECT {}", rows.len()),
-                            )?;
+                            send_command_complete(&mut stream, &format!("SELECT {}", rows.len()))?;
                         }
                         Err((sqlstate, message)) => {
                             audit.record(
@@ -1329,7 +1727,13 @@ where
                 }
 
                 if let Err(message) = check_session_sql_permission(&session, &sql) {
-                    audit.record(&session.user, session.role, &sql, false, format!("42501: {message}"));
+                    audit.record(
+                        &session.user,
+                        session.role,
+                        &sql,
+                        false,
+                        format!("42501: {message}"),
+                    );
                     send_error_response(&mut stream, "42501", &message)?;
                     send_ready_for_query(&mut stream, txn_status)?;
                     stream.flush()?;
@@ -1338,7 +1742,10 @@ where
                 if let Err(ex) = charge_quota(
                     config,
                     &session,
-                    QuotaUsage { queries: 1, ..Default::default() },
+                    QuotaUsage {
+                        queries: 1,
+                        ..Default::default()
+                    },
                     audit,
                     metrics,
                     &sql,
@@ -1365,15 +1772,53 @@ where
                     }
                 };
 
-                let (exec_result, status) = execute_sql(&sql, &row_filters);
+                let qos_state = match begin_qos(
+                    config,
+                    &session,
+                    service_class,
+                    &cancel_token,
+                    audit,
+                    metrics,
+                    &sql,
+                ) {
+                    Ok(state) => state,
+                    Err((sqlstate, message)) => {
+                        send_error_response(&mut stream, &sqlstate, &message)?;
+                        send_ready_for_query(&mut stream, txn_status)?;
+                        stream.flush()?;
+                        continue;
+                    }
+                };
+                let (exec_result, status) = execute_sql(&sql, &row_filters, service_class);
                 txn_status = status;
                 match exec_result {
                     Ok(results) => {
                         let (rows, bytes) = result_row_and_byte_counts(&results);
+                        if let Err((sqlstate, message)) = finish_qos(
+                            config,
+                            &session,
+                            service_class,
+                            &cancel_token,
+                            &sql,
+                            &qos_state,
+                            rows,
+                            bytes,
+                            audit,
+                            metrics,
+                        ) {
+                            send_error_response(&mut stream, &sqlstate, &message)?;
+                            send_ready_for_query(&mut stream, txn_status)?;
+                            stream.flush()?;
+                            continue;
+                        }
                         if let Err(ex) = charge_quota(
                             config,
                             &session,
-                            QuotaUsage { rows, bytes, ..Default::default() },
+                            QuotaUsage {
+                                rows,
+                                bytes,
+                                ..Default::default()
+                            },
                             audit,
                             metrics,
                             &sql,
@@ -1397,10 +1842,8 @@ where
                                         send_row_description(&mut stream, &columns)?;
                                         let row_count = rows.len();
                                         for row in rows {
-                                            let cells: Vec<Option<String>> = row
-                                                .iter()
-                                                .map(|v| v.format_pg_text())
-                                                .collect();
+                                            let cells: Vec<Option<String>> =
+                                                row.iter().map(|v| v.format_pg_text()).collect();
                                             send_data_row(&mut stream, &cells)?;
                                         }
                                         send_command_complete(
@@ -1453,7 +1896,13 @@ where
                         if oids.len() < required {
                             oids.resize(required, 0);
                         }
-                        prepared.insert(name, PreparedStatement { sql, param_oids: oids });
+                        prepared.insert(
+                            name,
+                            PreparedStatement {
+                                sql,
+                                param_oids: oids,
+                            },
+                        );
                         send_parse_complete(&mut stream)?;
                     }
                     Err(msg) => {
@@ -1464,59 +1913,60 @@ where
             }
             b'B' => {
                 let mut cursor = MsgCursor::new(&payload);
-                let parsed = (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>), String> {
-                    let portal_name = cursor.read_cstring()?;
-                    let stmt_name = cursor.read_cstring()?;
-                    let fmt_count = cursor.read_i16()?;
-                    if fmt_count < 0 {
-                        return Err("negative parameter format count".to_string());
-                    }
-                    let mut formats = Vec::with_capacity(fmt_count as usize);
-                    for _ in 0..fmt_count {
-                        formats.push(cursor.read_i16()?);
-                    }
-                    let param_count = cursor.read_i16()?;
-                    if param_count < 0 {
-                        return Err("negative parameter count".to_string());
-                    }
-                    let param_count = param_count as usize;
-                    if !(formats.is_empty()
-                        || formats.len() == 1
-                        || formats.len() == param_count)
-                    {
-                        return Err("parameter format count mismatch".to_string());
-                    }
-                    let mut raw = Vec::with_capacity(param_count);
-                    for idx in 0..param_count {
-                        let format = if formats.len() == 1 {
-                            formats[0]
-                        } else if formats.len() == param_count {
-                            formats[idx]
-                        } else {
-                            0
-                        };
-                        let len = cursor.read_i32()?;
-                        if len < 0 {
-                            raw.push((format, None));
-                        } else {
-                            raw.push((format, Some(cursor.read_bytes(len as usize)?.to_vec())));
+                let parsed =
+                    (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>), String> {
+                        let portal_name = cursor.read_cstring()?;
+                        let stmt_name = cursor.read_cstring()?;
+                        let fmt_count = cursor.read_i16()?;
+                        if fmt_count < 0 {
+                            return Err("negative parameter format count".to_string());
                         }
-                    }
-                    let res_fmt_count = cursor.read_i16()?;
-                    if res_fmt_count < 0 {
-                        return Err("negative result format count".to_string());
-                    }
-                    for _ in 0..res_fmt_count {
-                        let fmt = cursor.read_i16()?;
-                        if fmt != 0 {
-                            return Err("only text result format is supported".to_string());
+                        let mut formats = Vec::with_capacity(fmt_count as usize);
+                        for _ in 0..fmt_count {
+                            formats.push(cursor.read_i16()?);
                         }
-                    }
-                    if !cursor.is_finished() {
-                        return Err("trailing bytes in Bind message".to_string());
-                    }
-                    Ok((portal_name, stmt_name, raw))
-                })();
+                        let param_count = cursor.read_i16()?;
+                        if param_count < 0 {
+                            return Err("negative parameter count".to_string());
+                        }
+                        let param_count = param_count as usize;
+                        if !(formats.is_empty()
+                            || formats.len() == 1
+                            || formats.len() == param_count)
+                        {
+                            return Err("parameter format count mismatch".to_string());
+                        }
+                        let mut raw = Vec::with_capacity(param_count);
+                        for idx in 0..param_count {
+                            let format = if formats.len() == 1 {
+                                formats[0]
+                            } else if formats.len() == param_count {
+                                formats[idx]
+                            } else {
+                                0
+                            };
+                            let len = cursor.read_i32()?;
+                            if len < 0 {
+                                raw.push((format, None));
+                            } else {
+                                raw.push((format, Some(cursor.read_bytes(len as usize)?.to_vec())));
+                            }
+                        }
+                        let res_fmt_count = cursor.read_i16()?;
+                        if res_fmt_count < 0 {
+                            return Err("negative result format count".to_string());
+                        }
+                        for _ in 0..res_fmt_count {
+                            let fmt = cursor.read_i16()?;
+                            if fmt != 0 {
+                                return Err("only text result format is supported".to_string());
+                            }
+                        }
+                        if !cursor.is_finished() {
+                            return Err("trailing bytes in Bind message".to_string());
+                        }
+                        Ok((portal_name, stmt_name, raw))
+                    })();
                 match parsed {
                     Ok((portal_name, stmt_name, raw_params)) => {
                         let Some(stmt) = prepared.get(&stmt_name) else {
@@ -1594,7 +2044,11 @@ where
                 match parsed {
                     Ok((b'S', stmt_name)) => {
                         let Some(stmt) = prepared.get(&stmt_name) else {
-                            send_error_response(&mut stream, "26000", "prepared statement does not exist")?;
+                            send_error_response(
+                                &mut stream,
+                                "26000",
+                                "prepared statement does not exist",
+                            )?;
                             in_extended_error = true;
                             continue;
                         };
@@ -1618,7 +2072,7 @@ where
                                             continue;
                                         }
                                     };
-                                    let (res, status) = execute_sql(&sql, &filters);
+                                    let (res, status) = execute_sql(&sql, &filters, service_class);
                                     txn_status = status;
                                     match res {
                                         Ok(results) => {
@@ -1673,7 +2127,7 @@ where
                                             continue;
                                         }
                                     };
-                                    let (res, status) = execute_sql(&sql, &filters);
+                                    let (res, status) = execute_sql(&sql, &filters, service_class);
                                     txn_status = status;
                                     match res {
                                         Ok(results) => {
@@ -1729,6 +2183,22 @@ where
                 })();
                 match parsed {
                     Ok((portal_name, max_rows)) => {
+                        let qos_state = match begin_qos(
+                            config,
+                            &session,
+                            service_class,
+                            &cancel_token,
+                            audit,
+                            metrics,
+                            "<extended>",
+                        ) {
+                            Ok(state) => state,
+                            Err((sqlstate, message)) => {
+                                send_error_response(&mut stream, &sqlstate, &message)?;
+                                in_extended_error = true;
+                                continue;
+                            }
+                        };
                         let Some(portal) = portals.get_mut(&portal_name) else {
                             send_error_response(&mut stream, "34000", "portal does not exist")?;
                             in_extended_error = true;
@@ -1762,7 +2232,10 @@ where
                             if let Err(ex) = charge_quota(
                                 config,
                                 &session,
-                                QuotaUsage { queries: 1, ..Default::default() },
+                                QuotaUsage {
+                                    queries: 1,
+                                    ..Default::default()
+                                },
                                 audit,
                                 metrics,
                                 &sql,
@@ -1790,15 +2263,35 @@ where
                                     continue;
                                 }
                             };
-                            let (exec_result, status) = execute_sql(&sql, &filters);
+                            let (exec_result, status) = execute_sql(&sql, &filters, service_class);
                             txn_status = status;
                             match exec_result {
                                 Ok(results) => {
                                     let (rows, bytes) = result_row_and_byte_counts(&results);
+                                    if let Err((sqlstate, message)) = finish_qos(
+                                        config,
+                                        &session,
+                                        service_class,
+                                        &cancel_token,
+                                        &sql,
+                                        &qos_state,
+                                        rows,
+                                        bytes,
+                                        audit,
+                                        metrics,
+                                    ) {
+                                        send_error_response(&mut stream, &sqlstate, &message)?;
+                                        in_extended_error = true;
+                                        continue;
+                                    }
                                     if let Err(ex) = charge_quota(
                                         config,
                                         &session,
-                                        QuotaUsage { rows, bytes, ..Default::default() },
+                                        QuotaUsage {
+                                            rows,
+                                            bytes,
+                                            ..Default::default()
+                                        },
                                         audit,
                                         metrics,
                                         &sql,
@@ -1837,7 +2330,11 @@ where
                         let mut suspended = false;
                         for res in results {
                             match res {
-                                QueryResult::Rows { columns, rows, plan } => {
+                                QueryResult::Rows {
+                                    columns,
+                                    rows,
+                                    plan,
+                                } => {
                                     let start = portal.cursor.min(rows.len());
                                     let remaining = rows.len() - start;
                                     let take = if max_rows > 0 {
@@ -1935,7 +2432,7 @@ where
         }
     }
     if txn_status != b'I' {
-        let _ = execute_sql("ROLLBACK", &rollback_filters);
+        let _ = execute_sql("ROLLBACK", &rollback_filters, service_class);
     }
 
     Ok(())
@@ -1992,7 +2489,10 @@ fn start_session<S: Read + Write>(
         let tag = hdr[0];
         let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap());
         if len < 4 {
-            return Err(io::Error::new(ErrorKind::InvalidData, "invalid backend message"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid backend message",
+            ));
         }
         let mut body = vec![0u8; (len - 4) as usize];
         if !body.is_empty() {
@@ -2002,11 +2502,21 @@ fn start_session<S: Read + Write>(
         match tag {
             b'R' => {
                 if body.len() < 4 {
-                    return Err(io::Error::new(ErrorKind::InvalidData, "truncated auth message"));
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "truncated auth message",
+                    ));
                 }
                 let auth_type = i32::from_be_bytes(body[..4].try_into().unwrap());
                 match auth_type {
                     0 => {}
+                    3 => {
+                        let password = password.unwrap_or("");
+                        let mut payload = password.as_bytes().to_vec();
+                        payload.push(0);
+                        write_msg(&mut stream, b'p', &payload)?;
+                        stream.flush()?;
+                    }
                     10 => {
                         let mut supported = false;
                         for mech in body[4..].split(|&b| b == 0) {
@@ -2159,6 +2669,36 @@ impl<S: Read + Write> PgClient<S> {
         start_session(stream, user, database, None, &[("api_key", api_key)])
     }
 
+    /// Connects using a JWT presented as the `jwt` startup parameter.
+    pub fn connect_with_jwt(
+        mut stream: S,
+        user: &str,
+        database: &str,
+        jwt: &str,
+        try_ssl: bool,
+    ) -> io::Result<Self> {
+        if try_ssl {
+            let mut ssl_pkt = Vec::with_capacity(8);
+            ssl_pkt.extend_from_slice(&8i32.to_be_bytes());
+            ssl_pkt.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+            stream.write_all(&ssl_pkt)?;
+            stream.flush()?;
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply)?;
+            if reply[0] != b'N' {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    if reply[0] == b'S' {
+                        "server requires TLS; use connect_tls".to_string()
+                    } else {
+                        format!("unexpected SSL reply: {}", reply[0])
+                    },
+                ));
+            }
+        }
+        start_session(stream, user, database, None, &[("jwt", jwt)])
+    }
+
     /// Connects using a tenant token presented as the `tenant_token` startup parameter.
     pub fn connect_with_tenant_token(
         mut stream: S,
@@ -2185,7 +2725,13 @@ impl<S: Read + Write> PgClient<S> {
                 ));
             }
         }
-        start_session(stream, "tenant", database, None, &[("tenant_token", tenant_token)])
+        start_session(
+            stream,
+            "tenant",
+            database,
+            None,
+            &[("tenant_token", tenant_token)],
+        )
     }
 
     /// Performs SSLRequest, wraps the stream in rustls TLS, then runs startup/SCRAM.
@@ -2303,7 +2849,10 @@ impl<S: Read + Write> PgClient<S> {
             let tag = hdr[0];
             let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap());
             if len < 4 {
-                return Err(io::Error::new(ErrorKind::InvalidData, "invalid backend message"));
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid backend message",
+                ));
             }
             let mut body = vec![0u8; (len - 4) as usize];
             if !body.is_empty() {
