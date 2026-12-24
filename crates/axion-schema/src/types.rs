@@ -301,6 +301,34 @@ impl Value {
         }
     }
 
+    pub(crate) fn coerce_for_column_owned(self, col_type: ColumnType) -> Result<Value, SchemaError> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Int(i) if col_type == ColumnType::Float => Ok(Value::Float(i as f64)),
+            Value::Text(s) if col_type == ColumnType::Date => {
+                let parsed = parse_date(&s);
+                parsed.map(Value::Date).ok_or_else(|| SchemaError::TypeMismatch {
+                    expected: ColumnType::Date,
+                    got: format!("{:?}", Value::Text(s)),
+                })
+            }
+            Value::Text(s) if col_type == ColumnType::Timestamp => {
+                let parsed = parse_timestamp(&s);
+                parsed
+                    .map(Value::Timestamp)
+                    .ok_or_else(|| SchemaError::TypeMismatch {
+                        expected: ColumnType::Timestamp,
+                        got: format!("{:?}", Value::Text(s)),
+                    })
+            }
+            other if other.matches_type(col_type) => Ok(other),
+            other => Err(SchemaError::TypeMismatch {
+                expected: col_type,
+                got: format!("{other:?}"),
+            }),
+        }
+    }
+
     pub fn format_pg_text(&self) -> Option<String> {
         match self {
             Value::Null => None,

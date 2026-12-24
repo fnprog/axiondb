@@ -370,6 +370,43 @@ pub fn encoded_value_len(bytes: &[u8]) -> Result<usize, SchemaError> {
     }
 }
 
+fn push_encoded_value(buf: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => buf.push(KEY_NULL),
+        Value::Bool(b) => {
+            buf.push(KEY_BOOL);
+            buf.push(u8::from(*b));
+        }
+        Value::Int(i) => {
+            buf.push(KEY_INT);
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        Value::Float(f) => {
+            buf.push(KEY_FLOAT);
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        Value::Text(s) => {
+            buf.push(KEY_TEXT);
+            let bytes = s.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        Value::Blob(bytes) => {
+            buf.push(KEY_BLOB);
+            buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        Value::Date(days) => {
+            buf.push(KEY_DATE);
+            buf.extend_from_slice(&days.to_le_bytes());
+        }
+        Value::Timestamp(micros) => {
+            buf.push(KEY_TIMESTAMP);
+            buf.extend_from_slice(&micros.to_le_bytes());
+        }
+    }
+}
+
 /// Encodes a full row of typed `Value`s into compact little-endian bytes.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     assert!(
@@ -379,40 +416,21 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(4 + values.len() * 12);
     buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
     for v in values {
-        match v {
-            Value::Null => buf.push(KEY_NULL),
-            Value::Bool(b) => {
-                buf.push(KEY_BOOL);
-                buf.push(u8::from(*b));
-            }
-            Value::Int(i) => {
-                buf.push(KEY_INT);
-                buf.extend_from_slice(&i.to_le_bytes());
-            }
-            Value::Float(f) => {
-                buf.push(KEY_FLOAT);
-                buf.extend_from_slice(&f.to_le_bytes());
-            }
-            Value::Text(s) => {
-                buf.push(KEY_TEXT);
-                let bytes = s.as_bytes();
-                buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                buf.extend_from_slice(bytes);
-            }
-            Value::Blob(bytes) => {
-                buf.push(KEY_BLOB);
-                buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                buf.extend_from_slice(bytes);
-            }
-            Value::Date(days) => {
-                buf.push(KEY_DATE);
-                buf.extend_from_slice(&days.to_le_bytes());
-            }
-            Value::Timestamp(micros) => {
-                buf.push(KEY_TIMESTAMP);
-                buf.extend_from_slice(&micros.to_le_bytes());
-            }
-        }
+        push_encoded_value(&mut buf, v);
+    }
+    buf
+}
+
+/// Encodes a row whose values are reordered by `order` (column indices).
+pub(crate) fn encode_row_selected(values: &[Value], order: &[usize]) -> Vec<u8> {
+    assert!(
+        u32::try_from(order.len()).is_ok(),
+        "row column count exceeds u32::MAX"
+    );
+    let mut buf = Vec::with_capacity(4 + order.len() * 12);
+    buf.extend_from_slice(&(order.len() as u32).to_le_bytes());
+    for &idx in order {
+        push_encoded_value(&mut buf, &values[idx]);
     }
     buf
 }
