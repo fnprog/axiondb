@@ -20,6 +20,12 @@ use axion_schema::{SchemaError, TableEngine, TableSchema};
 use axion_storage::{RowStore, StorageEngine};
 use axion_wal::Wal;
 
+pub mod dr;
+
+pub use dr::{
+    DrCheckpoint, DrConfig, DrReplicator, PendingBackup, PromotionReport, ReplicationStep,
+};
+
 pub const MANIFEST_MAGIC: u32 = 0x4158_424B; // "AXBK"
 pub const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_FIXED_HEADER: usize = 8;
@@ -1138,32 +1144,14 @@ fn select_manifest_for_restore<R: Environment>(
 /// Restores a backup (or selected PITR LSN) into `target_prefix` on `target_env`.
 /// All blobs are verified before staged files are renamed into place, and stale files
 /// belonging to the target prefix are removed after the restore commits.
-pub fn restore_backup<R: Environment, T: Environment>(
-    repo_env: &mut R,
-    repo_prefix: &str,
+fn restore_manifest_payload<T: Environment>(
     target_env: &mut T,
     target_prefix: &str,
-    options: &RestoreOptions,
+    manifest: &BackupManifest,
+    loaded: Vec<(String, BackupFileKind, Vec<u8>)>,
+    target_lsn: Option<u64>,
 ) -> Result<RestoreReport, BackupError> {
-    if target_prefix.is_empty() {
-        return Err(BackupError::InvalidArgument(
-            "restore target_prefix must not be empty".to_string(),
-        ));
-    }
-    let manifest = select_manifest_for_restore(repo_env, repo_prefix, options)?;
-    validate_manifest_schemas(&manifest)?;
-
-    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
-    let mut total_bytes = 0u64;
-    for entry in &manifest.files {
-        let data = load_blob_entry(repo_env, repo_prefix, entry, options.key.as_ref())?;
-        total_bytes += data.len() as u64;
-        loaded.push((
-            format!("{target_prefix}{}", entry.suffix),
-            entry.kind,
-            data,
-        ));
-    }
+    let total_bytes: u64 = loaded.iter().map(|(_, _, data)| data.len() as u64).sum();
 
     let mut staged: Vec<(String, String, BackupFileKind)> = Vec::with_capacity(loaded.len());
     for (final_path, kind, data) in loaded {
@@ -1196,7 +1184,7 @@ pub fn restore_backup<R: Environment, T: Environment>(
         }
     }
 
-    if let Some(target_lsn) = options.target_lsn {
+    if let Some(target_lsn) = target_lsn {
         if target_lsn < manifest.backup_lsn {
             let wal_entry = manifest
                 .files
@@ -1239,8 +1227,69 @@ pub fn restore_backup<R: Environment, T: Environment>(
         target_prefix: target_prefix.to_string(),
         files_written: manifest.files.len(),
         bytes_written: total_bytes,
-        restored_lsn: options.target_lsn.unwrap_or(manifest.backup_lsn),
+        restored_lsn: target_lsn.unwrap_or(manifest.backup_lsn),
     })
+}
+
+pub fn restore_backup<R: Environment, T: Environment>(
+    repo_env: &mut R,
+    repo_prefix: &str,
+    target_env: &mut T,
+    target_prefix: &str,
+    options: &RestoreOptions,
+) -> Result<RestoreReport, BackupError> {
+    if target_prefix.is_empty() {
+        return Err(BackupError::InvalidArgument(
+            "restore target_prefix must not be empty".to_string(),
+        ));
+    }
+    let manifest = select_manifest_for_restore(repo_env, repo_prefix, options)?;
+    validate_manifest_schemas(&manifest)?;
+
+    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        let data = load_blob_entry(repo_env, repo_prefix, entry, options.key.as_ref())?;
+        loaded.push((
+            format!("{target_prefix}{}", entry.suffix),
+            entry.kind,
+            data,
+        ));
+    }
+    restore_manifest_payload(
+        target_env,
+        target_prefix,
+        &manifest,
+        loaded,
+        options.target_lsn,
+    )
+}
+
+/// Restores a backup into `target_prefix` when repository and target live in the
+/// same `Environment` (for example, standby promotion).
+pub fn restore_backup_local<E: Environment>(
+    env: &mut E,
+    repo_prefix: &str,
+    target_prefix: &str,
+    options: &RestoreOptions,
+) -> Result<RestoreReport, BackupError> {
+    if target_prefix.is_empty() {
+        return Err(BackupError::InvalidArgument(
+            "restore target_prefix must not be empty".to_string(),
+        ));
+    }
+    let manifest = select_manifest_for_restore(env, repo_prefix, options)?;
+    validate_manifest_schemas(&manifest)?;
+
+    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        let data = load_blob_entry(env, repo_prefix, entry, options.key.as_ref())?;
+        loaded.push((
+            format!("{target_prefix}{}", entry.suffix),
+            entry.kind,
+            data,
+        ));
+    }
+    restore_manifest_payload(env, target_prefix, &manifest, loaded, options.target_lsn)
 }
 
 pub fn verify_backup<R: Environment>(

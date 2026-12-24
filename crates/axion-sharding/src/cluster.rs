@@ -9,9 +9,11 @@ use axion_hal::{
     DeterministicRng, Environment, FaultConfig, IoError, Network, NetworkFaultConfig, SimEnv,
     SimNetwork, VirtualTimestamp,
 };
-use axion_storage::WriteBatch;
+use axion_storage::{BatchOp, WriteBatch};
 
+use crate::reshard::PendingReshard;
 use crate::router::ShardRouter;
+use crate::routing::RoutingTable;
 
 /// Result of a cross-shard 2PC transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,20 @@ pub struct ShardedCluster {
     pub total_compactions: u64,
     pub next_txn_id: u64,
     pub next_cmd_seq: u64,
+    /// Versioned token-range routing table; `None` preserves modulo-CRC routing.
+    pub routing: Option<RoutingTable>,
+    /// In-flight resharding operation, persisted through `reshard_env`.
+    pub pending_reshard: Option<PendingReshard>,
+    pub next_reshard_op_id: u64,
+    /// Dedicated durable metadata environment for routing tables and reshard progress.
+    pub reshard_env: SimEnv,
+    pub reshard_ops_completed: u64,
+    pub dual_writes: u64,
+    /// Per-node tick of the last accepted leader heartbeat/AppendEntries.
+    pub last_leader_contact: Vec<u64>,
+    pub follower_lease_ticks: u64,
+    pub follower_reads_served: u64,
+    pub follower_reads_rejected: u64,
 }
 
 impl ShardedCluster {
@@ -94,6 +110,7 @@ impl ShardedCluster {
             }
         }
 
+        let total_nodes = node_ids.len();
         Self {
             shard_count,
             replication_factor,
@@ -111,6 +128,16 @@ impl ShardedCluster {
             total_compactions: 0,
             next_txn_id: 1,
             next_cmd_seq: 1,
+            routing: None,
+            pending_reshard: None,
+            next_reshard_op_id: 1,
+            reshard_env: SimEnv::new(seed ^ 0x5A4D_0002, FaultConfig::lossless()),
+            reshard_ops_completed: 0,
+            dual_writes: 0,
+            last_leader_contact: vec![0; total_nodes],
+            follower_lease_ticks: 60,
+            follower_reads_served: 0,
+            follower_reads_rejected: 0,
         }
     }
 
@@ -166,6 +193,7 @@ impl ShardedCluster {
         let peers = self.shard_ids[shard].clone();
         let prefix = format!("shard{shard}_node{replica}");
         self.nodes[flat_idx] = None;
+        self.last_leader_contact[flat_idx] = 0;
         loop {
             self.envs[flat_idx].crash();
             self.crashes += 1;
@@ -224,11 +252,28 @@ impl ShardedCluster {
 
             while let Some((from, raw)) = self.network.recv(id) {
                 let msg = RaftMessage::decode(&raw).expect("corrupt wire RaftMessage");
+                let msg_term = msg.term();
+                let leader_bearing = matches!(
+                    msg,
+                    RaftMessage::AppendEntries { .. } | RaftMessage::InstallSnapshot { .. }
+                );
+                let from_shard = self
+                    .node_ids
+                    .iter()
+                    .position(|&candidate| candidate == from)
+                    .map(|from_idx| self.node_shard[from_idx]);
                 let Some(mut node) = self.nodes[idx].take() else {
                     break;
                 };
                 match node.step(&mut self.envs[idx], from, msg) {
                     Ok(outbound) => {
+                        if leader_bearing
+                            && from_shard == Some(self.node_shard[idx])
+                            && node.raft().role() != Role::Leader
+                            && node.raft().current_term() >= msg_term
+                        {
+                            self.last_leader_contact[idx] = self.tick;
+                        }
                         self.nodes[idx] = Some(node);
                         self.send_outbound(id, outbound);
                     }
@@ -349,18 +394,68 @@ impl ShardedCluster {
         }
     }
 
+    pub fn shard_for_key_current(&self, key: &[u8]) -> usize {
+        match &self.routing {
+            Some(table) => table.shard_for_key(key),
+            None => self.router.shard_for_key(key),
+        }
+    }
+
+    fn pending_dual_write_dest(&self, key: &[u8]) -> Option<usize> {
+        let table = self.routing.as_ref()?;
+        let pending = self.pending_reshard.as_ref()?;
+        if !pending.dual_write_active() || !pending.affects_key(key) {
+            return None;
+        }
+        let owner = table.shard_for_key(key);
+        if pending.dest == owner {
+            None
+        } else {
+            Some(pending.dest)
+        }
+    }
+
     pub fn put_routed(&mut self, key: Vec<u8>, value: Vec<u8>) -> Option<u64> {
-        let shard = self.router.shard_for_key(&key);
-        self.propose_to_shard(shard, KvCommand::Put { key, value })
+        let shard = self.shard_for_key_current(&key);
+        let primary = self.propose_to_shard(
+            shard,
+            KvCommand::Put {
+                key: key.clone(),
+                value: value.clone(),
+            },
+        );
+        if primary.is_some() {
+            if let Some(dest) = self.pending_dual_write_dest(&key) {
+                if self
+                    .propose_to_shard(dest, KvCommand::Put { key, value })
+                    .is_some()
+                {
+                    self.dual_writes += 1;
+                }
+            }
+        }
+        primary
     }
 
     pub fn delete_routed(&mut self, key: Vec<u8>) -> Option<u64> {
-        let shard = self.router.shard_for_key(&key);
-        self.propose_to_shard(shard, KvCommand::Delete { key })
+        let shard = self.shard_for_key_current(&key);
+        let primary = self
+            .propose_to_shard(shard, KvCommand::Delete { key: key.clone() });
+        if primary.is_some() {
+            if let Some(dest) = self.pending_dual_write_dest(&key) {
+                if self
+                    .propose_to_shard(dest, KvCommand::Delete { key })
+                    .is_some()
+                {
+                    self.dual_writes += 1;
+                }
+            }
+        }
+        primary
     }
 
     pub fn get_routed(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let shard = self.router.shard_for_key(key);
+        let shard = self.shard_for_key_current(key);
         let node = self
             .leader_node(shard)
             .ok_or_else(|| format!("shard {shard} has no leader"))?;
@@ -368,22 +463,61 @@ impl ShardedCluster {
     }
 
     pub fn scan_routed(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let routing = self.routing.clone();
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         for shard in 0..self.shard_count {
             let node = self
                 .leader_node(shard)
                 .ok_or_else(|| format!("shard {shard} has no leader"))?;
             for (key, value) in node.scan(start, end).map_err(|e| e.to_string())? {
-                let routed = self.router.shard_for_key(&key);
+                let routed = match &routing {
+                    Some(table) => table.shard_for_key(&key),
+                    None => self.router.shard_for_key(&key),
+                };
                 if routed != shard {
-                    return Err(format!(
-                        "key routed to shard {routed} found on shard {shard}"
-                    ));
+                    if routing.is_none() {
+                        return Err(format!(
+                            "key routed to shard {routed} found on shard {shard}"
+                        ));
+                    }
+                    // Stale copy left on an old owner after cutover; routing table wins.
+                    continue;
                 }
                 merged.insert(key, value);
             }
         }
         Ok(merged.into_iter().collect())
+    }
+
+    fn partition_batch_current(&self, batch: &WriteBatch) -> BTreeMap<usize, WriteBatch> {
+        let Some(table) = &self.routing else {
+            return self.router.partition_batch(batch);
+        };
+        let mut partitions = table.partition_batch(batch);
+        let Some(pending) = &self.pending_reshard else {
+            return partitions;
+        };
+        if !pending.dual_write_active() {
+            return partitions;
+        }
+        for op in batch.ops() {
+            let key = match op {
+                BatchOp::Put { key, .. } | BatchOp::Delete { key } => key,
+            };
+            if !pending.affects_key(key) {
+                continue;
+            }
+            let owner = table.shard_for_key(key);
+            if owner == pending.dest {
+                continue;
+            }
+            let dest_batch = partitions.entry(pending.dest).or_default();
+            match op {
+                BatchOp::Put { key, value } => dest_batch.put(key.clone(), value.clone()),
+                BatchOp::Delete { key } => dest_batch.delete(key.clone()),
+            }
+        }
+        partitions
     }
 
     fn abort_transaction(&mut self, txn_id: u64, shards: &[usize]) {
@@ -407,7 +541,7 @@ impl ShardedCluster {
                 commit_indices: Vec::new(),
             });
         }
-        let partitions = self.router.partition_batch(batch);
+        let partitions = self.partition_batch_current(batch);
         let shards: Vec<usize> = partitions.keys().copied().collect();
         let txn_id = self.next_txn_id;
         self.next_txn_id += 1;
