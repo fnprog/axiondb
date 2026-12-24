@@ -1,8 +1,11 @@
-//! Static-config JWT validation (HS256 / RS256) with OIDC-style claim checks.
+//! Static-config and OIDC-discovery JWT validation (HS256 / RS256 / ES256) with
+//! OIDC-style claim checks.
 //!
-//! No network fetch is performed: configure HMAC secrets or RSA public keys/JWKS JSON
-//! statically. Validation uses `ring`, `base64`, and constant-time comparisons where
-//! applicable. Supported algorithms are HS256 and RS256 only (`none` and others fail closed).
+//! Keys can be configured statically (HMAC secrets, RSA/EC public keys, JWKS JSON)
+//! or fetched from an OIDC discovery/JWKS endpoint via `crate::oidc` (std HTTP(S),
+//! cached with ETag/expiry/NextUpdate, fail-closed on errors). Validation uses
+//! `ring`, `base64`, and constant-time comparisons where applicable. Supported
+//! algorithms are HS256, RS256, and ES256 (P-256) only (`none` and others fail closed).
 
 use std::collections::BTreeMap;
 
@@ -12,6 +15,7 @@ use ring::hmac;
 use ring::signature;
 
 use crate::auth::PgRole;
+use crate::oidc::{OidcConfig, OidcRuntime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JwtError {
@@ -25,6 +29,7 @@ pub enum JwtError {
     InvalidAudience,
     MissingClaim(String),
     InvalidClaims(String),
+    Oidc(String),
 }
 
 impl std::fmt::Display for JwtError {
@@ -42,6 +47,7 @@ impl std::fmt::Display for JwtError {
             JwtError::InvalidAudience => write!(f, "JWT audience mismatch"),
             JwtError::MissingClaim(claim) => write!(f, "JWT missing required claim: {claim}"),
             JwtError::InvalidClaims(msg) => write!(f, "invalid JWT claims: {msg}"),
+            JwtError::Oidc(msg) => write!(f, "OIDC/JWKS error: {msg}"),
         }
     }
 }
@@ -52,6 +58,7 @@ impl std::error::Error for JwtError {}
 pub enum JwtAlgorithm {
     Hs256,
     Rs256,
+    Es256,
 }
 
 impl JwtAlgorithm {
@@ -59,6 +66,7 @@ impl JwtAlgorithm {
         match self {
             JwtAlgorithm::Hs256 => "HS256",
             JwtAlgorithm::Rs256 => "RS256",
+            JwtAlgorithm::Es256 => "ES256",
         }
     }
 
@@ -66,6 +74,7 @@ impl JwtAlgorithm {
         match value {
             "HS256" => Some(JwtAlgorithm::Hs256),
             "RS256" => Some(JwtAlgorithm::Rs256),
+            "ES256" => Some(JwtAlgorithm::Es256),
             _ => None,
         }
     }
@@ -92,6 +101,10 @@ pub struct JwtConfig {
     pub allowed_algorithms: Vec<JwtAlgorithm>,
     pub hmac_secrets: BTreeMap<String, Vec<u8>>,
     pub rsa_keys: BTreeMap<String, Vec<u8>>,
+    /// ES256 keys as SEC1 uncompressed points (`0x04 || x || y`, 65 bytes).
+    pub ec_keys: BTreeMap<String, Vec<u8>>,
+    /// Optional OIDC discovery/JWKS runtime (shared cache across config clones).
+    pub oidc: Option<OidcRuntime>,
     pub leeway_secs: u64,
     pub require_exp: bool,
     pub role_claim: String,
@@ -123,9 +136,15 @@ impl Default for JwtConfig {
         Self {
             issuer: None,
             audience: None,
-            allowed_algorithms: vec![JwtAlgorithm::Hs256, JwtAlgorithm::Rs256],
+            allowed_algorithms: vec![
+                JwtAlgorithm::Hs256,
+                JwtAlgorithm::Rs256,
+                JwtAlgorithm::Es256,
+            ],
             hmac_secrets: BTreeMap::new(),
             rsa_keys: BTreeMap::new(),
+            ec_keys: BTreeMap::new(),
+            oidc: None,
             leeway_secs: 0,
             require_exp: true,
             role_claim: "role".to_string(),
@@ -151,6 +170,8 @@ impl std::fmt::Debug for JwtConfig {
                 &self.hmac_secrets.keys().collect::<Vec<_>>(),
             )
             .field("rsa_key_ids", &self.rsa_keys.keys().collect::<Vec<_>>())
+            .field("ec_key_ids", &self.ec_keys.keys().collect::<Vec<_>>())
+            .field("oidc", &self.oidc.as_ref().map(|oidc| oidc.debug_summary()))
             .field("leeway_secs", &self.leeway_secs)
             .field("require_exp", &self.require_exp)
             .field("role_claim", &self.role_claim)
@@ -197,66 +218,36 @@ impl JwtConfig {
         Ok(self)
     }
 
-    /// Adds HS256 `oct` keys and RS256 keys from a static JWKS JSON document.
+    /// Registers an ES256 public key as a SEC1 uncompressed point (`0x04 || x || y`).
+    pub fn with_es256_key(mut self, kid: impl Into<String>, point: Vec<u8>) -> Self {
+        self.ec_keys.insert(kid.into(), point);
+        self
+    }
+
+    /// Registers an ES256 (P-256) public key from JWK base64url `x` and `y` components.
+    pub fn with_es256_jwk(
+        mut self,
+        kid: impl Into<String>,
+        x_b64url: &str,
+        y_b64url: &str,
+    ) -> Result<Self, JwtError> {
+        let point = ec_jwk_to_point(x_b64url, y_b64url)?;
+        self.ec_keys.insert(kid.into(), point);
+        Ok(self)
+    }
+
+    /// Enables OIDC discovery/JWKS fetching (cached and shared across config clones).
+    pub fn with_oidc(mut self, oidc: OidcConfig) -> Self {
+        self.oidc = Some(OidcRuntime::new(oidc));
+        self
+    }
+
+    /// Adds HS256 `oct`, RS256 `RSA`, and ES256 `EC` (P-256) keys from a static JWKS document.
     pub fn with_jwks_json(mut self, json: &str) -> Result<Self, JwtError> {
-        let value = parse_json(json).map_err(JwtError::Malformed)?;
-        let JsonValue::Object(root) = value else {
-            return Err(JwtError::Malformed(
-                "JWKS root must be an object".to_string(),
-            ));
-        };
-        let keys = match root.get("keys") {
-            Some(JsonValue::Array(keys)) => keys,
-            _ => {
-                return Err(JwtError::Malformed(
-                    "JWKS must contain a keys array".to_string(),
-                ))
-            }
-        };
-        for (idx, key) in keys.iter().enumerate() {
-            let JsonValue::Object(key) = key else {
-                return Err(JwtError::Malformed(format!(
-                    "JWKS key {idx} is not an object"
-                )));
-            };
-            let kid = key
-                .get("kid")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| JwtError::Malformed(format!("JWKS key {idx} missing kid")))?
-                .to_string();
-            let kty = key
-                .get("kty")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| JwtError::Malformed(format!("JWKS key {idx} missing kty")))?;
-            match kty {
-                "RSA" => {
-                    let n = key
-                        .get("n")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| JwtError::Malformed(format!("RSA key {kid} missing n")))?;
-                    let e = key
-                        .get("e")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| JwtError::Malformed(format!("RSA key {kid} missing e")))?;
-                    let der = rsa_jwk_to_der(n, e)?;
-                    self.rsa_keys.insert(kid, der);
-                }
-                "oct" => {
-                    let k = key
-                        .get("k")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| JwtError::Malformed(format!("oct key {kid} missing k")))?;
-                    let secret = URL_SAFE_NO_PAD
-                        .decode(k)
-                        .map_err(|_| JwtError::Malformed(format!("invalid oct key {kid}")))?;
-                    if secret.is_empty() {
-                        return Err(JwtError::Malformed(format!("empty oct key {kid}")));
-                    }
-                    self.hmac_secrets.insert(kid, secret);
-                }
-                other => return Err(JwtError::Malformed(format!("unsupported JWKS kty {other}"))),
-            }
-        }
+        let keys = parse_jwks(json)?;
+        self.hmac_secrets.extend(keys.hmac_secrets);
+        self.rsa_keys.extend(keys.rsa_keys);
+        self.ec_keys.extend(keys.ec_keys);
         Ok(self)
     }
 
@@ -315,15 +306,47 @@ impl JwtConfig {
         self
     }
 
-    /// True when at least one verification key is configured.
+    /// True when at least one verification key or OIDC source is configured.
     pub fn has_keys(&self) -> bool {
-        !self.hmac_secrets.is_empty() || !self.rsa_keys.is_empty()
+        !self.hmac_secrets.is_empty()
+            || !self.rsa_keys.is_empty()
+            || !self.ec_keys.is_empty()
+            || self.oidc.is_some()
     }
 
-    fn select_key(&self, alg: JwtAlgorithm, kid: Option<&str>) -> Result<Vec<u8>, JwtError> {
+    fn select_static_key(&self, alg: JwtAlgorithm, kid: Option<&str>) -> Result<Vec<u8>, JwtError> {
         match alg {
             JwtAlgorithm::Hs256 => select_key_from("HMAC", &self.hmac_secrets, kid),
             JwtAlgorithm::Rs256 => select_key_from("RSA", &self.rsa_keys, kid),
+            JwtAlgorithm::Es256 => select_key_from("EC", &self.ec_keys, kid),
+        }
+    }
+
+    fn select_key(
+        &self,
+        alg: JwtAlgorithm,
+        kid: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<u8>, JwtError> {
+        match self.select_static_key(alg, kid) {
+            Ok(key) => Ok(key),
+            Err(static_err) => {
+                let Some(oidc) = &self.oidc else {
+                    return Err(static_err);
+                };
+                let (keys, fetched) = oidc.fresh_keys(now)?;
+                match keys.select_key(alg, kid) {
+                    Ok(key) => Ok(key),
+                    Err(key_err) => {
+                        if !fetched {
+                            if let Some(refreshed) = oidc.refresh_keys(now)? {
+                                return refreshed.select_key(alg, kid);
+                            }
+                        }
+                        Err(key_err)
+                    }
+                }
+            }
         }
     }
 
@@ -375,7 +398,7 @@ impl JwtConfig {
             )));
         }
         let kid = header.get("kid").and_then(JsonValue::as_str);
-        let key = self.select_key(alg, kid)?;
+        let key = self.select_key(alg, kid, now)?;
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         match alg {
             JwtAlgorithm::Hs256 => {
@@ -386,6 +409,15 @@ impl JwtConfig {
             JwtAlgorithm::Rs256 => {
                 let public_key =
                     signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &key);
+                public_key
+                    .verify(signing_input.as_bytes(), &signature_bytes)
+                    .map_err(|_| JwtError::InvalidSignature)?;
+            }
+            JwtAlgorithm::Es256 => {
+                // ring's FIXED verifier expects the JWT raw r||s signature and the
+                // uncompressed P-256 point (0x04 || x || y).
+                let public_key =
+                    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &key);
                 public_key
                     .verify(signing_input.as_bytes(), &signature_bytes)
                     .map_err(|_| JwtError::InvalidSignature)?;
@@ -511,6 +543,139 @@ impl JwtConfig {
             key_id,
         })
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct JwkKeys {
+    pub hmac_secrets: BTreeMap<String, Vec<u8>>,
+    pub rsa_keys: BTreeMap<String, Vec<u8>>,
+    pub ec_keys: BTreeMap<String, Vec<u8>>,
+}
+
+impl JwkKeys {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hmac_secrets.is_empty() && self.rsa_keys.is_empty() && self.ec_keys.is_empty()
+    }
+
+    pub(crate) fn select_key(
+        &self,
+        alg: JwtAlgorithm,
+        kid: Option<&str>,
+    ) -> Result<Vec<u8>, JwtError> {
+        match alg {
+            JwtAlgorithm::Hs256 => select_key_from("HMAC", &self.hmac_secrets, kid),
+            JwtAlgorithm::Rs256 => select_key_from("RSA", &self.rsa_keys, kid),
+            JwtAlgorithm::Es256 => select_key_from("EC", &self.ec_keys, kid),
+        }
+    }
+}
+
+/// Parses a JWKS document into verification keys. Fails closed on any malformed or
+/// unsupported key entry so a partially parsed set is never installed.
+pub(crate) fn parse_jwks(json: &str) -> Result<JwkKeys, JwtError> {
+    let value = parse_json(json).map_err(JwtError::Malformed)?;
+    let JsonValue::Object(root) = value else {
+        return Err(JwtError::Malformed(
+            "JWKS root must be an object".to_string(),
+        ));
+    };
+    let keys = match root.get("keys") {
+        Some(JsonValue::Array(keys)) => keys,
+        _ => {
+            return Err(JwtError::Malformed(
+                "JWKS must contain a keys array".to_string(),
+            ))
+        }
+    };
+    let mut out = JwkKeys::default();
+    for (idx, key) in keys.iter().enumerate() {
+        let JsonValue::Object(key) = key else {
+            return Err(JwtError::Malformed(format!(
+                "JWKS key {idx} is not an object"
+            )));
+        };
+        let kid = key
+            .get("kid")
+            .and_then(JsonValue::as_str)
+            .filter(|kid| !kid.is_empty())
+            .ok_or_else(|| JwtError::Malformed(format!("JWKS key {idx} missing kid")))?
+            .to_string();
+        let kty = key
+            .get("kty")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| JwtError::Malformed(format!("JWKS key {idx} missing kty")))?;
+        match kty {
+            "RSA" => {
+                let n = key
+                    .get("n")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("RSA key {kid} missing n")))?;
+                let e = key
+                    .get("e")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("RSA key {kid} missing e")))?;
+                let der = rsa_jwk_to_der(n, e)?;
+                out.rsa_keys.insert(kid, der);
+            }
+            "oct" => {
+                let k = key
+                    .get("k")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("oct key {kid} missing k")))?;
+                let secret = URL_SAFE_NO_PAD
+                    .decode(k)
+                    .map_err(|_| JwtError::Malformed(format!("invalid oct key {kid}")))?;
+                if secret.is_empty() {
+                    return Err(JwtError::Malformed(format!("empty oct key {kid}")));
+                }
+                out.hmac_secrets.insert(kid, secret);
+            }
+            "EC" => {
+                let crv = key
+                    .get("crv")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("EC key {kid} missing crv")))?;
+                if crv != "P-256" {
+                    return Err(JwtError::Malformed(format!(
+                        "unsupported EC curve {crv:?} for key {kid}"
+                    )));
+                }
+                let x = key
+                    .get("x")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("EC key {kid} missing x")))?;
+                let y = key
+                    .get("y")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| JwtError::Malformed(format!("EC key {kid} missing y")))?;
+                let point = ec_jwk_to_point(x, y)?;
+                out.ec_keys.insert(kid, point);
+            }
+            other => return Err(JwtError::Malformed(format!("unsupported JWKS kty {other}"))),
+        }
+    }
+    Ok(out)
+}
+
+fn ec_jwk_to_point(x_b64url: &str, y_b64url: &str) -> Result<Vec<u8>, JwtError> {
+    let x = URL_SAFE_NO_PAD
+        .decode(x_b64url)
+        .map_err(|_| JwtError::Malformed("invalid JWK EC x base64url".to_string()))?;
+    let y = URL_SAFE_NO_PAD
+        .decode(y_b64url)
+        .map_err(|_| JwtError::Malformed("invalid JWK EC y base64url".to_string()))?;
+    if x.is_empty() || y.is_empty() || x.len() > 32 || y.len() > 32 {
+        return Err(JwtError::Malformed(
+            "invalid JWK EC coordinate length".to_string(),
+        ));
+    }
+    let mut point = Vec::with_capacity(65);
+    point.push(0x04);
+    point.resize(1 + (32 - x.len()), 0);
+    point.extend_from_slice(&x);
+    point.resize(1 + 32 + (32 - y.len()), 0);
+    point.extend_from_slice(&y);
+    Ok(point)
 }
 
 fn select_key_from(
@@ -670,9 +835,9 @@ fn rsa_jwk_to_der(n_b64url: &str, e_b64url: &str) -> Result<Vec<u8>, JwtError> {
     Ok(out)
 }
 
-// Minimal JSON parser used for JWT headers/payloads and static JWKS documents.
+// Minimal JSON parser used for JWT headers/payloads, JWKS, and OIDC discovery documents.
 #[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(String),
@@ -682,15 +847,22 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(text) => Some(text),
             _ => None,
         }
     }
+
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(map) => Some(map),
+            _ => None,
+        }
+    }
 }
 
-fn parse_json(text: &str) -> Result<JsonValue, String> {
+pub(crate) fn parse_json(text: &str) -> Result<JsonValue, String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,

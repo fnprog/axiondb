@@ -60,6 +60,6 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
 ## Second Enterprise Slice
 
-See `docs/enterprise.md` for JWT/OIDC-style static key authentication, pluggable/LDAP
-simple-bind authenticators, KMS key providers + envelope encryption/rotation + FIPS policy
-hooks, and QoS service classes/concurrency/timeout/cancellation controls.
+See `docs/enterprise.md` for JWT/OIDC static key or discovery/JWKS authentication,
+pluggable/LDAP simple-bind/StartTLS/LDAPS/search authenticators, KMS key providers + envelope
+encryption/rotation + FIPS policy hooks, and QoS service classes/concurrency/timeout/cancellation controls.
