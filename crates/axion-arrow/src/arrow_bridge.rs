@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
     StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use axion_columnar::{ColumnArray, ColumnBatch, TableColumnarExport};
+use axion_columnar::{ColumnArray, ColumnBatch, NullBitmap, TableColumnarExport};
 use axion_hal::{Environment, IoError, IoResult};
-use axion_schema::{ColumnType, SchemaError, TableEngine};
+use axion_schema::{ColumnType, SchemaError, TableEngine, Value};
 use axion_storage::ColumnarExport;
 
-fn arrow_datatype(ty: ColumnType) -> DataType {
+pub(crate) fn arrow_datatype(ty: ColumnType) -> DataType {
     match ty {
         ColumnType::Int => DataType::Int64,
         ColumnType::Float => DataType::Float64,
@@ -24,7 +24,7 @@ fn arrow_datatype(ty: ColumnType) -> DataType {
     }
 }
 
-fn column_to_arrow(col: &ColumnArray) -> IoResult<ArrayRef> {
+pub(crate) fn column_to_arrow(col: &ColumnArray) -> IoResult<ArrayRef> {
     let len = col.len();
     let validity = col.validity();
     let arr: ArrayRef = match col {
@@ -165,4 +165,172 @@ pub fn export_columnar_to_record_batch<T: ColumnarExport>(
 ) -> IoResult<RecordBatch> {
     let (keys, values) = source.export_kv_columns();
     kv_columns_to_record_batch(&keys, &values)
+}
+
+/// Maps an Arrow data type back to an Axion column type (only lossless mappings accepted).
+pub(crate) fn column_type_from_arrow(dt: &DataType) -> Result<ColumnType, String> {
+    match dt {
+        DataType::Int64 => Ok(ColumnType::Int),
+        DataType::Float64 => Ok(ColumnType::Float),
+        DataType::Boolean => Ok(ColumnType::Bool),
+        DataType::Utf8 => Ok(ColumnType::Text),
+        DataType::Binary => Ok(ColumnType::Blob),
+        DataType::Date32 => Ok(ColumnType::Date),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(ColumnType::Timestamp),
+        other => Err(format!("unsupported Arrow data type {other}")),
+    }
+}
+
+/// Converts an Arrow `RecordBatch` into a `ColumnBatch` plus per-column nullability flags.
+pub(crate) fn record_batch_to_column_batch(
+    batch: &RecordBatch,
+) -> IoResult<(ColumnBatch, Vec<bool>)> {
+    let num_rows = batch.num_rows();
+    let mut schema = Vec::with_capacity(batch.num_columns());
+    let mut nullables = Vec::with_capacity(batch.num_columns());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    let mut seen = std::collections::BTreeSet::new();
+    for (field_idx, field) in batch.schema().fields().iter().enumerate() {
+        if field.name().is_empty() {
+            return Err(IoError::InvalidInput("empty Arrow field name".to_string()));
+        }
+        if !seen.insert(field.name().clone()) {
+            return Err(IoError::InvalidInput(format!(
+                "duplicate Arrow field name {}",
+                field.name()
+            )));
+        }
+        let ty = column_type_from_arrow(field.data_type()).map_err(IoError::InvalidInput)?;
+        let array = batch.column(field_idx);
+        if array.len() != num_rows {
+            return Err(IoError::InvalidInput(
+                "Arrow column length mismatch".to_string(),
+            ));
+        }
+        let mut validity = NullBitmap::new_empty();
+        for i in 0..num_rows {
+            validity.push(!array.is_null(i));
+        }
+        let col = match ty {
+            ColumnType::Int => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Int64 array".to_string()))?;
+                ColumnArray::Int64 {
+                    values: arr.values().to_vec(),
+                    validity,
+                }
+            }
+            ColumnType::Float => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Float64 array".to_string()))?;
+                ColumnArray::Float64 {
+                    values: arr.values().to_vec(),
+                    validity,
+                }
+            }
+            ColumnType::Bool => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Boolean array".to_string()))?;
+                ColumnArray::Bool {
+                    values: (0..num_rows).map(|i| arr.value(i)).collect(),
+                    validity,
+                }
+            }
+            ColumnType::Text => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Utf8 array".to_string()))?;
+                let mut offsets = vec![0u32];
+                let mut data = Vec::new();
+                for i in 0..num_rows {
+                    if !arr.is_null(i) {
+                        data.extend_from_slice(arr.value(i).as_bytes());
+                    }
+                    let off = u32::try_from(data.len())
+                        .map_err(|_| IoError::InvalidInput("text column exceeds u32 offsets".to_string()))?;
+                    offsets.push(off);
+                }
+                ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                }
+            }
+            ColumnType::Blob => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Binary array".to_string()))?;
+                let mut offsets = vec![0u32];
+                let mut data = Vec::new();
+                for i in 0..num_rows {
+                    if !arr.is_null(i) {
+                        data.extend_from_slice(arr.value(i));
+                    }
+                    let off = u32::try_from(data.len())
+                        .map_err(|_| IoError::InvalidInput("binary column exceeds u32 offsets".to_string()))?;
+                    offsets.push(off);
+                }
+                ColumnArray::Binary {
+                    offsets,
+                    data,
+                    validity,
+                }
+            }
+            ColumnType::Date => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Date32Array>()
+                    .ok_or_else(|| IoError::InvalidInput("expected Date32 array".to_string()))?;
+                ColumnArray::Date32 {
+                    values: arr.values().to_vec(),
+                    validity,
+                }
+            }
+            ColumnType::Timestamp => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .ok_or_else(|| {
+                        IoError::InvalidInput("expected TimestampMicrosecond array".to_string())
+                    })?;
+                ColumnArray::Timestamp64 {
+                    values: arr.values().to_vec(),
+                    validity,
+                }
+            }
+        };
+        schema.push((field.name().clone(), ty));
+        nullables.push(field.is_nullable());
+        columns.push(col);
+    }
+    Ok((
+        ColumnBatch::new(schema, columns, num_rows),
+        nullables,
+    ))
+}
+
+/// Converts an Arrow `RecordBatch` into typed rows with the inferred Axion schema.
+#[allow(dead_code)]
+pub(crate) fn record_batch_to_rows(
+    batch: &RecordBatch,
+) -> IoResult<(Vec<(String, ColumnType)>, Vec<Vec<Value>>)> {
+    let (col_batch, _) = record_batch_to_column_batch(batch)?;
+    let rows = (0..col_batch.num_rows)
+        .map(|row| {
+            col_batch
+                .columns
+                .iter()
+                .map(|col| col.get_value(row))
+                .collect()
+        })
+        .collect();
+    Ok((col_batch.schema, rows))
 }

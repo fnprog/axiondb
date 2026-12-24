@@ -7,17 +7,23 @@ description = "Feature-gated Apache Arrow / DataFusion bridge for AxionDB (keeps
 [features]
 default = []
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc"]
-datafusion = ["arrow", "dep:datafusion"]
+parquet = ["arrow", "dep:parquet", "dep:bytes"]
+datafusion = ["arrow", "dep:datafusion", "dep:tokio", "dep:async-trait"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
 axion-columnar = { path = "../axion-columnar" }
+axion-lakehouse = { path = "../axion-lakehouse" }
 arrow-array = { version = "60", optional = true, default-features = false }
 arrow-schema = { version = "60", optional = true, default-features = false }
 arrow-ipc = { version = "60", optional = true, default-features = false }
 datafusion = { version = "56", optional = true, default-features = false, features = ["sql"] }
+parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "snap"] }
+bytes = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt"] }
+async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }

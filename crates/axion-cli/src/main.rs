@@ -1,4 +1,6 @@
 mod search;
+#[cfg(feature = "lakehouse")]
+mod lakehouse;
 
 use std::path::PathBuf;
 use std::process;
@@ -36,6 +38,7 @@ fn print_usage() {
          \taxion backup list|verify|prune --repo <dir> [--backup-id <id>] [--keep <n>] [--key <hex64>]\n\
          \taxion restore --repo <dir> --data-dir <dir> [--prefix <p>] [--backup-id <id>] [--target-lsn <lsn>] [--key <hex64>]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
+         \taxion lakehouse export-parquet|import-parquet|query [options]\n\
          \n\
          \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
          \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
@@ -682,6 +685,22 @@ fn main() {
                 }
             };
             run_compile(&schema_path, out_path.as_deref());
+        }
+        "lakehouse" => {
+            #[cfg(feature = "lakehouse")]
+            {
+                if let Err(err) = lakehouse::run(&args[1..]) {
+                    eprintln!("lakehouse error: {err}");
+                    process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "lakehouse"))]
+            {
+                eprintln!(
+                    "lakehouse commands require rebuilding axion with --features lakehouse-parquet,lakehouse-datafusion"
+                );
+                process::exit(1);
+            }
         }
         "search" => {
             if let Err(err) = search::run(&args[1..]) {

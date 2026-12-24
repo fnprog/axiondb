@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Std-only local object-store columnar lakehouse layer for AxionDB"
 
+[features]
+default = []
+http-transport = []
+
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }

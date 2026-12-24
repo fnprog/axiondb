@@ -11,12 +11,18 @@
 //! retry. Scans resolve rows from the manifest's segment list in epoch order.
 
 pub mod error;
+pub mod http_store;
 pub mod manifest;
 pub mod object_store;
 pub mod segment;
 mod wire;
 
 pub use error::{LakehouseError, StoreError};
+pub use http_store::{
+    HttpObjectStore, HttpRequest, HttpResponse, HttpTransport, MockHttpTransport, RequestSigner,
+};
+#[cfg(feature = "http-transport")]
+pub use http_store::TcpHttpTransport;
 pub use manifest::{
     ColumnSpec, IndexEntry, IndexFile, IndexRef, Manifest, MutationKind, SegmentRef,
 };
