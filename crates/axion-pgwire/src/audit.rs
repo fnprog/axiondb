@@ -164,9 +164,12 @@ impl AuditLog {
             success,
             detail: detail.into(),
         };
-        state.entries.push(record.clone());
-        if let Some(path) = state.file_path.clone() {
-            let line = format!("{}\n", record_json_line(&record));
+        let persisted = state
+            .file_path
+            .as_ref()
+            .map(|path| (path.clone(), format!("{}\n", record_json_line(&record))));
+        state.entries.push(record);
+        if let Some((path, line)) = persisted {
             if persist::append_line_atomic(&path, &line).is_err() {
                 state.dirty = true;
             }

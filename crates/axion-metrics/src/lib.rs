@@ -94,13 +94,21 @@ impl Metrics {
     pub fn inc(&self, name: &str, labels: &[(&str, &str)], delta: u64) {
         let key = Self::key(name, labels);
         let mut state = self.lock();
-        let existing = state.samples.contains_key(&key);
-        let entry = state.samples.entry(key).or_insert(MetricValue {
-            kind: MetricKind::Counter,
-            value: 0,
-        });
-        debug_assert_eq!(entry.kind, MetricKind::Counter);
-        entry.value = entry.value.saturating_add(delta);
+        let existing = match state.samples.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                debug_assert_eq!(entry.get().kind, MetricKind::Counter);
+                let slot = entry.get_mut();
+                slot.value = slot.value.saturating_add(delta);
+                true
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(MetricValue {
+                    kind: MetricKind::Counter,
+                    value: delta,
+                });
+                false
+            }
+        };
         if !existing || delta > 0 {
             mark_dirty(&mut state);
         }

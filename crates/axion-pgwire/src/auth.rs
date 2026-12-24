@@ -766,6 +766,12 @@ impl PgServerConfig {
         session: &PgSession,
         sql: &str,
     ) -> Result<Vec<RowFilter>, String> {
+        if self.row_policies.is_empty()
+            && self.claim_policies.is_empty()
+            && self.tenant_policies.is_empty()
+        {
+            return Ok(Vec::new());
+        }
         let mut filters = self
             .row_policies
             .get(&session.user)
@@ -2259,9 +2265,13 @@ impl PgSession {
 
     /// Quota counter subject: tenant-scoped keys share `tenant:<name>` counters.
     pub fn quota_subject(&self) -> String {
+        self.quota_subject_cow().into_owned()
+    }
+
+    pub fn quota_subject_cow(&self) -> std::borrow::Cow<'_, str> {
         match &self.tenant {
-            Some(tenant) => format!("tenant:{tenant}"),
-            None => self.user.clone(),
+            Some(tenant) => std::borrow::Cow::Owned(format!("tenant:{tenant}")),
+            None => std::borrow::Cow::Borrowed(&self.user),
         }
     }
 }

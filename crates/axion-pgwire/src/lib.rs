@@ -105,6 +105,7 @@ fn send_too_many_connections(stream: &mut TcpStream) {
 }
 
 fn apply_socket_timeouts(stream: &TcpStream, config: &PgServerConfig) -> io::Result<()> {
+    stream.set_nodelay(true)?;
     let read_timeout = match (config.read_timeout, config.idle_timeout) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
