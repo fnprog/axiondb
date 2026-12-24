@@ -8,6 +8,7 @@ pub mod bm25;
 pub mod filter_index;
 pub mod graph;
 pub mod index;
+pub mod regex;
 pub mod snapshot;
 pub mod sql;
 pub mod tokenize;
@@ -18,12 +19,14 @@ pub use bm25::{Bm25Index, TextQuery};
 pub use filter_index::{BitmapFilterIndex, Bitset};
 pub use graph::{HnswConfig, HnswIndex, Quantization};
 pub use index::SearchIndex;
+pub use regex::Regex;
 pub use snapshot::{
     decode_snapshot, encode_snapshot, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V1,
 };
 pub use tokenize::tokenize;
 pub use types::{
-    Bm25Params, DistanceMetric, Document, Filter, HybridMethod, IvfConfig, QueryPlan,
-    QueryStrategy, Result, SearchError, SearchHit, SearchIndexConfig, SearchQuery,
+    Bm25Params, DistanceMetric, Document, FacetBucket, FacetRequest, FacetResult, Filter,
+    GeoPoint, HybridMethod, IvfConfig, QueryPlan, QueryStrategy, RegexQuery, Result, SearchError,
+    SearchHit, SearchIndexConfig, SearchQuery,
 };
 pub use vector::VectorIndex;

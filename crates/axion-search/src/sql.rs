@@ -12,20 +12,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use axion_hal::{crc32c, Environment};
 use axion_schema::types::{parse_date, parse_timestamp};
 use axion_schema::{
-    cmp_value, ColumnType, QueryResult, RowFilter, ScanPlan, SchemaError, TableEngine, Value,
+    cmp_value, ChangeEvent, ChangeOp, ColumnType, QueryResult, RowFilter, ScanPlan, SchemaError,
+    TableEngine, TableSchema, Value,
 };
 use axion_storage::StorageEngine;
 
 use crate::index::SearchIndex;
 use crate::snapshot::{decode_snapshot, encode_snapshot};
 use crate::types::{
-    DistanceMetric, Document, Filter, HybridMethod, SearchIndexConfig, SearchQuery,
+    DistanceMetric, Document, FacetRequest, Filter, GeoPoint, HybridMethod, RegexQuery,
+    SearchIndexConfig, SearchQuery,
 };
 
 const SEARCH_KEY_PREFIX: &[u8] = b"__cat:search:index:";
 const SEARCH_KEY_END: &[u8] = b"__cat:search:index;";
 const BINDING_MAGIC: u32 = 0x4158_534d; // "AXSM"
-const BINDING_VERSION: u8 = 1;
+const BINDING_VERSION: u8 = 2;
+const BINDING_VERSION_V1: u8 = 1;
 
 /// Persisted table binding for a search index created with `ON <table>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,6 +37,18 @@ pub struct SearchBinding {
     pub text_column: Option<String>,
     pub vector_column: Option<String>,
     pub metadata_columns: Vec<String>,
+    /// When true, `SEARCH` queries incrementally refresh the binding before running.
+    pub auto_refresh: bool,
+    /// CDC cursor captured after the last successful build/refresh (v2 bindings).
+    pub cdc_cursor: Option<u64>,
+}
+
+/// Result of an explicit or automatic search index refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshOutcome {
+    /// Number of CDC events applied for an incremental refresh (0 for full rebuilds).
+    pub applied_events: usize,
+    pub full_rebuild: bool,
 }
 
 /// Returns true when `sql` starts with a search-management or search-query statement.
@@ -222,6 +237,14 @@ fn encode_stored(binding: &SearchBinding, index: &SearchIndex) -> Vec<u8> {
     for col in &binding.metadata_columns {
         push_str(&mut body, col);
     }
+    body.push(u8::from(binding.auto_refresh));
+    match binding.cdc_cursor {
+        None => body.push(0),
+        Some(cursor) => {
+            body.push(1);
+            body.extend_from_slice(&cursor.to_le_bytes());
+        }
+    }
     body.extend_from_slice(&(snapshot.len() as u32).to_le_bytes());
     body.extend_from_slice(&snapshot);
     let crc = crc32c(&body);
@@ -253,7 +276,7 @@ fn decode_stored(bytes: &[u8]) -> Result<(SearchBinding, SearchIndex), SchemaErr
         ));
     }
     let version = r.read_u8()?;
-    if version != BINDING_VERSION {
+    if version != BINDING_VERSION && version != BINDING_VERSION_V1 {
         return Err(SchemaError::CorruptCatalog(format!(
             "unsupported search binding version {version}"
         )));
@@ -271,6 +294,29 @@ fn decode_stored(bytes: &[u8]) -> Result<(SearchBinding, SearchIndex), SchemaErr
     for _ in 0..metadata_count {
         metadata_columns.push(r.read_str()?);
     }
+    let (auto_refresh, cdc_cursor) = if version >= BINDING_VERSION {
+        let auto_refresh = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            tag => {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "invalid search binding auto_refresh flag {tag}"
+                )))
+            }
+        };
+        let cdc_cursor = match r.read_u8()? {
+            0 => None,
+            1 => Some(u64::from_le_bytes(r.read_exact(8)?.try_into().unwrap())),
+            tag => {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "invalid search binding cursor flag {tag}"
+                )))
+            }
+        };
+        (auto_refresh, cdc_cursor)
+    } else {
+        (false, None)
+    };
     let snapshot_len = r.read_u32()? as usize;
     let snapshot = r.read_exact(snapshot_len)?;
     if r.pos != body.len() {
@@ -285,6 +331,8 @@ fn decode_stored(bytes: &[u8]) -> Result<(SearchBinding, SearchIndex), SchemaErr
             text_column,
             vector_column,
             metadata_columns,
+            auto_refresh,
+            cdc_cursor,
         },
         index,
     ))
@@ -582,12 +630,15 @@ enum SearchStmt {
     ShowIndexes,
     Refresh {
         name: String,
+        full: bool,
     },
     Query {
         name: String,
         text: Option<String>,
         vector: Option<Vec<f32>>,
+        regex: Option<String>,
         filter: Option<Filter>,
+        facets: Vec<FacetRequest>,
         limit: Option<usize>,
         hybrid: Option<HybridMethod>,
     },
@@ -685,6 +736,43 @@ impl Parser {
             other => Err(SchemaError::ParseError(format!(
                 "expected number for {context}, got {other:?}"
             ))),
+        }
+    }
+
+    fn parse_bool(&mut self, context: &str) -> Result<bool, SchemaError> {
+        match self.next() {
+            Some(Token::Ident(word)) if word == "true" => Ok(true),
+            Some(Token::Ident(word)) if word == "false" => Ok(false),
+            Some(Token::Int(0)) => Ok(false),
+            Some(Token::Int(1)) => Ok(true),
+            other => Err(SchemaError::ParseError(format!(
+                "expected boolean (true/false) for {context}, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_facet(&mut self) -> Result<FacetRequest, SchemaError> {
+        if self.eat_ident("terms") {
+            let column = self.expect_column("TERMS facet")?;
+            let limit = if self.eat_ident("limit") || self.eat_ident("top") {
+                self.parse_usize("facet LIMIT")?
+            } else {
+                10
+            };
+            Ok(FacetRequest::terms(column, limit))
+        } else if self.eat_ident("range") {
+            let column = self.expect_column("RANGE facet")?;
+            self.expect_ident("start")?;
+            let start = self.parse_f64("range facet START")?;
+            self.expect_ident("end")?;
+            let end = self.parse_f64("range facet END")?;
+            self.expect_ident("width")?;
+            let width = self.parse_f64("range facet WIDTH")?;
+            Ok(FacetRequest::range(column, start, end, width))
+        } else {
+            Err(SchemaError::ParseError(
+                "expected TERMS or RANGE after FACET".to_string(),
+            ))
         }
     }
 
@@ -793,7 +881,55 @@ impl Parser {
                 eq
             });
         }
+        if self.eat_ident("within") {
+            let radius_km = self.parse_f64("geo radius")?;
+            self.expect_ident("km")?;
+            self.expect_ident("of")?;
+            if !matches!(self.next(), Some(Token::LParen)) {
+                return Err(SchemaError::ParseError(
+                    "expected '(' after WITHIN ... OF in geo filter".to_string(),
+                ));
+            }
+            let lat = self.parse_f64("geo latitude")?;
+            if !matches!(self.next(), Some(Token::Comma)) {
+                return Err(SchemaError::ParseError(
+                    "expected ',' after latitude in geo filter".to_string(),
+                ));
+            }
+            let lon = self.parse_f64("geo longitude")?;
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(SchemaError::ParseError(
+                    "expected ')' after geo point".to_string(),
+                ));
+            }
+            let center = GeoPoint::new(lat, lon).map_err(map_search_error)?;
+            return Filter::geo_radius(column, center, radius_km).map_err(map_search_error);
+        }
         if self.eat_ident("in") {
+            if self.eat_ident("bbox") {
+                if !matches!(self.next(), Some(Token::LParen)) {
+                    return Err(SchemaError::ParseError(
+                        "expected '(' after IN BBOX in geo filter".to_string(),
+                    ));
+                }
+                let mut coords = [0.0f64; 4];
+                for (i, coord) in coords.iter_mut().enumerate() {
+                    *coord = self.parse_f64("bbox coordinate")?;
+                    if i < 3 && !matches!(self.next(), Some(Token::Comma)) {
+                        return Err(SchemaError::ParseError(
+                            "expected ',' between BBOX coordinates".to_string(),
+                        ));
+                    }
+                }
+                if !matches!(self.next(), Some(Token::RParen)) {
+                    return Err(SchemaError::ParseError(
+                        "expected ')' after BBOX".to_string(),
+                    ));
+                }
+                let min = GeoPoint::new(coords[0], coords[1]).map_err(map_search_error)?;
+                let max = GeoPoint::new(coords[2], coords[3]).map_err(map_search_error)?;
+                return Filter::geo_bbox(column, min, max).map_err(map_search_error);
+            }
             if !matches!(self.next(), Some(Token::LParen)) {
                 return Err(SchemaError::ParseError(
                     "expected '(' after IN in filter".to_string(),
@@ -977,6 +1113,9 @@ impl Parser {
                             config.ivf.rerank = Some(self.parse_usize("rerank")?);
                         }
                     }
+                    "auto_refresh" | "autorefresh" => {
+                        binding.auto_refresh = self.parse_bool("auto_refresh")?;
+                    }
                     other => {
                         return Err(SchemaError::ParseError(format!(
                             "unknown search index option \"{other}\""
@@ -994,6 +1133,11 @@ impl Parser {
                     "expected ')' after WITH options".to_string(),
                 ));
             }
+        }
+        if binding.auto_refresh && binding.table.is_none() {
+            return Err(SchemaError::ParseError(
+                "AUTO_REFRESH requires a table binding (ON <table>)".to_string(),
+            ));
         }
         Ok(SearchStmt::Create {
             name,
@@ -1033,13 +1177,21 @@ impl Parser {
         self.expect_ident("search")?;
         if self.eat_ident("refresh") {
             let name = self.expect_name()?;
-            return Ok(SearchStmt::Refresh { name });
+            let full = if self.eat_ident("full") {
+                true
+            } else {
+                let _ = self.eat_ident("incremental");
+                false
+            };
+            return Ok(SearchStmt::Refresh { name, full });
         }
         let _ = self.eat_ident("query");
         let name = self.expect_name()?;
         let mut text = None;
         let mut vector = None;
+        let mut regex = None;
         let mut filter = None;
+        let mut facets = Vec::new();
         let mut limit = None;
         let mut hybrid = None;
         loop {
@@ -1064,6 +1216,22 @@ impl Parser {
                     ));
                 }
                 vector = Some(self.parse_vector_tokens("VECTOR")?);
+            } else if self.eat_ident("regex") {
+                if regex.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "duplicate REGEX clause in SEARCH".to_string(),
+                    ));
+                }
+                match self.next() {
+                    Some(Token::Str(s)) => regex = Some(s),
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "expected string after REGEX, got {other:?}"
+                        )))
+                    }
+                }
+            } else if self.eat_ident("facet") {
+                facets.push(self.parse_facet()?);
             } else if self.eat_ident("filter") {
                 if filter.is_some() {
                     return Err(SchemaError::ParseError(
@@ -1111,7 +1279,9 @@ impl Parser {
             name,
             text,
             vector,
+            regex,
             filter,
+            facets,
             limit,
             hybrid,
         })
@@ -1232,17 +1402,16 @@ fn validate_binding<E: Environment>(
     Ok(())
 }
 
-fn build_index_from_table<E: Environment>(
-    engine: &TableEngine<E>,
+struct BindingIndices {
+    text_idx: Option<usize>,
+    vector_idx: Option<usize>,
+    metadata_indices: Vec<(String, usize)>,
+}
+
+fn binding_indices(
+    schema: &TableSchema,
     binding: &SearchBinding,
-    config: &SearchIndexConfig,
-) -> Result<SearchIndex, SchemaError> {
-    let mut index = SearchIndex::new(config.clone()).map_err(map_search_error)?;
-    let Some(table) = &binding.table else {
-        return Ok(index);
-    };
-    let schema = engine.get_table(table)?;
-    let rows = engine.scan_table(table)?;
+) -> Result<BindingIndices, SchemaError> {
     let text_idx = binding
         .text_column
         .as_ref()
@@ -1268,56 +1437,200 @@ fn build_index_from_table<E: Environment>(
             .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
         metadata_indices.push((col.clone(), idx));
     }
+    Ok(BindingIndices {
+        text_idx,
+        vector_idx,
+        metadata_indices,
+    })
+}
+
+fn row_document_id(schema: &TableSchema, row: &[Value]) -> Result<String, SchemaError> {
+    let pk = row.get(schema.pk_idx).ok_or_else(|| {
+        SchemaError::CorruptCatalog("row missing primary key".to_string())
+    })?;
+    Ok(value_to_doc_id(pk))
+}
+
+fn row_to_document(
+    binding: &SearchBinding,
+    schema: &TableSchema,
+    indices: &BindingIndices,
+    row: &[Value],
+) -> Result<Document, SchemaError> {
+    let id = row_document_id(schema, row)?;
+    let text = match indices.text_idx {
+        None => None,
+        Some(idx) => match row.get(idx).unwrap_or(&Value::Null) {
+            Value::Null => None,
+            Value::Text(text) => Some(text.clone()),
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "row \"{id}\" TEXT column \"{}\" expected TEXT, got {other:?}",
+                    binding.text_column.as_deref().unwrap_or("")
+                )))
+            }
+        },
+    };
+    let vector = match indices.vector_idx {
+        None => None,
+        Some(idx) => match row.get(idx).unwrap_or(&Value::Null) {
+            Value::Null => None,
+            Value::Text(text) => Some(parse_vector_literal(text).map_err(|e| {
+                SchemaError::ParseError(format!(
+                    "row \"{id}\" VECTOR column \"{}\": {e}",
+                    binding.vector_column.as_deref().unwrap_or("")
+                ))
+            })?),
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "row \"{id}\" VECTOR column \"{}\" expected TEXT, got {other:?}",
+                    binding.vector_column.as_deref().unwrap_or("")
+                )))
+            }
+        },
+    };
+    let mut attributes = BTreeMap::new();
+    for (col, idx) in &indices.metadata_indices {
+        attributes.insert(col.clone(), row.get(*idx).cloned().unwrap_or(Value::Null));
+    }
+    Ok(Document {
+        id,
+        text,
+        vector,
+        attributes,
+    })
+}
+
+fn build_index_from_table<E: Environment>(
+    engine: &TableEngine<E>,
+    binding: &SearchBinding,
+    config: &SearchIndexConfig,
+) -> Result<SearchIndex, SchemaError> {
+    let mut index = SearchIndex::new(config.clone()).map_err(map_search_error)?;
+    let Some(table) = &binding.table else {
+        return Ok(index);
+    };
+    let schema = engine.get_table(table)?;
+    let indices = binding_indices(&schema, binding)?;
+    let rows = engine.scan_table(table)?;
     for row in rows {
-        let id =
-            value_to_doc_id(row.get(schema.pk_idx).ok_or_else(|| {
-                SchemaError::CorruptCatalog("row missing primary key".to_string())
-            })?);
-        let text = match text_idx {
-            None => None,
-            Some(idx) => match row.get(idx).unwrap_or(&Value::Null) {
-                Value::Null => None,
-                Value::Text(text) => Some(text.clone()),
-                other => {
-                    return Err(SchemaError::ParseError(format!(
-                        "row \"{id}\" TEXT column \"{}\" expected TEXT, got {other:?}",
-                        binding.text_column.as_deref().unwrap_or("")
-                    )))
-                }
-            },
-        };
-        let vector = match vector_idx {
-            None => None,
-            Some(idx) => match row.get(idx).unwrap_or(&Value::Null) {
-                Value::Null => None,
-                Value::Text(text) => Some(parse_vector_literal(text).map_err(|e| {
-                    SchemaError::ParseError(format!(
-                        "row \"{id}\" VECTOR column \"{}\": {e}",
-                        binding.vector_column.as_deref().unwrap_or("")
-                    ))
-                })?),
-                other => {
-                    return Err(SchemaError::ParseError(format!(
-                        "row \"{id}\" VECTOR column \"{}\" expected TEXT, got {other:?}",
-                        binding.vector_column.as_deref().unwrap_or("")
-                    )))
-                }
-            },
-        };
-        let mut attributes = BTreeMap::new();
-        for (col, idx) in &metadata_indices {
-            attributes.insert(col.clone(), row.get(*idx).cloned().unwrap_or(Value::Null));
-        }
-        index
-            .upsert(Document {
-                id,
-                text,
-                vector,
-                attributes,
-            })
-            .map_err(map_search_error)?;
+        let doc = row_to_document(binding, &schema, &indices, &row)?;
+        index.upsert(doc).map_err(map_search_error)?;
     }
     Ok(index)
+}
+
+fn apply_change_events(
+    binding: &SearchBinding,
+    schema: &TableSchema,
+    indices: &BindingIndices,
+    index: &mut SearchIndex,
+    events: &[ChangeEvent],
+) -> Result<bool, SchemaError> {
+    for event in events {
+        match event.op {
+            ChangeOp::Insert => {
+                let Some(row) = &event.new_row else {
+                    return Ok(false);
+                };
+                let doc = row_to_document(binding, schema, indices, row)?;
+                index.upsert(doc).map_err(map_search_error)?;
+            }
+            ChangeOp::Update => {
+                let (Some(old_row), Some(new_row)) = (&event.old_row, &event.new_row) else {
+                    return Ok(false);
+                };
+                let old_id = row_document_id(schema, old_row)?;
+                let doc = row_to_document(binding, schema, indices, new_row)?;
+                if doc.id != old_id {
+                    index.delete(&old_id);
+                }
+                index.upsert(doc).map_err(map_search_error)?;
+            }
+            ChangeOp::Delete => {
+                let Some(row) = &event.old_row else {
+                    return Ok(false);
+                };
+                let id = row_document_id(schema, row)?;
+                index.delete(&id);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Incrementally refreshes a table-bound search index using the CDC log, falling back
+/// to a full rebuild when the cursor is missing or its history was pruned.
+pub fn refresh_search_index<E: Environment>(
+    engine: &mut TableEngine<E>,
+    name: &str,
+) -> Result<RefreshOutcome, SchemaError> {
+    refresh_search_index_with(engine, name, false)
+}
+
+/// Forces a full rebuild of a table-bound search index and resets its CDC cursor.
+pub fn rebuild_search_index<E: Environment>(
+    engine: &mut TableEngine<E>,
+    name: &str,
+) -> Result<RefreshOutcome, SchemaError> {
+    refresh_search_index_with(engine, name, true)
+}
+
+fn refresh_search_index_with<E: Environment>(
+    engine: &mut TableEngine<E>,
+    name: &str,
+    force_full: bool,
+) -> Result<RefreshOutcome, SchemaError> {
+    let (binding, mut index) = load_stored(engine, name)?
+        .ok_or_else(|| SchemaError::IndexNotFound(name.to_string()))?;
+    let Some(table) = binding.table.clone() else {
+        return Err(SchemaError::ParseError(format!(
+            "search index \"{name}\" is not bound to a table and cannot be refreshed"
+        )));
+    };
+    validate_binding(engine, &binding)?;
+    let schema = engine.get_table(&table)?;
+
+    if !force_full {
+        if let Some(cursor) = binding.cdc_cursor {
+            match engine.changes_since(Some(&table), Some(cursor), None) {
+                Ok(batch) => {
+                    let indices = binding_indices(&schema, &binding)?;
+                    if apply_change_events(
+                        &binding,
+                        &schema,
+                        &indices,
+                        &mut index,
+                        &batch.events,
+                    )? {
+                        let next_cursor = batch.next_cursor.max(cursor);
+                        if next_cursor != cursor || !batch.events.is_empty() {
+                            let mut stored_binding = binding;
+                            stored_binding.cdc_cursor = Some(next_cursor);
+                            store_index(engine, name, &stored_binding, &index)?;
+                        }
+                        return Ok(RefreshOutcome {
+                            applied_events: batch.events.len(),
+                            full_rebuild: false,
+                        });
+                    }
+                }
+                Err(SchemaError::ChangeCursorExpired { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let config = index.config().clone();
+    let rebuilt = build_index_from_table(engine, &binding, &config)?;
+    let cursor = engine.cdc_current_cursor()?;
+    let mut stored_binding = binding;
+    stored_binding.cdc_cursor = Some(cursor);
+    store_index(engine, name, &stored_binding, &rebuilt)?;
+    Ok(RefreshOutcome {
+        applied_events: 0,
+        full_rebuild: true,
+    })
 }
 
 fn rls_allowed_ids<E: Environment>(
@@ -1380,6 +1693,12 @@ fn execute_stmt<E: Environment>(
             }
             validate_binding(engine, &binding)?;
             let index = build_index_from_table(engine, &binding, &config)?;
+            let mut binding = binding;
+            binding.cdc_cursor = if binding.table.is_some() {
+                Some(engine.cdc_current_cursor()?)
+            } else {
+                None
+            };
             store_index(engine, &name, &binding, &index)?;
             Ok(QueryResult::Command {
                 tag: "CREATE SEARCH INDEX".to_string(),
@@ -1424,18 +1743,8 @@ fn execute_stmt<E: Environment>(
                 plan: ScanPlan::Literal,
             })
         }
-        SearchStmt::Refresh { name } => {
-            let (binding, existing) = load_stored(engine, &name)?
-                .ok_or_else(|| SchemaError::IndexNotFound(name.clone()))?;
-            if binding.table.is_none() {
-                return Err(SchemaError::ParseError(format!(
-                    "search index \"{name}\" is not bound to a table and cannot be refreshed"
-                )));
-            }
-            validate_binding(engine, &binding)?;
-            let config = existing.config().clone();
-            let index = build_index_from_table(engine, &binding, &config)?;
-            store_index(engine, &name, &binding, &index)?;
+        SearchStmt::Refresh { name, full } => {
+            refresh_search_index_with(engine, &name, full)?;
             Ok(QueryResult::Command {
                 tag: "SEARCH REFRESH".to_string(),
             })
@@ -1444,13 +1753,109 @@ fn execute_stmt<E: Environment>(
             name,
             text,
             vector,
+            regex,
             filter,
+            facets,
             limit,
             hybrid,
         } => {
-            let (binding, mut index) = load_stored(engine, &name)?
+            let (mut binding, mut index) = load_stored(engine, &name)?
                 .ok_or_else(|| SchemaError::IndexNotFound(name.clone()))?;
+            if binding.auto_refresh && binding.table.is_some() {
+                refresh_search_index(engine, &name)?;
+                let (reloaded_binding, reloaded_index) = load_stored(engine, &name)?
+                    .ok_or_else(|| SchemaError::IndexNotFound(name.clone()))?;
+                binding = reloaded_binding;
+                index = reloaded_index;
+            }
             let limit = limit.unwrap_or(10);
+
+            if !facets.is_empty() {
+                if text.is_some() || vector.is_some() || regex.is_some() || hybrid.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "FACET queries support only FILTER clauses, not TEXT, VECTOR, REGEX, or HYBRID"
+                            .to_string(),
+                    ));
+                }
+                let allowed = rls_allowed_ids(engine, &binding, row_filters)?;
+                let results = index
+                    .facets_scoped(filter.as_ref(), allowed.as_ref(), &facets)
+                    .map_err(map_search_error)?;
+                let mut rows = Vec::new();
+                for (request, result) in facets.iter().zip(results) {
+                    let label = match request {
+                        FacetRequest::Terms { .. } => format!("terms:{}", result.column),
+                        FacetRequest::Range { .. } => format!("range:{}", result.column),
+                    };
+                    for bucket in result.buckets {
+                        rows.push(vec![
+                            Value::Text(label.clone()),
+                            Value::Text(value_to_doc_id(&bucket.key)),
+                            Value::Int(bucket.count as i64),
+                        ]);
+                    }
+                }
+                return Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("facet".to_string(), ColumnType::Text),
+                        ("bucket".to_string(), ColumnType::Text),
+                        ("count".to_string(), ColumnType::Int),
+                    ],
+                    rows,
+                    plan: ScanPlan::FullTableScan,
+                });
+            }
+
+            if let Some(pattern) = regex {
+                if text.is_some() || vector.is_some() || hybrid.is_some() {
+                    return Err(SchemaError::ParseError(
+                        "REGEX cannot be combined with TEXT, VECTOR, or HYBRID in SEARCH"
+                            .to_string(),
+                    ));
+                }
+                let allowed = rls_allowed_ids(engine, &binding, row_filters)?;
+                let fetch_limit = if allowed.is_some() {
+                    index.len()
+                } else {
+                    limit
+                };
+                let mut query = RegexQuery::new(pattern)
+                    .case_insensitive(true)
+                    .limit(fetch_limit);
+                query.filter = filter;
+                let mut hits = index.search_regex(&query).map_err(map_search_error)?;
+                if let Some(allowed) = allowed {
+                    hits.retain(|hit| allowed.contains(&hit.id));
+                }
+                hits.truncate(limit);
+                let mut rows = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let doc_text = index
+                        .document(&hit.id)
+                        .and_then(|doc| doc.text.clone())
+                        .map(Value::Text)
+                        .unwrap_or(Value::Null);
+                    rows.push(vec![
+                        Value::Text(hit.id),
+                        Value::Float(hit.score),
+                        hit.vector_score.map(Value::Float).unwrap_or(Value::Null),
+                        hit.text_score.map(Value::Float).unwrap_or(Value::Null),
+                        doc_text,
+                    ]);
+                }
+                return Ok(QueryResult::Rows {
+                    columns: vec![
+                        ("id".to_string(), ColumnType::Text),
+                        ("score".to_string(), ColumnType::Float),
+                        ("vector_score".to_string(), ColumnType::Float),
+                        ("text_score".to_string(), ColumnType::Float),
+                        ("text".to_string(), ColumnType::Text),
+                    ],
+                    rows,
+                    plan: ScanPlan::FullTableScan,
+                });
+            }
+
             if text.is_none() && vector.is_none() {
                 return Err(SchemaError::ParseError(
                     "SEARCH query requires a TEXT or VECTOR clause".to_string(),
