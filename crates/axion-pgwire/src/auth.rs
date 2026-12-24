@@ -270,6 +270,7 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                         }
                     }
                     "INSERT" | "UPDATE" | "DELETE" => SqlStatementKind::Write,
+                    "COPY" => copy_statement_kind(sql, i),
                     "SEARCH" => {
                         if peek_next_keyword(sql, i) == "REFRESH" {
                             SqlStatementKind::Write
@@ -290,6 +291,139 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
         i += 1;
     }
     Ok(kinds)
+}
+
+fn skip_copy_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn skip_copy_parens(bytes: &[u8], mut i: usize) -> usize {
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_copy_ident(bytes: &[u8], mut i: usize) -> usize {
+    if i < bytes.len() && bytes[i] == b'"' {
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        return i;
+    }
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+    {
+        i += 1;
+    }
+    i
+}
+
+fn copy_statement_kind(sql: &str, start: usize) -> SqlStatementKind {
+    let bytes = sql.as_bytes();
+    let mut i = skip_copy_ws_comments(bytes, start);
+    if i < bytes.len() && bytes[i] == b'(' {
+        i = skip_copy_parens(bytes, i);
+    } else {
+        i = skip_copy_ident(bytes, i);
+        loop {
+            let j = skip_copy_ws_comments(bytes, i);
+            if j < bytes.len() && bytes[j] == b'.' {
+                i = skip_copy_ident(bytes, skip_copy_ws_comments(bytes, j + 1));
+            } else {
+                i = j;
+                break;
+            }
+        }
+        i = skip_copy_ws_comments(bytes, i);
+        if i < bytes.len() && bytes[i] == b'(' {
+            i = skip_copy_parens(bytes, i);
+        }
+    }
+    i = skip_copy_ws_comments(bytes, i);
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    match sql[start..i].to_ascii_uppercase().as_str() {
+        "TO" => SqlStatementKind::Read,
+        "FROM" => SqlStatementKind::Write,
+        _ => SqlStatementKind::Unknown,
+    }
 }
 
 /// Authorizes every statement in `sql` against `role`. Returns an error message when denied.
@@ -1843,6 +1977,30 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                 if let Some((table, next)) = parse_table_name(&tokens, k) {
                     refs.insert(table);
                     i = next;
+                    continue;
+                }
+            }
+            "copy" => {
+                if tokens.get(i + 1) == Some(&SqlToken::Punct('(')) {
+                    i += 1;
+                    continue;
+                }
+                if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
+                    refs.insert(table);
+                    let mut j = next;
+                    if tokens.get(j) == Some(&SqlToken::Punct('(')) {
+                        j = skip_balanced(&tokens, j);
+                    }
+                    while j < tokens.len() && tokens[j] != SqlToken::Punct(';') {
+                        if ident_at(&tokens, j) == Some("to")
+                            || ident_at(&tokens, j) == Some("from")
+                        {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
                     continue;
                 }
             }

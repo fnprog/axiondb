@@ -11,10 +11,14 @@ use axion_metrics::{
     timeout_exceeded, Metrics, QosError, QosLease, QosLimits, QosRegistry, QuotaUsage, ServiceClass,
 };
 use axion_schema::types::{format_date, format_timestamp, parse_date, parse_timestamp};
-use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine};
+use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, TableEngine, Value};
 use axion_search::sql::{execute_search_sql, is_search_sql};
 
 use crate::audit::AuditLog;
+use crate::copy::{
+    copy_field_literal, encode_copy_output, parse_copy_input, parse_copy_statement, CopyCommand,
+    CopyDirection, CopyTarget,
+};
 use crate::auth::{
     check_session_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
     scram_server_start, scram_verify_server_final, ApiKeyError, PgAuthConfig, PgRole,
@@ -120,11 +124,19 @@ fn send_error_response<W: Write>(w: &mut W, sqlstate: &str, message: &str) -> io
 }
 
 fn send_row_description<W: Write>(w: &mut W, columns: &[(String, ColumnType)]) -> io::Result<()> {
+    send_row_description_with_formats(w, columns, None)
+}
+
+fn send_row_description_with_formats<W: Write>(
+    w: &mut W,
+    columns: &[(String, ColumnType)],
+    formats: Option<&[i16]>,
+) -> io::Result<()> {
     let col_count = i16::try_from(columns.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
     let mut body = Vec::with_capacity(2 + columns.len() * 24);
     body.extend_from_slice(&col_count.to_be_bytes());
-    for (name, col_type) in columns {
+    for (idx, (name, col_type)) in columns.iter().enumerate() {
         body.extend_from_slice(name.as_bytes());
         body.push(0);
         body.extend_from_slice(&0i32.to_be_bytes()); // table OID
@@ -132,12 +144,15 @@ fn send_row_description<W: Write>(w: &mut W, columns: &[(String, ColumnType)]) -
         body.extend_from_slice(&col_type.pg_oid().to_be_bytes());
         body.extend_from_slice(&col_type.type_size().to_be_bytes());
         body.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
-        body.extend_from_slice(&0i16.to_be_bytes()); // text format
+        let format = formats
+            .and_then(|values| values.get(idx).copied())
+            .unwrap_or(0);
+        body.extend_from_slice(&format.to_be_bytes());
     }
     write_msg(w, b'T', &body)
 }
 
-fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()> {
+fn send_data_row_bytes<W: Write>(w: &mut W, cells: &[Option<Vec<u8>>]) -> io::Result<()> {
     let col_count = i16::try_from(cells.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
     let mut body = Vec::with_capacity(2 + cells.len() * 12);
@@ -145,8 +160,7 @@ fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()
     for cell in cells {
         match cell {
             None => body.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(text) => {
-                let bytes = text.as_bytes();
+            Some(bytes) => {
                 let len = i32::try_from(bytes.len())
                     .map_err(|_| io::Error::new(ErrorKind::InvalidData, "cell too large"))?;
                 body.extend_from_slice(&len.to_be_bytes());
@@ -155,6 +169,154 @@ fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()
         }
     }
     write_msg(w, b'D', &body)
+}
+
+fn send_data_row<W: Write>(w: &mut W, cells: &[Option<String>]) -> io::Result<()> {
+    let raw: Vec<Option<Vec<u8>>> = cells
+        .iter()
+        .map(|cell| cell.as_ref().map(|text| text.as_bytes().to_vec()))
+        .collect();
+    send_data_row_bytes(w, &raw)
+}
+
+fn send_copy_out_response<W: Write>(w: &mut W, columns: usize) -> io::Result<()> {
+    let col_count = i16::try_from(columns)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
+    let mut body = Vec::with_capacity(3 + columns * 2);
+    body.push(0); // text format
+    body.extend_from_slice(&col_count.to_be_bytes());
+    for _ in 0..columns {
+        body.extend_from_slice(&0i16.to_be_bytes());
+    }
+    write_msg(w, b'H', &body)
+}
+
+fn send_copy_in_response<W: Write>(w: &mut W, columns: usize) -> io::Result<()> {
+    let col_count = i16::try_from(columns)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "too many columns"))?;
+    let mut body = Vec::with_capacity(3 + columns * 2);
+    body.push(0); // text format
+    body.extend_from_slice(&col_count.to_be_bytes());
+    for _ in 0..columns {
+        body.extend_from_slice(&0i16.to_be_bytes());
+    }
+    write_msg(w, b'G', &body)
+}
+
+fn send_copy_data<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
+    write_msg(w, b'd', data)
+}
+
+fn send_copy_done<W: Write>(w: &mut W) -> io::Result<()> {
+    write_msg(w, b'c', &[])
+}
+
+fn resolve_result_formats(codes: &[i16], columns: usize) -> Result<Vec<i16>, String> {
+    if codes.is_empty() {
+        Ok(vec![0; columns])
+    } else if codes.len() == 1 {
+        Ok(vec![codes[0]; columns])
+    } else if codes.len() == columns {
+        Ok(codes.to_vec())
+    } else {
+        Err(format!(
+            "bind message supplies {} result formats but query has {} columns",
+            codes.len(),
+            columns
+        ))
+    }
+}
+
+fn encode_pg_binary(column_type: ColumnType, value: &Value) -> Result<Option<Vec<u8>>, String> {
+    const PG_EPOCH_DAYS: i32 = 10_957;
+    const PG_EPOCH_MICROS: i64 = 10_957 * 86_400_000_000;
+    match value {
+        Value::Null => Ok(None),
+        Value::Int(v) => match column_type {
+            ColumnType::Int => Ok(Some(v.to_be_bytes().to_vec())),
+            ColumnType::Float => Ok(Some((*v as f64).to_be_bytes().to_vec())),
+            other => Err(format!(
+                "cannot encode INT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Float(v) => match column_type {
+            ColumnType::Float => Ok(Some(v.to_be_bytes().to_vec())),
+            other => Err(format!(
+                "cannot encode FLOAT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Bool(v) => match column_type {
+            ColumnType::Bool => Ok(Some(vec![u8::from(*v)])),
+            other => Err(format!(
+                "cannot encode BOOL value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Text(v) => match column_type {
+            ColumnType::Text => Ok(Some(v.as_bytes().to_vec())),
+            other => Err(format!(
+                "cannot encode TEXT value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Blob(v) => match column_type {
+            ColumnType::Blob => Ok(Some(v.clone())),
+            other => Err(format!(
+                "cannot encode BYTEA value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Date(days) => match column_type {
+            ColumnType::Date => {
+                let pg_days = days.checked_sub(PG_EPOCH_DAYS).ok_or_else(|| {
+                    "date out of range for PostgreSQL binary format".to_string()
+                })?;
+                Ok(Some(pg_days.to_be_bytes().to_vec()))
+            }
+            other => Err(format!(
+                "cannot encode DATE value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Timestamp(micros) => match column_type {
+            ColumnType::Timestamp => {
+                let pg_micros = micros.checked_sub(PG_EPOCH_MICROS).ok_or_else(|| {
+                    "timestamp out of range for PostgreSQL binary format".to_string()
+                })?;
+                Ok(Some(pg_micros.to_be_bytes().to_vec()))
+            }
+            other => Err(format!(
+                "cannot encode TIMESTAMP value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+    }
+}
+
+fn encode_result_row(
+    row: &[Value],
+    columns: &[(String, ColumnType)],
+    formats: &[i16],
+) -> Result<Vec<Option<Vec<u8>>>, String> {
+    if row.len() != columns.len() || columns.len() != formats.len() {
+        return Err("result row/column/format count mismatch".to_string());
+    }
+    let mut cells = Vec::with_capacity(row.len());
+    for ((value, (_, column_type)), format) in row.iter().zip(columns).zip(formats) {
+        match format {
+            0 => cells.push(value.format_pg_text().map(|text| text.into_bytes())),
+            1 => cells.push(encode_pg_binary(*column_type, value)?),
+            other => {
+                return Err(format!(
+                    "unsupported result format code {other} for column OID {}",
+                    column_type.pg_oid()
+                ))
+            }
+        }
+    }
+    Ok(cells)
 }
 
 type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
@@ -767,6 +929,425 @@ fn finish_qos(
     Ok(())
 }
 
+fn quote_copy_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn mark_copy_transaction_error<F>(
+    execute_sql: &mut F,
+    txn_session_id: u64,
+    txn_status: &mut u8,
+    row_filters: &[RowFilter],
+    service_class: ServiceClass,
+) where
+    F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
+{
+    if *txn_status == b'T' {
+        // A guaranteed parse failure makes the engine mark the active transaction aborted.
+        let (_, status) = execute_sql(txn_session_id, "!", row_filters, service_class);
+        *txn_status = status;
+    }
+}
+
+fn send_ready_after_copy<S: Write>(
+    stream: &mut S,
+    txn_status: u8,
+) -> io::Result<()> {
+    send_ready_for_query(stream, txn_status)?;
+    stream.flush()
+}
+
+fn send_copy_error_ready<S: Write>(
+    stream: &mut S,
+    audit: &AuditLog,
+    session: &PgSession,
+    sql: &str,
+    sqlstate: &str,
+    message: &str,
+    txn_status: u8,
+) -> io::Result<()> {
+    audit.record(
+        &session.user,
+        session.role,
+        sql,
+        false,
+        format!("{sqlstate}: {message}"),
+    );
+    send_error_response(stream, sqlstate, message)?;
+    send_ready_after_copy(stream, txn_status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_copy_to<S: Write, F>(
+    stream: &mut S,
+    cmd: &CopyCommand,
+    original_sql: &str,
+    session: &PgSession,
+    config: &PgServerConfig,
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+    execute_sql: &mut F,
+    txn_session_id: u64,
+    service_class: ServiceClass,
+    cancel_token: &axion_metrics::CancellationToken,
+    qos_state: &QosQueryState,
+    row_filters: &[RowFilter],
+    txn_status: &mut u8,
+) -> io::Result<()>
+where
+    F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
+{
+    let select_sql = match &cmd.target {
+        CopyTarget::Table(table) => {
+            let projection = match &cmd.columns {
+                Some(columns) => columns
+                    .iter()
+                    .map(|column| quote_copy_ident(column))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => "*".to_string(),
+            };
+            format!("SELECT {projection} FROM {}", quote_copy_ident(table))
+        }
+        CopyTarget::Query(query) => query.trim().trim_end_matches(';').trim().to_string(),
+    };
+    let (exec_result, status) = execute_sql(txn_session_id, &select_sql, row_filters, service_class);
+    *txn_status = status;
+    let results = match exec_result {
+        Ok(results) => results,
+        Err(err) => {
+            let message = format!("COPY TO STDOUT: {err}");
+            return send_copy_error_ready(
+                stream,
+                audit,
+                session,
+                original_sql,
+                err.sqlstate(),
+                &message,
+                *txn_status,
+            );
+        }
+    };
+    let (rows_count, bytes_count) = result_row_and_byte_counts(&results);
+    if let Err((sqlstate, message)) = finish_qos(
+        config,
+        session,
+        service_class,
+        cancel_token,
+        original_sql,
+        qos_state,
+        rows_count,
+        bytes_count,
+        audit,
+        metrics,
+    ) {
+        send_error_response(stream, &sqlstate, &message)?;
+        return send_ready_after_copy(stream, *txn_status);
+    }
+    if let Err(ex) = charge_quota(
+        config,
+        session,
+        QuotaUsage {
+            rows: rows_count,
+            bytes: bytes_count,
+            ..Default::default()
+        },
+        audit,
+        metrics,
+        original_sql,
+    ) {
+        send_error_response(stream, SQLSTATE_QUOTA_EXCEEDED, &ex.to_string())?;
+        return send_ready_after_copy(stream, *txn_status);
+    }
+    let Some(QueryResult::Rows { columns, rows, .. }) = results.into_iter().next() else {
+        let message = "COPY TO STDOUT query did not return rows".to_string();
+        return send_copy_error_ready(
+            stream,
+            audit,
+            session,
+            original_sql,
+            "0A000",
+            &message,
+            *txn_status,
+        );
+    };
+    audit.record(&session.user, session.role, original_sql, true, "ok");
+    let chunks = encode_copy_output(&columns, &rows, cmd.format, cmd.header);
+    send_copy_out_response(stream, columns.len())?;
+    for chunk in chunks {
+        send_copy_data(stream, &chunk)?;
+    }
+    send_copy_done(stream)?;
+    send_command_complete(stream, &format!("COPY {}", rows.len()))?;
+    send_ready_after_copy(stream, *txn_status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_copy_from<S: Read + Write, F>(
+    stream: &mut S,
+    cmd: &CopyCommand,
+    original_sql: &str,
+    session: &PgSession,
+    config: &PgServerConfig,
+    audit: &AuditLog,
+    metrics: Option<&Arc<Metrics>>,
+    execute_sql: &mut F,
+    txn_session_id: u64,
+    service_class: ServiceClass,
+    cancel_token: &axion_metrics::CancellationToken,
+    qos_state: &QosQueryState,
+    row_filters: &[RowFilter],
+    txn_status: &mut u8,
+) -> io::Result<()>
+where
+    F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> ExecOutcome,
+{
+    let CopyTarget::Table(table) = &cmd.target else {
+        let message = "COPY FROM STDIN requires a table target".to_string();
+        return send_copy_error_ready(
+            stream,
+            audit,
+            session,
+            original_sql,
+            "42601",
+            &message,
+            *txn_status,
+        );
+    };
+    let probe_projection = match &cmd.columns {
+        Some(columns) => columns
+            .iter()
+            .map(|column| quote_copy_ident(column))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => "*".to_string(),
+    };
+    let probe_sql = format!(
+        "SELECT {probe_projection} FROM {} LIMIT 0",
+        quote_copy_ident(table)
+    );
+    let (probe_result, status) = execute_sql(txn_session_id, &probe_sql, row_filters, service_class);
+    *txn_status = status;
+    let schema = match probe_result {
+        Ok(results) => match results.into_iter().next() {
+            Some(QueryResult::Rows { columns, .. }) => columns,
+            _ => {
+                let message = "COPY FROM STDIN target did not expose table columns".to_string();
+                return send_copy_error_ready(
+                    stream,
+                    audit,
+                    session,
+                    original_sql,
+                    "0A000",
+                    &message,
+                    *txn_status,
+                );
+            }
+        },
+        Err(err) => {
+            let message = format!("COPY FROM STDIN: {err}");
+            return send_copy_error_ready(
+                stream,
+                audit,
+                session,
+                original_sql,
+                err.sqlstate(),
+                &message,
+                *txn_status,
+            );
+        }
+    };
+
+    send_copy_in_response(stream, schema.len())?;
+    stream.flush()?;
+
+    let mut data = Vec::new();
+    let mut copy_fail: Option<String> = None;
+    let mut protocol_error: Option<String> = None;
+    loop {
+        let Some((tag, payload)) = read_frontend_message(stream)? else {
+            return Ok(());
+        };
+        match tag {
+            b'd' => {
+                if copy_fail.is_none() && protocol_error.is_none() {
+                    data.extend_from_slice(&payload);
+                }
+            }
+            b'c' => break,
+            b'f' => {
+                let text = payload
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&[])
+                    .to_vec();
+                copy_fail = Some(String::from_utf8_lossy(&text).to_string());
+                break;
+            }
+            b'H' => stream.flush()?,
+            b'X' => return Ok(()),
+            other => {
+                protocol_error = Some(format!(
+                    "unexpected frontend message '{}' during COPY FROM STDIN",
+                    other as char
+                ));
+                break;
+            }
+        }
+    }
+    if let Some(message) = protocol_error {
+        return send_copy_error_ready(
+            stream,
+            audit,
+            session,
+            original_sql,
+            "08P01",
+            &message,
+            *txn_status,
+        );
+    }
+    if let Some(message) = copy_fail {
+        mark_copy_transaction_error(
+            execute_sql,
+            txn_session_id,
+            txn_status,
+            row_filters,
+            service_class,
+        );
+        let message = format!("COPY from stdin failed: {message}");
+        return send_copy_error_ready(
+            stream,
+            audit,
+            session,
+            original_sql,
+            "57014",
+            &message,
+            *txn_status,
+        );
+    }
+
+    let parsed = match parse_copy_input(&data, cmd.format, cmd.header, schema.len()) {
+        Ok(rows) => rows,
+        Err(message) => {
+            mark_copy_transaction_error(
+                execute_sql,
+                txn_session_id,
+                txn_status,
+                row_filters,
+                service_class,
+            );
+            let message = format!("COPY FROM STDIN: {message}");
+            return send_copy_error_ready(
+                stream,
+                audit,
+                session,
+                original_sql,
+                "22P04",
+                &message,
+                *txn_status,
+            );
+        }
+    };
+    let rows_count = parsed.len() as u64;
+    let bytes_count = data.len() as u64;
+    let mut groups = Vec::with_capacity(parsed.len());
+    for (row_idx, fields) in parsed.iter().enumerate() {
+        let mut literals = Vec::with_capacity(fields.len());
+        for (field, (_, column_type)) in fields.iter().zip(&schema) {
+            match copy_field_literal(field.as_deref(), *column_type) {
+                Ok(literal) => literals.push(literal),
+                Err((sqlstate, message)) => {
+                    mark_copy_transaction_error(
+                        execute_sql,
+                        txn_session_id,
+                        txn_status,
+                        row_filters,
+                        service_class,
+                    );
+                    let message = format!("COPY FROM STDIN row {}: {message}", row_idx + 1);
+                    return send_copy_error_ready(
+                        stream,
+                        audit,
+                        session,
+                        original_sql,
+                        &sqlstate,
+                        &message,
+                        *txn_status,
+                    );
+                }
+            }
+        }
+        groups.push(format!("({})", literals.join(", ")));
+    }
+    if let Err((sqlstate, message)) = finish_qos(
+        config,
+        session,
+        service_class,
+        cancel_token,
+        original_sql,
+        qos_state,
+        rows_count,
+        bytes_count,
+        audit,
+        metrics,
+    ) {
+        send_error_response(stream, &sqlstate, &message)?;
+        return send_ready_after_copy(stream, *txn_status);
+    }
+    if rows_count == 0 {
+        audit.record(&session.user, session.role, original_sql, true, "ok");
+        send_command_complete(stream, "COPY 0")?;
+        return send_ready_after_copy(stream, *txn_status);
+    }
+    let columns_sql = schema
+        .iter()
+        .map(|(name, _)| quote_copy_ident(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert_sql = format!(
+        "INSERT INTO {} ({columns_sql}) VALUES {};",
+        quote_copy_ident(table),
+        groups.join(", ")
+    );
+    let (insert_result, status) =
+        execute_sql(txn_session_id, &insert_sql, row_filters, service_class);
+    *txn_status = status;
+    match insert_result {
+        Ok(_) => {
+            if let Err(ex) = charge_quota(
+                config,
+                session,
+                QuotaUsage {
+                    rows: rows_count,
+                    bytes: bytes_count,
+                    ..Default::default()
+                },
+                audit,
+                metrics,
+                original_sql,
+            ) {
+                send_error_response(stream, SQLSTATE_QUOTA_EXCEEDED, &ex.to_string())?;
+                return send_ready_after_copy(stream, *txn_status);
+            }
+            audit.record(&session.user, session.role, original_sql, true, "ok");
+            send_command_complete(stream, &format!("COPY {rows_count}"))?;
+        }
+        Err(err) => {
+            let message = format!("COPY FROM STDIN: {err}");
+            return send_copy_error_ready(
+                stream,
+                audit,
+                session,
+                original_sql,
+                err.sqlstate(),
+                &message,
+                *txn_status,
+            );
+        }
+    }
+    send_ready_after_copy(stream, *txn_status)
+}
+
 fn serve_stream_config_with<S, F>(
     mut stream: S,
     config: &PgServerConfig,
@@ -834,6 +1415,7 @@ struct PreparedStatement {
 struct Portal {
     sql: String,
     literals: Vec<String>,
+    result_formats: Vec<i16>,
     result: Option<Vec<QueryResult>>,
     cursor: usize,
     complete: bool,
@@ -1801,6 +2383,69 @@ where
                         continue;
                     }
                 };
+                match parse_copy_statement(&sql) {
+                    Ok(Some(copy_cmd)) => {
+                        match copy_cmd.direction {
+                            CopyDirection::ToStdout => {
+                                run_copy_to(
+                                    &mut stream,
+                                    &copy_cmd,
+                                    &sql,
+                                    &session,
+                                    config,
+                                    audit,
+                                    metrics,
+                                    &mut execute_sql,
+                                    txn_session_id,
+                                    service_class,
+                                    &cancel_token,
+                                    &qos_state,
+                                    &row_filters,
+                                    &mut txn_status,
+                                )?;
+                            }
+                            CopyDirection::FromStdin => {
+                                run_copy_from(
+                                    &mut stream,
+                                    &copy_cmd,
+                                    &sql,
+                                    &session,
+                                    config,
+                                    audit,
+                                    metrics,
+                                    &mut execute_sql,
+                                    txn_session_id,
+                                    service_class,
+                                    &cancel_token,
+                                    &qos_state,
+                                    &row_filters,
+                                    &mut txn_status,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        mark_copy_transaction_error(
+                            &mut execute_sql,
+                            txn_session_id,
+                            &mut txn_status,
+                            &row_filters,
+                            service_class,
+                        );
+                        send_copy_error_ready(
+                            &mut stream,
+                            audit,
+                            &session,
+                            &sql,
+                            "42601",
+                            &format!("COPY: {message}"),
+                            txn_status,
+                        )?;
+                        continue;
+                    }
+                }
                 let (exec_result, status) =
                     execute_sql(txn_session_id, &sql, &row_filters, service_class);
                 txn_status = status;
@@ -1927,7 +2572,7 @@ where
             b'B' => {
                 let mut cursor = MsgCursor::new(&payload);
                 let parsed =
-                    (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>), String> {
+                    (|| -> Result<(String, String, Vec<(i16, Option<Vec<u8>>)>, Vec<i16>), String> {
                         let portal_name = cursor.read_cstring()?;
                         let stmt_name = cursor.read_cstring()?;
                         let fmt_count = cursor.read_i16()?;
@@ -1969,19 +2614,23 @@ where
                         if res_fmt_count < 0 {
                             return Err("negative result format count".to_string());
                         }
+                        let mut result_formats = Vec::with_capacity(res_fmt_count as usize);
                         for _ in 0..res_fmt_count {
                             let fmt = cursor.read_i16()?;
-                            if fmt != 0 {
-                                return Err("only text result format is supported".to_string());
+                            if fmt != 0 && fmt != 1 {
+                                return Err(format!(
+                                    "unsupported result format code {fmt}; only text (0) and binary (1) are supported"
+                                ));
                             }
+                            result_formats.push(fmt);
                         }
                         if !cursor.is_finished() {
                             return Err("trailing bytes in Bind message".to_string());
                         }
-                        Ok((portal_name, stmt_name, raw))
+                        Ok((portal_name, stmt_name, raw, result_formats))
                     })();
                 match parsed {
-                    Ok((portal_name, stmt_name, raw_params)) => {
+                    Ok((portal_name, stmt_name, raw_params, result_formats)) => {
                         let Some(stmt) = prepared.get(&stmt_name) else {
                             send_error_response(
                                 &mut stream,
@@ -2031,6 +2680,7 @@ where
                             Portal {
                                 sql: stmt.sql.clone(),
                                 literals,
+                                result_formats,
                                 result: None,
                                 cursor: 0,
                                 complete: false,
@@ -2123,6 +2773,7 @@ where
                             in_extended_error = true;
                             continue;
                         };
+                        let portal_result_formats = portal.result_formats.clone();
                         if is_row_returning_sql(&portal.sql) {
                             match substitute_parameters(&portal.sql, &portal.literals) {
                                 Ok(sql) => {
@@ -2149,7 +2800,26 @@ where
                                             if let Some(QueryResult::Rows { columns, .. }) =
                                                 results.first()
                                             {
-                                                send_row_description(&mut stream, columns)?;
+                                                match resolve_result_formats(
+                                                    &portal_result_formats,
+                                                    columns.len(),
+                                                ) {
+                                                    Ok(formats) => {
+                                                        send_row_description_with_formats(
+                                                            &mut stream,
+                                                            columns,
+                                                            Some(&formats),
+                                                        )?
+                                                    }
+                                                    Err(message) => {
+                                                        send_error_response(
+                                                            &mut stream,
+                                                            "08P01",
+                                                            &message,
+                                                        )?;
+                                                        in_extended_error = true;
+                                                    }
+                                                }
                                             } else {
                                                 send_no_data(&mut stream)?;
                                             }
@@ -2342,8 +3012,10 @@ where
                             }
                         }
                         let results = portal.result.take().unwrap_or_default();
+                        let portal_result_formats = portal.result_formats.clone();
                         let mut suspended_remaining = Vec::new();
                         let mut suspended = false;
+                        let mut result_error = false;
                         for res in results {
                             match res {
                                 QueryResult::Rows {
@@ -2351,6 +3023,18 @@ where
                                     rows,
                                     plan,
                                 } => {
+                                    let formats = match resolve_result_formats(
+                                        &portal_result_formats,
+                                        columns.len(),
+                                    ) {
+                                        Ok(formats) => formats,
+                                        Err(message) => {
+                                            send_error_response(&mut stream, "08P01", &message)?;
+                                            in_extended_error = true;
+                                            result_error = true;
+                                            break;
+                                        }
+                                    };
                                     let start = portal.cursor.min(rows.len());
                                     let remaining = rows.len() - start;
                                     let take = if max_rows > 0 {
@@ -2358,10 +3042,29 @@ where
                                     } else {
                                         remaining
                                     };
+                                    let mut encoded_rows = Vec::with_capacity(take);
+                                    let mut encode_error = None;
                                     for row in &rows[start..start + take] {
-                                        let cells: Vec<Option<String>> =
-                                            row.iter().map(|v| v.format_pg_text()).collect();
-                                        send_data_row(&mut stream, &cells)?;
+                                        match encode_result_row(row, &columns, &formats) {
+                                            Ok(cells) => encoded_rows.push(cells),
+                                            Err(message) => {
+                                                encode_error = Some(message);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(message) = encode_error {
+                                        send_error_response(
+                                            &mut stream,
+                                            "0A000",
+                                            &format!("binary result encoding failed: {message}"),
+                                        )?;
+                                        in_extended_error = true;
+                                        result_error = true;
+                                        break;
+                                    }
+                                    for cells in encoded_rows {
+                                        send_data_row_bytes(&mut stream, &cells)?;
                                     }
                                     portal.cursor = start + take;
                                     if take < remaining {
@@ -2386,6 +3089,9 @@ where
                                     portal.complete = true;
                                 }
                             }
+                        }
+                        if result_error {
+                            continue;
                         }
                         if suspended {
                             portal.result = Some(suspended_remaining);
@@ -2456,12 +3162,34 @@ where
     loop_result
 }
 
-/// Decoded result of a simple query executed via `PgClient`.
+/// Decoded result of a query executed via `PgClient`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgQueryOutput {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub commands: Vec<String>,
+    pub error: Option<(String, String)>, // (sqlstate, message)
+    /// Format code declared for each result column (0 = text, 1 = binary).
+    pub column_formats: Vec<i16>,
+    /// Raw DataRow cells (text bytes for format 0, binary payload for format 1).
+    pub raw_rows: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+/// Result of `PgClient::copy_out`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgCopyOut {
+    pub format: u8,
+    pub column_formats: Vec<i16>,
+    pub data: Vec<u8>,
+    pub command: Option<String>,
+    pub error: Option<(String, String)>, // (sqlstate, message)
+}
+
+/// Result of `PgClient::copy_in`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgCopyIn {
+    pub rows: u64,
+    pub command: Option<String>,
     pub error: Option<(String, String)>, // (sqlstate, message)
 }
 
@@ -2787,32 +3515,7 @@ impl<S: Read + Write> PgClient<S> {
         payload.push(0);
         write_msg(&mut self.stream, b'Q', &payload)?;
         self.stream.flush()?;
-
-        let mut out = PgQueryOutput::default();
-        loop {
-            let mut hdr = [0u8; 5];
-            self.stream.read_exact(&mut hdr)?;
-            let tag = hdr[0];
-            let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
-            let mut body = vec![0u8; len - 4];
-            if !body.is_empty() {
-                self.stream.read_exact(&mut body)?;
-            }
-
-            match tag {
-                b'T' => out.columns = decode_row_description(&body)?,
-                b'D' => out.rows.push(decode_data_row(&body)?),
-                b'C' => {
-                    let s = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
-                        .to_string();
-                    out.commands.push(s);
-                }
-                b'E' => out.error = Some(decode_error_response(&body)),
-                b'Z' => break,
-                _ => {}
-            }
-        }
-        Ok(out)
+        self.read_query_output()
     }
 
     /// Executes a parameterized statement through the extended query protocol
@@ -2822,7 +3525,17 @@ impl<S: Read + Write> PgClient<S> {
         sql: &str,
         params: &[Option<&str>],
     ) -> io::Result<PgQueryOutput> {
-        // Parse (unnamed statement, no explicit OIDs)
+        self.query_extended_formats(sql, params, &[])
+    }
+
+    /// Executes a parameterized extended-protocol statement with explicit result format
+    /// codes (0 = text, 1 = binary; empty = all text, one value = all columns, or one per column).
+    pub fn query_extended_formats(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+        result_formats: &[i16],
+    ) -> io::Result<PgQueryOutput> {
         let mut parse_body = Vec::new();
         parse_body.push(0);
         parse_body.extend_from_slice(sql.as_bytes());
@@ -2830,11 +3543,10 @@ impl<S: Read + Write> PgClient<S> {
         parse_body.extend_from_slice(&0i16.to_be_bytes());
         write_msg(&mut self.stream, b'P', &parse_body)?;
 
-        // Bind (unnamed portal/statement, text format params)
         let mut bind_body = Vec::new();
         bind_body.push(0); // portal
         bind_body.push(0); // statement
-        bind_body.extend_from_slice(&0i16.to_be_bytes()); // no explicit formats (all text)
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // no explicit parameter formats
         bind_body.extend_from_slice(&(params.len() as i16).to_be_bytes());
         for param in params {
             match param {
@@ -2846,43 +3558,140 @@ impl<S: Read + Write> PgClient<S> {
                 }
             }
         }
-        bind_body.extend_from_slice(&0i16.to_be_bytes()); // result formats default text
+        bind_body.extend_from_slice(&(result_formats.len() as i16).to_be_bytes());
+        for format in result_formats {
+            bind_body.extend_from_slice(&format.to_be_bytes());
+        }
         write_msg(&mut self.stream, b'B', &bind_body)?;
 
-        // Describe portal
         write_msg(&mut self.stream, b'D', &[b'P', 0])?;
-        // Execute with unlimited rows
         let mut exec_body = Vec::new();
         exec_body.push(0);
         exec_body.extend_from_slice(&0i32.to_be_bytes());
         write_msg(&mut self.stream, b'E', &exec_body)?;
-        // Sync
         write_msg(&mut self.stream, b'S', &[])?;
         self.stream.flush()?;
+        self.read_query_output()
+    }
 
+    fn read_query_output(&mut self) -> io::Result<PgQueryOutput> {
         let mut out = PgQueryOutput::default();
+        let mut current_oids: Vec<i32> = Vec::new();
+        let mut current_formats: Vec<i16> = Vec::new();
         loop {
-            let mut hdr = [0u8; 5];
-            self.stream.read_exact(&mut hdr)?;
-            let tag = hdr[0];
-            let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap());
-            if len < 4 {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "invalid backend message",
-                ));
-            }
-            let mut body = vec![0u8; (len - 4) as usize];
-            if !body.is_empty() {
-                self.stream.read_exact(&mut body)?;
-            }
+            let (tag, body) = read_backend_message(&mut self.stream)?;
             match tag {
-                b'T' => out.columns = decode_row_description(&body)?,
-                b'D' => out.rows.push(decode_data_row(&body)?),
+                b'T' => {
+                    let info = decode_row_description_info(&body)?;
+                    out.columns = info.names;
+                    out.column_formats = info.formats.clone();
+                    current_oids = info.oids;
+                    current_formats = info.formats;
+                }
+                b'D' => {
+                    let (decoded, raw) =
+                        decode_data_row_with_formats(&body, &current_formats, &current_oids)?;
+                    out.rows.push(decoded);
+                    out.raw_rows.push(raw);
+                }
                 b'C' => {
                     let text = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
                         .to_string();
                     out.commands.push(text);
+                }
+                b'E' => out.error = Some(decode_error_response(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `COPY ... TO STDOUT` and returns the concatenated CopyData payload plus framing info.
+    pub fn copy_out(&mut self, sql: &str) -> io::Result<PgCopyOut> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        write_msg(&mut self.stream, b'Q', &payload)?;
+        self.stream.flush()?;
+        let mut out = PgCopyOut::default();
+        loop {
+            let (tag, body) = read_backend_message(&mut self.stream)?;
+            match tag {
+                b'H' => {
+                    if body.len() < 3 {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "truncated CopyOutResponse",
+                        ));
+                    }
+                    out.format = body[0];
+                    let count = i16::from_be_bytes(body[1..3].try_into().unwrap());
+                    if count < 0 || body.len() != 3 + count as usize * 2 {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "invalid CopyOutResponse column formats",
+                        ));
+                    }
+                    out.column_formats = (0..count as usize)
+                        .map(|idx| {
+                            i16::from_be_bytes(
+                                body[3 + idx * 2..5 + idx * 2].try_into().unwrap(),
+                            )
+                        })
+                        .collect();
+                }
+                b'd' => out.data.extend_from_slice(&body),
+                b'c' => {}
+                b'C' => {
+                    out.command = Some(
+                        String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                            .to_string(),
+                    );
+                }
+                b'E' => out.error = Some(decode_error_response(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `COPY ... FROM STDIN`, streaming `data` as CopyData and finishing with CopyDone.
+    pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> io::Result<PgCopyIn> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        write_msg(&mut self.stream, b'Q', &payload)?;
+        self.stream.flush()?;
+        let mut out = PgCopyIn::default();
+        loop {
+            let (tag, body) = read_backend_message(&mut self.stream)?;
+            match tag {
+                b'G' => break,
+                b'C' => {
+                    let text = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                        .to_string();
+                    out.command = Some(text);
+                }
+                b'E' => out.error = Some(decode_error_response(&body)),
+                b'Z' => return Ok(out),
+                _ => {}
+            }
+        }
+        for chunk in data.chunks(64 * 1024) {
+            write_msg(&mut self.stream, b'd', chunk)?;
+        }
+        write_msg(&mut self.stream, b'c', &[])?;
+        self.stream.flush()?;
+        loop {
+            let (tag, body) = read_backend_message(&mut self.stream)?;
+            match tag {
+                b'C' => {
+                    let text = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                        .to_string();
+                    if let Some(count) = text.strip_prefix("COPY ") {
+                        out.rows = count.trim().parse().unwrap_or(0);
+                    }
+                    out.command = Some(text);
                 }
                 b'E' => out.error = Some(decode_error_response(&body)),
                 b'Z' => break,
@@ -2898,39 +3707,220 @@ impl<S: Read + Write> PgClient<S> {
     }
 }
 
-fn decode_row_description(body: &[u8]) -> io::Result<Vec<String>> {
-    let count = i16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+fn read_backend_message<R: Read>(stream: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr)?;
+    let tag = hdr[0];
+    let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap());
+    if len < 4 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid backend message",
+        ));
+    }
+    let mut body = vec![0u8; (len - 4) as usize];
+    if !body.is_empty() {
+        stream.read_exact(&mut body)?;
+    }
+    Ok((tag, body))
+}
+
+struct RowDescriptionInfo {
+    names: Vec<String>,
+    oids: Vec<i32>,
+    formats: Vec<i16>,
+}
+
+fn decode_row_description_info(body: &[u8]) -> io::Result<RowDescriptionInfo> {
+    if body.len() < 2 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "bad RowDescription",
+        ));
+    }
+    let count = i16::from_be_bytes(body[0..2].try_into().unwrap());
+    if count < 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "negative RowDescription column count",
+        ));
+    }
+    let count = count as usize;
     let mut pos = 2usize;
-    let mut cols = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count);
+    let mut oids = Vec::with_capacity(count);
+    let mut formats = Vec::with_capacity(count);
     for _ in 0..count {
         let nul = body[pos..]
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "bad RowDescription"))?;
         let name = String::from_utf8_lossy(&body[pos..pos + nul]).to_string();
-        pos += nul + 1 + 18; // skip fixed 18-byte column metadata
-        cols.push(name);
+        pos += nul + 1;
+        if pos + 18 > body.len() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "bad RowDescription"));
+        }
+        let oid = i32::from_be_bytes(body[pos + 6..pos + 10].try_into().unwrap());
+        let format = i16::from_be_bytes(body[pos + 16..pos + 18].try_into().unwrap());
+        pos += 18;
+        names.push(name);
+        oids.push(oid);
+        formats.push(format);
     }
-    Ok(cols)
+    Ok(RowDescriptionInfo {
+        names,
+        oids,
+        formats,
+    })
 }
 
-fn decode_data_row(body: &[u8]) -> io::Result<Vec<Option<String>>> {
-    let count = i16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+fn decode_data_row_raw(body: &[u8]) -> io::Result<Vec<Option<Vec<u8>>>> {
+    if body.len() < 2 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "bad DataRow"));
+    }
+    let count = i16::from_be_bytes(body[0..2].try_into().unwrap());
+    if count < 0 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "bad DataRow"));
+    }
     let mut pos = 2usize;
-    let mut row = Vec::with_capacity(count);
+    let mut row = Vec::with_capacity(count as usize);
     for _ in 0..count {
+        if pos + 4 > body.len() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "bad DataRow"));
+        }
         let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
         pos += 4;
         if len < 0 {
             row.push(None);
         } else {
-            let l = len as usize;
-            let text = String::from_utf8_lossy(&body[pos..pos + l]).to_string();
-            pos += l;
-            row.push(Some(text));
+            let len = len as usize;
+            if pos + len > body.len() {
+                return Err(io::Error::new(ErrorKind::InvalidData, "bad DataRow"));
+            }
+            row.push(Some(body[pos..pos + len].to_vec()));
+            pos += len;
         }
     }
     Ok(row)
+}
+
+fn binary_cell_to_text(oid: i32, bytes: &[u8]) -> io::Result<String> {
+    const PG_EPOCH_DAYS: i32 = 10_957;
+    const PG_EPOCH_MICROS: i64 = 10_957 * 86_400_000_000;
+    let bad = |what: &str| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid binary {what} value for OID {oid}"),
+        )
+    };
+    match oid {
+        16 => {
+            if bytes.len() != 1 {
+                return Err(bad("bool"));
+            }
+            Ok(if bytes[0] != 0 { "t" } else { "f" }.to_string())
+        }
+        20 => {
+            if bytes.len() != 8 {
+                return Err(bad("int8"));
+            }
+            Ok(i64::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        21 => {
+            if bytes.len() != 2 {
+                return Err(bad("int2"));
+            }
+            Ok(i16::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        23 => {
+            if bytes.len() != 4 {
+                return Err(bad("int4"));
+            }
+            Ok(i32::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        26 => {
+            if bytes.len() != 4 {
+                return Err(bad("oid"));
+            }
+            Ok(u32::from_be_bytes(bytes.try_into().unwrap()).to_string())
+        }
+        700 => {
+            if bytes.len() != 4 {
+                return Err(bad("float4"));
+            }
+            let value = f32::from_be_bytes(bytes.try_into().unwrap());
+            Ok(if value == 0.0 { 0.0 } else { value }.to_string())
+        }
+        701 => {
+            if bytes.len() != 8 {
+                return Err(bad("float8"));
+            }
+            let value = f64::from_be_bytes(bytes.try_into().unwrap());
+            Ok(if value == 0.0 { 0.0 } else { value }.to_string())
+        }
+        17 => {
+            let mut text = String::with_capacity(2 + bytes.len() * 2);
+            text.push_str("\\x");
+            for byte in bytes {
+                text.push_str(&format!("{byte:02x}"));
+            }
+            Ok(text)
+        }
+        19 | 25 | 1043 => Ok(String::from_utf8_lossy(bytes).to_string()),
+        1082 => {
+            if bytes.len() != 4 {
+                return Err(bad("date"));
+            }
+            let days = i32::from_be_bytes(bytes.try_into().unwrap())
+                .checked_add(PG_EPOCH_DAYS)
+                .ok_or_else(|| bad("date"))?;
+            Ok(format_date(days))
+        }
+        1114 => {
+            if bytes.len() != 8 {
+                return Err(bad("timestamp"));
+            }
+            let micros = i64::from_be_bytes(bytes.try_into().unwrap())
+                .checked_add(PG_EPOCH_MICROS)
+                .ok_or_else(|| bad("timestamp"))?;
+            Ok(format_timestamp(micros))
+        }
+        other => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unsupported binary result OID {other}"),
+        )),
+    }
+}
+
+fn decode_data_row_with_formats(
+    body: &[u8],
+    formats: &[i16],
+    oids: &[i32],
+) -> io::Result<(Vec<Option<String>>, Vec<Option<Vec<u8>>>)> {
+    let raw = decode_data_row_raw(body)?;
+    let mut decoded = Vec::with_capacity(raw.len());
+    for (idx, cell) in raw.iter().enumerate() {
+        match cell {
+            None => decoded.push(None),
+            Some(bytes) => {
+                let format = formats.get(idx).copied().unwrap_or(0);
+                match format {
+                    0 => decoded.push(Some(String::from_utf8_lossy(bytes).to_string())),
+                    1 => {
+                        let oid = oids.get(idx).copied().unwrap_or(0);
+                        decoded.push(Some(binary_cell_to_text(oid, bytes)?));
+                    }
+                    other => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!("unsupported result format code {other}"),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    Ok((decoded, raw))
 }
 
 fn decode_error_response(body: &[u8]) -> (String, String) {
