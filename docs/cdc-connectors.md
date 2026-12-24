@@ -3,19 +3,24 @@
 `axion-cdc-connectors` is a blocking edge crate over `axion-schema`'s CDC log,
 `ChangeSink` trait, and `TableEngine::deliver_changes`. It uses only workspace-vetted
 security dependencies (`rustls`, `rustls-pemfile`, `ring`, `base64`, `subtle`) for
-TLS/SCRAM/MD5/SASL client auth, with no async runtime or kernel changes. It provides:
+TLS/SCRAM/MD5/SASL client auth plus `flate2` (`rust_backend`/miniz_oxide) and `snap`
+for Kafka gzip/snappy record-batch compression, with no async runtime or kernel changes.
+It provides:
 
 - External-source ingestion into AxionDB tables:
   - tailed NDJSON/JSONL files with persisted byte-offset resume tokens,
   - HTTP cursor polling (a practical pull-based webhook/polling source),
   - PostgreSQL logical replication (`pgoutput`) subset over TCP/TLS,
   - Kafka wire-protocol consumer subset over TCP/TLS with SASL PLAIN/SCRAM-SHA-256,
+    gzip/snappy record-batch decompression, and an optional consumer group
+    (`JoinGroup`/`SyncGroup`/`Heartbeat`/`OffsetFetch`/`OffsetCommit`/`LeaveGroup`),
 - Deterministic event mapping to table upserts/deletes with schema/table and
   column mapping, record-id dedupe, and persisted checkpoints,
 - Durable sinks:
   - rotating JSONL file sink with persisted segment state,
   - HTTP webhook sink over `std::net::TcpStream` with deterministic retries,
-  - Kafka wire-protocol producer/sink over `std::net::TcpStream`,
+  - Kafka wire-protocol producer/sink over `std::net::TcpStream` with optional
+    none/gzip/snappy compression and an idempotent/transactional produce subset,
   - `SinkDispatcher` wrapping the existing `ChangeSink`/`deliver_changes`
     pipeline with persisted cursors and at-least-once delivery.
 
@@ -236,45 +241,94 @@ big-endian length frames) and minimal versions:
 - Metadata v0 (key 3)
 - ListOffsets v0 (key 2)
 - Produce v3 (key 0) with v2 RecordBatch encoding (magic 2, CRC32C Castagnoli,
-  zigzag varints/varlongs, headers), optional producer id/epoch/base sequence
-- Fetch v4 (key 1) decoding one or more v2 record batches
+  zigzag varints/varlongs, headers), optional transactional id, producer
+  id/epoch/base sequence, and record-batch compression (none=0, gzip=1,
+  snappy=2; snappy is xerial-framed on encode and accepts xerial or raw on
+  decode; lz4/zstd/unknown codecs are rejected explicitly)
+- Fetch v4 (key 1) decoding one or more compressed or uncompressed v2 record
+  batches; batch CRC32C is verified over the wire bytes before decompression
+  (gzip's own CRC is verified by the gzip decoder), and decompressed bytes are
+  bounded by `max_decompressed_bytes`
 - SaslHandshake v1 (key 17) and SaslAuthenticate v0 (key 36) for `PLAIN` and
   `SCRAM-SHA-256`
+- Consumer group v0/v1/v2 subset: FindCoordinator v0 (10), JoinGroup v0 (11),
+  Heartbeat v0 (12), LeaveGroup v0 (13), SyncGroup v0 (14), OffsetCommit v2 (8),
+  OffsetFetch v1 (9) with v0 ConsumerProtocol subscription/assignment metadata
+- Transaction v0 subset: InitProducerId (22), AddPartitionsToTxn (24),
+  AddOffsetsToTxn (25), EndTxn (26)
 
 `KafkaClientConfig` supports `with_tls(TlsClientConfig)` (CA PEM/system roots,
 SNI/server-name override, optional mTLS client cert/key, explicit
 `insecure_skip_verify` test hook), `with_sasl_plain(user, password)` /
 `with_sasl_scram_sha_256(user, password)` (or `with_sasl(KafkaSaslConfig)`),
-and `with_max_frame_bytes` / `with_max_record_bytes` (defaults 64 MiB frame and
-1 MiB record). TLS and SASL handshakes run on every short-lived connection
-before the actual request; SCRAM client verifies the server-final signature and
-plain SASL uses the `\0user\0password` payload. SASL failures surface as
-`ConnectorError::Broker`/`Protocol` and are not retried as success.
+`with_compression(KafkaCompression)` / `with_compression_name("none"|"gzip"|"snappy")`
+for producer batches, `with_max_frame_bytes` / `with_max_record_bytes` (defaults
+64 MiB frame and 1 MiB record), `with_max_decompressed_bytes` (default 64 MiB
+fetch decompression cap), and `with_transactional_id(id)` /
+`with_transaction_timeout_ms(ms)`.
 
-`KafkaClient` sends one request per short-lived TCP/TLS connection, verifies the
-correlation id, retries transport errors and retriable broker error codes
-(3, 5, 6, 7, 13, 19, 20) per `RetryPolicy` with deterministic delays exposed in
-`last_trace()`, and returns non-retriable broker codes as
-`ConnectorError::Broker`. It exposes `api_versions`, `metadata`, `list_offset`,
-`produce_batch`, and `fetch`. Frame lengths are validated against the configured
-limit before allocation, zero/negative lengths are rejected, record batches are
-bounds-checked, CRC32C-verified, and rejected when compressed or over the record
-limit. `KafkaProducer::with_producer_id(id, epoch)` enables idempotent batch
-hooks: producer id/epoch and a per-topic-partition monotonic base sequence are
-encoded in every batch, reused across retries, and advanced only after a
-successful produce. Produce rejects keys/values/headers/total records over
-`max_record_bytes` and batches over `max_frame_bytes` before sending.
+`KafkaClient` reuses one TCP/TLS connection per broker address (and its TLS/SASL
+session) across requests until a transport/protocol error drops it, so metadata
++ produce/fetch/group calls perform a single handshake rather than
+re-authenticating per request. It verifies the correlation id, retries transport
+errors and retriable broker error codes (3, 5, 6, 7, 13, 14, 15, 19, 20, 51) per
+`RetryPolicy` with deterministic delays exposed in `last_trace()`, and returns
+non-retriable broker codes as `ConnectorError::Broker`. It exposes
+`api_versions`, `metadata`, `list_offset`, `produce_batch`, `fetch`, group
+coordinator methods, and transaction methods. Frame lengths are validated against
+the configured limit before allocation, zero/negative lengths are rejected,
+record batches are bounds-checked, CRC32C-verified, and rejected when a record
+or decompressed payload exceeds its limit. Gzip decompression is capped by
+reading at most `max_decompressed_bytes + 1`; snappy validates the declared
+decompressed length before allocating.
+
+`KafkaProducer::with_producer_id(id, epoch)` enables idempotent batch hooks:
+producer id/epoch and a per-topic-partition monotonic base sequence are encoded
+in every batch, reused across retries, and advanced only after a successful
+produce. Produce rejects keys/values/headers/total records over
+`max_record_bytes` and batches over `max_frame_bytes` before sending. With
+`transactional_id` configured, `init_transactions()` calls InitProducerId and
+resets sequences for the returned epoch; `begin_transaction()` activates a
+transaction (initializing first if needed); `produce_records()` registers each
+new partition with AddPartitionsToTxn and includes the transactional id in
+Produce v3; `add_offsets_to_transaction(group_id)` calls AddOffsetsToTxn;
+`commit_transaction()` sends EndTxn(committed=true) and falls back to an abort
+EndTxn on failure; `abort_transaction()` sends EndTxn(committed=false). A
+Produce or AddPartitionsToTxn failure while a transaction is active triggers a
+best-effort abort and returns the original error.
 
 `KafkaSourceConfig::new(broker, topic, partition)` plus `KafkaStartOffset`
 (`Earliest`, `Latest`, `Offset(n)`) feeds JSON source records (one JSON record
 per Kafka value, same schema as NDJSON sources) through the shared
-`SourceMapping`/`apply_record`/`SourceCheckpoint` pipeline. Checkpoint token is
+`SourceMapping`/`apply_record`/`SourceCheckpoint` pipeline. In the default
+single-partition mode the checkpoint token is
 `kafka:<topic>:<partition>:<next_offset>` and dedupe falls back to
 `kafka:<topic>:<partition>:<offset>` when the JSON record has no `id`. Tombstone
 records are skipped, malformed JSON is skipped/reported in non-strict mode and
 left unconsumed in strict mode, and a checkpoint for another topic/partition is
-rejected. Fetch responses enforce `max_frame_bytes` and `max_record_bytes` and
-checkpoint offsets advance only after successful application.
+rejected.
+
+`KafkaSourceConfig::with_group_id(group_id)` (plus optional
+`with_session_timeout_ms(ms)`, default 10s) enables consumer-group mode for a
+single topic. The source resolves the group coordinator, joins (sending a
+stable broker-issued member id on rejoin, clearing it and retrying on
+`UNKNOWN_MEMBER_ID`, and refreshing the coordinator on
+`NOT_COORDINATOR`/`COORDINATOR_NOT_AVAILABLE`/`COORDINATOR_LOAD_IN_PROGRESS`),
+and the leader deterministically assigns all topic partitions across sorted
+subscriber member ids in sorted partition order (round-robin over members
+subscribed to the topic). The source heartbeats each poll, rejoins on
+`REBALANCE_IN_PROGRESS`/`ILLEGAL_GENERATION`/`UNKNOWN_MEMBER_ID`, fetches
+committed offsets with OffsetFetch and resumes each assigned partition from its
+broker-committed offset (falling back to the local token, then `start_offset`,
+when uncommitted), fetches/ingests every assigned partition, saves the local
+checkpoint token `kafka-group:<topic>:<p>=<offset>:...` (legacy single-partition
+tokens are accepted), and commits offsets with OffsetCommit using the current
+generation/member id. Rebalance revocation drops revoked partitions from the
+current assignment without fetching/committing their new records; their last
+committed offsets remain in the broker. `leave_group()` sends LeaveGroup. If
+OffsetCommit reports a rebalance/generation error, the source marks membership
+for rejoin on the next poll and returns success for already-applied records
+(local dedupe state prevents double-apply on replay).
 
 `KafkaSink` implements `ChangeSink`: each `ChangeEvent` becomes a Kafka record
 (key = `row_key`, value = `ChangeEvent::to_json()`), and `SinkDispatcher`
@@ -282,28 +336,41 @@ provides at-least-once delivery with persisted cursors. `KafkaProducer` exposes
 `produce_records` for direct use, and `KafkaSink` exposes its producer and
 `last_trace()`.
 
-Limitations: no flexible/tagged protocol versions, no consumer-group
-JoinGroup/SyncGroup/Heartbeat/OffsetCommit/OffsetFetch coordination (partition
-assignment/offset checkpoints remain caller/source-file managed), no
-incremental fetch session, no multi-topic/partition watch in one source
-instance, no transaction/InitProducerId protocol (idempotence fields are
-caller-supplied hooks), and no record-batch compression: gzip/snappy/lz4/zstd
-attributes are explicitly rejected with `ConnectorError::Protocol` instead of
-being misdecoded.
+Delivery guarantees and limitations: the source/sink dispatcher remains
+at-least-once (broker offset commit plus local dedupe state; a crash between
+apply and commit replays records, and local dedupe ids are persisted in full).
+Transactional producer hooks provide Kafka broker-side transaction boundaries
+for transactional-id producers with idempotent epochs/sequences, but this client
+does not implement TxnOffsetCommit, KIP-890 epoch bump/fencing recovery, or the
+consumer `read_committed` aborted-transaction offset filtering (Fetch uses
+isolation level 0), so transactions are not end-to-end exactly-once with this
+source. Transaction APIs are sent to the configured bootstrap broker and rely on
+single-broker or broker-side forwarding; multi-broker transaction-coordinator
+lookup (FindCoordinator key_type=transaction) is not implemented. Consumer-group
+mode sends heartbeats only during `poll` (no background heartbeat thread), so
+poll intervals longer than the session timeout cause broker-side expiry and a
+rejoin via `UNKNOWN_MEMBER_ID`; multi-topic subscriptions and cooperative
+sticky assignment are not implemented. No flexible/tagged protocol versions, no
+incremental fetch sessions, no fenced-instance/static membership, no lz4/zstd
+compression, and no SASLprep/NFC normalization of SCRAM credentials (username
+and password are used as raw UTF-8 bytes, so non-ASCII credentials requiring
+RFC 4013 SASLprep may fail against brokers). TLS/SCRAM-SHA-256 and plain SASL
+remain the supported SASL mechanisms.
 
 ## Errors and limitations
 
 - PostgreSQL and Kafka connectors cover only the documented protocol subsets
   above (PostgreSQL TLS/cleartext/MD5/SCRAM-SHA-256; Kafka TLS/SASL PLAIN and
-  SCRAM-SHA-256, no consumer groups or compression); no cloud queue source. The
-  HTTP client subset supports `Content-Length` or connection-close bodies (no
-  chunked transfer encoding, gzip, redirects, or TLS).
+  SCRAM-SHA-256, gzip/snappy batch compression, single-topic consumer-group
+  mode, and transaction v0 producer hooks); no cloud queue source. The HTTP
+  client subset supports `Content-Length` or connection-close bodies (no chunked
+  transfer encoding, gzip, redirects, or TLS).
 - HTTP authentication is limited to caller-supplied static headers (e.g.
   bearer token); no built-in TLS.
 - Dedupe id sets are persisted in full and are not pruned automatically; size
   limits are left to the operator.
 - Single-writer assumption per checkpoint/sink directory; concurrent
   dispatchers/sources sharing a checkpoint are not coordinated.
-- Delivery is at-least-once, not exactly-once.
+- Delivery is at-least-once, not exactly-once (including with the Kafka transactional producer hooks; see the Kafka guarantees/limitations above).
 - Malformed-line skip targets JSON/record/mapping/schema constraint errors;
   storage I/O errors remain fatal.

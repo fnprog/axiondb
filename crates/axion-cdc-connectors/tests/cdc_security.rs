@@ -1008,10 +1008,26 @@ fn kafka_tls_sasl_plain_produce_and_scram_fetch() {
         )
         .unwrap();
     assert_eq!(result.base_offset, 0);
+    let meta = producer
+        .client_mut()
+        .metadata(Some(&["items".to_string()]))
+        .unwrap();
+    assert_eq!(meta.brokers.len(), 1);
     let log = tls_mock.log();
     assert!(log.iter().any(|l| l == "sasl_handshake PLAIN"), "{log:?}");
     assert!(log.iter().any(|l| l == "sasl_plain_ok"), "{log:?}");
     assert!(log.iter().any(|l| l == "produce items[0] n=1"), "{log:?}");
+    // Metadata and Produce reused one authenticated connection/session.
+    assert_eq!(
+        log.iter().filter(|l| l.as_str() == "sasl_handshake PLAIN").count(),
+        1,
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|l| l.as_str() == "sasl_plain_ok").count(),
+        1,
+        "{log:?}"
+    );
 
     // SCRAM-SHA-256 over plain TCP, including a fetch through KafkaSource.
     let scram_mock = KafkaSecMock::start(
@@ -1173,7 +1189,7 @@ fn kafka_size_limits_malformed_frames_and_compression_rejection() {
         Err(ConnectorError::Protocol(_))
     ));
 
-    // Set compression codec bits (gzip=1) with a valid CRC32C -> explicit unsupported error.
+    // Set compression codec bits (lz4=3) with a valid CRC32C -> explicit unsupported error.
     let mut compressed = encode_record_batch(
         &[KafkaRecord {
             offset: 0,
@@ -1189,7 +1205,7 @@ fn kafka_size_limits_malformed_frames_and_compression_rejection() {
         10,
         10,
     );
-    compressed[22] |= 1;
+    compressed[22] = (compressed[22] & !0x07) | 3;
     let crc = crc32c(&compressed[21..]);
     compressed[17..21].copy_from_slice(&crc.to_be_bytes());
     let err = decode_record_batches(&compressed).unwrap_err();
