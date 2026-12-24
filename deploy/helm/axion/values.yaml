@@ -60,6 +60,41 @@ auth:
     oidcBackgroundRefreshSecs: null
     issuer: ""
     audience: ""
+  ldap:
+    enabled: false
+    # ldap:// or ldaps:// URL (default ports 389/636; no path/query/credentials).
+    url: ""
+    baseDn: ""
+    # plain | start_tls | ldaps (empty defaults from URL scheme).
+    tlsMode: ""
+    # Optional Secret keys in existingSecret. File paths are rendered into
+    # ldap_tls_ca_file / ldap_tls_client_cert / ldap_tls_client_key so values
+    # stay out of the ConfigMap.
+    tlsCaSecretKey: ""
+    tlsSystemRoots: false
+    tlsClientCertSecretKey: ""
+    tlsClientKeySecretKey: ""
+    tlsServerName: ""
+    connectTimeoutSecs: null
+    ioTimeoutSecs: null
+    bindDnTemplate: ""
+    # Service-account search bind DN plus Secret key holding its password
+    # (substituted at pod start; never stored in the ConfigMap).
+    searchBindDn: ""
+    searchBindPasswordSecretKey: ""
+    userSearchBase: ""
+    userSearchFilter: ""
+    userGroupsAttribute: ""
+    groupSearchBase: ""
+    groupSearchFilter: ""
+    groupAttribute: ""
+    groupRoles: {}
+    groupTenants: {}
+    tenantAttribute: ""
+    pageSize: null
+    maxSearchEntries: null
+    maxSearchPages: null
+    followReferrals: false
 
 adminTls:
   # Optional HTTPS on the loopback admin listener. Reuses tls.existingSecret's

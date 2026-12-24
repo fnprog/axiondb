@@ -319,10 +319,10 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     }
 
     /// Atomically swaps reloadable settings for new connections.
-    /// Reloadable fields: `auth`, `tls`, `require_tls`, `admin_tls`, `admin_token`, `jwt`.
-    /// All other fields keep their startup values; changes to comparable immutable fields
-    /// (state file paths, timeouts, connection cap, online backup) are rejected with
-    /// `InvalidInput`. Existing connections keep their old snapshot.
+    /// Reloadable fields: `auth`, `authenticator`, `tls`, `require_tls`, `admin_tls`,
+    /// `admin_token`, `jwt`. All other fields keep their startup values; changes to
+    /// comparable immutable fields (state file paths, timeouts, connection cap, online
+    /// backup) are rejected with `InvalidInput`. Existing connections keep their old snapshot.
     pub fn reload_config(&self, new_config: PgServerConfig) -> io::Result<()> {
         let mut guard = self.config.write().map_err(|_| {
             io::Error::new(io::ErrorKind::Other, "PgServer config lock poisoned")
@@ -330,6 +330,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         validate_reload_config(&guard, &new_config)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
         guard.auth = new_config.auth;
+        guard.authenticator = new_config.authenticator;
         guard.tls = new_config.tls;
         guard.require_tls = new_config.require_tls;
         guard.admin_tls = new_config.admin_tls;

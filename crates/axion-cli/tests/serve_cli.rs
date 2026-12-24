@@ -3,6 +3,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use axion_hal::OsEnv;
@@ -70,6 +72,32 @@ fn help_documents_serve_flags_and_config_schema() {
         "--oidc-http-proxy",
         "--oidc-https-proxy",
         "--oidc-background-refresh-secs",
+        "--ldap-url",
+        "--ldap-base-dn",
+        "--ldap-tls-mode",
+        "--ldap-tls-ca-file",
+        "--ldap-tls-system-roots",
+        "--ldap-tls-client-cert",
+        "--ldap-tls-client-key",
+        "--ldap-tls-server-name",
+        "--ldap-connect-timeout-secs",
+        "--ldap-io-timeout-secs",
+        "--ldap-bind-dn-template",
+        "--ldap-search-bind-dn",
+        "--ldap-search-bind-password",
+        "--ldap-user-search-base",
+        "--ldap-user-search-filter",
+        "--ldap-user-groups-attribute",
+        "--ldap-group-search-base",
+        "--ldap-group-search-filter",
+        "--ldap-group-attribute",
+        "--ldap-group-role",
+        "--ldap-group-tenant",
+        "--ldap-tenant-attribute",
+        "--ldap-page-size",
+        "--ldap-max-search-entries",
+        "--ldap-max-search-pages",
+        "--ldap-follow-referrals",
         "--data-key-file",
         "--data-key-env",
         "--require-auth",
@@ -680,6 +708,306 @@ fn online_backup_endpoint_works_while_serve_holds_data_lock() {
         }
         _ => panic!("expected rows"),
     }
+}
+
+fn ber_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if content.len() < 0x80 {
+        out.push(content.len() as u8);
+    } else if content.len() <= 0xFF {
+        out.push(0x81);
+        out.push(content.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((content.len() >> 8) as u8);
+        out.push((content.len() & 0xFF) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn ldap_parse_tlv<'a>(bytes: &'a [u8], pos: &mut usize) -> (u8, &'a [u8]) {
+    let tag = bytes[*pos];
+    *pos += 1;
+    let first = bytes[*pos];
+    *pos += 1;
+    let len = if first & 0x80 == 0 {
+        first as usize
+    } else {
+        let count = (first & 0x7F) as usize;
+        let mut len = 0usize;
+        for _ in 0..count {
+            len = (len << 8) | bytes[*pos] as usize;
+            *pos += 1;
+        }
+        len
+    };
+    let content = &bytes[*pos..*pos + len];
+    *pos += len;
+    (tag, content)
+}
+
+fn read_ldap(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut tag = [0u8; 1];
+    stream.read_exact(&mut tag)?;
+    if tag[0] != 0x30 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a SEQUENCE",
+        ));
+    }
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first)?;
+    let len = if first[0] & 0x80 == 0 {
+        first[0] as usize
+    } else {
+        let count = (first[0] & 0x7F) as usize;
+        let mut len_bytes = vec![0u8; count];
+        stream.read_exact(&mut len_bytes)?;
+        len_bytes
+            .iter()
+            .fold(0usize, |acc, byte| (acc << 8) | *byte as usize)
+    };
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok(body)
+}
+
+fn ldap_split_message(body: &[u8]) -> (Vec<u8>, u8, Vec<u8>) {
+    let mut pos = 0usize;
+    let (tag, id) = ldap_parse_tlv(body, &mut pos);
+    assert_eq!(tag, 0x02);
+    let (op_tag, op) = ldap_parse_tlv(body, &mut pos);
+    (id.to_vec(), op_tag, op.to_vec())
+}
+
+fn ldap_result(message_id: &[u8], op_tag: u8, code: u8) -> Vec<u8> {
+    let mut op = Vec::new();
+    op.extend_from_slice(&ber_tlv(0x0A, &[code]));
+    op.extend_from_slice(&ber_tlv(0x04, b""));
+    op.extend_from_slice(&ber_tlv(0x04, b""));
+    let mut message = ber_tlv(0x02, message_id);
+    message.extend_from_slice(&ber_tlv(op_tag, &op));
+    ber_tlv(0x30, &message)
+}
+
+fn ldap_search_entry(message_id: &[u8], dn: &str, attrs: &[(&str, &str)]) -> Vec<u8> {
+    let mut content = ber_tlv(0x04, dn.as_bytes());
+    let mut attrs_body = Vec::new();
+    for (name, value) in attrs {
+        let mut partial = ber_tlv(0x04, name.as_bytes());
+        let values = ber_tlv(0x31, &ber_tlv(0x04, value.as_bytes()));
+        partial.extend_from_slice(&values);
+        attrs_body.extend_from_slice(&ber_tlv(0x30, &partial));
+    }
+    content.extend_from_slice(&ber_tlv(0x30, &attrs_body));
+    let mut message = ber_tlv(0x02, message_id);
+    message.extend_from_slice(&ber_tlv(0x64, &content));
+    ber_tlv(0x30, &message)
+}
+
+fn ldap_bind_request(content: &[u8]) -> (String, String) {
+    let mut pos = 0usize;
+    let (tag, _) = ldap_parse_tlv(content, &mut pos);
+    assert_eq!(tag, 0x02);
+    let (tag, dn) = ldap_parse_tlv(content, &mut pos);
+    assert_eq!(tag, 0x04);
+    let (tag, password) = ldap_parse_tlv(content, &mut pos);
+    assert_eq!(tag, 0x80);
+    (
+        String::from_utf8_lossy(dn).into_owned(),
+        String::from_utf8_lossy(password).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_ldap_config_and_credentials_and_require_auth_accepts_ldap() {
+    let dir = TempDir::new("ldap_sighup");
+    let data_dir = dir.path().join("data");
+    let expected_service_password = Arc::new(Mutex::new("svc-1".to_string()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ldap_addr = listener.local_addr().unwrap();
+    let mock_password = Arc::clone(&expected_service_password);
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { return };
+            let expected = Arc::clone(&mock_password);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                loop {
+                    let Ok(body) = read_ldap(&mut stream) else {
+                        return;
+                    };
+                    let (message_id, op_tag, op) = ldap_split_message(&body);
+                    match op_tag {
+                        0x60 => {
+                            let (dn, password) = ldap_bind_request(&op);
+                            let ok = if dn == "cn=svc,dc=example,dc=org" {
+                                password == *expected.lock().unwrap()
+                            } else if dn == "uid=alice,ou=people,dc=example,dc=org" {
+                                password == "secret"
+                            } else {
+                                dn.is_empty() && password.is_empty()
+                            };
+                            let response =
+                                ldap_result(&message_id, 0x61, if ok { 0 } else { 49 });
+                            if stream.write_all(&response).is_err() || stream.flush().is_err() {
+                                return;
+                            }
+                        }
+                        0x63 => {
+                            let entry = ldap_search_entry(
+                                &message_id,
+                                "uid=alice,ou=people,dc=example,dc=org",
+                                &[("memberOf", "editors"), ("uid", "alice")],
+                            );
+                            let done = ldap_result(&message_id, 0x65, 0);
+                            if stream.write_all(&entry).is_err()
+                                || stream.write_all(&done).is_err()
+                                || stream.flush().is_err()
+                            {
+                                return;
+                            }
+                        }
+                        0x42 => return,
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+
+    let config_body = |service_password: &str, role: &str| {
+        format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"require_auth":true,"ldap_url":{},"ldap_base_dn":"dc=example,dc=org","ldap_search_bind_dn":"cn=svc,dc=example,dc=org","ldap_search_bind_password":{},"ldap_user_search_base":"ou=people,dc=example,dc=org","ldap_user_search_filter":"(uid={{user}})","ldap_user_groups_attribute":"memberOf","ldap_group_roles":{{"editors":{}}},"ldap_group_tenants":{{"editors":"acme"}}}}"#,
+            serde_string(data_dir.to_str().unwrap()),
+            serde_string(&format!("ldap://{ldap_addr}")),
+            serde_string(service_password),
+            serde_string(role),
+        )
+    };
+    let config = write_config(&dir, &config_body("svc-1", "read_write"));
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {line:?}"
+    );
+    let pg_addr = line
+        .split("listening on ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    // require_auth accepted LDAP-only configuration and LDAP authenticates.
+    let mut existing = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("secret"),
+        false,
+    )
+    .unwrap();
+    assert!(existing.query("SELECT 1;").unwrap().error.is_none());
+    let ddl = existing.query("CREATE TABLE ldap_old (id INT PRIMARY KEY);").unwrap();
+    assert_eq!(
+        ddl.error.as_ref().map(|(code, _)| code.as_str()),
+        Some("42501"),
+        "read_write role must not run DDL: {:?}",
+        ddl.error
+    );
+    let wrong = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("wrong"),
+        false,
+    );
+    assert!(wrong.is_err(), "wrong LDAP password was accepted");
+
+    // Change LDAP service-account credentials and group role, update config, SIGHUP.
+    *expected_service_password.lock().unwrap() = "svc-2".to_string();
+    let new_config = dir.path().join("serve.new.json");
+    fs::write(&new_config, config_body("svc-2", "admin")).unwrap();
+    fs::rename(&new_config, &config).unwrap();
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGHUP");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reloaded = loop {
+        match PgClient::connect_with_password(
+            TcpStream::connect(&pg_addr).unwrap(),
+            "alice",
+            "axiondb",
+            Some("secret"),
+            false,
+        ) {
+            Ok(mut client) => {
+                let result = client
+                    .query("CREATE TABLE ldap_reloaded (id INT PRIMARY KEY);")
+                    .unwrap();
+                if result.error.is_none() {
+                    break client;
+                }
+                if Instant::now() >= deadline {
+                    panic!("reloaded LDAP role not applied: {:?}", result.error);
+                }
+            }
+            Err(_) if Instant::now() < deadline => {}
+            Err(err) => panic!("LDAP reload did not accept new credentials: {err}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(reloaded
+        .query("SELECT 1;")
+        .unwrap()
+        .error
+        .is_none());
+    // The session established before SIGHUP keeps its old auth snapshot and stays usable.
+    assert!(existing.query("SELECT 1;").unwrap().error.is_none());
+    reloaded.close().unwrap();
+    existing.close().unwrap();
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let exit_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert!(exit_status.success(), "status={exit_status:?} stderr={stderr}");
+    assert!(stderr.contains("reloaded configuration"), "{stderr}");
 }
 
 fn tcp_http(addr: &str, request: &str) -> String {

@@ -683,24 +683,24 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
             respond(&mut stream, "200 OK", "application/json", &body);
         }
         ("GET", "/config") => {
-            let auth_method = match state.authenticator_method {
-                Some(method) => format!("\"{}\"", json_escape(method)),
-                None => "null".to_string(),
-            };
             let current = state
                 .shared_config
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let auth_method = match current.authenticator.as_ref().map(|a| a.method()) {
+                Some(method) => format!("\"{}\"", json_escape(method)),
+                None => "null".to_string(),
+            };
             let body = format!(
                 "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{}}}",
-                state.auth_required,
+                current.auth_required(),
                 current.tls.is_some(),
                 current.require_tls,
                 state.row_policy_users,
                 state.tenant_policy_count,
                 state.api_keys.len(),
                 current.admin_token.is_some(),
-                state.jwt_enabled,
+                current.jwt.is_some(),
                 auth_method,
                 state.audit.is_dirty(),
                 state.quotas.is_dirty(),

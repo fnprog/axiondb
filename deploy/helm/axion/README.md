@@ -34,7 +34,8 @@ chart above one replica.
       `user:role:password` lines, roles `read_only`, `read_write`, or `admin`;
       blank lines and `#` comments are skipped.
     - Optional, when enabled in values: JWT HS256 secret, JWKS JSON, OIDC CA PEM,
-      or online-backup key ring.
+      LDAP CA/client certificate material and search-bind password, or
+      online-backup key ring.
   - `tls.existingSecret` (default `axion-tls`, type `kubernetes.io/tls`) with
     `tls.crt` and `tls.key` PEM data (or the keys configured in `tls.certKey` /
     `tls.privateKeyKey`). A real cert is required because the chart listens on
@@ -78,7 +79,7 @@ kubectl -n axion logs deployment/axion -f
 
 Take and verify an encrypted backup first, then apply upgrades in a maintenance
 window. `Recreate` stops the old Pod before starting the new one; keep the old
-image digest for rollback. Reloadable TLS/users/JWT/admin-token files can be applied
+image digest for rollback. Reloadable TLS/users/JWT/LDAP/admin-token files can be applied
 with `SIGHUP` (`kubectl -n axion exec deployment/axion -- kill -HUP 1`) after the
 mounted Secret updates; `adminTls.enabled` can be toggled by `helm upgrade` (the
 ConfigMap checksum rolls the Pod). Immutable config/secrets and image changes still
@@ -151,8 +152,9 @@ schema as follows:
 | `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
 | `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
 | `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`, `oidc_background_refresh_secs`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap; OIDC transport keys require `oidcDiscoveryUrl`. |
+| `auth.ldap.*` | `ldap_url`, `ldap_base_dn`, `ldap_tls_mode`, `ldap_tls_ca_file`, `ldap_tls_system_roots`, `ldap_tls_client_cert`/`ldap_tls_client_key`, `ldap_tls_server_name`, `ldap_connect_timeout_secs`, `ldap_io_timeout_secs`, `ldap_bind_dn_template`, `ldap_search_bind_dn`, `ldap_search_bind_password`, `ldap_user_search_base`, `ldap_user_search_filter`, `ldap_user_groups_attribute`, `ldap_group_search_base`, `ldap_group_search_filter`, `ldap_group_attribute`, `ldap_group_roles`, `ldap_group_tenants`, `ldap_tenant_attribute`, `ldap_page_size`, `ldap_max_search_entries`, `ldap_max_search_pages`, `ldap_follow_referrals` | Disabled by default. CA/client cert files come from `existingSecret` Secret keys copied into `/etc/axion/`; `searchBindPasswordSecretKey` is substituted at pod start into `ldap_search_bind_password` via `__AXION_LDAP_SEARCH_BIND_PASSWORD__` (never stored in ConfigMap). Chart validates URL scheme/base DN/TLS mode consistency, TLS trust requirement, paired client cert/key, paired search bind DN/password, and positive timeout/cap values. |
 | `config.dataKeyEnv` | `data_key_env` | Default `AXION_DATA_KEY`; env injected from `existingSecret/secretKeys.dataKey`. |
-| `auth.requireAuth` | `require_auth` | Default true; requires users file or JWT auth (validated by chart). |
+| `auth.requireAuth` | `require_auth` | Default true; requires users file, JWT, or LDAP auth (validated by chart). |
 | `config.apiKeysFile` | `api_keys_file` | Default `/var/lib/axion/state/api_keys.json`; empty omits. |
 | `config.auditFile` | `audit_file` | Default `/var/lib/axion/state/audit.jsonl`; empty omits. |
 | `config.quotaFile` | `quota_file` | Default `/var/lib/axion/state/quotas.json`; empty omits. |
@@ -176,7 +178,10 @@ supports them and understand the secret may land in the ConfigMap.
   `adminTls.enabled` is true and `tls.existingSecret` when TLS is enabled; data-key
   secret key when `config.dataKeyEnv` is set; `auth.usersFile.path` under
   `/etc/axion/`; authentication source present when `auth.requireAuth` is true;
-  online backup `repo`, key-env Secret key consistency, and positive `maxJobs`.
+  LDAP URL/base DN/TLS consistency, CA/system-roots requirement, paired
+  client cert/key Secret keys, paired search bind DN/password Secret key, and
+  positive LDAP timeout/caps; online backup `repo`, key-env Secret key
+  consistency, and positive `maxJobs`.
   Values not passing fail `helm template`/`install` before resources are applied.
 - The server performs the remaining strict validation at startup and fails closed
   before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
@@ -197,6 +202,10 @@ supports them and understand the secret may land in the ConfigMap.
   fresh target. See `docs/backup.md` for endpoints and the DR agent.
 - Pods need the `users.txt` key in `existingSecret` whenever
   `auth.usersFile.enabled=true` (default); otherwise the pod stays Pending with a
-  missing secret key error, which is fail-closed.
+  missing secret key error, which is fail-closed. LDAP search-bind passwords and
+  CA/client files must use the mapped `existingSecret` keys; values cannot place
+  LDAP bind passwords inline. Auth precedence matches the server: API-key/JWT
+  startup parameters still work alongside LDAP, while LDAP takes precedence over
+  SCRAM password logins when both are configured.
 - Values marked null in YAML can be removed from the rendered config (for optional
   numeric/state fields); defaults shown above are production-oriented.
