@@ -7,8 +7,12 @@ use std::sync::Mutex;
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
 
 pub mod http;
+pub mod qos;
 pub mod quota;
 pub use http::{spawn_metrics_http_server, MetricsHttpServer};
+pub use qos::{
+    timeout_exceeded, CancellationToken, QosError, QosLease, QosLimits, QosRegistry, ServiceClass,
+};
 pub use quota::{
     QuotaExceeded, QuotaLimits, QuotaRegistry, QuotaResource, QuotaSnapshot, QuotaUsage,
 };
@@ -162,11 +166,7 @@ impl Metrics {
                         .replace('\n', "\\n")
                 );
             }
-            let _ = writeln!(
-                out,
-                "}} {}",
-                sample.value
-            );
+            let _ = writeln!(out, "}} {}", sample.value);
         }
         out
     }
@@ -242,7 +242,9 @@ impl Metrics {
                     other => out.push(other as char),
                 }
             }
-            Err(IoError::InvalidInput("unterminated JSON string".to_string()))
+            Err(IoError::InvalidInput(
+                "unterminated JSON string".to_string(),
+            ))
         }
         fn parse_u64(bytes: &[u8], pos: &mut usize) -> IoResult<u64> {
             let start = *pos;

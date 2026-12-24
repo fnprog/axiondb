@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 mod encrypted_env;
+pub mod kms;
 
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
 use axion_storage::RowStore;
@@ -13,8 +14,12 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 pub use encrypted_env::{
-    EncryptedEnv, EncryptedFile, BLOCK_PLAINTEXT_SIZE, ENCRYPTED_FILE_MAGIC,
-    ENCRYPTED_FILE_VERSION,
+    EncryptedEnv, EncryptedFile, BLOCK_PLAINTEXT_SIZE, ENCRYPTED_FILE_MAGIC, ENCRYPTED_FILE_VERSION,
+};
+pub use kms::{
+    decrypt_file_envelope, encrypt_file_envelope, envelope_key_id, envelope_open, envelope_seal,
+    rewrap_envelope, CryptoAlgorithm, EnvKeyProvider, FileKeyProvider, FipsPolicy,
+    InMemoryKeyProvider, KeyProvider, ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION,
 };
 
 pub const ENVELOPE_MAGIC: u32 = 0x4158_4345; // "AXCE"
@@ -75,9 +80,7 @@ pub fn open_bytes(
                 aad,
             },
         )
-        .map_err(|_| {
-            IoError::InvalidInput("encrypted data authentication failed".to_string())
-        })
+        .map_err(|_| IoError::InvalidInput("encrypted data authentication failed".to_string()))
 }
 
 fn encode_envelope(key: &CryptoKey, nonce: &Nonce, plaintext: &[u8]) -> IoResult<Vec<u8>> {
@@ -137,11 +140,7 @@ pub fn encrypt_file<E: Environment>(
 }
 
 /// Reads and authenticates/decrypts an envelope written by `encrypt_file`.
-pub fn decrypt_file<E: Environment>(
-    env: &mut E,
-    path: &str,
-    key: &CryptoKey,
-) -> IoResult<Vec<u8>> {
+pub fn decrypt_file<E: Environment>(env: &mut E, path: &str, key: &CryptoKey) -> IoResult<Vec<u8>> {
     let file = env.open_file(path)?;
     let len = file.len()?;
     let len_usize = usize::try_from(len)

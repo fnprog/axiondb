@@ -8,15 +8,18 @@ use std::io;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use axion_metrics::{QosLimits, QosRegistry, QuotaLimits, QuotaRegistry, ServiceClass};
+use axion_schema::{RowFilter, Value};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use subtle::ConstantTimeEq;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
-use axion_metrics::{QuotaLimits, QuotaRegistry};
-use axion_schema::{RowFilter, Value};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use subtle::ConstantTimeEq;
+
+use crate::jwt::{JwtConfig, JwtIdentity};
+use crate::ldap::{AuthenticatedIdentity, PasswordAuthenticator};
 
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 /// PostgreSQL SQLSTATE used when a per-user/tenant/role quota is exceeded.
@@ -241,12 +244,9 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                 }
                 let keyword = sql[start..i].to_ascii_uppercase();
                 kinds.push(match keyword.as_str() {
-                    "SELECT"
-                    | "BEGIN"
-                    | "COMMIT"
-                    | "ROLLBACK"
-                    | "SAVEPOINT"
-                    | "RELEASE" => SqlStatementKind::Read,
+                    "SELECT" | "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => {
+                        SqlStatementKind::Read
+                    }
                     "SHOW" => {
                         if peek_next_keyword(sql, i) == "SEARCH" {
                             SqlStatementKind::Read
@@ -329,6 +329,14 @@ pub struct PgServerConfig {
     pub tenant_policies: BTreeMap<String, String>,
     /// Optional bearer token required for the admin HTTP surface.
     pub admin_token: Option<String>,
+    /// Static JWT/OIDC-style bearer token validation configuration.
+    pub jwt: Option<JwtConfig>,
+    /// Optional pluggable password authenticator (LDAP simple bind or static test backend).
+    pub authenticator: Option<Arc<dyn PasswordAuthenticator>>,
+    /// Service-level QoS (concurrency, per-query caps, timeout, cancellation) registry.
+    pub qos: Arc<QosRegistry>,
+    /// Service class used when a session has no `service_class` claim.
+    pub default_service_class: ServiceClass,
 }
 
 impl PgServerConfig {
@@ -389,20 +397,12 @@ impl PgServerConfig {
         self
     }
 
-    pub fn with_quota(
-        self,
-        subject: impl AsRef<str>,
-        limits: QuotaLimits,
-    ) -> Self {
+    pub fn with_quota(self, subject: impl AsRef<str>, limits: QuotaLimits) -> Self {
         self.quotas.set_subject_limit(subject.as_ref(), limits);
         self
     }
 
-    pub fn with_tenant_quota(
-        self,
-        tenant: impl AsRef<str>,
-        limits: QuotaLimits,
-    ) -> Self {
+    pub fn with_tenant_quota(self, tenant: impl AsRef<str>, limits: QuotaLimits) -> Self {
         self.quotas.set_tenant_limit(tenant.as_ref(), limits);
         self
     }
@@ -417,9 +417,42 @@ impl PgServerConfig {
         self
     }
 
-    /// True when either SCRAM users or API keys are configured.
+    pub fn with_jwt(mut self, jwt: JwtConfig) -> Self {
+        self.jwt = Some(jwt);
+        self
+    }
+
+    pub fn with_authenticator(mut self, authenticator: Arc<dyn PasswordAuthenticator>) -> Self {
+        self.authenticator = Some(authenticator);
+        self
+    }
+
+    pub fn with_default_service_class(mut self, class: ServiceClass) -> Self {
+        self.default_service_class = class;
+        self
+    }
+
+    pub fn with_qos_tenant(self, tenant: impl AsRef<str>, limits: QosLimits) -> Self {
+        self.qos.set_tenant_limits(tenant.as_ref(), limits);
+        self
+    }
+
+    pub fn with_qos_subject(self, subject: impl AsRef<str>, limits: QosLimits) -> Self {
+        self.qos.set_subject_limits(subject.as_ref(), limits);
+        self
+    }
+
+    pub fn with_qos_class(self, class: ServiceClass, limits: QosLimits) -> Self {
+        self.qos.set_class_limits(class, limits);
+        self
+    }
+
+    /// True when SCRAM, API keys, JWT bearer tokens, or a password authenticator are configured.
     pub fn auth_required(&self) -> bool {
-        self.auth.is_some() || !self.api_keys.is_empty()
+        self.auth.is_some()
+            || !self.api_keys.is_empty()
+            || self.jwt.is_some()
+            || self.authenticator.is_some()
     }
 
     /// Resolves all RLS equality filters for `session` and validates tenant policies
@@ -495,6 +528,12 @@ impl std::fmt::Debug for PgServerConfig {
             .field("api_keys", &self.api_keys.len())
             .field("quotas_configured", &!self.quotas.snapshot().is_empty())
             .field("tenant_policies", &self.tenant_policies.len())
+            .field("jwt_enabled", &self.jwt.is_some())
+            .field(
+                "authenticator",
+                &self.authenticator.as_ref().map(|a| a.method()),
+            )
+            .field("default_service_class", &self.default_service_class)
             .finish()
     }
 }
@@ -504,7 +543,9 @@ impl std::fmt::Debug for PgServerConfig {
 pub fn load_tls_config(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<ServerConfig>> {
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_pem[..])
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}"))
+        })?;
     if certs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -530,7 +571,9 @@ pub fn load_client_tls_config(root_cert_pem: &[u8]) -> io::Result<Arc<ClientConf
     let mut roots = RootCertStore::empty();
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &root_cert_pem[..])
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid root PEM: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid root PEM: {e}"))
+        })?;
     if certs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -622,7 +665,10 @@ fn unescape_username(name: &str) -> Result<String, String> {
         } else if bytes[i] == b',' {
             return Err("unescaped comma in SCRAM username".to_string());
         } else {
-            let ch = name[i..].chars().next().ok_or("invalid UTF-8 in username")?;
+            let ch = name[i..]
+                .chars()
+                .next()
+                .ok_or("invalid UTF-8 in username")?;
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -648,10 +694,7 @@ fn parse_scram_attrs(input: &str) -> Result<BTreeMap<&str, &str>, String> {
 }
 
 /// Client-first SCRAM message pieces: `(full_message, client_first_bare)`.
-pub fn scram_client_first(
-    username: &str,
-    client_nonce: &str,
-) -> Result<(String, String), String> {
+pub fn scram_client_first(username: &str, client_nonce: &str) -> Result<(String, String), String> {
     if client_nonce.is_empty() || client_nonce.contains(',') {
         return Err("invalid SCRAM client nonce".to_string());
     }
@@ -704,18 +747,13 @@ pub fn scram_client_final(
     let client_key = hmac_sha256(&salted, b"Client Key");
     let stored_key = sha256(&client_key);
     let client_final_without_proof = format!("c=biws,r={combined_nonce}");
-    let auth_message = format!(
-        "{client_first_bare},{server_first},{client_final_without_proof}"
-    );
+    let auth_message = format!("{client_first_bare},{server_first},{client_final_without_proof}");
     let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
     let mut proof = [0u8; 32];
     for i in 0..32 {
         proof[i] = client_key[i] ^ client_signature[i];
     }
-    let client_final = format!(
-        "{client_final_without_proof},p={}",
-        STANDARD.encode(proof)
-    );
+    let client_final = format!("{client_final_without_proof},p={}", STANDARD.encode(proof));
     let server_key = hmac_sha256(&salted, b"Server Key");
     let server_signature = hmac_sha256(&server_key, auth_message.as_bytes());
     let expected_server_final = format!("v={}", STANDARD.encode(server_signature));
@@ -860,7 +898,6 @@ impl ScramServerState {
         Ok(format!("v={}", STANDARD.encode(server_signature)))
     }
 }
-
 
 /// A claim-injected RLS equality policy (`table.column = session.claims[claim]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1166,10 +1203,7 @@ impl ApiKeyStore {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&salt_vec);
         let hash = pbkdf2_sha256(&secret, &salt, self.iterations);
-        let api_key = format!(
-            "{API_KEY_PREFIX}{id}_{}",
-            URL_SAFE_NO_PAD.encode(&secret)
-        );
+        let api_key = format!("{API_KEY_PREFIX}{id}_{}", URL_SAFE_NO_PAD.encode(&secret));
         let mut claims = spec.claims;
         if let Some(tenant) = &spec.tenant {
             claims.insert("tenant".to_string(), tenant.clone());
@@ -1203,7 +1237,12 @@ impl ApiKeyStore {
     /// Parses and authenticates a bearer key at `now` (Unix seconds).
     pub fn authenticate(&self, api_key: &str, now: u64) -> Result<ApiKeyMetadata, ApiKeyError> {
         let (id, secret) = parse_api_key(api_key)?;
-        let stored = self.lock().keys.get(&id).cloned().ok_or(ApiKeyError::Invalid)?;
+        let stored = self
+            .lock()
+            .keys
+            .get(&id)
+            .cloned()
+            .ok_or(ApiKeyError::Invalid)?;
         let hash = pbkdf2_sha256(&secret, &stored.salt, stored.iterations);
         if !bool::from(hash.ct_eq(&stored.hash)) {
             return Err(ApiKeyError::Invalid);
@@ -1231,7 +1270,10 @@ impl ApiKeyStore {
     }
 
     pub fn get(&self, id: &str) -> Option<ApiKeyMetadata> {
-        self.lock().keys.get(id).map(|stored| stored.metadata.clone())
+        self.lock()
+            .keys
+            .get(id)
+            .map(|stored| stored.metadata.clone())
     }
 
     pub fn list(&self) -> Vec<ApiKeyMetadata> {
@@ -1338,6 +1380,56 @@ impl PgSession {
             index_scopes: metadata.indexes.clone(),
             key_id: Some(metadata.id.clone()),
         }
+    }
+
+    pub fn from_jwt(identity: &JwtIdentity) -> Self {
+        let mut claims = identity.claims.clone();
+        if let Some(tenant) = &identity.tenant {
+            claims.insert("tenant".to_string(), tenant.clone());
+        }
+        if let Some(class) = &identity.service_class {
+            claims.insert("service_class".to_string(), class.clone());
+        }
+        Self {
+            user: identity.user.clone(),
+            role: identity.role,
+            tenant: identity
+                .tenant
+                .clone()
+                .or_else(|| claims.get("tenant").cloned()),
+            claims,
+            table_scopes: identity.table_scopes.clone(),
+            index_scopes: identity.index_scopes.clone(),
+            key_id: identity.key_id.clone(),
+        }
+    }
+
+    pub fn from_authenticator(identity: &AuthenticatedIdentity) -> Self {
+        let mut claims = identity.claims.clone();
+        if let Some(tenant) = &identity.tenant {
+            claims.insert("tenant".to_string(), tenant.clone());
+        }
+        if let Some(class) = &identity.service_class {
+            claims.insert("service_class".to_string(), class.clone());
+        }
+        Self {
+            user: identity.user.clone(),
+            role: identity.role,
+            tenant: identity
+                .tenant
+                .clone()
+                .or_else(|| claims.get("tenant").cloned()),
+            claims,
+            table_scopes: identity.table_scopes.clone(),
+            index_scopes: identity.index_scopes.clone(),
+            key_id: None,
+        }
+    }
+
+    pub fn service_class(&self) -> Option<ServiceClass> {
+        self.claims
+            .get("service_class")
+            .and_then(|value| ServiceClass::parse(value))
     }
 
     pub fn claim(&self, name: &str) -> Option<&str> {
@@ -1626,7 +1718,9 @@ fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
             j += 1;
         }
         loop {
-            let Some(name) = ident_at(tokens, j) else { break };
+            let Some(name) = ident_at(tokens, j) else {
+                break;
+            };
             names.insert(name.to_string());
             j += 1;
             if tokens.get(j) == Some(&SqlToken::Punct('(')) {
@@ -1870,18 +1964,21 @@ mod tests {
         assert!(check_sql_permission(PgRole::ReadOnly, "SELECT 1;").is_ok());
         assert!(check_sql_permission(PgRole::ReadOnly, "/* note ; */ SELECT ';' AS s;").is_ok());
         assert!(check_sql_permission(PgRole::ReadOnly, "INSERT INTO t VALUES (1);").is_err());
-        assert!(check_sql_permission(
-            PgRole::ReadOnly,
-            "SELECT 1; -- sneaky\n DELETE FROM t;"
-        )
-        .is_err());
+        assert!(
+            check_sql_permission(PgRole::ReadOnly, "SELECT 1; -- sneaky\n DELETE FROM t;").is_err()
+        );
         assert!(check_sql_permission(
             PgRole::ReadWrite,
             "INSERT INTO t VALUES (1); UPDATE t SET v = 2; DELETE FROM t;"
         )
         .is_ok());
-        assert!(check_sql_permission(PgRole::ReadWrite, "CREATE TABLE t (id INT PRIMARY KEY);").is_err());
-        assert!(check_sql_permission(PgRole::Admin, "CREATE TABLE t (id INT PRIMARY KEY);").is_ok());
+        assert!(
+            check_sql_permission(PgRole::ReadWrite, "CREATE TABLE t (id INT PRIMARY KEY);")
+                .is_err()
+        );
+        assert!(
+            check_sql_permission(PgRole::Admin, "CREATE TABLE t (id INT PRIMARY KEY);").is_ok()
+        );
         assert!(check_sql_permission(PgRole::ReadOnly, "SELECT 'unterminated").is_err());
         assert!(check_sql_permission(PgRole::ReadOnly, "/* unterminated").is_err());
     }
@@ -1890,9 +1987,13 @@ mod tests {
     fn test_scram_sha256_roundtrip_and_rejection() {
         let (client_first, client_first_bare) =
             scram_client_first("alice", "fixed-client-nonce").unwrap();
-        let (server_first, state) =
-            scram_server_start("alice", "correct horse battery staple", &client_first, 4_096)
-                .unwrap();
+        let (server_first, state) = scram_server_start(
+            "alice",
+            "correct horse battery staple",
+            &client_first,
+            4_096,
+        )
+        .unwrap();
         let finish = scram_client_final(
             "correct horse battery staple",
             &client_first_bare,
@@ -1902,7 +2003,8 @@ mod tests {
         let server_final = state.finish(&finish.client_final).unwrap();
         scram_verify_server_final(&finish.expected_server_final, &server_final).unwrap();
 
-        let wrong = scram_client_final("wrong password", &client_first_bare, &server_first).unwrap();
+        let wrong =
+            scram_client_final("wrong password", &client_first_bare, &server_first).unwrap();
         assert!(state.finish(&wrong.client_final).is_err());
         assert!(scram_verify_server_final(&finish.expected_server_final, "v=bogus").is_err());
     }
@@ -1927,8 +2029,14 @@ mod tests {
         assert_eq!(created.id, "k1");
         assert_eq!(parse_api_key(&created.api_key).unwrap().0, "k1");
         assert_eq!(created.metadata.tenant.as_deref(), Some("acme"));
-        assert_eq!(created.metadata.claims.get("tenant").map(String::as_str), Some("acme"));
-        assert_eq!(created.metadata.claims.get("region").map(String::as_str), Some("eu"));
+        assert_eq!(
+            created.metadata.claims.get("tenant").map(String::as_str),
+            Some("acme")
+        );
+        assert_eq!(
+            created.metadata.claims.get("region").map(String::as_str),
+            Some("eu")
+        );
         assert_eq!(created.metadata.tables, vec!["docs"]);
         assert_eq!(created.metadata.indexes, vec!["idx_docs"]);
 
@@ -1963,7 +2071,10 @@ mod tests {
             b'A'
         };
         let tampered = String::from_utf8(tampered).unwrap();
-        assert_eq!(store.authenticate(&tampered, 0).unwrap_err(), ApiKeyError::Invalid);
+        assert_eq!(
+            store.authenticate(&tampered, 0).unwrap_err(),
+            ApiKeyError::Invalid
+        );
 
         assert_eq!(
             store.authenticate(&created.api_key, 1_000).unwrap_err(),
@@ -1999,7 +2110,10 @@ mod tests {
         ] {
             let store = ApiKeyStore::new();
             let err = store.authenticate(bad, 0).unwrap_err();
-            assert!(matches!(err, ApiKeyError::Malformed(_) | ApiKeyError::Invalid), "{bad}: {err}");
+            assert!(
+                matches!(err, ApiKeyError::Malformed(_) | ApiKeyError::Invalid),
+                "{bad}: {err}"
+            );
         }
         let store = ApiKeyStore::with_iterations(16);
         let valid = store
@@ -2019,11 +2133,17 @@ mod tests {
             vec!["docs", "secrets"]
         );
         assert_eq!(
-            extract_table_refs("INSERT INTO docs VALUES (1); UPDATE docs SET x = 1; DELETE FROM docs;").unwrap(),
+            extract_table_refs(
+                "INSERT INTO docs VALUES (1); UPDATE docs SET x = 1; DELETE FROM docs;"
+            )
+            .unwrap(),
             vec!["docs"]
         );
         assert_eq!(
-            extract_table_refs("CREATE TABLE IF NOT EXISTS t (id INT); DROP TABLE IF EXISTS old_t;").unwrap(),
+            extract_table_refs(
+                "CREATE TABLE IF NOT EXISTS t (id INT); DROP TABLE IF EXISTS old_t;"
+            )
+            .unwrap(),
             vec!["old_t", "t"]
         );
         assert_eq!(
@@ -2031,7 +2151,10 @@ mod tests {
             vec!["t"]
         );
         assert_eq!(
-            extract_index_refs("CREATE UNIQUE INDEX IF NOT EXISTS idx_a ON t (id); DROP INDEX IF EXISTS idx_b;").unwrap(),
+            extract_index_refs(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_a ON t (id); DROP INDEX IF EXISTS idx_b;"
+            )
+            .unwrap(),
             vec!["idx_a", "idx_b"]
         );
         assert_eq!(
@@ -2052,13 +2175,12 @@ mod tests {
         assert!(check_session_sql_permission(&admin, "SELECT * FROM docs;").is_ok());
         let denied = check_session_sql_permission(&admin, "SELECT * FROM secrets;").unwrap_err();
         assert!(denied.contains("not scoped to table"));
-        let denied = check_session_sql_permission(
-            &admin,
-            "CREATE INDEX idx_other ON docs (id);",
-        )
-        .unwrap_err();
+        let denied = check_session_sql_permission(&admin, "CREATE INDEX idx_other ON docs (id);")
+            .unwrap_err();
         assert!(denied.contains("not scoped to index"));
-        assert!(check_session_sql_permission(&admin, "CREATE INDEX idx_docs ON docs (id);").is_ok());
+        assert!(
+            check_session_sql_permission(&admin, "CREATE INDEX idx_docs ON docs (id);").is_ok()
+        );
 
         let read_only = PgSession {
             role: PgRole::ReadOnly,
@@ -2090,10 +2212,12 @@ mod tests {
             .resolve_row_filters(&session, "SELECT * FROM docs WHERE id = 1;")
             .unwrap();
         assert_eq!(filters.len(), 2);
-        assert!(filters.iter().any(|f| f.column == "tenant"
-            && f.value == Value::Text("acme".into())));
-        assert!(filters.iter().any(|f| f.column == "team"
-            && f.value == Value::Text("alpha".into())));
+        assert!(filters
+            .iter()
+            .any(|f| f.column == "tenant" && f.value == Value::Text("acme".into())));
+        assert!(filters
+            .iter()
+            .any(|f| f.column == "team" && f.value == Value::Text("alpha".into())));
 
         let tenantless = PgSession {
             tenant: None,

@@ -57,3 +57,9 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
 - Admin HTTP is synchronous std-only with one request per connection, no TLS termination (terminate TLS in front of it), and no body/authz beyond optional bearer token.
+
+## Second Enterprise Slice
+
+See `docs/enterprise.md` for JWT/OIDC-style static key authentication, pluggable/LDAP
+simple-bind authenticators, KMS key providers + envelope encryption/rotation + FIPS policy
+hooks, and QoS service classes/concurrency/timeout/cancellation controls.
