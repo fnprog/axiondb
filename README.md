@@ -15,7 +15,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-hal` | Hardware Abstraction Layer (`Environment`, `StorageFile`, `AsyncStorageFile`, `Scheduler`, `Network`), `SimEnv` fault-injecting simulator with async buffer-ownership checks, `OsEnv` filesystem + Linux `io_uring` prototype backend, Castagnoli CRC32C, and Xoshiro256++ `DeterministicRng`. |
 | `axion-wal` | Write-Ahead Log with 20-byte CRC32C-framed records, torn-tail truncation recovery, and the DST crash-recovery harness. |
 | `axion-storage` | Minimal `StorageEngine` trait, decoupled `ColumnarExport` trait, disk-spilling `LsmStore` (WAL memtable + checksummed/Bloom-filtered SSTables), and WAL-backed `RowStore` with checkpoints, MVCC, and PITR. |
-| `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, and optional `axion-crypto` envelope encryption. |
+| `axion-backup` | Full/incremental backup and restore of `TableEngine`/`RowStore` physical files (SST/WAL/manifest/snapshot) with schemas, checksums, LSN/checkpoint basis, PITR, manifest chains, retention pruning, scheduling helpers, optional `axion-crypto` envelope/KMS encryption, and primary→standby DR replication with verified promotion. |
 | `axion-consensus` | Single-threaded durable Raft state machine with `InstallSnapshot` log compaction and multi-node DST harness. |
 | `axion-db` | Replicated KV engine (`ReplicatedKvNode`) wiring `RaftNode` and `RowStore` together, with durable 2PC prepare/commit/abort commands. |
 | `axion-sync` | Deterministic client-local-first sync foundation: `SyncAuthority`/`Replica` state machines, immutable row images/history, column LWW, counter-delta, text-merge, and set-union merge strategies with separate deletion register, pending local commits, serializable read proofs and rejected retry storage, idempotent `TxId` dedupe, query-driven desired/got subscriptions with `AccessLost`, content-addressed schema catalogue with migration lenses, claim-bound RLS policies shipped atomically, query includes/aggregates, shared client groups, and shape coverage/eviction policy, and versioned wire framing over `RowStore`. |
@@ -24,21 +24,21 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sync-e2ee` | Field-level end-to-end encryption helpers for `axion-sync` cells using `axion-crypto` XChaCha20-Poly1305 authenticated envelopes, with keyed blind-index equality tokens and Paillier server-side encrypted sum aggregates. |
 | `axion-sync-sharded` | Deterministic table-sharded multi-authority routing wrapper around `axion-sync` with fan-in reads and metadata fan-out. |
 | `axion-sync-relay` | Std-only HTTP relay tier proxying sync batches to an upstream authority. |
-| `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, and cross-shard two-phase-commit transactions. |
-| `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine. |
-| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, scoped salted-hash API keys and tenant tokens, RBAC/table/index scopes, claim and tenant-isolation RLS, deterministic quotas, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
+| `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, cross-shard two-phase-commit transactions, versioned token routing with split/move/merge resharding, and bounded-staleness follower reads. |
+| `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine with valid/system-time bitemporal queries, per-session interactive transactions/isolation levels, triggers, UDFs, generated columns and CDC/history. |
+| `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, scoped salted-hash API keys and tenant tokens, JWT HS256/RS256 and LDAP/password authenticators, RBAC/table/index scopes, claim and tenant-isolation RLS, per-session transactions, deterministic quotas and QoS classes/timeouts/cancellation, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`/`SHOW QOS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `POST /query-arrow` (alias `/adbc`) deterministic Arrow IPC stream responses, `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, SQLSTATE errors, and a minimal `axion-sql-client` CLI. |
 | `axion-cdc-connectors` | Std-only external CDC sources and sinks: tailed NDJSON files with offset/dedupe checkpoints, HTTP cursor polling, rotating JSONL sink, retrying HTTP webhook sink, and checkpointed at-least-once `SinkDispatcher` over `ChangeSink`/`deliver_changes`/changefeeds. |
 | `axion-columnar` | Arrow-layout column buffers (`NullBitmap`, `ColumnBatch`), `.axcol` segments with projection pushdown, and vectorized filter/group-by execution. |
-| `axion-lakehouse` | Std-only local object-store lakehouse: memory/`OsEnv`/`SimEnv` object stores with CAS, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
+| `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, and filter/projection/aggregate scans. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
-| `axion-search` | Optional deterministic search module: BM25 full-text, exact/IVF vector search with binary residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed HAL snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
-| `axion-arrow` | Feature-gated external Apache Arrow / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` enables Apache Arrow `RecordBatch` and IPC stream reader/writer helpers (`record_batch_to_ipc_stream`, `ipc_stream_to_record_batches`), `--features datafusion` enables DataFusion registration. |
-| `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes and transparent `EncryptedEnv` block encryption for WAL/SST/storage files, with deterministic Environment-sourced nonces. |
-| `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, and deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`). |
+| `axion-search` | Optional deterministic search module: BM25 with phrase/prefix/trigram boosts, deterministic HNSW vector index with quantization/incremental persistence, bitset filter planner, exact/IVF vectors with residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
+| `axion-arrow` | Feature-gated external Apache Arrow / Parquet / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` adds Arrow `RecordBatch` and IPC stream helpers, `--features parquet` adds flat-scalar SNAPPY/uncompressed Parquet export/import, `--features datafusion` adds `LakehouseTableProvider` with projection/filter/limit pushdown. |
+| `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes, transparent `EncryptedEnv` block encryption, and KMS-style key providers (`KeyProvider`, in-memory/env/file, rotation, envelope seal/open/rewrap, FIPS fail-closed policy), with deterministic Environment-sourced nonces. |
+| `axion-metrics` | `std`-only structured counters/gauges with labels, deterministic sorted JSON/Prometheus rendering, metrics HTTP exporter, deterministic per-user/tenant/role quota registry (`QuotaLimits`, `QuotaRegistry`), and QoS service-class limits/cancellation (`QosRegistry`, `CancellationToken`). |
 | `axion-codegen` | Declarative `.axion` schema parser and strongly-typed Rust database code generator. |
-| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with optional `--admin-addr`/`--admin-token`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`, `axion verify`). |
+| `axion-cli` | CLI runner (`axion sim`, `axion cluster-sim`, `axion bench`, `axion serve` with optional `--admin-addr`/`--admin-token`, `axion compile`, `axion backup ...`, `axion restore ...`, `axion search`, `axion verify`, plus feature-gated `axion lakehouse export-parquet|import-parquet|query`). |
 
 ## Quickstart
 
@@ -58,7 +58,10 @@ Run the optional Arrow / DataFusion bridge tests (external crates only compile w
 
 ```powershell
 cargo test -p axion-arrow --features arrow
+cargo test -p axion-arrow --features parquet
 cargo test -p axion-arrow --features datafusion
+cargo test -p axion-lakehouse --features http-transport
+cargo test -p axion-cli --features lakehouse-parquet,lakehouse-datafusion --test lakehouse_cli
 ```
 
 Test the HTTP Arrow IPC endpoint and protocol conformance matrices:
@@ -115,8 +118,17 @@ cargo test -p axion-wal --test dst_crash_recovery
 - **Tenant/claim RLS**: `PgServerConfig::with_tenant_policy(table, column)` enforces strict `tenant` isolation (denies sessions without a tenant claim; tenantless admins manage schema), and `with_claim_row_policy(claim, table, column)` injects equality filters from API-key claims. API-key metadata accepts `tenant`, and keys with a tenant work as tenant tokens.
 - **Quotas**: `QuotaLimits { max_queries, max_rows, max_bytes }` via `PgServerConfig::with_quota(user, ..)`, `with_tenant_quota(tenant, ..)`, and `with_role_quota(role, ..)` (stricter component-wise limits apply). Exceeding a quota returns SQLSTATE `53400` with a clear message, records an audit failure, and increments `pgwire_quota_rejections_total{subject,resource}`. Counters reset with `QuotaRegistry::reset`/`reset_all` or admin HTTP.
 - **Admin HTTP/JSON** (`PgServer::spawn_admin_http_server`): `GET /health`, `/metrics`, `/config`, `/audit`, `/keys`, `/quotas`; `POST /keys/{id}/revoke`, `POST /quotas/reset`, `POST /quotas/{subject}/reset`. Optional bearer token via `with_admin_token` is required on everything except `/health`. SQL introspection: `SHOW API_KEYS` (admin) and `SHOW QUOTAS` (own subject; admin sees all).
+- **Enterprise auth & key management**: JWT HS256/RS256 validation with static keys/JWKS, issuer/audience/expiry/nbf checks, role/tenant/RLS/service-class claim mapping; pluggable password and LDAP v3 simple-bind authenticators over TCP; KMS-style key providers (in-memory/env/file) with envelope encryption, rotation/rewrap hooks, and FIPS fail-closed policy. See [docs/enterprise.md](docs/enterprise.md).
+- **QoS & service classes**: `ServiceClass::{Low,Normal,High}` per-tenant/subject concurrency, rows/bytes, timeouts and cancellation tokens, with SQLSTATEs `53400`/`57014`, `SHOW QOS`, admin `/qos` endpoints, metrics, and audit entries.
 - **CLI**: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret` exposes the admin surface for the running server.
-- See [docs/operations.md](docs/operations.md) for API examples and current first-slice limitations (in-memory key/audit/quota state, static role model, approximate SQL scope extraction, rows/bytes charged after execution).
+- See [docs/operations.md](docs/operations.md) and [docs/enterprise.md](docs/enterprise.md) for API examples and limitations (static JWT keys/no OIDC fetch, plain-TCP LDAP simple bind, no HSM, in-memory key/audit/quota state, rows/bytes charged after execution, QoS preemption boundaries).
+
+## Time Travel, CDC, Lakehouse & Transactions
+
+- **System + valid time**: durable row history with `AS OF <seq>`, plus `WITH VALID TIME (vf, vt)` tables and `FOR VALID_TIME CURRENT|ALL|AS OF` clauses that compose with system-time `AS OF`; schema encoding v8 with v1-v7 decode compatibility. See [docs/bitemporal.md](docs/bitemporal.md).
+- **CDC connectors**: `axion-cdc-connectors` tails NDJSON files (offset/dedupe checkpoints) and cursor-polling HTTP sources into tables, and delivers changefeeds to rotating JSONL or retrying webhook sinks with at-least-once cursor dispatch. See [docs/cdc-connectors.md](docs/cdc-connectors.md).
+- **Lakehouse**: local/HTTP object-store lakehouse with Parquet export/import (`axion-arrow --features parquet`), DataFusion provider (`--features datafusion`), and feature-gated CLI commands. See [docs/lakehouse.md](docs/lakehouse.md).
+- **Transactions & sharding**: per-session PGWire transactions, savepoints, `READ COMMITTED`/`REPEATABLE READ`/`SERIALIZABLE` snapshot semantics, token-route resharding and follower reads, plus DR replication/failover. See [docs/transactions.md](docs/transactions.md) and `docs/architecture.md`.
 
 ## Real-World Example Apps
 

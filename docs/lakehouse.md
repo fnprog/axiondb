@@ -41,9 +41,8 @@ with the column default or `NULL`.
 
 ## Limitations / design-only hooks
 
-- No external Parquet/Arrow/DataFusion dependency is allowed in the kernel. A future `ParquetHook`
-  can encode a manifest schema + segment batch to Parquet and register partition metadata in the
-  index epoch; the current format is deterministic and self-describing instead.
+- The kernel lakehouse format remains deterministic and self-describing and dependency-free;
+  Parquet and DataFusion integrations live in `axion-arrow` behind off-by-default features (below).
 - No compaction yet; each mutation appends a segment. Deleting all rows leaves tombstones in the
   segment log. Future compaction can rewrite old epochs into a new immutable epoch.
 - No cross-process lock; single-writer CAS on branch refs is enforced against the store's current
