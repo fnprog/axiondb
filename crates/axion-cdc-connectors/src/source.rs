@@ -73,6 +73,18 @@ fn process_record_line<E: Environment>(
         Ok(record) => record,
         Err(err) => return handle_record_error(err, line_no, report, strict),
     };
+    process_source_record(engine, mapping, checkpoint, report, line_no, &record, strict)
+}
+
+pub(crate) fn process_source_record<E: Environment>(
+    engine: &mut TableEngine<E>,
+    mapping: &SourceMapping,
+    checkpoint: &mut SourceCheckpoint,
+    report: &mut IngestReport,
+    line_no: u64,
+    record: &crate::mapping::SourceRecord,
+    strict: bool,
+) -> Result<(), ConnectorError> {
     if let Some(cursor) = &record.cursor {
         report.cursor_hint = Some(cursor.clone());
     }
@@ -82,7 +94,7 @@ fn process_record_line<E: Environment>(
             return Ok(());
         }
     }
-    match apply_record(engine, mapping, &record) {
+    match apply_record(engine, mapping, record) {
         Ok(outcome) => {
             if let Some(id) = &record.id {
                 checkpoint.mark_seen(id);
@@ -95,7 +107,7 @@ fn process_record_line<E: Environment>(
     }
 }
 
-fn handle_record_error(
+pub(crate) fn handle_record_error(
     err: ConnectorError,
     line_no: u64,
     report: &mut IngestReport,
