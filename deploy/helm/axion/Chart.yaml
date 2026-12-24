@@ -1,0 +1,11 @@
+apiVersion: v2
+name: axion
+description: Single-node AxionDB PGWire server with TLS, SCRAM/JWT auth, encrypted storage, and admin HTTP
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - database
+  - postgresql
+  - pgwire
+  - axiondb
