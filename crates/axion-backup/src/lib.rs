@@ -47,6 +47,7 @@ pub enum BackupError {
     Encryption(String),
     Schema(String),
     InvalidArgument(String),
+    Cancelled,
 }
 
 impl fmt::Display for BackupError {
@@ -62,6 +63,7 @@ impl fmt::Display for BackupError {
             BackupError::Encryption(msg) => write!(f, "backup encryption error: {msg}"),
             BackupError::Schema(msg) => write!(f, "backup schema error: {msg}"),
             BackupError::InvalidArgument(msg) => write!(f, "invalid backup argument: {msg}"),
+            BackupError::Cancelled => write!(f, "backup cancelled"),
         }
     }
 }
@@ -229,6 +231,36 @@ impl Eq for BackupOptions {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupResult {
     pub manifest: BackupManifest,
+    pub blobs_written: usize,
+    pub blobs_reused: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupPhase {
+    Preparing,
+    Copying,
+    Committing,
+    Complete,
+}
+
+impl BackupPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackupPhase::Preparing => "preparing",
+            BackupPhase::Copying => "copying",
+            BackupPhase::Committing => "committing",
+            BackupPhase::Complete => "complete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupProgress {
+    pub phase: BackupPhase,
+    /// Files processed so far.
+    pub files: usize,
+    /// Plaintext bytes processed so far.
+    pub bytes: u64,
     pub blobs_written: usize,
     pub blobs_reused: usize,
 }
@@ -1034,6 +1066,28 @@ struct BackupMetadata {
     schemas: Vec<BackupSchema>,
 }
 
+fn report_progress(
+    progress: &mut dyn FnMut(&BackupProgress) -> bool,
+    phase: BackupPhase,
+    files: usize,
+    bytes: u64,
+    blobs_written: usize,
+    blobs_reused: usize,
+) -> Result<(), BackupError> {
+    let update = BackupProgress {
+        phase,
+        files,
+        bytes,
+        blobs_written,
+        blobs_reused,
+    };
+    if progress(&update) {
+        Ok(())
+    } else {
+        Err(BackupError::Cancelled)
+    }
+}
+
 fn create_backup<S: Environment, R: Environment>(
     source_env: &mut S,
     repo_env: &mut R,
@@ -1041,6 +1095,7 @@ fn create_backup<S: Environment, R: Environment>(
     metadata: BackupMetadata,
     mut source_files: Vec<SourceFileSpec>,
     options: &BackupOptions,
+    progress: &mut dyn FnMut(&BackupProgress) -> bool,
 ) -> Result<BackupResult, BackupError> {
     let key_ref = match &options.key_provider {
         Some(provider) => KeyRef::Provider(provider.as_ref()),
@@ -1074,6 +1129,9 @@ fn create_backup<S: Environment, R: Environment>(
     let mut entries = Vec::with_capacity(source_files.len());
     let mut blobs_written = 0usize;
     let mut blobs_reused = 0usize;
+    let mut processed_files = 0usize;
+    let mut processed_bytes = 0u64;
+    report_progress(progress, BackupPhase::Preparing, 0, 0, 0, 0)?;
     for spec in source_files {
         if !valid_suffix(&spec.suffix) {
             return Err(BackupError::InvalidArgument(format!(
@@ -1112,7 +1170,26 @@ fn create_backup<S: Environment, R: Environment>(
             blob: key_name,
             encrypted,
         });
+        processed_files += 1;
+        processed_bytes = processed_bytes.saturating_add(size);
+        report_progress(
+            progress,
+            BackupPhase::Copying,
+            processed_files,
+            processed_bytes,
+            blobs_written,
+            blobs_reused,
+        )?;
     }
+    // A cancelled backup must never commit a manifest; unreferenced blobs may remain.
+    report_progress(
+        progress,
+        BackupPhase::Committing,
+        processed_files,
+        processed_bytes,
+        blobs_written,
+        blobs_reused,
+    )?;
     let manifest = BackupManifest {
         format_version: MANIFEST_VERSION,
         backup_id: next_id,
@@ -1132,6 +1209,13 @@ fn create_backup<S: Environment, R: Environment>(
     let encoded = encode_manifest_bytes(&manifest)?;
     let path = manifest_path(repo_prefix, next_id);
     write_maybe_encrypted(repo_env, &path, key_ref, &encoded)?;
+    let _ = progress(&BackupProgress {
+        phase: BackupPhase::Complete,
+        files: processed_files,
+        bytes: processed_bytes,
+        blobs_written,
+        blobs_reused,
+    });
     Ok(BackupResult {
         manifest,
         blobs_written,
@@ -1152,6 +1236,30 @@ pub fn backup_table_engine<S: Environment, E: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
+    backup_table_engine_with_progress(
+        source_env,
+        engine,
+        repo_env,
+        repo_prefix,
+        options,
+        |_| true,
+    )
+}
+
+/// Same as `backup_table_engine`, reporting progress and supporting cooperative
+/// cancellation: returning `false` from `progress` stops between files/blobs with
+/// `BackupError::Cancelled` before any manifest is committed.
+pub fn backup_table_engine_with_progress<S: Environment, E: Environment, R: Environment, F>(
+    source_env: &mut S,
+    engine: &mut TableEngine<E>,
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+    mut progress: F,
+) -> Result<BackupResult, BackupError>
+where
+    F: FnMut(&BackupProgress) -> bool,
+{
     if engine.any_transaction_active() {
         return Err(BackupError::InvalidArgument(
             "cannot create a backup while a transaction is active".to_string(),
@@ -1209,7 +1317,15 @@ pub fn backup_table_engine<S: Environment, E: Environment, R: Environment>(
         catalog_fingerprint: catalog.fingerprint,
         schemas,
     };
-    create_backup(source_env, repo_env, repo_prefix, metadata, files, options)
+    create_backup(
+        source_env,
+        repo_env,
+        repo_prefix,
+        metadata,
+        files,
+        options,
+        &mut progress,
+    )
 }
 
 // Prefixes are not exposed on TableEngine; keep the path built in one place via an
@@ -1227,12 +1343,33 @@ pub fn backup_table_engine_owned<E: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
+    backup_table_engine_owned_with_progress(engine, repo_env, repo_prefix, options, |_| true)
+}
+
+/// Progress/cancellation variant of `backup_table_engine_owned`.
+pub fn backup_table_engine_owned_with_progress<E: Environment, R: Environment, F>(
+    engine: &mut TableEngine<E>,
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+    mut progress: F,
+) -> Result<BackupResult, BackupError>
+where
+    F: FnMut(&BackupProgress) -> bool,
+{
     let mut source_env = engine.take_owned_env().ok_or_else(|| {
         BackupError::InvalidArgument(
             "engine does not own an Environment; provide a read source Environment".to_string(),
         )
     })?;
-    let result = backup_table_engine(&mut source_env, engine, repo_env, repo_prefix, options);
+    let result = backup_table_engine_with_progress(
+        &mut source_env,
+        engine,
+        repo_env,
+        repo_prefix,
+        options,
+        &mut progress,
+    );
     engine.restore_owned_env(source_env);
     result
 }
@@ -1246,6 +1383,21 @@ pub fn backup_row_store<S: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
+    backup_row_store_with_progress(source_env, store, repo_env, repo_prefix, options, |_| true)
+}
+
+/// Progress/cancellation variant of `backup_row_store`.
+pub fn backup_row_store_with_progress<S: Environment, R: Environment, F>(
+    source_env: &mut S,
+    store: &mut RowStore<S>,
+    repo_env: &mut R,
+    repo_prefix: &str,
+    options: &BackupOptions,
+    mut progress: F,
+) -> Result<BackupResult, BackupError>
+where
+    F: FnMut(&BackupProgress) -> bool,
+{
     store.flush()?;
     let checkpoint_lsn = store.checkpoint_lsn();
     let wal_generation = store.wal_generation();
@@ -1285,7 +1437,15 @@ pub fn backup_row_store<S: Environment, R: Environment>(
         catalog_fingerprint: 0,
         schemas: Vec::new(),
     };
-    create_backup(source_env, repo_env, repo_prefix, metadata, files, options)
+    create_backup(
+        source_env,
+        repo_env,
+        repo_prefix,
+        metadata,
+        files,
+        options,
+        &mut progress,
+    )
 }
 
 fn select_manifest_for_restore<R: Environment>(

@@ -303,11 +303,14 @@ Example config shape:
 - `shutdown_grace_ms`: maximum drain time for active handlers on graceful shutdown
   (default `5000`; `0` detaches immediately).
 - `online_backup_repo` / `online_backup_prefix` / `online_backup_incremental` /
+  `online_backup_async` / `online_backup_max_jobs` /
   `online_backup_key_file` / `online_backup_key_env`: optional online backup configuration.
-  `online_backup_repo` enables the admin `POST /backups` and `GET /backups` endpoints and
-  points the server at the same repository layout used by the offline CLI. `online_backup_prefix`
-  defaults to `axion`. `online_backup_incremental`
+  `online_backup_repo` enables the admin `POST /backups`, `GET /backups`, and
+  `/backups/jobs` endpoints and points the server at the same repository layout used by the
+  offline CLI. `online_backup_prefix` defaults to `axion`. `online_backup_incremental`
   defaults to `false` (the first incremental request still creates a full backup).
+  `online_backup_async` defaults to `false` (request body `{"async":true|false}` overrides per
+  request); `online_backup_max_jobs` caps retained terminal job records (default `100`).
   `online_backup_key_file` or `online_backup_key_env` (mutually exclusive) supplies the
   encrypted backup key ring; the server reuses `data_key_file` / `data_key_env` for an
   encrypted data-directory source environment. Validate the repository path and key ring at
@@ -456,28 +459,57 @@ self-contained manifests. Encrypted backups encrypt blobs and manifests with
 XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
 
 **Online backups (no downtime):** `axion serve` can create backups while running when
-`online_backup_repo` is configured. The admin endpoint acquires the same `TableEngine` mutex
-as PGWire SQL execution, flushes/syncs the WAL, and uses `backup_table_engine` (including the
-engine's `EncryptedEnv` when the data directory is encrypted). SQL queries and writes wait for
-the copy to finish; if any session transaction is active the request is rejected with `409`
-instead of taking an inconsistent snapshot. `axion serve` still holds `.axion.lock`, and the
-in-process online backup does not reacquire it, so it works while the server runs. Register the
-required keys before enabling in production; examples:
+`online_backup_repo` is configured. The admin endpoint or background backup worker acquires
+the same `TableEngine` mutex as PGWire SQL execution, flushes/syncs the WAL, and uses
+`backup_table_engine` (including the engine's `EncryptedEnv` when the data directory is
+encrypted). SQL queries and writes wait for the copy to finish; if any session transaction is
+active the synchronous request is rejected with `409` (an asynchronous job fails with a safe
+error) instead of taking an inconsistent snapshot. `POST /backups` defaults to synchronous
+(`201` after the copy); `{"async":true}` returns `202` immediately with a `job_id` plus the
+repository `location` and does not block the HTTP handler, while the job runs on a worker
+thread and SQL still pauses during the engine-locked copy. `GET /backups/jobs` /
+`GET /backups/jobs/{id}` expose monotonic job ids, states
+(`queued|running|succeeded|failed|cancelled`), progress (`phase/files/bytes/blobs_written/
+blobs_reused`), timestamps, result, and safe error; `POST /backups/jobs/{id}/cancel`
+cooperatively cancels between files/blobs and never commits a new manifest (unreferenced
+blobs may remain for pruning). All non-health admin routes require the admin bearer token.
+`axion serve` still holds `.axion.lock`, and the in-process online backup does not reacquire
+it, so it works while the server runs. Register the required keys before enabling in
+production; examples:
 
 ```sh
 # server config snippet (online_backup_key_file mode, or use online_backup_key_env)
 # "online_backup_repo": "/var/backups/axion",
 # "online_backup_prefix": "axion",
 # "online_backup_incremental": true,
+# "online_backup_async": false,
+# "online_backup_max_jobs": 100,
 # "online_backup_key_file": "/etc/axion/backup.key"
 curl -fsS -X POST http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"incremental":true}'
 # -> 201 {"backup_id":1,"kind":"full","checkpoint_lsn":...,"backup_lsn":...,"files":...,"blobs_written":...,"blobs_reused":...}
+curl -fsS -X POST http://127.0.0.1:9090/backups \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"incremental":true,"async":true}'
+# -> 202 {"job_id":1,"state":"queued","location":"/var/backups/axion",...}
+curl -fsS http://127.0.0.1:9090/backups/jobs/1 \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+# -> 200 {"job_id":1,"state":"running","progress":{"phase":"copying","files":...},...}
+curl -fsS -X POST http://127.0.0.1:9090/backups/jobs/1/cancel \
+  -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
+# -> 200 {...}; job ends cancelled without committing a manifest
 curl -fsS http://127.0.0.1:9090/backups \
   -H "Authorization: Bearer $AXION_ADMIN_TOKEN"
 ```
+
+Backup job metrics: `pgwire_online_backup_jobs_created_total`,
+`pgwire_online_backup_jobs_completed_total{state="succeeded|failed|cancelled"}`,
+`pgwire_online_backup_jobs_cancel_requests_total`, plus existing
+`pgwire_online_backups_total` / `pgwire_online_backup_failures_total`; job state
+transitions are appended to the audit log with secret-free messages.
 
 Online backups write the same repository (`manifests/` + `blobs/`) as the offline CLI, so
 `axion backup verify|list|prune`/`restore` operate on them offline (after stopping the server

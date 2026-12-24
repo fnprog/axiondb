@@ -45,7 +45,8 @@ pub use ldap::{
 };
 pub use oidc::{HttpResponse, OidcConfig, OidcHttpTransport, OidcRuntime, StdOidcHttpTransport};
 pub use online_backup::{
-    OnlineBackupConfig, OnlineBackupError, OnlineBackupSummary,
+    OnlineBackupConfig, OnlineBackupError, OnlineBackupJob, OnlineBackupJobProgress,
+    OnlineBackupJobState, OnlineBackupSummary, DEFAULT_MAX_JOB_HISTORY,
 };
 use online_backup::{EngineOnlineBackup, OnlineBackupHook};
 pub use protocol::{
@@ -256,6 +257,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
                 Arc::new(EngineOnlineBackup::new(
                     Arc::clone(&engine),
                     backup_config.clone(),
+                    Arc::clone(&metrics),
+                    Arc::clone(&audit),
                 )) as Arc<dyn OnlineBackupHook>
             });
         Ok(Self {
