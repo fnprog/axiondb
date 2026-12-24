@@ -120,7 +120,7 @@ cargo test -p axion-wal --test dst_crash_recovery
 - **Admin HTTP/JSON** (`PgServer::spawn_admin_http_server`): `GET /health`, `/metrics`, `/config`, `/audit`, `/keys`, `/quotas`; `POST /keys/{id}/revoke`, `POST /quotas/reset`, `POST /quotas/{subject}/reset`. Optional bearer token via `with_admin_token` is required on everything except `/health`. SQL introspection: `SHOW API_KEYS` (admin) and `SHOW QUOTAS` (own subject; admin sees all).
 - **Enterprise auth & key management**: JWT HS256/RS256/ES256 validation with static keys/JWKS or OIDC discovery/JWKS fetch over std HTTP(S) with ETag/expiry/NextUpdate caching, unknown-kid refresh/rotation, and fail-closed errors; issuer/audience/expiry/nbf checks, role/tenant/RLS/service-class claim mapping; pluggable password and LDAP v3 authenticators with simple bind, StartTLS/LDAPS via rustls, and search/bind-or-search group lookup from directory attributes; KMS-style key providers (in-memory/env/file) with envelope encryption, rotation/rewrap hooks, and FIPS fail-closed policy. See [docs/enterprise.md](docs/enterprise.md).
 - **QoS & service classes**: `ServiceClass::{Low,Normal,High}` per-tenant/subject concurrency, rows/bytes, timeouts and cancellation tokens, with SQLSTATEs `53400`/`57014`, `SHOW QOS`, admin `/qos` endpoints, metrics, and audit entries.
-- **CLI**: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret` exposes the admin surface for the running server.
+- **CLI**: `axion serve --config serve.json` configures production PGWire, TLS, SCRAM users, JWT/OIDC, encrypted storage, and admin HTTP; CLI flags override config values. See the schema below for the fail-closed startup rules.
 - See [docs/operations.md](docs/operations.md) and [docs/enterprise.md](docs/enterprise.md) for API examples and limitations (OIDC sync-refresh/no redirects/no bundled CA store, LDAP no SASL/referrals/complex filters, no HSM, in-memory key/audit/quota state, rows/bytes charged after execution, QoS preemption boundaries).
 
 ## Time Travel, CDC, Lakehouse & Transactions
@@ -204,6 +204,57 @@ axion search list --data-dir ./search_data
 CLI snapshots are written atomically as `search_<name>.snap` in `--data-dir` and reload on every
 invocation; `--clusters auto|none|<n>`, `--nprobe`, `--rerank none|<n>`, `--k1`, and `--b`
 configure the deterministic BM25/vector index.
+
+### Production `axion serve`
+
+`axion serve --config <serve.json> [override flags...]` accepts a strict JSON object.
+Unknown keys, duplicate keys, wrong types, bad TLS/credential files, and insecure
+non-loopback binds fail with a non-zero exit before binding or opening the data dir.
+The config parser is std-only; no new dependencies were added.
+
+| JSON key | Type | Meaning |
+| --- | --- | --- |
+| `addr` | string | PGWire listen `host:port` (default `127.0.0.1:5432`) |
+| `data_dir` | string | Storage directory (default `./axion_data`) |
+| `maintenance_interval_ms` | u64 | Background checkpoint interval (default `1000`, `0` disables) |
+| `admin_addr` | string | Optional admin HTTP/JSON `host:port` (plain HTTP, no TLS) |
+| `admin_token` | string | Optional bearer token for admin endpoints except `/health` |
+| `tls_cert`, `tls_key` | string | PEM certificate chain and private key; must be set as a pair |
+| `require_tls` | bool | Require TLS on every PGWire connection (default: `true` when cert/key set) |
+| `users` | array of strings | SCRAM users as `user:role:password` (`read_only`, `read_write`, `admin`) |
+| `user_file` | string | File with `user:role:password` lines (blank lines and `#` comments skipped) |
+| `jwt_hs256_secret` / `jwt_hs256_secret_file` | string | JWT HS256 shared secret (mutually exclusive; file trailing newline trimmed) |
+| `jwks_file` | string | Static JWKS JSON file for JWT verification |
+| `oidc_discovery_url` | string | OIDC discovery document URL (JWKS fetched via discovery) |
+| `oidc_tls_ca_file` | string | Optional CA PEM trusted for HTTPS OIDC/JWKS; requires `oidc_discovery_url` |
+| `jwt_issuer`, `jwt_audience` | string | Expected JWT issuer (also OIDC discovery issuer) and audience |
+| `data_key_file` / `data_key_env` | string | 64-hex XChaCha20-Poly1305 key (file or env var; mutually exclusive) enabling `EncryptedEnv` storage |
+| `require_auth` | bool | Refuse startup unless SCRAM users or JWT/OIDC auth is configured |
+
+CLI override flags mirror the keys: `--addr`, `--data-dir`, `--maintenance-interval-ms`,
+`--admin-addr`, `--admin-token`, `--tls-cert`, `--tls-key`, `--require-tls`, repeatable
+`--user user:role:password` (replaces config `users`), `--user-file`,
+`--jwt-hs256-secret`, `--jwt-hs256-secret-file`, `--jwks-file`, `--oidc-discovery-url`,
+`--oidc-tls-ca-file`, `--jwt-issuer`, `--jwt-audience`, `--data-key-file`,
+`--data-key-env`, `--require-auth`, and `--allow-insecure`. `allow_insecure` is CLI-only.
+
+Fail-closed behavior:
+
+- Non-loopback `addr` (anything other than `127.0.0.0/8`, `::1`, or literal `localhost`)
+  requires TLS cert/key with `require_tls` enabled, unless `--allow-insecure` is passed.
+- Non-loopback `admin_addr` requires a non-empty `admin_token` (no `--allow-insecure` bypass).
+- `tls_cert`/`tls_key` must be paired and parse via `load_tls_config`; `require_tls` without
+  cert/key fails. Non-loopback with explicit `require_tls: false` is refused unless
+  `--allow-insecure`.
+- On Unix, `user_file` must be a regular file with no group/other permission bits
+  (`chmod 600`); duplicates across `users`/`user_file` and invalid roles/lines fail.
+- JWT settings without a key source or OIDC discovery fail; `require_auth` without SCRAM/JWT
+  fails. Errors exit non-zero before bind.
+- Without `data_key_file`/`data_key_env`, storage stays plaintext. With a key, the server
+  runs `PgServer<EncryptedEnv<OsEnv>>` with the same `TableEngine` schema.
+- Known limitation: `PgServer` in this tree exposes only `serve_forever` (no
+  `serve_with_shutdown`/shutdown handle), so graceful SIGINT/SIGTERM drain is not wired;
+  signals use default process termination.
 
 ### HTTP (`axion-sync-server`)
 
