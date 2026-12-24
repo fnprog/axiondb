@@ -60,7 +60,7 @@ pub struct MetricSample {
 
 #[derive(Debug, Default)]
 struct MetricsState {
-    samples: BTreeMap<MetricKey, MetricValue>,
+    samples: BTreeMap<String, BTreeMap<BTreeMap<String, String>, MetricValue>>,
     revision: u64,
     dirty: bool,
 }
@@ -84,17 +84,20 @@ impl Metrics {
         Self::default()
     }
 
-    fn key(name: &str, labels: &[(&str, &str)]) -> MetricKey {
-        MetricKey {
-            name: name.to_string(),
-            labels: label_map(labels),
+    fn sample_map_mut<'a>(
+        state: &'a mut MetricsState,
+        name: &str,
+    ) -> &'a mut BTreeMap<BTreeMap<String, String>, MetricValue> {
+        if !state.samples.contains_key(name) {
+            state.samples.insert(name.to_string(), BTreeMap::new());
         }
+        state.samples.get_mut(name).unwrap()
     }
 
-    pub fn inc(&self, name: &str, labels: &[(&str, &str)], delta: u64) {
-        let key = Self::key(name, labels);
-        let mut state = self.lock();
-        let existing = match state.samples.entry(key) {
+    fn inc_locked(state: &mut MetricsState, name: &str, labels: &[(&str, &str)], delta: u64) {
+        let labels = label_map(labels);
+        let samples = Self::sample_map_mut(state, name);
+        let existing = match samples.entry(labels) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 debug_assert_eq!(entry.get().kind, MetricKind::Counter);
                 let slot = entry.get_mut();
@@ -110,15 +113,32 @@ impl Metrics {
             }
         };
         if !existing || delta > 0 {
-            mark_dirty(&mut state);
+            mark_dirty(state);
+        }
+    }
+
+    pub fn inc(&self, name: &str, labels: &[(&str, &str)], delta: u64) {
+        let mut state = self.lock();
+        Self::inc_locked(&mut state, name, labels, delta);
+    }
+
+    /// Applies multiple counter increments under a single registry lock.
+    pub fn inc_many(&self, updates: &[(&str, &[(&str, &str)], u64)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for (name, labels, delta) in updates {
+            Self::inc_locked(&mut state, name, labels, *delta);
         }
     }
 
     pub fn set(&self, name: &str, labels: &[(&str, &str)], value: u64) {
-        let key = Self::key(name, labels);
+        let labels = label_map(labels);
         let mut state = self.lock();
-        let previous = state.samples.get(&key).copied();
-        let entry = state.samples.entry(key).or_insert(MetricValue {
+        let samples = Self::sample_map_mut(&mut state, name);
+        let previous = samples.get(&labels).copied();
+        let entry = samples.entry(labels).or_insert(MetricValue {
             kind: MetricKind::Gauge,
             value,
         });
@@ -135,21 +155,29 @@ impl Metrics {
     }
 
     pub fn get(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
-        let key = Self::key(name, labels);
-        self.lock().samples.get(&key).map_or(0, |v| v.value)
+        let labels = label_map(labels);
+        let state = self.lock();
+        state
+            .samples
+            .get(name)
+            .and_then(|samples| samples.get(&labels))
+            .map_or(0, |value| value.value)
     }
 
     pub fn snapshot(&self) -> Vec<MetricSample> {
-        self.lock()
-            .samples
-            .iter()
-            .map(|(key, value)| MetricSample {
-                name: key.name.clone(),
-                kind: value.kind,
-                labels: key.labels.clone(),
-                value: value.value,
-            })
-            .collect()
+        let state = self.lock();
+        let mut out = Vec::new();
+        for (name, samples) in &state.samples {
+            for (labels, value) in samples {
+                out.push(MetricSample {
+                    name: name.clone(),
+                    kind: value.kind,
+                    labels: labels.clone(),
+                    value: value.value,
+                });
+            }
+        }
+        out
     }
 
     /// True when counters/gauges changed since the last successful persistence/load.
@@ -391,26 +419,30 @@ fn mark_dirty(state: &mut MetricsState) {
 
 fn render_json(state: &MetricsState) -> String {
     let mut out = String::from("{\"metrics\":[");
-    for (idx, (key, value)) in state.samples.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"name\":\"");
-        json_escape_into(&mut out, &key.name);
-        out.push_str("\",\"kind\":\"");
-        out.push_str(value.kind.as_str());
-        out.push_str("\",\"labels\":{");
-        for (label_idx, (label_key, label_value)) in key.labels.iter().enumerate() {
-            if label_idx > 0 {
+    let mut idx = 0usize;
+    for (name, samples) in &state.samples {
+        for (labels, value) in samples {
+            if idx > 0 {
                 out.push(',');
             }
-            out.push('"');
-            json_escape_into(&mut out, label_key);
-            out.push_str("\":\"");
-            json_escape_into(&mut out, label_value);
-            out.push('"');
+            idx += 1;
+            out.push_str("{\"name\":\"");
+            json_escape_into(&mut out, name);
+            out.push_str("\",\"kind\":\"");
+            out.push_str(value.kind.as_str());
+            out.push_str("\",\"labels\":{");
+            for (label_idx, (label_key, label_value)) in labels.iter().enumerate() {
+                if label_idx > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                json_escape_into(&mut out, label_key);
+                out.push_str("\":\"");
+                json_escape_into(&mut out, label_value);
+                out.push('"');
+            }
+            let _ = write!(out, "}},\"value\":{}}}", value.value);
         }
-        let _ = write!(out, "}},\"value\":{}}}", value.value);
     }
     out.push_str("]}");
     out
@@ -494,6 +526,27 @@ mod tests {
         let json = metrics.to_json();
         let expected = "{\"metrics\":[{\"name\":\"active_connections\",\"kind\":\"gauge\",\"labels\":{},\"value\":3},{\"name\":\"queries_total\",\"kind\":\"counter\",\"labels\":{\"role\":\"admin\"},\"value\":5},{\"name\":\"queries_total\",\"kind\":\"counter\",\"labels\":{\"role\":\"reader\"},\"value\":2}]}";
         assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn test_metrics_inc_many_matches_individual_increments() {
+        let a = Metrics::new();
+        a.inc("q", &[], 1);
+        a.inc("q", &[("class", "normal")], 1);
+        a.inc("q", &[], 2);
+        a.set("active", &[], 5);
+        let b = Metrics::new();
+        b.inc_many(&[
+            ("q", &[], 1),
+            ("q", &[("class", "normal")], 1),
+            ("q", &[], 2),
+        ]);
+        b.set("active", &[], 5);
+        assert_eq!(a.to_json(), b.to_json());
+        assert_eq!(b.get("q", &[]), 3);
+        assert!(b.is_dirty());
+        b.inc_many(&[]);
+        assert_eq!(a.snapshot(), b.snapshot());
     }
 
     #[test]

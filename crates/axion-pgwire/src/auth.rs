@@ -2295,6 +2295,13 @@ fn scope_allows(scopes: &[String], name: &str) -> bool {
 
 /// Authorizes `sql` using the session's role and optional table/index scopes.
 pub fn check_session_sql_permission(session: &PgSession, sql: &str) -> Result<(), String> {
+    // Admin sessions without scopes may execute every statement kind; skip lexing.
+    if session.role == PgRole::Admin
+        && session.table_scopes.is_empty()
+        && session.index_scopes.is_empty()
+    {
+        return Ok(());
+    }
     check_sql_permission(session.role, sql)?;
     if !session.table_scopes.is_empty() {
         for table in extract_table_refs(sql)? {

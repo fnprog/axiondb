@@ -398,36 +398,59 @@ impl QuotaRegistry {
     ) -> Result<(), QuotaExceeded> {
         let mut state = self.lock();
         let limits = Self::effective_limits(&state, subject, tenant, role);
-        let current = state.usage.get(subject).copied().unwrap_or_default();
-        Self::check(
-            subject,
-            QuotaResource::Queries,
-            current.queries,
-            delta.queries,
-            limits.max_queries,
-        )?;
-        Self::check(
-            subject,
-            QuotaResource::Rows,
-            current.rows,
-            delta.rows,
-            limits.max_rows,
-        )?;
-        Self::check(
-            subject,
-            QuotaResource::Bytes,
-            current.bytes,
-            delta.bytes,
-            limits.max_bytes,
-        )?;
-        let entry = if let Some(entry) = state.usage.get_mut(subject) {
-            entry
+        if let Some(entry) = state.usage.get_mut(subject) {
+            Self::check(
+                subject,
+                QuotaResource::Queries,
+                entry.queries,
+                delta.queries,
+                limits.max_queries,
+            )?;
+            Self::check(
+                subject,
+                QuotaResource::Rows,
+                entry.rows,
+                delta.rows,
+                limits.max_rows,
+            )?;
+            Self::check(
+                subject,
+                QuotaResource::Bytes,
+                entry.bytes,
+                delta.bytes,
+                limits.max_bytes,
+            )?;
+            entry.queries = entry.queries.saturating_add(delta.queries);
+            entry.rows = entry.rows.saturating_add(delta.rows);
+            entry.bytes = entry.bytes.saturating_add(delta.bytes);
         } else {
-            state.usage.entry(subject.to_string()).or_default()
-        };
-        entry.queries = entry.queries.saturating_add(delta.queries);
-        entry.rows = entry.rows.saturating_add(delta.rows);
-        entry.bytes = entry.bytes.saturating_add(delta.bytes);
+            let current = QuotaUsage::default();
+            Self::check(
+                subject,
+                QuotaResource::Queries,
+                current.queries,
+                delta.queries,
+                limits.max_queries,
+            )?;
+            Self::check(
+                subject,
+                QuotaResource::Rows,
+                current.rows,
+                delta.rows,
+                limits.max_rows,
+            )?;
+            Self::check(
+                subject,
+                QuotaResource::Bytes,
+                current.bytes,
+                delta.bytes,
+                limits.max_bytes,
+            )?;
+            let entry = state.usage.entry(subject.to_string()).or_default();
+            entry.queries = entry.queries.saturating_add(delta.queries);
+            entry.rows = entry.rows.saturating_add(delta.rows);
+            entry.bytes = entry.bytes.saturating_add(delta.bytes);
+        }
         mark_dirty(&mut state);
         Ok(())
     }

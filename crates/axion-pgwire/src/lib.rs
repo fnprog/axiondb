@@ -60,7 +60,7 @@ use protocol::{serve_stream_with_committer_config, GroupCommitter};
 
 pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
-    committer: GroupCommitter,
+    committer: GroupCommitter<E>,
     engine: Arc<Mutex<TableEngine<E>>>,
     online_backup: Option<Arc<dyn OnlineBackupHook>>,
     metrics: Arc<Metrics>,
@@ -264,7 +264,12 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             config.max_connections.unwrap_or(0) as u64,
         );
 
-        let committer = GroupCommitter::spawn_with_metrics(Arc::clone(&engine), Arc::clone(&metrics));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let committer = GroupCommitter::spawn_with_metrics(
+            Arc::clone(&engine),
+            Arc::clone(&metrics),
+            Arc::clone(&active_connections),
+        );
         let online_backup: Option<Arc<dyn OnlineBackupHook>> =
             match config.online_backup.as_ref() {
                 Some(backup_config) => {
@@ -289,7 +294,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             metrics,
             audit,
             config: Arc::new(RwLock::new(config)),
-            active_connections: Arc::new(AtomicUsize::new(0)),
+            active_connections,
             _marker: std::marker::PhantomData,
         })
     }
@@ -514,7 +519,10 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     }
 
     /// Accepts and handles a single client connection synchronously on the calling thread.
-    pub fn accept_one(&self) -> io::Result<()> {
+    pub fn accept_one(&self) -> io::Result<()>
+    where
+        E::File: Send,
+    {
         let (mut stream, _peer) = self.listener.accept()?;
         let config = self.config_snapshot();
         apply_socket_timeouts(&stream, &config)?;
