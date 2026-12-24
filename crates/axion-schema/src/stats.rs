@@ -727,6 +727,7 @@ mod tests {
             next_index_id: 1,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            valid_time: None,
         }
     }
 
