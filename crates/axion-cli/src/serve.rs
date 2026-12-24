@@ -752,6 +752,34 @@ fn parse_data_key(raw: &str, source: &str) -> Result<CryptoKey, String> {
     Ok(key)
 }
 
+/// Loads an optional 64-hex XChaCha20-Poly1305 data key from a file or env var.
+/// Shared by `axion serve` and offline backup/restore/verify commands.
+pub(crate) fn load_data_key_sources(
+    file: Option<&Path>,
+    env_var: Option<&str>,
+) -> Result<Option<CryptoKey>, String> {
+    match (file, env_var) {
+        (Some(_), Some(_)) => {
+            Err("specify only one of --data-key-file or --data-key-env".to_string())
+        }
+        (Some(path), None) => {
+            let raw = fs::read_to_string(path).map_err(|e| {
+                format!("failed to read --data-key-file {}: {e}", path.display())
+            })?;
+            parse_data_key(raw.trim(), &format!("--data-key-file {}", path.display())).map(Some)
+        }
+        (None, Some(var)) => {
+            if var.is_empty() {
+                return Err("--data-key-env must not be empty".to_string());
+            }
+            let raw = std::env::var(var)
+                .map_err(|_| format!("environment variable {var} for data_key_env is not set"))?;
+            parse_data_key(raw.trim(), &format!("environment variable {var}")).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 fn parse_user_role(role: &str, context: &str) -> Result<PgRole, String> {
     match role {
         "read_only" => Ok(PgRole::ReadOnly),
@@ -943,25 +971,7 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
 }
 
 fn load_data_key(cfg: &ServeConfig) -> Result<Option<CryptoKey>, String> {
-    match (&cfg.data_key_file, &cfg.data_key_env) {
-        (Some(_), Some(_)) => {
-            Err("specify only one of data_key_file or data_key_env".to_string())
-        }
-        (Some(path), None) => {
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read data_key_file {}: {e}", path.display()))?;
-            parse_data_key(raw.trim(), &format!("data_key_file {}", path.display())).map(Some)
-        }
-        (None, Some(var)) => {
-            if var.is_empty() {
-                return Err("data_key_env must not be empty".to_string());
-            }
-            let raw = std::env::var(var)
-                .map_err(|_| format!("environment variable {var} for data_key_env is not set"))?;
-            parse_data_key(raw.trim(), &format!("environment variable {var}")).map(Some)
-        }
-        (None, None) => Ok(None),
-    }
+    load_data_key_sources(cfg.data_key_file.as_deref(), cfg.data_key_env.as_deref())
 }
 
 fn validate_state_file_path(key: &str, path: &Path) -> Result<(), String> {
@@ -1159,6 +1169,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
             "warning: --allow-insecure permits non-loopback plaintext binds; do not use in production"
         );
     }
+    let _data_lock = crate::lock::DataDirLock::acquire(&cfg.data_dir)
+        .map_err(|e| format!("cannot start server: {e}"))?;
     match prepared.data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())

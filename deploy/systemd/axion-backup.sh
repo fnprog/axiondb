@@ -13,6 +13,7 @@ KEEP="${AXION_BACKUP_KEEP:-7}"
 RUN_USER="${AXION_RUN_USER:-axion}"
 
 : "${AXION_BACKUP_KEY:?AXION_BACKUP_KEY key ring is required (active=<id>;<id>=<64-hex>)}"
+: "${AXION_DATA_KEY:?AXION_DATA_KEY 64-hex data key is required (load /etc/axion/axion.env)}"
 
 run_axion() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -45,6 +46,7 @@ run_axion backup create \
     --repo "$REPO" \
     --prefix "$PREFIX" \
     --incremental \
+    --data-key-env AXION_DATA_KEY \
     --key-env AXION_BACKUP_KEY
 
 run_axion backup verify \

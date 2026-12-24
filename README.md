@@ -111,7 +111,26 @@ cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./axion_resto
 cargo run -p axion-cli -- backup prune --repo ./axion_backup --keep 3
 ```
 
-See `docs/backup.md` for repository layout, library APIs, PITR, encryption, and limitations.
+Encrypted offline workflow (same data key semantics as `axion serve`; separate backup key):
+
+```sh
+export AXION_DATA_KEY='<64-hex-data-key>'      # or --data-key-file <path>
+export AXION_BACKUP_KEY='active=b1;b1=<64-hex>' # backup repository key ring
+cargo run -p axion-cli -- backup create --data-dir ./axion_data --repo ./axion_backup \
+  --incremental --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
+cargo run -p axion-cli -- backup verify --repo ./axion_backup --key-env AXION_BACKUP_KEY
+cargo run -p axion-cli -- restore --repo ./axion_backup --data-dir ./axion_restored \
+  --data-key-env AXION_DATA_KEY --key-env AXION_BACKUP_KEY
+cargo run -p axion-cli -- verify --data-dir ./axion_data --prefix axion --data-key-env AXION_DATA_KEY
+cargo run -p axion-cli -- verify --data-dir ./axion_data --prefix axion --repair --data-key-env AXION_DATA_KEY
+```
+
+`serve`, `backup create`, `restore`, and `verify`/repair hold an exclusive advisory lock on
+`<data_dir>/.axion.lock`, so concurrent server/offline operations fail fast. `restore` refuses
+a non-empty target directory unless `--force` is passed; `--force` only overwrites/cleans
+target-prefix files and leaves unrelated files alone. Without `--data-key-file`/
+`--data-key-env`, offline tooling operates on plaintext data directories as before. See
+`docs/backup.md` for repository layout, library APIs, PITR, encryption, and limitations.
 
 Reproduce a specific failure seed in the test suite:
 
