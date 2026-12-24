@@ -574,17 +574,6 @@ pub struct HistoryRecord {
     pub row: Vec<Value>,
 }
 
-fn encode_history_value(op: HistoryOp, row: &[Value]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(match op {
-        HistoryOp::Insert => 1,
-        HistoryOp::Update => 2,
-        HistoryOp::Delete => 3,
-    });
-    out.extend_from_slice(&encode_row(row));
-    out
-}
-
 fn decode_history_value(op_byte: u8, bytes: &[u8]) -> Result<(HistoryOp, Vec<Value>), SchemaError> {
     let op = match op_byte {
         1 => HistoryOp::Insert,
@@ -618,12 +607,22 @@ pub struct TableEngine<E: Environment> {
     pub(crate) active_row_filters: Vec<RowFilter>,
     pub(crate) optimizer_config: OptimizerConfig,
     current_session: u64,
+    has_functions: bool,
+    has_triggers: bool,
 }
 
 impl<E: Environment> TableEngine<E> {
+    fn detect_optional_entries(&self) -> Result<(bool, bool), SchemaError> {
+        let (fs, fe) = catalog_function_bounds();
+        let has_functions = !self.store.scan(&fs, &fe)?.is_empty();
+        let (ts, te) = catalog_trigger_bounds();
+        let has_triggers = !self.store.scan(&ts, &te)?.is_empty();
+        Ok((has_functions, has_triggers))
+    }
+
     pub fn open(env: &mut E, prefix: &str) -> Result<Self, SchemaError> {
         let store = LsmStore::open(env, prefix)?;
-        let engine = Self {
+        let mut engine = Self {
             store,
             defer_flush: false,
             pending_flush: false,
@@ -632,8 +631,13 @@ impl<E: Environment> TableEngine<E> {
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
             current_session: 0,
+            has_functions: false,
+            has_triggers: false,
         };
         engine.validate_catalog()?;
+        let (has_functions, has_triggers) = engine.detect_optional_entries()?;
+        engine.has_functions = has_functions;
+        engine.has_triggers = has_triggers;
         Ok(engine)
     }
 
@@ -651,7 +655,7 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Self, SchemaError> {
         let mut store = LsmStore::open(&mut env, prefix)?;
         store.set_auto_flush_threshold(Some(auto_flush_threshold_bytes.max(1)));
-        let engine = Self {
+        let mut engine = Self {
             store,
             defer_flush: false,
             pending_flush: false,
@@ -660,8 +664,13 @@ impl<E: Environment> TableEngine<E> {
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
             current_session: 0,
+            has_functions: false,
+            has_triggers: false,
         };
         engine.validate_catalog()?;
+        let (has_functions, has_triggers) = engine.detect_optional_entries()?;
+        engine.has_functions = has_functions;
+        engine.has_triggers = has_triggers;
         Ok(engine)
     }
 
@@ -675,7 +684,7 @@ impl<E: Environment> TableEngine<E> {
         let threshold = LsmStore::<E>::default_auto_flush_threshold();
         let mut store = LsmStore::open_with_config(&mut env, prefix, config)?;
         store.set_auto_flush_threshold(Some(threshold.max(1)));
-        let engine = Self {
+        let mut engine = Self {
             store,
             defer_flush: false,
             pending_flush: false,
@@ -684,8 +693,13 @@ impl<E: Environment> TableEngine<E> {
             active_row_filters: Vec::new(),
             optimizer_config: OptimizerConfig::default(),
             current_session: 0,
+            has_functions: false,
+            has_triggers: false,
         };
         engine.validate_catalog()?;
+        let (has_functions, has_triggers) = engine.detect_optional_entries()?;
+        engine.has_functions = has_functions;
+        engine.has_triggers = has_triggers;
         Ok(engine)
     }
 
@@ -1365,43 +1379,22 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    fn stage_changes(
+    fn stage_changes_begin(
         &self,
         batch: &mut WriteBatch,
-        pending: Vec<PendingChange>,
-    ) -> Result<(), SchemaError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
+        event_count: usize,
+    ) -> Result<(CdcMeta, u64), SchemaError> {
         let mut meta = self.cdc_meta_state()?;
         let original_pruned = meta.pruned_through;
         let original_head = meta.head_seq();
-        let count = u64::try_from(pending.len())
+        let count = u64::try_from(event_count)
             .map_err(|_| SchemaError::CorruptCatalog("too many CDC events in one batch".to_string()))?;
         let next = meta
             .next_seq
             .checked_add(count)
             .ok_or_else(|| SchemaError::CorruptCatalog("CDC sequence overflow".to_string()))?;
-
-        let mut events = Vec::with_capacity(pending.len());
-        for p in pending {
-            let seq = meta.next_seq;
-            meta.next_seq += 1;
-            events.push(ChangeEvent {
-                seq,
-                table: p.table,
-                table_id: p.table_id,
-                row_key: p.row_key,
-                new_row_key: p.new_row_key,
-                op: p.op,
-                old_row: p.old_row,
-                new_row: p.new_row,
-                old_values: p.old_values,
-                new_values: p.new_values,
-            });
-        }
-        debug_assert_eq!(meta.next_seq, next);
-
+        let first_seq = meta.next_seq;
+        meta.next_seq = next;
         if let Some(max_events) = meta.retention_max_events {
             let head = meta.head_seq();
             let target = head.saturating_sub(max_events);
@@ -1415,11 +1408,69 @@ impl<E: Environment> TableEngine<E> {
                 batch.delete(cdc_log_key(seq));
             }
         }
-        for event in events {
-            if event.seq <= meta.pruned_through {
+        Ok((meta, first_seq))
+    }
+
+    fn stage_changes(
+        &self,
+        batch: &mut WriteBatch,
+        pending: Vec<PendingChange>,
+    ) -> Result<(), SchemaError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (meta, first_seq) = self.stage_changes_begin(batch, pending.len())?;
+        for (offset, p) in pending.into_iter().enumerate() {
+            let seq = first_seq + offset as u64;
+            if seq <= meta.pruned_through {
                 continue;
             }
-            batch.put(cdc_log_key(event.seq), encode_change_event(&event));
+            let event = ChangeEvent {
+                seq,
+                table: p.table,
+                table_id: p.table_id,
+                row_key: p.row_key,
+                new_row_key: p.new_row_key,
+                op: p.op,
+                old_row: p.old_row,
+                new_row: p.new_row,
+                old_values: p.old_values,
+                new_values: p.new_values,
+            };
+            batch.put(cdc_log_key(seq), encode_change_event(&event));
+        }
+        batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
+        Ok(())
+    }
+
+    fn stage_insert_changes(
+        &self,
+        batch: &mut WriteBatch,
+        schema: &TableSchema,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (meta, first_seq) = self.stage_changes_begin(batch, rows.len())?;
+        let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
+        value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
+        for (offset, row) in rows.iter().enumerate() {
+            let seq = first_seq + offset as u64;
+            if seq <= meta.pruned_through {
+                continue;
+            }
+            let row_key = encode_key_value(&row[schema.pk_idx]);
+            let encoded = crate::cdc::encode_insert_change_event(
+                seq,
+                &schema.name,
+                schema.id,
+                &row_key,
+                row,
+                &schema.columns,
+                &value_order,
+            );
+            batch.put(cdc_log_key(seq), encoded);
         }
         batch.put(cdc_meta_key(), encode_cdc_meta(&meta));
         Ok(())
@@ -1682,47 +1733,46 @@ impl<E: Environment> TableEngine<E> {
         row: &[Value],
     ) {
         let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+        let encoded_row = encode_row(row);
+        Self::record_history_encoded(
+            batch,
+            schema.id,
+            seq,
+            op,
+            &encoded_pk,
+            &encoded_row,
+        );
+    }
+
+    fn history_value_encoded(op: HistoryOp, encoded_row: &[u8]) -> Vec<u8> {
+        let mut value = Vec::with_capacity(1 + encoded_row.len());
+        value.push(match op {
+            HistoryOp::Insert => 1,
+            HistoryOp::Update => 2,
+            HistoryOp::Delete => 3,
+        });
+        value.extend_from_slice(encoded_row);
+        value
+    }
+
+    fn record_history_encoded(
+        batch: &mut WriteBatch,
+        table_id: u32,
+        seq: u64,
+        op: HistoryOp,
+        encoded_pk: &[u8],
+        encoded_row: &[u8],
+    ) {
         batch.put(
-            history_key(schema.id, seq, &encoded_pk),
-            encode_history_value(op, row),
+            history_key(table_id, seq, encoded_pk),
+            Self::history_value_encoded(op, encoded_row),
         );
     }
 
     /// Reconstructs the table's rows as they existed immediately after history sequence `seq`.
     pub fn scan_table_as_of(&self, table: &str, seq: u64) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
-        let (start, end) = history_scan_bounds(schema.id, seq);
-        let pairs = self.store.scan(&start, &end)?;
-        let mut rows: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
-        for (key, value) in pairs {
-            let (_, encoded_pk) = decode_history_key(&key)?;
-            let op_byte = *value.first().ok_or_else(|| {
-                SchemaError::CorruptCatalog("empty history record value".to_string())
-            })?;
-            let (op, row) = decode_history_value(op_byte, &value[1..])?;
-            let row = {
-                let mut padded = row;
-                if padded.len() > schema.columns.len() {
-                    return Err(SchemaError::CorruptCatalog(format!(
-                        "history row has {} columns but table \"{}\" has {}",
-                        padded.len(),
-                        schema.name,
-                        schema.columns.len()
-                    )));
-                }
-                padded.resize(schema.columns.len(), Value::Null);
-                padded
-            };
-            match op {
-                HistoryOp::Insert | HistoryOp::Update => {
-                    rows.insert(encoded_pk.to_vec(), row);
-                }
-                HistoryOp::Delete => {
-                    rows.remove(encoded_pk);
-                }
-            }
-        }
-        Ok(rows.into_values().collect())
+        self.scan_table_as_of_by_schema(&schema, seq)
     }
 
     /// Append-only history records for one primary key, oldest first.
@@ -1766,15 +1816,22 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub fn get_table(&self, name: &str) -> Result<TableSchema, SchemaError> {
-        let Some(bytes) = self.store.get(&catalog_table_key(name))? else {
-            if self.store.get(&catalog_mv_key(name))?.is_some() {
-                return Err(SchemaError::ParseError(format!(
-                    "\"{name}\" is a materialized view, not a table; use DROP/REFRESH MATERIALIZED VIEW or query it with SELECT"
-                )));
-            }
-            return Err(SchemaError::TableNotFound(name.to_string()));
-        };
-        TableSchema::decode(&bytes)
+        if let Some(schema) = self.table_schema(name)? {
+            return Ok(schema);
+        }
+        if self.store.get(&catalog_mv_key(name))?.is_some() {
+            return Err(SchemaError::ParseError(format!(
+                "\"{name}\" is a materialized view, not a table; use DROP/REFRESH MATERIALIZED VIEW or query it with SELECT"
+            )));
+        }
+        Err(SchemaError::TableNotFound(name.to_string()))
+    }
+
+    pub(crate) fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, SchemaError> {
+        match self.store.get(&catalog_table_key(name))? {
+            Some(bytes) => Ok(Some(TableSchema::decode(&bytes)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, SchemaError> {
@@ -2443,6 +2500,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.put(catalog_trigger_key(&def.name), encode_trigger_def(&def));
         self.store.apply_batch(&batch)?;
+        self.has_triggers = true;
         self.finish_write()?;
         Ok(())
     }
@@ -2468,6 +2526,9 @@ impl<E: Environment> TableEngine<E> {
         old_row: Option<&[Value]>,
         new_row: Option<&[Value]>,
     ) -> Result<(), SchemaError> {
+        if !self.has_triggers {
+            return Ok(());
+        }
         let triggers = self.list_triggers_for_table(table, event)?;
         if triggers.is_empty() {
             return Ok(());
@@ -2506,6 +2567,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.put(catalog_function_key(&def.name), def.encode());
         self.store.apply_batch(&batch)?;
+        self.has_functions = true;
         self.finish_write()?;
         Ok(())
     }
@@ -2550,6 +2612,9 @@ impl<E: Environment> TableEngine<E> {
     pub(crate) fn all_functions_map(
         &self,
     ) -> Result<BTreeMap<String, FunctionDef>, SchemaError> {
+        if !self.has_functions {
+            return Ok(BTreeMap::new());
+        }
         let (start, end) = catalog_function_bounds();
         let pairs = self.store.scan(&start, &end)?;
         let mut out = BTreeMap::new();
@@ -3037,7 +3102,7 @@ impl<E: Environment> TableEngine<E> {
 
     pub fn truncate_table(&mut self, table: &str) -> Result<u64, SchemaError> {
         let schema = self.get_table(table)?;
-        let rows = self.scan_table(table)?;
+        let rows = self.scan_schema_rows(&schema)?;
         let count = rows.len() as u64;
         if rows.is_empty() {
             let mut batch = WriteBatch::new();
@@ -3218,14 +3283,14 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
-    fn foreign_key_parent_exists(
+    fn foreign_key_parent_exists_in(
         &self,
         fk: &ForeignKeyDef,
+        parent: &TableSchema,
         values: &[Value],
     ) -> Result<bool, SchemaError> {
-        let parent = self.get_table(&fk.ref_table)?;
         let parent_indices =
-            resolve_fk_columns(&parent, fk.all_ref_columns(), true)?;
+            resolve_fk_columns(parent, fk.all_ref_columns(), true)?;
         if parent_indices.len() != values.len() {
             return Err(SchemaError::CorruptCatalog(format!(
                 "foreign key \"{}\" value count mismatch",
@@ -3240,15 +3305,15 @@ impl<E: Environment> TableEngine<E> {
             let parent_idx = parent_indices[0];
             let value = &coerced[0];
             if parent_idx == parent.pk_idx {
-                return Ok(self.get_by_pk(&parent.name, value)?.is_some());
+                return Ok(self.get_by_pk_by_schema(parent, value)?.is_some());
             }
             if let Some(idx) = parent.index_for_column(parent_idx) {
                 if idx.unique {
-                    return Ok(!self.lookup_by_index(&parent.name, idx.id, value)?.is_empty());
+                    return Ok(!self.lookup_by_index_by_schema(parent, idx.id, value)?.is_empty());
                 }
             }
         }
-        for row in self.scan_schema_rows(&parent)? {
+        for row in self.scan_schema_rows(parent)? {
             let tuple: Vec<Value> = parent_indices
                 .iter()
                 .map(|&idx| row[idx].clone())
@@ -3677,7 +3742,7 @@ impl<E: Environment> TableEngine<E> {
             if col.generated.is_some() {
                 coerced.push(Value::Null);
             } else {
-                coerced.push(val.coerce_for_column(col.col_type)?);
+                coerced.push(val.coerce_for_column_owned(col.col_type)?);
             }
         }
         if schema.columns.iter().any(|col| col.generated.is_some()) {
@@ -3744,6 +3809,16 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         values: Vec<Value>,
     ) -> Result<Vec<Value>, SchemaError> {
+        let mut parents = BTreeMap::new();
+        self.validate_and_coerce_row_with_parents(schema, values, &mut parents)
+    }
+
+    fn validate_and_coerce_row_with_parents(
+        &self,
+        schema: &TableSchema,
+        values: Vec<Value>,
+        parents: &mut BTreeMap<String, TableSchema>,
+    ) -> Result<Vec<Value>, SchemaError> {
         let coerced = self.validate_row_constraints(schema, values)?;
         for fk in &schema.foreign_keys {
             let child_indices = resolve_fk_columns(schema, fk.all_columns(), true)?;
@@ -3754,7 +3829,12 @@ impl<E: Environment> TableEngine<E> {
             if child_tuple.iter().any(Value::is_null) {
                 continue;
             }
-            if !self.foreign_key_parent_exists(fk, &child_tuple)? {
+            if !parents.contains_key(&fk.ref_table) {
+                let parent = self.get_table(&fk.ref_table)?;
+                parents.insert(fk.ref_table.clone(), parent);
+            }
+            let parent = &parents[&fk.ref_table];
+            if !self.foreign_key_parent_exists_in(fk, parent, &child_tuple)? {
                 return Err(SchemaError::ForeignKeyViolation {
                     table: schema.name.clone(),
                     constraint: fk.name.clone(),
@@ -3773,9 +3853,23 @@ impl<E: Environment> TableEngine<E> {
             return Ok(());
         }
         let schema = self.get_table(table)?;
+        self.insert_rows_with_schema(&schema, rows)
+    }
+
+    pub(crate) fn insert_rows_with_schema(
+        &mut self,
+        schema: &TableSchema,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<(), SchemaError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut coerced_rows = Vec::with_capacity(rows.len());
+        let mut parents = BTreeMap::new();
         for row in rows {
-            coerced_rows.push(self.validate_and_coerce_row(&schema, row)?);
+            coerced_rows.push(
+                self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
+            );
         }
 
         let mut batch = WriteBatch::new();
@@ -3815,33 +3909,43 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
 
-            batch.put(rk, encode_row(row));
-            Self::record_history(&mut batch, &schema, history_seq, HistoryOp::Insert, row);
+            let encoded_row = encode_row(row);
+            let history_value =
+                Self::history_value_encoded(HistoryOp::Insert, &encoded_row);
+            batch.put(rk, encoded_row);
+            batch.put(
+                history_key(schema.id, history_seq, &encoded_pk),
+                history_value,
+            );
         }
 
-        let current = self.table_row_count(&schema.name)?;
+        let current = self.table_row_count_by_schema(schema)?;
         let updated = current.saturating_add(coerced_rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));
-        let pending: Vec<PendingChange> = coerced_rows
-            .iter()
-            .map(|row| pending_change(&schema, ChangeOp::Insert, None, Some(row)))
-            .collect();
-        self.stage_changes(&mut batch, pending)?;
+        self.stage_insert_changes(&mut batch, schema, &coerced_rows)?;
         self.store.apply_batch(&batch)?;
         self.finish_write()?;
         for row in &coerced_rows {
-            self.fire_triggers(table, TriggerEvent::Insert, None, Some(row))?;
+            self.fire_triggers(&schema.name, TriggerEvent::Insert, None, Some(row))?;
         }
         Ok(())
     }
 
     pub fn get_by_pk(&self, table: &str, pk: &Value) -> Result<Option<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
+        self.get_by_pk_by_schema(&schema, pk)
+    }
+
+    pub(crate) fn get_by_pk_by_schema(
+        &self,
+        schema: &TableSchema,
+        pk: &Value,
+    ) -> Result<Option<Vec<Value>>, SchemaError> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_key_value(&coerced);
         match self.store.get(&row_key(schema.id, &encoded_pk))? {
-            Some(bytes) => Ok(Some(decode_row_for_schema(&schema, &bytes)?)),
+            Some(bytes) => Ok(Some(decode_row_for_schema(schema, &bytes)?)),
             None => Ok(None),
         }
     }
@@ -3853,6 +3957,15 @@ impl<E: Environment> TableEngine<E> {
         val: &Value,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
+        self.lookup_by_index_by_schema(&schema, index_id, val)
+    }
+
+    pub(crate) fn lookup_by_index_by_schema(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        val: &Value,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let idx = schema
             .indexes
             .iter()
@@ -3875,7 +3988,7 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            return Ok(vec![decode_row_for_schema(&schema, &row_bytes)?]);
+            return Ok(vec![decode_row_for_schema(schema, &row_bytes)?]);
         }
 
         let (start, end) = non_unique_index_prefix_bounds(schema.id, idx.id, &encoded_col);
@@ -3890,13 +4003,20 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            rows.push(decode_row_for_schema(&schema, &row_bytes)?);
+            rows.push(decode_row_for_schema(schema, &row_bytes)?);
         }
         Ok(rows)
     }
 
     pub fn table_row_count(&self, table: &str) -> Result<u64, SchemaError> {
         let schema = self.get_table(table)?;
+        self.table_row_count_by_schema(&schema)
+    }
+
+    pub(crate) fn table_row_count_by_schema(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<u64, SchemaError> {
         match self.store.get(&table_stats_key(schema.id))? {
             Some(bytes) if bytes.len() == 8 => {
                 Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
@@ -3905,11 +4025,11 @@ impl<E: Environment> TableEngine<E> {
                 "invalid row stats for table {}",
                 schema.name
             ))),
-            None => Ok(self.scan_schema_rows(&schema)?.len() as u64),
+            None => Ok(self.scan_schema_rows(schema)?.len() as u64),
         }
     }
 
-    fn load_table_stats_by_schema(
+    pub(crate) fn load_table_stats_by_schema(
         &self,
         schema: &TableSchema,
     ) -> Result<Option<TableStats>, SchemaError> {
@@ -3986,6 +4106,15 @@ impl<E: Environment> TableEngine<E> {
         upper: Option<(&Value, bool)>,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
+        self.lookup_by_pk_range_by_schema(&schema, lower, upper)
+    }
+
+    pub(crate) fn lookup_by_pk_range_by_schema(
+        &self,
+        schema: &TableSchema,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let prefix = row_key(schema.id, &[]);
         let start = match lower {
             Some((val, _)) => {
@@ -4008,7 +4137,7 @@ impl<E: Environment> TableEngine<E> {
         let pairs = self.store.scan(&start, &end)?;
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            rows.push(decode_row_for_schema(&schema, &raw)?);
+            rows.push(decode_row_for_schema(schema, &raw)?);
         }
         Ok(rows)
     }
@@ -4021,6 +4150,16 @@ impl<E: Environment> TableEngine<E> {
         upper: Option<(&Value, bool)>,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
+        self.lookup_by_index_range_by_schema(&schema, index_id, lower, upper)
+    }
+
+    pub(crate) fn lookup_by_index_range_by_schema(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let idx = schema
             .indexes
             .iter()
@@ -4066,7 +4205,7 @@ impl<E: Environment> TableEngine<E> {
                     schema.name, idx.name
                 )));
             };
-            rows.push(decode_row_for_schema(&schema, &row_bytes)?);
+            rows.push(decode_row_for_schema(schema, &row_bytes)?);
         }
         Ok(rows)
     }
@@ -4074,6 +4213,52 @@ impl<E: Environment> TableEngine<E> {
     pub fn scan_table(&self, table: &str) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
         self.scan_schema_rows(&schema)
+    }
+
+    pub(crate) fn scan_table_by_schema(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.scan_schema_rows(schema)
+    }
+
+    pub(crate) fn scan_table_as_of_by_schema(
+        &self,
+        schema: &TableSchema,
+        seq: u64,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let (start, end) = history_scan_bounds(schema.id, seq);
+        let pairs = self.store.scan(&start, &end)?;
+        let mut rows: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+        for (key, value) in pairs {
+            let (_, encoded_pk) = decode_history_key(&key)?;
+            let op_byte = *value.first().ok_or_else(|| {
+                SchemaError::CorruptCatalog("empty history record value".to_string())
+            })?;
+            let (op, row) = decode_history_value(op_byte, &value[1..])?;
+            let row = {
+                let mut padded = row;
+                if padded.len() > schema.columns.len() {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "history row has {} columns but table \"{}\" has {}",
+                        padded.len(),
+                        schema.name,
+                        schema.columns.len()
+                    )));
+                }
+                padded.resize(schema.columns.len(), Value::Null);
+                padded
+            };
+            match op {
+                HistoryOp::Insert | HistoryOp::Update => {
+                    rows.insert(encoded_pk.to_vec(), row);
+                }
+                HistoryOp::Delete => {
+                    rows.remove(encoded_pk);
+                }
+            }
+        }
+        Ok(rows.into_values().collect())
     }
 
     fn scan_schema_rows(&self, schema: &TableSchema) -> Result<Vec<Vec<Value>>, SchemaError> {
@@ -4246,7 +4431,7 @@ impl<E: Environment> TableEngine<E> {
             }
             Self::record_history(&mut batch, &schema, history_seq, HistoryOp::Delete, row);
         }
-        let current = self.table_row_count(&schema.name)?;
+        let current = self.table_row_count_by_schema(&schema)?;
         let updated = current.saturating_sub(rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));

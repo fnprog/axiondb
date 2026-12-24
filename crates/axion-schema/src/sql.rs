@@ -3870,6 +3870,68 @@ fn predicate_has_subquery(pred: &Predicate) -> bool {
     }
 }
 
+fn predicates_type_compatible_with_schema(
+    schema: &TableSchema,
+    predicates: &[Predicate],
+) -> bool {
+    predicates
+        .iter()
+        .all(|predicate| predicate_type_compatible_with_schema(schema, predicate))
+}
+
+fn predicate_type_compatible_with_schema(schema: &TableSchema, pred: &Predicate) -> bool {
+    match pred {
+        Predicate::Const(_) => true,
+        Predicate::Cmp { col, val, .. } => match schema.column_index(col) {
+            Some(idx) => {
+                val.is_null() || val.matches_type(schema.columns[idx].col_type)
+            }
+            None => true,
+        },
+        Predicate::InList { col, values, .. } => match schema.column_index(col) {
+            Some(idx) => values.iter().all(|value| {
+                value.is_null() || value.matches_type(schema.columns[idx].col_type)
+            }),
+            None => true,
+        },
+        Predicate::Between { col, low, high, .. } => match schema.column_index(col) {
+            Some(idx) => {
+                let ty = schema.columns[idx].col_type;
+                (low.is_null() || low.matches_type(ty))
+                    && (high.is_null() || high.matches_type(ty))
+            }
+            None => true,
+        },
+        Predicate::And(subs) | Predicate::Or(subs) => subs
+            .iter()
+            .all(|sub| predicate_type_compatible_with_schema(schema, sub)),
+        Predicate::Not(sub) => predicate_type_compatible_with_schema(schema, sub),
+        _ => true,
+    }
+}
+
+fn predicate_has_qualified_column(pred: &Predicate) -> bool {
+    match pred {
+        Predicate::Const(_) => false,
+        Predicate::Cmp { col, .. }
+        | Predicate::IsNull { col, .. }
+        | Predicate::IsBool { col, .. }
+        | Predicate::Like { col, .. }
+        | Predicate::InList { col, .. }
+        | Predicate::Between { col, .. } => col.contains('.'),
+        Predicate::And(subs) | Predicate::Or(subs) => {
+            subs.iter().any(predicate_has_qualified_column)
+        }
+        Predicate::Not(sub) => predicate_has_qualified_column(sub),
+        Predicate::ScalarCmp { .. }
+        | Predicate::ExprBool { .. }
+        | Predicate::CmpColumn { .. }
+        | Predicate::InSubquery { .. }
+        | Predicate::CmpSubquery { .. }
+        | Predicate::Exists { .. } => true,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LikeToken {
     AnySeq,
@@ -7009,7 +7071,29 @@ fn with_source_depth<T>(
     result
 }
 
+enum ResolvedSelectSource {
+    Table(TableSchema),
+    View(String),
+    MaterializedView(MaterializedViewDef),
+}
+
 impl<E: Environment> TableEngine<E> {
+    fn resolve_select_source(
+        &self,
+        name: &str,
+    ) -> Result<Option<ResolvedSelectSource>, SchemaError> {
+        if let Some(schema) = self.table_schema(name)? {
+            return Ok(Some(ResolvedSelectSource::Table(schema)));
+        }
+        if let Some(def) = self.get_materialized_view(name)? {
+            return Ok(Some(ResolvedSelectSource::MaterializedView(def)));
+        }
+        if let Some(query_sql) = self.get_view_sql(name)? {
+            return Ok(Some(ResolvedSelectSource::View(query_sql)));
+        }
+        Ok(None)
+    }
+
     fn create_materialized_view_sql(
         &mut self,
         name: &str,
@@ -7180,22 +7264,18 @@ impl<E: Environment> TableEngine<E> {
     fn source_row_estimate(
         &self,
         name: &str,
+        schema: &TableSchema,
         loaded_rows: usize,
         ctes: &BTreeMap<String, CteTable>,
     ) -> u64 {
         if let Some(cte) = ctes.get(name) {
             return cte.rows.len() as u64;
         }
-        if self.get_view_sql(name).ok().flatten().is_some()
-            || self
-                .get_materialized_view(name)
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        if schema.id == 0 {
             return loaded_rows as u64;
         }
-        self.table_row_count(name).unwrap_or(loaded_rows as u64)
+        self.table_row_count_by_schema(schema)
+            .unwrap_or(loaded_rows as u64)
     }
 
     fn fetch_candidates(
@@ -7313,6 +7393,10 @@ impl<E: Environment> TableEngine<E> {
         for p in bound {
             collect_narrowing(p, &mut bounds);
         }
+        if bounds.is_empty() {
+            let rows = self.scan_table_by_schema(schema)?;
+            return Ok((rows, ScanPlan::FullTableScan));
+        }
 
         #[derive(Debug)]
         enum AccessPath {
@@ -7333,8 +7417,8 @@ impl<E: Environment> TableEngine<E> {
             FullScan,
         }
 
-        let total_rows = self.table_row_count(&schema.name)? as f64;
-        let stats = self.load_table_stats(&schema.name)?;
+        let total_rows = self.table_row_count_by_schema(schema)? as f64;
+        let stats = self.load_table_stats_by_schema(schema)?;
         let full_cost = total_rows;
         let mut best: (f64, AccessPath) = (full_cost, AccessPath::FullScan);
         let index_batch_cost = 1.5;
@@ -7483,15 +7567,15 @@ impl<E: Environment> TableEngine<E> {
 
         match best.1 {
             AccessPath::PkEq(val) => {
-                let rows = match self.get_by_pk(&schema.name, &val)? {
+                let rows = match self.get_by_pk_by_schema(schema, &val)? {
                     Some(r) => vec![r],
                     None => Vec::new(),
                 };
                 Ok((rows, ScanPlan::PrimaryKeyLookup))
             }
             AccessPath::PkRange { lower, upper } => {
-                let rows = self.lookup_by_pk_range(
-                    &schema.name,
+                let rows = self.lookup_by_pk_range_by_schema(
+                    schema,
                     lower.as_ref().map(|(v, inc)| (v, *inc)),
                     upper.as_ref().map(|(v, inc)| (v, *inc)),
                 )?;
@@ -7501,7 +7585,7 @@ impl<E: Environment> TableEngine<E> {
                 let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
                     SchemaError::CorruptCatalog("index disappeared during planning".to_string())
                 })?;
-                let rows = self.lookup_by_index(&schema.name, idx_def.id, &val)?;
+                let rows = self.lookup_by_index_by_schema(schema, idx_def.id, &val)?;
                 Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())))
             }
             AccessPath::IndexRange {
@@ -7512,8 +7596,8 @@ impl<E: Environment> TableEngine<E> {
                 let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
                     SchemaError::CorruptCatalog("index disappeared during planning".to_string())
                 })?;
-                let rows = self.lookup_by_index_range(
-                    &schema.name,
+                let rows = self.lookup_by_index_range_by_schema(
+                    schema,
                     idx_def.id,
                     lower.as_ref().map(|(v, inc)| (v, *inc)),
                     upper.as_ref().map(|(v, inc)| (v, *inc)),
@@ -7521,24 +7605,146 @@ impl<E: Environment> TableEngine<E> {
                 Ok((rows, ScanPlan::IndexRangeScan(idx_def.name.clone())))
             }
             AccessPath::FullScan => {
-                let rows = self.scan_table(&schema.name)?;
+                let rows = self.scan_table_by_schema(schema)?;
                 Ok((rows, ScanPlan::FullTableScan))
             }
         }
     }
 
-    fn base_table_schema(
+    fn single_table_optimized_predicates(
         &self,
-        name: &str,
-        ctes: &BTreeMap<String, CteTable>,
-    ) -> Result<Option<TableSchema>, SchemaError> {
-        if ctes.contains_key(name)
-            || self.get_view_sql(name)?.is_some()
-            || self.get_materialized_view(name)?.is_some()
-        {
-            return Ok(None);
+        predicates: Vec<Predicate>,
+    ) -> (Vec<Predicate>, bool) {
+        let optimized = if self.optimizer_config.predicate_simplification {
+            simplify_filter_predicates(&predicates)
+        } else {
+            predicates
+        };
+        let always_false = optimized.iter().any(|predicate| {
+            matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
+        });
+        (optimized, always_false)
+    }
+
+    fn fast_count_all_result(
+        &self,
+        projection: &Projection,
+        schema: &TableSchema,
+        group_by: &[KeyExpr],
+        having: &[HavingPred],
+        order_by: &[(KeyExpr, bool)],
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Option<Result<QueryResult, SchemaError>> {
+        if !group_by.is_empty() || !having.is_empty() || !order_by.is_empty() {
+            return None;
         }
-        Ok(Some(self.get_table(name)?))
+        let Projection::Items(items) = projection else {
+            return None;
+        };
+        if items.len() != 1 {
+            return None;
+        }
+        let SelectItem::Aggregate {
+            func: WindowFunc::CountStar,
+            alias,
+        } = &items[0]
+        else {
+            return None;
+        };
+        let count = match self.table_row_count_by_schema(schema) {
+            Ok(count) => count,
+            Err(err) => return Some(Err(err)),
+        };
+        let rows = apply_offset_limit(vec![vec![Value::Int(count as i64)]], offset, limit);
+        Some(Ok(QueryResult::Rows {
+            columns: vec![(
+                alias.clone().unwrap_or_else(|| "count".to_string()),
+                ColumnType::Int,
+            )],
+            rows,
+            plan: ScanPlan::FullTableScan,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_select_grouped_simple(
+        &self,
+        projection: Projection,
+        table: &str,
+        alias: Option<&str>,
+        schema: &TableSchema,
+        predicates: &[Predicate],
+        group_by: &[KeyExpr],
+        having: &[HavingPred],
+        distinct: bool,
+        order_by: &[(KeyExpr, bool)],
+        limit: Option<usize>,
+        offset: Option<usize>,
+        filters: &[RowFilter],
+    ) -> Result<QueryResult, SchemaError> {
+        let funcs = self.all_functions_map()?;
+        let columns = join_columns_from_schema(schema, alias.unwrap_or(table));
+        validate_predicates_for_columns(&columns, None, predicates, &funcs)?;
+        let (optimized_predicates, always_false) =
+            self.single_table_optimized_predicates(predicates.to_vec());
+        let bindable: Vec<Predicate> = optimized_predicates
+            .iter()
+            .filter(|predicate| is_inner_bindable(&columns, predicate))
+            .cloned()
+            .collect();
+        let residual_preds: Vec<&Predicate> = optimized_predicates
+            .iter()
+            .filter(|predicate| !is_inner_bindable(&columns, predicate))
+            .collect();
+        let bound = bind_predicates_joined(&columns, &bindable, &funcs)?;
+        let candidates = if always_false {
+            Vec::new()
+        } else {
+            self.fetch_candidates(schema, &bound)?.0
+        };
+        let mut matched: Vec<Vec<Value>> = Vec::new();
+        if !always_false {
+            if bound.is_empty() && residual_preds.is_empty() {
+                matched = candidates;
+            } else {
+                let empty_ctes = BTreeMap::new();
+                for row in candidates {
+                    if !row_matches(&row, &bound, &funcs)? {
+                        continue;
+                    }
+                    if self.row_matches_residual_preds(
+                        &columns,
+                        &row,
+                        &residual_preds,
+                        None,
+                        &empty_ctes,
+                        filters,
+                        &funcs,
+                    )? {
+                        matched.push(row);
+                    }
+                }
+            }
+        }
+        let plan = if always_false {
+            ScanPlan::EmptyResult
+        } else {
+            ScanPlan::FullTableScan
+        };
+        self.exec_grouped_select(
+            projection,
+            &columns,
+            &matched,
+            group_by,
+            having,
+            distinct,
+            order_by,
+            limit,
+            offset,
+            plan,
+            &funcs,
+        )
     }
 
     fn load_source(
@@ -7549,17 +7755,12 @@ impl<E: Environment> TableEngine<E> {
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
     ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
-        let is_materialized_view = self.get_materialized_view(name)?.is_some();
-        if (as_of.is_some() || valid_time.is_some())
-            && (ctes.contains_key(name)
-                || is_materialized_view
-                || self.get_view_sql(name)?.is_some())
-        {
-            return Err(SchemaError::ParseError(format!(
-                "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
-            )));
-        }
         if let Some(cte) = ctes.get(name) {
+            if as_of.is_some() || valid_time.is_some() {
+                return Err(SchemaError::ParseError(format!(
+                    "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
+                )));
+            }
             let columns = cte
                 .columns
                 .iter()
@@ -7584,14 +7785,71 @@ impl<E: Environment> TableEngine<E> {
                 foreign_keys: Vec::new(),
                 valid_time: None,
             };
-            Ok((schema, cte.rows.clone()))
-        } else if is_materialized_view {
-            with_source_depth(name, || {
-                let def = self
-                    .get_materialized_view(name)?
-                    .ok_or_else(|| SchemaError::MaterializedViewNotFound(name.to_string()))?;
-                let schema = materialized_view_table_schema(&def);
-                let rows = self.load_materialized_view_rows(&def)?;
+            return Ok((schema, cte.rows.clone()));
+        }
+        let resolved = self.resolve_select_source(name)?.ok_or_else(|| {
+            SchemaError::TableNotFound(name.to_string())
+        })?;
+        match resolved {
+            ResolvedSelectSource::MaterializedView(def) => {
+                if as_of.is_some() || valid_time.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
+                    )));
+                }
+                with_source_depth(name, || {
+                    let schema = materialized_view_table_schema(&def);
+                    let rows = self.load_materialized_view_rows(&def)?;
+                    let mut filtered = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row_satisfies_filters(name, &schema, &row, filters)? {
+                            filtered.push(row);
+                        }
+                    }
+                    Ok((schema, filtered))
+                })
+            }
+            ResolvedSelectSource::View(query_sql) => {
+                if as_of.is_some() || valid_time.is_some() {
+                    return Err(SchemaError::ParseError(format!(
+                        "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
+                    )));
+                }
+                with_source_depth(name, || {
+                    let stmt = parse_single_query(&query_sql)?;
+                    let (columns, rows) =
+                        self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+                    let schema = TableSchema {
+                        id: 0,
+                        name: name.to_string(),
+                        columns: columns
+                            .into_iter()
+                            .map(|(col_name, col_type)| ColumnDef {
+                                name: col_name,
+                                col_type,
+                                nullable: true,
+                                primary_key: false,
+                                unique: false,
+                                default: None,
+                                generated: None,
+                            })
+                            .collect(),
+                        pk_idx: 0,
+                        indexes: Vec::new(),
+                        next_index_id: 1,
+                        checks: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        valid_time: None,
+                    };
+                    Ok((schema, rows))
+                })
+            }
+            ResolvedSelectSource::Table(schema) => {
+                let rows = match as_of {
+                    Some(seq) => self.scan_table_as_of_by_schema(&schema, seq)?,
+                    None => self.scan_table_by_schema(&schema)?,
+                };
+                let rows = filter_valid_time_rows(&schema, rows, valid_time)?;
                 let mut filtered = Vec::with_capacity(rows.len());
                 for row in rows {
                     if row_satisfies_filters(name, &schema, &row, filters)? {
@@ -7599,50 +7857,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 Ok((schema, filtered))
-            })
-        } else if let Some(query_sql) = self.get_view_sql(name)? {
-            with_source_depth(name, || {
-                let stmt = parse_single_query(&query_sql)?;
-                let (columns, rows) =
-                    self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
-                let schema = TableSchema {
-                    id: 0,
-                    name: name.to_string(),
-                    columns: columns
-                        .into_iter()
-                        .map(|(col_name, col_type)| ColumnDef {
-                            name: col_name,
-                            col_type,
-                            nullable: true,
-                            primary_key: false,
-                            unique: false,
-                            default: None,
-                            generated: None,
-                        })
-                        .collect(),
-                    pk_idx: 0,
-                    indexes: Vec::new(),
-                    next_index_id: 1,
-                    checks: Vec::new(),
-                    foreign_keys: Vec::new(),
-                    valid_time: None,
-                };
-                Ok((schema, rows))
-            })
-        } else {
-            let schema = self.get_table(name)?;
-            let rows = match as_of {
-                Some(seq) => self.scan_table_as_of(name, seq)?,
-                None => self.scan_table(name)?,
-            };
-            let rows = filter_valid_time_rows(&schema, rows, valid_time)?;
-            let mut filtered = Vec::with_capacity(rows.len());
-            for row in rows {
-                if row_satisfies_filters(name, &schema, &row, filters)? {
-                    filtered.push(row);
-                }
             }
-            Ok((schema, filtered))
         }
     }
 
@@ -8287,7 +8502,8 @@ impl<E: Environment> TableEngine<E> {
         // pruning, and join order over a uniform logical plan.
         let (left_schema, base_rows) =
             self.load_source(table, base_as_of, base_valid_time, ctes, filters)?;
-        let base_estimate = self.source_row_estimate(table, base_rows.len(), ctes);
+        let base_estimate =
+            self.source_row_estimate(table, &left_schema, base_rows.len(), ctes);
         let base_source = make_source_node(
             0,
             table.to_string(),
@@ -8301,6 +8517,11 @@ impl<E: Environment> TableEngine<E> {
         );
         let mut full_columns = joined_columns_from_source(&base_source);
         let mut source_rows: Vec<Vec<Vec<Value>>> = vec![base_rows];
+        let mut base_schemas_by_source: Vec<Option<TableSchema>> =
+            vec![None; joins.len() + 1];
+        if left_schema.id != 0 {
+            base_schemas_by_source[0] = Some(left_schema);
+        }
         let mut join_nodes = Vec::with_capacity(joins.len());
         for (idx, join) in joins.iter().enumerate() {
             let (right_schema, right_rows) = self.load_source(
@@ -8310,8 +8531,12 @@ impl<E: Environment> TableEngine<E> {
                 ctes,
                 filters,
             )?;
-            let estimate =
-                self.source_row_estimate(&join.table, right_rows.len(), ctes);
+            let estimate = self.source_row_estimate(
+                &join.table,
+                &right_schema,
+                right_rows.len(),
+                ctes,
+            );
             let source = make_source_node(
                 idx + 1,
                 join.table.clone(),
@@ -8326,6 +8551,9 @@ impl<E: Environment> TableEngine<E> {
             let mut right_columns = joined_columns_from_source(&source);
             full_columns.append(&mut right_columns);
             source_rows.push(right_rows);
+            if right_schema.id != 0 {
+                base_schemas_by_source[idx + 1] = Some(right_schema);
+            }
             join_nodes.push(JoinNode {
                 source,
                 join_type: join.join_type,
@@ -8458,9 +8686,9 @@ impl<E: Environment> TableEngine<E> {
                 },
             }
 
-            let base_schema = self.base_table_schema(&join.source.table, ctes)?;
+            let base_schema = base_schemas_by_source[join.source.source_id].as_ref();
             let mut index_candidate: Option<(usize, usize, f64)> = None;
-            if let Some(schema) = &base_schema {
+            if let Some(schema) = base_schema {
                 for &(li, ri) in &on_pairs {
                     let right_col_idx = ri - right_start;
                     if execution_columns[li].col_type != schema.columns[right_col_idx].col_type {
@@ -9602,30 +9830,45 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
-        let mut groups: BTreeMap<Vec<Value>, GroupData> = BTreeMap::new();
-        if group_keys.is_empty() {
+        let groups: Vec<GroupData> = if group_keys.is_empty() {
             let rep_idx = if matched.is_empty() { None } else { Some(0) };
-            groups.insert(Vec::new(), GroupData::new(rep_idx, &agg_specs));
-        }
-        for (row_idx, row) in matched.iter().enumerate() {
-            let key = if group_keys.is_empty() {
-                Vec::new()
-            } else {
+            let mut group = GroupData::new(rep_idx, &agg_specs);
+            for row in matched {
+                group.update(&agg_specs, row);
+            }
+            vec![group]
+        } else if let [BoundGroupKey::Column(col_idx)] = group_keys.as_slice() {
+            let col_idx = *col_idx;
+            let mut by_key: BTreeMap<Value, GroupData> = BTreeMap::new();
+            for (row_idx, row) in matched.iter().enumerate() {
+                let key = &row[col_idx];
+                if let Some(group) = by_key.get_mut(key) {
+                    group.update(&agg_specs, row);
+                } else {
+                    let mut group = GroupData::new(Some(row_idx), &agg_specs);
+                    group.update(&agg_specs, row);
+                    by_key.insert(key.clone(), group);
+                }
+            }
+            by_key.into_values().collect()
+        } else {
+            let mut by_key: BTreeMap<Vec<Value>, GroupData> = BTreeMap::new();
+            for (row_idx, row) in matched.iter().enumerate() {
                 let mut key = Vec::with_capacity(group_keys.len());
                 for group_key in &group_keys {
                     key.push(group_key.eval(row, funcs)?);
                 }
-                key
-            };
-            let group = groups
-                .entry(key)
-                .or_insert_with(|| GroupData::new(Some(row_idx), &agg_specs));
-            group.update(&agg_specs, row);
-        }
+                let group = by_key
+                    .entry(key)
+                    .or_insert_with(|| GroupData::new(Some(row_idx), &agg_specs));
+                group.update(&agg_specs, row);
+            }
+            by_key.into_values().collect()
+        };
 
         let mut keyed_rows: Vec<(Vec<Value>, Vec<Value>)> =
             Vec::with_capacity(groups.len());
-        for group in groups.values() {
+        for group in groups {
             let rep: &[Value] = group
                 .rep_idx
                 .map(|idx| matched[idx].as_slice())
@@ -9731,7 +9974,8 @@ impl<E: Environment> TableEngine<E> {
         let ctes = BTreeMap::new();
         let (base_schema, base_rows) =
             self.load_source(table, *as_of, valid_time.as_ref(), &ctes, filters)?;
-        let base_estimate = self.source_row_estimate(table, base_rows.len(), &ctes);
+        let base_estimate =
+            self.source_row_estimate(table, &base_schema, base_rows.len(), &ctes);
         let base_source = make_source_node(
             0,
             table.clone(),
@@ -9752,8 +9996,12 @@ impl<E: Environment> TableEngine<E> {
                 &ctes,
                 filters,
             )?;
-            let estimate =
-                self.source_row_estimate(&join.table, right_rows.len(), &ctes);
+            let estimate = self.source_row_estimate(
+                &join.table,
+                &right_schema,
+                right_rows.len(),
+                &ctes,
+            );
             let source = make_source_node(
                 idx + 1,
                 join.table.clone(),
@@ -9993,10 +10241,9 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 if let Some(conflict) = on_conflict {
-                    let schema = self.get_table(&table)?;
                     let mut affected = 0usize;
                     for row in mapped_rows {
-                        match self.insert_rows(&table, vec![row.clone()]) {
+                        match self.insert_rows_with_schema(&schema, vec![row.clone()]) {
                             Ok(()) => affected += 1,
                             Err(SchemaError::PrimaryKeyViolation { .. })
                             | Err(SchemaError::UniqueViolation { .. }) => match &conflict {
@@ -10071,7 +10318,7 @@ impl<E: Environment> TableEngine<E> {
                     });
                 }
                 let count = mapped_rows.len();
-                self.insert_rows(&table, mapped_rows)?;
+                self.insert_rows_with_schema(&schema, mapped_rows)?;
                 Ok(QueryResult::Command {
                     tag: format!("INSERT 0 {count}"),
                 })
@@ -10094,16 +10341,75 @@ impl<E: Environment> TableEngine<E> {
                 let has_subquery = predicates
                     .iter()
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
-                let has_items = matches!(projection, Projection::Items(_));
-                let is_view = self.get_view_sql(&table)?.is_some()
-                    || self.get_materialized_view(&table)?.is_some();
+                let has_qualified_pred = predicates
+                    .iter()
+                    .any(predicate_has_qualified_column);
+                let has_items = matches!(&projection, Projection::Items(_));
                 let has_ordinal_order = order_by
                     .iter()
                     .any(|(key, _)| matches!(key, KeyExpr::Ordinal(_)));
-                let has_valid_time = self
-                    .get_table(&table)
-                    .map(|schema| schema.valid_time.is_some())
-                    .unwrap_or(false);
+                let resolved = match self.resolve_select_source(&table)? {
+                    Some(resolved) => resolved,
+                    None => return Err(SchemaError::TableNotFound(table)),
+                };
+                let table_schema = match resolved {
+                    ResolvedSelectSource::Table(schema) => Some(schema),
+                    _ => None,
+                };
+                let is_view = table_schema.is_none();
+                let has_valid_time = table_schema
+                    .as_ref()
+                    .is_some_and(|schema| schema.valid_time.is_some());
+                let has_aggregate = match &projection {
+                    Projection::Items(items) => items
+                        .iter()
+                        .any(|item| matches!(item, SelectItem::Aggregate { .. })),
+                    _ => false,
+                };
+                let is_grouped_query =
+                    !group_by.is_empty() || !having.is_empty() || has_aggregate;
+                let has_table_filters = filters.iter().any(|f| f.table == table);
+                if let Some(schema) = &table_schema {
+                    if is_grouped_query
+                        && as_of.is_none()
+                        && valid_time.is_none()
+                        && !has_valid_time
+                        && joins.is_empty()
+                        && !has_subquery
+                        && !has_qualified_pred
+                        && !has_table_filters
+                        && has_items
+                        && predicates_type_compatible_with_schema(schema, &predicates)
+                    {
+                        if predicates.is_empty() {
+                            if let Some(result) = self.fast_count_all_result(
+                                &projection,
+                                schema,
+                                group_by.as_slice(),
+                                having.as_slice(),
+                                order_by.as_slice(),
+                                limit,
+                                offset,
+                            ) {
+                                return result;
+                            }
+                        }
+                        return self.exec_select_grouped_simple(
+                            projection,
+                            &table,
+                            alias.as_deref(),
+                            schema,
+                            &predicates,
+                            group_by.as_slice(),
+                            having.as_slice(),
+                            distinct,
+                            order_by.as_slice(),
+                            limit,
+                            offset,
+                            filters,
+                        );
+                    }
+                }
                 if as_of.is_some()
                     || valid_time.is_some()
                     || has_valid_time
@@ -10136,53 +10442,33 @@ impl<E: Environment> TableEngine<E> {
                         None,
                     );
                 }
-                let schema = self.get_table(&table)?;
+                let schema = table_schema.expect("non-view fast path resolved a table");
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
                 // Validate the original predicate tree first so simplification
                 // never hides a bad column/type error.
                 let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
-                let base_source = make_source_node(
-                    0,
-                    table.clone(),
-                    None,
-                    schema
-                        .columns
-                        .iter()
-                        .map(|col| (col.name.clone(), col.col_type))
-                        .collect(),
-                    self.table_row_count(&table).ok(),
-                );
-                let shape = PlanShape {
-                    projection: projection.clone(),
-                    group_by: group_by.to_vec(),
-                    having: having.to_vec(),
-                    order_by: order_by.to_vec(),
-                };
-                let (optimized_plan, optimization_report) = optimize_select_plan(
-                    base_source,
-                    Vec::new(),
-                    effective_predicates,
-                    shape,
-                    self.optimizer_config.clone(),
-                );
-                let optimized_predicates = match optimized_plan {
-                    LogicalPlan::Select(node) => node.filters,
-                };
+                let (optimized_predicates, always_false) =
+                    self.single_table_optimized_predicates(effective_predicates);
                 let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
-                let (candidates, plan) = if optimization_report.always_false {
+                let (candidates, plan) = if always_false {
                     (Vec::new(), ScanPlan::EmptyResult)
                 } else {
                     self.fetch_candidates(&schema, &bound)?
                 };
 
-                let mut matched: Vec<Vec<Value>> = Vec::new();
-                for row in candidates {
-                    if row_matches(&row, &bound, &funcs)? {
-                        matched.push(row);
+                let mut matched: Vec<Vec<Value>> = if bound.is_empty() {
+                    candidates
+                } else {
+                    let mut matched = Vec::new();
+                    for row in candidates {
+                        if row_matches(&row, &bound, &funcs)? {
+                            matched.push(row);
+                        }
                     }
-                }
+                    matched
+                };
 
                 if !order_by.is_empty() {
                     enum FastOrderTarget {
