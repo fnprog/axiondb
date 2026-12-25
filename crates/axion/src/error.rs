@@ -29,6 +29,9 @@ pub enum AxionError {
     ServerConfig(String),
     /// Server lifecycle failure (thread/spawn/lock).
     Server(String),
+    /// Compiler/validation failure when applying a manifest.
+    #[cfg(feature = "compiler")]
+    Compiler(String),
 }
 
 impl fmt::Display for AxionError {
@@ -66,6 +69,8 @@ impl fmt::Display for AxionError {
             }
             AxionError::ServerConfig(msg) => write!(f, "server configuration error: {msg}"),
             AxionError::Server(msg) => write!(f, "server error: {msg}"),
+            #[cfg(feature = "compiler")]
+            AxionError::Compiler(msg) => write!(f, "compiler error: {msg}"),
         }
     }
 }
@@ -87,5 +92,15 @@ impl From<SchemaError> for AxionError {
 impl From<ManifestError> for AxionError {
     fn from(err: ManifestError) -> Self {
         AxionError::Manifest(err)
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl From<axion_compiler::CompileError> for AxionError {
+    fn from(err: axion_compiler::CompileError) -> Self {
+        match err {
+            axion_compiler::CompileError::Manifest(err) => AxionError::Manifest(err),
+            other => AxionError::Compiler(other.to_string()),
+        }
     }
 }

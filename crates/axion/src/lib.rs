@@ -2,8 +2,8 @@
 //!
 //! The default build is std-only and dependency-free beyond workspace kernel
 //! crates. Optional capabilities are enabled with Cargo features (`server`,
-//! `sql-http`, `search`, `analytics`, `sync`, `ha`), and a runtime profile
-//! fails closed if it requests a capability that was not compiled in.
+//! `sql-http`, `search`, `analytics`, `sync`, `ha`, `compiler`), and a runtime
+//! profile fails closed if it requests a capability that was not compiled in.
 
 pub mod contracts;
 pub mod error;
@@ -17,6 +17,8 @@ use axion_hal::{FaultConfig, OsEnv, SimEnv};
 use axion_manifest::{AxionManifest, TableEntry};
 use axion_schema::TableEngine;
 
+#[cfg(feature = "compiler")]
+pub use axion_compiler as compiler;
 pub use axion_manifest as manifest;
 pub use axion_schema as schema;
 pub use axion_schema::{QueryResult, TableSchema, Value};
@@ -79,6 +81,54 @@ impl Axion {
             profile,
             path: None,
         })
+    }
+
+    /// Validates a manifest structurally and checks that its capabilities are
+    /// compiled and enabled by this handle's profile.
+    pub fn validate_manifest(&self, manifest: &AxionManifest) -> Result<(), AxionError> {
+        validate_manifest_for_profile(&self.profile, manifest)
+    }
+
+    /// Opens (or creates) a database directory with the default `embedded`
+    /// profile and applies the manifest schema before returning.
+    #[cfg(feature = "compiler")]
+    pub fn open_with_manifest(
+        path: impl AsRef<Path>,
+        manifest: &AxionManifest,
+    ) -> Result<Self, AxionError> {
+        let profile = Profile::parse_validated("embedded")?;
+        validate_manifest_for_profile(&profile, manifest)?;
+        let mut db = Self::open_with_profile(path, "embedded")?;
+        db.apply_manifest(manifest)?;
+        Ok(db)
+    }
+
+    /// Opens an in-memory deterministic database and applies the manifest.
+    #[cfg(feature = "compiler")]
+    pub fn open_memory_with_manifest(
+        seed: u64,
+        manifest: &AxionManifest,
+    ) -> Result<Self, AxionError> {
+        let profile = Profile::parse_validated("embedded")?;
+        validate_manifest_for_profile(&profile, manifest)?;
+        let mut db = Self::open_memory_with_profile(seed, "embedded")?;
+        db.apply_manifest(manifest)?;
+        Ok(db)
+    }
+
+    /// Applies manifest tables/indexes to the active engine after validating
+    /// the manifest against this handle's profile. Idempotent for compatible
+    /// existing tables; incompatible schemas and manifest capabilities fail
+    /// closed before the engine is mutated.
+    #[cfg(feature = "compiler")]
+    pub fn apply_manifest(&mut self, manifest: &AxionManifest) -> Result<(), AxionError> {
+        self.validate_manifest(manifest)?;
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        let result = match engine {
+            Engine::Disk(engine) => axion_compiler::apply_manifest(engine, manifest),
+            Engine::Memory(engine) => axion_compiler::apply_manifest(engine, manifest),
+        };
+        result.map_err(AxionError::from)
     }
 
     pub fn profile(&self) -> &Profile {
@@ -300,4 +350,12 @@ fn engine_release_savepoint(
     name: &str,
 ) -> Result<(), axion_schema::SchemaError> {
     engine_method!(engine, release_savepoint(name))
+}
+
+fn validate_manifest_for_profile(
+    profile: &Profile,
+    manifest: &AxionManifest,
+) -> Result<(), AxionError> {
+    manifest.validate()?;
+    profile.capabilities().validate_manifest(manifest)
 }

@@ -1,6 +1,6 @@
 # AxionDB Adaptive / Compiled Database Plan
 
-Status: Phase 0/1 embedded facade + manifest core, unified server/profile surface, hybrid row/columnar `HybridTable` prototype (including conservative SQL routing/incremental segments), and schema/workload compiler (`axion-compiler`) are implemented (2026-12-25; see `docs/facade.md`, `docs/hybrid-table.md`, `docs/compiler.md`). `axion::AxionServer` shares one disk `TableEngine<OsEnv>` across PGWire, optional SQL HTTP, and admin; `axion serve` accepts strict `profile`/`sql_http_*` config. Optional analytics/search/sync/HA crates remain feature-gated adapters; planner/executor wiring for HybridTable into normal SQL, online advisor execution, lakehouse serving integration, and cluster phases remain planned.
+Status: Phase 0/1 embedded facade + manifest core, unified server/profile surface, hybrid row/columnar `HybridTable` prototype (including conservative SQL routing/incremental segments), and schema/workload compiler (`axion-compiler`, optional `axion` `compiler` facade feature, `axion compile --manifest-*`/`axion manifest validate`/`axion schema apply` CLI integration) are implemented (2026-12-25; see `docs/facade.md`, `docs/hybrid-table.md`, `docs/compiler.md`). `axion::AxionServer` shares one disk `TableEngine<OsEnv>` across PGWire, optional SQL HTTP, and admin; `axion serve` accepts strict `profile`/`sql_http_*` config. Optional analytics/search/sync/HA crates remain feature-gated adapters; planner/executor wiring for HybridTable into normal SQL, online advisor execution, lakehouse serving integration, and cluster phases remain planned.
 Inputs: `GOAL.md`, `TOGET.md`, `docs/architecture.md`, benchmark and durability reports in `docs/`.
 
 ## 1. North Star
@@ -308,7 +308,11 @@ Availability must be designed into the table/catalog/log contracts from day one,
   defaults/extensions) and SQL DDL subset → deterministic `AxionManifest` v1 with
   encode/decode/fingerprint validation, generated typed Rust via `axion-codegen`,
   compile report with capability checks, manifest applier to `TableEngine`, and a
-  deterministic workload advisor (`suggest`/`apply_recommendations`) with tests; see
+  deterministic workload advisor (`suggest`/`apply_recommendations`) with tests;
+  optional `axion` feature `compiler` adds manifest-driven facade `open_with_manifest`/
+  `apply_manifest`/`validate_manifest` (default embedded build stays dependency-free),
+  and `axion-cli` adds `compile --manifest-out/--manifest-stdout/--profile`,
+  `manifest validate`, and `schema apply` with round-trip/fail-closed tests; see
   [compiler.md](compiler.md). Remaining: planner/runtime consumption of manifest
   layouts/projections/indexes, SQL DDL annotation extensions, stats collection, online
   advisor build/backfill/cancel, and manifest migration tooling beyond v1 fail-closed
@@ -412,12 +416,15 @@ all queues/caches/retention bounded and observable; large sorts/joins spill or s
    behind one query path with manifest freshness/fallback, oracle, and benchmark
    (`crates/axion-hybrid`, [docs/hybrid-table.md](hybrid-table.md)); lakehouse batch path and
    SQL planner routing remain.
-5. **Done (prototype):** `axion-compiler` emits deterministic `AxionManifest` from `.axion`
-   (and SQL DDL) with PK/unique/secondary/specialized index descriptors, layout/projection/
-   policy/replication/tiering/retention metadata, defaults, generated Rust, capability checks,
-   manifest application to `TableEngine`, and a deterministic advisor heuristic
-   (`crates/axion-compiler`, [docs/compiler.md](compiler.md)); planner wiring and online
-   advisor execution remain.
+5. **Done (prototype + facade/CLI integration):** `axion-compiler` emits deterministic
+   `AxionManifest` from `.axion` (and SQL DDL) with PK/unique/secondary/specialized index
+   descriptors, layout/projection/policy/replication/tiering/retention metadata, defaults,
+   generated Rust, capability checks, manifest application to `TableEngine`, and a
+   deterministic advisor heuristic; facade `compiler` feature (`open_with_manifest`,
+   `apply_manifest`, `validate_manifest`) and CLI `compile --manifest-out/--manifest-stdout`,
+   `manifest validate`, `schema apply` are wired (`crates/axion-compiler`, `crates/axion`,
+   `crates/axion-cli`, [docs/compiler.md](compiler.md)); planner wiring and online advisor
+   execution remain.
 6. Availability contract PR: wrap `axion-ha` behind `ReplicationLog`/`AvailabilityFabric`,
    list concrete gap issues (TLS, snapshot streaming/log compaction, auto election, encrypted
    dir HA, read consistency) with tests-first plan.

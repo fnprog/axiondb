@@ -15,7 +15,7 @@ lakehouse-parquet = ["lakehouse", "axion-arrow/parquet"]
 lakehouse-datafusion = ["lakehouse", "axion-arrow/datafusion"]
 
 [dependencies]
-axion = { path = "../axion", features = ["server", "search", "ha"] }
+axion = { path = "../axion", features = ["server", "search", "ha", "compiler"] }
 axion-backup = { path = "../axion-backup" }
 axion-crypto = { path = "../axion-crypto" }
 axion-codegen = { path = "../axion-codegen" }

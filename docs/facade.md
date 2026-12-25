@@ -45,6 +45,11 @@ Key APIs:
   `release_savepoint`, `in_transaction`
 - `checkpoint`, `reopen`, `list_tables`, `schema`
 - `profile()`, `capabilities()`, `manifest()`
+- With Cargo feature `compiler` (optional path dep `axion-compiler`):
+  `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
+  &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
+  `validate_manifest(&AxionManifest)`, and re-export `axion::compiler`. See
+  [compiler.md](compiler.md#facade-integration-axion-feature-compiler).
 - `into_engine()` (consumes the handle, returns the owned disk
   `TableEngine<OsEnv>`; in-memory handles return `MemoryBackendNotShareable`)
 - `serve(ServeConfig)` / `AxionServer::from_axion` / `AxionServer::from_engine`
@@ -236,8 +241,14 @@ Documented, not yet wired into `TableEngine`:
   checkpoint/reopen persistence, and `MemoryBackendNotShareable`;
   `--features sql-http` covers the SQL-HTTP-only surface.
 - Feature-matrix compile checks: default (embedded), and each optional feature
-  (`search`, `sync`, `ha`, `analytics`, `sql-http`, `server`). The profile test
-  asserts compiled flags track the actual Cargo feature set.
-- `axion-cli` serve tests cover strict JSON/CLI parsing for `profile`,
+  (`search`, `sync`, `ha`, `analytics`, `sql-http`, `server`, `compiler`). The
+  profile test asserts compiled flags track the actual Cargo feature set.
+- `cargo test -p axion --features compiler` — manifest-driven open/apply,
+  SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
+  closed behavior (see [compiler.md](compiler.md)).
+- `axion-cli` compiler tests (`tests/compiler_cli.rs`) cover `axion compile
+  --manifest-out`/`--manifest-stdout`, `axion manifest validate`, and `axion
+  schema apply` round-trip/reopen and fail-closed errors; serve tests cover
+  strict JSON/CLI parsing for `profile`,
   `sql_http_*`, profile compile validation, token/loopback/limit fail-closed
   rules, and a shared-engine SQL HTTP smoke request.

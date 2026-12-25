@@ -1,12 +1,13 @@
 # Axion Schema/Workload Compiler (Phase 3)
 
-Status: prototype implemented (2026-12-25) in `crates/axion-compiler`
-(std-only; depends only on workspace path crates `axion-codegen`,
-`axion-manifest`, `axion-schema`, `axion-hal`). It compiles `.axion` schemas
-(and a SQL DDL subset) into a deterministic `AxionManifest`, generated typed
-Rust, and a compile report; it also includes a minimal manifest applier and
-deterministic workload advisor prototype. See [adaptive-plan.md](adaptive-plan.md)
-for remaining Phase 3 work.
+Status: implemented (2026-12-25) in `crates/axion-compiler` (std-only;
+depends only on workspace path crates `axion-codegen`, `axion-manifest`,
+`axion-schema`, `axion-hal`). It compiles `.axion` schemas (and a SQL DDL
+subset) into a deterministic `AxionManifest`, generated typed Rust, and a
+compile report; it also includes the manifest applier, deterministic workload
+advisor prototype, the optional `axion` facade `compiler` feature, and
+`axion-cli` compile/validate/apply commands. See
+[adaptive-plan.md](adaptive-plan.md) for remaining Phase 3 work.
 
 ## Library API (`axion-compiler`)
 
@@ -182,12 +183,71 @@ callers can encode/decode for round-trip checks. This is a conservative
 heuristic prototype, not a cost-model optimizer; online build/backfill/cancel
 and stats-collection plumbing remain future work.
 
-## CLI note
+## Facade integration (`axion` feature `compiler`)
 
-`axion-cli`'s existing `axion compile <schema.axion>` remains the typed Rust
-generator (`--out`). Manifest compilation is available as the library API above
-so a concurrent CLI branch can add `--manifest-out`/`--profile` flags without
-conflict; no CLI files were modified here.
+The default `axion` embedded build remains dependency-free over the kernel path
+crates; enabling Cargo feature `compiler` adds optional path dependency
+`axion-compiler` and re-exports it as `axion::compiler`. Facade APIs:
+
+```rust
+use axion::{Axion, manifest::AxionManifest};
+
+let report = axion::compiler::compile_schema(include_str!("app.axion"))?;
+let bytes = report.manifest.encode()?;
+let manifest = AxionManifest::decode(&bytes)?;   // manifest file round-trip
+
+// open_with_manifest validates the manifest and active `embedded` profile
+// before opening/applying; mismatched or unprecompiled capabilities fail closed.
+let mut db = Axion::open_with_manifest("./app", &manifest)?;
+db.validate_manifest(&manifest)?;                // structural + profile check
+db.apply_manifest(&manifest)?;                   // idempotent for compatible catalogs
+db.execute_sql("INSERT INTO widget ...")?;       // compiled schema is live
+// For another profile: open_with_profile(path, "search")?.apply_manifest(&m)?;
+```
+
+- `Axion::open_with_manifest(path, &AxionManifest)` — creates the disk
+  database (default `embedded` profile), creates missing tables/valid indexes,
+  and fails closed before opening on structural/capability errors.
+- `Axion::open_memory_with_manifest(seed, &AxionManifest)` — deterministic
+  in-memory equivalent.
+- `Axion::apply_manifest(&mut self, &AxionManifest)` — validates structure and
+  the handle's active profile/capabilities, then delegates to
+  `axion_compiler::apply_manifest` for either the disk or memory engine.
+- `Axion::validate_manifest(&self, &AxionManifest)` — structural validation
+  plus `Capabilities::validate_manifest` against the handle's profile
+  (`UnsupportedCapability`/`CapabilityNotEnabled`/`UnknownCapability`).
+- `apply_manifest` errors map to existing `AxionError::Manifest` or
+  feature-gated `AxionError::Compiler`; no dependency cycle is introduced
+  (`axion-compiler` does not depend on `axion`).
+
+## CLI
+
+```sh
+# Existing typed Rust generation is unchanged (`--out` or stdout):
+axion compile app.axion --out app_gen.rs
+
+# Also/instead emit and validate the binary AxionManifest v1:
+axion compile app.axion --out app_gen.rs --manifest-out app.mf --profile embedded
+axion compile app.axion --manifest-stdout > app.mf
+axion manifest validate app.mf [--profile embedded]
+axion schema apply --data-dir ./app --manifest app.mf [--profile embedded]
+```
+
+- `axion compile` keeps emitting generated Rust to stdout (or `--out`).
+  `--manifest-out <path>` writes canonical manifest bytes; `--manifest-stdout`
+  writes only the binary manifest to stdout (status messages move to stderr).
+  `--profile <list>` parses/validates a compiled profile and checks manifest
+  capabilities against it; without `--profile` capabilities are checked
+  against the capabilities compiled into the CLI binary. Unknown/uncompiled/
+  profile-disabled capabilities fail closed before writing manifest output.
+- `axion manifest validate <path> [--profile <list>]` strictly decodes and
+  validates a manifest (same capability checks), exiting non-zero on malformed
+  bytes or capability mismatch.
+- `axion schema apply --data-dir <dir> --manifest <path> [--profile <list>]`
+  opens the facade with the profile (default `embedded`), applies the manifest
+  (creating missing tables/indexes, rejecting incompatible existing tables and
+  composite physical indexes), checkpoints, and exits non-zero on any failure.
+  Applying the same manifest again is idempotent; existing data is preserved.
 
 ## Limits / not yet wired
 
@@ -211,4 +271,10 @@ fixture compatibility, malformed/duplicate/invalid schema rejection, SQL DDL,
 capability fail-closed checks, engine application (including idempotent
 re-apply and conflict/composite rejection), and advisor suggestions/apply.
 `cargo test -p axion-codegen` retains existing generated-code snapshots and
-adds extended-syntax/default emission coverage.
+adds extended-syntax/default emission coverage. `cargo test -p axion
+--features compiler` covers manifest open/apply/reopen, SQL DDL round-trip,
+capability/profile mismatch fail-closed, malformed/incompatible manifests.
+`cargo test -p axion-cli --test compiler_cli` covers compile→manifest file/
+stdout→validate→schema apply→reopen, profile mismatch, malformed manifests,
+incompatible re-apply, and help text; existing compile/codegen tests remain
+unchanged.

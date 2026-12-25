@@ -19,7 +19,9 @@ use axion_crypto::{
     CryptoAlgorithm, EncryptedEnv, EnvKeyProvider, FileKeyProvider, FipsAttestation, FipsPolicy,
     HttpKmsProvider, KeyProvider,
 };
-use axion_codegen::{generate_rust, parse_schema};
+use axion::compiler::compile_schema;
+use axion::manifest::AxionManifest;
+use axion::{Axion, CapabilityId, Profile};
 use axion_consensus::run_cluster_simulation;
 use axion_hal::{Environment, OsEnv};
 use axion_schema::TableEngine;
@@ -41,7 +43,9 @@ pub(crate) fn print_usage() {
          \taxion serve [--config <path>] [options]\n\
          \taxion verify [--data-dir <path>] [--prefix <name>] [--repair] [--salvage]\n\
          \t              [--data-key-file <path> | --data-key-env <var>]\n\
-         \taxion compile <schema.axion> [--out <file.rs>]\n\
+         \taxion compile <schema.axion> [--out <file.rs>] [--manifest-out <file>] [--manifest-stdout] [--profile <list>]\n\
+         \taxion manifest validate <manifest> [--profile <list>]\n\
+         \taxion schema apply --data-dir <dir> --manifest <file> [--profile <list>]\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental]\n\
          \t              [--key <hex64> | --key-file <path> | --key-env <var>]\n\
          \t              [--data-key-file <path> | --data-key-env <var>]\n\
@@ -234,6 +238,15 @@ pub(crate) fn print_usage() {
          \n\
          OPTIONS (compile):\n\
          \t--out <file.rs>      Write generated Rust to file instead of stdout\n\
+         \t--manifest-out <file> Write deterministic binary AxionManifest v1 to file\n\
+         \t--manifest-stdout    Write binary AxionManifest v1 to stdout (suppresses Rust stdout)\n\
+         \t--profile <list>     Validate manifest capabilities against this profile (default: compiled capabilities)\n\
+         OPTIONS (manifest validate):\n\
+         \t--profile <list>     Validate manifest capabilities against this profile (default: compiled capabilities)\n\
+         OPTIONS (schema apply):\n\
+         \t--data-dir <dir>     Storage directory (default: ./axion_data)\n\
+         \t--manifest <file>    Binary AxionManifest v1 file to apply\n\
+         \t--profile <list>     Capability profile for the facade handle (default: embedded)\n\
          \n\
          \t-h, --help           Print help"
     );
@@ -1425,14 +1438,29 @@ fn main() {
             run_verify(parsed);
         }
         "compile" => {
-            let (schema_path, out_path) = match parse_compile_args(&args[1..]) {
+            let parsed = match parse_compile_args(&args[1..]) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     eprintln!("Error: {err}");
                     process::exit(2);
                 }
             };
-            run_compile(&schema_path, out_path.as_deref());
+            if let Err(err) = run_compile(parsed) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        }
+        "manifest" => {
+            if let Err(err) = run_manifest_command(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        }
+        "schema" => {
+            if let Err(err) = run_schema_command(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
         }
         "lakehouse" => {
             #[cfg(feature = "lakehouse")]
@@ -1633,9 +1661,20 @@ fn verify_store_with_env<E: Environment>(env: &mut E, args: &VerifyArgs) {
     }
 }
 
-fn parse_compile_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
+struct CompileArgs {
+    schema_path: PathBuf,
+    out_path: Option<PathBuf>,
+    manifest_out: Option<PathBuf>,
+    manifest_stdout: bool,
+    profile: Option<String>,
+}
+
+fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
     let mut schema_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut manifest_out: Option<PathBuf> = None;
+    let mut manifest_stdout = false;
+    let mut profile: Option<String> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -1646,6 +1685,21 @@ fn parse_compile_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), Str
                     .get(i)
                     .ok_or_else(|| "missing value for --out".to_string())?;
                 out_path = Some(PathBuf::from(val));
+            }
+            "--manifest-out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --manifest-out".to_string())?;
+                manifest_out = Some(PathBuf::from(val));
+            }
+            "--manifest-stdout" => manifest_stdout = true,
+            "--profile" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --profile".to_string())?;
+                profile = Some(val.clone());
             }
             "-h" | "--help" => {
                 print_usage();
@@ -1664,41 +1718,262 @@ fn parse_compile_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), Str
         i += 1;
     }
 
-    let schema = schema_path.ok_or_else(|| "missing <schema.axion> path".to_string())?;
-    Ok((schema, out_path))
+    let schema_path = schema_path.ok_or_else(|| "missing <schema.axion> path".to_string())?;
+    Ok(CompileArgs {
+        schema_path,
+        out_path,
+        manifest_out,
+        manifest_stdout,
+        profile,
+    })
 }
 
-fn run_compile(schema_path: &std::path::Path, out_path: Option<&std::path::Path>) {
-    let src = std::fs::read_to_string(schema_path).unwrap_or_else(|e| {
-        eprintln!("Failed to read {}: {e}", schema_path.display());
-        process::exit(1);
-    });
-    let schema = parse_schema(&src).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        process::exit(1);
-    });
-    let rust_code = generate_rust(&schema);
+fn compiled_capability_names() -> Vec<&'static str> {
+    CapabilityId::ALL
+        .into_iter()
+        .filter(|id| id.compiled())
+        .map(|id| id.as_str())
+        .collect()
+}
 
-    match out_path {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+fn validate_manifest_capabilities(
+    manifest: &AxionManifest,
+    profile: Option<&str>,
+) -> Result<(), String> {
+    match profile {
+        Some(profile) => {
+            let profile = Profile::parse_validated(profile).map_err(|err| err.to_string())?;
+            profile
+                .capabilities()
+                .validate_manifest(manifest)
+                .map_err(|err| err.to_string())
+        }
+        None => {
+            let compiled = compiled_capability_names();
+            let missing = manifest.missing_capabilities(compiled);
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "manifest requires uncompiled/unknown capabilities: {}",
+                    missing.join(", ")
+                ))
             }
-            std::fs::write(path, &rust_code).unwrap_or_else(|e| {
-                eprintln!("Failed to write {}: {e}", path.display());
-                process::exit(1);
-            });
-            println!(
+        }
+    }
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(path, bytes)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn run_compile(args: CompileArgs) -> Result<(), String> {
+    let src = std::fs::read_to_string(&args.schema_path).map_err(|err| {
+        format!("failed to read {}: {err}", args.schema_path.display())
+    })?;
+    let report = compile_schema(&src).map_err(|err| err.to_string())?;
+    validate_manifest_capabilities(&report.manifest, args.profile.as_deref())?;
+    let manifest_bytes = report
+        .manifest
+        .encode()
+        .map_err(|err| format!("manifest error: {err}"))?;
+
+    let status_to_stderr = args.manifest_stdout || args.out_path.is_none();
+    match &args.out_path {
+        Some(path) => {
+            write_bytes(path, report.generated_rust.as_bytes())?;
+            let message = format!(
                 "Generated {} ({} models) -> {}",
-                schema_path.display(),
-                schema.models.len(),
+                args.schema_path.display(),
+                report.manifest.tables.len(),
                 path.display()
             );
+            if args.manifest_stdout {
+                eprintln!("{message}");
+            } else {
+                println!("{message}");
+            }
         }
-        None => print!("{rust_code}"),
+        None if !args.manifest_stdout => print!("{}", report.generated_rust),
+        None => {}
     }
+
+    if let Some(path) = &args.manifest_out {
+        write_bytes(path, &manifest_bytes)?;
+        let message = format!(
+            "Generated manifest for {} ({} tables, {} capabilities, fingerprint {:08x}) -> {}",
+            args.schema_path.display(),
+            report.manifest.tables.len(),
+            report.manifest.capabilities.len(),
+            report
+                .manifest
+                .fingerprint()
+                .map_err(|err| format!("manifest error: {err}"))?,
+            path.display()
+        );
+        if status_to_stderr {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    }
+
+    if args.manifest_stdout {
+        use std::io::Write;
+        std::io::stdout()
+            .write_all(&manifest_bytes)
+            .map_err(|err| format!("failed to write manifest to stdout: {err}"))?;
+    }
+    Ok(())
+}
+
+fn parse_manifest_validate_args(args: &[String]) -> Result<(PathBuf, Option<String>), String> {
+    let mut path: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --profile".to_string())?;
+                profile = Some(val.clone());
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            arg => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument: {arg}"));
+                }
+                path = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| "missing <manifest> path".to_string())?;
+    Ok((path, profile))
+}
+
+fn run_manifest_command(args: &[String]) -> Result<(), String> {
+    let Some(action) = args.first() else {
+        return Err("usage: axion manifest validate <manifest> [--profile <list>]".to_string());
+    };
+    if matches!(action.as_str(), "-h" | "--help") {
+        print_usage();
+        return Ok(());
+    }
+    if action != "validate" {
+        return Err(format!("unknown manifest subcommand: {action}"));
+    }
+    let (path, profile) = parse_manifest_validate_args(&args[1..])?;
+    let bytes = std::fs::read(&path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let manifest =
+        AxionManifest::decode(&bytes).map_err(|err| format!("manifest error: {err}"))?;
+    validate_manifest_capabilities(&manifest, profile.as_deref())?;
+    println!(
+        "Manifest OK: {} ({} tables, {} capabilities, schema_version {}, fingerprint {:08x})",
+        path.display(),
+        manifest.tables.len(),
+        manifest.capabilities.len(),
+        manifest.schema_version,
+        manifest
+            .fingerprint()
+            .map_err(|err| format!("manifest error: {err}"))?
+    );
+    Ok(())
+}
+
+fn parse_schema_apply_args(
+    args: &[String],
+) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                data_dir = Some(PathBuf::from(val));
+            }
+            "--manifest" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --manifest".to_string())?;
+                manifest = Some(PathBuf::from(val));
+            }
+            "--profile" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --profile".to_string())?;
+                profile = Some(val.clone());
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    let manifest = manifest.ok_or_else(|| "missing --manifest <file>".to_string())?;
+    // Match `serve`'s default directory when --data-dir is omitted.
+    let data_dir = data_dir.unwrap_or_else(|| PathBuf::from("./axion_data"));
+    Ok((data_dir, manifest, profile))
+}
+
+fn run_schema_command(args: &[String]) -> Result<(), String> {
+    let Some(action) = args.first() else {
+        return Err(
+            "usage: axion schema apply --data-dir <dir> --manifest <file> [--profile <list>]"
+                .to_string(),
+        );
+    };
+    if matches!(action.as_str(), "-h" | "--help") {
+        print_usage();
+        return Ok(());
+    }
+    if action != "apply" {
+        return Err(format!("unknown schema subcommand: {action}"));
+    }
+    let (data_dir, manifest_path, profile) = parse_schema_apply_args(&args[1..])?;
+    let bytes = std::fs::read(&manifest_path)
+        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
+    let manifest =
+        AxionManifest::decode(&bytes).map_err(|err| format!("manifest error: {err}"))?;
+    let profile = profile.as_deref().unwrap_or("embedded");
+    let mut db = Axion::open_with_profile(&data_dir, profile).map_err(|err| err.to_string())?;
+    db.apply_manifest(&manifest).map_err(|err| err.to_string())?;
+    db.checkpoint().map_err(|err| err.to_string())?;
+    println!(
+        "Applied manifest {} ({} tables, fingerprint {:08x}) to {} [profile: {}]",
+        manifest_path.display(),
+        manifest.tables.len(),
+        manifest
+            .fingerprint()
+            .map_err(|err| format!("manifest error: {err}"))?,
+        data_dir.display(),
+        db.profile().source()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
