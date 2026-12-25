@@ -1474,6 +1474,10 @@ pub fn decode_record_batches_with_limits(
             return Err(protocol_err("Kafka record batch CRC32C mismatch"));
         }
         let attributes = bd.i16()?;
+        if attributes & 0x20 != 0 {
+            // Control batches (abort/commit markers) are not data records.
+            continue;
+        }
         let compression_id = attributes & 0x07;
         let compression = KafkaCompression::from_codec_id(compression_id)?;
         let _last_offset_delta = bd.i32()?;

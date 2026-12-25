@@ -187,7 +187,10 @@ fn convert_json(value: &JsonValue, col_type: ColumnType) -> Result<Value, Connec
                 return Ok(Value::Blob(decode_hex(hex)?));
             }
             if let Some(JsonValue::Int(v)) = obj.get("$date") {
-                return Ok(Value::Date(*v as i32));
+                let days = i32::try_from(*v).map_err(|_| {
+                    ConnectorError::Mapping("$date value is out of i32 range".to_string())
+                })?;
+                return Ok(Value::Date(days));
             }
             if let Some(JsonValue::Int(v)) = obj.get("$timestamp") {
                 return Ok(Value::Timestamp(*v));
