@@ -1,11 +1,15 @@
 # HybridTable — Row/Columnar HTAP Table with Optional Lakehouse Cold Tier
 
-Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`). Default builds
+Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`; normal-SQL facade routing in `feat/w5-hybsql`). Default builds
 remain std-only, deterministic, and external-dependency-free over path crates `axion-hal`,
 `axion-schema`, and `axion-columnar`. Off-by-default feature `lakehouse` adds the std-only path
 dependency `axion-lakehouse` for a versioned cold snapshot tier; off-by-default feature
 `parquet` (implies `lakehouse`) additionally links `axion-arrow/parquet` for optional cold
-Parquet export. Kernel crates remain dependency-free and deterministic.
+Parquet export. Kernel crates remain dependency-free and deterministic. The `axion` facade
+exposes optional features `hybrid` (`axion-hybrid`) and `hybrid-lakehouse`
+(`hybrid` + `axion-hybrid/lakehouse`), owns one `HybridTable` around its authoritative
+`TableEngine` when profile `hybrid` is active, and routes normal facade SQL through the
+conservative planner (see "Facade and normal SQL wiring" below).
 
 ## API and layout
 
@@ -16,6 +20,9 @@ segments and the cold lakehouse snapshot are derived state.
 ```rust
 let mut ht = HybridTable::open(env, "db", "events")?;
 ht.execute_sql("CREATE TABLE events (...);")?;
+let routed = ht.execute_sql_routed("SELECT id FROM events ORDER BY id;", &[], ReadConsistency::Auto)?;
+// routed.path/reason/snapshot_seq/fallback_reason record normal SQL execution;
+// ht.route_query_sql(...) and ht.switch_table("other") handle target-table selection.
 ht.execute_sql("INSERT INTO events ...;")?;
 let manifest = ht.refresh()?;                  // full materialization / compaction
 let status = ht.projection_status()?;          // Missing | Fresh { .. } | Stale(reason)
@@ -50,6 +57,9 @@ ht.clear_cold_cache();
 
 Key API pieces:
 
+- `from_engine(engine, prefix, table, policy)` wraps an existing owned `TableEngine` (empty
+  `table` defers selection); `switch_table(table)` switches per-table sidecar state;
+  `execute_sql_routed`/`route_query_sql` route normal SQL and report the chosen path/reason.
 - `execute_sql`/`begin_transaction`/`commit_transaction`/`rollback_transaction` forward to
   `TableEngine`; `engine()`/`engine_mut()` expose the underlying row engine. With
   `RefreshPolicy::auto_refresh`, successful non-transactional `execute_sql` and
@@ -153,6 +163,72 @@ Routing/consistency semantics:
   evaluated warm- or cold-only; strict modes reject them with `Unsupported`.
 - While any transaction is active `Auto`/`Row` use the row path so uncommitted overlays are
   respected; strict modes return `TransactionActive`.
+
+## Facade and normal SQL wiring (`axion` features `hybrid` / `hybrid-lakehouse`)
+
+`axion` exposes optional path dependencies behind off-by-default features:
+
+- `hybrid` → `axion-hybrid` (default std-only build unchanged, no external deps)
+- `hybrid-lakehouse` → `hybrid` + `axion-hybrid/lakehouse`
+
+Capability `hybrid` (dependency `embedded`, status `Experimental`, feature gate `hybrid`)
+can be selected with profile `hybrid` / `open_with_profile(path, "hybrid")` or included in
+`server,hybrid`. The facade wraps the same authoritative `TableEngine` in a `HybridTable`
+(`HybridTable::from_engine`) for disk and deterministic memory handles; if the profile does
+not include `hybrid`, the facade keeps the plain row engine and path/row behavior is unchanged.
+
+Wired normal-SQL behavior:
+
+- `Axion::execute_sql` and `Axion::query` route single-statement `SELECT`s through
+  `HybridTable::execute_sql_routed` (`Auto`): eligible fresh warm projections use `Columnar`,
+  fresh lakehouse snapshots use `Cold` when available, and missing/stale/corrupt projections
+  fall back to `Row` with the recorded reason. Ineligible SQL shapes (joins, expressions,
+  aliases, multi-statement text, commands/DDL/DML) execute on the authoritative row engine.
+- `Axion::execute_sql_routed(sql, row_filters, consistency)` returns both normal engine
+  `QueryResult`s and route metadata (`path`, `reason`, `snapshot_seq`, `fallback_reason`).
+  `Axion::execute_sql_with_row_filters` routes Auto SQL while honoring equality RLS filters
+  (non-empty filters always execute on the row engine).
+- `Axion::query_routed(sql)`, `query_routed_with_consistency(sql, consistency)`, and
+  `query_routed_with_row_filters(sql, filters, consistency)` return `SqlQueryResult` for one
+  SELECT. Strict `Columnar`/`Cold` reject ineligible shapes, row filters, and active
+  transactions with `HybridError` variants via `AxionError::Hybrid`; row SQL errors keep
+  `AxionError::Schema`.
+- `Axion::refresh_hybrid(table)`, `hybrid_stats(table)`, `set_hybrid_policy`, and (feature
+  `hybrid-lakehouse`) `refresh_hybrid_cold(table)` expose explicit materialization/maintenance
+  through the facade. The default policy is `RefreshPolicy::manual()`: projections are built
+  and refreshed explicitly (or after `set_hybrid_policy(RefreshPolicy::auto())`).
+- Multi-table selection: `HybridTable` saves per-table manifest/error/counters/cold state and
+  reloads sidecars when switching tables, so one facade handle can route across multiple tables
+  without opening duplicate engines.
+- Transactions/savepoints/checkpoint/reopen stay on the authoritative row engine. While a
+  transaction is active, `Auto` routes to `Row` with `TransactionActive` (strict modes reject),
+  and reopen reloads sidecars from the data directory. Uncommitted writes/rollbacks are never
+  served from warm/cold segments.
+- Manifest/compiler hints: `axion::apply_manifest` materializes a warm projection for tables
+  whose layout is `Hybrid`/`Lakehouse`/`Columnar` or that declare a materialized projection
+  when the active profile includes `hybrid`. `open_with_manifest`/`open_memory_with_manifest`
+  select the `hybrid` profile automatically when the manifest requests capability `hybrid`
+  (otherwise `embedded`, preserving fail-closed validation). `@layout(hybrid)`/`@projection`
+  compiler output is unchanged.
+- CLI: `axion-cli` compiles `axion` with `hybrid` and `hybrid-lakehouse` so profile `hybrid`
+  validates in `serve`/`schema apply`/manifest validation workflows.
+
+Honest limits of this wiring:
+
+- Only the facade handle routes SQL. `Axion::into_engine` / `AxionServer` (`server`, PGWire,
+  SQL HTTP, admin) still receive the extracted `TableEngine` and execute row SQL; hybrid warm/
+  cold routing is not yet wired into those network frontends or SQL HTTP parameter handling.
+- Routing is the conservative single-table textual `SELECT` subset in this crate. It is not a
+  general planner/optimizer, does not stage columnar execution for joins/subqueries/expressions,
+  and does not implement cross-tier snapshots/time travel through normal SQL (time-travel
+  methods remain explicit `HybridTable` APIs).
+- Normal-SQL writes do not implicitly build a missing projection and default policy is manual;
+  with auto policy, write-time maintenance runs against the active table and other tables
+  self-heal on later `Auto` reads.
+- Columnar/cold decoding for the rich types added in the latest schema commit (`TimestampTz`,
+  `Uuid`, `Jsonb`, `Array`, `Inet`) is covered for materialization/encoding, but filter/order
+  semantics on those types are not part of the tested parity matrix; conservative fallback is
+  to use `ReadConsistency::Row` or avoid projections containing them for now.
 
 ## Sidecar layout, segments, and warm manifest
 

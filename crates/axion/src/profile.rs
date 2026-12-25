@@ -2,7 +2,7 @@
 //!
 //! Profiles are comma/whitespace-separated capability names:
 //! `embedded` (default), `server`, `analytics`, `search`, `sync`, `ha`,
-//! `graph`, `cluster`, or `full`. Parsing expands dependency closure; validation fails
+//! `graph`, `hybrid`, `cluster`, or `full`. Parsing expands dependency closure; validation fails
 //! closed when a requested capability was not compiled under Cargo features.
 
 use std::collections::BTreeSet;
@@ -21,6 +21,7 @@ pub enum CapabilityId {
     Sync,
     Ha,
     Graph,
+    Hybrid,
     Cluster,
 }
 
@@ -31,7 +32,7 @@ const DEPS_CLUSTER: &[CapabilityId] = &[CapabilityId::Server, CapabilityId::Ha];
 
 impl CapabilityId {
     /// Canonical registry order.
-    pub const ALL: [CapabilityId; 9] = [
+    pub const ALL: [CapabilityId; 10] = [
         CapabilityId::Embedded,
         CapabilityId::SqlHttp,
         CapabilityId::Server,
@@ -40,6 +41,7 @@ impl CapabilityId {
         CapabilityId::Sync,
         CapabilityId::Ha,
         CapabilityId::Graph,
+        CapabilityId::Hybrid,
         CapabilityId::Cluster,
     ];
 
@@ -53,6 +55,7 @@ impl CapabilityId {
             CapabilityId::Sync => "sync",
             CapabilityId::Ha => "ha",
             CapabilityId::Graph => "graph",
+            CapabilityId::Hybrid => "hybrid",
             CapabilityId::Cluster => "cluster",
         }
     }
@@ -71,7 +74,8 @@ impl CapabilityId {
             | CapabilityId::Search
             | CapabilityId::Sync
             | CapabilityId::Ha
-            | CapabilityId::Graph => DEPS_EMBEDDED,
+            | CapabilityId::Graph
+            | CapabilityId::Hybrid => DEPS_EMBEDDED,
             CapabilityId::Server => DEPS_SERVER,
             CapabilityId::Cluster => DEPS_CLUSTER,
         }
@@ -88,6 +92,7 @@ impl CapabilityId {
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
             CapabilityId::Graph => cfg!(feature = "graph"),
+            CapabilityId::Hybrid => cfg!(feature = "hybrid"),
             // Cluster composes the server frontends with HA replication; there
             // is no separate enable-all feature.
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
@@ -109,6 +114,7 @@ impl CapabilityId {
                 CapabilityId::Sync => "Local-first sync authority/replica state machines",
                 CapabilityId::Ha => "Synchronous HA replication and fencing adapter",
                 CapabilityId::Graph => "Deterministic property graph, CSR adjacency, and graph algorithms",
+                CapabilityId::Hybrid => "Hybrid row/columnar/lakehouse SQL routing and projection maintenance",
                 CapabilityId::Cluster => "Scale-out cluster composition (server + HA gate; sharded SQL router prototype in axion-sharding)",
             },
             dependencies: self.dependencies(),
@@ -121,6 +127,7 @@ impl CapabilityId {
                 CapabilityId::Sync => Some("sync"),
                 CapabilityId::Ha => Some("ha"),
                 CapabilityId::Graph => Some("graph"),
+                CapabilityId::Hybrid => Some("hybrid"),
                 CapabilityId::Cluster => Some("server+ha"),
             },
             status: match self {
@@ -130,7 +137,9 @@ impl CapabilityId {
                 | CapabilityId::Search
                 | CapabilityId::Sync
                 | CapabilityId::Ha => CapabilityStatus::Stable,
-                CapabilityId::Analytics | CapabilityId::Graph => CapabilityStatus::Experimental,
+                CapabilityId::Analytics | CapabilityId::Graph | CapabilityId::Hybrid => {
+                    CapabilityStatus::Experimental
+                }
                 CapabilityId::Cluster => CapabilityStatus::Planned,
             },
             compiled: self.compiled(),

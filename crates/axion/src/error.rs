@@ -40,6 +40,9 @@ pub enum AxionError {
     /// Analytics serving/query failure (feature `analytics`).
     #[cfg(feature = "analytics")]
     Analytics(String),
+    /// Hybrid row/columnar operation failure.
+    #[cfg(feature = "hybrid")]
+    Hybrid(axion_hybrid::HybridError),
 }
 
 impl fmt::Display for AxionError {
@@ -86,6 +89,8 @@ impl fmt::Display for AxionError {
             AxionError::Graph(err) => write!(f, "graph error: {err}"),
             #[cfg(feature = "analytics")]
             AxionError::Analytics(msg) => write!(f, "analytics error: {msg}"),
+            #[cfg(feature = "hybrid")]
+            AxionError::Hybrid(err) => write!(f, "hybrid error: {err}"),
         }
     }
 }
@@ -114,6 +119,17 @@ impl From<ManifestError> for AxionError {
 impl From<axion_graph::GraphError> for AxionError {
     fn from(err: axion_graph::GraphError) -> Self {
         AxionError::Graph(err)
+    }
+}
+
+#[cfg(feature = "hybrid")]
+impl From<axion_hybrid::HybridError> for AxionError {
+    fn from(err: axion_hybrid::HybridError) -> Self {
+        match err {
+            axion_hybrid::HybridError::Schema(err) => AxionError::Schema(err),
+            axion_hybrid::HybridError::Io(err) => AxionError::Io(err),
+            other => AxionError::Hybrid(other),
+        }
     }
 }
 

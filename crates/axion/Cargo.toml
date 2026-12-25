@@ -15,6 +15,8 @@ sync = ["dep:axion-sync", "dep:axion-sync-server"]
 ha = ["dep:axion-ha"]
 graph = ["dep:axion-graph"]
 compiler = ["dep:axion-compiler"]
+hybrid = ["dep:axion-hybrid"]
+hybrid-lakehouse = ["hybrid", "axion-hybrid/lakehouse"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
@@ -32,5 +34,6 @@ axion-sync-server = { path = "../axion-sync-server", optional = true }
 axion-ha = { path = "../axion-ha", optional = true }
 axion-graph = { path = "../axion-graph", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
+axion-hybrid = { path = "../axion-hybrid", optional = true }
 
 [dev-dependencies]

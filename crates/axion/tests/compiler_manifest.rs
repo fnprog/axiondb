@@ -221,3 +221,47 @@ fn graph_annotation_builds_manifest_descriptor_and_facade_profile() {
     db.apply_manifest(&manifest).expect("apply graph manifest");
     assert_eq!(db.list_tables().unwrap(), vec!["person".to_string()]);
 }
+
+#[cfg(all(feature = "hybrid", feature = "compiler"))]
+#[test]
+fn hybrid_manifest_layout_hint_materializes_projection() {
+    let report = compile_schema(
+        "@capability(embedded)\n\
+         @capability(hybrid)\n\
+         model Item {\n\
+            @layout(hybrid)\n\
+            id: int @pk\n\
+            qty: int @default(0)\n\
+         }\n",
+    )
+    .expect("compile hybrid schema");
+    assert_eq!(
+        report.manifest.tables["item"].layout,
+        axion::manifest::TableLayout::Hybrid
+    );
+    let manifest = report.manifest;
+    let dir = TempDir::new("hybrid-layout");
+    let mut db = Axion::open_with_manifest(&dir.path, &manifest).expect("open hybrid manifest");
+    assert_eq!(db.profile().source(), "hybrid");
+    let stats = db.hybrid_stats("item").expect("hybrid stats");
+    assert!(matches!(
+        stats.projection,
+        axion::hybrid::ProjectionStatus::Fresh { row_count: 0, .. }
+    ));
+    db.execute_sql("INSERT INTO item (id, qty) VALUES (1, 10), (2, 20)")
+        .unwrap();
+    // Projection is now stale; normal SQL falls back to Row until refreshed.
+    let stale = db.query_routed("SELECT id, qty FROM item ORDER BY id").unwrap();
+    assert_eq!(stale.path, axion::ReadPath::Row);
+    assert_eq!(stale.reason, axion::RouteReason::ProjectionStale);
+    db.refresh_hybrid("item").unwrap();
+    let warm = db.query_routed("SELECT id, qty FROM item ORDER BY id").unwrap();
+    assert_eq!(warm.path, axion::ReadPath::Columnar);
+    assert_eq!(
+        warm.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)],
+        ]
+    );
+}

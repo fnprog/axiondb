@@ -1,11 +1,13 @@
 # Axion Facade and Manifest (Phase 0/1)
 
 Status: embedded facade + manifest core implemented (2026-12-25); optional
-capability crates are feature-gated adapters. Profile-driven HA (`ha`/`cluster`
-require complete HA config), compiled `analytics` serving APIs, and a standalone
-sharded SQL router prototype (`axion-sharding::SqlShardCluster`) are in place;
-hybrid planner execution and wiring the sharded SQL router into `axion serve`
-remain planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
+capability crates are feature-gated adapters. Normal-SQL hybrid routing is wired
+in the facade behind optional `hybrid`/`hybrid-lakehouse` features; profile-driven
+HA (`ha`/`cluster` require complete HA config), compiled `analytics` serving APIs,
+and a standalone sharded SQL router prototype (`axion-sharding::SqlShardCluster`)
+are in place; server-frontend hybrid routing and wiring the sharded SQL router
+into `axion serve` remain planned. See [adaptive-plan.md](adaptive-plan.md) for
+the full roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -50,7 +52,6 @@ Key APIs:
 - `profile()`, `capabilities()`, `manifest()`
 - With Cargo feature `graph` (optional path dep `axion-graph`): `graph()`, `graph_mut()`,
   `save_graph()`, `graph_snapshot_path()`, `execute_graph_query(&GraphQuery)` for the
-  deterministic `graph.snap` sidecar in the data dir; `GraphQuery` covers neighbors,
   shortest path (unweighted/weighted), PageRank, and triangles. `execute_graph_sql(&str)`
   executes a read-only bounded SQL/PGQ subset (`MATCH ... RETURN ...` and
   `CALL GRAPH.<algorithm>(...)`) returning `GraphSqlResult`, and `plan_graph_sql(&str)`
@@ -69,6 +70,14 @@ Key APIs:
   profile includes `analytics`. This is an embedded facade API, not a separate
   analytics HTTP/PGWire listener, and it does not integrate the `HybridTable`
   planner/Lakehouse tier.
+- With Cargo feature `hybrid` (optional path dep `axion-hybrid`; `hybrid-lakehouse`
+  also enables its cold lakehouse tier): capability/profile `hybrid`, normal
+  `execute_sql`/`query` routing for eligible single-table SELECTs, `execute_sql_routed`,
+  `execute_sql_with_row_filters`, `query_routed`, `query_routed_with_consistency`,
+  `query_routed_with_row_filters`, `refresh_hybrid(table)`, `hybrid_stats(table)`,
+  `set_hybrid_policy`, and (`hybrid-lakehouse`) `refresh_hybrid_cold(table)`. Disk/memory
+  reopen, transactions, checkpoint, RLS row filters, and schema errors preserve row-engine
+  semantics. See [hybrid-table.md](hybrid-table.md#facade-and-normal-sql-wiring-axion-features-hybrid--hybrid-lakehouse).
 - With Cargo feature `compiler` (optional path dep `axion-compiler`):
   `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
   &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
@@ -85,7 +94,10 @@ Key APIs:
 Limits of this phase: online backup/restore is not wrapped yet (use
 `axion-backup` directly); `reopen` only applies to on-disk handles; the facade
 server currently shares one disk engine only (in-memory `SimEnv` handles cannot
-be served).
+be served). With profile `hybrid`, facade `execute_sql`/`query`/`query_routed`
+route eligible single-table SELECTs; `AxionServer` extracts the `TableEngine`,
+so PGWire/SQL HTTP/admin remain row-only and lose warm/cold routing (documented
+in [hybrid-table.md](hybrid-table.md)).
 
 ## Unified server surface (`server` / `sql-http` features)
 
@@ -212,9 +224,10 @@ build.
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
 | `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Compiled crates plus facade `analytics_query`/`analytics_table_batch` Arrow IPC serving APIs; no separate listener or hybrid planner integration |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
-| `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server |
+| `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + read-only bounded SQL/PGQ (`execute_graph_sql`/`plan_graph_sql`, `axion graph query|plan`); no PGWire/HTTP graph SQL routing |
+| `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections; server frontends still row-only |
 | `cluster` | `server`, `ha` | `server` + `ha` | Planned | Server+HA composition gate requiring complete HA config; standalone sharded SQL router prototype lives in `axion-sharding::SqlShardCluster` (not wired into serve) |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
@@ -237,7 +250,7 @@ let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 `AXION_PROFILE` > `server` (the existing serve default, preserving behavior),
 and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
 binary enables `axion` features `server`, `search`, `sync`, `ha`, `analytics`, `graph`,
-and `compiler`; requesting uncompiled capabilities fails closed before bind.
+`compiler`, `hybrid`, and `hybrid-lakehouse`; requesting uncompiled capabilities fails closed before bind.
 Sync starts only when `sync_addr` is set (plaintext by default; bearer token/TLS/encrypted store via `sync_token*`/`sync_tls_*`/`data_key_*`; SQL mirror enabled);
 graph SQL/PGQ is available through the embedded facade (`execute_graph_sql`/`plan_graph_sql`) and the CLI
 `axion graph` subcommand, but PGWire/HTTP graph SQL routing is not started by the profile yet.
@@ -337,6 +350,11 @@ Documented, not yet wired into `TableEngine`:
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).
+- `cargo test -p axion --features hybrid,hybrid-lakehouse,compiler` — hybrid
+  capability gating, normal-SQL routing parity across Row/Columnar/Cold,
+  multi-table switching, transactions/row-filter/reopen/error semantics, and
+  manifest layout-hint projection materialization; default build confirms
+  `hybrid` fails closed and stays dependency-free.
 - `axion-cli` compiler tests (`tests/compiler_cli.rs`) cover `axion compile
   --manifest-out`/`--manifest-stdout`, `axion manifest validate`, and `axion
   schema apply` round-trip/reopen and fail-closed errors; serve tests cover

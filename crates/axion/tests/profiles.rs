@@ -72,6 +72,7 @@ fn validation_tracks_compiled_features() {
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
             CapabilityId::Graph => cfg!(feature = "graph"),
+            CapabilityId::Hybrid => cfg!(feature = "hybrid"),
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
         };
         assert_eq!(id.compiled(), expected_compiled);
@@ -283,5 +284,38 @@ fn graph_capability_resolves_embedded_and_validates_manifest() {
     assert!(matches!(
         embedded.validate_manifest(&manifest),
         Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
+    ));
+}
+
+#[cfg(not(feature = "hybrid"))]
+#[test]
+fn missing_hybrid_feature_fails_closed() {
+    let err = Profile::parse_validated("hybrid").unwrap_err();
+    assert!(matches!(
+        err,
+        AxionError::UnsupportedCapability { ref capability, feature_gate: Some("hybrid") }
+            if capability == "hybrid"
+    ));
+}
+
+#[cfg(feature = "hybrid")]
+#[test]
+fn hybrid_capability_resolves_embedded_and_validates_manifest() {
+    let profile = Profile::parse_validated("hybrid").expect("hybrid compiled");
+    assert!(profile.capabilities().contains(CapabilityId::Hybrid));
+    assert!(profile.capabilities().contains(CapabilityId::Embedded));
+    assert_eq!(
+        CapabilityId::Hybrid.descriptor().status,
+        CapabilityStatus::Experimental
+    );
+
+    let mut manifest = AxionManifest::new();
+    manifest.capabilities.insert("hybrid".to_string());
+    profile.capabilities().validate_manifest(&manifest).unwrap();
+
+    let embedded = Capabilities::embedded();
+    assert!(matches!(
+        embedded.validate_manifest(&manifest),
+        Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "hybrid"
     ));
 }

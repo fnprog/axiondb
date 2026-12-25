@@ -2,8 +2,9 @@
 //!
 //! The default build is std-only and dependency-free beyond workspace kernel
 //! crates. Optional capabilities are enabled with Cargo features (`server`,
-//! `sql-http`, `search`, `analytics`, `sync`, `ha`, `graph`, `compiler`), and a runtime
-//! profile fails closed if it requests a capability that was not compiled in.
+//! `sql-http`, `search`, `analytics`, `sync`, `ha`, `graph`, `compiler`, `hybrid`,
+//! `hybrid-lakehouse`), and a runtime profile fails closed if it requests a
+//! capability that was not compiled in.
 
 #[cfg(feature = "analytics")]
 pub mod analytics;
@@ -11,6 +12,8 @@ pub mod contracts;
 pub mod error;
 #[cfg(feature = "graph")]
 pub mod graph_api;
+#[cfg(feature = "hybrid")]
+pub mod hybrid_api;
 pub mod profile;
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
@@ -29,6 +32,17 @@ pub use axion_graph as graph;
 pub use graph_api::{
     GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlResult, GraphSqlRoute, GRAPH_SNAPSHOT_FILE,
 };
+#[cfg(feature = "hybrid")]
+pub use axion_hybrid as hybrid;
+#[cfg(feature = "hybrid")]
+pub use axion_hybrid::{
+    HybridError, HybridStats, ProjectionManifest, ReadConsistency, ReadPath, RefreshPolicy,
+    RouteReason, RoutedSqlResult, SqlQueryResult,
+};
+#[cfg(feature = "hybrid-lakehouse")]
+pub use axion_hybrid::{
+    ColdManifest, ColdSnapshotRef, ColdStatus, ColdStaleReason, ColdVerification,
+};
 pub use axion_manifest as manifest;
 pub use axion_schema as schema;
 pub use axion_schema::{QueryResult, TableSchema, Value};
@@ -46,6 +60,10 @@ const ENGINE_PREFIX: &str = "axion";
 enum Engine {
     Disk(TableEngine<OsEnv>),
     Memory(TableEngine<SimEnv>),
+    #[cfg(feature = "hybrid")]
+    HybridDisk(axion_hybrid::HybridTable<OsEnv>),
+    #[cfg(feature = "hybrid")]
+    HybridMemory(axion_hybrid::HybridTable<SimEnv>),
 }
 
 /// Embedded database handle with a resolved capability profile.
@@ -70,6 +88,19 @@ impl Axion {
         let path = path.as_ref().to_path_buf();
         let env = OsEnv::new(path.clone())?;
         let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        #[cfg(feature = "hybrid")]
+        let engine = if profile.capabilities().contains(CapabilityId::Hybrid) {
+            Engine::HybridDisk(axion_hybrid::HybridTable::from_engine(
+                engine,
+                ENGINE_PREFIX,
+                "",
+                axion_hybrid::RefreshPolicy::manual(),
+            )?)
+        } else {
+            Engine::Disk(engine)
+        };
+        #[cfg(not(feature = "hybrid"))]
+        let engine = Engine::Disk(engine);
         #[cfg(feature = "graph")]
         let graph = if profile.capabilities().contains(CapabilityId::Graph) {
             graph_api::load_graph_sidecar(&path)?
@@ -77,7 +108,7 @@ impl Axion {
             axion_graph::Graph::new()
         };
         Ok(Self {
-            engine: Some(Engine::Disk(engine)),
+            engine: Some(engine),
             profile,
             path: Some(path),
             #[cfg(feature = "graph")]
@@ -96,8 +127,21 @@ impl Axion {
         let profile = Profile::parse_validated(profile)?;
         let env = SimEnv::new(seed, FaultConfig::lossless());
         let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        #[cfg(feature = "hybrid")]
+        let engine = if profile.capabilities().contains(CapabilityId::Hybrid) {
+            Engine::HybridMemory(axion_hybrid::HybridTable::from_engine(
+                engine,
+                ENGINE_PREFIX,
+                "",
+                axion_hybrid::RefreshPolicy::manual(),
+            )?)
+        } else {
+            Engine::Memory(engine)
+        };
+        #[cfg(not(feature = "hybrid"))]
+        let engine = Engine::Memory(engine);
         Ok(Self {
-            engine: Some(Engine::Memory(engine)),
+            engine: Some(engine),
             profile,
             path: None,
             #[cfg(feature = "graph")]
@@ -118,9 +162,10 @@ impl Axion {
         path: impl AsRef<Path>,
         manifest: &AxionManifest,
     ) -> Result<Self, AxionError> {
-        let profile = Profile::parse_validated("embedded")?;
+        let profile_source = manifest_open_profile(manifest);
+        let profile = Profile::parse_validated(profile_source)?;
         validate_manifest_for_profile(&profile, manifest)?;
-        let mut db = Self::open_with_profile(path, "embedded")?;
+        let mut db = Self::open_with_profile(path, profile_source)?;
         db.apply_manifest(manifest)?;
         Ok(db)
     }
@@ -131,9 +176,10 @@ impl Axion {
         seed: u64,
         manifest: &AxionManifest,
     ) -> Result<Self, AxionError> {
-        let profile = Profile::parse_validated("embedded")?;
+        let profile_source = manifest_open_profile(manifest);
+        let profile = Profile::parse_validated(profile_source)?;
         validate_manifest_for_profile(&profile, manifest)?;
-        let mut db = Self::open_memory_with_profile(seed, "embedded")?;
+        let mut db = Self::open_memory_with_profile(seed, profile_source)?;
         db.apply_manifest(manifest)?;
         Ok(db)
     }
@@ -149,8 +195,29 @@ impl Axion {
         let result = match engine {
             Engine::Disk(engine) => axion_compiler::apply_manifest(engine, manifest),
             Engine::Memory(engine) => axion_compiler::apply_manifest(engine, manifest),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(table) => {
+                axion_compiler::apply_manifest(table.engine_mut(), manifest)
+            }
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(table) => {
+                axion_compiler::apply_manifest(table.engine_mut(), manifest)
+            }
         };
-        result.map_err(AxionError::from)
+        result.map_err(AxionError::from)?;
+        #[cfg(feature = "hybrid")]
+        if self.profile.capabilities().contains(CapabilityId::Hybrid) {
+            match self.engine.as_mut() {
+                Some(Engine::HybridDisk(table)) => {
+                    hybrid_api::materialize_manifest_hints(table, manifest)?;
+                }
+                Some(Engine::HybridMemory(table)) => {
+                    hybrid_api::materialize_manifest_hints(table, manifest)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn profile(&self) -> &Profile {
@@ -178,7 +245,21 @@ impl Axion {
     /// Executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, AxionError> {
         let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
-        engine_execute(engine, sql).map_err(AxionError::from)
+        match engine {
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(table) => table
+                .execute_sql_routed(sql, &[], ReadConsistency::Auto)
+                .map(|result| result.results)
+                .map_err(AxionError::from),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(table) => table
+                .execute_sql_routed(sql, &[], ReadConsistency::Auto)
+                .map(|result| result.results)
+                .map_err(AxionError::from),
+            Engine::Disk(_) | Engine::Memory(_) => {
+                engine_execute(engine, sql).map_err(AxionError::from)
+            }
+        }
     }
 
     /// Convenience row query: runs SQL and returns the last row-producing
@@ -245,6 +326,10 @@ impl Axion {
         match self.engine.as_ref() {
             Some(Engine::Disk(engine)) => engine.in_transaction(),
             Some(Engine::Memory(engine)) => engine.in_transaction(),
+            #[cfg(feature = "hybrid")]
+            Some(Engine::HybridDisk(table)) => table.engine().in_transaction(),
+            #[cfg(feature = "hybrid")]
+            Some(Engine::HybridMemory(table)) => table.engine().in_transaction(),
             None => false,
         }
     }
@@ -255,6 +340,10 @@ impl Axion {
         match engine {
             Engine::Disk(e) => e.checkpoint_owned().map_err(AxionError::from),
             Engine::Memory(e) => e.checkpoint_owned().map_err(AxionError::from),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(e) => e.engine_mut().checkpoint_owned().map_err(AxionError::from),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(e) => e.engine_mut().checkpoint_owned().map_err(AxionError::from),
         }
     }
 
@@ -268,13 +357,26 @@ impl Axion {
         drop(old);
         let env = OsEnv::new(path.clone())?;
         let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        #[cfg(feature = "hybrid")]
+        let engine = if self.profile.capabilities().contains(CapabilityId::Hybrid) {
+            Engine::HybridDisk(axion_hybrid::HybridTable::from_engine(
+                engine,
+                ENGINE_PREFIX,
+                "",
+                axion_hybrid::RefreshPolicy::manual(),
+            )?)
+        } else {
+            Engine::Disk(engine)
+        };
+        #[cfg(not(feature = "hybrid"))]
+        let engine = Engine::Disk(engine);
         #[cfg(feature = "graph")]
         let graph = if self.profile.capabilities().contains(CapabilityId::Graph) {
             graph_api::load_graph_sidecar(&path)?
         } else {
             axion_graph::Graph::new()
         };
-        self.engine = Some(Engine::Disk(engine));
+        self.engine = Some(engine);
         #[cfg(feature = "graph")]
         {
             self.graph = graph;
@@ -283,7 +385,17 @@ impl Axion {
     }
 
     pub fn is_memory(&self) -> bool {
-        matches!(self.engine.as_ref(), Some(Engine::Memory(_)))
+        #[cfg(feature = "hybrid")]
+        {
+            matches!(
+                self.engine.as_ref(),
+                Some(Engine::Memory(_)) | Some(Engine::HybridMemory(_))
+            )
+        }
+        #[cfg(not(feature = "hybrid"))]
+        {
+            matches!(self.engine.as_ref(), Some(Engine::Memory(_)))
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -297,6 +409,10 @@ impl Axion {
         match self.engine {
             Some(Engine::Disk(engine)) => Ok(engine),
             Some(Engine::Memory(_)) => Err(AxionError::MemoryBackendNotShareable),
+            #[cfg(feature = "hybrid")]
+            Some(Engine::HybridDisk(table)) => Ok(table.into_engine()),
+            #[cfg(feature = "hybrid")]
+            Some(Engine::HybridMemory(_)) => Err(AxionError::MemoryBackendNotShareable),
             None => Err(AxionError::Closed),
         }
     }
@@ -314,6 +430,10 @@ macro_rules! engine_method {
         match $engine {
             Engine::Disk(e) => e.$method($($arg),*),
             Engine::Memory(e) => e.$method($($arg),*),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(e) => e.engine_mut().$method($($arg),*),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(e) => e.engine_mut().$method($($arg),*),
         }
     };
 }
@@ -329,6 +449,10 @@ fn engine_list_tables(engine: &Engine) -> Result<Vec<String>, axion_schema::Sche
     match engine {
         Engine::Disk(e) => e.list_tables(),
         Engine::Memory(e) => e.list_tables(),
+        #[cfg(feature = "hybrid")]
+        Engine::HybridDisk(e) => e.engine().list_tables(),
+        #[cfg(feature = "hybrid")]
+        Engine::HybridMemory(e) => e.engine().list_tables(),
     }
 }
 
@@ -339,6 +463,10 @@ fn engine_get_table(
     match engine {
         Engine::Disk(e) => e.get_table(table),
         Engine::Memory(e) => e.get_table(table),
+        #[cfg(feature = "hybrid")]
+        Engine::HybridDisk(e) => e.engine().get_table(table),
+        #[cfg(feature = "hybrid")]
+        Engine::HybridMemory(e) => e.engine().get_table(table),
     }
 }
 
@@ -350,10 +478,18 @@ fn engine_begin(
         Some(level) => match engine {
             Engine::Disk(e) => e.begin_transaction_with_isolation(level),
             Engine::Memory(e) => e.begin_transaction_with_isolation(level),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(e) => e.engine_mut().begin_transaction_with_isolation(level),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(e) => e.engine_mut().begin_transaction_with_isolation(level),
         },
         None => match engine {
             Engine::Disk(e) => e.begin_transaction(),
             Engine::Memory(e) => e.begin_transaction(),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridDisk(e) => e.engine_mut().begin_transaction(),
+            #[cfg(feature = "hybrid")]
+            Engine::HybridMemory(e) => e.engine_mut().begin_transaction(),
         },
     }
 }
@@ -390,4 +526,14 @@ fn validate_manifest_for_profile(
 ) -> Result<(), AxionError> {
     manifest.validate()?;
     profile.capabilities().validate_manifest(manifest)
+}
+
+#[cfg(feature = "compiler")]
+fn manifest_open_profile(manifest: &AxionManifest) -> &'static str {
+    #[cfg(feature = "hybrid")]
+    if manifest.capabilities.contains("hybrid") {
+        return "hybrid";
+    }
+    let _ = manifest;
+    "embedded"
 }
