@@ -377,10 +377,16 @@ Availability must be designed into the table/catalog/log contracts from day one,
   compatibility, both old/new majorities during joint phase, crash recovery that keeps
   joint/discards uncommitted final, stale/concurrent rejection), drain/targeted handoff,
   TLS/mTLS, encrypted HA files, compaction/snapshot streaming, online backup bootstrap,
-  read-only follower diagnostics, and packet-proxy partition tests plus a real
-  unprivileged multi-process loopback failover/SIGSTOP-quorum-loss/restart-heal test and
-  optional `scripts/ha_netem_test.sh` (root/netem single-host loopback only). Remaining:
-  multi-host/netns-netem fault matrix, closed timestamps/strong follower reads, rolling
+  read-only follower diagnostics, automatic safe joint-phase abort/rollback (both old+new
+  quorum `Abort` log records, startup recovery rollback, deferred diagnostics when new
+  majority is lost, compaction during active joint state), and packet-proxy partition
+  tests plus real unprivileged multi-process loopback failover/SIGSTOP-quorum-loss/
+  restart-heal and process-level TCP proxy asymmetric-partition/packet-fault tests;
+  optional root-gated `scripts/ha_netem_test.sh` (single-host loopback only) and
+  `scripts/ha_netns_test.sh` (3 netns/veth/bridge + per-node netem; `--self-check`/skip
+  verified unprivileged, real netns run not verified in that environment). Remaining:
+  executing and validating the multi-host/netns-netem fault matrix in a privileged lane,
+  physical multi-host/WAN soak, closed timestamps/strong follower reads, rolling
   upgrades/online rekey, full physical-backup streaming, and sharded SQL/2PC.
 - Evolve `axion-ha` into full availability fabric: automatic election/leases via Raft/control
   plane (or lease+quorum), static/dynamic membership, TLS/mTLS, encrypted data dirs,

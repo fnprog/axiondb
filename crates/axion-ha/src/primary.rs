@@ -796,8 +796,15 @@ impl PrimaryShared {
         for entry in inner.entries.iter().rev() {
             match decode_membership_log_payload(&entry.payload)? {
                 Some(existing) if existing == *record => return Ok(Some(entry.index)),
-                Some(_) => continue,
-                None => continue,
+                Some(existing)
+                    if record.phase != crate::MembershipLogPhase::Joint
+                        && existing.phase == crate::MembershipLogPhase::Joint
+                        && existing.version == record.version =>
+                {
+                    // A newer Joint record supersedes any earlier Final/Abort.
+                    return Ok(None);
+                }
+                _ => continue,
             }
         }
         Ok(None)
@@ -832,6 +839,227 @@ impl PrimaryShared {
         inner.state.last_log_epoch = inner.state.epoch;
         self.save_locked(inner)?;
         Ok(next_index)
+    }
+
+    fn joint_quorum_reachable(
+        &self,
+        old_members: &[crate::HaMember],
+        new_members: &[crate::HaMember],
+        old_q: &QuorumConfig,
+        new_q: &QuorumConfig,
+    ) -> bool {
+        let (epoch, token) = {
+            let inner = self.lock();
+            (inner.state.epoch, self.token.clone())
+        };
+        let mut addrs: BTreeMap<String, String> = BTreeMap::new();
+        for m in old_members.iter().chain(new_members.iter()) {
+            addrs.insert(m.id.clone(), m.addr.clone());
+        }
+        let timeout = self
+            .io_timeout
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(20));
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        if old_members
+            .iter()
+            .chain(new_members.iter())
+            .any(|m| m.id == self.node_id)
+        {
+            reachable.insert(self.node_id.clone());
+        }
+        for (id, addr) in addrs {
+            if id == self.node_id {
+                continue;
+            }
+            if let Ok(status) = crate::query_status_hint_tls(
+                &addr,
+                &token,
+                timeout,
+                self.tls.as_ref(),
+                &self.node_id,
+                epoch,
+            ) {
+                if !status.fenced && status.epoch >= epoch {
+                    reachable.insert(id);
+                }
+            }
+        }
+        let count = |members: &[crate::HaMember]| -> usize {
+            members
+                .iter()
+                .filter(|m| m.voter && reachable.contains(&m.id))
+                .count()
+        };
+        count(old_members) >= old_q.majority && count(new_members) >= new_q.majority
+    }
+
+    fn set_joint_error(&self, msg: String) {
+        let mut inner = self.lock();
+        inner.last_error = msg;
+        self.cv.notify_all();
+    }
+
+    /// Safely aborts an active joint configuration by appending a durable
+    /// `Abort` record and requiring both old and new voter majorities to ACK it
+    /// before clearing local joint state. If any quorum is unavailable the
+    /// joint configuration (and both-quorum requirement) remains active.
+    fn attempt_joint_rollback(
+        &self,
+        version: u64,
+        old_members: &[crate::HaMember],
+        new_members: &[crate::HaMember],
+        old_q: &QuorumConfig,
+        new_q: &QuorumConfig,
+        reason: &str,
+    ) -> Result<(), HaError> {
+        {
+            let inner = self.lock();
+            if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                return Err(HaError::Fenced(
+                    "primary is fenced; cannot roll back joint membership".to_string(),
+                ));
+            }
+            if inner.state.role != ROLE_PRIMARY || inner.state.epoch == 0 {
+                return Err(HaError::Rejected(
+                    "joint rollback requires an active primary".to_string(),
+                ));
+            }
+            if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+                return Err(HaError::Quorum(
+                    "leader lease is not valid; refusing joint rollback".to_string(),
+                ));
+            }
+            let joint_ok = inner.state.joint_membership.as_ref().is_some_and(|j| {
+                j.version == version && j.old_members == old_members && j.new_members == new_members
+            });
+            if !joint_ok {
+                return Ok(());
+            }
+        }
+        if !self.joint_quorum_reachable(old_members, new_members, old_q, new_q) {
+            let msg = format!(
+                "joint membership version {version} rollback deferred: old/new voter majorities are not reachable ({reason})"
+            );
+            self.set_joint_error(msg.clone());
+            return Err(HaError::Quorum(msg));
+        }
+        let abort_record = crate::MembershipLogRecord {
+            phase: crate::MembershipLogPhase::Abort,
+            version,
+            old_members: old_members.to_vec(),
+            new_members: new_members.to_vec(),
+        };
+        let old_ids: BTreeSet<String> = old_members
+            .iter()
+            .filter(|m| m.voter)
+            .map(|m| m.id.clone())
+            .collect();
+        let new_ids: BTreeSet<String> = new_members
+            .iter()
+            .filter(|m| m.voter)
+            .map(|m| m.id.clone())
+            .collect();
+        let abort_index = {
+            let mut inner = self.lock();
+            if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                return Err(HaError::Fenced(
+                    "primary is fenced; cannot roll back joint membership".to_string(),
+                ));
+            }
+            if inner.state.role != ROLE_PRIMARY || inner.state.epoch == 0 {
+                return Err(HaError::Rejected(
+                    "joint rollback requires an active primary".to_string(),
+                ));
+            }
+            if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+                return Err(HaError::Quorum(
+                    "leader lease is not valid; refusing joint rollback".to_string(),
+                ));
+            }
+            self.ensure_membership_log_entry(&mut inner, &abort_record)?
+        };
+        if let Err(err) = self.wait_membership_quorum(
+            abort_index,
+            old_q,
+            Some(new_q),
+            &old_ids,
+            Some(&new_ids),
+            &format!("membership joint abort/rollback v{version} ({reason})"),
+        ) {
+            let msg = format!(
+                "automatic joint rollback for version {version} failed; joint configuration remains active: {err}"
+            );
+            self.set_joint_error(msg);
+            return Err(err);
+        }
+        let mut inner = self.lock();
+        if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+            return Err(HaError::Fenced(
+                "primary was fenced during joint rollback".to_string(),
+            ));
+        }
+        if inner.state.role != ROLE_PRIMARY {
+            return Err(HaError::Rejected(
+                "primary role changed during joint rollback".to_string(),
+            ));
+        }
+        let joint_ok = inner.state.joint_membership.as_ref().is_some_and(|j| {
+            j.version == version && j.old_members == old_members && j.new_members == new_members
+        });
+        if !joint_ok {
+            return Ok(());
+        }
+        let mut next = inner.state.clone();
+        next.joint_membership = None;
+        next.pending_membership = None;
+        save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+        inner.state = next;
+        inner.last_error = format!(
+            "joint membership version {version} safely aborted/rolled back to committed config: {reason}"
+        );
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn rollback_after_joint_failure(
+        &self,
+        version: u64,
+        old_members: &[crate::HaMember],
+        new_members: &[crate::HaMember],
+        old_q: &QuorumConfig,
+        new_q: &QuorumConfig,
+        description: &str,
+        cause: HaError,
+    ) -> HaError {
+        let fenced = {
+            let inner = self.lock();
+            inner.fenced_reason.is_some()
+                || inner.state.fenced_primary
+                || inner.state.role != ROLE_PRIMARY
+        };
+        if fenced {
+            let msg = format!(
+                "{cause}; joint membership version {version} remains active for crash/retry recovery"
+            );
+            self.set_joint_error(msg.clone());
+            return HaError::Quorum(msg);
+        }
+        match self.attempt_joint_rollback(
+            version,
+            old_members,
+            new_members,
+            old_q,
+            new_q,
+            &format!("{description} failed: {cause}"),
+        ) {
+            Ok(()) => HaError::Quorum(format!(
+                "{cause}; membership change {description} version {version} was automatically aborted and rolled back to the previous committed configuration"
+            )),
+            Err(rollback_err) => HaError::Quorum(format!(
+                "{cause}; automatic joint rollback failed ({rollback_err}); joint configuration version {version} remains active and requires both old+new quorums"
+            )),
+        }
     }
 
     fn execute_membership_change_locked_phase(
@@ -1015,14 +1243,24 @@ impl PrimaryShared {
                 .filter(|m| m.voter)
                 .map(|m| m.id.clone())
                 .collect();
-            self.wait_membership_quorum(
+            if let Err(err) = self.wait_membership_quorum(
                 joint_index,
                 &old_quorum,
                 Some(&new_quorum),
                 &old_ids,
                 Some(&new_ids),
                 &format!("membership joint prepare ({description})"),
-            )?;
+            ) {
+                return Err(self.rollback_after_joint_failure(
+                    version,
+                    old_members,
+                    new_members,
+                    &old_quorum,
+                    &new_quorum,
+                    description,
+                    err,
+                ));
+            }
         } else {
             let mut inner = self.lock();
             inner.membership_changing = true;
@@ -1072,14 +1310,24 @@ impl PrimaryShared {
             inner.state = next;
             final_index
         };
-        self.wait_membership_quorum(
+        if let Err(err) = self.wait_membership_quorum(
             final_index,
             &old_quorum,
             Some(&new_quorum),
             &old_ids,
             Some(&new_ids),
             &format!("membership joint final commit ({description})"),
-        )?;
+        ) {
+            return Err(self.rollback_after_joint_failure(
+                version,
+                old_members,
+                new_members,
+                &old_quorum,
+                &new_quorum,
+                description,
+                err,
+            ));
+        }
         {
             let mut inner = self.lock();
             if inner.fenced_reason.is_some() || inner.state.fenced_primary {
@@ -2251,13 +2499,15 @@ fn recover_membership_log_entries(
                     .to_string(),
             ));
         }
-        // A final config whose local state commit never became durable is
+        // A Final/Abort whose local state commit never became durable is
         // uncommitted; discard its trailing log record and stay in joint phase.
         while let Some(last) = entries.last() {
             match decode_membership_log_payload(&last.payload)? {
                 Some(rec)
-                    if rec.phase == crate::MembershipLogPhase::Final
-                        && rec.version == joint.version
+                    if matches!(
+                        rec.phase,
+                        crate::MembershipLogPhase::Final | crate::MembershipLogPhase::Abort
+                    ) && rec.version == joint.version
                         && rec.new_members == joint.new_members =>
                 {
                     entries.pop();
@@ -2311,25 +2561,34 @@ fn recover_membership_log_entries(
             if rec.version <= state.membership_version {
                 break;
             }
-            if rec.phase == crate::MembershipLogPhase::Final {
-                entries.pop();
-                changed = true;
-            } else {
-                if rec.version != state.membership_version.saturating_add(1)
-                    || rec.old_members != crate::effective_members(peers, state)
-                {
-                    return Err(HaError::Corrupt(
-                        "uncommitted joint membership log record is inconsistent with committed state"
-                            .to_string(),
-                    ));
+            match rec.phase {
+                crate::MembershipLogPhase::Final => {
+                    entries.pop();
+                    changed = true;
                 }
-                state.joint_membership = Some(crate::JointMembership {
-                    version: rec.version,
-                    old_members: rec.old_members,
-                    new_members: rec.new_members,
-                });
-                changed = true;
-                break;
+                crate::MembershipLogPhase::Abort => {
+                    // State already committed the rollback (no active joint
+                    // config); keep Joint+Abort log history as the committed
+                    // abort marker.
+                    break;
+                }
+                crate::MembershipLogPhase::Joint => {
+                    if rec.version != state.membership_version.saturating_add(1)
+                        || rec.old_members != crate::effective_members(peers, state)
+                    {
+                        return Err(HaError::Corrupt(
+                            "uncommitted joint membership log record is inconsistent with committed state"
+                                .to_string(),
+                        ));
+                    }
+                    state.joint_membership = Some(crate::JointMembership {
+                        version: rec.version,
+                        old_members: rec.old_members,
+                        new_members: rec.new_members,
+                    });
+                    changed = true;
+                    break;
+                }
             }
         }
         if state.pending_membership.take().is_some() {
@@ -2783,9 +3042,14 @@ impl HaPrimary {
             shared.active_members_locked(&inner)
         };
         for peer in startup_members.iter().filter(|m| m.id != cfg.node_id) {
-            if let Ok(status) =
-                crate::query_status_tls(&peer.addr, &token, probe_timeout, shared.tls.as_ref())
-            {
+            if let Ok(status) = crate::query_status_hint_tls(
+                &peer.addr,
+                &token,
+                probe_timeout,
+                shared.tls.as_ref(),
+                &cfg.node_id,
+                local_epoch,
+            ) {
                 let competing = status.epoch > local_epoch
                     || (status.role == ROLE_PRIMARY
                         && status.node_id != cfg.node_id
@@ -2848,139 +3112,158 @@ impl HaPrimary {
             cfg.probe_interval.max(Duration::from_millis(20))
         };
         let probe_token = token.clone();
-        let probe_handle = thread::spawn(move || loop {
-            let mut slept = Duration::ZERO;
-            while slept < probe_interval {
+        let probe_handle = thread::spawn(move || {
+            let mut first_probe = true;
+            loop {
+                if !first_probe {
+                    let mut slept = Duration::ZERO;
+                    while slept < probe_interval {
+                        if probe_shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let step = Duration::from_millis(20).min(probe_interval - slept);
+                        thread::sleep(step);
+                        slept += step;
+                    }
+                }
+                first_probe = false;
                 if probe_shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                let step = Duration::from_millis(20).min(probe_interval - slept);
-                thread::sleep(step);
-                slept += step;
-            }
-            if probe_shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            let (local_epoch, members, old_voter_ids, new_voter_ids) = {
-                let inner = probe_shared.lock();
-                let members = probe_shared.active_members_locked(&inner);
-                let old_ids: BTreeSet<String> = probe_shared
-                    .members_locked(&inner)
-                    .into_iter()
-                    .filter(|m| m.voter)
-                    .map(|m| m.id)
-                    .collect();
-                let new_ids = inner.state.joint_membership.as_ref().map(|j| {
-                    j.new_members
-                        .iter()
+                let (local_epoch, members, old_voter_ids, new_voter_ids, fenced) = {
+                    let inner = probe_shared.lock();
+                    let members = probe_shared.active_members_locked(&inner);
+                    let old_ids: BTreeSet<String> = probe_shared
+                        .members_locked(&inner)
+                        .into_iter()
                         .filter(|m| m.voter)
-                        .map(|m| m.id.clone())
-                        .collect::<BTreeSet<String>>()
-                });
-                (inner.state.epoch, members, old_ids, new_ids)
-            };
-            let voter_count = members.iter().filter(|m| m.voter).count().max(1);
-            let peer_count = voter_count.saturating_sub(1).max(1);
-            let timeout = if probe_shared.auto_election {
-                (probe_shared.leader_lease / (2 * peer_count as u32))
-                    .max(Duration::from_millis(15))
-                    .min(probe_shared.io_timeout)
-            } else {
-                Duration::from_millis(250).min(probe_shared.io_timeout)
-            };
-            let mut reachable_ids: BTreeSet<String> = BTreeSet::new();
-            let mut competing_reason: Option<String> = None;
-            for member in members.iter().filter(|m| m.id != probe_shared.node_id) {
-                if let Ok(status) = crate::query_status_tls(
-                    &member.addr,
-                    &probe_token,
-                    timeout,
-                    probe_shared.tls.as_ref(),
-                ) {
-                    let competing = status.epoch > local_epoch
-                        || (status.role == ROLE_PRIMARY
-                            && status.node_id != probe_shared.node_id
-                            && status.epoch >= local_epoch
-                            && !status.fenced);
-                    if competing {
-                        competing_reason = Some(format!(
+                        .map(|m| m.id)
+                        .collect();
+                    let new_ids = inner.state.joint_membership.as_ref().map(|j| {
+                        j.new_members
+                            .iter()
+                            .filter(|m| m.voter)
+                            .map(|m| m.id.clone())
+                            .collect::<BTreeSet<String>>()
+                    });
+                    (
+                        inner.state.epoch,
+                        members,
+                        old_ids,
+                        new_ids,
+                        inner.fenced_reason.is_some() || inner.state.fenced_primary,
+                    )
+                };
+                if fenced {
+                    // A fenced primary must not send leader hints/probes that
+                    // could suppress elections in the surviving majority.
+                    continue;
+                }
+                let voter_count = members.iter().filter(|m| m.voter).count().max(1);
+                let peer_count = voter_count.saturating_sub(1).max(1);
+                let timeout = if probe_shared.auto_election {
+                    (probe_shared.leader_lease / (2 * peer_count as u32))
+                        .max(Duration::from_millis(15))
+                        .min(probe_shared.io_timeout)
+                } else {
+                    Duration::from_millis(250).min(probe_shared.io_timeout)
+                };
+                let mut reachable_ids: BTreeSet<String> = BTreeSet::new();
+                let mut competing_reason: Option<String> = None;
+                for member in members.iter().filter(|m| m.id != probe_shared.node_id) {
+                    if let Ok(status) = crate::query_status_hint_tls(
+                        &member.addr,
+                        &probe_token,
+                        timeout,
+                        probe_shared.tls.as_ref(),
+                        &probe_shared.node_id,
+                        local_epoch,
+                    ) {
+                        let competing = status.epoch > local_epoch
+                            || (status.role == ROLE_PRIMARY
+                                && status.node_id != probe_shared.node_id
+                                && status.epoch >= local_epoch
+                                && !status.fenced);
+                        if competing {
+                            competing_reason = Some(format!(
                             "observed peer {} at epoch {} role {}; fencing stale primary epoch {}",
                             member.id,
                             status.epoch,
                             status.role_str(),
                             local_epoch
                         ));
-                        break;
-                    }
-                    if member.voter && status.epoch >= local_epoch {
-                        reachable_ids.insert(member.id.clone());
-                    }
-                }
-            }
-            let mut inner = probe_shared.lock();
-            if let Some(reason) = competing_reason {
-                if inner.state.epoch <= local_epoch {
-                    probe_shared.fence_primary_locked(&mut inner, &reason);
-                }
-                continue;
-            }
-            if probe_shared.auto_election
-                && inner.fenced_reason.is_none()
-                && !inner.state.fenced_primary
-            {
-                let now = Instant::now();
-                let active_quorums = match probe_shared.quorums_locked(&inner) {
-                    Ok(q) => q,
-                    Err(err) => {
-                        let reason = format!("invalid active membership quorum: {err}");
-                        probe_shared.fence_primary_locked(&mut inner, &reason);
-                        continue;
-                    }
-                };
-                let reachable_old = usize::from(old_voter_ids.contains(&probe_shared.node_id))
-                    + old_voter_ids
-                        .iter()
-                        .filter(|id| reachable_ids.contains(*id))
-                        .count();
-                let reachable_new = match &new_voter_ids {
-                    Some(ids) => {
-                        usize::from(ids.contains(&probe_shared.node_id))
-                            + ids.iter().filter(|id| reachable_ids.contains(*id)).count()
-                    }
-                    None => reachable_old,
-                };
-                let new_need = active_quorums.1.as_ref().map(|q| q.majority).unwrap_or(0);
-                let lease_ok = reachable_old >= active_quorums.0.majority
-                    && (active_quorums.1.is_none() || reachable_new >= new_need);
-                if lease_ok {
-                    let expiry = now + probe_shared.leader_lease;
-                    inner.lease_until = Some(expiry);
-                    inner.lease_epoch = inner.state.epoch;
-                    inner.lease_renewals = inner.lease_renewals.saturating_add(1);
-                    let expiry_ms = crate::now_unix_ms().saturating_add(
-                        probe_shared.leader_lease.as_millis().min(u64::MAX as u128) as u64,
-                    );
-                    inner.state.lease_epoch = inner.state.epoch;
-                    inner.state.lease_expires_at_ms = expiry_ms;
-                    let half = (probe_shared.leader_lease.as_millis() / 2).max(1) as u64;
-                    let old_persisted = inner.lease_persisted_ms;
-                    if old_persisted == 0 || expiry_ms.saturating_sub(old_persisted) >= half {
-                        match probe_shared.save_locked(&inner) {
-                            Ok(()) => inner.lease_persisted_ms = expiry_ms,
-                            Err(err) => {
-                                let reason =
-                                    format!("failed to persist leader lease renewal: {err}");
-                                probe_shared.fence_primary_locked(&mut inner, &reason);
-                            }
+                            break;
+                        }
+                        if member.voter && status.epoch >= local_epoch {
+                            reachable_ids.insert(member.id.clone());
                         }
                     }
-                } else if !probe_shared.lease_valid_locked(&inner, now) {
-                    let reason = format!(
+                }
+                let mut inner = probe_shared.lock();
+                if let Some(reason) = competing_reason {
+                    if inner.state.epoch <= local_epoch {
+                        probe_shared.fence_primary_locked(&mut inner, &reason);
+                    }
+                    continue;
+                }
+                if probe_shared.auto_election
+                    && inner.fenced_reason.is_none()
+                    && !inner.state.fenced_primary
+                {
+                    let now = Instant::now();
+                    let active_quorums = match probe_shared.quorums_locked(&inner) {
+                        Ok(q) => q,
+                        Err(err) => {
+                            let reason = format!("invalid active membership quorum: {err}");
+                            probe_shared.fence_primary_locked(&mut inner, &reason);
+                            continue;
+                        }
+                    };
+                    let reachable_old = usize::from(old_voter_ids.contains(&probe_shared.node_id))
+                        + old_voter_ids
+                            .iter()
+                            .filter(|id| reachable_ids.contains(*id))
+                            .count();
+                    let reachable_new = match &new_voter_ids {
+                        Some(ids) => {
+                            usize::from(ids.contains(&probe_shared.node_id))
+                                + ids.iter().filter(|id| reachable_ids.contains(*id)).count()
+                        }
+                        None => reachable_old,
+                    };
+                    let new_need = active_quorums.1.as_ref().map(|q| q.majority).unwrap_or(0);
+                    let lease_ok = reachable_old >= active_quorums.0.majority
+                        && (active_quorums.1.is_none() || reachable_new >= new_need);
+                    if lease_ok {
+                        let expiry = now + probe_shared.leader_lease;
+                        inner.lease_until = Some(expiry);
+                        inner.lease_epoch = inner.state.epoch;
+                        inner.lease_renewals = inner.lease_renewals.saturating_add(1);
+                        let expiry_ms = crate::now_unix_ms().saturating_add(
+                            probe_shared.leader_lease.as_millis().min(u64::MAX as u128) as u64,
+                        );
+                        inner.state.lease_epoch = inner.state.epoch;
+                        inner.state.lease_expires_at_ms = expiry_ms;
+                        let half = (probe_shared.leader_lease.as_millis() / 2).max(1) as u64;
+                        let old_persisted = inner.lease_persisted_ms;
+                        if old_persisted == 0 || expiry_ms.saturating_sub(old_persisted) >= half {
+                            match probe_shared.save_locked(&inner) {
+                                Ok(()) => inner.lease_persisted_ms = expiry_ms,
+                                Err(err) => {
+                                    let reason =
+                                        format!("failed to persist leader lease renewal: {err}");
+                                    probe_shared.fence_primary_locked(&mut inner, &reason);
+                                }
+                            }
+                        }
+                    } else if !probe_shared.lease_valid_locked(&inner, now) {
+                        let reason = format!(
                         "leader lease expired: quorum unreachable (old {reachable_old}/{}, new {reachable_new}/{new_need}) after {} ms (primary fenced)",
                         active_quorums.0.majority,
                         probe_shared.leader_lease.as_millis()
                     );
-                    probe_shared.fence_primary_locked(&mut inner, &reason);
+                        probe_shared.fence_primary_locked(&mut inner, &reason);
+                    }
                 }
             }
         });
@@ -2990,6 +3273,50 @@ impl HaPrimary {
         let compact_handle = thread::spawn(move || {
             compaction_loop(compact_engine, compact_shared, compact_shutdown)
         });
+        let startup_joint = {
+            let inner = shared.lock();
+            inner.state.joint_membership.is_some()
+                && inner.fenced_reason.is_none()
+                && !inner.state.fenced_primary
+        };
+        if startup_joint {
+            let recover_shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                if recover_shared.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _guard = match recover_shared.reconfig_lock.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                let detail = {
+                    let inner = recover_shared.lock();
+                    if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                        return;
+                    }
+                    let Some(joint) = inner.state.joint_membership.clone() else {
+                        return;
+                    };
+                    let Ok((old_q, new_q)) = recover_shared.quorums_locked(&inner) else {
+                        return;
+                    };
+                    let Some(new_q) = new_q else {
+                        return;
+                    };
+                    (joint, old_q, new_q)
+                };
+                let (joint, old_q, new_q) = detail;
+                let _ = recover_shared.attempt_joint_rollback(
+                    joint.version,
+                    &joint.old_members,
+                    &joint.new_members,
+                    &old_q,
+                    &new_q,
+                    "startup recovery",
+                );
+            });
+        }
         Ok(Self {
             shared,
             shutdown,

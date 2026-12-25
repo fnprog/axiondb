@@ -114,39 +114,74 @@ Additional integration suites exercise the production/edge surfaces:
 
 - **`axion-ha` joint membership tests** (`crates/axion-ha/tests/joint_membership.rs`):
   v1-v4 legacy state decode + v5 joint roundtrip, ordered membership log records
-  (`AXHM` payloads at the current WAL LSN) and corrupt LSN rejection, joint-phase quorum
-  requiring both old and new majorities under node loss/fencing (including healing with
-  the new voter), crash before final commit (joint preserved, uncommitted final log
-  record discarded) vs after final commit, concurrent membership-change rejection, stale
+  (`AXHM` `Joint`/`Final`/`Abort` payloads at the current WAL LSN) and corrupt LSN
+  rejection, joint-phase quorum requiring both old and new majorities under node
+  loss/fencing (including healing with the new voter), crash before final commit (joint
+  preserved, uncommitted final/abort log record discarded) vs after final commit,
+  automatic safe rollback on startup when both old+new quorums are reachable, a
+  final-timeout scenario where new-config majority is lost (stays safely in joint with a
+  `rollback` diagnostic, then heals and retries the same change to commit Final), and
+  compaction during active joint state preserving v5 joint config + reconstructing the
+  `Joint` record on crash recovery, concurrent membership-change rejection, stale
   membership-version/non-next/uncoordinated-commit frame rejection, stale-primary
   heartbeat version rejection without membership regression, and quorum-intersection
-  safety checks. Existing `membership_drain.rs` covers add standby/promote/remove and
+  safety checks. `membership_drain.rs` covers add standby/promote/remove and
   drain/transfer behavior.
-- **Real multi-process test without root** (`crates/axion-cli/tests/ha_process.rs`,
-  Unix): launches three `axion serve --ha-*` processes with separate temp data dirs on
-  loopback and verifies base quorum replication, primary process kill + majority
+- **Real multi-process tests without root** (`crates/axion-cli/tests/ha_process.rs`,
+  Unix): launches real `axion serve --ha-*` processes with separate temp data dirs on
+  loopback. First test verifies base quorum replication, primary process kill + majority
   auto-failover + follower convergence, SIGSTOP of a follower causing quorum loss and
   write rejection/fencing, then SIGCONT + restart of the old primary data dir as
-  standby, re-election, and convergence. It uses OS process control (kill/SIGSTOP/
-  SIGCONT), not kernel packet drops; it requires no root/Docker.
-- **Optional kernel netem script** (`scripts/ha_netem_test.sh`): requires root, `tc`,
-  default loopback qdisc, and kernel netem; it builds first, installs temporary
-  `tc qdisc netem delay 5ms 2ms loss 1% reorder 1%` on `lo`, runs the multi-process
-  `ha_process` test, and restores the qdisc on exit. It skips cleanly (exit 0) when
-  unprivileged or unavailable. It validates single-host loopback netem only — not
-  multi-host networks, netns/veth topologies, asymmetric partitions, or packet
-  corruption, and no Docker/root is required for normal `cargo test`.
-- **Timing/flake note**: HA tests use real wall-clock timeouts and ephemeral loopback
-  ports; repeated runs should be expected to show occasional scheduler-dependent
-  timing races. During this change one existing `encrypted_ha` test wait predicate was
-  narrowed to wait for the durable `snapshot_index` (it could previously observe
-  `latest_lsn` immediately after engine snapshot install, before HA state save). Run
-  `cargo test -p axion-ha` repeatedly and investigate any timeout instead of assuming
-  it is benign. During repeated local runs under heavy host load, one run also hit the
-  existing timing-sensitive `five_node_auto_failover_keeps_majority_quorum` test
-  (`expect_ok` got a transient SQL error, `common/mod.rs:427`); isolated reruns passed
-  3/3 and adjacent full-suite runs passed, so it is documented as a timing flake rather
-  than masked or suppressed.
+  standby, re-election, and convergence. Second test inserts a real process-level TCP
+  proxy between the processes and validates an asymmetric one-way partition (`b->a`
+  blocked while `a->b` works: a+c majority continues, b lags/stays standby, heal
+  catches up) plus a faulted link (first-frame-header corruption, duplicate, drop,
+  reorder) where a+b keeps committing, the faulty standby reconnects/retries, and after
+  clearing faults all nodes converge to the same LSN. Both tests require no
+  root/Docker, use deterministic state/LSN waits/timeouts instead of fixed sleeps, and
+  exercised real OS processes/TCP sockets.
+- **Optional kernel netem scripts**:
+  - `scripts/ha_netem_test.sh`: root-gated single-host loopback netem (`delay/loss/
+    reorder` on `lo`) around the `ha_process` tests; skips clearly (exit 0) without
+    root/netem and restores the loopback qdisc on exit.
+  - `scripts/ha_netns_test.sh`: root-gated multi-host network-namespace validation that
+    builds first, creates 3 Linux netns + veth pairs + root bridge, applies per-node
+    `tc qdisc netem delay 8ms 3ms loss 1% reorder 5% duplicate 1% corrupt 0.5%`, runs the
+    ignored `netns_veth_netem_multihost_failover_and_heal` process test (3 isolated
+    `axion serve` processes, primary kill/failover, write/convergence, old-primary
+    read-only rejoin), and tears down namespaces/veths/bridge/temp dirs on exit.
+    `--self-check` exercises syntax/static setup/cleanup checks unprivileged and passes
+    without claiming netns coverage; when root/CAP_NET_ADMIN/netem is unavailable the
+    normal run prints a clear SKIP (`multi-host netns/veth/netem NOT validated`) and
+    exits 0 (or exit 2 with `--require`). In the current unprivileged verification
+    environment (uid 1000, no root/CAP_NET_ADMIN) only `--self-check` and the skip path
+    ran: **real multi-host netns/veth/netem execution was not performed here**. It is
+    single-host kernel namespaces/veths, not physical multi-machine validation, and does
+    not cover WAN latency/jitter or long-duration soak.
+- **Timing/flake root cause and fix**: HA tests use real wall-clock timeouts and
+  ephemeral loopback ports. The pre-existing auto-election flake
+  (`five_node_auto_failover_keeps_majority_quorum` transient SQL error,
+  `common/mod.rs:427`) and a related minority-partition timing race were traced to new
+  leaders having only a short `leader_lease` window: standbys only adopted a promoted
+  leader's new epoch after joining a replication session (or receiving a heartbeat), while
+  the leader's probe loop only counted peers whose status epoch was >= its own, so under
+  load the leader could expire its own lease/fence before majority sessions established,
+  or a standby in reconnect backoff could miss the write quorum timeout. Fix:
+  backward-compatible `MSG_STATUS_HINT` status probes (old peers reject and prober falls
+  back to `MSG_STATUS`) let unfenced leaders propagate epoch/leader, reset standby
+  election timers, and wake replication reconnect backoff within 5ms; fenced primaries
+  stop sending probes/hints so they cannot suppress a surviving majority election;
+  election winners also reset election deadlines on vote grants and probe immediately on
+  startup. `protocol_robustness.rs` adds a direct hint-propagation regression test.
+  Repeated local runs after the fix: full `auto_election` suite 10/10 with 4 test threads,
+  `five_node_auto_failover_keeps_majority_quorum` 20/20 isolated, full `axion-ha` clean
+  runs 3/3 (one intermediate run failed only with host `/tmp` ENOSPC, not a test
+  assertion), the two-test `ha_process` suite 5/5 (plus a final run after adding spawn
+  stderr diagnostics/retry on transient bind/startup races), `cargo check --workspace`
+  passed, `cargo run -p axion-cli -- sim --cycles 100000 --seed 42` passed, and a final
+  `cargo test --workspace --no-fail-fast` passed (exit 0). Run `cargo test -p axion-ha`
+  repeatedly and investigate any timeout instead of assuming it is benign; the earlier
+  `encrypted_ha` wait-predicate fix (wait for durable `snapshot_index`) remains.
 
 These are deterministic/integration checks; they do not replace multi-host production
 soak, TLS/CA interoperability testing, or backup/restore drills. A full Docker build/run

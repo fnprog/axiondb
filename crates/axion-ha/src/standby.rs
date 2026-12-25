@@ -50,6 +50,7 @@ pub(crate) struct StandbyShared {
     encryption: Option<crate::HaEncryption>,
     core: Mutex<StandbyCore>,
     cv: Condvar,
+    reconnect_wake: AtomicBool,
 }
 
 impl StandbyShared {
@@ -361,6 +362,12 @@ impl StandbyShared {
                 );
             } else {
                 grant = true;
+                core.election_deadline = Instant::now()
+                    + election_timeout_for(
+                        self.election_timeout,
+                        &self.node_id,
+                        core.campaign_round,
+                    );
                 if core.state.voted_for != req.candidate_id {
                     core.state.voted_for = req.candidate_id.clone();
                     persist = true;
@@ -465,6 +472,43 @@ impl StandbyShared {
         if changed {
             self.save_state(&core.state)?;
         }
+        Ok(())
+    }
+
+    /// Leader status-probe hint: adopt the newer epoch/leader and reset the
+    /// election deadline, just like hearing a heartbeat (without persisting on
+    /// every probe when nothing changed).
+    fn observe_leader_hint(&self, epoch: u64, leader_id: &str) -> Result<(), HaError> {
+        if epoch == 0 || leader_id.is_empty() {
+            return Ok(());
+        }
+        let mut core = self.lock();
+        if core.promoted || core.state.role == ROLE_PRIMARY {
+            return Ok(());
+        }
+        if epoch < core.state.epoch {
+            return Ok(());
+        }
+        let mut changed = false;
+        if epoch > core.state.epoch {
+            core.state.epoch = epoch;
+            core.state.voted_for.clear();
+            core.state.lease_epoch = 0;
+            core.state.lease_expires_at_ms = 0;
+            changed = true;
+        }
+        if core.state.voted_for != leader_id {
+            core.state.voted_for = leader_id.to_string();
+            changed = true;
+        }
+        if changed {
+            self.save_state(&core.state)?;
+        }
+        self.touch_primary(&mut core, None, None);
+        // A live unfenced primary just probed us; wake any reconnect backoff
+        // so a newly elected leader establishes replication promptly.
+        self.reconnect_wake.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
         Ok(())
     }
 
@@ -711,6 +755,44 @@ fn handle_connection(shared: Arc<StandbyShared>, stream: TcpStream, shutdown: Ar
             };
             if let Err(err) = shared.check_auth(&token) {
                 send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let status = shared.status();
+            let _ = write_frame(&mut stream, MSG_STATUS_OK, &encode_status_reply(&status));
+        }
+        MSG_STATUS_HINT => {
+            let mut dec = Dec::new(&body);
+            let token = match dec.str() {
+                Ok(t) => t,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            let leader_id = match dec.str() {
+                Ok(v) => v,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            let leader_epoch = match dec.u64() {
+                Ok(v) => v,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = dec.finish() {
+                send_error(&mut stream, ERR_BAD_REQUEST, &err);
+                return;
+            }
+            if let Err(err) = shared.check_auth(&token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            if let Err(err) = shared.observe_leader_hint(leader_epoch, &leader_id) {
+                send_error(&mut stream, ERR_INTERNAL, &err.to_string());
                 return;
             }
             let status = shared.status();
@@ -1272,6 +1354,56 @@ fn apply_entry<E: Environment + Send + 'static>(
                     core.state.pending_membership = Some((rec.version, rec.new_members.clone()));
                 }
             }
+            crate::MembershipLogPhase::Abort => {
+                if rec.version <= core.state.membership_version {
+                    return Err(HaError::Protocol(format!(
+                        "stale abort membership version {} <= committed {}",
+                        rec.version, core.state.membership_version
+                    )));
+                }
+                if rec.version != core.state.membership_version.saturating_add(1) {
+                    return Err(HaError::Protocol(format!(
+                        "abort membership version {} is not next after committed {}",
+                        rec.version, core.state.membership_version
+                    )));
+                }
+                let uninitialized_membership =
+                    core.state.membership_version == 0 && core.state.members.is_empty();
+                if rec.old_members != crate::effective_members(&shared.peers, &core.state) {
+                    if !uninitialized_membership {
+                        return Err(HaError::Protocol(
+                            "abort membership old config does not match committed membership"
+                                .to_string(),
+                        ));
+                    }
+                    core.state.members = rec.old_members.clone();
+                }
+                crate::validate_membership_config(
+                    &rec.new_members,
+                    shared.auto_election,
+                    shared.sync_replicas,
+                )?;
+                if let Some(existing) = &core.state.joint_membership {
+                    if existing.version != rec.version
+                        || existing.old_members != rec.old_members
+                        || existing.new_members != rec.new_members
+                    {
+                        return Err(HaError::Protocol(
+                            "abort membership version has mismatched joint configuration"
+                                .to_string(),
+                        ));
+                    }
+                    core.state.joint_membership = None;
+                }
+                if core
+                    .state
+                    .pending_membership
+                    .as_ref()
+                    .is_some_and(|(v, _)| *v == rec.version)
+                {
+                    core.state.pending_membership = None;
+                }
+            }
         }
         let local_lsn = core.state.local_lsn;
         core.state.last_index = frame.index;
@@ -1478,11 +1610,36 @@ fn run_session<E: Environment + Send + 'static>(
                             }
                         }
                         (None, Some(local)) => {
-                            core.last_error = format!(
-                                "stale primary heartbeat missing active joint membership version {}",
-                                local.version
-                            );
-                            break;
+                            // A same-committed-version heartbeat at or beyond our
+                            // local index with no joint config is a committed
+                            // Abort (a stale pre-joint primary always has a lower
+                            // index than the durable Joint record it never saw).
+                            if hb.membership_version == core.state.membership_version
+                                && hb.last_index >= core.state.last_index
+                            {
+                                let mut next = core.state.clone();
+                                next.joint_membership = None;
+                                if next
+                                    .pending_membership
+                                    .as_ref()
+                                    .is_some_and(|(v, _)| *v == local.version)
+                                {
+                                    next.pending_membership = None;
+                                }
+                                if let Err(err) = shared.save_state(&next) {
+                                    core.last_error =
+                                        format!("persist aborted joint membership: {err}");
+                                    break;
+                                }
+                                core.state = next;
+                                shared.cv.notify_all();
+                            } else {
+                                core.last_error = format!(
+                                    "stale primary heartbeat missing active joint membership version {}",
+                                    local.version
+                                );
+                                break;
+                            }
                         }
                         (None, None) => {}
                     }
@@ -1553,15 +1710,19 @@ fn run_session<E: Environment + Send + 'static>(
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn sleep_shutdown(shutdown: &AtomicBool, duration: Duration) {
+fn sleep_reconnect(shared: &StandbyShared, shutdown: &AtomicBool, duration: Duration) -> bool {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         if shutdown.load(Ordering::SeqCst) {
-            return;
+            return false;
+        }
+        if shared.reconnect_wake.swap(false, Ordering::SeqCst) {
+            return true;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(Duration::from_millis(20).min(remaining));
+        thread::sleep(Duration::from_millis(5).min(remaining));
     }
+    false
 }
 
 fn replication_loop<E: Environment + Send + 'static>(
@@ -1590,8 +1751,11 @@ fn replication_loop<E: Environment + Send + 'static>(
                 }
             }
         }
-        sleep_shutdown(&shutdown, backoff);
-        backoff = (backoff * 2).min(max_backoff);
+        if sleep_reconnect(&shared, &shutdown, backoff) {
+            backoff = cfg.reconnect_delay.max(Duration::from_millis(20));
+        } else {
+            backoff = (backoff * 2).min(max_backoff);
+        }
     }
 }
 
@@ -2162,6 +2326,7 @@ impl StandbyInstance {
             leader_lease: cfg.leader_lease,
             read_max_staleness: cfg.read_max_staleness,
             encryption: cfg.encryption.clone(),
+            reconnect_wake: AtomicBool::new(false),
             core: Mutex::new(StandbyCore {
                 state: state.clone(),
                 last_error: String::new(),

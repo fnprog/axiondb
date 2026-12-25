@@ -118,6 +118,7 @@ pub fn encode_membership_log_payload(record: &crate::MembershipLogRecord) -> Vec
     out.push(match record.phase {
         crate::MembershipLogPhase::Joint => 1,
         crate::MembershipLogPhase::Final => 2,
+        crate::MembershipLogPhase::Abort => 3,
     });
     put_u64(&mut out, record.version);
     put_members(&mut out, &record.old_members);
@@ -145,6 +146,7 @@ pub fn decode_membership_log_payload(
     let phase = match c.u8()? {
         1 => crate::MembershipLogPhase::Joint,
         2 => crate::MembershipLogPhase::Final,
+        3 => crate::MembershipLogPhase::Abort,
         other => {
             return Err(HaError::Corrupt(format!(
                 "unknown HA membership log phase {other}"
