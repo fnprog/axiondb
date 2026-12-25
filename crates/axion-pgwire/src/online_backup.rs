@@ -148,6 +148,7 @@ impl OnlineBackupConfig {
             incremental,
             key: self.key,
             key_provider: self.key_provider.clone(),
+            algorithm: None,
         }
     }
 

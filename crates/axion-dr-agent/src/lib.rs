@@ -13,8 +13,8 @@ use std::path::Path;
 
 use axion_backup::{BackupError, BackupFileEntry, BackupManifest};
 use axion_crypto::{
-    envelope_open, open_bytes, CryptoKey, EnvKeyProvider, FileKeyProvider, KeyProvider,
-    ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    decrypt_envelope_bytes, envelope_open, is_key_envelope, is_raw_envelope, CryptoKey,
+    EnvKeyProvider, FileKeyProvider, KeyProvider,
 };
 use axion_hal::{crc32c, OsEnv};
 use axion_schema::TableSchema;
@@ -345,35 +345,23 @@ impl BackupKeys {
 
     /// Decrypts an optional AXCE/AXEK envelope and returns manifest plaintext.
     pub fn decrypt_bytes(&self, env: &mut OsEnv, raw: &[u8]) -> Result<Vec<u8>, AgentError> {
-        if raw.len() >= 8 {
-            let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-            let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-            if magic == ENVELOPE_MAGIC && version == ENVELOPE_VERSION {
-                let Some(key) = self.key else {
-                    return Err(AgentError::InvalidArgument(
-                        "encrypted manifest/blob requires --key".to_string(),
-                    ));
-                };
-                if raw.len() < 8 + axion_crypto::NONCE_SIZE + 16 {
-                    return Err(AgentError::InvalidArgument(
-                        "truncated encrypted envelope".to_string(),
-                    ));
-                }
-                let header_len = 8 + axion_crypto::NONCE_SIZE;
-                let mut nonce = [0u8; axion_crypto::NONCE_SIZE];
-                nonce.copy_from_slice(&raw[8..header_len]);
-                return open_bytes(&key, &nonce, &raw[..header_len], &raw[header_len..])
-                    .map_err(|e| AgentError::InvalidArgument(format!("decryption failed: {e}")));
-            }
-            if magic == ENVELOPE_KEY_MAGIC && version == ENVELOPE_KEY_VERSION {
-                let Some(provider) = self.provider.as_ref() else {
-                    return Err(AgentError::InvalidArgument(
-                        "key-envelope manifest/blob requires --key-file or --key-env".to_string(),
-                    ));
-                };
-                return envelope_open(env, provider.as_ref(), BACKUP_AAD, raw)
-                    .map_err(|e| AgentError::InvalidArgument(format!("decryption failed: {e}")));
-            }
+        if is_raw_envelope(raw) {
+            let Some(key) = self.key else {
+                return Err(AgentError::InvalidArgument(
+                    "encrypted manifest/blob requires --key".to_string(),
+                ));
+            };
+            return decrypt_envelope_bytes(&key, raw)
+                .map_err(|e| AgentError::InvalidArgument(format!("decryption failed: {e}")));
+        }
+        if is_key_envelope(raw) {
+            let Some(provider) = self.provider.as_ref() else {
+                return Err(AgentError::InvalidArgument(
+                    "key-envelope manifest/blob requires --key-file or --key-env".to_string(),
+                ));
+            };
+            return envelope_open(env, provider.as_ref(), BACKUP_AAD, raw)
+                .map_err(|e| AgentError::InvalidArgument(format!("decryption failed: {e}")));
         }
         Ok(raw.to_vec())
     }

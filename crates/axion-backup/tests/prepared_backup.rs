@@ -232,6 +232,7 @@ fn encrypted_env_staging_preserves_raw_encrypted_bytes() {
             incremental: false,
             key: Some(backup_key),
             key_provider: None,
+            algorithm: None,
         },
         |_| true,
     )

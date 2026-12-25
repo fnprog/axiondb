@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axion_crypto::{
-    decrypt_file, decrypt_file_envelope, encrypt_file, encrypt_file_envelope, CryptoKey,
-    EncryptedEnv, KeyProvider, ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC,
-    ENVELOPE_VERSION,
+    decrypt_file, decrypt_file_envelope, encrypt_file_envelope_with_algorithm,
+    encrypt_file_with_algorithm, is_key_envelope, is_raw_envelope, CryptoAlgorithm, CryptoKey,
+    EncryptedEnv, KeyProvider,
 };
 use axion_hal::{crc32c, Environment, IoError, IoResult, OsEnv, StorageFile, VirtualTimestamp};
 use axion_schema::{SchemaError, TableEngine, TableSchema};
@@ -191,6 +191,9 @@ pub struct BackupOptions {
     pub key: Option<CryptoKey>,
     /// Optional envelope-encryption key provider (takes precedence over `key`).
     pub key_provider: Option<Arc<dyn KeyProvider>>,
+    /// Cipher for newly written backup objects. `None` preserves the legacy default
+    /// (XChaCha20-Poly1305 for raw keys, the provider's configured default for providers).
+    pub algorithm: Option<CryptoAlgorithm>,
 }
 
 impl Default for BackupOptions {
@@ -199,6 +202,7 @@ impl Default for BackupOptions {
             incremental: false,
             key: None,
             key_provider: None,
+            algorithm: None,
         }
     }
 }
@@ -212,6 +216,7 @@ impl fmt::Debug for BackupOptions {
                 "key_provider",
                 &self.key_provider.as_ref().map(|p| p.active_key_id().ok()),
             )
+            .field("algorithm", &self.algorithm)
             .finish()
     }
 }
@@ -220,6 +225,7 @@ impl PartialEq for BackupOptions {
     fn eq(&self, other: &Self) -> bool {
         self.incremental == other.incremental
             && self.key == other.key
+            && self.algorithm == other.algorithm
             && match (&self.key_provider, &other.key_provider) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
@@ -328,9 +334,6 @@ impl<'a> KeyRef<'a> {
         }
     }
 
-    fn is_some(self) -> bool {
-        !matches!(self, KeyRef::None)
-    }
 }
 
 const BACKUP_ENVELOPE_AAD: &[u8] = b"axion-backup-v1";
@@ -478,28 +481,33 @@ fn write_file_atomic<E: Environment>(env: &mut E, path: &str, bytes: &[u8]) -> I
 }
 
 fn is_envelope(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 {
-        return false;
-    }
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    (magic == ENVELOPE_MAGIC && version == ENVELOPE_VERSION)
-        || (magic == ENVELOPE_KEY_MAGIC && version == ENVELOPE_KEY_VERSION)
+    is_raw_envelope(bytes) || is_key_envelope(bytes)
 }
 
 fn write_maybe_encrypted<E: Environment>(
     env: &mut E,
     path: &str,
     key: KeyRef<'_>,
+    algorithm: CryptoAlgorithm,
     plaintext: &[u8],
 ) -> IoResult<()> {
     match key {
         KeyRef::Raw(key) => {
             let key = *key;
-            retry_interrupted(|| encrypt_file(env, path, &key, plaintext).map(|_| ()))
+            retry_interrupted(|| {
+                encrypt_file_with_algorithm(env, path, &key, algorithm, plaintext).map(|_| ())
+            })
         }
         KeyRef::Provider(provider) => retry_interrupted(|| {
-            encrypt_file_envelope(env, path, provider, BACKUP_ENVELOPE_AAD, plaintext).map(|_| ())
+            encrypt_file_envelope_with_algorithm(
+                env,
+                path,
+                provider,
+                algorithm,
+                BACKUP_ENVELOPE_AAD,
+                plaintext,
+            )
+            .map(|_| ())
         }),
         KeyRef::None => write_file_atomic(env, path, plaintext),
     }
@@ -1111,6 +1119,10 @@ fn create_backup<S: Environment, R: Environment>(
         Some(provider) => KeyRef::Provider(provider.as_ref()),
         None => KeyRef::from_key(options.key.as_ref()),
     };
+    let encryption_algorithm = options.algorithm.unwrap_or_else(|| match &options.key_provider {
+        Some(provider) => provider.algorithm(),
+        None => CryptoAlgorithm::XChaCha20Poly1305,
+    });
     let existing = list_backups_keyed(repo_env, repo_prefix, key_ref)?;
     let latest = existing.last();
     let next_id = match latest {
@@ -1168,7 +1180,7 @@ fn create_backup<S: Environment, R: Environment>(
             }
         }
         if write {
-            write_maybe_encrypted(repo_env, &dest, key_ref, &data)?;
+            write_maybe_encrypted(repo_env, &dest, key_ref, encryption_algorithm, &data)?;
             blobs_written += 1;
         } else {
             blobs_reused += 1;
@@ -1220,7 +1232,7 @@ fn create_backup<S: Environment, R: Environment>(
     };
     let encoded = encode_manifest_bytes(&manifest)?;
     let path = manifest_path(repo_prefix, next_id);
-    write_maybe_encrypted(repo_env, &path, key_ref, &encoded)?;
+    write_maybe_encrypted(repo_env, &path, key_ref, encryption_algorithm, &encoded)?;
     let _ = progress(&BackupProgress {
         phase: BackupPhase::Complete,
         files: processed_files,

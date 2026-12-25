@@ -102,6 +102,7 @@ fn provider_opts(provider: &Arc<dyn KeyProvider>, incremental: bool) -> BackupOp
         incremental,
         key: None,
         key_provider: Some(Arc::clone(provider)),
+        algorithm: None,
     }
 }
 
@@ -553,6 +554,7 @@ fn rewrap_raw_key_repository_and_dr_replication_use_new_key_only() {
             incremental: false,
             key: Some(old_key),
             key_provider: None,
+            algorithm: None,
         },
     )
     .unwrap();

@@ -919,6 +919,7 @@ where
         incremental: false,
         key: backup_key,
         key_provider: None,
+        algorithm: None,
     };
     let mut repo_env = OsEnv::new(repo_dir.clone()).map_err(|e| format!("env repo: {e}"))?;
     let t = Instant::now();
@@ -944,6 +945,7 @@ where
         incremental: true,
         key: backup_key,
         key_provider: None,
+        algorithm: None,
     };
     let t = Instant::now();
     let incr = backup_table_engine_owned(&mut engine, &mut repo_env, "bench", &incr_opts)

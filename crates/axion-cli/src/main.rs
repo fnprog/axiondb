@@ -728,6 +728,7 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 incremental: parsed.incremental,
                 key,
                 key_provider,
+                algorithm: None,
             };
             let _lock = DataDirLock::acquire(&data_dir)?;
             let result = match data_key {
