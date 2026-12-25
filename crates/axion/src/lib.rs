@@ -6,6 +6,8 @@
 //! `hybrid-lakehouse`), and a runtime profile fails closed if it requests a
 //! capability that was not compiled in.
 
+#[cfg(feature = "compiler")]
+pub mod advisor_api;
 #[cfg(feature = "analytics")]
 pub mod analytics;
 pub mod contracts;
@@ -75,6 +77,8 @@ pub struct Axion {
     path: Option<PathBuf>,
     #[cfg(feature = "graph")]
     graph: axion_graph::Graph,
+    #[cfg(feature = "compiler")]
+    pub(crate) advisor_state: axion_compiler::AdvisorState,
 }
 
 impl Axion {
@@ -109,12 +113,16 @@ impl Axion {
         } else {
             axion_graph::Graph::new()
         };
+        #[cfg(feature = "compiler")]
+        let advisor_state = advisor_api::load_state(&path)?;
         Ok(Self {
             engine: Some(engine),
             profile,
             path: Some(path),
             #[cfg(feature = "graph")]
             graph,
+            #[cfg(feature = "compiler")]
+            advisor_state,
         })
     }
 
@@ -148,6 +156,8 @@ impl Axion {
             path: None,
             #[cfg(feature = "graph")]
             graph: axion_graph::Graph::new(),
+            #[cfg(feature = "compiler")]
+            advisor_state: axion_compiler::AdvisorState::default(),
         })
     }
 
@@ -219,6 +229,8 @@ impl Axion {
                 _ => {}
             }
         }
+        self.advisor_state.active_manifest = Some(manifest.clone());
+        advisor_api::persist_state(self.path.as_deref(), &self.advisor_state)?;
         Ok(())
     }
 
@@ -246,22 +258,29 @@ impl Axion {
 
     /// Executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, AxionError> {
-        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
-        match engine {
-            #[cfg(feature = "hybrid")]
-            Engine::HybridDisk(table) => table
-                .execute_sql_routed(sql, &[], ReadConsistency::Auto)
-                .map(|result| result.results)
-                .map_err(AxionError::from),
-            #[cfg(feature = "hybrid")]
-            Engine::HybridMemory(table) => table
-                .execute_sql_routed(sql, &[], ReadConsistency::Auto)
-                .map(|result| result.results)
-                .map_err(AxionError::from),
-            Engine::Disk(_) | Engine::Memory(_) => {
-                engine_execute(engine, sql).map_err(AxionError::from)
+        let result = {
+            let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+            match engine {
+                #[cfg(feature = "hybrid")]
+                Engine::HybridDisk(table) => table
+                    .execute_sql_routed(sql, &[], ReadConsistency::Auto)
+                    .map(|result| result.results)
+                    .map_err(AxionError::from),
+                #[cfg(feature = "hybrid")]
+                Engine::HybridMemory(table) => table
+                    .execute_sql_routed(sql, &[], ReadConsistency::Auto)
+                    .map(|result| result.results)
+                    .map_err(AxionError::from),
+                Engine::Disk(_) | Engine::Memory(_) => {
+                    engine_execute(engine, sql).map_err(AxionError::from)
+                }
             }
+        };
+        if result.is_ok() {
+            #[cfg(feature = "compiler")]
+            self.record_query_best_effort(sql);
         }
+        result
     }
 
     /// Convenience row query: runs SQL and returns the last row-producing
@@ -378,10 +397,16 @@ impl Axion {
         } else {
             axion_graph::Graph::new()
         };
+        #[cfg(feature = "compiler")]
+        let advisor_state = advisor_api::load_state(&path)?;
         self.engine = Some(engine);
         #[cfg(feature = "graph")]
         {
             self.graph = graph;
+        }
+        #[cfg(feature = "compiler")]
+        {
+            self.advisor_state = advisor_state;
         }
         Ok(())
     }

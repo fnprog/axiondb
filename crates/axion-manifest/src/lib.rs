@@ -26,6 +26,8 @@ pub use axion_schema::TableSchema;
 
 pub const MANIFEST_MAGIC: [u8; 4] = *b"AXMF";
 pub const MANIFEST_FORMAT_VERSION: u16 = 1;
+/// Every manifest wire version this build can read (oldest to newest).
+pub const SUPPORTED_MANIFEST_FORMAT_VERSIONS: &[u16] = &[1];
 const HEADER_LEN: usize = 10;
 const CHECKSUM_LEN: usize = 4;
 const MAX_STRING_BYTES: usize = 1 << 20;
@@ -63,6 +65,28 @@ impl fmt::Display for ManifestError {
 }
 
 impl std::error::Error for ManifestError {}
+
+/// One explicit wire-format migration step applied while decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestMigrationStep {
+    pub from_version: u16,
+    pub to_version: u16,
+    pub description: String,
+}
+
+/// Result of running the manifest envelope migration pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestMigrationReport {
+    pub original_version: u16,
+    pub current_version: u16,
+    pub applied: Vec<ManifestMigrationStep>,
+}
+
+impl ManifestMigrationReport {
+    pub fn is_noop(&self) -> bool {
+        self.applied.is_empty() && self.original_version == self.current_version
+    }
+}
 
 /// Physical layout for a table. `Row` is the embedded default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -391,44 +415,65 @@ impl AxionManifest {
         Ok(out)
     }
 
-    /// Strictly decodes and validates a canonical v1 manifest.
+    /// Strictly decodes and validates a canonical manifest envelope.
+    ///
+    /// Supported wire versions are migrated through the explicit envelope
+    /// migration pipeline; unknown or newer versions fail closed.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
-        if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
-            return Err(ManifestError::Truncated);
+        Self::decode_with_migration(bytes).map(|(manifest, _)| manifest)
+    }
+
+    /// Decodes a manifest and returns the migration report for its envelope.
+    ///
+    /// The v1 payload layout is unchanged today, so supported v1 inputs decode
+    /// directly and report a zero-step migration. Future breaking payload
+    /// changes add an explicit step to `MIGRATIONS` and bump
+    /// `MANIFEST_FORMAT_VERSION`; older manifests are migrated in-memory
+    /// before canonical validation.
+    pub fn decode_with_migration(
+        bytes: &[u8],
+    ) -> Result<(Self, ManifestMigrationReport), ManifestError> {
+        let original_version = inspect_envelope_version(bytes)?;
+        if original_version == 0 || !SUPPORTED_MANIFEST_FORMAT_VERSIONS.contains(&original_version) {
+            return Err(ManifestError::UnsupportedVersion(original_version));
         }
-        if bytes[..4] != MANIFEST_MAGIC {
-            return Err(ManifestError::InvalidMagic);
+        if original_version > MANIFEST_FORMAT_VERSION {
+            return Err(ManifestError::UnsupportedVersion(original_version));
         }
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let payload = verify_envelope_payload(bytes)?;
+        let mut version = original_version;
+        let mut payload_bytes = payload.to_vec();
+        let mut applied = Vec::new();
+        while version < MANIFEST_FORMAT_VERSION {
+            let migration = MIGRATIONS
+                .iter()
+                .find(|migration| migration.from == version)
+                .ok_or(ManifestError::UnsupportedVersion(version))?;
+            payload_bytes = (migration.apply)(&payload_bytes)?;
+            applied.push(ManifestMigrationStep {
+                from_version: migration.from,
+                to_version: migration.to,
+                description: migration.description.to_string(),
+            });
+            version = migration.to;
+        }
         if version != MANIFEST_FORMAT_VERSION {
             return Err(ManifestError::UnsupportedVersion(version));
         }
-        let payload_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-        let expected_len = HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|n| n.checked_add(CHECKSUM_LEN))
-            .ok_or(ManifestError::Truncated)?;
-        if bytes.len() < expected_len {
-            return Err(ManifestError::Truncated);
-        }
-        if bytes.len() > expected_len {
-            return Err(ManifestError::TrailingBytes);
-        }
-        let checksum_at = HEADER_LEN + payload_len;
-        let expected = axion_hal::crc32c(&bytes[..checksum_at]);
-        let actual = u32::from_le_bytes([
-            bytes[checksum_at],
-            bytes[checksum_at + 1],
-            bytes[checksum_at + 2],
-            bytes[checksum_at + 3],
-        ]);
-        if expected != actual {
-            return Err(ManifestError::ChecksumMismatch { expected, actual });
-        }
-        let payload = &bytes[HEADER_LEN..checksum_at];
-        let manifest = decode_payload(payload)?;
+        let manifest = decode_payload(&payload_bytes)?;
         manifest.validate()?;
-        Ok(manifest)
+        let report = ManifestMigrationReport {
+            original_version,
+            current_version: version,
+            applied,
+        };
+        Ok((manifest, report))
+    }
+
+    /// Runs the migration pipeline and re-encodes the canonical current bytes.
+    pub fn migrate(bytes: &[u8]) -> Result<(Vec<u8>, ManifestMigrationReport), ManifestError> {
+        let (manifest, report) = Self::decode_with_migration(bytes)?;
+        Ok((manifest.encode()?, report))
     }
 
     /// CRC32C fingerprint of the canonical encoding.
@@ -479,6 +524,53 @@ impl AxionManifest {
     pub fn graph_descriptors(&self) -> Result<Vec<GraphDescriptor>, ManifestError> {
         parse_graph_descriptors(&self.extensions)
     }
+}
+
+struct EnvelopeMigration {
+    from: u16,
+    to: u16,
+    description: &'static str,
+    apply: fn(&[u8]) -> Result<Vec<u8>, ManifestError>,
+}
+
+/// Ordered wire-format migration chain. Structural payload changes append a
+/// step here; v1 is the current format so the chain is intentionally empty.
+const MIGRATIONS: &[EnvelopeMigration] = &[];
+
+fn inspect_envelope_version(bytes: &[u8]) -> Result<u16, ManifestError> {
+    if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
+        return Err(ManifestError::Truncated);
+    }
+    if bytes[..4] != MANIFEST_MAGIC {
+        return Err(ManifestError::InvalidMagic);
+    }
+    Ok(u16::from_le_bytes([bytes[4], bytes[5]]))
+}
+
+fn verify_envelope_payload(bytes: &[u8]) -> Result<&[u8], ManifestError> {
+    let payload_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+    let expected_len = HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|n| n.checked_add(CHECKSUM_LEN))
+        .ok_or(ManifestError::Truncated)?;
+    if bytes.len() < expected_len {
+        return Err(ManifestError::Truncated);
+    }
+    if bytes.len() > expected_len {
+        return Err(ManifestError::TrailingBytes);
+    }
+    let checksum_at = HEADER_LEN + payload_len;
+    let expected = axion_hal::crc32c(&bytes[..checksum_at]);
+    let actual = u32::from_le_bytes([
+        bytes[checksum_at],
+        bytes[checksum_at + 1],
+        bytes[checksum_at + 2],
+        bytes[checksum_at + 3],
+    ]);
+    if expected != actual {
+        return Err(ManifestError::ChecksumMismatch { expected, actual });
+    }
+    Ok(&bytes[HEADER_LEN..checksum_at])
 }
 
 fn validate_graph_descriptor(descriptor: &GraphDescriptor) -> Result<(), ManifestError> {
@@ -722,6 +814,12 @@ fn validate_table_descriptors(table_name: &str, entry: &TableEntry) -> Result<()
         {
             return Err(ManifestError::Validation(format!(
                 "projection `{}` in table `{table_name}` has an empty filter",
+                projection.name
+            )));
+        }
+        if projection.materialized && projection.layout == TableLayout::Row {
+            return Err(ManifestError::Validation(format!(
+                "materialized projection `{}` in table `{table_name}` must use a columnar/hybrid/lakehouse layout",
                 projection.name
             )));
         }
@@ -1323,7 +1421,7 @@ mod tests {
         }
     }
 
-    fn sample_manifest() -> AxionManifest {
+    pub(super) fn sample_manifest() -> AxionManifest {
         let mut entry = TableEntry::new(sample_schema("docs")).with_layout(TableLayout::Hybrid);
         entry.indexes.push(IndexDescriptor {
             name: "docs_body_fts".to_string(),
@@ -1666,5 +1764,63 @@ mod tests {
             edge_labels: Vec::new(),
         };
         assert!(bad_name.set_graph_descriptor(&descriptor).is_err());
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::tests::*;
+    use super::*;
+
+    #[test]
+    fn v1_migration_pipeline_is_noop_and_canonical() {
+        let manifest = sample_manifest();
+        let bytes = manifest.encode().unwrap();
+        assert_eq!(SUPPORTED_MANIFEST_FORMAT_VERSIONS, &[1]);
+        let (decoded, report) = AxionManifest::decode_with_migration(&bytes).unwrap();
+        assert_eq!(decoded, manifest);
+        assert!(report.is_noop());
+        assert_eq!(report.original_version, 1);
+        assert_eq!(report.current_version, MANIFEST_FORMAT_VERSION);
+        assert!(report.applied.is_empty());
+
+        let (migrated, report) = AxionManifest::migrate(&bytes).unwrap();
+        assert_eq!(migrated, bytes);
+        assert!(report.is_noop());
+        AxionManifest::decode(&migrated).unwrap();
+    }
+
+    #[test]
+    fn unknown_or_future_versions_fail_closed() {
+        let bytes = sample_manifest().encode().unwrap();
+        for version in [0u16, MANIFEST_FORMAT_VERSION + 1, u16::MAX] {
+            let mut candidate = bytes.clone();
+            candidate[4..6].copy_from_slice(&version.to_le_bytes());
+            let payload_len =
+                u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+            let checksum_at = HEADER_LEN + payload_len;
+            let crc = axion_hal::crc32c(&candidate[..checksum_at]);
+            candidate[checksum_at..checksum_at + 4].copy_from_slice(&crc.to_le_bytes());
+            assert!(matches!(
+                AxionManifest::decode(&candidate),
+                Err(ManifestError::UnsupportedVersion(v)) if v == version
+            ));
+            assert!(matches!(
+                AxionManifest::migrate(&candidate),
+                Err(ManifestError::UnsupportedVersion(v)) if v == version
+            ));
+        }
+    }
+
+    #[test]
+    fn materialized_row_projection_is_rejected() {
+        let mut manifest = sample_manifest();
+        let entry = manifest.tables.get_mut("docs").unwrap();
+        entry.projections[0].materialized = true;
+        entry.projections[0].layout = TableLayout::Row;
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::Validation(_))
+        ));
     }
 }

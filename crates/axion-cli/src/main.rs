@@ -1,3 +1,4 @@
+mod advisor;
 mod graph;
 mod lock;
 mod rekey;
@@ -47,6 +48,8 @@ pub(crate) fn print_usage() {
          \taxion compile <schema.axion> [--out <file.rs>] [--manifest-out <file>] [--manifest-stdout] [--profile <list>]\n\
          \taxion manifest validate <manifest> [--profile <list>]\n\
          \taxion schema apply --data-dir <dir> --manifest <file> [--profile <list>]\n\
+         \taxion manifest migrate <manifest> [--out <file>] [--json]\n\
+         \taxion advisor plan|apply|status|step|cancel [options]\n\
          \taxion graph query --data-dir <dir> --sql <sql> [--profile <list>]\n\
          \taxion graph plan --sql <sql>\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental]\n\
@@ -259,6 +262,9 @@ pub(crate) fn print_usage() {
          \t--profile <list>     Validate manifest capabilities against this profile (default: compiled capabilities)\n\
          OPTIONS (manifest validate):\n\
          \t--profile <list>     Validate manifest capabilities against this profile (default: compiled capabilities)\n\
+         OPTIONS (manifest migrate):\n\
+         \t--out <file>         Write canonical migrated manifest bytes\n\
+         \t--json               Print migration report as JSON\n\
          OPTIONS (schema apply):\n\
          \t--data-dir <dir>     Storage directory (default: ./axion_data)\n\
          \t--manifest <file>    Binary AxionManifest v1 file to apply\n\
@@ -1476,6 +1482,12 @@ fn main() {
                 process::exit(1);
             }
         }
+        "advisor" => {
+            if let Err(err) = advisor::run(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(2);
+            }
+        }
         "schema" => {
             if let Err(err) = run_schema_command(&args[1..]) {
                 eprintln!("Error: {err}");
@@ -1892,18 +1904,123 @@ fn parse_manifest_validate_args(args: &[String]) -> Result<(PathBuf, Option<Stri
     Ok((path, profile))
 }
 
+struct ManifestMigrateArgs {
+    path: PathBuf,
+    out: Option<PathBuf>,
+    json: bool,
+}
+
+fn parse_manifest_migrate_args(args: &[String]) -> Result<ManifestMigrateArgs, String> {
+    let mut path: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --out".to_string())?,
+                ));
+            }
+            "--json" => json = true,
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            arg => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument: {arg}"));
+                }
+                path = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| "missing <manifest> path".to_string())?;
+    Ok(ManifestMigrateArgs { path, out, json })
+}
+
+fn run_manifest_migrate(args: &[String]) -> Result<(), String> {
+    let parsed = parse_manifest_migrate_args(args)?;
+    let bytes = std::fs::read(&parsed.path)
+        .map_err(|err| format!("failed to read {}: {err}", parsed.path.display()))?;
+    let (migrated, report) =
+        AxionManifest::migrate(&bytes).map_err(|err| format!("manifest error: {err}"))?;
+    if let Some(out) = &parsed.out {
+        write_bytes(out, &migrated)?;
+    }
+    let manifest =
+        AxionManifest::decode(&migrated).map_err(|err| format!("manifest error: {err}"))?;
+    if parsed.json {
+        let steps: Vec<String> = report
+            .applied
+            .iter()
+            .map(|step| {
+                format!(
+                    "{{\"from\":{},\"to\":{},\"description\":\"{}\"}}",
+                    step.from_version,
+                    step.to_version,
+                    step.description.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            })
+            .collect();
+        println!(
+            "{{\"manifest\":\"{}\",\"original_version\":{},\"current_version\":{},\"steps\":[{}],\"tables\":{},\"fingerprint\":\"{:08x}\"}}",
+            parsed.path.display().to_string().replace('\\', "\\\\").replace('"', "\\\""),
+            report.original_version,
+            report.current_version,
+            steps.join(","),
+            manifest.tables.len(),
+            manifest
+                .fingerprint()
+                .map_err(|err| format!("manifest error: {err}"))?
+        );
+    } else {
+        println!(
+            "Manifest migrated: {} (format v{} -> v{}, {} step(s), {} tables, fingerprint {:08x}){}",
+            parsed.path.display(),
+            report.original_version,
+            report.current_version,
+            report.applied.len(),
+            manifest.tables.len(),
+            manifest
+                .fingerprint()
+                .map_err(|err| format!("manifest error: {err}"))?,
+            parsed
+                .out
+                .as_ref()
+                .map(|path| format!(" -> {}", path.display()))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 fn run_manifest_command(args: &[String]) -> Result<(), String> {
     let Some(action) = args.first() else {
-        return Err("usage: axion manifest validate <manifest> [--profile <list>]".to_string());
+        return Err(
+            "usage: axion manifest validate <manifest> [--profile <list>] | migrate <manifest> [--out <file>] [--json]"
+                .to_string(),
+        );
     };
     if matches!(action.as_str(), "-h" | "--help") {
         print_usage();
         return Ok(());
     }
-    if action != "validate" {
-        return Err(format!("unknown manifest subcommand: {action}"));
+    match action.as_str() {
+        "validate" => run_manifest_validate(&args[1..]),
+        "migrate" => run_manifest_migrate(&args[1..]),
+        other => Err(format!("unknown manifest subcommand: {other}")),
     }
-    let (path, profile) = parse_manifest_validate_args(&args[1..])?;
+}
+
+fn run_manifest_validate(args: &[String]) -> Result<(), String> {
+    let (path, profile) = parse_manifest_validate_args(args)?;
     let bytes = std::fs::read(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let manifest =

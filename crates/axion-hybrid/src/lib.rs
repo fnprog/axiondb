@@ -740,6 +740,39 @@ impl<E: Environment> HybridTable<E> {
         Ok(manifest)
     }
 
+    /// Removes the derived projection sidecar manifest and `.axcol` segments for
+    /// this table (rollback/cleanup helper). Authoritative rows are untouched.
+    pub fn clear_projection(&mut self) -> HybridResult<()> {
+        if self.engine.any_transaction_active() {
+            return Err(HybridError::TransactionActive);
+        }
+        let prefix = self.prefix.clone();
+        let table = self.table.clone();
+        self.with_env(move |env| -> HybridResult<()> {
+            let m_path = manifest_path(&prefix, &table);
+            let seg_prefix = segment_prefix(&prefix, &table);
+            if env.file_exists(&m_path) {
+                env.remove_file(&m_path).map_err(|e| {
+                    HybridError::Io(axion_hal::IoError::InvalidInput(format!(
+                        "projection manifest remove failed: {e}"
+                    )))
+                })?;
+            }
+            for path in env.list_files() {
+                if path == m_path
+                    || (path.starts_with(&seg_prefix)
+                        && (path.ends_with(".axcol") || path.ends_with(".tmp")))
+                {
+                    let _ = env.remove_file(&path);
+                }
+            }
+            Ok(())
+        })?;
+        self.manifest = None;
+        self.manifest_error = None;
+        Ok(())
+    }
+
     /// Incremental append refresh: when the committed history since the manifest contains only
     /// inserts whose primary keys extend the scan order, writes one delta `.axcol` segment and
     /// appends it to the manifest. Returns `Ok(None)` when a full `refresh()`/`compact()` is

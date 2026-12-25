@@ -476,6 +476,11 @@ pub enum JsonValue {
 
 const MAX_JSON_DEPTH: usize = 32;
 
+/// Strict std-only JSON entry point shared by CLI config/advisor parsing.
+pub(crate) fn parse_json_value(input: &str) -> Result<JsonValue, String> {
+    JsonParser::parse(input)
+}
+
 struct JsonParser<'a> {
     input: &'a str,
     bytes: &'a [u8],
