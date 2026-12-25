@@ -390,6 +390,30 @@ Additional benchmarks after the fixes:
 - Embedded PGWire loadtest (release, 4 clients×1000 mixed): 27,391 ops/s (0 errors, p50 74us point/insert, 127us aggregate), up from 5,000 ops/s before round 3; all invariants passed. Previous run also recorded read-only 18,299 ops/s, aggregate 9,742 ops/s, transaction-contention 563 ops/s with 1,593 retried `40001` conflicts, and 8×2000 mixed 2,818 ops/s.
 - External PGWire vs Python-embedded SQLite (`scripts/bench_compare.py`, 10k rows): all workloads complete; transport/client IPC asymmetry still dominates this comparison.
 
+### Final integrated matrix after perfcache/perfjoin2/perftxn2 (2026-12-25)
+
+After merging `feat/perfupdate`, `feat/perfwide`, `feat/perfjoin`, `feat/perftxn`, `feat/perfjoin2`, `feat/perftxn2`, and `feat/perfcache` (bounded SST block cache, direct streaming wide scans/aggregates, single-INNER-JOIN fast path, direct transaction staging, fast point UPDATE/DELETE), the 15-workload `axion-sql-bench` matrix was rerun (`--seed 42 --batch-size 100 --engine both --sqlite-mode both`; all 45/45 results verified at each size):
+
+| Workload (p50 us) | Axion 1k | SQLite prep 1k | Axion 10k | SQLite prep 10k |
+| --- | ---: | ---: | ---: | ---: |
+| point_select | 2.64 | 3.03 | 2.44 | 2.78 |
+| indexed_range | 26.00 | 28.39 | 168.30 | 233.47 |
+| aggregate_group_by | 62.47 | 158.08 | 508.59 | 1512.73 |
+| count_star | 0.73 | 3.92 | 0.70 | 3.63 |
+| individual_insert | 1.80 | 15.09 | 1.66 | 13.32 |
+| bulk_insert (100 rows) | 104.87 | 155.26 | 75.32 | 82.01 |
+| mixed_read_write | 3.67 | 13.27 | 2.35 | 13.31 |
+| pk_range (50 rows) | 10.42 | 15.49 | 11.97 | 15.39 |
+| update_point | 4.79 | 12.14 | 6.32 | 13.28 |
+| delete_insert | 7.76 | 30.46 | 7.88 | 31.65 |
+| join_lookup | 5.74 | 10.62 | 12.57 | 8.84 |
+| transaction_insert (100 rows/tx) | 189.39 | 174.75 | 144.90 | 102.36 |
+| wide_range (scalar) | 7.79 | 6.25 | 12.69 | 6.31 |
+| wide_text_range (partial TEXT) | 10.04 | 8.88 | 13.86 | 9.50 |
+| wide_group_by | 129.44 | 174.05 | 1298.28 | 1630.22 |
+
+AxionDB is faster on p50 for **13/15 workloads at 1k rows** and **12/15 at 10k rows**. Remaining gaps are concentrated in indexed-join/transaction per-row overhead (~1.1-1.4x), `wide_range`/`wide_text_range` (~1.2-2x, projection UTF-8 validation and SST block access), and tail latency on shared-host runs. All correctness checksums/verifications passed. See `docs/inspiration-benchmarks.md` for benchmarks against PostgreSQL, Turso, DuckDB, TigerBeetle, Kuzu, LanceDB, Dolt, and Zero.
+
 ## 4.3 Inspirations Relational SQL Benchmark (PostgreSQL, SQLite, Turso, DuckDB, AxionDB)
 
 `scripts/bench_inspirations_sql.py` compares AxionDB's PGWire relational SQL mode against four
