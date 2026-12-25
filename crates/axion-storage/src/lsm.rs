@@ -3751,11 +3751,13 @@ impl<E: Environment> LsmStore<E> {
             active_ssts: active_ids,
             next_sst_id,
         };
-        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
-
         let new_wal_path = wal_segment_path(&self.prefix, new_gen);
+        // Create/sync the new generation's WAL header before the manifest commit so a
+        // post-commit WAL failure cannot leave disk pointing at a generation the live
+        // in-memory store is not writing to.
         let (new_wal, existing, _) = Wal::open_from(env, &new_wal_path, ckpt_lsn + 1)?;
         debug_assert!(existing.is_empty());
+        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
 
         self.wal = Some(new_wal);
         self.wal_generation = new_gen;
