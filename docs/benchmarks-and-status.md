@@ -390,6 +390,205 @@ Additional benchmarks after the fixes:
 - Embedded PGWire loadtest (release, 4 clients×1000 mixed): 27,391 ops/s (0 errors, p50 74us point/insert, 127us aggregate), up from 5,000 ops/s before round 3; all invariants passed. Previous run also recorded read-only 18,299 ops/s, aggregate 9,742 ops/s, transaction-contention 563 ops/s with 1,593 retried `40001` conflicts, and 8×2000 mixed 2,818 ops/s.
 - External PGWire vs Python-embedded SQLite (`scripts/bench_compare.py`, 10k rows): all workloads complete; transport/client IPC asymmetry still dominates this comparison.
 
+## 4.3 Inspirations Relational SQL Benchmark (PostgreSQL, SQLite, Turso, DuckDB, AxionDB)
+
+`scripts/bench_inspirations_sql.py` compares AxionDB's PGWire relational SQL mode against four
+inspiration engines on one deterministic portable SQL workload plan: PostgreSQL 17 (`psycopg`
+3.3.11), SQLite 3.54.1 (`sqlite3`), Turso (`pyturso` 0.8.4), and DuckDB 2.0.1. AxionDB is
+launched on an ephemeral loopback port through the stdlib PGWire v3 simple-query client from
+`scripts/bench_compare.py`; the script works with the standard library plus optional
+`psycopg`/`turso`/`duckdb` modules and skips any missing engine with a recorded reason.
+
+### Methodology
+- **Portable schema/SQL:** every workload uses a fresh table with
+  `(id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)` plus an index on
+  `grp`; setup drops/creates tables (and teardown drops them, leaving the PostgreSQL `bench`
+  database clean — `pg_tables` was empty after both runs). `join_lookup` uses
+  `parents(id, grp, val, name)`, `children(id, parent_id, val, name)` with an index on
+  `children(parent_id)`, and an inner equi-join filtered by parent PK ordered by child id. All
+  SQL is portable literal text; no dialect-specific features or engine tuning/PRAGMAs are used.
+- **Workloads:** `point_select`, `indexed_range` (`grp >= low AND grp <= low+3 ORDER BY id`),
+  `aggregate_group_by` (`COUNT(*)`, `SUM(val)`, `AVG(val)` ordered by `grp`), `count_star`,
+  `individual_insert`, `bulk_insert` (`--batch-size` rows per multi-row INSERT),
+  `mixed_read_write` (50/50 alternating point SELECT and single-row INSERT), `update_point`,
+  `delete_insert` (DELETE by PK + INSERT replacement as two autocommit statements),
+  `join_lookup`, and `transaction_insert` (`--batch-size` single-row INSERTs inside one explicit
+  `BEGIN`/`COMMIT` per operation). `--repeat` is the number of timed operations per workload;
+  with `--seed 42`, data and query parameters are deterministic and the statement plan SHA-256 is
+  recorded in the JSON/Markdown output.
+- **Setup/timing:** schema creation, read-workload preload, teardown, and verification are
+  untimed. All engines execute literal SQL per call in autocommit (one durable statement per
+  transaction), except `transaction_insert` which runs one explicit transaction per operation.
+  PostgreSQL uses `psycopg` with `autocommit=True` and `prepare_threshold=None` so psycopg does
+  not auto-prepare server-side statements (it still uses the extended query protocol per call);
+  AxionDB uses simple-query literal SQL over PGWire. SQLite/Turso use `isolation_level=None`
+  autocommit defaults (`sqlite3` reported `journal_mode=delete`, `synchronous=2`,
+  `page_size=4096`); DuckDB uses default autocommit. p50/p95/p99 are nearest-rank percentiles of
+  per-operation client-observed wall-clock latency in ms; `ops/s` is timed operations per wall
+  second and `rows/s` is inserted rows per wall second (`—` for read/update-only workloads).
+- **Verification:** every timed SELECT result is compared against an independently computed
+  expected row set (basic int/text columns exact; `AVG` compared within `1e-6` relative/absolute
+  tolerance because PostgreSQL returns numeric/Decimal, SQLite/Turso/DuckDB return double/float,
+  and AxionDB returns text via simple query). After each timed loop the final table state is
+  verified with `SELECT COUNT(*), SUM(id), SUM(val), MIN(id), MAX(id), MIN(val), MAX(val)` (and
+  parents/children aggregates for `join_lookup`). Any SQL error or mismatch makes the script exit
+  non-zero. Both runs below report **55/55 results verified OK, 0 errors**.
+
+### Environment and command
+Measured on the shared Linux x86_64 host (`i7-1255U`, 12 logical CPUs, `/tmp` is tmpfs),
+Python 3.14.10, release `axion-cli` build from `feat/benchsql` base commit `c19a8f2`
+(`CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0`), PostgreSQL 17.12 in the local Docker
+container on `127.0.0.1:55432` (default durability settings; container data directory is backed
+by tmpfs on this host). Reports are written outside the repo and not committed.
+
+```bash
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_sql.py --self-check
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_sql.py \
+  --axion-bin /tmp/opencode/axion-t-benchsql/release/axion \
+  --postgres-url 'host=127.0.0.1 port=55432 user=postgres dbname=bench sslmode=disable' \
+  --rows 1000 --repeat 500 --seed 42 --batch-size 100 \
+  --json-out /tmp/opencode/bench-insp-1k.json \
+  --markdown-out /tmp/opencode/bench-insp-1k.md
+```
+
+### Release results: `rows=1000`, `repeat=500`, `seed=42`, `batch_size=100`
+Plan SHA-256: `de6e647b45d099a797db1e813ca48e780a4b8397ef5d6cb868b0b17d79bb29bc`.
+`individual_insert` inserts 500 rows; `bulk_insert` and `transaction_insert` each insert
+`500 × 100 = 50,000` rows.
+
+| Workload | Engine | Ops/s | Rows/s | p50 / p95 / p99 (ms) | Errors | Verify |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| point_select | axion | 18,315.31 | — | 0.0490 / 0.1093 / 0.1730 | 0 | OK |
+| point_select | postgres | 9,051.18 | — | 0.0895 / 0.2452 / 0.4764 | 0 | OK |
+| point_select | sqlite | 116,171.46 | — | 0.0078 / 0.0122 / 0.0160 | 0 | OK |
+| point_select | turso | 68,073.79 | — | 0.0121 / 0.0295 / 0.0356 | 0 | OK |
+| point_select | duckdb | 2,302.63 | — | 0.3764 / 0.7694 / 1.0210 | 0 | OK |
+| indexed_range | axion | 4,198.77 | — | 0.2139 / 0.3769 / 0.5146 | 0 | OK |
+| indexed_range | postgres | 5,013.12 | — | 0.1443 / 0.3291 / 0.6317 | 0 | OK |
+| indexed_range | sqlite | 17,676.65 | — | 0.0502 / 0.0966 / 0.1641 | 0 | OK |
+| indexed_range | turso | 6,238.85 | — | 0.1381 / 0.2806 / 0.3697 | 0 | OK |
+| indexed_range | duckdb | 1,364.24 | — | 0.6390 / 1.2180 / 1.5909 | 0 | OK |
+| aggregate_group_by | axion | 3,216.44 | — | 0.2839 / 0.5225 / 0.7363 | 0 | OK |
+| aggregate_group_by | postgres | 3,110.67 | — | 0.2622 / 0.6294 / 0.8441 | 0 | OK |
+| aggregate_group_by | sqlite | 5,663.84 | — | 0.1505 / 0.3187 / 0.3991 | 0 | OK |
+| aggregate_group_by | turso | 3,913.70 | — | 0.2216 / 0.4364 / 0.5225 | 0 | OK |
+| aggregate_group_by | duckdb | 920.43 | — | 0.9405 / 1.7778 / 2.3789 | 0 | OK |
+| count_star | axion | 50,736.37 | — | 0.0186 / 0.0236 / 0.0278 | 0 | OK |
+| count_star | postgres | 9,432.65 | — | 0.0869 / 0.2298 / 0.4125 | 0 | OK |
+| count_star | sqlite | 240,378.03 | — | 0.0033 / 0.0065 / 0.0121 | 0 | OK |
+| count_star | turso | 132,630.74 | — | 0.0071 / 0.0077 / 0.0106 | 0 | OK |
+| count_star | duckdb | 3,617.30 | — | 0.2283 / 0.5367 / 0.7764 | 0 | OK |
+| individual_insert | axion | 52,896.08 | 52,896.08 | 0.0176 / 0.0246 / 0.0327 | 0 | OK |
+| individual_insert | postgres | 14,147.31 | 14,147.31 | 0.0516 / 0.1445 / 0.2031 | 0 | OK |
+| individual_insert | sqlite | 44,877.95 | 44,877.95 | 0.0195 / 0.0404 / 0.0635 | 0 | OK |
+| individual_insert | turso | 50,654.78 | 50,654.78 | 0.0154 / 0.0339 / 0.0498 | 0 | OK |
+| individual_insert | duckdb | 1,480.31 | 1,480.31 | 0.5878 / 1.1901 / 1.6832 | 0 | OK |
+| bulk_insert | axion | 2,874.35 | 287,434.70 | 0.1311 / 0.2553 / 0.4073 | 0 | OK |
+| bulk_insert | postgres | 1,784.64 | 178,464.01 | 0.4768 / 0.9510 / 1.2676 | 0 | OK |
+| bulk_insert | sqlite | 5,542.25 | 554,225.16 | 0.1703 / 0.3070 / 0.4087 | 0 | OK |
+| bulk_insert | turso | 2,379.32 | 237,931.90 | 0.3826 / 0.6864 / 0.8795 | 0 | OK |
+| bulk_insert | duckdb | 404.26 | 40,425.87 | 2.1704 / 3.8294 / 4.3674 | 0 | OK |
+| mixed_read_write | axion | 45,341.11 | 22,670.55 | 0.0200 / 0.0396 / 0.0502 | 0 | OK |
+| mixed_read_write | postgres | 13,501.53 | 6,750.76 | 0.0693 / 0.1237 / 0.1685 | 0 | OK |
+| mixed_read_write | sqlite | 56,184.08 | 28,092.04 | 0.0169 / 0.0346 / 0.0578 | 0 | OK |
+| mixed_read_write | turso | 50,828.52 | 25,414.26 | 0.0160 / 0.0347 / 0.0586 | 0 | OK |
+| mixed_read_write | duckdb | 1,803.51 | 901.75 | 0.5151 / 0.9069 / 1.1342 | 0 | OK |
+| update_point | axion | 38,174.33 | — | 0.0223 / 0.0450 / 0.0542 | 0 | OK |
+| update_point | postgres | 12,008.30 | — | 0.0720 / 0.1567 / 0.2384 | 0 | OK |
+| update_point | sqlite | 54,449.75 | — | 0.0145 / 0.0345 / 0.0485 | 0 | OK |
+| update_point | turso | 54,457.07 | — | 0.0149 / 0.0309 / 0.0554 | 0 | OK |
+| update_point | duckdb | 1,717.32 | — | 0.5358 / 0.9548 / 1.2911 | 0 | OK |
+| delete_insert | axion | 19,382.00 | 19,382.00 | 0.0403 / 0.0912 / 0.3062 | 0 | OK |
+| delete_insert | postgres | 6,771.01 | 6,771.01 | 0.1225 / 0.2944 / 0.4390 | 0 | OK |
+| delete_insert | sqlite | 25,135.73 | 25,135.73 | 0.0335 / 0.0625 / 0.1198 | 0 | OK |
+| delete_insert | turso | 24,932.32 | 24,932.32 | 0.0326 / 0.0760 / 0.0993 | 0 | OK |
+| delete_insert | duckdb | 773.26 | 773.26 | 1.1297 / 2.0900 / 2.5224 | 0 | OK |
+| join_lookup | axion | 15,847.87 | — | 0.0466 / 0.1168 / 0.2968 | 0 | OK |
+| join_lookup | postgres | 6,052.99 | — | 0.1354 / 0.3315 / 0.5369 | 0 | OK |
+| join_lookup | sqlite | 73,009.85 | — | 0.0147 / 0.0185 / 0.0258 | 0 | OK |
+| join_lookup | turso | 7,657.68 | — | 0.1144 / 0.2150 / 0.3114 | 0 | OK |
+| join_lookup | duckdb | 715.49 | — | 1.2223 / 2.3366 / 2.8949 | 0 | OK |
+| transaction_insert | axion | 336.25 | 33,624.58 | 2.4754 / 4.8134 / 7.1854 | 0 | OK |
+| transaction_insert | postgres | 173.82 | 17,382.03 | 4.9622 / 10.3682 / 12.7466 | 0 | OK |
+| transaction_insert | sqlite | 1,952.00 | 195,200.29 | 0.4676 / 0.8472 / 1.1531 | 0 | OK |
+| transaction_insert | turso | 755.28 | 75,528.39 | 1.1165 / 2.3402 / 3.6601 | 0 | OK |
+| transaction_insert | duckdb | 20.04 | 2,004.43 | 49.0467 / 60.1098 / 69.0908 | 0 | OK |
+
+### Lighter larger-table run: `rows=10000`, `repeat=100`, `seed=42`, `batch_size=100`
+Plan SHA-256: `ec0161fedcbdec3e9f21228bf7c805c0b27f9b1e9ed1ed87f0f3f7376b469c21`.
+Here `bulk_insert` and `transaction_insert` each insert `100 × 100 = 10,000` rows (the 10k run
+uses `--repeat 100` rather than 500); all 55/55 results verified OK with 0 errors.
+
+| Workload | Axion | PostgreSQL | SQLite | Turso | DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| point_select | 41,399.79 | 5,897.61 | 81,775.24 | 70,224.67 | 2,418.50 |
+| indexed_range | 337.28 | 1,427.78 | 1,736.34 | 712.73 | 991.53 |
+| aggregate_group_by | 727.17 | 838.80 | 637.62 | 479.81 | 934.39 |
+| count_star | 22,506.98 | 3,151.27 | 198,545.84 | 102,060.40 | 3,189.51 |
+| individual_insert | 50,290.58 | 22,549.54 | 42,457.54 | 60,915.29 | 1,544.56 |
+| bulk_insert | 3,988.73 | 2,258.33 | 7,952.94 | 2,776.18 | 381.01 |
+| mixed_read_write | 16,761.22 | 14,692.98 | 34,351.32 | 39,318.58 | 1,781.79 |
+| update_point | 20,885.04 | 10,718.16 | 38,625.59 | 57,041.39 | 2,145.29 |
+| delete_insert | 9,747.10 | 10,112.06 | 17,607.82 | 20,489.44 | 893.74 |
+| join_lookup | 19,390.60 | 5,571.06 | 31,867.90 | 1,093.52 | 811.37 |
+| transaction_insert | 338.97 | 152.95 | 2,109.22 | 850.25 | 20.85 |
+
+p50 latency (ms) from the same 10k run:
+
+| Workload | Axion | PostgreSQL | SQLite | Turso | DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| point_select | 0.0230 | 0.1290 | 0.0117 | 0.0123 | 0.3540 |
+| indexed_range | 2.5036 | 0.5795 | 0.4685 | 1.2895 | 0.9292 |
+| aggregate_group_by | 1.2495 | 1.1279 | 1.4185 | 1.8637 | 0.9898 |
+| count_star | 0.0398 | 0.2798 | 0.0042 | 0.0083 | 0.2439 |
+| individual_insert | 0.0178 | 0.0400 | 0.0209 | 0.0142 | 0.5289 |
+| bulk_insert | 0.1459 | 0.3883 | 0.1064 | 0.3183 | 2.3220 |
+| mixed_read_write | 0.0464 | 0.0660 | 0.0253 | 0.0236 | 0.5301 |
+| update_point | 0.0306 | 0.0752 | 0.0208 | 0.0157 | 0.4153 |
+| delete_insert | 0.0709 | 0.0858 | 0.0430 | 0.0403 | 1.0155 |
+| join_lookup | 0.0491 | 0.1493 | 0.0240 | 0.8206 | 1.1093 |
+| transaction_insert | 2.6192 | 6.4753 | 0.4347 | 1.0710 | 47.3942 |
+
+Inserted-row throughput (`rows/s`) from the 10k run:
+
+| Workload | Axion | PostgreSQL | SQLite | Turso | DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| individual_insert | 50,290.58 | 22,549.54 | 42,457.54 | 60,915.29 | 1,544.56 |
+| bulk_insert | 398,872.98 | 225,832.57 | 795,293.77 | 277,617.62 | 38,100.54 |
+| mixed_read_write | 8,380.61 | 7,346.49 | 17,175.66 | 19,659.29 | 890.90 |
+| delete_insert | 9,747.10 | 10,112.06 | 17,607.82 | 20,489.44 | 893.74 |
+| transaction_insert | 33,896.64 | 15,295.16 | 210,921.58 | 85,025.09 | 2,084.51 |
+
+### Observations and caveats
+- **Shape:** over loopback PGWire, AxionDB is competitive with PostgreSQL on point reads,
+  `COUNT(*)`, indexed range at 1k rows, mixed R/W, updates, and joins, while PostgreSQL is
+  faster on bulk inserts in these runs; embedded SQLite/Turso remain much faster on point
+  reads/`COUNT(*)`/joins and transaction batching (DuckDB's Python driver is slower here,
+  especially for small autocommit statements and 100-row transactions). At 10k rows AxionDB's
+  `indexed_range` (`grp` range returning ~625 rows) is ~2.5 ms vs PostgreSQL 0.58 ms/SQLite
+  0.47 ms, while its PK join stays ~0.05 ms p50, indicating the range serialization path is the
+  main visible gap in this matrix.
+- **Transport asymmetry:** AxionDB and PostgreSQL are reached over loopback TCP PGWire, while
+  SQLite, Turso, and DuckDB are embedded in the Python process. The Axion numbers include the
+  pure-Python stdlib PGWire client and text-row decoding; PostgreSQL uses psycopg3's extended
+  query protocol (literal SQL per call, auto-prepare disabled); SQLite/Turso use their Python
+  DBAPI drivers; DuckDB's Python cursor materializes results and returns rows even for DML.
+  These are client/driver-inclusive numbers, not pure engine compute.
+- **Durability/storage:** embedded temporary databases and AxionDB's temporary data dir live
+  under `/tmp` (tmpfs on this host), so `fsync`/durability costs are much lower than on physical
+  disk. PostgreSQL runs in the local Docker container with default durability settings, but its
+  data directory is also tmpfs-backed here; no engine was tuned and both SQLite and PostgreSQL
+  use their default journal/WAL settings. All operations are single-threaded/single-connection
+  autocommit (except explicit transaction_insert), so write throughput is one commit/sync per
+  operation.
+- **Host noise:** measurements were taken on a shared host (existing work had noted run-to-run
+  variance); treat absolute numbers as relative/order-of-magnitude data points and rerun pinned
+  hardware/builds before production claims. Prepared-statement variants were not benchmarked
+  (all engines use literal SQL per call; only AxionDB/Postgres PGWire and SQLite/Turso/DuckDB
+  driver defaults differ as documented above). Generated JSON/Markdown reports stay outside the
+  repository; `python3 scripts/bench_inspirations_sql.py --self-check` validates plan determinism
+  and normalization/percentile helpers with stdlib only.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

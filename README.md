@@ -256,6 +256,24 @@ non-empty tables) so end-of-run checksums are verifiable. See
 [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md) for flags, report fields, and Linux
 soak examples.
 
+Compare relational SQL against PostgreSQL, SQLite, Turso, and DuckDB with the deterministic
+cross-engine harness (`psycopg`/`turso`/`duckdb` modules are optional; missing engines skip cleanly):
+
+```sh
+python3 scripts/bench_inspirations_sql.py --self-check
+python3 scripts/bench_inspirations_sql.py \
+  --axion-bin target/release/axion \
+  --postgres-url 'host=127.0.0.1 port=55432 user=postgres dbname=bench sslmode=disable' \
+  --rows 1000 --repeat 500 --seed 42 --batch-size 100 \
+  --json-out /tmp/bench-insp.json --markdown-out /tmp/bench-insp.md
+```
+
+It covers `point_select`, `indexed_range`, `aggregate_group_by`, `count_star`,
+`individual_insert`, `bulk_insert`, `mixed_read_write`, `update_point`, `delete_insert`,
+`join_lookup`, and `transaction_insert`, and verifies timed SELECT results plus final table
+state aggregates per engine. See [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md#43-inspirations-relational-sql-benchmark-postgresql-sqlite-turso-duckdb-axiondb)
+for methodology and measured results.
+
 ## Operations, Security & Multi-Tenancy
 
 - **Scoped API keys** (`axk_<id>_<base64url-secret>`): minted via `ApiKeyStore::create(ApiKeySpec)`, stored only as salted PBKDF2-HMAC-SHA256 hashes (constant-time verify), with role, table/index scopes (exact, `*`, or `prefix*`), optional claims, expiry, revoke/list metadata (never secrets/hashes). Clients connect with `PgClient::connect_with_api_key` / `connect_with_tenant_token`; startup accepts `api_key` or `tenant_token` alongside existing SCRAM/TLS.
