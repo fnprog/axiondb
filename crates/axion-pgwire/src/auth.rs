@@ -612,12 +612,18 @@ pub struct PgServerConfig {
     pub api_keys_file: Option<PathBuf>,
     /// Optional durable audit JSONL file (appended durably per record).
     pub audit_file: Option<PathBuf>,
+    /// Optional cap on retained in-memory audit records (newest records kept;
+    /// durable `audit_file` append history is never truncated).
+    pub audit_max_entries: Option<usize>,
     /// Optional durable quota state file (persisted on admin reset/flush/shutdown).
     pub quota_file: Option<PathBuf>,
     /// Optional durable metrics snapshot file (persisted on flush/shutdown).
     pub metrics_file: Option<PathBuf>,
     /// Optional cap on concurrently active client connections.
     pub max_connections: Option<usize>,
+    /// Optional cap on queued pending queries waiting for the group committer
+    /// (`None` uses `DEFAULT_MAX_PENDING_QUERIES`).
+    pub max_pending_queries: Option<usize>,
     /// Optional socket read timeout applied to accepted connections.
     pub read_timeout: Option<Duration>,
     /// Optional socket write timeout applied to accepted connections.
@@ -799,6 +805,13 @@ impl PgServerConfig {
         self
     }
 
+    /// Bounds the in-memory audit trail ring to the newest `max_entries` records.
+    /// A configured `audit_file` still appends and retains every durable record.
+    pub fn with_audit_max_entries(mut self, max_entries: usize) -> Self {
+        self.audit_max_entries = Some(max_entries);
+        self
+    }
+
     pub fn with_quota_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.quota_file = Some(path.into());
         self
@@ -811,6 +824,13 @@ impl PgServerConfig {
 
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = Some(max_connections);
+        self
+    }
+
+    /// Caps queued pending queries waiting for group commit; excess queries fail
+    /// fast with SQLSTATE `53300` (query queue full).
+    pub fn with_max_pending_queries(mut self, max_pending_queries: usize) -> Self {
+        self.max_pending_queries = Some(max_pending_queries);
         self
     }
 

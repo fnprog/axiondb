@@ -25,6 +25,7 @@ use axion_pgwire::{
     load_system_client_tls_config_with_identity, load_tls_config, validate_admin_auth, AdminScopes,
     AdminTokenEntry, JwtConfig, LdapAuthenticator, LdapConfig, LdapTlsMode, OidcConfig,
     OnlineBackupConfig, PasswordAuthenticator, PgAuthConfig, PgRole, PgServer, PgServerConfig,
+    DEFAULT_AUDIT_MAX_ENTRIES,
 };
 use axion_schema::TableEngine;
 
@@ -102,9 +103,11 @@ pub struct ServeConfig {
     pub require_auth: bool,
     pub api_keys_file: Option<PathBuf>,
     pub audit_file: Option<PathBuf>,
+    pub audit_max_entries: Option<u64>,
     pub quota_file: Option<PathBuf>,
     pub metrics_file: Option<PathBuf>,
     pub max_connections: Option<u64>,
+    pub max_pending_queries: Option<u64>,
     pub read_timeout_ms: Option<u64>,
     pub write_timeout_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
@@ -211,9 +214,11 @@ impl Default for ServeConfig {
             require_auth: false,
             api_keys_file: None,
             audit_file: None,
+            audit_max_entries: Some(DEFAULT_AUDIT_MAX_ENTRIES as u64),
             quota_file: None,
             metrics_file: None,
             max_connections: None,
+            max_pending_queries: None,
             read_timeout_ms: None,
             write_timeout_ms: None,
             idle_timeout_ms: None,
@@ -839,11 +844,17 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                 cfg.api_keys_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
             "audit_file" => cfg.audit_file = Some(PathBuf::from(json_string(&value, &key)?)),
+            "audit_max_entries" => {
+                cfg.audit_max_entries = Some(json_u64(&value, &key)?)
+            }
             "quota_file" => cfg.quota_file = Some(PathBuf::from(json_string(&value, &key)?)),
             "metrics_file" => {
                 cfg.metrics_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
             "max_connections" => cfg.max_connections = Some(json_u64(&value, &key)?),
+            "max_pending_queries" => {
+                cfg.max_pending_queries = Some(json_u64(&value, &key)?)
+            }
             "read_timeout_ms" => cfg.read_timeout_ms = Some(json_u64(&value, &key)?),
             "write_timeout_ms" => cfg.write_timeout_ms = Some(json_u64(&value, &key)?),
             "idle_timeout_ms" => cfg.idle_timeout_ms = Some(json_u64(&value, &key)?),
@@ -1260,6 +1271,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--audit-file" => {
                 cfg.audit_file = Some(PathBuf::from(require_value(args, &mut i, "--audit-file")?))
             }
+            "--audit-max-entries" => {
+                let val = require_value(args, &mut i, "--audit-max-entries")?;
+                cfg.audit_max_entries = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --audit-max-entries value: {val}")
+                })?);
+            }
             "--quota-file" => {
                 cfg.quota_file = Some(PathBuf::from(require_value(args, &mut i, "--quota-file")?))
             }
@@ -1270,6 +1287,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 let val = require_value(args, &mut i, "--max-connections")?;
                 cfg.max_connections = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --max-connections value: {val}")
+                })?);
+            }
+            "--max-pending-queries" => {
+                let val = require_value(args, &mut i, "--max-pending-queries")?;
+                cfg.max_pending_queries = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --max-pending-queries value: {val}")
                 })?);
             }
             "--read-timeout-ms" => {
@@ -2455,6 +2478,14 @@ fn validate_and_apply_ops_config(
     if let Some(path) = &cfg.audit_file {
         pg = pg.with_audit_file(path.clone());
     }
+    if let Some(max) = cfg.audit_max_entries {
+        if max == 0 {
+            return Err("audit_max_entries must be > 0".to_string());
+        }
+        let max = usize::try_from(max)
+            .map_err(|_| format!("audit_max_entries value {max} is too large for this platform"))?;
+        pg = pg.with_audit_max_entries(max);
+    }
     if let Some(path) = &cfg.quota_file {
         pg = pg.with_quota_file(path.clone());
     }
@@ -2468,6 +2499,14 @@ fn validate_and_apply_ops_config(
         let max = usize::try_from(max)
             .map_err(|_| format!("max_connections value {max} is too large for this platform"))?;
         pg = pg.with_max_connections(max);
+    }
+    if let Some(max) = cfg.max_pending_queries {
+        if max == 0 {
+            return Err("max_pending_queries must be > 0".to_string());
+        }
+        let max = usize::try_from(max)
+            .map_err(|_| format!("max_pending_queries value {max} is too large for this platform"))?;
+        pg = pg.with_max_pending_queries(max);
     }
     for (key, value) in [
         ("read_timeout_ms", cfg.read_timeout_ms),
@@ -2917,9 +2956,11 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(fips_mode);
     check_immutable!(api_keys_file);
     check_immutable!(audit_file);
+    check_immutable!(audit_max_entries);
     check_immutable!(quota_file);
     check_immutable!(metrics_file);
     check_immutable!(max_connections);
+    check_immutable!(max_pending_queries);
     check_immutable!(read_timeout_ms);
     check_immutable!(write_timeout_ms);
     check_immutable!(idle_timeout_ms);
@@ -5152,6 +5193,67 @@ mod tests {
         assert!(prepare_serve(&soft_fips)
             .unwrap_err()
             .contains("online_backup_fips_mode requires online_backup_kms_url"));
+
+    #[test]
+    fn audit_ring_and_pending_queue_config_defaults_validation_and_flags() {
+        let cfg = parse_config_json("{}").unwrap();
+        assert_eq!(cfg.audit_max_entries, Some(DEFAULT_AUDIT_MAX_ENTRIES as u64));
+        assert_eq!(cfg.max_pending_queries, None);
+
+        let cfg = parse_config_json(
+            r#"{"audit_max_entries":512,"max_pending_queries":64}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.audit_max_entries, Some(512));
+        assert_eq!(cfg.max_pending_queries, Some(64));
+
+        let args: Vec<String> = vec![
+            "--audit-max-entries".into(),
+            "256".into(),
+            "--max-pending-queries".into(),
+            "32".into(),
+        ];
+        let cfg = parse_serve_args(&args).unwrap();
+        assert_eq!(cfg.audit_max_entries, Some(256));
+        assert_eq!(cfg.max_pending_queries, Some(32));
+
+        let dir = TempDir::new("backpressure_cfg");
+        let mut good = cfg_with_dir(&dir);
+        good.audit_max_entries = Some(512);
+        good.max_pending_queries = Some(64);
+        let prepared = prepare_serve(&good).unwrap();
+        assert_eq!(prepared.pg_config.audit_max_entries, Some(512));
+        assert_eq!(prepared.pg_config.max_pending_queries, Some(64));
+
+        let mut bad_audit = good.clone();
+        bad_audit.audit_max_entries = Some(0);
+        assert!(prepare_serve(&bad_audit)
+            .unwrap_err()
+            .contains("audit_max_entries must be > 0"));
+        let mut bad_queue = good.clone();
+        bad_queue.max_pending_queries = Some(0);
+        assert!(prepare_serve(&bad_queue)
+            .unwrap_err()
+            .contains("max_pending_queries must be > 0"));
+
+        let mut reload = good.clone();
+        reload.audit_max_entries = Some(1024);
+        assert!(validate_reload_immutable(&good, &reload)
+            .unwrap_err()
+            .contains("audit_max_entries"));
+        let mut reload = good.clone();
+        reload.max_pending_queries = Some(128);
+        assert!(validate_reload_immutable(&good, &reload)
+            .unwrap_err()
+            .contains("max_pending_queries"));
+
+        for (json, needle) in [
+            (r#"{"audit_max_entries":"5"}"#, "unsigned integer"),
+            (r#"{"max_pending_queries":-1}"#, "unsigned integer"),
+        ] {
+            let err = parse_config_json(json).unwrap_err();
+            assert!(err.contains(needle), "json={json} err={err}");
+        }
     }
 
 }

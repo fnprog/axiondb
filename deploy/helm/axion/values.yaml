@@ -125,9 +125,13 @@ config:
   dataKeyEnv: "AXION_DATA_KEY"
   apiKeysFile: "/var/lib/axion/state/api_keys.json"
   auditFile: "/var/lib/axion/state/audit.jsonl"
+  # In-memory audit ring cap (newest records retained); auditFile append keeps all.
+  auditMaxEntries: 10000
   quotaFile: "/var/lib/axion/state/quotas.json"
   metricsFile: "/var/lib/axion/state/metrics.json"
   maxConnections: 128
+  # Bounded pending query queue; overflow fails fast with SQLSTATE 53300.
+  maxPendingQueries: 1024
   readTimeoutMs: 30000
   writeTimeoutMs: 30000
   idleTimeoutMs: 600000

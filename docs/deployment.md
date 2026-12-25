@@ -313,9 +313,11 @@ Example config shape:
   "data_key_env": "AXION_DATA_KEY",
   "api_keys_file": "/var/lib/axion/state/api_keys.json",
   "audit_file": "/var/lib/axion/state/audit.jsonl",
+  "audit_max_entries": 10000,
   "quota_file": "/var/lib/axion/state/quotas.json",
   "metrics_file": "/var/lib/axion/state/metrics.json",
   "max_connections": 128,
+  "max_pending_queries": 1024,
   "read_timeout_ms": 30000,
   "write_timeout_ms": 30000,
   "idle_timeout_ms": 600000,
@@ -409,10 +411,14 @@ Example config shape:
   key requires the offline `axion rekey` migration documented below (stop the server,
   re-encrypt into a new directory, verify, then swap) and preserving old keys/copies as
   appropriate.
-- `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`: optional durable operational
+- `api_keys_file`, `audit_file`, `audit_max_entries`, `quota_file`, `metrics_file`: optional durable operational
   state files. `api_keys_file` is loaded if present or created atomically at bind; API-key
   create/revoke writes are synchronous and mode `0600` on Unix. `audit_file` loads/appends
-  JSONL durably per record (append + fsync) and is atomically rewritten on flush/shutdown.
+  JSONL durably per record (append + fsync) and is atomically rewritten on flush/shutdown
+  unless `audit_max_entries` evicted older in-memory records (in that case the append-only
+  file is preserved and only missing retained tail records are appended). `audit_max_entries`
+  caps the in-memory audit ring (production default `10000`, must be `> 0`); durable file
+  appends are never truncated by the cap.
   `quota_file` loads at bind and is persisted on admin/API resets, periodic dirty flush
   (`state_flush_interval_ms`), and flush/shutdown. `metrics_file` loads at bind and is
   persisted on periodic dirty flush and flush/shutdown; clean state is not rewritten.
@@ -424,6 +430,13 @@ Example config shape:
   set (default unlimited). Excess connections receive PostgreSQL `53300`
   (`too many connections`) and close, incrementing
   `pgwire_connections_rejected_total{reason="max_connections"}`.
+- `max_pending_queries`: cap on queued plus accepted in-flight pending queries waiting for
+  the group committer (default `1024`, must be `> 0`). Excess queries fail fast with
+  SQLSTATE `53300` (`too many pending queries; query queue full ...`), audit failure, and
+  `pgwire_query_queue_rejections_total{reason="queue_full",class=...}`; queue drain is
+  bounded FIFO batches with service-class priority inside each batch, and `GET /config`
+  exposes `max_pending_queries`/`query_queue_depth`. Pair with `max_connections` and
+  timeouts to bound connection thread memory; see `docs/operations.md`.
 - `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`: optional socket timeouts in
   milliseconds; must be `> 0` when set. Idle timeout is combined with read timeout using
   the smaller value. Set timeouts to bound slow clients and graceful-shutdown drain time.
@@ -1080,7 +1093,8 @@ connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
 `ldap_*` config/credentials/TLS files, and `admin_token`/`admin_tokens` (re-reading token
 files/env sources). Existing connections keep their old TLS/auth snapshot. Invalid
 config/TLS/credential/LDAP files or changes to immutable keys (`addr`, `data_dir`,
-`admin_addr`, maintenance/timeout/shutdown settings, max_connections, state/backup paths,
+`admin_addr`, maintenance/timeout/shutdown settings, max_connections, max_pending_queries,
+audit_max_entries, state/backup paths,
 data key) log an error and keep the previous configuration active; `PgServer::reload_config`
 performs the same atomic swap (including the pluggable authenticator slot) for embedded
 callers. API keys, audit, quota, and metrics remain in
@@ -1114,7 +1128,7 @@ and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_k
 bind/search credentials and TLS CA/client files), `admin_tls_cert`/`admin_tls_key`, and
 `admin_token`/`admin_tokens` (including token file/env sources); immutable fields (`addr`,
 `data_dir`, `admin_addr`, timeouts,
-`max_connections`, state/backup paths, data key, maintenance interval) fail the reload
+`max_connections`, `max_pending_queries`, `audit_max_entries`, state/backup paths, data key, maintenance interval) fail the reload
 and require a restart. Online backups are available through the configured admin
 endpoint without restarting or stopping the server (the engine lock is held only for
 snapshot staging, copy/commit runs outside the lock with a lock-held fallback, and active

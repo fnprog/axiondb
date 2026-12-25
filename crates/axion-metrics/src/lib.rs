@@ -58,9 +58,11 @@ pub struct MetricSample {
     pub value: u64,
 }
 
+type LabelPairs = Vec<(String, String)>;
+
 #[derive(Debug, Default)]
 struct MetricsState {
-    samples: BTreeMap<String, BTreeMap<BTreeMap<String, String>, MetricValue>>,
+    samples: BTreeMap<String, Vec<(LabelPairs, MetricValue)>>,
     revision: u64,
     dirty: bool,
 }
@@ -72,11 +74,30 @@ pub struct Metrics {
     inner: Mutex<MetricsState>,
 }
 
-fn label_map(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
-    labels
+fn labels_match(stored: &LabelPairs, labels: &[(&str, &str)]) -> bool {
+    stored.len() == labels.len()
+        && labels
+            .iter()
+            .all(|(key, value)| stored.iter().any(|(k, v)| k == key && v == value))
+}
+
+fn labels_owned(labels: &[(&str, &str)]) -> LabelPairs {
+    let mut out: LabelPairs = labels
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect()
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn label_map(labels: &LabelPairs) -> BTreeMap<String, String> {
+    labels.iter().cloned().collect()
+}
+
+fn sorted_entries(samples: &[(LabelPairs, MetricValue)]) -> Vec<&(LabelPairs, MetricValue)> {
+    let mut sorted: Vec<_> = samples.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted
 }
 
 impl Metrics {
@@ -87,28 +108,32 @@ impl Metrics {
     fn sample_map_mut<'a>(
         state: &'a mut MetricsState,
         name: &str,
-    ) -> &'a mut BTreeMap<BTreeMap<String, String>, MetricValue> {
+    ) -> &'a mut Vec<(LabelPairs, MetricValue)> {
         if !state.samples.contains_key(name) {
-            state.samples.insert(name.to_string(), BTreeMap::new());
+            state.samples.insert(name.to_string(), Vec::new());
         }
         state.samples.get_mut(name).unwrap()
     }
 
     fn inc_locked(state: &mut MetricsState, name: &str, labels: &[(&str, &str)], delta: u64) {
-        let labels = label_map(labels);
         let samples = Self::sample_map_mut(state, name);
-        let existing = match samples.entry(labels) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                debug_assert_eq!(entry.get().kind, MetricKind::Counter);
-                let slot = entry.get_mut();
+        let existing = match samples
+            .iter_mut()
+            .find(|(stored, _)| labels_match(stored, labels))
+        {
+            Some((_, slot)) => {
+                debug_assert_eq!(slot.kind, MetricKind::Counter);
                 slot.value = slot.value.saturating_add(delta);
                 true
             }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(MetricValue {
-                    kind: MetricKind::Counter,
-                    value: delta,
-                });
+            None => {
+                samples.push((
+                    labels_owned(labels),
+                    MetricValue {
+                        kind: MetricKind::Counter,
+                        value: delta,
+                    },
+                ));
                 false
             }
         };
@@ -134,20 +159,28 @@ impl Metrics {
     }
 
     pub fn set(&self, name: &str, labels: &[(&str, &str)], value: u64) {
-        let labels = label_map(labels);
         let mut state = self.lock();
         let samples = Self::sample_map_mut(&mut state, name);
-        let previous = samples.get(&labels).copied();
-        let entry = samples.entry(labels).or_insert(MetricValue {
-            kind: MetricKind::Gauge,
-            value,
-        });
-        debug_assert_eq!(entry.kind, MetricKind::Gauge);
-        entry.kind = MetricKind::Gauge;
-        entry.value = value;
-        let changed = match previous {
-            Some(old) => old.kind != MetricKind::Gauge || old.value != value,
-            None => true,
+        let changed = match samples
+            .iter_mut()
+            .find(|(stored, _)| labels_match(stored, labels))
+        {
+            Some((_, slot)) => {
+                let previous = *slot;
+                slot.kind = MetricKind::Gauge;
+                slot.value = value;
+                previous.kind != MetricKind::Gauge || previous.value != value
+            }
+            None => {
+                samples.push((
+                    labels_owned(labels),
+                    MetricValue {
+                        kind: MetricKind::Gauge,
+                        value,
+                    },
+                ));
+                true
+            }
         };
         if changed {
             mark_dirty(&mut state);
@@ -155,24 +188,28 @@ impl Metrics {
     }
 
     pub fn get(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
-        let labels = label_map(labels);
         let state = self.lock();
         state
             .samples
             .get(name)
-            .and_then(|samples| samples.get(&labels))
-            .map_or(0, |value| value.value)
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|(stored, _)| labels_match(stored, labels))
+                    .map(|(_, value)| value.value)
+            })
+            .unwrap_or(0)
     }
 
     pub fn snapshot(&self) -> Vec<MetricSample> {
         let state = self.lock();
         let mut out = Vec::new();
         for (name, samples) in &state.samples {
-            for (labels, value) in samples {
+            for (labels, value) in sorted_entries(samples) {
                 out.push(MetricSample {
                     name: name.clone(),
                     kind: value.kind,
-                    labels: labels.clone(),
+                    labels: label_map(labels),
                     value: value.value,
                 });
             }
@@ -421,7 +458,7 @@ fn render_json(state: &MetricsState) -> String {
     let mut out = String::from("{\"metrics\":[");
     let mut idx = 0usize;
     for (name, samples) in &state.samples {
-        for (labels, value) in samples {
+        for (labels, value) in sorted_entries(samples) {
             if idx > 0 {
                 out.push(',');
             }
@@ -558,4 +595,27 @@ mod tests {
         assert!(json.contains("k\\n"));
         assert!(json.contains("v\\\\\\\""));
     }
+    #[test]
+    fn labels_match_across_order_and_snapshot_is_sorted() {
+        let m = Metrics::new();
+        m.inc("requests_total", &[("class", "high"), ("zone", "b")], 2);
+        m.inc("requests_total", &[("zone", "b"), ("class", "high")], 3);
+        m.inc("requests_total", &[], 1);
+        m.set("queue_depth", &[], 7);
+        assert_eq!(m.get("requests_total", &[("class", "high"), ("zone", "b")]), 5);
+        assert_eq!(m.get("requests_total", &[]), 1);
+        assert_eq!(m.get("queue_depth", &[]), 7);
+        let snap = m.snapshot();
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0].name, "queue_depth");
+        assert_eq!(snap[1].name, "requests_total");
+        assert!(snap[1].labels.is_empty());
+        assert_eq!(snap[2].labels.get("class").map(String::as_str), Some("high"));
+        let json1 = m.to_json();
+        m.inc("requests_total", &[("zone", "b"), ("class", "high")], 1);
+        let snap2 = m.snapshot();
+        assert_eq!(snap2[2].value, 6);
+        assert!(json1.contains("\"name\":\"requests_total\""));
+    }
+
 }

@@ -162,9 +162,11 @@ schema as follows:
 | `auth.requireAuth` | `require_auth` | Default true; requires users file, JWT, or LDAP auth (validated by chart). |
 | `config.apiKeysFile` | `api_keys_file` | Default `/var/lib/axion/state/api_keys.json`; empty omits. |
 | `config.auditFile` | `audit_file` | Default `/var/lib/axion/state/audit.jsonl`; empty omits. |
+| `config.auditMaxEntries` | `audit_max_entries` | Default `10000`; in-memory audit ring cap (newest kept; file append retains all); must be `> 0` when set. |
 | `config.quotaFile` | `quota_file` | Default `/var/lib/axion/state/quotas.json`; empty omits. |
 | `config.metricsFile` | `metrics_file` | Default `/var/lib/axion/state/metrics.json`; empty omits. |
 | `config.maxConnections` | `max_connections` | Default `128`; must be `> 0` when set; null omits. |
+| `config.maxPendingQueries` | `max_pending_queries` | Default `1024`; queued pending query cap, overflow fails fast `53300`; must be `> 0` when set; null omits. |
 | `config.readTimeoutMs` / `writeTimeoutMs` / `idleTimeoutMs` | `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms` | Defaults 30000/30000/600000; must be `> 0` when set; null omits. |
 | `config.shutdownGraceMs` | `shutdown_grace_ms` | Default `5000`; `0` detaches immediately. Keep `terminationGracePeriodSeconds` above this. |
 | `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_jobs_file`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; `jobsFile` defaults to `/var/lib/axion/state/online_backup_jobs.json` on the PVC (empty omits durable history; corrupt state fails startup closed, in-progress jobs restore failed with interruption note); async jobs expose progress/cancel; engine lock is held only for snapshot staging while blob copy/commit runs concurrently with SQL (legacy fallback pauses SQL for the whole copy). |
@@ -192,7 +194,7 @@ supports them and understand the secret may land in the ConfigMap.
   before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
   TLS cert/key pairing and PEM load, non-loopback requirements, SCRAM user lines
   and Unix `user_file` permissions (`mode & 0o077 == 0`), mutually exclusive key
-  sources, `max_connections > 0`, positive timeouts, state path uniqueness and
+  sources, `max_connections > 0`, `max_pending_queries > 0`, `audit_max_entries > 0`, positive timeouts, state path uniqueness and
   parent-file checks, online backup repo/key validation, and `require_auth`
   without configured auth. Check `kubectl logs` for startup errors.
 - Admin HTTP is plaintext by default; enable `adminTls.enabled` to reuse the TLS

@@ -855,8 +855,14 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 .as_ref()
                 .map(|hook| hook.jobs().len())
                 .unwrap_or(0);
+            let max_pending_queries = current
+                .max_pending_queries
+                .unwrap_or(crate::DEFAULT_MAX_PENDING_QUERIES);
+            let audit_max_entries = current
+                .audit_max_entries
+                .map_or("null".to_string(), |max| max.to_string());
             let body = format!(
-                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{},\"online_backup_configured\":{},\"online_backup_jobs_file_configured\":{},\"online_backup_jobs\":{}}}",
+                "{{\"auth_required\":{},\"tls_enabled\":{},\"require_tls\":{},\"row_policy_users\":{},\"tenant_policy_count\":{},\"api_key_count\":{},\"admin_auth_required\":{},\"jwt_enabled\":{},\"authenticator\":{},\"audit_dirty\":{},\"quotas_dirty\":{},\"metrics_dirty\":{},\"online_backup_configured\":{},\"online_backup_jobs_file_configured\":{},\"online_backup_jobs\":{},\"max_pending_queries\":{},\"query_queue_depth\":{},\"audit_max_entries\":{},\"audit_entries\":{},\"audit_entries_evicted\":{}}}",
                 current.auth_required(),
                 current.tls.is_some(),
                 current.require_tls,
@@ -871,7 +877,12 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 state.metrics.is_dirty(),
                 state.online_backup.is_some(),
                 online_backup_jobs_file,
-                online_backup_jobs
+                online_backup_jobs,
+                max_pending_queries,
+                state.metrics.get("pgwire_query_queue_depth", &[]),
+                audit_max_entries,
+                state.audit.len(),
+                state.audit.evicted()
             );
             reply.send("200 OK", "application/json", &body);
         }
