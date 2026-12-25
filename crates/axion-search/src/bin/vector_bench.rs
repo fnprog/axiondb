@@ -93,6 +93,7 @@ fn nearest_rank(sorted: &[f64], pct: f64) -> f64 {
 struct LatencyStats {
     p50: f64,
     p95: f64,
+    p99: f64,
     min: f64,
     max: f64,
     mean: f64,
@@ -106,6 +107,7 @@ fn percentile_stats(latencies_ms: &[f64]) -> LatencyStats {
     LatencyStats {
         p50: nearest_rank(&sorted, 50.0),
         p95: nearest_rank(&sorted, 95.0),
+        p99: nearest_rank(&sorted, 99.0),
         min: sorted[0],
         max: sorted[sorted.len() - 1],
         mean: total / sorted.len() as f64,
@@ -202,7 +204,7 @@ fn render_json(
         out.push_str(&format!(
             "    {{\"config\": \"{}\", \"build_ms\": {:.4}, \"queries\": {}, \"k\": {}, \
              \"ops_per_sec\": {:.2}, \"latency_ms\": {{\"p50\": {:.6}, \"p95\": {:.6}, \
-             \"mean\": {:.6}, \"min\": {:.6}, \"max\": {:.6}}}, \
+             \"p99\": {:.6}, \"mean\": {:.6}, \"min\": {:.6}, \"max\": {:.6}}}, \
              \"recall_at_k\": {:.6}, \"verified\": {}}}",
             r.config,
             r.build_ms,
@@ -211,6 +213,7 @@ fn render_json(
             r.latency_ms.ops_per_sec,
             r.latency_ms.p50,
             r.latency_ms.p95,
+            r.latency_ms.p99,
             r.latency_ms.mean,
             r.latency_ms.min,
             r.latency_ms.max,
@@ -491,5 +494,6 @@ mod tests {
         let sorted = [1.0, 2.0, 3.0, 4.0];
         assert_eq!(nearest_rank(&sorted, 50.0), 2.0);
         assert_eq!(nearest_rank(&sorted, 95.0), 4.0);
+        assert_eq!(nearest_rank(&sorted, 99.0), 4.0);
     }
 }
