@@ -198,8 +198,19 @@ impl<E: Environment> SqlShardCluster<E> {
             self.pending_reshard.as_ref(),
             self.next_reshard_op_id,
         )?;
-        self.coordinator_write_quorum(SQL_RESHARD_STATE_PATH, &bytes)
-            .map_err(|e| format!("persist SQL reshard state: {e}"))?;
+        if self.coordinators.is_empty() {
+            if self.network_coordinator.is_none() {
+                return Err("persist SQL reshard state: no coordinator replicas".to_string());
+            }
+        } else {
+            self.coordinator_write_quorum(SQL_RESHARD_STATE_PATH, &bytes)
+                .map_err(|e| format!("persist SQL reshard state: {e}"))?;
+        }
+        if let Some(network) = self.network_coordinator.clone() {
+            network
+                .set_routing(&self.routing)
+                .map_err(|e| format!("replicate routing table to control plane: {e}"))?;
+        }
         self.reshard_state_generation = generation;
         Ok(())
     }
@@ -270,12 +281,46 @@ impl<E: Environment> SqlShardCluster<E> {
             self.next_reshard_op_id = next_op.max(1);
             self.reshard_state_generation = generation;
         }
+        if let Some(network) = self.network_coordinator.clone() {
+            if let Some(remote) = network.current_routing().map_err(crate::RouterError::Sql)? {
+                if remote.shard_count() != self.shard_count {
+                    return Err(crate::RouterError::Sql(format!(
+                        "control plane routing table has {} shards but cluster has {}",
+                        remote.shard_count(),
+                        self.shard_count
+                    )));
+                }
+                if remote.version() < self.routing.version() {
+                    return Err(crate::RouterError::CorruptIntent(format!(
+                        "control plane routing version {} is behind local version {}",
+                        remote.version(),
+                        self.routing.version()
+                    )));
+                }
+                if remote.version() > self.routing.version() {
+                    self.pending_reshard = None;
+                    self.routing = remote;
+                }
+            } else if self.routing.version() > 1 || self.pending_reshard.is_some() {
+                // Local reshard routing exists but was never replicated; publish it.
+                let routing = self.routing.clone();
+                network.set_routing(&routing).map_err(crate::RouterError::Sql)?;
+            }
+        }
         Ok(())
     }
 
     /// Begins online physical SQL row resharding for `op`, entering snapshot copy
     /// with dual writes to destination shadow tables.
     pub fn begin_reshard(&mut self, op: ReshardOp) -> Result<u64, String> {
+        let tracked = self
+            .begin_shard_capture()
+            .map_err(|e| format!("begin shard capture: {e}"))?;
+        let result = self.begin_reshard_inner(op);
+        self.finish_shard_capture_string(tracked, result)
+    }
+
+    fn begin_reshard_inner(&mut self, op: ReshardOp) -> Result<u64, String> {
         self.ensure_idle()
             .map_err(|e| format!("cannot begin reshard: {e}"))?;
         if self.pending_reshard.is_some() {
@@ -357,6 +402,14 @@ impl<E: Environment> SqlShardCluster<E> {
     /// Copies up to `max_rows` snapshot rows in the moving span into destination
     /// shadow tables, advancing the durable cursor. Resume is idempotent.
     pub fn reshard_copy_snapshot(&mut self, max_rows: usize) -> Result<ReshardProgress, String> {
+        let tracked = self
+            .begin_shard_capture()
+            .map_err(|e| format!("begin shard capture: {e}"))?;
+        let result = self.reshard_copy_snapshot_inner(max_rows);
+        self.finish_shard_capture_string(tracked, result)
+    }
+
+    fn reshard_copy_snapshot_inner(&mut self, max_rows: usize) -> Result<ReshardProgress, String> {
         if max_rows == 0 {
             return Err("max_rows must be >= 1".to_string());
         }
@@ -432,6 +485,14 @@ impl<E: Environment> SqlShardCluster<E> {
     /// Final catch-up from authoritative old owners into destination user tables
     /// followed by an atomic routing-table cutover (version bump).
     pub fn reshard_cutover(&mut self) -> Result<u64, String> {
+        let tracked = self
+            .begin_shard_capture()
+            .map_err(|e| format!("begin shard capture: {e}"))?;
+        let result = self.reshard_cutover_inner();
+        self.finish_shard_capture_string(tracked, result)
+    }
+
+    fn reshard_cutover_inner(&mut self) -> Result<u64, String> {
         let pending = self
             .pending_reshard
             .clone()
@@ -583,6 +644,14 @@ impl<E: Environment> SqlShardCluster<E> {
     /// Removes stale copies from old owners after cutover, drops destination shadow
     /// tables, and completes the operation.
     pub fn reshard_cleanup(&mut self) -> Result<usize, String> {
+        let tracked = self
+            .begin_shard_capture()
+            .map_err(|e| format!("begin shard capture: {e}"))?;
+        let result = self.reshard_cleanup_inner();
+        self.finish_shard_capture_string(tracked, result)
+    }
+
+    fn reshard_cleanup_inner(&mut self) -> Result<usize, String> {
         let pending = self
             .pending_reshard
             .clone()

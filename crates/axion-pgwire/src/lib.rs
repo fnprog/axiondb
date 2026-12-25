@@ -105,8 +105,8 @@ pub trait HaReplicationHook: Send + Sync {
 }
 
 pub use protocol::{
-    serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
-    DEFAULT_MAX_PENDING_QUERIES,
+    serve_stream, serve_stream_with_config, PgBackendOutcome, PgBackendServer, PgClient,
+    PgCopyIn, PgCopyOut, PgQueryOutput, DEFAULT_MAX_PENDING_QUERIES,
 };
 
 /// Result of a graph SQL script executed through a [`GraphSqlHook`].

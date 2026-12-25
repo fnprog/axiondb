@@ -52,7 +52,16 @@ pub use axion_schema as schema;
 pub use axion_schema::{QueryResult, TableSchema, Value};
 pub use axion_storage::{CheckpointStats, IsolationLevel};
 #[cfg(feature = "cluster")]
-pub use cluster::{ShardedClusterServeConfig, ShardedSqlServer};
+pub use cluster::{
+    ShardedClusterNodeServeConfig, ShardedClusterServeConfig, ShardedPgConfig, ShardedSqlServer,
+};
+#[cfg(feature = "cluster")]
+pub use axion_sharding::{
+    ControlPlaneClient as ShardedControlPlaneClient, ControlPlaneConfig as ShardedControlPlaneConfig,
+    ControlStatus as ShardedControlStatus, ShardReplicaConfig as ShardedReplicaConfig,
+    ShardReplicaServer as ShardedReplicaServer, ShardReplicaStatus as ShardedReplicaStatus,
+    TcpShardReplicator as ShardedTcpReplicator,
+};
 pub use error::AxionError;
 #[cfg(feature = "graph")]
 pub use graph_api::{

@@ -82,6 +82,25 @@ pub struct ServeConfig {
     pub cluster_shard_dirs: Vec<PathBuf>,
     /// Mirrored coordinator journal directories (majority quorum), default `<cluster_data_dir>/coordinator`.
     pub cluster_coordinator_dirs: Vec<PathBuf>,
+    /// Optional sharded PostgreSQL Wire Protocol listener (requires profile `cluster`).
+    pub cluster_pg_addr: Option<String>,
+    /// Optional networked Raft control-plane peer/client TCP listener.
+    pub cluster_control_addr: Option<String>,
+    /// Stable node id for the networked control plane (required with cluster_control_addr).
+    pub cluster_node_id: Option<u64>,
+    /// Known control-plane peers as `id=addr` entries (repeatable; self may be omitted).
+    pub cluster_peers: Vec<String>,
+    /// Shared bearer token protecting control-plane peer/client frames.
+    pub cluster_token: Option<String>,
+    pub cluster_token_file: Option<PathBuf>,
+    pub cluster_token_env: Option<String>,
+    /// Control-plane Raft state directory (default `<cluster_data_dir>/control-<node_id>`).
+    pub cluster_control_data_dir: Option<PathBuf>,
+    /// Synchronous shard replica entries `shard_index=host:port`.
+    pub cluster_shard_replicas: Vec<String>,
+    pub cluster_replica_token: Option<String>,
+    pub cluster_replica_token_file: Option<PathBuf>,
+    pub cluster_replica_token_env: Option<String>,
     /// Optional read-only analytics HTTP listener (requires profile `analytics`).
     pub analytics_addr: Option<String>,
     pub analytics_token: Option<String>,
@@ -250,6 +269,18 @@ impl Default for ServeConfig {
             cluster_data_dir: None,
             cluster_shard_dirs: Vec::new(),
             cluster_coordinator_dirs: Vec::new(),
+            cluster_pg_addr: None,
+            cluster_control_addr: None,
+            cluster_node_id: None,
+            cluster_peers: Vec::new(),
+            cluster_token: None,
+            cluster_token_file: None,
+            cluster_token_env: None,
+            cluster_control_data_dir: None,
+            cluster_shard_replicas: Vec::new(),
+            cluster_replica_token: None,
+            cluster_replica_token_file: None,
+            cluster_replica_token_env: None,
             analytics_addr: None,
             analytics_token: None,
             analytics_token_file: None,
@@ -410,6 +441,24 @@ impl std::fmt::Debug for ServeConfig {
             .field("cluster_data_dir", &self.cluster_data_dir)
             .field("cluster_shard_dirs", &self.cluster_shard_dirs)
             .field("cluster_coordinator_dirs", &self.cluster_coordinator_dirs)
+            .field("cluster_pg_addr", &self.cluster_pg_addr)
+            .field("cluster_control_addr", &self.cluster_control_addr)
+            .field("cluster_node_id", &self.cluster_node_id)
+            .field("cluster_peers", &self.cluster_peers)
+            .field(
+                "cluster_token_configured",
+                &(self.cluster_token.is_some()
+                    || self.cluster_token_file.is_some()
+                    || self.cluster_token_env.is_some()),
+            )
+            .field("cluster_control_data_dir", &self.cluster_control_data_dir)
+            .field("cluster_shard_replicas", &self.cluster_shard_replicas)
+            .field(
+                "cluster_replica_token_configured",
+                &(self.cluster_replica_token.is_some()
+                    || self.cluster_replica_token_file.is_some()
+                    || self.cluster_replica_token_env.is_some()),
+            )
             .field("analytics_addr", &self.analytics_addr)
             .field(
                 "analytics_token_configured",
@@ -644,7 +693,13 @@ impl GraphSidecar for CliGraphSidecar {
 
 #[derive(Clone)]
 pub struct PreparedCluster {
-    pub http_addr: String,
+    pub http_addr: Option<String>,
+    pub pg_addr: Option<String>,
+    pub pg_config: Option<PgServerConfig>,
+    pub pg_max_sql_bytes: Option<usize>,
+    pub control: Option<axion::ShardedControlPlaneConfig>,
+    pub shard_replicas: Vec<Vec<String>>,
+    pub shard_replica_token: Option<String>,
     pub shard_dirs: Vec<PathBuf>,
     pub coordinator_dirs: Vec<PathBuf>,
     pub sql_http: SqlHttpConfig,
@@ -655,6 +710,12 @@ impl std::fmt::Debug for PreparedCluster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedCluster")
             .field("http_addr", &self.http_addr)
+            .field("pg_addr", &self.pg_addr)
+            .field("pg_config", &self.pg_config)
+            .field("pg_max_sql_bytes", &self.pg_max_sql_bytes)
+            .field("control", &self.control)
+            .field("shard_replicas", &self.shard_replicas)
+            .field("shard_replica_token_configured", &self.shard_replica_token.is_some())
             .field("shard_dirs", &self.shard_dirs)
             .field("coordinator_dirs", &self.coordinator_dirs)
             .field("sql_http", &self.sql_http)
@@ -1222,6 +1283,41 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                     .map(PathBuf::from)
                     .collect();
             }
+            "cluster_pg_addr" => {
+                cfg.cluster_pg_addr = Some(json_string(&value, &key)?)
+            }
+            "cluster_control_addr" => {
+                cfg.cluster_control_addr = Some(json_string(&value, &key)?)
+            }
+            "cluster_node_id" => {
+                cfg.cluster_node_id = Some(json_u64(&value, &key)?)
+            }
+            "cluster_peers" => {
+                cfg.cluster_peers = json_string_array(&value, &key)?;
+            }
+            "cluster_token" => cfg.cluster_token = Some(json_string(&value, &key)?),
+            "cluster_token_file" => {
+                cfg.cluster_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "cluster_token_env" => {
+                cfg.cluster_token_env = Some(json_string(&value, &key)?)
+            }
+            "cluster_control_data_dir" => {
+                cfg.cluster_control_data_dir = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "cluster_shard_replicas" => {
+                cfg.cluster_shard_replicas = json_string_array(&value, &key)?;
+            }
+            "cluster_replica_token" => {
+                cfg.cluster_replica_token = Some(json_string(&value, &key)?)
+            }
+            "cluster_replica_token_file" => {
+                cfg.cluster_replica_token_file =
+                    Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "cluster_replica_token_env" => {
+                cfg.cluster_replica_token_env = Some(json_string(&value, &key)?)
+            }
             "analytics_addr" => cfg.analytics_addr = Some(json_string(&value, &key)?),
             "analytics_token" => cfg.analytics_token = Some(json_string(&value, &key)?),
             "analytics_token_file" => {
@@ -1657,6 +1753,63 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     &mut i,
                     "--cluster-coordinator-dir",
                 )?))
+            }
+            "--cluster-pg-addr" => {
+                cfg.cluster_pg_addr = Some(require_value(args, &mut i, "--cluster-pg-addr")?)
+            }
+            "--cluster-control-addr" => {
+                cfg.cluster_control_addr =
+                    Some(require_value(args, &mut i, "--cluster-control-addr")?)
+            }
+            "--cluster-node-id" => {
+                let val = require_value(args, &mut i, "--cluster-node-id")?;
+                cfg.cluster_node_id = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --cluster-node-id value: {val}")
+                })?);
+            }
+            "--cluster-peer" => {
+                cfg.cluster_peers
+                    .push(require_value(args, &mut i, "--cluster-peer")?)
+            }
+            "--cluster-token" => {
+                cfg.cluster_token = Some(require_value(args, &mut i, "--cluster-token")?)
+            }
+            "--cluster-token-file" => {
+                cfg.cluster_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-token-file",
+                )?))
+            }
+            "--cluster-token-env" => {
+                cfg.cluster_token_env =
+                    Some(require_value(args, &mut i, "--cluster-token-env")?)
+            }
+            "--cluster-control-data-dir" => {
+                cfg.cluster_control_data_dir = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-control-data-dir",
+                )?))
+            }
+            "--cluster-shard-replica" => {
+                cfg.cluster_shard_replicas
+                    .push(require_value(args, &mut i, "--cluster-shard-replica")?)
+            }
+            "--cluster-replica-token" => {
+                cfg.cluster_replica_token =
+                    Some(require_value(args, &mut i, "--cluster-replica-token")?)
+            }
+            "--cluster-replica-token-file" => {
+                cfg.cluster_replica_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-replica-token-file",
+                )?))
+            }
+            "--cluster-replica-token-env" => {
+                cfg.cluster_replica_token_env =
+                    Some(require_value(args, &mut i, "--cluster-replica-token-env")?)
             }
             "--analytics-addr" => {
                 cfg.analytics_addr = Some(require_value(args, &mut i, "--analytics-addr")?)
@@ -3912,6 +4065,18 @@ fn has_sharded_cluster_options(cfg: &ServeConfig) -> bool {
         || cfg.cluster_data_dir.is_some()
         || !cfg.cluster_shard_dirs.is_empty()
         || !cfg.cluster_coordinator_dirs.is_empty()
+        || cfg.cluster_pg_addr.is_some()
+        || cfg.cluster_control_addr.is_some()
+        || cfg.cluster_node_id.is_some()
+        || !cfg.cluster_peers.is_empty()
+        || cfg.cluster_token.is_some()
+        || cfg.cluster_token_file.is_some()
+        || cfg.cluster_token_env.is_some()
+        || cfg.cluster_control_data_dir.is_some()
+        || !cfg.cluster_shard_replicas.is_empty()
+        || cfg.cluster_replica_token.is_some()
+        || cfg.cluster_replica_token_file.is_some()
+        || cfg.cluster_replica_token_env.is_some()
 }
 
 fn has_ha_options(cfg: &ServeConfig) -> bool {
@@ -3944,6 +4109,183 @@ fn has_ha_options(cfg: &ServeConfig) -> bool {
         || cfg.ha_heartbeat_interval_ms.is_some()
         || cfg.ha_leader_lease_ms.is_some()
         || cfg.ha_read_max_staleness_ms.is_some()
+}
+
+fn load_cluster_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let mut sources = Vec::new();
+    if cfg.cluster_token.is_some() {
+        sources.push("cluster_token");
+    }
+    if cfg.cluster_token_file.is_some() {
+        sources.push("cluster_token_file");
+    }
+    if cfg.cluster_token_env.is_some() {
+        sources.push("cluster_token_env");
+    }
+    if sources.len() > 1 {
+        return Err(format!(
+            "specify only one of cluster_token, cluster_token_file, or cluster_token_env (got {})",
+            sources.join(", ")
+        ));
+    }
+    let token = if let Some(token) = &cfg.cluster_token {
+        if token.is_empty() || token.len() > 512 {
+            return Err("cluster_token must be 1..=512 bytes".to_string());
+        }
+        Some(token.clone())
+    } else if let Some(path) = &cfg.cluster_token_file {
+        check_secret_file_permissions(path, "cluster_token_file")?;
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!("failed to read cluster_token_file {}: {e}", path.display())
+        })?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() || token.len() > 512 {
+            return Err(format!(
+                "cluster_token_file {} must contain 1..=512 bytes",
+                path.display()
+            ));
+        }
+        Some(token)
+    } else if let Some(var) = &cfg.cluster_token_env {
+        if var.is_empty() {
+            return Err("cluster_token_env must not be empty".to_string());
+        }
+        let token = std::env::var(var).map_err(|_| {
+            format!("environment variable {var} for cluster_token_env is not set")
+        })?;
+        if token.is_empty() || token.len() > 512 {
+            return Err(format!(
+                "environment variable {var} for cluster_token_env must hold 1..=512 bytes"
+            ));
+        }
+        Some(token)
+    } else {
+        None
+    };
+    Ok(token)
+}
+
+fn parse_cluster_peers(entries: &[String]) -> Result<BTreeMap<u64, String>, String> {
+    let mut peers = BTreeMap::new();
+    let mut addrs = BTreeSet::new();
+    for entry in entries {
+        let Some((id_raw, addr)) = entry.split_once('=') else {
+            return Err(format!(
+                "cluster_peers entry `{entry}` must be `id=host:port`"
+            ));
+        };
+        let id = id_raw.parse::<u64>().map_err(|_| {
+            format!("invalid cluster_peers id `{id_raw}` (must be an unsigned integer)")
+        })?;
+        if id == 0 {
+            return Err("cluster_peers id must be > 0".to_string());
+        }
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return Err(format!("cluster_peers entry `{entry}` has empty address"));
+        }
+        if peers.insert(id, addr.to_string()).is_some() {
+            return Err(format!("duplicate cluster_peers id {id}"));
+        }
+        if !addrs.insert(addr.to_string()) {
+            return Err(format!("duplicate cluster_peers address {addr}"));
+        }
+    }
+    Ok(peers)
+}
+
+fn load_cluster_replica_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let mut sources = Vec::new();
+    if cfg.cluster_replica_token.is_some() {
+        sources.push("cluster_replica_token");
+    }
+    if cfg.cluster_replica_token_file.is_some() {
+        sources.push("cluster_replica_token_file");
+    }
+    if cfg.cluster_replica_token_env.is_some() {
+        sources.push("cluster_replica_token_env");
+    }
+    if sources.len() > 1 {
+        return Err(format!(
+            "specify only one of cluster_replica_token, cluster_replica_token_file, or cluster_replica_token_env (got {})",
+            sources.join(", ")
+        ));
+    }
+    if let Some(token) = &cfg.cluster_replica_token {
+        if token.is_empty() || token.len() > 512 {
+            return Err("cluster_replica_token must be 1..=512 bytes".to_string());
+        }
+        return Ok(Some(token.clone()));
+    }
+    if let Some(path) = &cfg.cluster_replica_token_file {
+        check_secret_file_permissions(path, "cluster_replica_token_file")?;
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "failed to read cluster_replica_token_file {}: {e}",
+                path.display()
+            )
+        })?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() || token.len() > 512 {
+            return Err(format!(
+                "cluster_replica_token_file {} must contain 1..=512 bytes",
+                path.display()
+            ));
+        }
+        return Ok(Some(token));
+    }
+    if let Some(var) = &cfg.cluster_replica_token_env {
+        if var.is_empty() {
+            return Err("cluster_replica_token_env must not be empty".to_string());
+        }
+        let token = std::env::var(var).map_err(|_| {
+            format!("environment variable {var} for cluster_replica_token_env is not set")
+        })?;
+        if token.is_empty() || token.len() > 512 {
+            return Err(format!(
+                "environment variable {var} for cluster_replica_token_env must hold 1..=512 bytes"
+            ));
+        }
+        return Ok(Some(token));
+    }
+    Ok(None)
+}
+
+fn parse_shard_replica_entries(
+    entries: &[String],
+    shard_count: usize,
+    token: Option<&str>,
+) -> Result<Vec<Vec<String>>, String> {
+    let mut out = vec![Vec::new(); shard_count];
+    for entry in entries {
+        let Some((shard_raw, addr)) = entry.split_once('=') else {
+            return Err(format!(
+                "cluster_shard_replicas entry `{entry}` must be `shard_index=host:port`"
+            ));
+        };
+        let shard = shard_raw.parse::<usize>().map_err(|_| {
+            format!("invalid cluster_shard_replicas shard index `{shard_raw}`")
+        })?;
+        if shard >= shard_count {
+            return Err(format!(
+                "cluster_shard_replicas shard {shard} out of range for {shard_count} shards"
+            ));
+        }
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return Err(format!("cluster_shard_replicas entry `{entry}` has empty address"));
+        }
+        if !is_loopback_addr(addr, "cluster_shard_replicas")? && token.is_none() {
+            return Err(format!(
+                "refusing non-loopback shard replica {addr} without cluster_replica_token (shard replication has no TLS)"
+            ));
+        }
+        if out[shard].contains(&addr.to_string()) {
+            return Err(format!("duplicate cluster_shard_replicas address {addr} for shard {shard}"));
+        }
+        out[shard].push(addr.to_string());
+    }
+    Ok(out)
 }
 
 fn prepare_sharded_cluster(
@@ -3992,24 +4334,29 @@ fn prepare_sharded_cluster(
                 .to_string(),
         );
     }
-    if cfg.online_backup_repo.is_some() {
+    if cfg.online_backup_repo.is_some()
+        || cfg.online_backup_jobs_file.is_some()
+        || cfg.online_backup_prefix.is_some()
+        || cfg.online_backup_incremental.is_some()
+        || cfg.online_backup_async.is_some()
+        || cfg.online_backup_max_jobs.is_some()
+        || cfg.online_backup_key_file.is_some()
+        || cfg.online_backup_key_env.is_some()
+        || cfg.online_backup_cipher.is_some()
+        || cfg.online_backup_kms_url.is_some()
+        || cfg.online_backup_kms_timeout_ms.is_some()
+        || cfg.online_backup_kms_token_env.is_some()
+        || cfg.online_backup_fips_mode
+        || cfg.online_backup_kms_attestation_provider.is_some()
+        || cfg.online_backup_kms_attestation_module.is_some()
+        || cfg.online_backup_kms_attestation_certificate.is_some()
+    {
         return Err(
             "sharded cluster mode does not support online_backup_repo (single-engine only)"
                 .to_string(),
         );
     }
-    if cfg.tls_cert.is_some()
-        || cfg.tls_key.is_some()
-        || cfg.require_tls.unwrap_or(false)
-        || cfg.require_auth
-        || !cfg.users.is_empty()
-        || cfg.user_file.is_some()
-        || cfg.jwt_hs256_secret.is_some()
-        || cfg.jwt_hs256_secret_file.is_some()
-        || cfg.jwks_file.is_some()
-        || cfg.oidc_discovery_url.is_some()
-        || cfg.ldap_url.is_some()
-        || cfg.admin_token.is_some()
+    if cfg.admin_token.is_some()
         || cfg.admin_token_file.is_some()
         || cfg.admin_token_env.is_some()
         || !cfg.admin_tokens.is_empty()
@@ -4018,20 +4365,157 @@ fn prepare_sharded_cluster(
         || cfg.admin_tls_key.is_some()
     {
         return Err(
-            "sharded cluster mode only supports the sharded SQL HTTP frontend; PGWire TLS/auth/admin options are not supported (use sql_http_token*/sql_http_read_only/sql_http_max_*)"
+            "sharded cluster mode does not support admin_token*/admin_tls_* options (no admin listener in sharded mode)"
                 .to_string(),
         );
     }
-    let Some(http_addr) = cfg.cluster_http_addr.clone() else {
-        return Err("cluster_http_addr is required for sharded cluster mode".to_string());
-    };
-    let loopback = is_loopback_addr(&http_addr, "cluster_http_addr")?;
-    let sql_http = load_sql_http_config(cfg)?;
-    if !loopback && sql_http.auth_token.is_none() {
-        return Err(format!(
-            "refusing to bind non-loopback cluster_http_addr {http_addr} without sql_http_token (sharded SQL HTTP has no TLS)"
-        ));
+    let has_pg = cfg.cluster_pg_addr.is_some();
+    if !has_pg {
+        if cfg.tls_cert.is_some()
+            || cfg.tls_key.is_some()
+            || cfg.require_tls.unwrap_or(false)
+            || cfg.require_auth
+            || !cfg.users.is_empty()
+            || cfg.user_file.is_some()
+            || cfg.jwt_hs256_secret.is_some()
+            || cfg.jwt_hs256_secret_file.is_some()
+            || cfg.jwks_file.is_some()
+            || cfg.oidc_discovery_url.is_some()
+            || cfg.ldap_url.is_some()
+        {
+            return Err(
+                "sharded cluster mode only supports the sharded SQL HTTP frontend; PGWire TLS/auth/admin options are not supported (use sql_http_token*/sql_http_read_only/sql_http_max_* or configure cluster_pg_addr)"
+                    .to_string(),
+            );
+        }
     }
+    if cfg.api_keys_file.is_some()
+        || cfg.audit_file.is_some()
+        || cfg.quota_file.is_some()
+        || cfg.metrics_file.is_some()
+    {
+        return Err(
+            "sharded cluster mode does not support durable PGWire ops state files (api_keys_file/audit_file/quota_file/metrics_file)"
+                .to_string(),
+        );
+    }
+    if cfg.cluster_http_addr.is_none() && cfg.cluster_pg_addr.is_none() {
+        return Err(
+            "cluster_http_addr is required for sharded cluster mode (or configure cluster_pg_addr)"
+                .to_string(),
+        );
+    }
+    if let Some(http_addr) = &cfg.cluster_http_addr {
+        let loopback = is_loopback_addr(http_addr, "cluster_http_addr")?;
+        let sql_http = load_sql_http_config(cfg)?;
+        if !loopback && sql_http.auth_token.is_none() {
+            return Err(format!(
+                "refusing to bind non-loopback cluster_http_addr {http_addr} without sql_http_token (sharded SQL HTTP has no TLS)"
+            ));
+        }
+    }
+    let sql_http = load_sql_http_config(cfg)?;
+    let pg_max_sql_bytes = sql_http_limit(cfg.sql_http_max_sql_bytes, "sql_http_max_sql_bytes")?;
+
+    let pg_config = if let Some(pg_addr) = &cfg.cluster_pg_addr {
+        let loopback = is_loopback_addr(pg_addr, "cluster_pg_addr")?;
+        let mut pg = PgServerConfig::default();
+        let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err("tls_cert is set without tls_key; both are required".to_string())
+            }
+            (None, Some(_)) => {
+                return Err("tls_key is set without tls_cert; both are required".to_string())
+            }
+            (Some(cert_path), Some(key_path)) => {
+                let cert = fs::read(cert_path).map_err(|e| {
+                    format!("failed to read tls_cert {}: {e}", cert_path.display())
+                })?;
+                check_secret_file_permissions(key_path, "tls_key")?;
+                let key = fs::read(key_path).map_err(|e| {
+                    format!("failed to read tls_key {}: {e}", key_path.display())
+                })?;
+                let loaded = load_tls_config(&cert, &key)
+                    .map_err(|e| format!("invalid TLS cert/key configuration: {e}"))?;
+                Some(loaded)
+            }
+        };
+        let require_tls = cfg.require_tls.unwrap_or(tls.is_some());
+        if require_tls && tls.is_none() {
+            return Err("require_tls is enabled but tls_cert and tls_key are not configured".to_string());
+        }
+        pg.tls = tls;
+        pg.require_tls = require_tls;
+        if !loopback && !cfg.allow_insecure && !(pg.tls.is_some() && pg.require_tls) {
+            return Err(format!(
+                "refusing to bind non-loopback cluster_pg_addr {pg_addr} without required TLS; configure tls_cert/tls_key (with require_tls) or pass --allow-insecure"
+            ));
+        }
+        if let Some(auth) = load_users(cfg)? {
+            pg.auth = Some(auth);
+        }
+        if let Some(jwt) = load_jwt(cfg)? {
+            pg = pg.with_jwt(jwt);
+        }
+        if let Some(ldap) = load_ldap(cfg)? {
+            pg = pg.with_authenticator(ldap);
+        }
+        if cfg.require_auth && !pg.auth_required() {
+            return Err(
+                "require_auth is enabled but no authentication is configured (users/user_file, JWT/OIDC, or LDAP)"
+                    .to_string(),
+            );
+        }
+        pg = validate_and_apply_ops_config(cfg, pg)?;
+        Some(pg)
+    } else {
+        None
+    };
+
+    let any_control_option = cfg.cluster_control_addr.is_some()
+        || cfg.cluster_node_id.is_some()
+        || !cfg.cluster_peers.is_empty()
+        || cfg.cluster_control_data_dir.is_some()
+        || cfg.cluster_token.is_some()
+        || cfg.cluster_token_file.is_some()
+        || cfg.cluster_token_env.is_some();
+    let control = if any_control_option {
+        let Some(addr) = cfg.cluster_control_addr.clone() else {
+            return Err(
+                "cluster_control_addr is required when cluster control plane options are configured"
+                    .to_string(),
+            );
+        };
+        let Some(node_id) = cfg.cluster_node_id else {
+            return Err("cluster_node_id is required with cluster_control_addr".to_string());
+        };
+        if node_id == 0 {
+            return Err("cluster_node_id must be > 0".to_string());
+        }
+        let peers = parse_cluster_peers(&cfg.cluster_peers)?;
+        let token = load_cluster_token(cfg)?;
+        let base_dir = cfg
+            .cluster_data_dir
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.join("cluster"));
+        let control_data_dir = cfg
+            .cluster_control_data_dir
+            .clone()
+            .unwrap_or_else(|| base_dir.join(format!("control-{node_id}")));
+        if control_data_dir.as_os_str().is_empty() {
+            return Err("cluster_control_data_dir must not be empty".to_string());
+        }
+        let mut cc = axion::ShardedControlPlaneConfig::new(node_id, addr, control_data_dir);
+        cc.peers = peers;
+        cc.token = token;
+        cc.validate()
+            .map_err(|e| format!("invalid cluster control plane configuration: {e}"))?;
+        Some(cc)
+    } else {
+        None
+    };
+
     let base_dir = cfg
         .cluster_data_dir
         .clone()
@@ -4081,9 +4565,21 @@ fn prepare_sharded_cluster(
         }
         cfg.cluster_coordinator_dirs.clone()
     };
+    let replica_token = load_cluster_replica_token(cfg)?;
+    if replica_token.is_some() && cfg.cluster_shard_replicas.is_empty() {
+        return Err("cluster_replica_token requires cluster_shard_replicas entries".to_string());
+    }
+    let shard_replicas =
+        parse_shard_replica_entries(&cfg.cluster_shard_replicas, shard_dirs.len(), replica_token.as_deref())?;
     let shutdown_grace = Duration::from_millis(cfg.shutdown_grace_ms.unwrap_or(5_000));
     Ok(PreparedCluster {
-        http_addr,
+        http_addr: cfg.cluster_http_addr.clone(),
+        pg_addr: cfg.cluster_pg_addr.clone(),
+        pg_config,
+        pg_max_sql_bytes,
+        control,
+        shard_replicas,
+        shard_replica_token: replica_token,
         shard_dirs,
         coordinator_dirs,
         sql_http,
@@ -4547,6 +5043,18 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(cluster_data_dir);
     check_immutable!(cluster_shard_dirs);
     check_immutable!(cluster_coordinator_dirs);
+    check_immutable!(cluster_pg_addr);
+    check_immutable!(cluster_control_addr);
+    check_immutable!(cluster_node_id);
+    check_immutable!(cluster_peers);
+    check_immutable!(cluster_token);
+    check_immutable!(cluster_token_file);
+    check_immutable!(cluster_token_env);
+    check_immutable!(cluster_control_data_dir);
+    check_immutable!(cluster_shard_replicas);
+    check_immutable!(cluster_replica_token);
+    check_immutable!(cluster_replica_token_file);
+    check_immutable!(cluster_replica_token_env);
     check_immutable!(analytics_addr);
     check_immutable!(analytics_token);
     check_immutable!(analytics_token_file);
@@ -4759,30 +5267,423 @@ fn run_sharded_cluster_serve(
     let shutdown = Arc::new(AtomicBool::new(false));
     let reload_requested = Arc::new(AtomicBool::new(false));
     shutdown_signal::install(Arc::clone(&shutdown), reload_requested);
-    let config = axion::ShardedClusterServeConfig {
-        http_addr: cluster.http_addr.clone(),
-        sql_http: cluster.sql_http,
-        shutdown_grace: cluster.shutdown_grace,
+    let PreparedCluster {
+        http_addr,
+        pg_addr,
+        pg_config,
+        pg_max_sql_bytes,
+        control,
+        shard_replicas,
+        shard_replica_token,
+        shard_dirs,
+        coordinator_dirs,
+        sql_http,
+        shutdown_grace,
+    } = cluster;
+    let pg_auth_required = pg_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.auth_required());
+    let pg_tls_required = pg_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.tls.is_some() && cfg.require_tls);
+    let http = http_addr.map(|http_addr| axion::ShardedClusterServeConfig {
+        http_addr,
+        sql_http,
+        shutdown_grace,
+    });
+    let pg = match (pg_addr, pg_config) {
+        (Some(pg_addr), Some(pg_config)) => Some(axion::ShardedPgConfig {
+            pg_addr,
+            pg_config,
+            max_sql_bytes: pg_max_sql_bytes,
+        }),
+        _ => None,
     };
-    let mut server = axion::ShardedSqlServer::bind_disk(
-        &cluster.shard_dirs,
-        &cluster.coordinator_dirs,
-        config,
+    let node_config = axion::ShardedClusterNodeServeConfig {
+        http,
+        pg,
+        control,
+        shard_replicas,
+        shard_replica_token,
+        shutdown_grace,
+    };
+    let mut server = axion::ShardedSqlServer::bind_node_disk(
+        &shard_dirs,
+        &coordinator_dirs,
+        node_config,
         Arc::clone(&shutdown),
     )
-    .map_err(|e| format!("failed to start sharded SQL HTTP server: {e}"))?;
-    println!(
-        "AxionDB sharded SQL HTTP listening on {} (profile: cluster, shards: {}, data-dir: {}, storage: plaintext)",
-        server.local_addr(),
-        server.shard_count(),
-        cfg.data_dir.display()
-    );
+    .map_err(|e| format!("failed to start sharded cluster server: {e}"))?;
+    if let Some(addr) = server.local_http_addr() {
+        println!(
+            "AxionDB sharded SQL HTTP listening on {} (profile: cluster, shards: {}, data-dir: {}, storage: plaintext)",
+            addr,
+            server.shard_count(),
+            cfg.data_dir.display()
+        );
+    }
+    if let Some(addr) = server.local_pg_addr() {
+        println!(
+            "AxionDB sharded PGWire listening on {} (profile: cluster, shards: {}, data-dir: {}, storage: plaintext, auth: {}, tls_required: {})",
+            addr,
+            server.shard_count(),
+            cfg.data_dir.display(),
+            if pg_auth_required { "configured" } else { "none" },
+            pg_tls_required
+        );
+    }
+    if let Some(status) = server.control_status() {
+        println!(
+            "AxionDB cluster control plane listening on {} (node_id: {}, role: {}, term: {}, epoch: {}, commit_index: {}, applied_index: {}, snapshot_index: {}, metadata_revision: {}, high_water: {}, intents: {}, members: {}, quorum: {})",
+            status.addr,
+            status.node_id,
+            status.role,
+            status.term,
+            status.epoch,
+            status.commit_index,
+            status.applied_index,
+            status.snapshot_index,
+            status.metadata_revision,
+            status.high_water,
+            status.intent_count,
+            status.member_count,
+            status.quorum
+        );
+    }
     while !shutdown.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(25));
     }
     server
         .stop()
-        .map_err(|e| format!("sharded SQL server error: {e}"))
+        .map_err(|e| format!("sharded cluster server error: {e}"))
+}
+
+/// `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir>`
+/// runs a synchronous shard replica process for the sharded cluster serve mode.
+pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
+    let mut shard: Option<usize> = None;
+    let mut addr: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut token: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut token_env: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--shard" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --shard".to_string())?;
+                shard = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("invalid --shard value: {raw}"))?,
+                );
+            }
+            "--addr" => {
+                i += 1;
+                addr = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --addr".to_string())?
+                        .clone(),
+                );
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --data-dir".to_string())?,
+                ));
+            }
+            "--token" => {
+                i += 1;
+                token = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token".to_string())?
+                        .clone(),
+                );
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token-file".to_string())?,
+                ));
+            }
+            "--token-env" => {
+                i += 1;
+                token_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token-env".to_string())?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown cluster replica option: {other}")),
+        }
+        i += 1;
+    }
+    let shard = shard.ok_or_else(|| "cluster replica requires --shard <n>".to_string())?;
+    let addr = addr.ok_or_else(|| "cluster replica requires --addr <host:port>".to_string())?;
+    let data_dir =
+        data_dir.ok_or_else(|| "cluster replica requires --data-dir <dir>".to_string())?;
+    let sources = [token.is_some(), token_file.is_some(), token_env.is_some()]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
+    if sources > 1 {
+        return Err("specify only one of --token, --token-file, or --token-env".to_string());
+    }
+    if let Some(path) = &token_file {
+        check_secret_file_permissions(path, "token_file")?;
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read token_file {}: {e}", path.display()))?;
+        let value = raw.trim_end_matches(['\r', '\n']).to_string();
+        if value.is_empty() {
+            return Err(format!("token_file {} is empty", path.display()));
+        }
+        token = Some(value);
+    }
+    if let Some(var) = &token_env {
+        if var.is_empty() {
+            return Err("--token-env must not be empty".to_string());
+        }
+        let value = std::env::var(var)
+            .map_err(|_| format!("environment variable {var} is not set"))?;
+        if value.is_empty() {
+            return Err(format!("environment variable {var} is empty"));
+        }
+        token = Some(value);
+    }
+    let cfg = axion::ShardedReplicaConfig {
+        shard_index: shard,
+        listen_addr: addr,
+        data_dir: data_dir.clone(),
+        token: token.clone(),
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reload = Arc::new(AtomicBool::new(false));
+    shutdown_signal::install(Arc::clone(&shutdown), reload);
+    let mut server = axion::ShardedReplicaServer::start_with_shutdown(cfg, Arc::clone(&shutdown))
+        .map_err(|e| format!("start shard replica: {e}"))?;
+    println!(
+        "AxionDB shard replica listening on {} (shard: {}, data-dir: {}, token_required: {})",
+        server.local_addr(),
+        server.shard_index(),
+        data_dir.display(),
+        token.is_some()
+    );
+    while !shutdown.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    server.stop();
+    Ok(())
+}
+
+/// `axion cluster status --addr <host:port> [--addr ...] [--token ...]`
+/// queries local diagnostic status from control-plane nodes and prints
+/// topology/leader/epoch/journal state (text or `--json`).
+pub fn run_cluster_status(args: &[String]) -> Result<(), String> {
+    let mut addrs: Vec<String> = Vec::new();
+    let mut token: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut token_env: Option<String> = None;
+    let mut timeout_ms: u64 = 1500;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" | "--control-addr" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("missing value for --addr".to_string());
+                };
+                for part in value.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        return Err("--addr entries must not be empty".to_string());
+                    }
+                    addrs.push(part.to_string());
+                }
+            }
+            "--token" => {
+                i += 1;
+                token = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token".to_string())?
+                        .clone(),
+                );
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token-file".to_string())?,
+                ));
+            }
+            "--token-env" => {
+                i += 1;
+                token_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --token-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --timeout-ms".to_string())?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout-ms value: {raw}"))?;
+                if timeout_ms == 0 {
+                    return Err("--timeout-ms must be > 0".to_string());
+                }
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown cluster status option: {other}")),
+        }
+        i += 1;
+    }
+    if addrs.is_empty() {
+        return Err("cluster status requires at least one --addr <host:port>".to_string());
+    }
+    let sources = [
+        token.is_some(),
+        token_file.is_some(),
+        token_env.is_some(),
+    ]
+    .into_iter()
+    .filter(|x| *x)
+    .count();
+    if sources > 1 {
+        return Err("specify only one of --token, --token-file, or --token-env".to_string());
+    }
+    if let Some(path) = &token_file {
+        check_secret_file_permissions(path, "token_file")?;
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read token_file {}: {e}", path.display()))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            return Err(format!("token_file {} is empty", path.display()));
+        }
+        token = Some(trimmed);
+    }
+    if let Some(var) = &token_env {
+        if var.is_empty() {
+            return Err("--token-env must not be empty".to_string());
+        }
+        let value = std::env::var(var)
+            .map_err(|_| format!("environment variable {var} is not set"))?;
+        if value.is_empty() {
+            return Err(format!("environment variable {var} is empty"));
+        }
+        token = Some(value);
+    }
+    if let Some(token) = &token {
+        if token.is_empty() || token.len() > 512 {
+            return Err("cluster token must be 1..=512 bytes".to_string());
+        }
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    let mut statuses = Vec::new();
+    let mut errors = Vec::new();
+    for addr in &addrs {
+        match axion::ShardedControlPlaneClient::request_status_at(
+            addr,
+            token.as_deref(),
+            timeout,
+        ) {
+            Ok(status) => statuses.push(status),
+            Err(err) => errors.push(format!("{addr}: {err}")),
+        }
+    }
+    if json {
+        let mut out = String::from("{\"ok\":");
+        out.push_str(if errors.is_empty() { "true" } else { "false" });
+        out.push_str(",\"nodes\":[");
+        for (idx, st) in statuses.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!(
+                "{{\"addr\":\"{}\",\"node_id\":{},\"role\":\"{}\",\"term\":{},\"epoch\":{},\"leader_id\":{},\"leader_addr\":{},\"commit_index\":{},\"applied_index\":{},\"last_log_index\":{},\"snapshot_index\":{},\"metadata_revision\":{},\"routing_version\":{},\"high_water\":{},\"intent_count\":{},\"member_count\":{},\"quorum\":{},\"needs_log_repair\":{}}}",
+                esc(&st.addr),
+                st.node_id,
+                esc(&st.role),
+                st.term,
+                st.epoch,
+                st.leader_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()),
+                st.leader_addr
+                    .as_ref()
+                    .map(|v| format!("\"{}\"", esc(v)))
+                    .unwrap_or_else(|| "null".to_string()),
+                st.commit_index,
+                st.applied_index,
+                st.last_log_index,
+                st.snapshot_index,
+                st.metadata_revision,
+                st.routing_version
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()),
+                st.high_water,
+                st.intent_count,
+                st.member_count,
+                st.quorum,
+                st.needs_log_repair,
+            ));
+        }
+        out.push_str("],\"errors\":[");
+        for (idx, err) in errors.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&err.replace('\\', "\\\\").replace('"', "\\\""));
+            out.push('"');
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        for st in &statuses {
+            println!(
+                "node_id={} addr={} role={} term={} epoch={} leader_id={} leader_addr={} commit_index={} applied_index={} last_log_index={} snapshot_index={} metadata_revision={} routing_version={} high_water={} intents={} members={} quorum={} needs_log_repair={}",
+                st.node_id,
+                st.addr,
+                st.role,
+                st.term,
+                st.epoch,
+                st.leader_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                st.leader_addr.as_deref().unwrap_or("none"),
+                st.commit_index,
+                st.applied_index,
+                st.last_log_index,
+                st.snapshot_index,
+                st.metadata_revision,
+                st.routing_version
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                st.high_water,
+                st.intent_count,
+                st.member_count,
+                st.quorum,
+                st.needs_log_repair,
+            );
+        }
+        for err in &errors {
+            eprintln!("error: {err}");
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("failed to query {} control-plane node(s)", errors.len()))
+    }
 }
 
 #[cfg(unix)]
@@ -7443,6 +8344,94 @@ mod tests {
     }
 
     #[test]
+    fn sharded_cluster_pg_control_and_replica_config_validation() {
+        let dir = TempDir::new("cluster_pg_cfg");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.profile = Some("cluster".into());
+        cfg.cluster_pg_addr = Some("127.0.0.1:0".into());
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("requires cluster_shard_count or cluster_shard_dirs"), "{err}");
+        cfg.cluster_shard_count = Some(2);
+        let prepared = prepare_serve(&cfg).unwrap();
+        let cluster = prepared.cluster.unwrap();
+        assert!(cluster.http_addr.is_none());
+        assert_eq!(cluster.pg_addr.as_deref(), Some("127.0.0.1:0"));
+        assert!(cluster.pg_config.is_some());
+        assert!(cluster.control.is_none());
+
+        // Non-loopback PGWire requires TLS (or explicit --allow-insecure).
+        let mut remote_pg = cfg.clone();
+        remote_pg.cluster_pg_addr = Some("0.0.0.0:5432".into());
+        let err = prepare_serve(&remote_pg).unwrap_err();
+        assert!(err.contains("non-loopback cluster_pg_addr"), "{err}");
+        remote_pg.allow_insecure = true;
+        assert!(prepare_serve(&remote_pg).is_ok());
+
+        // Control plane requires node id and rejects non-loopback without token.
+        let mut ctl = cfg.clone();
+        ctl.cluster_control_addr = Some("127.0.0.1:0".into());
+        let err = prepare_serve(&ctl).unwrap_err();
+        assert!(err.contains("cluster_node_id is required"), "{err}");
+        ctl.cluster_node_id = Some(0);
+        let err = prepare_serve(&ctl).unwrap_err();
+        assert!(err.contains("cluster_node_id must be > 0"), "{err}");
+        ctl.cluster_node_id = Some(1);
+        let prepared = prepare_serve(&ctl).unwrap();
+        let cluster = prepared.cluster.unwrap();
+        let control = cluster.control.unwrap();
+        assert_eq!(control.node_id, 1);
+        assert_eq!(control.listen_addr, "127.0.0.1:0");
+        assert!(control.data_dir.ends_with("cluster/control-1"));
+        let mut remote_ctl = ctl.clone();
+        remote_ctl.cluster_control_addr = Some("0.0.0.0:7000".into());
+        let err = prepare_serve(&remote_ctl).unwrap_err();
+        assert!(err.contains("non-loopback control plane listener") || err.contains("without a token"), "{err}");
+        remote_ctl.cluster_token = Some("secret".into());
+        assert!(prepare_serve(&remote_ctl).is_ok());
+        let mut token_only = cfg.clone();
+        token_only.cluster_token = Some("secret".into());
+        let err = prepare_serve(&token_only).unwrap_err();
+        assert!(err.contains("cluster_control_addr is required"), "{err}");
+        let mut bad_peer = ctl.clone();
+        bad_peer.cluster_peers = vec!["x=127.0.0.1:7001".into()];
+        assert!(prepare_serve(&bad_peer).unwrap_err().contains("invalid cluster_peers id"));
+        bad_peer.cluster_peers = vec!["1=127.0.0.1:7001".into(), "1=127.0.0.1:7002".into()];
+        assert!(prepare_serve(&bad_peer).unwrap_err().contains("duplicate"));
+
+        // Shard replica entries validate format, shard range and token rule.
+        let mut repl = cfg.clone();
+        repl.cluster_shard_replicas = vec!["bad".into()];
+        assert!(prepare_serve(&repl)
+            .unwrap_err()
+            .contains("shard_index=host:port"));
+        repl.cluster_shard_replicas = vec!["5=127.0.0.1:9000".into()];
+        assert!(prepare_serve(&repl).unwrap_err().contains("out of range"));
+        repl.cluster_shard_replicas = vec!["0=0.0.0.0:9000".into()];
+        assert!(prepare_serve(&repl).unwrap_err().contains("non-loopback shard replica"));
+        repl.cluster_replica_token = Some("repl-secret".into());
+        let prepared = prepare_serve(&repl).unwrap();
+        let cluster = prepared.cluster.unwrap();
+        assert_eq!(cluster.shard_replicas.len(), 2);
+        assert_eq!(cluster.shard_replicas[0], vec!["0.0.0.0:9000"]);
+        assert!(cluster.shard_replicas[1].is_empty());
+        assert_eq!(cluster.shard_replica_token.as_deref(), Some("repl-secret"));
+        let mut token_no_repl = cfg.clone();
+        token_no_repl.cluster_replica_token = Some("x".into());
+        assert!(prepare_serve(&token_no_repl)
+            .unwrap_err()
+            .contains("requires cluster_shard_replicas"));
+
+        // Strict JSON accepts the new keys with typed values.
+        let json = r#"{"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_control_addr":"127.0.0.1:0","cluster_node_id":2,"cluster_peers":["1=127.0.0.1:7001"],"cluster_token":"tok","cluster_shard_replicas":["0=127.0.0.1:9000"],"cluster_replica_token":"rtok","cluster_control_data_dir":"/tmp/control-x"}"#;
+        let parsed = parse_config_json(json).unwrap();
+        assert_eq!(parsed.cluster_pg_addr.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(parsed.cluster_node_id, Some(2));
+        assert_eq!(parsed.cluster_peers, vec!["1=127.0.0.1:7001"]);
+        assert_eq!(parsed.cluster_shard_replicas, vec!["0=127.0.0.1:9000"]);
+        assert_eq!(parsed.cluster_replica_token.as_deref(), Some("rtok"));
+    }
+
+    #[test]
     fn serve_profile_drives_analytics_and_ha_requirements() {
         let dir = TempDir::new("profile_analytics_ha");
         // analytics is compiled in axion-cli and resolves server,analytics.
@@ -8242,7 +9231,7 @@ mod tests {
         let prepared = prepare_serve(&cfg).expect("prepare sharded cluster profile");
         assert!(prepared.ha.is_none(), "sharded mode must not require/start HA");
         let cluster = prepared.cluster.as_ref().expect("cluster prepared");
-        assert_eq!(cluster.http_addr, "127.0.0.1:0");
+        assert_eq!(cluster.http_addr.as_deref(), Some("127.0.0.1:0"));
         assert_eq!(cluster.shard_dirs, vec![shard_a.clone(), shard_b.clone()]);
         assert_eq!(cluster.coordinator_dirs, vec![coord.clone()]);
         assert_eq!(cluster.sql_http.auth_token.as_deref(), Some("cluster-secret"));

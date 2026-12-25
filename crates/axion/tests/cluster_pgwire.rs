@@ -1,0 +1,223 @@
+#![cfg(feature = "cluster")]
+
+use std::fs;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axion::{ShardedClusterNodeServeConfig, ShardedPgConfig, ShardedSqlServer};
+use axion_pgwire::{PgAuthConfig, PgClient, PgRole, PgServerConfig};
+use axion_schema::Value;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sharded_pgwire_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dirs(base: &TempDir, shards: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let shard_dirs: Vec<PathBuf> = (0..shards)
+        .map(|idx| {
+            let dir = base.0.join(format!("shard-{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        })
+        .collect();
+    let coord = base.0.join("coordinator");
+    fs::create_dir_all(&coord).unwrap();
+    (shard_dirs, vec![coord])
+}
+
+fn pg_config() -> PgServerConfig {
+    let mut pg = PgServerConfig::default();
+    pg.auth = Some(
+        PgAuthConfig::new()
+            .with_user_role("admin", "admin-pw", PgRole::Admin)
+            .with_user_role("app", "app-pw", PgRole::ReadWrite)
+            .with_user_role("ro", "ro-pw", PgRole::ReadOnly)
+            .with_user_role("rls", "rls-pw", PgRole::ReadWrite),
+    );
+    pg.with_row_policy("rls", "items", "id", Value::Int(1))
+}
+
+fn start_pg(
+    shard_dirs: &[PathBuf],
+    coord_dirs: &[PathBuf],
+    config: PgServerConfig,
+) -> ShardedSqlServer {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    ShardedSqlServer::bind_node_disk(
+        shard_dirs,
+        coord_dirs,
+        ShardedClusterNodeServeConfig {
+            http: None,
+            pg: Some(ShardedPgConfig {
+                pg_addr: "127.0.0.1:0".to_string(),
+                pg_config: config,
+                max_sql_bytes: Some(64 * 1024),
+            }),
+            control: None,
+            shard_replicas: Vec::new(),
+            shard_replica_token: None,
+            shutdown_grace: Duration::from_secs(2),
+        },
+        shutdown,
+    )
+    .unwrap()
+}
+
+fn connect(addr: std::net::SocketAddr, user: &str, password: &str) -> PgClient<TcpStream> {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    PgClient::connect_with_password(stream, user, "axiondb", Some(password), false).unwrap()
+}
+
+#[test]
+fn sharded_pgwire_simple_extended_params_transactions_errors_and_persistence() {
+    let dir = TempDir::new("e2e");
+    let (shards, coords) = dirs(&dir, 3);
+    let mut server = start_pg(&shards, &coords, pg_config());
+    let addr = server.local_pg_addr().unwrap();
+    assert!(server.is_ready());
+
+    // Wrong password rejected; unknown role/auth works through SCRAM.
+    let bad = TcpStream::connect(addr).unwrap();
+    assert!(PgClient::connect_with_password(bad, "app", "axiondb", Some("wrong"), false).is_err());
+
+    let mut admin = connect(addr, "admin", "admin-pw");
+    let ddl = admin
+        .query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL)")
+        .unwrap();
+    assert!(ddl.error.is_none(), "{:?}", ddl.error);
+    let mut client = connect(addr, "app", "app-pw");
+
+    // Extended query protocol with positional parameters.
+    for id in 1..=24_i64 {
+        let out = client
+            .query_extended(
+                "INSERT INTO items VALUES ($1, $2, $3)",
+                &[
+                    Some(&id.to_string()),
+                    Some(&format!("item-{id}")),
+                    Some(&(id * 10).to_string()),
+                ],
+            )
+            .unwrap();
+        assert!(out.error.is_none(), "insert {id}: {:?}", out.error);
+    }
+    let point = client
+        .query_extended(
+            "SELECT name, qty FROM items WHERE id = $1",
+            &[Some("7")],
+        )
+        .unwrap();
+    assert_eq!(point.error, None);
+    assert_eq!(point.rows, vec![vec![Some("item-7".into()), Some("70".into())]]);
+
+    let count = client.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(count.rows, vec![vec![Some("24".into())]]);
+
+    // Unsupported SQL maps to SQLSTATE 0A000; read-only role denies writes with 42501.
+    let join = client
+        .query("SELECT * FROM items JOIN items AS b ON items.id = b.id")
+        .unwrap();
+    assert_eq!(join.error.as_ref().unwrap().0, "0A000");
+    let mut ro = connect(addr, "ro", "ro-pw");
+    let denied = ro
+        .query("INSERT INTO items VALUES (100, 'no', 1)")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+    let allowed = ro.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(allowed.rows, vec![vec![Some("24".into())]]);
+
+    // RLS/tenant policies fail closed in sharded PGWire.
+    let mut rls = connect(addr, "rls", "rls-pw");
+    let rls_denied = rls.query("SELECT id FROM items WHERE id = 1").unwrap();
+    assert_eq!(rls_denied.error.as_ref().unwrap().0, "42501");
+    assert!(rls_denied.error.as_ref().unwrap().1.contains("row-level"));
+
+    // Explicit transaction buffered and aborted; ROLLBACK leaves no rows.
+    client.query("BEGIN").unwrap();
+    let tag = client.query("INSERT INTO items VALUES (50, 'rollback', 1)").unwrap();
+    assert!(tag.error.is_none());
+    let rb = client.query("ROLLBACK").unwrap();
+    assert_eq!(rb.commands, vec!["ROLLBACK"]);
+    assert_eq!(
+        client
+            .query("SELECT COUNT(*) FROM items WHERE id = 50")
+            .unwrap()
+            .rows,
+        vec![vec![Some("0".into())]]
+    );
+
+    // Aborted transaction requires ROLLBACK and ignores further statements (25P02).
+    client.query("BEGIN").unwrap();
+    let dup = client
+        .query("INSERT INTO items VALUES (1, 'dup', 1)")
+        .unwrap();
+    // Duplicate is detected at COMMIT (buffered); force an immediate error via unsupported txn statement.
+    assert!(dup.error.is_none());
+    let bad_ddl = client
+        .query("SELECT * FROM items JOIN items AS b ON items.id = b.id")
+        .unwrap();
+    assert_eq!(bad_ddl.error.as_ref().unwrap().0, "0A000");
+    let ignored = client.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(ignored.error.as_ref().unwrap().0, "25P02");
+    let rb = client.query("ROLLBACK").unwrap();
+    assert_eq!(rb.commands, vec!["ROLLBACK"]);
+
+    // Cross-shard explicit transaction commits atomically via 2PC; rows span shards.
+    client.query("BEGIN").unwrap();
+    for id in 100..=130_i64 {
+        let out = client
+            .query_extended(
+                "INSERT INTO items VALUES ($1, $2, $3)",
+                &[Some(&id.to_string()), Some("txn"), Some("5")],
+            )
+            .unwrap();
+        assert!(out.error.is_none(), "{out:?}");
+    }
+    let commit = client.query("COMMIT").unwrap();
+    assert_eq!(commit.error, None);
+    assert_eq!(commit.commands, vec!["COMMIT"]);
+    let total = client.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(total.rows, vec![vec![Some("55".into())]]);
+
+    // Graceful stop rejects new connections and checkpoints state; restart persists rows.
+    server.stop().unwrap();
+    assert!(TcpStream::connect(addr).is_err());
+    let mut server2 = start_pg(&shards, &coords, pg_config());
+    let addr2 = server2.local_pg_addr().unwrap();
+    let mut client2 = connect(addr2, "app", "app-pw");
+    let persisted = client2.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(persisted.rows, vec![vec![Some("55".into())]]);
+    let p = client2
+        .query("SELECT name FROM items WHERE id = 120")
+        .unwrap();
+    assert_eq!(p.rows, vec![vec![Some("txn".into())]]);
+    server2.stop().unwrap();
+}

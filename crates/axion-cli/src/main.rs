@@ -41,6 +41,7 @@ pub(crate) fn print_usage() {
          USAGE:\n\
          \taxion sim [--seed <u64>] [--cycles <usize>]\n\
          \taxion cluster-sim [--nodes <usize>] [--ticks <u64>] [--seed <u64>]\n\
+         \taxion cluster status --addr <host:port> [--addr ...] [--token <token>|--token-file <path>|--token-env <var>] [--timeout-ms <ms>] [--json]\n\
          \taxion bench [--ops <usize>] [--batch-size <usize>]\n\
          \taxion serve [--config <path>] [options]\n\
          \taxion verify [--data-dir <path>] [--prefix <name>] [--repair] [--salvage]\n\
@@ -131,6 +132,14 @@ pub(crate) fn print_usage() {
          	--cluster-shard-dir <path>       Explicit shard data dir (repeatable; overrides generated shard dirs)
 \
          	--cluster-coordinator-dir <path> Mirrored coordinator journal dir (repeatable; majority quorum; default <cluster-data-dir>/coordinator)
+             --cluster-pg-addr <host:port>   Sharded PGWire listener (requires profile cluster; reuses users/tls/require_auth/QoS/limits; PG-only or alongside cluster-http-addr)\n\
+             --cluster-control-addr <host:port> Networked Raft control-plane listener (peer+client TCP; requires --cluster-node-id; non-loopback requires --cluster-token)\n\
+             --cluster-node-id <n>          Stable control-plane node id (> 0; required with --cluster-control-addr)\n\
+             --cluster-peer <id=addr>        Control-plane peer mapping (repeatable; self may be omitted)\n\
+             --cluster-token <token>|--cluster-token-file <path>|--cluster-token-env <var>  Control-plane shared bearer token\n\
+             --cluster-control-data-dir <path> Control-plane Raft state dir (default <cluster-data-dir>/control-<node_id>)\n\
+             --cluster-shard-replica <shard=addr> Synchronous shard replica endpoint (repeatable; non-loopback requires --cluster-replica-token)\n\
+             --cluster-replica-token <token>|--cluster-replica-token-file <path>|--cluster-replica-token-env <var>  Shard replication token\n\
 \
          \t--sync-addr <host:port>  Optional local-first sync HTTP/WS/SSE authority listener (requires profile sync; non-loopback requires sync token or sync TLS unless --allow-insecure)\n\
          \t--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; encrypted when data_key_* is set; mirrored into SQL tables for backup/HA)\n\
@@ -147,8 +156,8 @@ pub(crate) fn print_usage() {
          	--sync-tls-ca <pem>       Sync mTLS client CA certificate (with --sync-tls-require for mandatory client certs)\n\
          	--sync-tls-require        Require verified sync client certificates (mTLS; requires --sync-tls-ca)\n\
          	--sync-auth-max-failures <n> --sync-auth-failure-window-secs <n> --sync-auth-lockout-secs <n>  Sync bearer-auth failure lockout (defaults 10/300/30; max-failures 0 disables)\n\
-         		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); analytics json keys: `analytics_addr`, `analytics_token`, `analytics_token_file`, `analytics_token_env`; sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`; cluster json keys: `cluster_http_addr`, `cluster_shard_count`, `cluster_shard_dirs`, `cluster_data_dir`, `cluster_coordinator_dirs`.\n\
-         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, cluster, analytics, graph, compiler, hybrid, and hybrid-lakehouse. Profiles containing ha/cluster require complete --ha-* configuration and start HA when no sharded cluster options are configured; sharded cluster mode (cluster_http_addr/cluster_shard_count/cluster_shard_dirs) requires profile cluster and starts a dedicated SQL HTTP listener over SqlShardCluster without HA/PGWire; server with explicit --ha-* flags remains supported; analytics starts the optional read-only analytics HTTP listener (--analytics-addr, optional --analytics-token*) when configured and requires profile analytics; profile hybrid routes eligible single-table SELECTs through warm/cold projections over PGWire, SQL HTTP, and the analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ (including mutations/transactions) is available through the embedded facade, `axion graph query|exec|plan`, and PGWire/SQL HTTP when the `graph` capability is enabled, with RBAC/read-only/RLS fail-closed checks.\n\
+                 --profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); analytics json keys: `analytics_addr`, `analytics_token`, `analytics_token_file`, `analytics_token_env`; sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`; cluster json keys: `cluster_http_addr`, `cluster_pg_addr`, `cluster_shard_count`, `cluster_shard_dirs`, `cluster_data_dir`, `cluster_coordinator_dirs`, `cluster_control_addr`, `cluster_node_id`, `cluster_peers`, `cluster_token*`, `cluster_control_data_dir`, `cluster_shard_replicas`, `cluster_replica_token*`.\n\
+                 Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, cluster, analytics, graph, compiler, hybrid, and hybrid-lakehouse. Profiles containing ha/cluster require complete --ha-* configuration and start HA when no sharded cluster options are configured; sharded cluster mode (cluster_http_addr and/or cluster_pg_addr plus cluster_shard_count/cluster_shard_dirs) requires profile cluster and starts dedicated sharded SQL HTTP and/or PGWire listeners over SqlShardCluster without HA; optional `cluster_control_*` starts a networked Raft metadata/2PC control plane and `cluster_shard_replicas` enables bounded synchronous shard replication; server with explicit --ha-* flags remains supported; analytics starts the optional read-only analytics HTTP listener (--analytics-addr, optional --analytics-token*) when configured and requires profile analytics; profile hybrid routes eligible single-table SELECTs through warm/cold projections over PGWire, SQL HTTP, and the analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ (including mutations/transactions) is available through the embedded facade, `axion graph query|exec|plan`, and PGWire/SQL HTTP when the `graph` capability is enabled, with RBAC/read-only/RLS fail-closed checks.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
@@ -1391,6 +1400,17 @@ fn main() {
                 report.io_errors_injected,
                 report.elapsed_ms,
             );
+        }
+        "cluster" => {
+            let result = match args.get(1).map(String::as_str) {
+                Some("status") => serve::run_cluster_status(&args[2..]),
+                Some("replica") => serve::run_cluster_replica(&args[2..]),
+                _ => Err("usage: axion cluster status --addr <host:port> [--addr ...] [--token ...|--token-file ...|--token-env ...] [--timeout-ms <ms>] [--json] | axion cluster replica --shard <n> --addr <host:port> --data-dir <dir> [--token ...]".to_string()),
+            };
+            if let Err(err) = result {
+                eprintln!("Error: {err}");
+                process::exit(2);
+            }
         }
         "cluster-sim" => {
             let (nodes, ticks, seed) = match parse_cluster_sim_args(&args[1..]) {

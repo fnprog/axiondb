@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use axion_pgwire::{load_client_tls_config, PgClient};
+
 fn axion() -> Command {
     Command::new(env!("CARGO_BIN_EXE_axion"))
 }
@@ -331,4 +333,271 @@ fn sharded_cluster_config_fails_closed_before_bind_or_data_dir_creation() {
         assert!(stderr.contains(needle), "extra={extra} stderr={stderr}");
         assert!(!data_dir.exists(), "data dir created for invalid config {extra}");
     }
+}
+
+
+#[cfg(unix)]
+#[test]
+fn sharded_pgwire_cluster_tls_scram_control_plane_status_and_restart() {
+    let dir = TempDir::new("pg_e2e");
+    let data_dir = dir.path().join("data");
+    let cert = dir.path().join("server_cert.pem");
+    let key = dir.path().join("server_key.pem");
+    let ca = dir.path().join("ca_cert.pem");
+    fs::write(&cert, include_bytes!("fixtures/server_cert.pem")).unwrap();
+    fs::write(&key, include_bytes!("fixtures/server_key.pem")).unwrap();
+    fs::write(&ca, include_bytes!("fixtures/ca_cert.pem")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_shard_count":2,"cluster_control_addr":"127.0.0.1:0","cluster_node_id":1,"cluster_token":"ctl-token","users":["alice:admin:pw"],"tls_cert":{},"tls_key":{},"require_tls":true,"shutdown_grace_ms":500}}"#,
+            json_string(data_dir.to_str().unwrap()),
+            json_string(cert.to_str().unwrap()),
+            json_string(key.to_str().unwrap()),
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert!(
+        first.starts_with("AxionDB sharded PGWire listening on 127.0.0.1:"),
+        "unexpected startup line: {first:?}"
+    );
+    let pg_addr = first
+        .split_once("listening on ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    let mut control_line = String::new();
+    stdout.read_line(&mut control_line).unwrap();
+    assert!(
+        control_line.starts_with("AxionDB cluster control plane listening on 127.0.0.1:"),
+        "unexpected control line: {control_line:?}"
+    );
+    let control_addr = control_line
+        .split_once("listening on ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+
+    // Plaintext startup fails closed when TLS is required.
+    let plain = PgClient::connect_with_password(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "alice",
+        "axiondb",
+        Some("pw"),
+        false,
+    );
+    assert!(plain.is_err());
+
+    let tls = load_client_tls_config(include_bytes!("fixtures/ca_cert.pem")).unwrap();
+    let stream = TcpStream::connect(&pg_addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut client = PgClient::connect_tls(stream, "alice", "axiondb", Some("pw"), tls, "localhost").unwrap();
+    let ddl = client
+        .query("CREATE TABLE items (id INT PRIMARY KEY, note TEXT NOT NULL)")
+        .unwrap();
+    assert!(ddl.error.is_none(), "{:?}", ddl.error);
+    let mut values = Vec::new();
+    for id in 1..=20_i64 {
+        values.push(format!("({id}, 'row-{id}')"));
+    }
+    let inserted = client
+        .query(&format!("INSERT INTO items VALUES {}", values.join(", ")))
+        .unwrap();
+    assert!(inserted.error.is_none(), "{:?}", inserted.error);
+    let rows = client
+        .query("SELECT note FROM items WHERE id = 17")
+        .unwrap();
+    assert_eq!(rows.rows, vec![vec![Some("row-17".to_string())]]);
+    let count = client.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(count.rows, vec![vec![Some("20".to_string())]]);
+
+    // CLI diagnostics query the live control plane node.
+    let status_output = axion()
+        .arg("cluster")
+        .arg("status")
+        .arg("--addr")
+        .arg(&control_addr)
+        .arg("--token")
+        .arg("ctl-token")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        status_output.status.success(),
+        "cluster status failed: {}",
+        String::from_utf8_lossy(&status_output.stderr)
+    );
+    let status_json = String::from_utf8_lossy(&status_output.stdout);
+    assert!(status_json.contains("\"role\":\"leader\""), "{status_json}");
+    assert!(status_json.contains("\"node_id\":1"), "{status_json}");
+    assert!(status_json.contains("\"term\":"), "{status_json}");
+    assert!(status_json.contains("\"epoch\":"), "{status_json}");
+    assert!(status_json.contains("\"high_water\":1"), "{status_json}");
+    // Wrong token fails closed for diagnostics too.
+    let bad_status = axion()
+        .arg("cluster")
+        .arg("status")
+        .arg("--addr")
+        .arg(&control_addr)
+        .arg("--token")
+        .arg("wrong")
+        .output()
+        .unwrap();
+    assert!(!bad_status.status.success());
+
+    client.close().unwrap();
+    drop(stdout);
+    stop_gracefully(&mut child);
+
+    // Restart from the same directories: sharded shard data and control metadata persist.
+    let mut child3 = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout3 = BufReader::new(child3.stdout.take().unwrap());
+    let mut line3 = String::new();
+    stdout3.read_line(&mut line3).unwrap();
+    assert!(line3.starts_with("AxionDB sharded PGWire listening on 127.0.0.1:"), "{line3:?}");
+    let pg_addr2 = line3
+        .split_once("listening on ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    let tls2 = load_client_tls_config(include_bytes!("fixtures/ca_cert.pem")).unwrap();
+    let stream2 = TcpStream::connect(&pg_addr2).unwrap();
+    stream2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut client2 = PgClient::connect_tls(stream2, "alice", "axiondb", Some("pw"), tls2, "localhost").unwrap();
+    let persisted = client2.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(persisted.rows, vec![vec![Some("20".to_string())]]);
+    drop(client2);
+    drop(stdout3);
+    stop_gracefully(&mut child3);
+}
+
+
+#[cfg(unix)]
+#[test]
+fn sharded_cluster_bounded_sync_shard_replication_and_failover_promotion() {
+    let dir = TempDir::new("repl_e2e");
+    let data_dir = dir.path().join("data");
+    let mut replicas = Vec::new();
+    let mut replica_dirs = Vec::new();
+    let mut replica_addrs = Vec::new();
+    for shard in 0..2usize {
+        let rdir = dir.path().join(format!("replica-{shard}"));
+        replica_dirs.push(rdir.clone());
+        let mut child = axion()
+            .arg("cluster")
+            .arg("replica")
+            .arg("--shard")
+            .arg(shard.to_string())
+            .arg("--addr")
+            .arg("127.0.0.1:0")
+            .arg("--data-dir")
+            .arg(&rdir)
+            .arg("--token")
+            .arg("repl-token")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert!(
+            line.starts_with("AxionDB shard replica listening on 127.0.0.1:"),
+            "replica startup failed: {line:?}"
+        );
+        let addr = line
+            .split_once("listening on ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap()
+            .to_string();
+        replica_addrs.push(addr);
+        replicas.push((child, stdout));
+    }
+    let remote = format!(
+        r#"["0={}","1={}"]"#,
+        replica_addrs[0], replica_addrs[1]
+    );
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"cluster","cluster_http_addr":"127.0.0.1:0","cluster_shard_count":2,"sql_http_token":"shard-token","cluster_shard_replicas":{},"cluster_replica_token":"repl-token","shutdown_grace_ms":500}}"#,
+            json_string(data_dir.to_str().unwrap()),
+            remote
+        ),
+    );
+    let (mut primary, _stdout, addr) = spawn_serve(&config, "repl_primary");
+    let token = Some("shard-token");
+    let (status, body) = post_query(
+        &addr,
+        token,
+        r#"{"sql":"CREATE TABLE items (id INT PRIMARY KEY, note TEXT NOT NULL)"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    // Insert rows that span both shard groups.
+    let mut values = Vec::new();
+    for id in 1..=20_i64 {
+        values.push(format!("({id}, 'row-{id}')"));
+    }
+    let sql = format!("INSERT INTO items VALUES {}", values.join(", "));
+    let (status, body) = post_query(
+        &addr,
+        token,
+        &format!("{{\"sql\":{}}}", json_string(&sql)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post_query(&addr, token, r#"{"sql":"SELECT COUNT(*) FROM items"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("20"), "{body}");
+    stop_gracefully(&mut primary);
+
+    // Replicas received synchronous frames; stop them and promote their data
+    // directories as the new primary shard dirs.
+    for (mut child, stdout) in replicas {
+        drop(stdout);
+        stop_gracefully(&mut child);
+    }
+    let promote_config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"cluster","cluster_http_addr":"127.0.0.1:0","cluster_shard_dirs":[{},{}],"cluster_coordinator_dirs":[{}],"sql_http_token":"shard-token","shutdown_grace_ms":500}}"#,
+            json_string(dir.path().join("promoted-meta").to_str().unwrap()),
+            json_string(replica_dirs[0].to_str().unwrap()),
+            json_string(replica_dirs[1].to_str().unwrap()),
+            json_string(dir.path().join("promoted-coord").to_str().unwrap()),
+        ),
+    );
+    let (mut promoted, _stdout, paddr) = spawn_serve(&promote_config, "promoted");
+    let (status, body) = post_query(&paddr, token, r#"{"sql":"SELECT COUNT(*) FROM items"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("20"), "{body}");
+    let (status, body) = post_query(
+        &paddr,
+        token,
+        r#"{"sql":"SELECT note FROM items WHERE id = 13"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("row-13"), "{body}");
+    stop_gracefully(&mut promoted);
 }

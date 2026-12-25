@@ -820,6 +820,92 @@ fn resolve_result_formats(codes: &[i16], columns: usize) -> Result<Vec<i16>, Str
 
 type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
 
+/// Result returned by a custom PGWire backend callback:
+/// `(query results or schema error, transaction status byte I/T/E)`.
+pub type PgBackendOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
+
+/// Reusable PostgreSQL Wire Protocol v3 connection frontend for non-`TableEngine`
+/// backends (for example the sharded SQL cluster router). It reuses the same
+/// startup/SCRAM/API-key/JWT/LDAP/TLS authentication, RBAC/read-only/RLS policy
+/// checks, simple and extended query protocol, parameter binding, COPY, QoS,
+/// audit and metrics paths as [`crate::PgServer`]; only SQL execution is delegated
+/// to the caller's callback. Transaction state is tracked by the backend through
+/// the returned status byte.
+pub struct PgBackendServer {
+    config: PgServerConfig,
+    audit: Arc<AuditLog>,
+    metrics: Arc<Metrics>,
+    auth_limiter: Arc<AuthRateLimiter>,
+}
+
+impl PgBackendServer {
+    pub fn new(config: PgServerConfig) -> io::Result<Self> {
+        crate::admin_auth::validate_admin_auth(&config.admin_token, &config.admin_tokens)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        if config.audit_max_entries == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit_max_entries must be > 0",
+            ));
+        }
+        if config.max_pending_queries == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_pending_queries must be > 0",
+            ));
+        }
+        let log = AuditLog::new();
+        log.set_max_entries(config.audit_max_entries);
+        let audit = Arc::new(log);
+        let metrics = Arc::new(Metrics::new());
+        metrics.set("pgwire_connections_active", &[], 0);
+        metrics.set(
+            "pgwire_connections_limit",
+            &[],
+            config.max_connections.unwrap_or(0) as u64,
+        );
+        let auth_limiter = Arc::new(AuthRateLimiter::new(
+            config.auth_max_failures,
+            config.auth_failure_window_secs,
+            config.auth_lockout_secs,
+        ));
+        Ok(Self {
+            config,
+            audit,
+            metrics,
+            auth_limiter,
+        })
+    }
+
+    pub fn config(&self) -> &PgServerConfig {
+        &self.config
+    }
+
+    pub fn audit_log(&self) -> Arc<AuditLog> {
+        Arc::clone(&self.audit)
+    }
+
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Serves one already-accepted PostgreSQL connection using the backend callback.
+    pub fn serve_stream<S, F>(&self, stream: S, execute_sql: F) -> io::Result<()>
+    where
+        S: Read + Write,
+        F: FnMut(u64, &str, &[RowFilter], ServiceClass) -> PgBackendOutcome,
+    {
+        serve_stream_config_with(
+            stream,
+            &self.config,
+            &self.audit,
+            Some(&self.metrics),
+            &self.auth_limiter,
+            execute_sql,
+        )
+    }
+}
+
 pub const DEFAULT_MAX_PENDING_QUERIES: usize = 1024;
 /// Cap the engine-lock hold of one group-commit batch while keeping FIFO batching fair.
 const MAX_GROUP_BATCH_JOBS: usize = 64;
