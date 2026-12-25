@@ -1,0 +1,10 @@
+[package]
+name = "axion-hybrid"
+version = "0.1.0"
+edition = "2021"
+description = "HybridTable: row TableEngine plus materialized .axcol columnar projections for AxionDB"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-columnar = { path = "../axion-columnar" }

@@ -714,6 +714,44 @@ results, and limitations are in [docs/inspiration-benchmarks.md](inspiration-ben
   tmpfs-only temporary files, no TPC-H/concurrency/durability tests; full methodology and
   tables in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
 
+## 4.3 `HybridTable` Row vs Columnar Projection (`axion-hybrid`)
+
+Phase 2 prototype benchmark (`crates/axion-hybrid/examples/hybrid_bench.rs`, release build) on a
+deterministic 5-column dataset (`id INT PK, grp INT, val INT, score FLOAT, name TEXT`) with
+`OsEnv` on tmpfs. Setup (`insert_rows`, `refresh`) is reported separately and untimed; each
+workload was verified by comparing the independent row oracle against the `.axcol` columnar
+result (identical result rows and checksums) before timing. Command:
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo run --release -p axion-hybrid \
+  --example hybrid_bench -- --rows 100000 --repeat 10 --seed 42 \
+  --json-out /tmp/hybrid-bench-100k.json
+```
+
+Linux x86_64 shared host, release, `--seed 42` (p50/p95/p99 in microseconds over the timed
+repeats; columnar includes manifest segment CRC verification plus `.axcol` projected decode):
+
+| Rows | Workload | Result rows | Row p50/p95/p99 (us) | Columnar p50/p95/p99 (us) | Col p50 speedup |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | filter_projection | 93 | 861 / 875 / 917 | 326 / 366 / 370 | 2.64x |
+| 10,000 | group_by_aggregate | 64 | 1,635 / 2,010 / 2,020 | 453 / 490 / 592 | 3.61x |
+| 10,000 | global_filtered_aggregate | 1 | 905 / 931 / 975 | 259 / 290 / 303 | 3.49x |
+| 10,000 | top_k_100 | 100 | 2,760 / 2,845 / 2,856 | 433 / 471 / 547 | 6.37x |
+| 100,000 | filter_projection | 786 | 18,007 / 23,649 / 23,649 | 7,054 / 11,559 / 11,559 | 2.55x |
+| 100,000 | group_by_aggregate | 64 | 23,572 / 24,311 / 24,311 | 6,035 / 6,656 / 6,656 | 3.91x |
+| 100,000 | global_filtered_aggregate | 1 | 17,108 / 17,646 / 17,646 | 4,457 / 5,229 / 5,229 | 3.84x |
+| 100,000 | top_k_100 | 100 | 47,128 / 52,971 / 52,971 | 6,795 / 7,134 / 7,134 | 6.94x |
+
+At 100,000 rows: `insert_rows` setup 151.12 ms, `refresh` 37.10 ms, `.axcol` segment 6,762,674
+bytes. Workload definitions: `filter_projection` (`grp = 7 AND val >= 500000`, project
+`id,val,score`), `group_by_aggregate` (group by `grp`, `COUNT/SUM/MIN/MAX/AVG(val)`),
+`global_filtered_aggregate` (`val >= 900000`, same aggregates), `top_k_100` (order by `val DESC,
+id ASC`, limit 100, project `id,val,name`). All result checksums matched between paths. Caveats:
+in-process single-node comparisons on tmpfs with shared host load, repeated only 10–20 times;
+columnar currently performs a manifest CRC read plus a projected decode read; no caching,
+incremental materialization, concurrency, joins, zone maps, or Parquet/lakehouse tier is
+included. Treat numbers as a prototype baseline, not a DuckDB/DataFusion envelope claim.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

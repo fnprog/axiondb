@@ -264,6 +264,17 @@ Availability must be designed into the table/catalog/log contracts from day one,
   stays dependency-free and within latency/memory budgets; no regressions in existing tests.
 
 ### Phase 2 — Unified HTAP table + analytics tier
+- **Status (2026-12-25)**: prototype `HybridTable` landed in `crates/axion-hybrid` (std-only,
+  deterministic): row `TableEngine` + checksummed `.axcol` projection sidecars and atomic
+  manifests, all seven column types/NULLs, history-sequence/schema/row-count staleness with
+  corrupt/stale row fallback, explicit/auto `after_changes`/`interval_ticks` refresh, projection
+  pushdown, vectorized filter/aggregate/top-K, `prepare_select` routing helper, independent row
+  oracle verification, and a release row-vs-columnar benchmark (10k/100k rows, 2.5x–6.9x p50 wins;
+  see [hybrid-table.md](hybrid-table.md) and [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-axion-hybrid)).
+  Remaining for this phase: SQL planner/executor routing of SQL `SELECT` plans (not just
+  `AnalyticalQuery`), incremental/segmented projections, zone maps/late materialization,
+  lakehouse/Parquet/DataFusion tier wiring, background materializer/compaction, hybrid
+  time-travel/snapshot semantics across tiers, and search/vector transactional maintenance.
 - Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
   segments; row→columnar projections/materialization via commit LSN; SQL planner chooses
   columnar/DataFusion/row paths with projection/predicate pushdown, zone maps, late
@@ -370,8 +381,10 @@ all queues/caches/retention bounded and observable; large sorts/joins spill or s
    `ReplicationLog`, `Capability`; add manifest encode/decode/versioning skeleton.
 3. Add `profile` resolution in `axion serve`/library (compile-time feature check + runtime config
    JSON) and unify config schema with docs/generated help.
-4. Prototype `HybridTable` read path: row snapshot scan + columnar/lakehouse batch scan behind
-   one query path; benchmark and correctness oracle.
+4. **Done (prototype):** `HybridTable` row + `.axcol` columnar scan/filter/aggregate/top-K
+   behind one query path with manifest freshness/fallback, oracle, and benchmark
+   (`crates/axion-hybrid`, [docs/hybrid-table.md](hybrid-table.md)); lakehouse batch path and
+   SQL planner routing remain.
 5. Extend `axion-compiler` from `axion-codegen` to emit a minimal `AxionManifest` (schema,
    PK/unique/secondary indexes, RLS policy, generated SDK types) and validate on reopen.
 6. Availability contract PR: wrap `axion-ha` behind `ReplicationLog`/`AvailabilityFabric`,

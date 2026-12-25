@@ -467,6 +467,15 @@ name = "axion-hal"
 version = "0.1.0"
 
 [[package]]
+name = "axion-hybrid"
+version = "0.1.0"
+dependencies = [
+ "axion-columnar",
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-lakehouse"
 version = "0.1.0"
 dependencies = [
