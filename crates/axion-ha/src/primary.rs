@@ -3,7 +3,7 @@
 //! allowing SQL results to reach clients.
 
 use std::collections::BTreeMap;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -36,6 +36,10 @@ struct PrimaryInner {
     fenced_reason: Option<String>,
     local_lsn: u64,
     last_error: String,
+    lease_until: Option<Instant>,
+    lease_epoch: u64,
+    lease_persisted_ms: u64,
+    lease_renewals: u64,
 }
 
 pub struct PrimaryShared {
@@ -50,6 +54,9 @@ pub struct PrimaryShared {
     tls: Option<HaTls>,
     compact_after_entries: usize,
     compact_after_bytes: u64,
+    auto_election: bool,
+    heartbeat_interval: Duration,
+    leader_lease: Duration,
     inner: Mutex<PrimaryInner>,
     cv: Condvar,
     shutdown: Arc<AtomicBool>,
@@ -66,12 +73,26 @@ impl PrimaryShared {
         save_state(&self.state_dir, &inner.state)
     }
 
+    fn lease_valid_locked(&self, inner: &PrimaryInner, now: Instant) -> bool {
+        if !self.auto_election {
+            return true;
+        }
+        inner.fenced_reason.is_none()
+            && !inner.state.fenced_primary
+            && inner.lease_epoch == inner.state.epoch
+            && inner.lease_until.is_some_and(|until| now < until)
+    }
+
     fn fence_primary_locked(&self, inner: &mut PrimaryInner, reason: &str) {
         if inner.fenced_reason.is_none() {
             inner.fenced_reason = Some(reason.to_string());
         }
         inner.last_error = reason.to_string();
         inner.state.fenced_primary = true;
+        inner.state.lease_epoch = 0;
+        inner.state.lease_expires_at_ms = 0;
+        inner.lease_until = None;
+        inner.lease_epoch = 0;
         if let Err(err) = self.save_locked(inner) {
             eprintln!("axion-ha primary: failed to persist fenced state: {err}");
         }
@@ -98,6 +119,18 @@ impl PrimaryShared {
 
     pub fn status(&self) -> NodeStatus {
         let inner = self.lock();
+        let now = Instant::now();
+        let lease_valid = self.lease_valid_locked(&inner, now);
+        let lease_expires_in_ms = if self.auto_election {
+            inner
+                .lease_until
+                .map(|u| u.saturating_duration_since(now).as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let last_index = inner.state.last_index;
+        let local_lsn = inner.local_lsn;
         NodeStatus {
             node_id: self.node_id.clone(),
             role: inner.state.role,
@@ -125,6 +158,19 @@ impl PrimaryShared {
             compactions: inner.state.compactions,
             snapshot_index: inner.state.snapshot.map(|s| s.index).unwrap_or(0),
             snapshot_lsn: inner.state.snapshot.map(|s| s.lsn).unwrap_or(0),
+            read_only: false,
+            auto_election: self.auto_election,
+            applied_index: last_index,
+            applied_lsn: local_lsn,
+            primary_last_index: last_index,
+            primary_last_lsn: local_lsn,
+            primary_contact_age_ms: Some(0),
+            lag_entries: 0,
+            lease_valid,
+            lease_epoch: inner.lease_epoch,
+            lease_expires_in_ms,
+            elections_started: 0,
+            failovers: 0,
         }
     }
 
@@ -153,6 +199,11 @@ impl PrimaryShared {
             let reason = "primary is fenced".to_string();
             self.fence_primary_locked(&mut inner, &reason);
             return Err(HaError::Fenced(reason));
+        }
+        if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+            let reason = "leader lease expired (quorum lost); refusing write".to_string();
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Quorum(reason));
         }
         let mut expected_lsn = inner.local_lsn;
         for frame in frames {
@@ -204,6 +255,11 @@ impl PrimaryShared {
             if let Some(reason) = &inner.fenced_reason {
                 return Err(HaError::Fenced(reason.clone()));
             }
+            if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+                let reason = "leader lease expired while awaiting quorum (write not acknowledged; primary fenced)".to_string();
+                self.fence_primary_locked(&mut inner, &reason);
+                return Err(HaError::Quorum(reason));
+            }
             let acks = inner
                 .sessions
                 .values()
@@ -214,6 +270,11 @@ impl PrimaryShared {
                 })
                 .count();
             if acks >= required_standbys {
+                if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+                    let reason = "leader lease expired before commit acknowledgement (write not acknowledged; primary fenced)".to_string();
+                    self.fence_primary_locked(&mut inner, &reason);
+                    return Err(HaError::Quorum(reason));
+                }
                 return Ok(());
             }
             let now = Instant::now();
@@ -238,7 +299,9 @@ impl PrimaryShared {
         let mut persist = false;
         let mut grant = false;
         let mut reason = String::new();
-        if req.candidate_id == self.node_id {
+        if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+            reason = "fenced primary refuses votes".to_string();
+        } else if req.candidate_id == self.node_id {
             reason = "cannot vote for self".to_string();
         } else if req.target_epoch < inner.state.epoch {
             reason = format!(
@@ -258,6 +321,10 @@ impl PrimaryShared {
                     );
                     inner.fenced_reason = Some(reason.clone());
                     inner.state.fenced_primary = true;
+                    inner.state.lease_epoch = 0;
+                    inner.state.lease_expires_at_ms = 0;
+                    inner.lease_until = None;
+                    inner.lease_epoch = 0;
                     inner.last_error = reason;
                     for session in inner.sessions.values_mut() {
                         session.alive = false;
@@ -629,6 +696,9 @@ fn joined_session(
     let _ = stream.set_write_timeout(Some(shared.io_timeout));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
     let mut sent = baseline_index;
+    let mut last_heartbeat = Instant::now()
+        .checked_sub(shared.heartbeat_interval)
+        .unwrap_or_else(Instant::now);
     'session: loop {
         if shared.shutdown.load(Ordering::SeqCst)
             || stop.load(Ordering::SeqCst)
@@ -672,6 +742,26 @@ fn joined_session(
                 break 'session;
             }
             sent = entry.index;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(last_heartbeat) >= shared.heartbeat_interval {
+            let hb = {
+                let inner = shared.lock();
+                if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                    return;
+                }
+                HeartbeatFrame {
+                    epoch: inner.state.epoch,
+                    leader_id: shared.node_id.clone(),
+                    last_index: inner.state.last_index,
+                    last_log_epoch: inner.state.last_log_epoch,
+                    local_lsn: inner.local_lsn,
+                }
+            };
+            if write_frame(&mut stream, MSG_HEARTBEAT, &encode_heartbeat(&hb)).is_err() {
+                break 'session;
+            }
+            last_heartbeat = now;
         }
         match read_frame(&mut stream) {
             Ok((MSG_ACK, ack_body)) => {
@@ -1167,9 +1257,15 @@ impl HaPrimary {
         state.last_index = log_last_index;
         state.last_log_epoch = log_last_epoch;
         state.local_lsn = log_last_lsn;
+        if cfg.auto_election {
+            state.lease_epoch = state.epoch;
+            state.lease_expires_at_ms = crate::now_unix_ms()
+                .saturating_add(cfg.leader_lease.as_millis().min(u64::MAX as u128) as u64);
+        }
         save_state(&cfg.state_dir, &state)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let state_lease_expires = state.lease_expires_at_ms;
         let shared = Arc::new(PrimaryShared {
             node_id: cfg.node_id.clone(),
             token: token.clone(),
@@ -1182,6 +1278,9 @@ impl HaPrimary {
             tls,
             compact_after_entries: cfg.compact_after_entries,
             compact_after_bytes: cfg.compact_after_bytes,
+            auto_election: cfg.auto_election,
+            heartbeat_interval: cfg.heartbeat_interval.max(Duration::from_millis(10)),
+            leader_lease: cfg.leader_lease,
             inner: Mutex::new(PrimaryInner {
                 state,
                 entries,
@@ -1190,12 +1289,25 @@ impl HaPrimary {
                 fenced_reason: None,
                 local_lsn: log_last_lsn,
                 last_error: String::new(),
+                lease_until: cfg
+                    .auto_election
+                    .then(|| Instant::now() + cfg.leader_lease),
+                lease_epoch: 0,
+                lease_persisted_ms: state_lease_expires,
+                lease_renewals: 0,
             }),
             cv: Condvar::new(),
             shutdown: Arc::clone(&shutdown),
         });
 
-        let local_epoch = shared.lock().state.epoch;
+        let local_epoch = {
+            let mut inner = shared.lock();
+            let epoch = inner.state.epoch;
+            if inner.lease_until.is_some() {
+                inner.lease_epoch = epoch;
+            }
+            epoch
+        };
         let probe_timeout = cfg.io_timeout.min(Duration::from_millis(250));
         for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
             if let Ok(status) = crate::query_status_tls(
@@ -1224,8 +1336,7 @@ impl HaPrimary {
             }
         }
 
-        let listener = TcpListener::bind(&cfg.listen)
-            .map_err(|e| HaError::Io(format!("bind HA listener {}: {e}", cfg.listen)))?;
+        let listener = crate::bind_ha_listener(&cfg.listen)?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| HaError::Io(format!("HA local_addr: {e}")))?;
@@ -1259,7 +1370,11 @@ impl HaPrimary {
         });
         let probe_shared = Arc::clone(&shared);
         let probe_shutdown = Arc::clone(&shutdown);
-        let probe_interval = cfg.probe_interval.max(Duration::from_millis(20));
+        let probe_interval = if shared.auto_election {
+            cfg.probe_interval.min(shared.heartbeat_interval).max(Duration::from_millis(20))
+        } else {
+            cfg.probe_interval.max(Duration::from_millis(20))
+        };
         let probe_token = token.clone();
         let probe_handle = thread::spawn(move || loop {
             let mut slept = Duration::ZERO;
@@ -1267,7 +1382,7 @@ impl HaPrimary {
                 if probe_shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                let step = Duration::from_millis(25).min(probe_interval - slept);
+                let step = Duration::from_millis(20).min(probe_interval - slept);
                 thread::sleep(step);
                 slept += step;
             }
@@ -1275,7 +1390,16 @@ impl HaPrimary {
                 return;
             }
             let local_epoch = probe_shared.lock().state.epoch;
-            let timeout = Duration::from_millis(250).min(probe_shared.io_timeout);
+            let peer_count = probe_shared.peers.len().saturating_sub(1).max(1);
+            let timeout = if probe_shared.auto_election {
+                (probe_shared.leader_lease / (2 * peer_count as u32))
+                    .max(Duration::from_millis(15))
+                    .min(probe_shared.io_timeout)
+            } else {
+                Duration::from_millis(250).min(probe_shared.io_timeout)
+            };
+            let mut reachable = 1usize;
+            let mut competing_reason: Option<String> = None;
             for peer in probe_shared
                 .peers
                 .iter()
@@ -1293,19 +1417,61 @@ impl HaPrimary {
                             && status.epoch >= local_epoch
                             && !status.fenced);
                     if competing {
-                        let reason = format!(
+                        competing_reason = Some(format!(
                             "observed peer {} at epoch {} role {}; fencing stale primary epoch {}",
                             peer.id,
                             status.epoch,
                             status.role_str(),
                             local_epoch
-                        );
-                        let mut inner = probe_shared.lock();
-                        if inner.state.epoch <= status.epoch {
-                            probe_shared.fence_primary_locked(&mut inner, &reason);
-                        }
+                        ));
                         break;
                     }
+                    if status.epoch >= local_epoch {
+                        reachable += 1;
+                    }
+                }
+            }
+            let mut inner = probe_shared.lock();
+            if let Some(reason) = competing_reason {
+                if inner.state.epoch <= local_epoch {
+                    probe_shared.fence_primary_locked(&mut inner, &reason);
+                }
+                continue;
+            }
+            if probe_shared.auto_election
+                && inner.fenced_reason.is_none()
+                && !inner.state.fenced_primary
+            {
+                let now = Instant::now();
+                if reachable >= probe_shared.quorum.majority {
+                    let expiry = now + probe_shared.leader_lease;
+                    inner.lease_until = Some(expiry);
+                    inner.lease_epoch = inner.state.epoch;
+                    inner.lease_renewals = inner.lease_renewals.saturating_add(1);
+                    let expiry_ms = crate::now_unix_ms()
+                        .saturating_add(probe_shared.leader_lease.as_millis().min(u64::MAX as u128) as u64);
+                    inner.state.lease_epoch = inner.state.epoch;
+                    inner.state.lease_expires_at_ms = expiry_ms;
+                    let half = (probe_shared.leader_lease.as_millis() / 2).max(1) as u64;
+                    let old_persisted = inner.lease_persisted_ms;
+                    if old_persisted == 0
+                        || expiry_ms.saturating_sub(old_persisted) >= half
+                    {
+                        match probe_shared.save_locked(&inner) {
+                            Ok(()) => inner.lease_persisted_ms = expiry_ms,
+                            Err(err) => {
+                                let reason = format!("failed to persist leader lease renewal: {err}");
+                                probe_shared.fence_primary_locked(&mut inner, &reason);
+                            }
+                        }
+                    }
+                } else if !probe_shared.lease_valid_locked(&inner, now) {
+                    let reason = format!(
+                        "leader lease expired: quorum unreachable ({reachable}/{} voters) after {} ms (primary fenced)",
+                        probe_shared.peers.len(),
+                        probe_shared.leader_lease.as_millis()
+                    );
+                    probe_shared.fence_primary_locked(&mut inner, &reason);
                 }
             }
         });
@@ -1337,6 +1503,51 @@ impl HaPrimary {
 
     pub fn replicate_frames(&self, frames: &[WalFrame]) -> Result<(), HaError> {
         self.shared.replicate_frames(frames)
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        self.status().last_index
+    }
+
+    pub fn applied_lsn(&self) -> u64 {
+        self.status().local_lsn
+    }
+
+    /// Waits until the primary's durable HA log has advanced to `target_index`.
+    pub fn wait_for_index(&self, target_index: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status();
+            if status.last_index >= target_index {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(HaError::Timeout(format!(
+                    "primary index {} did not reach {target_index} within {} ms",
+                    status.last_index,
+                    timeout.as_millis()
+                )));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn wait_for_lsn(&self, target_lsn: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status();
+            if status.local_lsn >= target_lsn {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(HaError::Timeout(format!(
+                    "primary LSN {} did not reach {target_lsn} within {} ms",
+                    status.local_lsn,
+                    timeout.as_millis()
+                )));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Checkpoints the current committed engine state into a durable HA snapshot,

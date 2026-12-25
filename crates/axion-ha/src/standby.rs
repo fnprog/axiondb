@@ -3,10 +3,10 @@
 //! crash-safe resume, answers promotion votes/status, and discovers the current
 //! primary when a preferred address is stale.
 
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,23 @@ use axion_hal::{crc32c, Crc32c, Environment};
 use axion_schema::TableEngine;
 use axion_storage::StorageEngine;
 
+use crate::primary::HaPrimary;
 use crate::proto::*;
 use crate::state::*;
 use crate::tls::{HaStream, HaTls};
-use crate::{constant_time_eq, HaConfig, HaError, HaRole};
+use crate::{constant_time_eq, HaConfig, HaError, HaRole, HaPeer, QuorumConfig};
 
 struct StandbyCore {
     state: NodeState,
     last_error: String,
+    last_primary_contact: Instant,
+    primary_last_index: u64,
+    primary_last_lsn: u64,
+    election_deadline: Instant,
+    campaign_round: u64,
+    elections_started: u64,
+    failovers: u64,
+    promoted: bool,
 }
 
 pub(crate) struct StandbyShared {
@@ -30,7 +39,14 @@ pub(crate) struct StandbyShared {
     state_dir: PathBuf,
     io_timeout: Duration,
     tls: Option<HaTls>,
+    peers: Vec<HaPeer>,
+    quorum: QuorumConfig,
+    auto_election: bool,
+    election_timeout: Duration,
+    leader_lease: Duration,
+    read_max_staleness: Option<Duration>,
     core: Mutex<StandbyCore>,
+    cv: Condvar,
 }
 
 impl StandbyShared {
@@ -49,8 +65,46 @@ impl StandbyShared {
         }
     }
 
-    fn status(&self) -> NodeStatus {
-        let core = self.lock();
+    fn status_from_core(&self, core: &StandbyCore) -> NodeStatus {
+        if core.promoted && core.state.role == ROLE_PRIMARY {
+            return NodeStatus {
+                node_id: self.node_id.clone(),
+                role: ROLE_STANDBY,
+                epoch: core.state.epoch,
+                fenced: false,
+                fenced_reason: "promoting".to_string(),
+                force_single: false,
+                base_index: core.state.base_index,
+                base_lsn: core.state.base_lsn,
+                last_index: core.state.last_index,
+                last_log_epoch: core.state.last_log_epoch,
+                local_lsn: core.state.local_lsn,
+                last_error: core.last_error.clone(),
+                compactions: core.state.compactions,
+                read_only: true,
+                auto_election: self.auto_election,
+                applied_index: core.state.last_index,
+                applied_lsn: core.state.local_lsn,
+                primary_last_index: core.primary_last_index,
+                primary_last_lsn: core.primary_last_lsn,
+                primary_contact_age_ms: Some(0),
+                lag_entries: 0,
+                lease_valid: false,
+                lease_epoch: 0,
+                lease_expires_in_ms: 0,
+                elections_started: core.elections_started,
+                failovers: core.failovers,
+                ..NodeStatus::default()
+            };
+        }
+        let now = Instant::now();
+        let contact_age_ms = now
+            .saturating_duration_since(core.last_primary_contact)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let lag_entries = core
+            .primary_last_index
+            .saturating_sub(core.state.last_index);
         NodeStatus {
             node_id: self.node_id.clone(),
             role: core.state.role,
@@ -69,6 +123,124 @@ impl StandbyShared {
             compactions: core.state.compactions,
             snapshot_index: core.state.snapshot.map(|s| s.index).unwrap_or(0),
             snapshot_lsn: core.state.snapshot.map(|s| s.lsn).unwrap_or(0),
+            read_only: core.state.role != ROLE_PRIMARY,
+            auto_election: self.auto_election,
+            applied_index: core.state.last_index,
+            applied_lsn: core.state.local_lsn,
+            primary_last_index: core.primary_last_index,
+            primary_last_lsn: core.primary_last_lsn,
+            primary_contact_age_ms: Some(contact_age_ms),
+            lag_entries,
+            lease_valid: false,
+            lease_epoch: core.state.lease_epoch,
+            lease_expires_in_ms: 0,
+            elections_started: core.elections_started,
+            failovers: core.failovers,
+        }
+    }
+
+    fn promoted(&self) -> bool {
+        let core = self.lock();
+        core.promoted || core.state.role == ROLE_PRIMARY
+    }
+
+    fn status(&self) -> NodeStatus {
+        let core = self.lock();
+        self.status_from_core(&core)
+    }
+
+    fn touch_primary(&self, core: &mut StandbyCore, observed_index: Option<u64>, observed_lsn: Option<u64>) {
+        let now = Instant::now();
+        core.last_primary_contact = now;
+        if !core.promoted {
+            core.election_deadline = now + election_timeout_for(self.election_timeout, &self.node_id, core.campaign_round);
+        }
+        if let Some(index) = observed_index {
+            if index > core.primary_last_index {
+                core.primary_last_index = index;
+            }
+        }
+        if let Some(lsn) = observed_lsn {
+            if lsn > core.primary_last_lsn {
+                core.primary_last_lsn = lsn;
+            }
+        }
+    }
+
+    fn wait_for_index(&self, target_index: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        let deadline = Instant::now() + timeout;
+        let mut core = self.lock();
+        loop {
+            if core.state.role == ROLE_PRIMARY || core.state.last_index >= target_index {
+                return Ok(self.status_from_core(&core));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HaError::Timeout(format!(
+                    "standby applied index {} did not reach {target_index} within {} ms",
+                    core.state.last_index,
+                    timeout.as_millis()
+                )));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(core, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            core = guard;
+        }
+    }
+
+    fn wait_for_lsn(&self, target_lsn: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        let deadline = Instant::now() + timeout;
+        let mut core = self.lock();
+        loop {
+            if core.state.role == ROLE_PRIMARY || core.state.local_lsn >= target_lsn {
+                return Ok(self.status_from_core(&core));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HaError::Timeout(format!(
+                    "standby applied LSN {} did not reach {target_lsn} within {} ms",
+                    core.state.local_lsn,
+                    timeout.as_millis()
+                )));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(core, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            core = guard;
+        }
+    }
+
+    fn check_read_staleness(&self) -> Result<(), HaError> {
+        let Some(max) = self.read_max_staleness else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + max;
+        let mut core = self.lock();
+        loop {
+            if core.state.role == ROLE_PRIMARY {
+                return Ok(());
+            }
+            let now = Instant::now();
+            let contact_age = now.saturating_duration_since(core.last_primary_contact);
+            let lag = core.primary_last_index.saturating_sub(core.state.last_index);
+            if contact_age <= max && lag == 0 {
+                return Ok(());
+            }
+            if now >= deadline {
+                return Err(HaError::Timeout(format!(
+                    "standby read exceeded max staleness {} ms: lag {lag} entries, last primary contact {} ms ago",
+                    max.as_millis(),
+                    contact_age.as_millis()
+                )));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(core, deadline.saturating_duration_since(now).min(Duration::from_millis(50)))
+                .unwrap_or_else(|p| p.into_inner());
+            core = guard;
         }
     }
 
@@ -77,7 +249,9 @@ impl StandbyShared {
         let mut persist = false;
         let mut grant = false;
         let mut reason = String::new();
-        if req.candidate_id == self.node_id {
+        if core.promoted || core.state.role == ROLE_PRIMARY {
+            reason = "node is promoting/primary; not granting votes as standby".to_string();
+        } else if req.candidate_id == self.node_id {
             reason = "cannot vote for self".to_string();
         } else if req.target_epoch < core.state.epoch {
             reason = format!(
@@ -88,6 +262,8 @@ impl StandbyShared {
             if req.target_epoch > core.state.epoch {
                 core.state.epoch = req.target_epoch;
                 core.state.voted_for.clear();
+                core.state.lease_epoch = 0;
+                core.state.lease_expires_at_ms = 0;
                 persist = true;
             }
             let voted_other = !core.state.voted_for.is_empty()
@@ -148,14 +324,12 @@ impl StandbyShared {
         if epoch > core.state.epoch {
             core.state.epoch = epoch;
             core.state.voted_for.clear();
+            core.state.lease_epoch = 0;
+            core.state.lease_expires_at_ms = 0;
             changed = true;
         }
-        if !core.state.voted_for.is_empty() && core.state.voted_for != primary_id {
-            return Err(HaError::Protocol(format!(
-                "competing primary {} in epoch {epoch}; already voted for {}",
-                primary_id, core.state.voted_for
-            )));
-        }
+        // A candidate that lost a same-epoch split vote may still have
+        // voted_for itself; the winner proved majority quorum, so follow it.
         if core.state.voted_for != primary_id {
             core.state.voted_for = primary_id.to_string();
             changed = true;
@@ -169,7 +343,22 @@ impl StandbyShared {
     fn set_error(&self, msg: String) {
         let mut core = self.lock();
         core.last_error = msg;
+        self.cv.notify_all();
     }
+}
+
+fn election_timeout_for(base: Duration, node_id: &str, round: u64) -> Duration {
+    let mut h = 1469598103934665603u64;
+    for b in node_id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h ^= round.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    let jitter_ms = (base.as_millis() / 2).max(1) as u64;
+    base + Duration::from_millis(h % jitter_ms)
 }
 
 fn send_error(stream: &mut HaStream, code: u16, msg: &str) {
@@ -387,8 +576,11 @@ where
     core.state.local_lsn = start.base_lsn;
     core.state.pending = None;
     core.state.snapshot = Some(meta);
+    core.primary_last_index = core.primary_last_index.max(start.base_index);
+    core.primary_last_lsn = core.primary_last_lsn.max(start.base_lsn);
     save_state(&shared.state_dir, &core.state).map_err(|e| e.to_string())?;
     core.last_error.clear();
+    shared.cv.notify_all();
     Ok(())
 }
 
@@ -466,6 +658,8 @@ where
                     ));
                 }
                 core.last_error.clear();
+                shared.touch_primary(&mut core, Some(reply.baseline_index), Some(reply.baseline_lsn));
+                shared.cv.notify_all();
             }
             JoinAttempt::Joined(stream, reply.epoch)
         }
@@ -513,7 +707,14 @@ fn discover_primary(shared: &Arc<StandbyShared>, cfg: &HaConfig, token: &str) ->
             }
         }
     }
-    let _ = shared;
+    if let Some((epoch, _, addr)) = &best {
+        let mut core = shared.lock();
+        if *epoch >= core.state.epoch {
+            shared.touch_primary(&mut core, None, None);
+            shared.cv.notify_all();
+        }
+        let _ = addr;
+    }
     best.map(|(_, _, addr)| addr)
 }
 
@@ -642,6 +843,8 @@ fn apply_entry<E: Environment + Send + 'static>(
         return Err(err);
     }
     core.last_error.clear();
+    shared.touch_primary(&mut core, Some(pending.index), Some(pending.lsn));
+    shared.cv.notify_all();
     Ok(())
 }
 
@@ -663,6 +866,33 @@ fn run_session<E: Environment + Send + 'static>(
             break;
         }
         match read_frame(&mut stream) {
+            Ok((MSG_HEARTBEAT, body)) => {
+                let hb = match decode_heartbeat(&body) {
+                    Ok(h) => h,
+                    Err(msg) => {
+                        shared.set_error(format!("bad heartbeat frame: {msg}"));
+                        break;
+                    }
+                };
+                if hb.epoch < session_epoch {
+                    shared.set_error(format!(
+                        "stale primary heartbeat epoch {} < session epoch {session_epoch}",
+                        hb.epoch
+                    ));
+                    break;
+                }
+                let mut core = shared.lock();
+                if core.state.epoch > session_epoch {
+                    break;
+                }
+                shared.touch_primary(
+                    &mut core,
+                    Some(hb.last_index),
+                    Some(hb.local_lsn),
+                );
+                core.primary_last_lsn = core.primary_last_lsn.max(hb.local_lsn);
+                shared.cv.notify_all();
+            }
             Ok((MSG_ENTRY, body)) => {
                 let frame = match decode_entry(&body) {
                     Ok(f) => f,
@@ -748,6 +978,9 @@ fn replication_loop<E: Environment + Send + 'static>(
     let mut backoff = cfg.reconnect_delay.max(Duration::from_millis(20));
     let max_backoff = Duration::from_secs(2).max(backoff);
     while !shutdown.load(Ordering::SeqCst) {
+        if shared.lock().promoted || shared.lock().state.role == ROLE_PRIMARY {
+            return;
+        }
         match connect_primary(&engine, &shared, &cfg, &token) {
             Ok((stream, session_epoch)) => {
                 backoff = cfg.reconnect_delay.max(Duration::from_millis(20));
@@ -764,15 +997,199 @@ fn replication_loop<E: Environment + Send + 'static>(
     }
 }
 
-pub struct HaStandby {
+fn election_loop(shared: Arc<StandbyShared>, shutdown: Arc<AtomicBool>) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        let should_campaign = {
+            let core = shared.lock();
+            core.state.role != ROLE_PRIMARY
+                && !core.promoted
+                && now >= core.election_deadline
+        };
+        if !should_campaign {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        // Before incrementing our term, check whether a live unfenced primary
+        // is already reachable (status probe persists contact and resets timer).
+        let probe_timeout = shared
+            .io_timeout
+            .min(Duration::from_millis(150))
+            .max(Duration::from_millis(20));
+        let mut live_primary = false;
+        for peer in shared.peers.iter().filter(|p| p.id != shared.node_id) {
+            if let Ok(status) = crate::query_status_tls(
+                &peer.addr,
+                &shared.token,
+                probe_timeout,
+                shared.tls.as_ref(),
+            ) {
+                if status.role == ROLE_PRIMARY && !status.fenced {
+                    let mut core = shared.lock();
+                    if status.epoch >= core.state.epoch {
+                        shared.touch_primary(
+                            &mut core,
+                            Some(status.last_index),
+                            Some(status.local_lsn),
+                        );
+                        live_primary = true;
+                    }
+                }
+            }
+        }
+        if live_primary {
+            continue;
+        }
+        if let Err(err) = run_campaign(&shared, &shutdown) {
+            if !shutdown.load(Ordering::SeqCst) {
+                let msg = err.to_string();
+                let mut core = shared.lock();
+                core.last_error = msg;
+                shared.cv.notify_all();
+            }
+        }
+        let mut slept = Duration::ZERO;
+        while slept < Duration::from_millis(20) {
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+            slept += Duration::from_millis(5);
+        }
+    }
+}
+
+fn run_campaign(shared: &Arc<StandbyShared>, shutdown: &AtomicBool) -> Result<(), HaError> {
+    let (target_epoch, last_index, last_log_epoch, majority) = {
+        let mut core = shared.lock();
+        if core.state.role == ROLE_PRIMARY || core.promoted {
+            return Ok(());
+        }
+        let target_epoch = core
+            .state
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| HaError::InvalidArgument("epoch overflow".to_string()))?;
+        core.state.epoch = target_epoch;
+        core.state.voted_for = shared.node_id.clone();
+        core.state.lease_epoch = 0;
+        core.state.lease_expires_at_ms = 0;
+        core.elections_started = core.elections_started.saturating_add(1);
+        core.campaign_round = core.campaign_round.saturating_add(1);
+        core.election_deadline = Instant::now()
+            + election_timeout_for(shared.election_timeout, &shared.node_id, core.campaign_round);
+        save_state(&shared.state_dir, &core.state)?;
+        (
+            target_epoch,
+            core.state.last_index,
+            core.state.last_log_epoch,
+            shared.quorum.majority,
+        )
+    };
+    let req = VoteRequest {
+        token: shared.token.clone(),
+        candidate_id: shared.node_id.clone(),
+        target_epoch,
+        last_index,
+        last_log_epoch,
+    };
+    let vote_timeout = shared
+        .io_timeout
+        .min(shared.election_timeout / 2)
+        .max(Duration::from_millis(20));
+    let mut grants = 1usize;
+    let mut max_observed_epoch = target_epoch;
+    let mut denials = Vec::new();
+    for peer in shared.peers.iter().filter(|p| p.id != shared.node_id) {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(HaError::Rejected("shutdown during election".to_string()));
+        }
+        if shared.lock().state.epoch > target_epoch {
+            break;
+        }
+        match crate::send_vote(&peer.addr, &req, vote_timeout, shared.tls.as_ref()) {
+            Ok(reply) => {
+                if reply.epoch > max_observed_epoch {
+                    max_observed_epoch = reply.epoch;
+                }
+                if reply.granted {
+                    grants += 1;
+                } else {
+                    denials.push(format!("{} denied: {}", peer.id, reply.reason));
+                }
+            }
+            Err(err) => denials.push(format!("{}: {err}", peer.id)),
+        }
+        if grants >= majority && max_observed_epoch <= target_epoch {
+            break;
+        }
+    }
+    let mut core = shared.lock();
+    if shutdown.load(Ordering::SeqCst) {
+        return Err(HaError::Rejected("shutdown during election".to_string()));
+    }
+    if core.state.role == ROLE_PRIMARY || core.promoted {
+        return Ok(());
+    }
+    if max_observed_epoch > target_epoch {
+        if core.state.epoch <= max_observed_epoch {
+            core.state.epoch = max_observed_epoch;
+            core.state.voted_for.clear();
+            core.state.lease_epoch = 0;
+            core.state.lease_expires_at_ms = 0;
+            let _ = save_state(&shared.state_dir, &core.state);
+        }
+        return Err(HaError::Quorum(format!(
+            "election aborted at epoch {target_epoch}: observed higher epoch {max_observed_epoch}"
+        )));
+    }
+    if core.state.epoch != target_epoch || core.state.voted_for != shared.node_id {
+        return Err(HaError::Rejected(format!(
+            "election superseded at epoch {target_epoch} (now epoch {}, voted_for {:?})",
+            core.state.epoch, core.state.voted_for
+        )));
+    }
+    if grants < majority {
+        return Err(HaError::Quorum(format!(
+            "election failed at epoch {target_epoch}: {grants}/{majority} grants; {}",
+            denials.join("; ")
+        )));
+    }
+    // Commit promotion durably before any write can be served. The supervisor
+    // tears down this standby listener and starts the primary on the same state.
+    core.state.role = ROLE_PRIMARY;
+    core.state.fenced_primary = false;
+    core.state.force_single = false;
+    core.state.base_index = core.state.last_index;
+    core.state.base_lsn = core.state.local_lsn;
+    core.state.base_log_epoch = core.state.last_log_epoch;
+    core.state.snapshot = None;
+    core.state.pending = None;
+    core.state.lease_epoch = target_epoch;
+    core.state.lease_expires_at_ms = crate::now_unix_ms()
+        .saturating_add(shared.leader_lease.as_millis().min(u64::MAX as u128) as u64);
+    save_state(&shared.state_dir, &core.state)?;
+    reset_log(&log_path(&shared.state_dir))?;
+    remove_snapshot_file(&shared.state_dir)?;
+    core.promoted = true;
+    core.failovers = core.failovers.saturating_add(1);
+    core.last_error.clear();
+    shared.cv.notify_all();
+    Ok(())
+}
+
+struct StandbyInstance {
     shared: Arc<StandbyShared>,
     shutdown: Arc<AtomicBool>,
     local_addr: SocketAddr,
     threads: Vec<JoinHandle<()>>,
 }
 
-impl HaStandby {
-    pub fn start<E>(engine: Arc<Mutex<TableEngine<E>>>, cfg: HaConfig) -> Result<Self, HaError>
+impl StandbyInstance {
+    fn start<E>(engine: Arc<Mutex<TableEngine<E>>>, cfg: HaConfig) -> Result<Self, HaError>
     where
         E: Environment + Send + 'static,
         E::File: Send,
@@ -805,10 +1222,20 @@ impl HaStandby {
                     )));
                 }
                 if s.role == ROLE_PRIMARY {
-                    return Err(HaError::InvalidArgument(
-                        "data directory is a primary; restore a fresh backup or use a new standby data directory"
-                            .to_string(),
-                    ));
+                    if !cfg.auto_election {
+                        return Err(HaError::InvalidArgument(
+                            "data directory is a primary; restore a fresh backup or use a new standby data directory"
+                                .to_string(),
+                        ));
+                    }
+                    // Auto mode allows an old primary to rejoin as a fenced
+                    // read-only standby; a newer primary's epoch/quorum wins.
+                    s.role = ROLE_STANDBY;
+                    s.fenced_primary = false;
+                    s.force_single = false;
+                    s.voted_for.clear();
+                    s.lease_epoch = 0;
+                    s.lease_expires_at_ms = 0;
                 }
                 s
             }
@@ -895,20 +1322,38 @@ impl HaStandby {
         }
         state.pending = None;
         save_state(&cfg.state_dir, &state)?;
+        let quorum = crate::validate_quorum(&cfg)?;
+        let now = Instant::now();
+        let election_deadline = now
+            + election_timeout_for(cfg.election_timeout, &cfg.node_id, 0);
         let shared = Arc::new(StandbyShared {
             node_id: cfg.node_id.clone(),
             token: token.clone(),
             state_dir: cfg.state_dir.clone(),
             io_timeout: cfg.io_timeout,
             tls,
+            peers: cfg.peers.clone(),
+            quorum,
+            auto_election: cfg.auto_election,
+            election_timeout: cfg.election_timeout,
+            leader_lease: cfg.leader_lease,
+            read_max_staleness: cfg.read_max_staleness,
             core: Mutex::new(StandbyCore {
-                state,
+                state: state.clone(),
                 last_error: String::new(),
+                last_primary_contact: now,
+                primary_last_index: state.last_index,
+                primary_last_lsn: state.local_lsn,
+                election_deadline,
+                campaign_round: 0,
+                elections_started: 0,
+                failovers: 0,
+                promoted: false,
             }),
+            cv: Condvar::new(),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
-        let listener = TcpListener::bind(&cfg.listen)
-            .map_err(|e| HaError::Io(format!("bind HA listener {}: {e}", cfg.listen)))?;
+        let listener = crate::bind_ha_listener(&cfg.listen)?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| HaError::Io(format!("HA local_addr: {e}")))?;
@@ -950,24 +1395,460 @@ impl HaStandby {
         let repl_handle = thread::spawn(move || {
             replication_loop(repl_engine, repl_shared, repl_cfg, token, repl_shutdown);
         });
+        let mut threads = vec![accept_handle, repl_handle];
+        if cfg.auto_election {
+            let election_shared = Arc::clone(&shared);
+            let election_shutdown = Arc::clone(&shutdown);
+            threads.push(thread::spawn(move || {
+                election_loop(election_shared, election_shutdown)
+            }));
+        }
         Ok(Self {
             shared,
             shutdown,
             local_addr,
-            threads: vec![accept_handle, repl_handle],
+            threads,
         })
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    fn promoted(&self) -> bool {
+        self.shared.lock().promoted || self.shared.lock().state.role == ROLE_PRIMARY
     }
 
-    pub fn status(&self) -> NodeStatus {
+    fn status(&self) -> NodeStatus {
         self.shared.status()
     }
 
-    pub fn signal_shutdown(&self) {
+    fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn stop(&mut self) {
+        self.signal_shutdown();
+        self.shared.cv.notify_all();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum AutoRole {
+    Standby(Arc<StandbyShared>),
+    Primary(Arc<HaPrimary>),
+    Stopped(NodeStatus),
+}
+
+struct AutoShared {
+    current: Mutex<AutoRole>,
+}
+
+impl AutoShared {
+    fn current_standby(&self) -> Option<Arc<StandbyShared>> {
+        match &*self.current.lock().unwrap_or_else(|p| p.into_inner()) {
+            AutoRole::Standby(s) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+
+    fn current_primary(&self) -> Option<Arc<HaPrimary>> {
+        match &*self.current.lock().unwrap_or_else(|p| p.into_inner()) {
+            AutoRole::Primary(p) => Some(Arc::clone(p)),
+            _ => None,
+        }
+    }
+
+    fn status(&self) -> NodeStatus {
+        match &*self.current.lock().unwrap_or_else(|p| p.into_inner()) {
+            AutoRole::Standby(s) => {
+                let mut status = s.status();
+                if s.promoted() {
+                    // Election committed promotion durably; the supervisor is
+                    // swapping this listener for the primary implementation.
+                    // Do not advertise a writable primary until the hook and
+                    // replication sessions are actually installed.
+                    status.role = ROLE_STANDBY;
+                    status.read_only = true;
+                    status.lease_valid = false;
+                    status.fenced_reason = "promoting".to_string();
+                }
+                status
+            }
+            AutoRole::Primary(p) => p.status(),
+            AutoRole::Stopped(status) => status.clone(),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        match &*self.current.lock().unwrap_or_else(|p| p.into_inner()) {
+            AutoRole::Standby(_) => true,
+            AutoRole::Primary(p) => p.status().read_only,
+            AutoRole::Stopped(_) => true,
+        }
+    }
+
+    fn check_fenced(&self) -> Result<(), HaError> {
+        let primary = self.current_primary();
+        let standby = self.current_standby();
+        if let Some(p) = primary {
+            p.check_fenced()
+        } else if standby.is_some() {
+            Ok(())
+        } else {
+            Err(HaError::Fenced("auto HA node is stopping".to_string()))
+        }
+    }
+
+    fn check_read(&self) -> Result<(), HaError> {
+        let primary = self.current_primary();
+        let standby = self.current_standby();
+        if let Some(p) = primary {
+            p.check_fenced()
+        } else if let Some(s) = standby {
+            s.check_read_staleness()
+        } else {
+            Err(HaError::Fenced("auto HA node is stopping".to_string()))
+        }
+    }
+
+    fn replicate_frames(&self, frames: &[axion_storage::WalFrame]) -> Result<(), HaError> {
+        let primary = self.current_primary();
+        let standby = self.current_standby();
+        if let Some(p) = primary {
+            p.replicate_frames(frames)
+        } else if standby.is_some() {
+            Err(HaError::Rejected(
+                "node is a read-only auto standby; no leader election won yet".to_string(),
+            ))
+        } else {
+            Err(HaError::Fenced("auto HA node is stopping".to_string()))
+        }
+    }
+}
+
+struct AutoStandby {
+    shared: Arc<AutoShared>,
+    shutdown: Arc<AtomicBool>,
+    local_addr: SocketAddr,
+    control: Option<JoinHandle<()>>,
+}
+
+impl AutoStandby {
+    fn start<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+    ) -> Result<Self, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        let inst = StandbyInstance::start(Arc::clone(&engine), cfg.clone())?;
+        let local_addr = inst.local_addr;
+        let shared = Arc::new(AutoShared {
+            current: Mutex::new(AutoRole::Standby(Arc::clone(&inst.shared))),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let control_shared = Arc::clone(&shared);
+        let control_shutdown = Arc::clone(&shutdown);
+        let control = thread::spawn(move || {
+            auto_control_loop(engine, control_shared, cfg, inst, control_shutdown)
+        });
+        Ok(Self {
+            shared,
+            shutdown,
+            local_addr,
+            control: Some(control),
+        })
+    }
+
+    fn status(&self) -> NodeStatus {
+        self.shared.status()
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        match &*self.shared.current.lock().unwrap_or_else(|p| p.into_inner()) {
+            AutoRole::Standby(s) => {
+                s.cv.notify_all();
+            }
+            AutoRole::Primary(p) => p.signal_shutdown(),
+            AutoRole::Stopped(_) => {}
+        }
+    }
+
+    fn stop(&mut self) {
+        self.signal_shutdown();
+        if let Some(handle) = self.control.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn auto_stopped_status(cfg: &HaConfig, err: &str) -> NodeStatus {
+    NodeStatus {
+        node_id: cfg.node_id.clone(),
+        role: ROLE_STANDBY,
+        epoch: 0,
+        fenced: true,
+        fenced_reason: err.to_string(),
+        read_only: true,
+        auto_election: true,
+        last_error: err.to_string(),
+        primary_contact_age_ms: None,
+        ..NodeStatus::default()
+    }
+}
+
+fn auto_control_loop<E>(
+    engine: Arc<Mutex<TableEngine<E>>>,
+    shared: Arc<AutoShared>,
+    cfg: HaConfig,
+    mut standby: StandbyInstance,
+    shutdown: Arc<AtomicBool>,
+) where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    let mut primary: Option<Arc<HaPrimary>> = None;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(p) = primary.take() {
+            if p.status().fenced {
+                let stop_status = auto_stopped_status(&cfg, "leader fenced; stepping down to read-only standby");
+                *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                    AutoRole::Stopped(stop_status);
+                drop(p);
+                thread::sleep(Duration::from_millis(25));
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                match StandbyInstance::start(Arc::clone(&engine), cfg.clone()) {
+                    Ok(new_instance) => {
+                        *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                            AutoRole::Standby(Arc::clone(&new_instance.shared));
+                        standby = new_instance;
+                    }
+                    Err(err) => {
+                        let status = auto_stopped_status(
+                            &cfg,
+                            &format!("failed to start read-only standby after fence: {err}"),
+                        );
+                        *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                            AutoRole::Stopped(status);
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            } else {
+                primary = Some(p);
+            }
+        } else if standby.promoted() {
+            let epoch = standby.shared.lock().state.epoch;
+            standby.stop();
+            let placeholder = auto_stopped_status(&cfg, "promoted; starting primary listener");
+            {
+                let mut cur = shared.current.lock().unwrap_or_else(|x| x.into_inner());
+                let mut st = placeholder;
+                st.epoch = epoch;
+                st.fenced = false;
+                st.fenced_reason.clear();
+                *cur = AutoRole::Stopped(st);
+            }
+            thread::sleep(Duration::from_millis(20));
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut primary_cfg = cfg.clone();
+            primary_cfg.role = HaRole::Primary {
+                promote: false,
+                force_promote: false,
+            };
+            match HaPrimary::start(Arc::clone(&engine), primary_cfg) {
+                Ok(p) => {
+                    let p = Arc::new(p);
+                    // The promoted leader starts a new HA log base at its applied
+                    // index/LSN. Snapshot that base before advertising writability so
+                    // lagging standbys can catch up even without a later compaction.
+                    if let Err(err) = p.compact_log(&engine) {
+                        eprintln!("axion-ha auto: promotion snapshot failed: {err}");
+                    }
+                    *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                        AutoRole::Primary(Arc::clone(&p));
+                    primary = Some(p);
+                }
+                Err(err) => {
+                    // Promotion state is already durable; StandbyInstance auto mode
+                    // demotes a primary dir back to read-only standby and reports error.
+                    let msg = format!("auto promotion failed to start primary: {err}");
+                    match StandbyInstance::start(Arc::clone(&engine), cfg.clone()) {
+                        Ok(new_instance) => {
+                            new_instance.shared.set_error(msg);
+                            *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                                AutoRole::Standby(Arc::clone(&new_instance.shared));
+                            standby = new_instance;
+                        }
+                        Err(err2) => {
+                            let status = auto_stopped_status(
+                                &cfg,
+                                &format!("{msg}; demotion failed: {err2}"),
+                            );
+                            *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
+                                AutoRole::Stopped(status);
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(p) = primary.take() {
+        let status = auto_stopped_status(&cfg, "shutdown");
+        *shared.current.lock().unwrap_or_else(|x| x.into_inner()) = AutoRole::Stopped(status);
+        drop(p);
+    }
+    standby.stop();
+}
+
+pub struct HaStandby {
+    inner: HaStandbyInner,
+}
+
+enum HaStandbyInner {
+    Static(StandbyInstance),
+    Auto(AutoStandby),
+}
+
+impl HaStandby {
+    pub fn start<E>(engine: Arc<Mutex<TableEngine<E>>>, cfg: HaConfig) -> Result<Self, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        if cfg.auto_election {
+            Ok(Self {
+                inner: HaStandbyInner::Auto(AutoStandby::start(engine, cfg)?),
+            })
+        } else {
+            Ok(Self {
+                inner: HaStandbyInner::Static(StandbyInstance::start(engine, cfg)?),
+            })
+        }
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.local_addr,
+            HaStandbyInner::Auto(a) => a.local_addr,
+        }
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.status(),
+            HaStandbyInner::Auto(a) => a.status(),
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        match &self.inner {
+            HaStandbyInner::Static(_) => true,
+            HaStandbyInner::Auto(a) => a.shared.is_read_only(),
+        }
+    }
+
+    pub fn check_fenced(&self) -> Result<(), HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(_) => Ok(()),
+            HaStandbyInner::Auto(a) => a.shared.check_fenced(),
+        }
+    }
+
+    pub fn check_read(&self) -> Result<(), HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.shared.check_read_staleness(),
+            HaStandbyInner::Auto(a) => a.shared.check_read(),
+        }
+    }
+
+    pub fn replicate_frames(&self, frames: &[axion_storage::WalFrame]) -> Result<(), HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(_) => Err(HaError::Rejected(
+                "standby is read-only and cannot replicate writes".to_string(),
+            )),
+            HaStandbyInner::Auto(a) => a.shared.replicate_frames(frames),
+        }
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        self.status().last_index
+    }
+
+    pub fn applied_lsn(&self) -> u64 {
+        self.status().local_lsn
+    }
+
+    pub fn wait_for_index(&self, target_index: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.shared.wait_for_index(target_index, timeout),
+            HaStandbyInner::Auto(a) => match a.shared.current_standby() {
+                Some(s) => s.wait_for_index(target_index, timeout),
+                None => match a.shared.current_primary() {
+                    Some(p) => {
+                        let deadline = Instant::now() + timeout;
+                        loop {
+                            let status = p.status();
+                            if status.last_index >= target_index {
+                                return Ok(status);
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(HaError::Timeout(format!(
+                                    "primary applied index {} did not reach {target_index}",
+                                    status.last_index
+                                )));
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    None => Err(HaError::Rejected("auto HA node is not ready".to_string())),
+                },
+            },
+        }
+    }
+
+    pub fn wait_for_lsn(&self, target_lsn: u64, timeout: Duration) -> Result<NodeStatus, HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.shared.wait_for_lsn(target_lsn, timeout),
+            HaStandbyInner::Auto(a) => match a.shared.current_standby() {
+                Some(s) => s.wait_for_lsn(target_lsn, timeout),
+                None => match a.shared.current_primary() {
+                    Some(p) => {
+                        let deadline = Instant::now() + timeout;
+                        loop {
+                            let status = p.status();
+                            if status.local_lsn >= target_lsn {
+                                return Ok(status);
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(HaError::Timeout(format!(
+                                    "primary applied LSN {} did not reach {target_lsn}",
+                                    status.local_lsn
+                                )));
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    None => Err(HaError::Rejected("auto HA node is not ready".to_string())),
+                },
+            },
+        }
+    }
+
+    pub fn signal_shutdown(&self) {
+        match &self.inner {
+            HaStandbyInner::Static(s) => s.signal_shutdown(),
+            HaStandbyInner::Auto(a) => a.signal_shutdown(),
+        }
     }
 
     pub fn shutdown(mut self) {
@@ -975,9 +1856,9 @@ impl HaStandby {
     }
 
     fn stop(&mut self) {
-        self.signal_shutdown();
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
+        match &mut self.inner {
+            HaStandbyInner::Static(s) => s.stop(),
+            HaStandbyInner::Auto(a) => a.stop(),
         }
     }
 }
