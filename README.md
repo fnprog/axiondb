@@ -274,8 +274,8 @@ It covers `point_select`, `indexed_range`, `aggregate_group_by`, `count_star`,
 state aggregates per engine. See [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md#43-inspirations-relational-sql-benchmark-postgresql-sqlite-turso-duckdb-axiondb)
 for methodology and measured results.
 
-Compare features borrowed from TigerBeetle, Kuzu, LanceDB, Dolt, and Zero with five sequential
-harnesses (methodology, observed local results, and caveats in
+Compare features borrowed from TigerBeetle, Kuzu, LanceDB, Dolt, Zero, and DuckDB columnar
+analytics with six sequential harnesses (methodology, observed local results, and caveats in
 [docs/inspiration-benchmarks.md](docs/inspiration-benchmarks.md)):
 
 ```sh
@@ -304,6 +304,14 @@ CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion
   --sync-bench-bin target/release/sync_bench --counts 1000,10000
 /tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_zero_sync.py \
   --counts 1000,10000 --workspace-dir /tmp/opencode/zero-bench --npm-cache /tmp/opencode/npm-cache
+
+# DuckDB/PyArrow columnar + Parquet vs Axion columnar_bench/parquet_bench (needs duckdb/pyarrow/numpy)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-columnar --bin columnar_bench
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-arrow --features parquet --bin parquet_bench
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_columnar.py \
+  --columnar-bench-bin target/release/columnar_bench \
+  --parquet-bench-bin target/release/parquet_bench \
+  --rows-list 100000,1000000 --repeat 10 --k 100
 ```
 
 `scripts/zero_sync_app/` holds the minimal Zero schema/query/mutator API server and Node client

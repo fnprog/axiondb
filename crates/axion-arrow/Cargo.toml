@@ -27,3 +27,8 @@ async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
+
+[[bin]]
+name = "parquet_bench"
+path = "src/bin/parquet_bench.rs"
+required-features = ["parquet"]
