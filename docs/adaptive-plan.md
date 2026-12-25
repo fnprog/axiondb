@@ -278,10 +278,12 @@ Availability must be designed into the table/catalog/log contracts from day one,
   retry/reconcile after apply failure) through SQL checkpoints, online backup/restore, and
   HA WAL capture (`axion_cli` primary; standby mirror is read-only/fail-closed), with sync
   mTLS, bounded failed-auth lockout, SIGHUP TLS hot reload, and `axion rekey` sync-subtree
-  migration. Limits: standalone `axion-sync-server` has no SQL mirror; analytics/lakehouse
-  serving and profile-driven HA remain separate flags/services (`--ha-*`) until later
-  phases; the CLI compiles `sync` but not `analytics` profiles (the `cluster` profile
-  resolves only as the compiled server+ha composition gate).
+  migration. Limits: standalone `axion-sync-server` has no SQL mirror; profile-driven HA
+  (`ha`/`cluster` with complete config) and the opt-in read-only `analytics_addr` listener
+  are wired into `axion serve`; `axion-cli` compiles `sync`, `analytics`, `hybrid`,
+  `graph`, and `cluster`, with sharded `cluster` mode using its dedicated SQL HTTP frontend
+  rather than HA/PGWire; standalone lakehouse serving/pushdown beyond the conservative
+  hybrid/analytics subset remains separate.
 - `axion` embedded API (`open`, transactions, SQL) with row profile; unified server binary
   exposing PGWire + SQL HTTP + sync + search/admin under profile flags and one config schema;
   profile-driven HA wiring and compiled `server,analytics` validation plus facade analytics
