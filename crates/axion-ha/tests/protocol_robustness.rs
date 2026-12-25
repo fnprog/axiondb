@@ -274,3 +274,54 @@ fn snapshot_frames_and_durable_snapshot_file_reject_corruption() {
     corrupt_header[10] ^= 1;
     assert!(state::decode_snapshot_file(&corrupt_header).is_err());
 }
+
+#[test]
+fn status_hint_propagates_leader_epoch_and_resets_standby_election_state() {
+    use axion_ha::proto::{Enc, MSG_STATUS_HINT};
+
+    let a_addr = free_addr();
+    let b_addr = free_addr();
+    let c_addr = free_addr();
+    let peers = make_peers(
+        &["a", "b", "c"],
+        &[a_addr.clone(), b_addr.clone(), c_addr.clone()],
+    );
+    let dir = temp_dir("status_hint_b");
+    let mut opts = StartOpts::new(
+        "b",
+        dir.clone(),
+        b_addr.clone(),
+        peers,
+        HaRole::Standby,
+    );
+    opts.auto_election = true;
+    opts.election_timeout = Duration::from_millis(200);
+    opts.heartbeat_interval = Duration::from_millis(40);
+    opts.leader_lease = Duration::from_millis(120);
+    let b = Node::start(opts);
+
+    let mut stream = std::net::TcpStream::connect(&b_addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut body = Vec::new();
+    {
+        let mut enc = Enc(&mut body);
+        enc.str(TOKEN);
+        enc.str("a");
+        enc.u64(5);
+    }
+    write_frame(&mut stream, MSG_STATUS_HINT, &body).unwrap();
+    let (tag, reply) = read_frame(&mut stream).unwrap();
+    assert_eq!(tag, MSG_STATUS_OK);
+    let status = decode_status_reply(&reply).unwrap();
+    assert_eq!(status.epoch, 5, "hint must be adopted before replying: {status:?}");
+    assert_eq!(status.role_str(), "standby");
+    let persisted = state::load_state(&dir).unwrap().unwrap();
+    assert_eq!(persisted.epoch, 5);
+    assert_eq!(persisted.voted_for, "a");
+    b.stop();
+}

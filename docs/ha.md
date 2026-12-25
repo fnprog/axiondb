@@ -192,7 +192,13 @@ postgres client -> axion serve (primary, PgServer committer)
     before replying and reject stale epochs, double votes in a term, non-voter/unknown
     candidates, and candidates whose log is behind.
     Same-epoch split-vote losers can follow the winner; election campaigns that see a
-    higher epoch abort and adopt that epoch. On winning, the node durably writes
+    higher epoch abort and adopt that epoch. A primary's periodic status probes use a
+    backward-compatible `MSG_STATUS_HINT` carrying its id/epoch (older peers reject it
+    and the prober falls back to `MSG_STATUS`): standbys adopt the epoch/leader and reset
+    their election timer, and wake any replication reconnect backoff, so a newly elected
+    leader establishes sessions and renews its lease before a short lease can expire. A
+    fenced primary stops sending status probes/hints and cannot suppress a surviving
+    majority election. On winning, the node durably writes
     `role=PRIMARY`, `base_index/last_index`, `base_lsn/local_lsn`, resets its HA log,
     records `lease_epoch=epoch`/`lease_expires_at_ms`, checkpoints an initial snapshot at
     the new base so lagging standbys can bootstrap online, then swaps its standby listener
@@ -256,15 +262,35 @@ postgres client -> axion serve (primary, PgServer committer)
     primary is left in joint phase (crash/timeout) subsequent writes require both old and
     new quorums, elections require candidate membership in both and both majorities, and
     lease renewal requires reachability of both majorities.
+  - **Automatic safe abort / timeout / compaction**: if the `Joint` or `Final` quorum wait
+    stalls/times out (or a primary restarts/new leader recovers with durable joint state)
+    while the primary is still unfenced, it checks reachability and, only if both old and
+    new voter majorities are available, appends a durable `Abort` membership log record
+    (AXHM phase 3; state v5 format unchanged and v1-v4 decode compatibility preserved),
+    waits for explicit old+new quorum ACKs at the abort index, then persists the old
+    committed membership with joint cleared and records a `safely aborted/rolled back`
+    diagnostic in `last_error`. If either quorum is unavailable it remains safely in joint
+    (both quorums still required), records `rollback deferred`/`automatic joint rollback
+    ... remains active` diagnostics, and retrying the same change after heal resumes
+    `Final`; a new/different change is still rejected. Standbys apply `Abort` by clearing
+    the matching joint/pending marker; heartbeats with the same committed version and a
+    last index at/after the local durable record also converge an aborted joint state
+    after a racing heartbeat, while lower-index stale-primary heartbeats are still
+    rejected. Compaction during an active joint phase snapshots joint state in v5 state;
+    recovery reconstructs the `Joint` log record if compaction/crash removed it and
+    discards uncommitted trailing `Final`/`Abort` records.
   - **Crash/restart recovery**: startup reconciles the durable log against state: a
     committed joint phase without its log record reconstructs the `Joint` record; a
-    trailing `Final` record for an uncommitted final (state still joint) is discarded and
-    pending cleared so recovery never activates final without proof; a committed final
-    state keeps both log records. Retrying the same membership change resumes its final
-    phase instead of starting a conflicting change; any different change during joint
-    phase is rejected. Stale/older membership versions, non-next versions, uncoordinated
-    commits without a matching durable joint config, and stale primary heartbeats are
-    rejected (tested).
+    trailing `Final`/`Abort` record for an uncommitted transition (state still joint) is
+    discarded and pending cleared so recovery never activates final/abort without proof;
+    a committed final state keeps both `Joint`/`Final` records and a committed abort state
+    keeps `Joint`/`Abort` history. After listeners start, an unfenced primary with
+    recovered joint state automatically attempts the safe both-quorum rollback (deferring
+    without mutating the log/state if majorities are unreachable). Retrying the same
+    membership change resumes its final phase instead of starting a conflicting change;
+    any different change during joint phase is rejected. Stale/older membership versions,
+    non-next versions, uncoordinated commits without a matching durable joint config, and
+    stale primary heartbeats are rejected (tested).
   - **Add flow**: `add_member(id, addr, false)` adds a non-voting standby (it may be
     offline; it joins/learns the new membership/heartbeat on start). Once it is running,
     caught up, and has persisted committed membership, call `add_member(id, addr, true)`
@@ -286,17 +312,20 @@ postgres client -> axion serve (primary, PgServer committer)
     old-primary fencing, while a pre-transfer catch-up failure clears the transfer flag and
     leaves the old primary writable. Static (non-auto) targets reject transfer; drain still
     self-fences and requires operator promotion/new process.
-  - **Remaining membership limits**: changes are single-in-flight and not pipelined; a
-    primary left in joint phase after a partial failure needs the same change retried (or
-    operator recovery) and writes require both quorums meanwhile. A removed node that is
-    partitioned during commit is not remotely wiped: it may keep stale local membership
-    and attempt elections/joins, but current voters reject it as a non-voter/non-member
-    and a stale primary heartbeat version is rejected; stop it and only re-add after
-    cleaning its data directory. Membership addresses are immutable per id (remove + re-add
-    to move a node), config `ha_peers` remains the bootstrap/legacy fallback while
-    committed state v5 overrides it on restart, and there is no online joint-consensus
-    log compaction below an active joint record (compaction relies on state/heartbeat
-    recovery).
+  - **Remaining membership limits**: changes are still single-in-flight and not
+    pipelined/queued. Automatic abort only clears joint state when both old and new voter
+    majorities can acknowledge the `Abort` record; if a new-config majority is lost, the
+    joint configuration remains active (writes/elections require both quorums) until the
+    same change is retried after heal or an operator recovers; startup rollback also
+    requires both quorums. A removed node that is partitioned during commit is not
+    remotely wiped: it may keep stale local membership and attempt elections/joins, but
+    current voters reject it as a non-voter/non-member and a stale primary heartbeat
+    version is rejected; stop it and only re-add after cleaning its data directory.
+    Membership addresses are immutable per id (remove + re-add to move a node), config
+    `ha_peers` remains the bootstrap/legacy fallback while committed state v5 overrides
+    it on restart. Compaction during an active joint phase keeps joint state in the
+    snapshot and reconstructs the `Joint` record on recovery, but does not compact/remove
+    historical membership transition records beyond normal base advancing.
 - **Read-only standbys and follower read consistency**: `axion serve --ha-role standby`
   runs `PgServer` with a read-only role (`SELECT`/`WITH`/`SHOW`/`EXPLAIN`, transaction
   control, and `SET TRANSACTION` allowed; DML/DDL/COPY/search-index writes rejected with
@@ -572,20 +601,31 @@ active joint phase persist in `.axion-ha-state` v5 and ordered membership log re
   an operator/process manager restarts it with `--ha-promote` (or `--ha-force-promote`
   for an externally fenced 2-node takeover). Auto election requires >=3 voter members and
   rejects 2-node clusters (use an external arbiter/operator fence). Online membership
-  changes persist a joint `{old,new}` configuration and ordered `Joint`/`Final` log
-  records, require old+new majorities during the joint phase, reject concurrent/stale
+  changes persist a joint `{old,new}` configuration and ordered `Joint`/`Final`/`Abort`
+  log records, require old+new majorities during the joint phase, reject concurrent/stale
   changes and uncoordinated commits, keep immutable member addresses, and expect
   must-stopped/cleaned removed isolated nodes; final commit propagation is repaired by
-  heartbeats/retry, and crash recovery discards an uncommitted final record. There is no
-  pipelining of concurrent membership changes. Leader leases rely on bounded
-  heartbeat/election timing between nodes (wall-clock fields in durable state are
-  diagnostics/restart metadata, never trusted across restart). Pre-vote prevents an
-  isolated minority from accumulating disruptive epochs. Validation runs an in-process
-  packet proxy harness (delay/drop/duplicate/reorder/block), a real multi-process
-  loopback test (`crates/axion-cli/tests/ha_process.rs`, no root: primary kill/failover,
-  SIGSTOP/SIGCONT quorum loss/fencing, restart/heal), and optional kernel `tc qdisc
-  netem` via `scripts/ha_netem_test.sh` (root/netem on single-host loopback only); there
-  is no multi-host or netns/veth multi-topology validation.
+  heartbeats/retry, crash recovery discards uncommitted final/abort records, and automatic
+  safe rollback requires both old and new voter majorities (otherwise joint remains active
+  until retry/heal). There is no pipelining/queueing of concurrent membership changes.
+  Leader leases rely on bounded heartbeat/election timing between nodes (wall-clock fields
+  in durable state are diagnostics/restart metadata, never trusted across restart).
+  Pre-vote prevents an isolated minority from accumulating disruptive epochs; unfenced
+  leader status probes propagate term/leader and wake replication reconnects, while
+  fenced primaries stop probing. Validation runs an in-process packet proxy harness
+  (delay/drop/duplicate/reorder/block), a real unprivileged multi-process loopback test
+  (`crates/axion-cli/tests/ha_process.rs`: primary kill/failover, SIGSTOP/SIGCONT
+  quorum loss/fencing, restart/heal, a process-level TCP proxy with an asymmetric
+  one-way partition and duplicate/drop/reorder/first-frame-header corruption fault/recover),
+  optional kernel `tc qdisc netem` via `scripts/ha_netem_test.sh` (root/netem on
+  single-host loopback only), and a root-gated multi-host netns/veth script
+  `scripts/ha_netns_test.sh` (3 network namespaces + bridge/veths + per-node netem
+  delay/loss/reorder/duplicate/corruption, running the ignored process netns test;
+  `--self-check` works unprivileged without claiming netns coverage and prints the exact
+  skip when root/netns is unavailable). In the current unprivileged environment only the
+  self-check/skip path and unprivileged process proxy test ran; real multi-host netns/veth
+  execution remains unverified here. No production multi-host network soak, asymmetric
+  kernel-netem matrix, or WAN latency/jitter validation is claimed.
 - **Old primary rejoin is read-only/fenced**: a fenced primary rejects SQL; restarting
   it as an auto standby (or CLI auto fallback) demotes its data dir to read-only standby,
   and it resumes when its applied index/LSN matches the new leader's base/log or receives
@@ -641,11 +681,14 @@ active joint phase persist in `.axion-ha-state` v5 and ordered membership log re
   running/caught-up standby (add standby then promote); removing the current primary is
   rejected (drain/transfer first); `promote_other` requires an auto-election target
   (static standby still needs stop/restart operator promotion); failed preflight changes
-  abort without activation, while failures after entering the joint phase leave both
-  quorums required and require retrying the same change (or operator recovery); a change
-  can remain single-in-flight/stuck in joint phase if the same change is never retried.
-  Multi-process `axion serve` restart is still how static/manual role transitions happen;
-  the packet proxy harness and multi-process loopback/netem checks are validation tools,
+  abort without activation, failures after entering the joint phase trigger automatic
+  both-quorum `Abort` rollback when both majorities are reachable, and otherwise leave
+  both quorums required with a status diagnostic until the same change is retried after
+  heal (or operator recovery); a change can still remain single-in-flight/stuck in joint
+  phase if the new-config majority is gone and the same change is never retried. Unknown
+  future/foreign phases fail closed as corrupt log records. Multi-process `axion serve`
+  restart is still how static/manual role transitions happen; the packet proxy harness,
+  multi-process loopback test, and root-gated netem/netns scripts are validation tools,
   not production network emulators.
 - **TLS trust model**: TLS/mTLS is fail-closed with a single CA PEM per node and no
   system-root fallback, CRL/OCSP revocation, or separate server/client CA fields. In

@@ -738,3 +738,340 @@ fn joint_quorum_intersection_safety_property() {
         }
     }
 }
+
+#[test]
+fn joint_timeout_abort_deferred_then_heal_and_retry_commits_final() {
+    // Active joint config removing e: old {a,b,c,d,e} -> new {a,b,c,d}.
+    let ids = ["a", "b", "c", "d", "e"];
+    let addrs: Vec<String> = (0..5).map(|_| free_addr()).collect();
+    let peers = make_peers(&ids, &addrs);
+    let old_members: Vec<HaMember> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| member(id, &addrs[i], true))
+        .collect();
+    let new_members = old_members[..4].to_vec();
+    let a_addr = addrs[0].clone();
+    let a_dir = temp_dir("abort_timeout_a");
+    let mut st = NodeState::new("a", ROLE_PRIMARY, 1, 0);
+    st.membership_version = 0;
+    st.members = old_members.clone();
+    st.joint_membership = Some(JointMembership {
+        version: 1,
+        old_members: old_members.clone(),
+        new_members: new_members.clone(),
+    });
+    state::save_state(&a_dir, &st).unwrap();
+
+    let mut oa = StartOpts::new(
+        "a",
+        a_dir.clone(),
+        a_addr.clone(),
+        peers.clone(),
+        primary_role(),
+    );
+    oa.quorum_timeout = Duration::from_millis(350);
+    oa.io_timeout = Duration::from_millis(200);
+    let a = Node::start(oa);
+    wait_until(
+        Duration::from_secs(3),
+        "startup rollback deferred with no peers",
+        || a.status().last_error.contains("rollback deferred"),
+    );
+
+    let mut nodes = Vec::new();
+    let mut dirs = std::collections::BTreeMap::new();
+    dirs.insert("a".to_string(), a_dir.clone());
+    for i in 1..5 {
+        let id = ids[i];
+        let dir = temp_dir(&format!("abort_timeout_{id}"));
+        dirs.insert(id.to_string(), dir.clone());
+        let mut o = StartOpts::new(
+            id,
+            dir,
+            addrs[i].clone(),
+            peers.clone(),
+            HaRole::Standby,
+        );
+        o.primary_addr = Some(a_addr.clone());
+        nodes.push((id, Node::start(o)));
+    }
+    wait_until(
+        Duration::from_secs(5),
+        "b/c/d/e learn joint config",
+        || {
+            nodes
+                .iter()
+                .all(|(_, n)| n.status().joint_membership.as_ref().map(|j| j.version) == Some(1))
+        },
+    );
+
+    // Keep old majority a+b+e (3/5) but lose new majority a+b (2/4) by
+    // stopping c and d (e is the removed member and does not vote in new).
+    let stop_idx = |id: &str| nodes.iter().position(|(nid, _)| *nid == id).unwrap();
+    let c_idx = stop_idx("c");
+    let (_, c) = nodes.remove(c_idx);
+    c.stop();
+    let d_idx = nodes.iter().position(|(nid, _)| *nid == "d").unwrap();
+    let (_, d) = nodes.remove(d_idx);
+    d.stop();
+    std::thread::sleep(Duration::from_millis(80));
+    let err = a
+        .primary
+        .as_ref()
+        .unwrap()
+        .remove_member("e")
+        .expect_err("final commit without new majority must fail");
+    let err_text = err.to_string().to_lowercase();
+    assert!(
+        err_text.contains("quorum") || err_text.contains("rollback") || err_text.contains("new"),
+        "unexpected error: {err}"
+    );
+    let status = a.status();
+    assert_eq!(
+        status.joint_membership.as_ref().map(|j| j.version),
+        Some(1),
+        "joint config must remain active without both quorums: {status:?}"
+    );
+    assert_eq!(status.membership_version, 0);
+    assert_eq!(status.members.len(), 5);
+    assert!(
+        status.last_error.contains("rollback"),
+        "expected rollback diagnostic, got {:?}",
+        status.last_error
+    );
+    // Writes would require both old+new quorums (and no new majority exists),
+    // so do not attempt a write until the healed retry commits Final.
+
+    // Heal c and d from their retained joint state; retry the same change.
+    for (id, addr_idx) in [("c", 2usize), ("d", 3usize)] {
+        let mut o = StartOpts::new(
+            id,
+            dirs.get(id).unwrap().clone(),
+            addrs[addr_idx].clone(),
+            peers.clone(),
+            HaRole::Standby,
+        );
+        o.primary_addr = Some(a_addr.clone());
+        nodes.push((id, Node::start(o)));
+    }
+    wait_until(
+        Duration::from_secs(5),
+        "healed c/d reconnect and learn joint",
+        || {
+            nodes
+                .iter()
+                .filter(|(id, _)| *id == "c" || *id == "d")
+                .all(|(_, n)| {
+                    n.status().joint_membership.as_ref().map(|j| j.version) == Some(1)
+                })
+        },
+    );
+    let membership = a
+        .primary
+        .as_ref()
+        .unwrap()
+        .remove_member("e")
+        .expect("retry of same joint change commits after heal");
+    assert_eq!(membership.version, 1);
+    assert_eq!(membership.members.len(), 4);
+    assert!(membership.members.iter().all(|m| m.id != "e"));
+    let status = a.status();
+    assert!(status.joint_membership.is_none());
+    assert_eq!(status.membership_version, 1);
+    a.expect_ok("CREATE TABLE t (id INT PRIMARY KEY);");
+    a.expect_ok("INSERT INTO t VALUES (1);");
+    wait_until(Duration::from_secs(5), "healed members converge final config", || {
+        nodes
+            .iter()
+            .filter(|(id, _)| *id != "e")
+            .all(|(_, n)| n.status().membership_version == 1)
+    });
+}
+
+#[test]
+fn startup_recovery_auto_aborts_joint_with_both_quorums_and_restores_old_config() {
+    let a_addr = free_addr();
+    let b_addr = free_addr();
+    let c_addr = free_addr();
+    let d_addr = free_addr();
+    let peers = make_peers(
+        &["a", "b", "c", "d"],
+        &[
+            a_addr.clone(),
+            b_addr.clone(),
+            c_addr.clone(),
+            d_addr.clone(),
+        ],
+    );
+    let old_members = vec![
+        member("a", &a_addr, true),
+        member("b", &b_addr, true),
+        member("c", &c_addr, true),
+        member("d", &d_addr, true),
+    ];
+    let new_members = vec![
+        member("a", &a_addr, true),
+        member("c", &c_addr, true),
+        member("d", &d_addr, true),
+    ];
+    let a_dir = temp_dir("abort_startup_a");
+    let mut st = NodeState::new("a", ROLE_PRIMARY, 1, 0);
+    st.membership_version = 0;
+    st.members = old_members.clone();
+    st.joint_membership = Some(JointMembership {
+        version: 1,
+        old_members: old_members.clone(),
+        new_members: new_members.clone(),
+    });
+    state::save_state(&a_dir, &st).unwrap();
+
+    let mut standby_opts = Vec::new();
+    for (id, addr) in [("b", &b_addr), ("c", &c_addr), ("d", &d_addr)] {
+        let mut o = StartOpts::new(
+            id,
+            temp_dir(&format!("abort_startup_{id}")),
+            addr.clone(),
+            peers.clone(),
+            HaRole::Standby,
+        );
+        o.primary_addr = Some(a_addr.clone());
+        standby_opts.push(o);
+    }
+    let b = Node::start(standby_opts.remove(0));
+    let c = Node::start(standby_opts.remove(0));
+    let d = Node::start(standby_opts.remove(0));
+
+    let mut oa = StartOpts::new(
+        "a",
+        a_dir.clone(),
+        a_addr.clone(),
+        peers.clone(),
+        primary_role(),
+    );
+    oa.quorum_timeout = Duration::from_millis(900);
+    oa.io_timeout = Duration::from_millis(250);
+    let a = Node::start(oa);
+    wait_until(
+        Duration::from_secs(5),
+        "startup recovery auto-aborts joint config",
+        || {
+            let s = a.status();
+            s.joint_membership.is_none()
+                && s.last_error.contains("safely aborted")
+        },
+    );
+    let status = a.status();
+    assert_eq!(status.membership_version, 0);
+    assert_eq!(status.members.len(), 4);
+    assert!(status.members.iter().any(|m| m.id == "b"));
+    let converge_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while [&b, &c, &d].iter().any(|n| {
+        let s = n.status();
+        s.joint_membership.is_some() || s.membership_version != 0
+    }) && std::time::Instant::now() < converge_deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (id, n) in [("b", &b), ("c", &c), ("d", &d)] {
+        let s = n.status();
+        assert!(
+            s.joint_membership.is_none() && s.membership_version == 0,
+            "{id} failed to converge on aborted old config: {s:?}"
+        );
+    }
+    let log = state::read_log(&a_dir.join(".axion-ha-log")).unwrap();
+    let phases: Vec<MembershipLogPhase> = log
+        .iter()
+        .filter_map(|e| state::decode_membership_log_payload(&e.payload).unwrap())
+        .map(|r| r.phase)
+        .collect();
+    assert_eq!(
+        phases,
+        vec![MembershipLogPhase::Joint, MembershipLogPhase::Abort]
+    );
+    // Old config is writable again.
+    a.expect_ok("CREATE TABLE t (id INT PRIMARY KEY);");
+    a.expect_ok("INSERT INTO t VALUES (1);");
+    let _ = (b, c, d);
+}
+
+#[test]
+fn joint_state_compaction_preserves_joint_config_and_reconstructs_log_record() {
+    let a_addr = free_addr();
+    let b_addr = free_addr();
+    let c_addr = free_addr();
+    let d_addr = free_addr();
+    let peers = make_peers(
+        &["a", "b", "c"],
+        &[a_addr.clone(), b_addr.clone(), c_addr.clone()],
+    );
+    let old_members = vec![
+        member("a", &a_addr, true),
+        member("b", &b_addr, true),
+        member("c", &c_addr, true),
+    ];
+    let new_members = vec![
+        member("a", &a_addr, true),
+        member("b", &b_addr, true),
+        member("c", &c_addr, true),
+        member("d", &d_addr, true),
+    ];
+    let a_dir = temp_dir("abort_compact_a");
+    let mut st = NodeState::new("a", ROLE_PRIMARY, 1, 0);
+    st.members = old_members.clone();
+    st.joint_membership = Some(JointMembership {
+        version: 1,
+        old_members: old_members.clone(),
+        new_members: new_members.clone(),
+    });
+    state::save_state(&a_dir, &st).unwrap();
+    let a = Node::start(StartOpts::new(
+        "a",
+        a_dir.clone(),
+        a_addr.clone(),
+        peers.clone(),
+        primary_role(),
+    ));
+    let meta = a
+        .primary
+        .as_ref()
+        .unwrap()
+        .compact_log(&a.engine)
+        .unwrap()
+        .expect("compaction during joint phase must snapshot state");
+    assert_eq!(
+        a.status().joint_membership.as_ref().map(|j| j.version),
+        Some(1)
+    );
+    a.stop();
+    std::thread::sleep(Duration::from_millis(80));
+    let a2 = Node::start(StartOpts::new(
+        "a",
+        a_dir.clone(),
+        a_addr,
+        peers,
+        primary_role(),
+    ));
+    let status = a2.status();
+    assert_eq!(status.snapshot_index, meta.index);
+    assert_eq!(
+        status.joint_membership.as_ref().map(|j| j.version),
+        Some(1),
+        "compaction must not lose active joint configuration: {status:?}"
+    );
+    let log = state::read_log(&a_dir.join(".axion-ha-log")).unwrap();
+    assert!(
+        log.iter().any(|e| {
+            state::decode_membership_log_payload(&e.payload)
+                .unwrap()
+                .is_some_and(|rec| rec.phase == MembershipLogPhase::Joint && rec.version == 1)
+        }),
+        "Joint record must be reconstructed after crashing past compaction"
+    );
+    assert!(state::load_state(&a_dir)
+        .unwrap()
+        .unwrap()
+        .joint_membership
+        .is_some());
+}

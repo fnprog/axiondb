@@ -18,6 +18,10 @@ pub const MSG_MEMBERSHIP_PREPARE: u8 = 0x07;
 pub const MSG_MEMBERSHIP_COMMIT: u8 = 0x08;
 pub const MSG_TRANSFER: u8 = 0x09;
 pub const MSG_PREVOTE: u8 = 0x0a;
+/// Status probe that also advertises the probing primary id/epoch so standbys
+/// adopt the term/leader and reset election timers (backward compatible: old
+/// peers reject it with a normal error and the prober falls back to MSG_STATUS).
+pub const MSG_STATUS_HINT: u8 = 0x0b;
 pub const MSG_HELLO_OK: u8 = 0x81;
 pub const MSG_ENTRY: u8 = 0x82;
 pub const MSG_VOTE_OK: u8 = 0x83;
@@ -119,6 +123,12 @@ pub struct Dec<'a> {
 impl<'a> Dec<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self

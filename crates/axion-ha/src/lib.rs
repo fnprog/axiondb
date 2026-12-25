@@ -101,6 +101,9 @@ pub struct JointMembership {
 pub enum MembershipLogPhase {
     Joint,
     Final,
+    /// Committed rollback of an active joint configuration back to `old_members`.
+    /// Only treated as committed after old+new majorities acknowledge it.
+    Abort,
 }
 
 /// Durable log record payload for a membership transition. Stored in the
@@ -636,6 +639,58 @@ pub fn query_status_tls(
         other => Err(HaError::Protocol(format!(
             "unexpected status reply tag {other:#x}"
         ))),
+    }
+}
+
+/// Status probe that also tells a standby which unfenced primary/epoch is
+/// probing it, so the standby adopts the epoch, resets its election deadline,
+/// and replies with the updated epoch. Falls back to legacy `MSG_STATUS` when
+/// an older peer rejects the unknown message tag.
+pub(crate) fn query_status_hint_tls(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+    leader_id: &str,
+    leader_epoch: u64,
+) -> Result<NodeStatus, HaError> {
+    let attempt = (|| -> Result<NodeStatus, HaError> {
+        let mut stream = connect_stream(addr, timeout, tls)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| HaError::Io(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| HaError::Io(e.to_string()))?;
+        let mut body = Vec::new();
+        {
+            let mut enc = proto::Enc(&mut body);
+            enc.str(token);
+            enc.str(leader_id);
+            enc.u64(leader_epoch);
+        }
+        proto::write_frame(&mut stream, proto::MSG_STATUS_HINT, &body)
+            .map_err(|e| HaError::Io(format!("send status hint to {addr}: {e}")))?;
+        let (tag, reply) = proto::read_frame(&mut stream)
+            .map_err(|e| HaError::Io(format!("read status hint from {addr}: {e}")))?;
+        match tag {
+            proto::MSG_STATUS_OK => proto::decode_status_reply(&reply).map_err(HaError::Protocol),
+            proto::MSG_ERROR => {
+                let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+                Err(HaError::Rejected(format!(
+                    "status hint error {code}: {msg}"
+                )))
+            }
+            other => Err(HaError::Protocol(format!(
+                "unexpected status hint reply tag {other:#x}"
+            ))),
+        }
+    })();
+    match attempt {
+        Err(HaError::Rejected(msg)) if msg.contains("error 1:") => {
+            query_status_tls(addr, token, timeout, tls)
+        }
+        other => other,
     }
 }
 

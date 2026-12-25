@@ -13,8 +13,9 @@
 #     default qdisc (so it never disturbs an existing setup), and adding netem
 #     to lo succeeds. Unprivileged `cargo test -p axion-cli --test ha_process`
 #     still validates real multi-process failover/fencing using OS process control.
-#   - It is single-host loopback only: no multi-host network, no netns/veth
-#     topology, no asymmetric partitions, and no packet-corruption validation.
+#   - It is single-host loopback only (no netns/veth topology). See
+#     `scripts/ha_netns_test.sh` for the root-gated multi-host netns/veth
+#     validation with per-node netem delay/loss/reorder/duplicate/corruption.
 #   - SIGSTOP/SIGCONT approximates a black-holed/partitioned process, not a
 #     kernel-dropped packet path.
 set -euo pipefail
