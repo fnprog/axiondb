@@ -89,12 +89,18 @@ fn desired_index_specs(entry: &TableEntry) -> Result<Vec<IndexSpec>, CompileErro
                 index.name, entry.schema.name
             )));
         }
+        let schema_collation = entry
+            .schema
+            .indexes
+            .iter()
+            .find(|idx| idx.name == index.name)
+            .and_then(|idx| idx.collation);
         let spec = IndexSpec {
             name: index.name.clone(),
             column: index.columns[0].clone(),
             unique: index.unique,
             zone_map: index.kind == IndexKind::ZoneMap,
-            collation: None,
+            collation: schema_collation,
         };
         if let Some(prev) = specs.get(&spec.name) {
             if !prev.matches(&spec) {

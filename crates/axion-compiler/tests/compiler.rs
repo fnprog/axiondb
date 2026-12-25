@@ -909,6 +909,7 @@ impl StatsInsertExt for WorkloadStats {
             .or_default()
             .insert(column.to_string(), count);
     }
+}
 
 #[test]
 fn sql_ddl_compilation_preserves_column_and_index_collations() {

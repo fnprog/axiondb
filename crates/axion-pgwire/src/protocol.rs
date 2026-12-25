@@ -129,6 +129,7 @@ fn route_execute<E: Environment>(
     filters: &[RowFilter],
     graph_hook: Option<&Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
+    router: Option<&Arc<dyn crate::SqlRoutingHook<E>>>,
 ) -> Result<ExecOutcome, SchemaError> {
     if let Some(hook) = graph_hook {
         if hook.handles(sql) {
@@ -136,20 +137,34 @@ fn route_execute<E: Environment>(
         }
     }
     if is_search_sql(sql) {
-        Ok(engine.run_in_session(session, |engine| {
+        return Ok(engine.run_in_session(session, |engine| {
             let result = execute_sql_routed(engine, sql, filters);
             let status = engine.transaction_status();
             (result, status)
-        }))
-    } else {
-        let requests = [(session, sql, filters)];
-        let (mut results, mut statuses) =
-            engine.execute_sql_group_with_sessions_and_status(&requests)?;
-        Ok((
-            results.pop().unwrap_or_else(|| Ok(Vec::new())),
-            statuses.pop().unwrap_or(b'I'),
-        ))
+        }));
     }
+    if let Some(router) = router {
+        if router.can_route(sql, filters) {
+            let routed = engine.run_in_session(session, |engine| match router.route_sql(engine, sql, filters) {
+                Ok(Some(results)) => Some((Ok(results), engine.transaction_status())),
+                Ok(None) => None,
+                Err(err) => {
+                    engine.mark_transaction_error();
+                    Some((Err(err), engine.transaction_status()))
+                }
+            });
+            if let Some(outcome) = routed {
+                return Ok(outcome);
+            }
+        }
+    }
+    let requests = [(session, sql, filters)];
+    let (mut results, mut statuses) =
+        engine.execute_sql_group_with_sessions_and_status(&requests)?;
+    Ok((
+        results.pop().unwrap_or_else(|| Ok(Vec::new())),
+        statuses.pop().unwrap_or(b'I'),
+    ))
 }
 
 fn check_permission_for(
@@ -882,6 +897,7 @@ pub(crate) struct GroupCommitter<E: Environment> {
     graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
     max_pending_queries: usize,
+    router: Option<Arc<dyn crate::SqlRoutingHook<E>>>,
 }
 
 impl<E: Environment> Clone for GroupCommitter<E> {
@@ -895,6 +911,7 @@ impl<E: Environment> Clone for GroupCommitter<E> {
             graph_hook: self.graph_hook.clone(),
             read_only: self.read_only,
             max_pending_queries: self.max_pending_queries,
+            router: self.router.clone(),
         }
     }
 }
@@ -941,6 +958,7 @@ where
         graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
         read_only: bool,
         max_pending_queries: usize,
+        router: Option<Arc<dyn crate::SqlRoutingHook<E>>>,
     ) -> Self {
         metrics.set(
             "pgwire_query_queue_depth",
@@ -966,6 +984,7 @@ where
         let worker_engine = Arc::clone(&engine);
         let worker_hook = ha_hook.clone();
         let worker_graph = graph_hook.clone();
+        let worker_router = router.clone();
         std::thread::Builder::new()
             .name("axion-group-commit".to_string())
             .spawn(move || {
@@ -976,6 +995,7 @@ where
                     worker_hook,
                     worker_graph,
                     read_only,
+                    worker_router,
                 )
             })
             .expect("failed to spawn group commit thread");
@@ -988,6 +1008,7 @@ where
             graph_hook,
             read_only,
             max_pending_queries,
+            router,
         }
     }
 
@@ -1088,13 +1109,13 @@ where
                         if capture {
                             guard.store_mut().begin_wal_capture();
                         }
-                        let exec = route_execute(
-                            &mut guard,
+                        let exec = route_execute(                            &mut guard,
                             session,
                             sql,
                             filters,
                             self.graph_hook.as_ref(),
                             effective_read_only,
+                            self.router.as_ref(),
                         );
                         let frames = if capture {
                             guard.store_mut().take_wal_capture()
@@ -1196,6 +1217,7 @@ fn committer_loop<E>(
     ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
     graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
+    router: Option<Arc<dyn crate::SqlRoutingHook<E>>>,
 ) where
     E: Environment + Send + 'static,
     E::File: Send,
@@ -1286,7 +1308,20 @@ fn committer_loop<E>(
                             {
                                 return graph_sql_execute(graph, &job.sql, true);
                             }
-                            let result = execute_sql_routed(engine, &job.sql, &job.filters);
+                            let routed = router.as_ref().and_then(|r| {
+                                match r.route_sql(engine, &job.sql, &job.filters) {
+                                    Ok(Some(results)) => Some(Ok(results)),
+                                    Ok(None) => None,
+                                    Err(err) => {
+                                        engine.mark_transaction_error();
+                                        Some(Err(err))
+                                    }
+                                }
+                            });
+                            let result = match routed {
+                                Some(result) => result,
+                                None => execute_sql_routed(engine, &job.sql, &job.filters),
+                            };
                             (result, engine.transaction_status())
                         });
                         per_job.push(result);
@@ -1298,7 +1333,12 @@ fn committer_loop<E>(
                     if capture {
                         guard.store_mut().begin_wal_capture();
                     }
-                    let exec = if any_search || any_graph {
+                    let all_routable = !any_search
+                        && router.as_ref().is_some_and(|r| {
+                            jobs.iter()
+                                .all(|job| r.can_route(&job.sql, &job.filters))
+                        });
+                    let exec = if any_search || any_graph || all_routable {
                         let mut per_job = Vec::with_capacity(jobs.len());
                         let mut statuses = Vec::with_capacity(jobs.len());
                         for job in &jobs {
@@ -1312,6 +1352,25 @@ fn committer_loop<E>(
                                         &job.sql,
                                         batch_read_only,
                                     );
+                                }
+                                if let Some(r) = router.as_ref() {
+                                    if r.can_route(&job.sql, &job.filters) {
+                                        let routed = match r.route_sql(
+                                            engine,
+                                            &job.sql,
+                                            &job.filters,
+                                        ) {
+                                            Ok(Some(results)) => Some(Ok(results)),
+                                            Ok(None) => None,
+                                            Err(err) => {
+                                                engine.mark_transaction_error();
+                                                Some(Err(err))
+                                            }
+                                        };
+                                        if let Some(result) = routed {
+                                            return (result, engine.transaction_status());
+                                        }
+                                    }
                                 }
                                 let result = execute_sql_routed(engine, &job.sql, &job.filters);
                                 (result, engine.transaction_status())

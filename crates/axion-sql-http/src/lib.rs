@@ -49,6 +49,17 @@ pub trait GraphSqlHook: Send + Sync {
     fn execute(&self, sql: &str, read_only: bool) -> Result<Vec<QueryResult>, SchemaError>;
 }
 
+/// Optional routing hook for eligible read-only SQL executed while the shared
+/// engine mutex is held. Returning `Ok(None)` falls back to the normal row
+/// engine path; writes/transactions must return `Ok(None)`.
+pub trait SqlHttpRoutingHook<E: Environment>: Send + Sync {
+    fn route_sql(
+        &self,
+        engine: &mut TableEngine<E>,
+        sql: &str,
+    ) -> Result<Option<Vec<QueryResult>>, SchemaError>;
+}
+
 /// Limits and access controls enforced by the HTTP SQL server.
 #[derive(Clone)]
 pub struct SqlHttpConfig {
@@ -104,6 +115,7 @@ impl Default for SqlHttpConfig {
 struct ServerState<E: Environment> {
     engine: Arc<Mutex<TableEngine<E>>>,
     config: SqlHttpConfig,
+    router: Option<Arc<dyn SqlHttpRoutingHook<E>>>,
 }
 
 /// Background threaded HTTP SQL server handle. Dropping it stops the accept loop.
@@ -120,7 +132,7 @@ impl SqlHttpServer {
         E: Environment + Send + 'static,
         E::File: Send,
     {
-        Self::bind_impl(addr, Arc::new(Mutex::new(engine)), config, None)
+        Self::bind_impl(addr, Arc::new(Mutex::new(engine)), config, None, None)
     }
 
     /// Binds `addr` over an engine shared with another frontend (for example PGWire).
@@ -133,7 +145,7 @@ impl SqlHttpServer {
         E: Environment + Send + 'static,
         E::File: Send,
     {
-        Self::bind_impl(addr, engine, config, None)
+        Self::bind_impl(addr, engine, config, None, None)
     }
 
     /// Like `bind_shared`, but also stops accepting when the shared `shutdown` flag is set.
@@ -147,7 +159,23 @@ impl SqlHttpServer {
         E: Environment + Send + 'static,
         E::File: Send,
     {
-        Self::bind_impl(addr, engine, config, Some(shutdown))
+        Self::bind_impl(addr, engine, config, Some(shutdown), None)
+    }
+
+    /// Like `bind_shared_with_shutdown`, with an optional SQL routing hook used
+    /// by the facade server to route eligible SELECTs through `HybridTable`.
+    pub fn bind_shared_with_shutdown_and_router<E>(
+        addr: &str,
+        engine: Arc<Mutex<TableEngine<E>>>,
+        config: SqlHttpConfig,
+        shutdown: Arc<AtomicBool>,
+        router: Option<Arc<dyn SqlHttpRoutingHook<E>>>,
+    ) -> io::Result<Self>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        Self::bind_impl(addr, engine, config, Some(shutdown), router)
     }
 
     fn bind_impl<E>(
@@ -155,6 +183,7 @@ impl SqlHttpServer {
         engine: Arc<Mutex<TableEngine<E>>>,
         config: SqlHttpConfig,
         shutdown: Option<Arc<AtomicBool>>,
+        router: Option<Arc<dyn SqlHttpRoutingHook<E>>>,
     ) -> io::Result<Self>
     where
         E: Environment + Send + 'static,
@@ -165,7 +194,7 @@ impl SqlHttpServer {
         if shutdown.is_some() {
             listener.set_nonblocking(true)?;
         }
-        let state = Arc::new(ServerState { engine, config });
+        let state = Arc::new(ServerState { engine, config, router });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let accept_thread = thread::Builder::new()
@@ -962,6 +991,19 @@ fn execute_request<E: Environment>(
         .engine
         .lock()
         .map_err(|_| ApiError::new("500 Internal Server Error", "XX000", "engine lock poisoned"))?;
+    if let Some(router) = &state.router {
+        match router.route_sql(&mut engine, sql) {
+            Ok(Some(results)) => {
+                drop(engine);
+                return Ok(results);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                drop(engine);
+                return Err(api_error_from_schema(&err));
+            }
+        }
+    }
     let execution = engine.execute_sql_group(&[sql]);
     drop(engine);
     let mut grouped = execution.map_err(|err| api_error_from_schema(&err))?;

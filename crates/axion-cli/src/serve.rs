@@ -82,6 +82,11 @@ pub struct ServeConfig {
     pub cluster_shard_dirs: Vec<PathBuf>,
     /// Mirrored coordinator journal directories (majority quorum), default `<cluster_data_dir>/coordinator`.
     pub cluster_coordinator_dirs: Vec<PathBuf>,
+    /// Optional read-only analytics HTTP listener (requires profile `analytics`).
+    pub analytics_addr: Option<String>,
+    pub analytics_token: Option<String>,
+    pub analytics_token_file: Option<PathBuf>,
+    pub analytics_token_env: Option<String>,
     /// Optional local-first sync HTTP/WS/SSE authority listener (requires profile `sync`).
     pub sync_addr: Option<String>,
     /// Sync authority RowStore data dir (default: `<data_dir>/sync`).
@@ -245,6 +250,10 @@ impl Default for ServeConfig {
             cluster_data_dir: None,
             cluster_shard_dirs: Vec::new(),
             cluster_coordinator_dirs: Vec::new(),
+            analytics_addr: None,
+            analytics_token: None,
+            analytics_token_file: None,
+            analytics_token_env: None,
             sync_addr: None,
             sync_data_dir: None,
             sync_static_root: None,
@@ -401,6 +410,13 @@ impl std::fmt::Debug for ServeConfig {
             .field("cluster_data_dir", &self.cluster_data_dir)
             .field("cluster_shard_dirs", &self.cluster_shard_dirs)
             .field("cluster_coordinator_dirs", &self.cluster_coordinator_dirs)
+            .field("analytics_addr", &self.analytics_addr)
+            .field(
+                "analytics_token_configured",
+                &(self.analytics_token.is_some()
+                    || self.analytics_token_file.is_some()
+                    || self.analytics_token_env.is_some()),
+            )
             .field("sync_addr", &self.sync_addr)
             .field("sync_data_dir", &self.sync_data_dir)
             .field("sync_static_root", &self.sync_static_root)
@@ -518,6 +534,21 @@ impl std::fmt::Debug for PreparedCluster {
 }
 
 #[derive(Clone)]
+pub struct PreparedAnalytics {
+    pub addr: String,
+    pub config: axion::analytics::AnalyticsHttpConfig,
+}
+
+impl std::fmt::Debug for PreparedAnalytics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAnalytics")
+            .field("addr", &self.addr)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct PreparedSync {
     pub addr: String,
     pub config: SyncServerConfig,
@@ -539,6 +570,7 @@ pub struct PreparedServe {
     pub ha: Option<HaConfig>,
     pub data_algorithm: CryptoAlgorithm,
     pub sql_http: Option<PreparedSqlHttp>,
+    pub analytics: Option<PreparedAnalytics>,
     pub sync: Option<PreparedSync>,
     pub graph_enabled: bool,
     pub cluster: Option<PreparedCluster>,
@@ -553,6 +585,7 @@ impl std::fmt::Debug for PreparedServe {
             .field("ha", &self.ha)
             .field("data_algorithm", &self.data_algorithm)
             .field("sql_http", &self.sql_http)
+            .field("analytics", &self.analytics)
             .field("sync", &self.sync)
             .field("graph_enabled", &self.graph_enabled)
             .field("cluster", &self.cluster)
@@ -1059,6 +1092,14 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                     .map(PathBuf::from)
                     .collect();
             }
+            "analytics_addr" => cfg.analytics_addr = Some(json_string(&value, &key)?),
+            "analytics_token" => cfg.analytics_token = Some(json_string(&value, &key)?),
+            "analytics_token_file" => {
+                cfg.analytics_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "analytics_token_env" => {
+                cfg.analytics_token_env = Some(json_string(&value, &key)?)
+            }
             "sync_addr" => cfg.sync_addr = Some(json_string(&value, &key)?),
             "sync_data_dir" => {
                 cfg.sync_data_dir = Some(PathBuf::from(json_string(&value, &key)?))
@@ -1486,6 +1527,23 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     &mut i,
                     "--cluster-coordinator-dir",
                 )?))
+            }
+            "--analytics-addr" => {
+                cfg.analytics_addr = Some(require_value(args, &mut i, "--analytics-addr")?)
+            }
+            "--analytics-token" => {
+                cfg.analytics_token = Some(require_value(args, &mut i, "--analytics-token")?)
+            }
+            "--analytics-token-file" => {
+                cfg.analytics_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--analytics-token-file",
+                )?))
+            }
+            "--analytics-token-env" => {
+                cfg.analytics_token_env =
+                    Some(require_value(args, &mut i, "--analytics-token-env")?)
             }
             "--sync-addr" => cfg.sync_addr = Some(require_value(args, &mut i, "--sync-addr")?),
             "--sync-data-dir" => {
@@ -3788,6 +3846,16 @@ fn prepare_sharded_cluster(
             "sharded cluster mode does not support admin_addr or sync_addr listeners".to_string(),
         );
     }
+    if cfg.analytics_addr.is_some()
+        || cfg.analytics_token.is_some()
+        || cfg.analytics_token_file.is_some()
+        || cfg.analytics_token_env.is_some()
+    {
+        return Err(
+            "sharded cluster mode does not support analytics_addr/analytics_token options"
+                .to_string(),
+        );
+    }
     if cfg.data_key_file.is_some() || cfg.data_key_env.is_some() || cfg.data_cipher.is_some() {
         return Err(
             "sharded cluster mode does not support encrypted data directories/data_key_*"
@@ -3891,6 +3959,97 @@ fn prepare_sharded_cluster(
         sql_http,
         shutdown_grace,
     })
+}
+
+fn load_analytics_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let mut sources = Vec::new();
+    if cfg.analytics_token.is_some() {
+        sources.push("analytics_token");
+    }
+    if cfg.analytics_token_file.is_some() {
+        sources.push("analytics_token_file");
+    }
+    if cfg.analytics_token_env.is_some() {
+        sources.push("analytics_token_env");
+    }
+    if sources.len() > 1 {
+        return Err(format!(
+            "specify only one of analytics_token, analytics_token_file, or analytics_token_env (got {})",
+            sources.join(", ")
+        ));
+    }
+    let token = if let Some(token) = &cfg.analytics_token {
+        if token.is_empty() {
+            return Err("analytics_token must not be empty".to_string());
+        }
+        Some(token.clone())
+    } else if let Some(path) = &cfg.analytics_token_file {
+        check_secret_file_permissions(path, "analytics_token_file")?;
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!("failed to read analytics_token_file {}: {e}", path.display())
+        })?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() {
+            return Err(format!("analytics_token_file {} is empty", path.display()));
+        }
+        Some(token)
+    } else if let Some(var) = &cfg.analytics_token_env {
+        if var.is_empty() {
+            return Err("analytics_token_env must not be empty".to_string());
+        }
+        let token = std::env::var(var).map_err(|_| {
+            format!("environment variable {var} for analytics_token_env is not set")
+        })?;
+        if token.is_empty() {
+            return Err(format!(
+                "environment variable {var} for analytics_token_env is empty"
+            ));
+        }
+        Some(token)
+    } else {
+        None
+    };
+    Ok(token)
+}
+
+fn prepare_analytics(
+    cfg: &ServeConfig,
+    profile: &axion::Profile,
+) -> Result<Option<PreparedAnalytics>, String> {
+    let has_options = cfg.analytics_token.is_some()
+        || cfg.analytics_token_file.is_some()
+        || cfg.analytics_token_env.is_some();
+    let Some(addr) = &cfg.analytics_addr else {
+        if has_options {
+            return Err(
+                "analytics_addr is required when other analytics_* options are configured"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    if !profile
+        .capabilities()
+        .contains(axion::CapabilityId::Analytics)
+    {
+        return Err(format!(
+            "analytics_addr requires the `analytics` capability (profile `{}` does not enable it; add analytics to --profile)",
+            profile.source()
+        ));
+    }
+    let loopback = is_loopback_addr(addr, "analytics_addr")?;
+    let token = load_analytics_token(cfg)?;
+    if !loopback && token.is_none() {
+        return Err(format!(
+            "refusing to bind non-loopback analytics_addr {addr} without analytics_token (analytics HTTP has no TLS)"
+        ));
+    }
+    let mut config = axion::analytics::AnalyticsHttpConfig::default();
+    config.auth_token = token;
+    Ok(Some(PreparedAnalytics {
+        addr: addr.clone(),
+        config,
+    }))
 }
 
 fn load_sync_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
@@ -4077,6 +4236,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
     if has_sharded_cluster_options(cfg) {
         let cluster = prepare_sharded_cluster(cfg, &profile)?;
+        let graph_enabled = profile.capabilities().contains(axion::CapabilityId::Graph);
         return Ok(PreparedServe {
             profile,
             pg_config: PgServerConfig::default(),
@@ -4084,13 +4244,15 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             ha: None,
             data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
             sql_http: None,
+            analytics: None,
             sync: None,
-            graph_enabled: profile.capabilities().contains(axion::CapabilityId::Graph),
+            graph_enabled,
             cluster: Some(cluster),
         });
     }
     let sql_http = prepare_sql_http(cfg, &profile)?;
     let graph_enabled = profile.capabilities().contains(axion::CapabilityId::Graph);
+    let analytics = prepare_analytics(cfg, &profile)?;
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
     let (admin_token, admin_tokens) = load_admin_tokens(cfg)?;
 
@@ -4217,6 +4379,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         ha,
         data_algorithm,
         sql_http,
+        analytics,
         sync,
         graph_enabled,
         cluster: None,
@@ -4254,6 +4417,10 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(cluster_data_dir);
     check_immutable!(cluster_shard_dirs);
     check_immutable!(cluster_coordinator_dirs);
+    check_immutable!(analytics_addr);
+    check_immutable!(analytics_token);
+    check_immutable!(analytics_token_file);
+    check_immutable!(analytics_token_env);
     check_immutable!(sync_addr);
     check_immutable!(sync_data_dir);
     check_immutable!(sync_static_root);
@@ -4365,6 +4532,10 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     }
     let _data_lock = crate::lock::DataDirLock::acquire(&cfg.data_dir)
         .map_err(|e| format!("cannot start server: {e}"))?;
+    let enable_hybrid = prepared
+        .profile
+        .capabilities()
+        .contains(axion::CapabilityId::Hybrid);
     let PreparedServe {
         profile: _,
         pg_config,
@@ -4373,6 +4544,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         data_algorithm,
         sql_http,
         sync,
+        analytics,
         cluster,
         graph_enabled,
     } = prepared;
@@ -4385,14 +4557,31 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
             let encrypted =
                 EncryptedEnv::new_with_algorithm(env, key, data_algorithm);
+            let hybrid_router = if enable_hybrid {
+                let (dir, placeholder) =
+                    create_placeholder_engine_encrypted(key, data_algorithm)?;
+                Some(Arc::new(
+                    axion::hybrid_api::HybridServerRouter::from_placeholder_engine(
+                        placeholder,
+                        "axion",
+                        axion::RefreshPolicy::manual(),
+                        Some(dir),
+                    )
+                    .map_err(|e| format!("failed to initialize hybrid SQL router: {e}"))?,
+                ))
+            } else {
+                None
+            };
             serve_with_env(
                 encrypted,
                 cfg,
                 pg_config,
                 ha,
                 sql_http,
+                analytics,
                 sync,
                 graph_enabled,
+                hybrid_router,
                 data_algorithm,
                 "encrypted",
                 expected_data_key,
@@ -4401,14 +4590,30 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         None => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
+            let hybrid_router = if enable_hybrid {
+                let (dir, placeholder) = create_placeholder_engine_plain()?;
+                Some(Arc::new(
+                    axion::hybrid_api::HybridServerRouter::from_placeholder_engine(
+                        placeholder,
+                        "axion",
+                        axion::RefreshPolicy::manual(),
+                        Some(dir),
+                    )
+                    .map_err(|e| format!("failed to initialize hybrid SQL router: {e}"))?,
+                ))
+            } else {
+                None
+            };
             serve_with_env(
                 env,
                 cfg,
                 pg_config,
                 ha,
                 sql_http,
+                analytics,
                 sync,
                 graph_enabled,
+                hybrid_router,
                 data_algorithm,
                 "plaintext",
                 None,
@@ -4567,14 +4772,51 @@ impl axion_pgwire::HaReplicationHook for HaPrimaryHook {
     }
 }
 
+fn placeholder_scratch_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "axion-cli-hybrid-router-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn create_placeholder_engine_plain(
+) -> Result<(PathBuf, TableEngine<OsEnv>), String> {
+    let dir = placeholder_scratch_dir();
+    let env = OsEnv::new(dir.clone())
+        .map_err(|e| format!("failed to create hybrid router scratch dir: {e}"))?;
+    let engine = TableEngine::open_owned(env, "placeholder")
+        .map_err(|e| format!("failed to open hybrid router placeholder engine: {e}"))?;
+    Ok((dir, engine))
+}
+
+fn create_placeholder_engine_encrypted(
+    key: CryptoKey,
+    algorithm: CryptoAlgorithm,
+) -> Result<(PathBuf, TableEngine<EncryptedEnv<OsEnv>>), String> {
+    let dir = placeholder_scratch_dir();
+    let env = OsEnv::new(dir.clone())
+        .map_err(|e| format!("failed to create hybrid router scratch dir: {e}"))?;
+    let encrypted = EncryptedEnv::new_with_algorithm(env, key, algorithm);
+    let engine = TableEngine::open_owned(encrypted, "placeholder")
+        .map_err(|e| format!("failed to open hybrid router placeholder engine: {e}"))?;
+    Ok((dir, engine))
+}
+
 fn serve_with_env<E: Environment + Send + Sync + 'static>(
     env: E,
     cfg: &ServeConfig,
     mut pg_config: PgServerConfig,
     ha: Option<HaConfig>,
     sql_http: Option<PreparedSqlHttp>,
+    analytics: Option<PreparedAnalytics>,
     sync: Option<PreparedSync>,
     graph_enabled: bool,
+    hybrid_router: Option<Arc<axion::hybrid_api::HybridServerRouter<E>>>,
     data_algorithm: CryptoAlgorithm,
     storage_mode: &str,
     expected_data_key: Option<CryptoKey>,
@@ -4688,9 +4930,17 @@ where
             }
         }
     }
+    let pg_router: Option<Arc<dyn axion_pgwire::SqlRoutingHook<E>>> = hybrid_router
+        .as_ref()
+        .map(|r| Arc::clone(r) as Arc<dyn axion_pgwire::SqlRoutingHook<E>>);
     let server = Arc::new(
-        PgServer::bind_with_config(&cfg.addr, Arc::clone(&engine), pg_config)
-            .map_err(|e| format!("failed to bind PostgreSQL wire server at {}: {e}", cfg.addr))?,
+        PgServer::bind_with_config_and_router(
+            &cfg.addr,
+            Arc::clone(&engine),
+            pg_config,
+            pg_router,
+        )
+        .map_err(|e| format!("failed to bind PostgreSQL wire server at {}: {e}", cfg.addr))?,
     );
     if cfg.maintenance_interval_ms > 0 {
         let maintenance_engine = Arc::clone(&engine);
@@ -4727,11 +4977,16 @@ where
             prepared_http.config.graph_hook =
                 Some(Arc::clone(graph) as Arc<dyn axion_sql_http::GraphSqlHook>);
         }
-        let http = axion_sql_http::SqlHttpServer::bind_shared_with_shutdown(
+        let http_router: Option<Arc<dyn axion_sql_http::SqlHttpRoutingHook<E>>> =
+            hybrid_router
+                .as_ref()
+                .map(|r| Arc::clone(r) as Arc<dyn axion_sql_http::SqlHttpRoutingHook<E>>);
+        let http = axion_sql_http::SqlHttpServer::bind_shared_with_shutdown_and_router(
             &prepared_http.addr,
             Arc::clone(&engine),
             prepared_http.config,
             Arc::clone(&shutdown),
+            http_router,
         )
         .map_err(|e| {
             format!(
@@ -4741,6 +4996,32 @@ where
         })?;
         println!("AxionDB SQL HTTP listening on {}", http.local_addr());
         Some(http)
+    } else {
+        None
+    };
+    let analytics_server = if let Some(prepared_analytics) = analytics {
+        let analytics_router: Option<Arc<dyn axion::analytics::AnalyticsSqlRouter<E>>> =
+            hybrid_router
+                .as_ref()
+                .map(|r| Arc::clone(r) as Arc<dyn axion::analytics::AnalyticsSqlRouter<E>>);
+        let server = axion::analytics::AnalyticsHttpServer::bind_shared_with_shutdown(
+            &prepared_analytics.addr,
+            Arc::clone(&engine),
+            analytics_router,
+            prepared_analytics.config,
+            Arc::clone(&shutdown),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to bind analytics HTTP server at {}: {e}",
+                prepared_analytics.addr
+            )
+        })?;
+        println!(
+            "AxionDB analytics HTTP listening on {}",
+            server.local_addr()
+        );
+        Some(server)
     } else {
         None
     };
@@ -4825,6 +5106,7 @@ where
         .serve_with_shutdown(Arc::clone(&shutdown))
         .map_err(|e| format!("server error: {e}"));
     shutdown.store(true, Ordering::SeqCst);
+    drop(analytics_server);
     drop(sql_http_server);
     if let Some(mut sync) = sync_server {
         let _ = sync.stop();
@@ -7814,6 +8096,76 @@ mod tests {
             let err = prepare_serve(&bad).unwrap_err();
             assert!(err.contains(needle), "needle={needle} err={err}");
         }
+    }
+
+    #[test]
+    fn analytics_serve_config_validates_profile_loopback_and_strict_keys() {
+        let dir = TempDir::new("analytics_cfg");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.analytics_addr = Some("127.0.0.1:0".into());
+        // Default server profile does not enable analytics.
+        let err = prepare_serve(&cfg).unwrap_err();
+        assert!(err.contains("analytics") && err.contains("capability"), "{err}");
+
+        cfg.profile = Some("server,analytics".into());
+        let prepared = prepare_serve(&cfg).expect("prepare analytics listener");
+        let analytics = prepared.analytics.as_ref().expect("analytics prepared");
+        assert_eq!(analytics.addr, "127.0.0.1:0");
+        assert!(analytics.config.auth_token.is_none());
+        assert!(!format!("{prepared:?}").contains("analytics-secret"));
+
+        let mut remote = cfg.clone();
+        remote.analytics_addr = Some("0.0.0.0:0".into());
+        let err = prepare_serve(&remote).unwrap_err();
+        assert!(err.contains("non-loopback analytics_addr"), "{err}");
+        remote.analytics_token = Some("analytics-secret".into());
+        let prepared = prepare_serve(&remote).expect("remote analytics with token");
+        assert_eq!(
+            prepared.analytics.unwrap().config.auth_token.as_deref(),
+            Some("analytics-secret")
+        );
+        assert!(!format!("{remote:?}").contains("analytics-secret"));
+
+        let mut no_addr = cfg_with_dir(&dir);
+        no_addr.profile = Some("server,analytics".into());
+        no_addr.analytics_token = Some("tok".into());
+        let err = prepare_serve(&no_addr).unwrap_err();
+        assert!(err.contains("analytics_addr is required"), "{err}");
+
+        let mut bad_empty = cfg_with_dir(&dir);
+        bad_empty.profile = Some("server,analytics".into());
+        bad_empty.analytics_addr = Some("127.0.0.1:0".into());
+        bad_empty.analytics_token = Some(String::new());
+        assert!(prepare_serve(&bad_empty)
+            .unwrap_err()
+            .contains("analytics_token must not be empty"));
+
+        let parsed = parse_config_json(
+            r#"{"profile":"server,analytics","analytics_addr":"127.0.0.1:8089","analytics_token":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.analytics_addr.as_deref(), Some("127.0.0.1:8089"));
+        assert_eq!(parsed.analytics_token.as_deref(), Some("abc"));
+        let args: Vec<String> = vec![
+            "--analytics-addr".into(),
+            "127.0.0.1:8089".into(),
+            "--analytics-token-file".into(),
+            "/tmp/token".into(),
+        ];
+        let cli = parse_serve_args(&args).unwrap();
+        assert_eq!(cli.analytics_addr.as_deref(), Some("127.0.0.1:8089"));
+        assert_eq!(cli.analytics_token_file.as_deref(), Some(Path::new("/tmp/token")));
+
+        // Token sources are mutually exclusive.
+        let mut both = cfg_with_dir(&dir);
+        both.analytics_addr = Some("127.0.0.1:0".into());
+        both.analytics_token = Some("a".into());
+        both.analytics_token_env = Some("TOKEN_ENV".into());
+        both.profile = Some("server,analytics".into());
+        assert!(prepare_serve(&both)
+            .unwrap_err()
+            .contains("specify only one of analytics_token"));
     }
 
 }

@@ -58,3 +58,52 @@ fn analytics_query_and_table_batch_are_gated_and_verified() {
         "{err:?}"
     );
 }
+
+#[test]
+fn analytics_read_only_gate_rejects_smuggling_and_preserves_strings() {
+    let mut db = Axion::open_memory_with_profile(23, "analytics").expect("open analytics");
+    db.execute_sql(
+        "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, qty INT)",
+    )
+    .unwrap();
+    db.execute_sql("INSERT INTO notes VALUES (1, 'DELETE FROM notes; DROP TABLE notes', 5)")
+        .unwrap();
+
+    // Strings/comments containing forbidden words are not misread as statements.
+    let ok = db
+        .analytics_query("SELECT body FROM notes WHERE body <> 'x; DELETE FROM notes'")
+        .expect("read-only string literal accepted");
+    assert_eq!(ok.rows.len(), 1);
+    match &ok.rows[0][0] {
+        Value::Text(text) => assert!(text.contains("DELETE FROM notes")),
+        other => panic!("unexpected value: {other:?}"),
+    }
+
+    let bad = [
+        "SELECT * FROM notes; DELETE FROM notes",
+        "DELETE FROM notes",
+        "/* leading */ UPDATE notes SET qty = 0",
+        "WITH x AS (DELETE FROM notes RETURNING *) SELECT * FROM x",
+        "WITH x AS (SELECT 1) INSERT INTO notes VALUES (2, 'x', 1)",
+        "EXPLAIN DELETE FROM notes",
+        "SELECT * INTO notes_copy FROM notes",
+        "SELECT * FROM notes -- comment\n; DROP TABLE notes",
+        "SELECT 'unterminated",
+        "SELECT /* unterminated",
+        "WITH x AS (SELECT 1) REPLACE notes VALUES (2, 'x', 1)",
+        "CALL something()",
+    ];
+    for sql in bad {
+        let err = db.analytics_query(sql).unwrap_err();
+        assert!(
+            matches!(err, AxionError::Analytics(_)),
+            "sql={sql} err={err:?}"
+        );
+    }
+    // No smuggling mutation reached the table.
+    let rows = db.query("SELECT id, qty FROM notes ORDER BY id").unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int(1), Value::Int(5)]]
+    );
+}

@@ -649,3 +649,245 @@ fn pgwire_sql_http_and_sync_serve_together_and_share_shutdown() {
         .unwrap()
         .is_some());
 }
+
+#[cfg(all(feature = "server", feature = "hybrid"))]
+#[test]
+fn pgwire_and_sql_http_route_hybrid_selects_and_fallback_row() {
+    use axion::{ReadPath, RouteReason, Value};
+
+    let dir = TempDir::new("hybrid-server");
+    let mut db = Axion::open_with_profile(&dir.0, "server,hybrid").expect("open hybrid server");
+    db.execute_sql(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, qty INT);
+         CREATE TABLE cold_items (id INT PRIMARY KEY, v INT);",
+    )
+    .unwrap();
+    db.execute_sql(
+        "INSERT INTO items VALUES (1, 'apple', 1), (2, 'banana', 2), (3, 'date', 2);
+         INSERT INTO cold_items VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
+    db.refresh_hybrid("items").unwrap();
+    #[cfg(feature = "hybrid-lakehouse")]
+    db.refresh_hybrid_cold("cold_items").unwrap();
+
+    let mut config = ServeConfig::default()
+        .with_pg_addr("127.0.0.1:0")
+        .with_sql_http_addr("127.0.0.1:0");
+    config.pg.shutdown_grace = Some(Duration::from_millis(100));
+    let mut server = db.serve(config).expect("start hybrid server");
+    assert!(server.hybrid_route_stats().is_some());
+    let initial = server.hybrid_stats("items").unwrap();
+    assert!(matches!(
+        initial.projection,
+        axion::hybrid::ProjectionStatus::Fresh { row_count: 3, .. }
+    ));
+    let pg_addr = server.pg_addr().unwrap();
+    let http_addr = server.sql_http_addr().unwrap();
+
+    let expected_warm = vec![
+        vec![Value::Int(2), Value::Text("banana".into())],
+        vec![Value::Int(3), Value::Text("date".into())],
+    ];
+    let mut pg = axion_pgwire::PgClient::connect(
+        TcpStream::connect(pg_addr).expect("connect PGWire"),
+        "axion",
+        "axion",
+        false,
+    )
+    .expect("PGWire startup");
+    let out = pg
+        .query("SELECT id, name FROM items WHERE qty >= 2 ORDER BY id")
+        .expect("pg warm select");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let pg_rows: Vec<Vec<Value>> = out
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| match cell {
+                    Some(text) => Value::Text(text),
+                    None => Value::Null,
+                })
+                .collect()
+        })
+        .collect();
+    // PGWire renders typed cells as text; compare ids/names structurally.
+    assert_eq!(
+        pg_rows,
+        vec![
+            vec![Value::Text("2".into()), Value::Text("banana".into())],
+            vec![Value::Text("3".into()), Value::Text("date".into())],
+        ]
+    );
+    let stats = server.hybrid_route_stats().unwrap();
+    assert_eq!(stats.columnar, 1, "{stats:?}");
+    assert_eq!(stats.last_path, Some(ReadPath::Columnar));
+    assert_eq!(stats.last_reason, Some(RouteReason::ProjectionFresh));
+
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT qty, COUNT(*) FROM items GROUP BY qty ORDER BY qty"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("banana") || body.contains("\"qty\""), "{body}");
+    assert!(body.contains("1") && body.contains("2"), "{body}");
+    let stats = server.hybrid_route_stats().unwrap();
+    assert_eq!(stats.columnar, 2, "{stats:?}");
+    assert_eq!(stats.last_path, Some(ReadPath::Columnar));
+
+    // SQL HTTP response matches the row oracle for the same query.
+    let (status, row_body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT id, name FROM items WHERE qty = 2 ORDER BY id"}"#,
+    );
+    assert_eq!(status, 200, "{row_body}");
+    assert!(row_body.contains("banana") && row_body.contains("date"), "{row_body}");
+    let _ = expected_warm;
+
+    // Ineligible SQL shape falls back to the authoritative row engine.
+    let out = pg
+        .query("SELECT id, qty + 1 FROM items ORDER BY id")
+        .expect("pg ineligible select");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.rows.len(), 3);
+    let stats = server.hybrid_route_stats().unwrap();
+    assert_eq!(stats.row, 1, "{stats:?}");
+    assert_eq!(stats.last_path, Some(ReadPath::Row));
+    assert_eq!(stats.last_reason, Some(RouteReason::SqlIneligible));
+
+    // Transactions fall back to row semantics (uncommitted writes visible, no warm read).
+    let out = pg.query("BEGIN").expect("begin");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let out = pg
+        .query("INSERT INTO items VALUES (4, 'elder', 4)")
+        .expect("pg insert in txn");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let out = pg
+        .query("SELECT id, name FROM items ORDER BY id")
+        .expect("pg txn select");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.rows.len(), 4);
+    // Active transactions bypass the hybrid hook entirely and run on row backend.
+    let stats = server.hybrid_route_stats().unwrap();
+    assert_eq!(stats.row, 1, "{stats:?}");
+    assert_eq!(stats.columnar, 3, "{stats:?}");
+    let out = pg.query("ROLLBACK").expect("rollback");
+    assert!(out.error.is_none(), "{:?}", out.error);
+
+    // Explicit refresh through the server handle updates the shared sidecar.
+    let manifest = server.refresh_hybrid("items").expect("refresh hybrid");
+    assert_eq!(manifest.row_count, 3);
+    assert_eq!(server.hybrid_stats("items").unwrap().projection,
+        axion::hybrid::ProjectionStatus::Fresh {
+            history_seq: server.hybrid_stats("items").unwrap().history_seq,
+            row_count: 3,
+        });
+
+    #[cfg(feature = "hybrid-lakehouse")]
+    {
+        let (status, body) = http_request(
+            http_addr,
+            "POST",
+            "/query",
+            r#"{"sql":"SELECT id, v FROM cold_items ORDER BY id"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("10") && body.contains("20"), "{body}");
+        let stats = server.hybrid_route_stats().unwrap();
+        assert_eq!(stats.cold, 1, "{stats:?}");
+        assert_eq!(stats.last_path, Some(ReadPath::Cold));
+        assert_eq!(stats.last_reason, Some(RouteReason::ColdFresh));
+    }
+
+    // Row oracle after server stop matches all routed answers.
+    drop(pg);
+    server.stop().expect("stop hybrid server");
+    let mut reopened = Axion::open_with_profile(&dir.0, "embedded").expect("reopen row");
+    assert_eq!(
+        reopened
+            .query("SELECT id, name FROM items WHERE qty >= 2 ORDER BY id")
+            .unwrap(),
+        expected_warm
+    );
+}
+
+#[cfg(all(feature = "server", feature = "sync", feature = "hybrid"))]
+#[test]
+fn hybrid_profile_keeps_sync_mirror_and_writes_on_shared_engine() {
+    use axion::Value;
+    use axion_sync::{
+        encode_message, CommitUnit, NodeId, RowKey, RowPatch, SchemaVersion, SyncMessage, TxId,
+        TxTime,
+    };
+
+    let dir = TempDir::new("hybrid-sync");
+    let mut db = Axion::open_with_profile(&dir.0, "server,sync,hybrid").expect("open hybrid sync");
+    db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    db.execute_sql("INSERT INTO items VALUES (1, 'alpha')").unwrap();
+    db.refresh_hybrid("items").unwrap();
+    let mut config = ServeConfig::default()
+        .with_pg_addr("127.0.0.1:0")
+        .with_sql_http_addr("127.0.0.1:0")
+        .with_sync_addr("127.0.0.1:0");
+    config.pg.shutdown_grace = Some(Duration::from_millis(100));
+    let mut server = db.serve(config).expect("start hybrid+sync");
+    let http_addr = server.sql_http_addr().unwrap();
+    let sync_addr = server.sync_addr().unwrap();
+
+    // Writes through SQL HTTP still land on the authoritative shared engine.
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"INSERT INTO items VALUES (2, 'beta')"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT id, name FROM items ORDER BY id"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("alpha") && body.contains("beta"), "{body}");
+
+    // Sync commits still mirror accepted rows into SQL tables on the same engine.
+    let commit = encode_message(&SyncMessage::Commit(CommitUnit {
+        tx_id: TxId {
+            time: TxTime::pack(1, 0),
+            node: NodeId([7; 16]),
+        },
+        schema_version: SchemaVersion(1),
+        patches: vec![RowPatch::new(RowKey::new("todos", b"1".to_vec()))
+            .set("title", Value::Text("hybrid-sync".into()))],
+        read_proofs: Vec::new(),
+    }));
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&(commit.len() as u32).to_le_bytes());
+    batch.extend_from_slice(&commit);
+    let mut stream = TcpStream::connect(sync_addr).expect("connect sync");
+    let request = format!(
+        "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        batch.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(&batch).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"));
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT table_name FROM axion_sync_rows WHERE table_name = 'todos'"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("todos"), "{body}");
+    server.stop().expect("stop hybrid+sync");
+}

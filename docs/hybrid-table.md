@@ -1,6 +1,6 @@
 # HybridTable — Row/Columnar HTAP Table with Optional Lakehouse Cold Tier
 
-Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`; normal-SQL facade routing in `feat/w5-hybsql`). Default builds
+Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`; normal-SQL facade routing in `feat/w5-hybsql`; shared server-frontend routing in `feat/w6-hybserver`). Default builds
 remain std-only, deterministic, and external-dependency-free over path crates `axion-hal`,
 `axion-schema`, and `axion-columnar`. Off-by-default feature `lakehouse` adds the std-only path
 dependency `axion-lakehouse` for a versioned cold snapshot tier; off-by-default feature
@@ -223,9 +223,27 @@ Wired normal-SQL behavior:
 
 Honest limits of this wiring:
 
-- Only the facade handle routes SQL. `Axion::into_engine` / `AxionServer` (`server`, PGWire,
-  SQL HTTP, admin) still receive the extracted `TableEngine` and execute row SQL; hybrid warm/
-  cold routing is not yet wired into those network frontends or SQL HTTP parameter handling.
+- The facade handle and unified server frontends route SQL when the active profile includes
+  `hybrid`. `AxionServer`/`axion serve` build one shared `HybridServerRouter` (a placeholder
+  engine plus `HybridTable` sidecar state) and pass routing hooks to PGWire (`PgServer::
+  bind_with_config_and_router`), SQL HTTP (`SqlHttpServer::bind_shared_with_shutdown_and_router`),
+  and the opt-in analytics listener (`AnalyticsHttpServer`). Every routed call swaps the real
+  shared `TableEngine` into the hybrid table only while the shared engine mutex is held, then
+  swaps it back, so writes, transactions, WAL capture, HA replication hooks, online backup, and
+  sync mirroring still use the exact same authoritative engine/mutex. Route counters and last
+  decision are exposed via `AxionServer::hybrid_route_stats`; `AxionServer::refresh_hybrid[_cold]`
+  and `hybrid_stats` operate on the shared state. `Axion::into_engine` still returns only the raw
+  row engine for callers that bind frontends themselves.
+- Server routing is limited to the same conservative single-statement `SELECT` subset with
+  `Auto` consistency. Only single-statement SELECTs scanned by `sql::single_select_table` are
+  offered to the router; non-SELECT/write/DDL/multi-statement/search SQL returns `Ok(None)` and
+  runs through normal row frontend execution (preserving group commit and HA WAL capture).
+  Empty row-filter lists are required (RLS row filters always fall back to row execution), and
+  active transactions bypass the hook entirely so uncommitted overlays stay row-authoritative.
+  Ineligible SELECT shapes still route via `HybridTable`'s row fallback with recorded reason
+  (`SqlIneligible`/`ProjectionMissing`/...). SQL HTTP parameters are substituted before routing,
+  so eligible parameterized SELECTs can route as literals; analytics HTTP requests have no SQL
+  parameters.
 - Routing is the conservative single-table textual `SELECT` subset in this crate. It is not a
   general planner/optimizer, does not stage columnar execution for joins/subqueries/expressions,
   and does not implement cross-tier snapshots/time travel through normal SQL (time-travel

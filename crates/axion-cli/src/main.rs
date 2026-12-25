@@ -116,12 +116,22 @@ pub(crate) fn print_usage() {
          \t--sql-http-token <token> | --sql-http-token-file <path> | --sql-http-token-env <var>  SQL HTTP bearer/X-API-Key auth (required for non-loopback sql_http_addr)\n\
          \t--sql-http-read-only  Restrict SQL HTTP to read-only statements\n\
          \t--sql-http-max-request-bytes <n> --sql-http-max-sql-bytes <n> --sql-http-max-result-rows <n>\n\
-         \t--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0; also apply to sharded cluster HTTP)\n\
-         \t--cluster-http-addr <host:port>  Sharded SQL HTTP listener (requires profile cluster; reuses sql_http_token*/sql_http_read_only/sql_http_max_*)\n\
-         \t--cluster-shard-count <n>        Number of disk shards under cluster_data_dir (dirs shard-0..; > 0)\n\
-         \t--cluster-data-dir <path>        Base dir for cluster shards and coordinator (default: <data-dir>/cluster)\n\
-         \t--cluster-shard-dir <path>       Explicit shard data dir (repeatable; overrides generated shard dirs)\n\
-         \t--cluster-coordinator-dir <path> Mirrored coordinator journal dir (repeatable; majority quorum; default <cluster-data-dir>/coordinator)\n\
+         	--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0; also apply to sharded cluster HTTP)
+\
+         	--analytics-addr <host:port> Optional read-only analytics HTTP listener (JSON + Arrow IPC; requires profile analytics; non-loopback requires analytics token)
+\
+         	--analytics-token <token> | --analytics-token-file <path> | --analytics-token-env <var>  Analytics HTTP bearer/X-API-Key auth (required for non-loopback analytics_addr)
+\
+         	--cluster-http-addr <host:port>  Sharded SQL HTTP listener (requires profile cluster; reuses sql_http_token*/sql_http_read_only/sql_http_max_*)
+\
+         	--cluster-shard-count <n>        Number of disk shards under cluster_data_dir (dirs shard-0..; > 0)
+\
+         	--cluster-data-dir <path>        Base dir for cluster shards and coordinator (default: <data-dir>/cluster)
+\
+         	--cluster-shard-dir <path>       Explicit shard data dir (repeatable; overrides generated shard dirs)
+\
+         	--cluster-coordinator-dir <path> Mirrored coordinator journal dir (repeatable; majority quorum; default <cluster-data-dir>/coordinator)
+\
          \t--sync-addr <host:port>  Optional local-first sync HTTP/WS/SSE authority listener (requires profile sync; non-loopback requires sync token or sync TLS unless --allow-insecure)\n\
          \t--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; encrypted when data_key_* is set; mirrored into SQL tables for backup/HA)\n\
          \t--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)\n\
@@ -137,10 +147,8 @@ pub(crate) fn print_usage() {
          	--sync-tls-ca <pem>       Sync mTLS client CA certificate (with --sync-tls-require for mandatory client certs)\n\
          	--sync-tls-require        Require verified sync client certificates (mTLS; requires --sync-tls-ca)\n\
          	--sync-auth-max-failures <n> --sync-auth-failure-window-secs <n> --sync-auth-lockout-secs <n>  Sync bearer-auth failure lockout (defaults 10/300/30; max-failures 0 disables)\n\
-         	--cluster-http-addr <host:port>  Sharded cluster SQL HTTP listener (profile cluster; requires cluster_shard_count or cluster_shard_dirs)\n\
-         	--cluster-shard-count <n> --cluster-shard-dir <path> (repeatable) --cluster-data-dir <path> --cluster-coordinator-dir <path>  Sharded cluster layout/config\n\
-         		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`; cluster json keys: `cluster_http_addr`, `cluster_shard_count`, `cluster_shard_dirs`, `cluster_data_dir`, `cluster_coordinator_dirs`.\n\
-         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, cluster, analytics, graph, compiler, hybrid, and hybrid-lakehouse. Profiles containing ha/cluster require complete --ha-* configuration and start HA when no sharded cluster options are configured; sharded cluster mode (cluster_http_addr/cluster_shard_count/cluster_shard_dirs) requires profile cluster and starts a dedicated SQL HTTP listener over SqlShardCluster without HA/PGWire; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API plus optional analytics HTTP listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ (including mutations/transactions) is available through the embedded facade, `axion graph query|exec|plan`, and PGWire/SQL HTTP when the `graph` capability is enabled, with RBAC/read-only/RLS fail-closed checks.\n\
+         		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); analytics json keys: `analytics_addr`, `analytics_token`, `analytics_token_file`, `analytics_token_env`; sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`; cluster json keys: `cluster_http_addr`, `cluster_shard_count`, `cluster_shard_dirs`, `cluster_data_dir`, `cluster_coordinator_dirs`.\n\
+         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, cluster, analytics, graph, compiler, hybrid, and hybrid-lakehouse. Profiles containing ha/cluster require complete --ha-* configuration and start HA when no sharded cluster options are configured; sharded cluster mode (cluster_http_addr/cluster_shard_count/cluster_shard_dirs) requires profile cluster and starts a dedicated SQL HTTP listener over SqlShardCluster without HA/PGWire; server with explicit --ha-* flags remains supported; analytics starts the optional read-only analytics HTTP listener (--analytics-addr, optional --analytics-token*) when configured and requires profile analytics; profile hybrid routes eligible single-table SELECTs through warm/cold projections over PGWire, SQL HTTP, and the analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ (including mutations/transactions) is available through the embedded facade, `axion graph query|exec|plan`, and PGWire/SQL HTTP when the `graph` capability is enabled, with RBAC/read-only/RLS fail-closed checks.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\

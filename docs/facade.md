@@ -6,11 +6,13 @@ in the facade behind optional `hybrid`/`hybrid-lakehouse` features; profile-driv
 HA (`ha`/`cluster` require complete HA config), compiled `analytics` serving APIs,
 and a sharded SQL router (`axion-sharding::SqlShardCluster`, including physical
 online SQL row resharding and a quorum-replicated coordinator journal) is in
-place. Sharded SQL is exposed as a dedicated SQL HTTP frontend through `axion`
-feature `cluster` (`ShardedSqlServer`) and `axion serve --profile cluster` with
-`cluster_*` options; server-frontend hybrid routing and PGWire sharded SQL
-routing remain planned. See [adaptive-plan.md](adaptive-plan.md) for the full
-roadmap.
+place. PGWire/SQL HTTP/analytics server frontends route eligible hybrid SELECTs
+when profile `hybrid` is active (via the shared `HybridServerRouter`), and the
+separate read-only analytics HTTP listener (`analytics_addr`) is wired into
+`AxionServer`/`axion serve`. Sharded SQL is exposed as a dedicated SQL HTTP
+frontend through `axion` feature `cluster` (`ShardedSqlServer`) and `axion serve
+--profile cluster` with `cluster_*` options; PGWire sharded SQL routing remains
+planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -70,15 +72,19 @@ Key APIs:
   `OsGraphSidecar` provide the shared graph backend used by PGWire/SQL HTTP hooks (and can
   be passed to `ServeConfig::with_graph_service`). See [graph.md](graph.md).
 - With Cargo feature `analytics` (optional path deps `axion-columnar`, `axion-arrow`,
-  `axion-lakehouse`): `analytics_query(&mut self, sql)` executes read-only
-  `SELECT`/`WITH`/`SHOW`/`EXPLAIN` SQL via a lexical gate and returns
-  `AnalyticsQueryResult { columns, rows, ipc_stream }` with a deterministic
-  std-only Arrow IPC stream; `analytics_table_batch(table, projection)` exports
+  `axion-lakehouse`): `analytics_query(&mut self, sql)` executes strictly
+  validated single-statement read-only `SELECT`/`WITH`/`SHOW`/`EXPLAIN` SQL and
+  returns `AnalyticsQueryResult { columns, rows, ipc_stream }` with a
+  deterministic std-only Arrow IPC stream. The validator tokenizes SQL with
+  comment/string/quoted-identifier awareness, rejects multi-statement text,
+  unterminated literals/comments, and mutating/transaction/DDL keywords anywhere
+  (including CTE write smuggling and `SELECT INTO`), while allowing keywords
+  inside string literals. `analytics_table_batch(table, projection)` exports
   current rows as a projected `axion_columnar::ColumnBatch` plus IPC stream.
   Both APIs fail closed with `CapabilityNotEnabled("analytics")` unless the handle
-  profile includes `analytics`. This is an embedded facade API, not a separate
-  analytics HTTP/PGWire listener, and it does not integrate the `HybridTable`
-  planner/Lakehouse tier.
+  profile includes `analytics`; with profile `hybrid` the normal facade
+  `execute_sql` path used by `analytics_query` routes eligible SELECTs across
+  Row/Columnar/Cold. The separate HTTP listener below is opt-in (`analytics_addr`).
 - With Cargo feature `hybrid` (optional path dep `axion-hybrid`; `hybrid-lakehouse`
   also enables its cold lakehouse tier): capability/profile `hybrid`, normal
   `execute_sql`/`query` routing for eligible single-table SELECTs, `execute_sql_routed`,
@@ -109,9 +115,16 @@ Limits of this phase: online backup/restore is not wrapped yet (use
 `axion-backup` directly); `reopen` only applies to on-disk handles; the facade
 server currently shares one disk engine only (in-memory `SimEnv` handles cannot
 be served). With profile `hybrid`, facade `execute_sql`/`query`/`query_routed`
-route eligible single-table SELECTs; `AxionServer` extracts the `TableEngine`,
-so PGWire/SQL HTTP/admin remain row-only and lose warm/cold routing (documented
-in [hybrid-table.md](hybrid-table.md)).
+route eligible single-table SELECTs, and `AxionServer`/`axion serve` now keep a
+shared `HybridServerRouter` (placeholder engine swapped in under the shared
+engine mutex) so PGWire, SQL HTTP, the analytics listener, and CLI serve route
+eligible single-table `SELECT`s through `HybridTable` warm/cold paths with
+`Auto` consistency; writes, transactions, row filters, search SQL, and
+non-SELECT/ineligible shapes fall back to the authoritative row engine. Route
+counters/last path are exposed by `AxionServer::hybrid_route_stats`;
+`AxionServer::refresh_hybrid[_cold]`/`hybrid_stats` mutate/read the shared
+hybrid state. Raw `Axion::into_engine` still returns only the row engine
+(documented in [hybrid-table.md](hybrid-table.md)).
 
 ## Unified server surface (`server` / `sql-http` features)
 
@@ -131,10 +144,12 @@ let config = ServeConfig::default()
     .with_pg_addr("127.0.0.1:0")          // ephemeral port; default 127.0.0.1:5432
     .with_sql_http_addr("127.0.0.1:0")    // optional SQL HTTP on the same engine
     .with_admin_addr("127.0.0.1:0")       // optional admin surface via PgServer
+    .with_analytics_addr("127.0.0.1:0")   // optional read-only analytics HTTP (analytics feature)
     .with_sync_addr("127.0.0.1:0");       // optional sync HTTP/WS/SSE (sync feature)
 let mut server = db.serve(config)?;       // AxionServer::from_axion / from_engine
 let pg_addr = server.pg_addr().unwrap();
 let http_addr = server.sql_http_addr().unwrap();
+let analytics_addr = server.analytics_addr().unwrap();
 let sync_addr = server.sync_addr().unwrap();
 server.flush()?;                          // flush ops state + checkpoint engine
 server.stop()?;                           // shared shutdown flag, join/drain, flush, checkpoint
@@ -143,10 +158,12 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
 - `ServeConfig` fields: `profile: Option<String>`, `pg_addr: Option<String>`,
   `sql_http_addr: Option<String>` (`sql-http` feature), `admin_addr:
   Option<String>`, `pg: PgServerConfig` (`server` feature), `sql_http:
-  SqlHttpConfig` (`sql-http` feature), and (`sync` feature) `sync_addr:
-  Option<String>`, `sync_data_dir: Option<PathBuf>`, `sync_static_root:
-  Option<PathBuf>`. Builders: `with_profile`, `with_pg_addr`, `without_pg`,
-  `with_sql_http_addr`, `with_admin_addr`, and (`sync` feature)
+  SqlHttpConfig` (`sql-http` feature), (`analytics` feature) `analytics_addr:
+  Option<String>`, `analytics_auth_token: Option<String>`, `analytics:
+  AnalyticsHttpConfig`, and (`sync` feature) `sync_addr: Option<String>`,
+  `sync_data_dir: Option<PathBuf>`, `sync_static_root: Option<PathBuf>`. Builders: `with_profile`, `with_pg_addr`, `without_pg`,
+  `with_sql_http_addr`, `with_admin_addr`, (`analytics` feature)
+  `with_analytics_addr`, `with_analytics_auth_token`, and (`sync` feature)
   `with_sync_addr`, `with_sync_data_dir`, `with_sync_static_root`. For
   `AxionServer::from_axion`, `profile = None` uses the facade handle's profile
   and `sync_data_dir = None` defaults to `<db data_dir>/sync`; for `from_engine`,
@@ -156,9 +173,16 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   `Profile::parse_validated` rejects unknown and uncompiled capabilities
   (`UnsupportedCapability`); endpoints not enabled by the profile return
   `CapabilityNotEnabled` (`server` for `pg_addr`/`admin_addr`, `sql-http` for
-  `sql_http_addr`); `admin_addr` requires `pg_addr` because admin is served by
-  `PgServer`; at least one endpoint is required; a `sql-http`-only build can
-  serve `profile = "sql-http"` with `without_pg()`.
+  `sql_http_addr`, `analytics` for `analytics_addr`); `admin_addr` requires
+  `pg_addr` because admin is served by `PgServer`; analytics-only endpoints
+  work with `without_pg()` and a profile containing `analytics`; non-loopback
+  `analytics_addr` fails closed without `analytics_auth_token` (analytics HTTP
+  has no TLS), and analytics options without `analytics_addr` are rejected; at
+  least one endpoint is required. If the validated profile includes `hybrid`,
+  the server builds one shared `HybridServerRouter` (placeholder engine plus
+  sidecar state) and passes routing hooks to PGWire/SQL HTTP/analytics while
+  keeping the single authoritative `TableEngine` mutex for all writes,
+  transactions, HA WAL capture, backup, and sync mirroring.
 - Binding happens synchronously in `from_engine`/`from_axion`, so returned
   endpoint addresses are immediately usable (including ephemeral `:0`), bind
   errors propagate, and there is no background startup race. `profile()`
@@ -181,8 +205,21 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   listener loop failed/panicked or flush/checkpoint fails.
 - Admin uses `PgServer::spawn_admin_http_server_with_shutdown` (same shared
   flag). SQL HTTP uses `SqlHttpServer::bind_shared` /
-  `bind_shared_with_shutdown` from `axion-sql-http` so existing
-  `SqlHttpServer::bind` callers are unchanged.
+  `bind_shared_with_shutdown` / `bind_shared_with_shutdown_and_router` from
+  `axion-sql-http` so existing `SqlHttpServer::bind` callers are unchanged, and
+  PGWire adds `PgServer::bind_with_config_and_router`. The opt-in analytics
+  listener (`AnalyticsHttpServer`, `analytics_addr`) shares the same engine and
+  shutdown flag and exposes read-only modes: `POST /query` (JSON request
+  `{"sql":...,"max_rows":N}` -> JSON `{columns,rows,row_count,truncated}`),
+  `POST /query-arrow` and `POST /adbc` alias (same request -> deterministic
+  Arrow IPC stream with `X-Axion-IPC-Format`/`X-Axion-Row-Count`/
+  `X-Axion-Truncated` headers), `GET /metadata`, and public `GET /health`. It
+  applies the strict read-only SQL validator, requires `Authorization: Bearer`
+  or `X-API-Key` on every endpoint except `/health` when `analytics_auth_token`
+  is set, and enforces request/SQL/result/response limits. Client modes are
+  exact: JSON-over-HTTP and Arrow IPC stream over HTTP/1.1; there is no ADBC
+  driver, TLS termination, SQL parameters in analytics requests, or write
+  endpoint.
 - Sync storage relationship and SQL bridge: the sync authority still uses
   `SyncAuthority`/`RowStore` with prefix `sync_auth` under its own data dir
   (`<data_dir>/sync` by default for `Axion::serve`, or `sync_data_dir`), but the
@@ -225,7 +262,7 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`,
   `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`.
 - Limits of the facade server: one single-writer SQL engine mutex shared by
-  PGWire/SQL HTTP/admin; `sync` starts the local-first authority (feature
+  PGWire/SQL HTTP/analytics/admin; `sync` starts the local-first authority (feature
   `sync`, profile capability `sync`) with optional bearer auth, rustls TLS,
   encrypted store, and the SQL mirror bridge (default XChaCha20-Poly1305 for
   `sync_data_key`; facade does not start HA itself, so mirrored writes are only
@@ -241,8 +278,15 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   SQL HTTP has no TLS (use loopback or a token, and the CLI enforces a token for
   non-loopback `sql_http_addr`); SQL HTTP connection handler threads are detached,
   so `stop()` joins the accept loop but does not drain in-flight HTTP requests;
-  admin accepts stop via the shared flag without a join handle; sync `stop()`
-  drains active connections up to 2 s then detaches long-lived handlers.
+  admin accepts stop via the shared flag without a join handle; analytics HTTP
+  connection handlers are detached like SQL HTTP, so `stop()` closes the accept
+  loop without draining in-flight analytics requests; sync `stop()` drains active
+  connections up to 2 s then detaches long-lived handlers. Hybrid server routing
+  is limited to the conservative single-statement SELECT subset with `Auto`
+  consistency; active transactions, row filters, search SQL, writes, and
+  ineligible shapes execute on the authoritative row path, and the router
+  reloads sidecar manifests from the data directory on server startup (route
+  counters start at zero).
 
 ## Sharded SQL frontend (`cluster` feature + `serve` profile)
 
@@ -303,12 +347,12 @@ build.
 | `embedded` | — | always compiled | Stable | Row SQL engine, transactions, WAL/LSM |
 | `sql-http` | `embedded` | `sql-http` → `axion-sql-http` | Stable | JSON-over-HTTP SQL frontend |
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
-| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Compiled crates plus facade `analytics_query`/`analytics_table_batch` Arrow IPC serving APIs; no separate listener or hybrid planner integration |
+| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Strict read-only SQL validation + facade `analytics_query`/`analytics_table_batch` Arrow IPC APIs and opt-in `analytics_addr` HTTP listener (JSON rows + Arrow IPC stream, bearer token, loopback/token fail-closed; routes hybrid warm/cold when profile also has `hybrid`; no TLS/params/multi-statement) |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ with mutations/transactions/prepared plans (`execute_graph_sql(_script)`, `plan_graph_sql`, `axion graph query|exec|plan`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no full Cypher/PGQ, no graph WAL/HA replication) |
-| `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections; server frontends still row-only |
+| `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections plus shared `HybridServerRouter` routing for PGWire/SQL HTTP/analytics/`axion serve` single-table SELECTs; writes/txns/row filters fall back to row engine |
 | `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP frontend over `SqlShardCluster` with disk shards/mirrored coordinator dirs (`cluster_http_addr`/`cluster_*` options); without sharded options, `cluster` remains the server+HA composition gate requiring complete HA config |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
@@ -349,13 +393,18 @@ additionally rejects non-loopback `sync_addr` unless a sync bearer token or
 sync TLS is configured (or `--allow-insecure`), encrypts the sync store/search
 snapshots when `data_key_file`/`data_key_env` is set (same key/cipher as the
 engine; fails closed without the key on an encrypted store), and mirrors sync
-rows into SQL tables for backup/HA. `ha`/`cluster` profiles require and start HA when configured and no sharded
-cluster options are present; legacy `server` with explicit `--ha-*` flags remains
-supported; `cluster` + sharded `cluster_*` options starts the dedicated sharded
-SQL HTTP frontend.
-Analytics is compiled and profile-validated but serve has no separate analytics
-listener (use the facade analytics APIs); lakehouse remain separate
-features/services until later phases.
+rows into SQL tables for backup/HA. `ha`/`cluster` profiles require complete
+`--ha-*` configuration and start HA when no `cluster_*` sharded options are
+configured; legacy `server` with explicit `--ha-*` flags remains supported; with
+`cluster_*` options, profile `cluster` starts the dedicated sharded SQL HTTP
+frontend. Analytics is compiled and profile-validated; `axion serve
+--analytics-addr ...` (or strict config key `analytics_addr`, optional
+`analytics_token`/`_file`/`_env`) starts the separate read-only analytics HTTP
+listener only when profile includes `analytics` (non-loopback requires an
+analytics token; no TLS), serving JSON rows or Arrow IPC for strictly validated
+read-only SQL, and routes eligible SELECTs through `HybridTable` when profile
+also includes `hybrid` (warm/cold tier). Lakehouse remains a separate tier/API
+feature until later phases.
 
 ## AxionManifest v1 (`crates/axion-manifest`)
 

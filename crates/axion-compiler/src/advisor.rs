@@ -456,6 +456,7 @@ pub fn apply_recommendations(
                             jsonb_path: None,
                             expr_func: None,
                             zone_map: index.kind == IndexKind::ZoneMap,
+                            collation: None,
                         });
                     }
                 }
