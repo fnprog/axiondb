@@ -2,15 +2,17 @@
 
 This runbook covers the supported production shapes: one `axion serve --config <json>`
 process writing to one local data directory, and the synchronous HA deployment
-(`axion serve --ha-*`, static voters, operator promotion or opt-in automatic majority
-election/leases; see [docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
+(`axion serve --ha-*`, dynamic quorum-approved voter/standby membership with static
+bootstrap fallback, operator promotion or opt-in automatic majority election/leases; see
+[docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
 Artifacts live in the repository root (`Dockerfile`, `.dockerignore`), `deploy/`, and this
 document.
 
 > **Support status:** the default deployment and all packaged Helm/Kubernetes/Compose/
 > systemd artifacts are single-node single-writer. Synchronous RPO-0 SQL replication is
-> available via `axion serve --ha-*` (see [docs/ha.md](ha.md)): static majority voter set,
-> read-only standbys, epoch-fenced operator-initiated promotion or opt-in
+> available via `axion serve --ha-*` (see [docs/ha.md](ha.md)): dynamic quorum-approved
+> voter/standby membership (static bootstrap fallback), read-only standbys, epoch-fenced
+> operator-initiated promotion or opt-in
 > `ha_auto_election` heartbeat elections with persisted terms and majority leader
 > leases/self-fencing (3+ voters; 2-node auto rejected), bounded HA log compaction with
 > durable snapshots and chunked online snapshot bootstrap, optional fail-closed TLS/mTLS HA
@@ -660,10 +662,14 @@ Example config shape:
   `ha_compact_after_entries`/`ha_compact_after_bytes`, `ha_auto_election`,
   `ha_election_timeout_ms`/`ha_heartbeat_interval_ms`/`ha_leader_lease_ms`,
   `ha_read_max_staleness_ms`) mirror the `--ha-*` flags; see [docs/ha.md](ha.md) for
-  cluster configuration, TLS/mTLS, compaction/snapshot behavior, auto-election/lease
-  semantics, follower read consistency, validation, and limits (static voters, 2-node auto
-  rejected, 512MiB in-memory snapshot transfer cap, static membership/no drain helper,
-  HA payloads plaintext on the wire unless TLS/mTLS). Encrypted HA (`AXHE` state/log/
+  cluster configuration, TLS/mTLS, compaction/snapshot behavior (automatic promotion-base
+  snapshot + on-demand lagging-standby resnapshot), auto-election/lease semantics with
+  pre-vote, quorum-approved dynamic membership/drain/transfer via `axion-ha
+  add-member|remove-member|drain|promote-other` (state v4 persisted, single change at a
+  time), follower read consistency, validation, and limits (2-node auto rejected, 512MiB
+  in-memory snapshot transfer cap, no full joint-consensus membership log/immutable member
+  addresses, isolated removed nodes must be stopped/cleaned, `promote_other` requires an
+  auto target, HA payloads plaintext on the wire unless TLS/mTLS). Encrypted HA (`AXHE` state/log/
   snapshot, data key or separate `ha_key_file`/`ha_key_env`, per-node local keys, fail
   closed on wrong key/tamper/truncation, plaintext legacy compatibility) is supported;
   `axion rekey` re-encrypts `.axion-ha-*` files and accepts `--old-ha-key-file`/
@@ -1429,16 +1435,23 @@ restart window, and test client retry/reconnect behavior.
   artifacts are single-node single-writer. Synchronous SQL HA (`axion-ha`, `axion serve
   --ha-*`) provides RPO-0 majority/sync-replica WAL replication, read-only standbys, and
   epoch-fenced operator-initiated promotion or opt-in automatic majority election/leases
-  (`ha_auto_election`, 3+ voters; 2-node auto rejected), optional fail-closed TLS/mTLS,
-  bounded HA log compaction with durable snapshots and chunked online snapshot bootstrap,
-  with honest limits: static voter membership, crash/isolation failover tests stop/restart
-  nodes rather than packet-level partition middleware, old fenced primaries rejoin
-  read-only (unacked local frames need snapshot/backup re-bootstrap), follower reads are
+  (`ha_auto_election`, 3+ voters; 2-node auto rejected) with pre-vote protection for healed
+  minority links, optional fail-closed TLS/mTLS, bounded HA log compaction with durable
+  snapshots and chunked online snapshot bootstrap (automatic promotion-base snapshot and
+  on-demand lagging-standby resnapshot), quorum-approved dynamic membership and
+  drain/targeted transfer via `axion-ha add-member|remove-member|drain|promote-other`
+  (state v4 persisted, old+new majority prepare/commit, single change at a time), with
+  honest limits: no full joint-consensus membership log, immutable member addresses,
+  running/caught-up voter prerequisite, isolated removed nodes must be stopped/cleaned,
+  `promote_other` requires an auto-election target, packet-level partitions are tested
+  with an in-process TCP proxy harness rather than multi-host netem, old fenced primaries
+  rejoin read-only and recover automatically from leader snapshot/log when available
+  (missing/corrupt snapshot or lost primary state needs backup), follower reads are
   asynchronous (max-staleness guard is bounded known lag/contact, not linearizable),
-  in-memory snapshot transfer capped at 512MiB, static membership/no online add-remove
-  voter or drain helper, HA wire payloads plaintext unless TLS/mTLS (at-rest `AXHE`
-  encryption is local and uses the data key or separate `ha_key_*`, offline `axion rekey`
-  rotation only, incomplete trailing encrypted log records fail closed);
+  in-memory snapshot transfer capped at 512MiB, HA wire payloads plaintext unless TLS/mTLS
+  (at-rest `AXHE` encryption is local and uses the data key or separate `ha_key_*`,
+  offline `axion rekey` rotation only, incomplete trailing encrypted log records fail
+  closed);
   see [docs/ha.md](ha.md). Remote backup DR (`axion-dr-agent`) replicates backup
   repositories asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env,
   epoch/time fencing and opt-in advisory `flock` lease-gated auto-promotion; not quorum

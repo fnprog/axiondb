@@ -18,7 +18,7 @@ pub const LOG_FILE_NAME: &str = ".axion-ha-log";
 pub const SNAPSHOT_FILE_NAME: &str = ".axion-ha-snapshot";
 
 const STATE_MAGIC: u32 = 0x4158_4841; // AXHA
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 const LOG_MAGIC: u32 = 0x4158_484C; // AXHL
 const LOG_VERSION: u32 = 1;
 const SNAPSHOT_MAGIC: u32 = 0x4158_4853; // AXHS
@@ -68,6 +68,12 @@ pub struct NodeState {
     /// Wall-clock lease expiry recorded for diagnostics/restart fencing.
     /// Restart always reacquires leadership/quorum before writing.
     pub lease_expires_at_ms: u64,
+    /// Committed dynamic membership version (0 = legacy static config peers).
+    pub membership_version: u64,
+    /// Committed dynamic membership; empty when membership_version == 0.
+    pub members: Vec<crate::HaMember>,
+    /// Durable prepared (not yet committed) membership change version/config.
+    pub pending_membership: Option<(u64, Vec<crate::HaMember>)>,
 }
 
 impl NodeState {
@@ -90,6 +96,9 @@ impl NodeState {
             compactions: 0,
             lease_epoch: 0,
             lease_expires_at_ms: 0,
+            membership_version: 0,
+            members: Vec::new(),
+            pending_membership: None,
         }
     }
 }
@@ -111,6 +120,14 @@ fn put_u64(buf: &mut Vec<u8>, v: u64) {
 fn put_str(buf: &mut Vec<u8>, s: &str) {
     put_u32(buf, s.len() as u32);
     buf.extend_from_slice(s.as_bytes());
+}
+fn put_members(buf: &mut Vec<u8>, members: &[crate::HaMember]) {
+    put_u32(buf, members.len() as u32);
+    for m in members {
+        put_str(buf, &m.id);
+        put_str(buf, &m.addr);
+        buf.push(if m.voter { 1 } else { 0 });
+    }
 }
 
 struct Cursor<'a> {
@@ -147,6 +164,21 @@ impl<'a> Cursor<'a> {
         let bytes = self.take(len)?;
         String::from_utf8(bytes.to_vec())
             .map_err(|_| HaError::Corrupt("non-UTF-8 HA state string".to_string()))
+    }
+    fn members(&mut self) -> Result<Vec<crate::HaMember>, HaError> {
+        let count = self.u32()? as usize;
+        if count > 4096 {
+            return Err(HaError::Corrupt("HA membership list too large".to_string()));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(crate::HaMember {
+                id: self.string()?,
+                addr: self.string()?,
+                voter: self.u8()? != 0,
+            });
+        }
+        Ok(out)
     }
     fn finish(&self) -> Result<(), HaError> {
         if self.pos != self.buf.len() {
@@ -203,6 +235,16 @@ fn encode_state(state: &NodeState) -> Vec<u8> {
     put_u64(&mut body, state.compactions);
     put_u64(&mut body, state.lease_epoch);
     put_u64(&mut body, state.lease_expires_at_ms);
+    put_u64(&mut body, state.membership_version);
+    put_members(&mut body, &state.members);
+    match &state.pending_membership {
+        Some((version, members)) => {
+            body.push(1);
+            put_u64(&mut body, *version);
+            put_members(&mut body, members);
+        }
+        None => body.push(0),
+    }
     let crc = crc32c(&body);
     put_u32(&mut body, crc);
     body
@@ -271,6 +313,20 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
     } else {
         (0, 0)
     };
+    let (membership_version, members, pending_membership) = if version >= 4 {
+        let mv = c.u64()?;
+        let ms = c.members()?;
+        let pending = if c.u8()? == 1 {
+            let pv = c.u64()?;
+            let pm = c.members()?;
+            Some((pv, pm))
+        } else {
+            None
+        };
+        (mv, ms, pending)
+    } else {
+        (0, Vec::new(), None)
+    };
     c.finish()?;
     Ok(NodeState {
         node_id,
@@ -290,6 +346,9 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
         compactions,
         lease_epoch,
         lease_expires_at_ms,
+        membership_version,
+        members,
+        pending_membership,
     })
 }
 

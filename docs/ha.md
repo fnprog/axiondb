@@ -51,7 +51,11 @@ postgres client -> axion serve (primary, PgServer committer)
   durable snapshot instead. Duplicate entries are idempotent ACK no-ops; gaps/reorders
   break the session and reconnect resumes from the persisted index. The HA log is
   independent of LSM WAL rotation, so standbys can catch up after primary
-  checkpoints/compactions.
+  checkpoints/compactions. Heartbeats also carry committed membership `(version, members)`;
+  a standby persists monotonic membership updates and refuses heartbeats from an older
+  membership version. If a standby cannot resume from the primary's base or diverged,
+  the primary automatically streams a snapshot (creating one at the current committed
+  base on demand when none exists yet).
 - **Log compaction / retention**: automatic compaction triggers when the retained HA log
   reaches `ha_compact_after_entries` (default 1024) or `ha_compact_after_bytes`
   (default 64MiB; `0` disables a trigger), or explicitly via
@@ -141,12 +145,17 @@ postgres client -> axion serve (primary, PgServer committer)
   - Each node persists `.axion-ha-state` atomically (CRC32C): role, epoch/term,
     `voted_for`, `fenced_primary`, `force_single`, HA log base index/LSN/epoch, snapshot
     metadata, compaction count, applied index/log-epoch/local-LSN, pending apply intent,
-    and lease metadata (`lease_epoch`, `lease_expires_at_ms`, state version 3; v1/v2 files
-    decode with zero lease fields). Terms/votes are fsynced before replies; promotion
-    commits durable primary state before serving writes. Lease acquisition/fence state is
-    persisted; renewals update memory every heartbeat and are persisted at least every half
-    lease. Restart never trusts a persisted lease: it re-probes peers and reacquires a
-    majority lease before a write can be acknowledged.
+    lease metadata (`lease_epoch`, `lease_expires_at_ms`), and dynamic membership
+    (`membership_version`, committed `members`, optional durable prepared
+    `pending_membership`; state version 4; v1/v2/3 files decode with zero lease/membership
+    fields and fall back to static `ha_peers`). Terms/votes are fsynced before replies;
+    promotion commits durable primary state before serving writes. Lease acquisition/fence
+    state is persisted; renewals update memory every heartbeat and are persisted at least
+    every half lease. Restart never trusts a persisted lease: it re-probes peers and
+    reacquires a majority lease before a write can be acknowledged. Group members are
+    `{id, addr, voter}`: voter members count toward election/lease/write quorum and
+    leader log-up-to-date checks; non-voter standby members replicate/read but never vote
+    or count toward quorum.
   - Every SQL execution and replication RPC carries the configured shared token
     (constant-time compare); optional on loopback, mandatory for non-loopback
     `ha_listen` in `axion serve`.
@@ -169,13 +178,16 @@ postgres client -> axion serve (primary, PgServer committer)
     refuses further votes without advancing its epoch.
 - **Automatic election / failover (`auto_election`, opt-in, >=3 voters)**:
   - Standbys with `ha_auto_election=true` (or `ha_role=auto`) receive periodic
-    `MSG_HEARTBEAT` frames from the primary carrying `(epoch, last_index, local_lsn)`.
-    Losing contact for a jittered `election_timeout_ms` (base + deterministic per-node
-    jitter up to 50%) makes a standby probe peers for an unfenced primary, then campaign:
+    `MSG_HEARTBEAT` frames from the primary carrying `(epoch, last_index, local_lsn,
+    membership_version, members)`. Losing contact for a jittered `election_timeout_ms`
+    (base + deterministic per-node jitter up to 50%) makes a standby probe peers for an
+    unfenced primary, run a non-mutating pre-vote round (so an isolated minority cannot
+    accumulate higher epochs and fence a healthy majority when links heal), then campaign:
     it increments and fsyncs `epoch`/`voted_for=self`, sends the existing `VOTE` RPC with
-    its `(last_index, last_log_epoch)`, and becomes primary only after a majority grants
-    (including its own vote). Voters persist `epoch`/`voted_for` before replying and
-    reject stale epochs, double votes in a term, and candidates whose log is behind.
+    its `(last_index, last_log_epoch)`, and becomes primary only after a majority of active
+    voter members grants (including its own vote). Voters persist `epoch`/`voted_for`
+    before replying and reject stale epochs, double votes in a term, non-voter/unknown
+    candidates, and candidates whose log is behind.
     Same-epoch split-vote losers can follow the winner; election campaigns that see a
     higher epoch abort and adopt that epoch. On winning, the node durably writes
     `role=PRIMARY`, `base_index/last_index`, `base_lsn/local_lsn`, resets its HA log,
@@ -202,8 +214,68 @@ postgres client -> axion serve (primary, PgServer committer)
     `--ha-promote` (requires both votes) or `--ha-force-promote` with external fencing.
   - Tested topologies: 3-node and 5-node automatic crash/failover, minority isolation
     (no promotion), old-primary fence + read-only rejoin, concurrent transactions across
-    failover, lease/quorum-loss self-fencing, and 2-node rejection. Partitions are
-    exercised by stopping/restarting nodes rather than packet-level network filtering.
+    failover, lease/quorum-loss self-fencing, and 2-node rejection. Packet-level network
+    partitions are exercised by a std-only TCP link proxy/partition harness in the HA
+    tests (block/isolate links, plus delay/drop/duplicate/reorder faults) for 3-node and
+    5-node majority/minority splits, healed-partition catch-up, fenced old primary,
+    draining leader handoff, and membership add/remove.
+- **Dynamic membership and drain/transfer (quorum-approved, no full joint-consensus log)**:
+  - Membership changes are issued against the active primary via library
+    `HaPrimary::add_member(id, addr, voter)`, `remove_member(id)`, `drain()`,
+    `promote_other(target_id)` (or delegating `HaStandby` methods when the current
+    auto-elected primary is behind an auto facade) and remotely via
+    `axion-ha add-member|remove-member|drain|promote-other` using the same token/TLS
+    transport. They are serialized per primary, require an unfenced primary with a valid
+    leader lease in auto mode, and persist to `.axion-ha-state` v4 at every step.
+  - **Quorum-safe sequence (single change at a time)**: the primary computes full old/new
+    membership and validates both quorums (>=2 voters; >=3 when `auto_election`; explicit
+    `sync_replicas` still cannot fall below majority). It durably persists
+    `pending_membership=(version+1, new_members)` locally, then sends `PREPARE` to all
+    old+new members; recipients validate and durably persist the same inactive pending
+    config (atomically, encrypted when configured) before acking. The change commits only
+    if a majority of the old voters and a majority of the new voters acknowledge, and a
+    brand-new/upgraded voter itself must ack prepare and be a live, unfenced, caught-up
+    standby (`last_index/local_lsn >= primary's`). Any timeout, missing quorum, unreachable
+    voter, or fencing aborts before activation: old committed membership remains active and
+    the primary clears its persisted pending config. On success the primary atomically
+    persists committed `membership_version`/`members`, closes removed member sessions,
+    best-effort sends `COMMIT` to all old+new members, and carries new membership in
+    heartbeats (which also finalize commit if a peer missed the RPC). This gives
+    intersection between old/new voting quorums for a single-server add/remove; a
+    prepared-but-uncommitted config is never used for voting/quorum, and primary restart
+    clears uncommitted pending state. No overlapping/joint config entries are written to
+    the HA log, which is the remaining limit versus full Raft joint consensus.
+  - **Add flow**: `add_member(id, addr, false)` adds a non-voting standby (it may be
+    offline; it joins/learns the new membership/heartbeat on start). Once it is running,
+    caught up, and has persisted committed membership, call `add_member(id, addr, true)`
+    (same id/addr) to promote that standby to a voter; switching `voter` back to false
+    demotes it (still one vote-count change at a time). Adding a brand-new voter that is
+    not already running/caught up is rejected before any state change. `remove_member(id)`
+    rejects removing the current primary, unknown ids, or configs violating
+    quorum/auto-election minimums; removing a dead voter works when a majority of both old
+    and new voters (the live remainder) acknowledge prepare.
+  - **Drain / targeted handoff**: `drain()` persists fencing ("primary drained by
+    operator"), stops new writes, and closes replication sessions so auto standbys elect a
+    successor; an auto-managed old primary demotes to read-only standby and rejoins.
+    `promote_other(target_id)` blocks new writes with a transfer flag, waits for the target
+    auto standby to be caught up at the current index/LSN, sends `TRANSFER`, and the target
+    campaigns immediately (bypassing pre-vote/live-primary probe because the old primary
+    is intentionally handing off). The old primary fences when it sees the target's higher
+    epoch/vote or the target becomes primary; any transfer timeout/error after `TRANSFER`
+    fails closed by persisting old-primary fencing, while a pre-transfer catch-up failure
+    clears the transfer flag and leaves the old primary writable. Static (non-auto) targets
+    reject transfer; drain still self-fences and requires operator promotion/new process.
+  - **Remaining membership limits**: state/RPC membership is not replicated as a log
+    entry, so a primary crash after local commit but before commit propagation leaves
+    connected peers to learn the committed version from the next heartbeat; peers that
+    missed prepare/commit cannot form a conflicting new quorum because old/new majorities
+    intersect and uncommitted pending configs do not vote. A removed node that is
+    partitioned during commit is not remotely wiped: it may keep stale local membership
+    and attempt elections/joins, but current voters reject it as a non-voter/non-member;
+    stop it and only re-add after cleaning its data directory. Membership addresses are
+    immutable per id (remove + re-add to move a node), config `ha_peers` remains the
+    bootstrap/legacy fallback while committed state v4 overrides it on restart, and
+    concurrent changes are rejected/serialized rather than joint-consensus pipelined.
 - **Read-only standbys and follower read consistency**: `axion serve --ha-role standby`
   runs `PgServer` with a read-only role (`SELECT`/`WITH`/`SHOW`/`EXPLAIN`, transaction
   control, and `SET TRANSACTION` allowed; DML/DDL/COPY/search-index writes rejected with
@@ -318,6 +390,15 @@ axion-ha state --data-dir /data/a
 # encrypted HA state (uses --ha-key-file/--ha-key-env if set, else data key):
 axion-ha state --data-dir /data/a --ha-key-file /etc/axion/ha-atrest.key
 # or --data-key-file /etc/axion/data.key
+# dynamic membership / leadership operations against the active primary:
+axion-ha add-member --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token \
+  --id d --member-addr 10.0.0.4:7000 --standby
+axion-ha add-member --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token \
+  --id d --member-addr 10.0.0.4:7000 --voter
+axion-ha remove-member --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token --id b
+axion-ha drain --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token
+axion-ha promote-other --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token --id b
+# add --tls-ca/--tls-client-cert/--tls-client-key/--tls-server-name for TLS/mTLS primary RPCs.
 ```
 
 `status` reports `base_index`, `base_lsn`, `last_index`, `local_lsn`,
@@ -325,7 +406,7 @@ axion-ha state --data-dir /data/a --ha-key-file /etc/axion/ha-atrest.key
 `snapshot_index`, `snapshot_lsn`, epoch, fencing, `read_only`, `auto_election`,
 `lease_valid`, `lease_epoch`, `lease_expires_in_ms`, `primary_last_index`,
 `primary_last_lsn`, `primary_contact_age_ms`, `lag_entries`, `elections_started`,
-`failovers`, and last error. `state` decodes the durable state file including snapshot
+`failovers`, `membership_version`, `members` (`id=addr:voter/standby`), and last error. `state` decodes the durable state file including snapshot
 metadata, compaction count, and lease metadata (`lease_epoch`, `lease_expires_at_ms`). `axion-ha status` also accepts `--tls-cert`/`--tls-key`/
 `--tls-ca`/`--tls-require`/`--tls-client-cert`/`--tls-client-key`/`--tls-server-name`
 with the same fail-closed verification.
@@ -359,7 +440,7 @@ with the same fail-closed verification.
 2. Stop the standby process (same data directory/port).
 3. Start it as primary with `--ha-role primary --ha-promote` (same `--ha-peers`,
    `--ha-node-id`, `--ha-listen`). It requests votes at `epoch+1` from a majority of the
-   static voters (including itself). If the old primary is reachable and grants the
+   active voter members (including itself). If the old primary is reachable and grants the
    vote, it fences itself immediately; if the old primary is down, the remaining
    majority elects the new primary. It then serves writable SQL and remaining standbys
    auto-discover it.
@@ -394,10 +475,46 @@ the new primary).
    Rejoin an old primary as a standby with `--ha-role standby --ha-auto-election` (or
    restart it with `--ha-role primary --ha-auto-election`, which the CLI automatically
    falls back to read-only standby if the startup probe sees it is stale/fenced). If its
-   local HA log diverged/contains uncommitted frames, the new leader may require snapshot
-   or backup bootstrap; until then the old primary serves read-only local state only.
+   local HA log diverged/contains uncommitted frames or is behind the new leader's base,
+   the new leader automatically creates/streams its snapshot and resumes the log tail;
+   no offline backup restore is required while the leader still has its snapshot/log.
 4. Inspect `epoch`, `role`, `lease_valid`, `lag_entries`, and `last_error` with
    `axion-ha status`; `elections_started`/`failovers` show automatic transitions.
+
+### Dynamic membership: add standby, promote to voter, remove
+
+Membership changes require an active unfenced primary (valid lease in auto mode) and a
+majority of both old and new voter configs; `ha_peers` in each node's config is the
+bootstrap/legacy fallback, while committed membership persists in `.axion-ha-state` v4.
+
+1. Add the new node as a non-voting standby:
+   `axion-ha add-member --addr <primary> --id <new> --member-addr <new-ha-addr> --standby`.
+2. Start the new node with `--ha-role standby` (or `--ha-auto-election`) and
+   `--ha-primary-addr <primary>`; wait for status on it and the primary to show the same
+   `membership_version`, `members`, and caught-up `last_index`/`local_lsn`.
+3. Promote it to voter with the same id/addr and `--voter` (or `add_member(..., true)`).
+   The primary rejects this until the standby is running, unfenced, and caught up; the
+   changed member must acknowledge prepare plus old/new voter majorities.
+4. Remove a member with `axion-ha remove-member --addr <primary> --id <old>`; the current
+   primary cannot remove itself (transfer/drain first). Stop the removed process; if it was
+   partitioned during commit, current voters reject its votes/joins, but wipe/re-add it
+   from a clean data dir before reuse. Timeouts/missing quorum abort before activation and
+   clear pending config; primary restart clears uncommitted pending membership.
+
+### Drain or targeted leadership transfer
+
+- Graceful drain (auto-election cluster):
+  `axion-ha drain --addr <leader-ha> --token-file ...` (or `HaPrimary::drain()` /
+  `HaStandby::drain()`). The primary persists fencing, rejects writes, and closes
+  sessions; auto standbys elect a successor; an auto-managed old primary steps down to
+  read-only standby and rejoins automatically.
+- Targeted handoff to a specific caught-up auto standby:
+  `axion-ha promote-other --addr <leader-ha> --id <target>` (or
+  `HaPrimary::promote_other(target)`). The old primary quiesces writes, waits for the
+  target to reach its index/LSN, asks it to campaign immediately, and fences itself once
+  the target becomes primary at a higher epoch. Transfer failures after the request fail
+  closed (old primary fenced); pre-transfer catch-up timeouts abort without fencing.
+  Static (non-auto) standbys cannot be in-process transfer targets.
 
 ### Primary failure detection
 
@@ -412,22 +529,27 @@ the new primary).
 
 ## Limitations (honest)
 
-- **Automatic election is opt-in and static-membership only**: without
-  `ha_auto_election`, a standby does not become primary on its own; an operator/process
-  manager restarts it with `--ha-promote` (or `--ha-force-promote` for an externally
-  fenced 2-node takeover). Auto election requires >=3 configured voters and rejects
-  2-node clusters (use an external arbiter/operator fence). Fixed static voter set; no
-  membership changes/reconfiguration without re-bootstrap. Leader leases rely on bounded
-  heartbeat/election timing between nodes (wall-clock fields in durable state are
-  diagnostics/restart metadata, never trusted across restart); run with stable clocks and
-  satisfy the validated timeout ordering. Election/crash/isolation tests stop or restart
-  whole nodes, not packet-level network partition middleware.
+- **Automatic election is opt-in; dynamic membership is a single-change quorum sequence,
+  not full joint consensus**: without `ha_auto_election`, a standby does not become
+  primary on its own; an operator/process manager restarts it with `--ha-promote` (or
+  `--ha-force-promote` for an externally fenced 2-node takeover). Auto election requires
+  >=3 voter members and rejects 2-node clusters (use an external arbiter/operator fence).
+  Online membership changes use persisted pending + old-new-majority prepare/commit with
+  no concurrent changes, no joint-consensus log entries, immutable member addresses,
+  must-stopped/cleaned removed isolated nodes, and best-effort commit propagation repaired
+  by heartbeats. Leader leases rely on bounded heartbeat/election timing between nodes
+  (wall-clock fields in durable state are diagnostics/restart metadata, never trusted
+  across restart). Pre-vote prevents an isolated minority from accumulating disruptive
+  epochs, but packet-level tests use an in-process test TCP proxy harness (not kernel
+  netem or multi-host OS partitions).
 - **Old primary rejoin is read-only/fenced**: a fenced primary rejects SQL; restarting
   it as an auto standby (or CLI auto fallback) demotes its data dir to read-only standby,
-  and it can resume only when its applied index/LSN matches the new leader's base/log
-  (or receives a snapshot). Unacknowledged local frames from the old primary require
-  snapshot/backup re-bootstrap. A manually started `--ha-role primary` process does not
-  demote in place; it stays fenced until restarted/rejoined.
+  and it resumes when its applied index/LSN matches the new leader's base/log or receives
+  the new leader's snapshot. Unacknowledged local frames are discarded/replaced by that
+  snapshot without manual backup restore while the new leader has its snapshot/log (if
+  no snapshot exists it is created on demand from committed leader state). A manually
+  started `--ha-role primary` process does not demote in place; it stays fenced until
+  restarted/rejoined.
 - **Follower reads are asynchronous**: local standby reads are not linearizable; the
   optional `ha_read_max_staleness_ms` guard bounds known heartbeat contact age and
   advertised lag but a primary write can still race with the local read. Use
@@ -440,23 +562,23 @@ the new primary).
   or application dedupe). The concurrent-failover test checks all acknowledged IDs survive
   exactly once and does not assume errored attempts are absent.
 - **Promoted primary log base**: a promoted primary starts a new HA log at its applied
-  index/LSN. An automatically elected primary checkpoints a snapshot at that base before
-  advertising writability, so a lagging standby (behind the leader's `last_index` but
-  with matching/quorum-committed history) can snapshot-bootstrap immediately. Operator
-  `--ha-promote`/`--ha-force-promote` clears snapshot metadata; standbys at exactly that
-  position resume, while lagging standbys require backup restore or snapshot re-bootstrap
-  after the new primary compacts.
+  index/LSN and (both automatic and manual `--ha-promote`/`--ha-force-promote`)
+  automatically checkpoints a durable snapshot at that base before advertising
+  writability. Standbys at exactly that position resume from the base; lagging standbys
+  snapshot-bootstrap online. If a snapshot is absent later, the primary creates one on
+  demand when a standby needs bootstrap from a state with no snapshot.
 - **Snapshot transfer limits**: snapshot streaming is chunked on the wire but assembled
   in memory on the primary/standby (inner snapshot decode + engine install) with a
-  512MiB advertised length cap; it is only available after a compaction has produced
-  `.axion-ha-snapshot` (or after snapshot bootstrap has persisted one). Snapshot
-  compaction holds the primary's engine/HA locks while exporting the live state to disk,
-  so commits pause during that window. Full physical-backup streaming is not implemented.
+  512MiB advertised length cap. Snapshots come from compaction, automatic promotion
+  checkpointing, or lazy on-demand creation when state has no snapshot; a missing/corrupt
+  snapshot file or totally lost primary log+snapshot fails closed (offline backup restore
+  then required). Snapshot compaction/export holds the primary's engine/HA locks while
+  exporting the live state to disk, so commits pause during that window. Full
+  physical-backup streaming is not implemented.
 - **Compacted log base**: compaction advances `base_index`/`base_lsn` and drops covered
-  log entries. A standby behind that base gets the snapshot when available; if no
-  snapshot exists (e.g. immediately after manual operator promotion), it still needs an
-  offline backup restore. Snapshot files/state are validated fail-closed on startup; corrupt snapshots
-  refuse startup/install.
+  log entries. A standby behind that base gets the snapshot (or the primary creates one
+  if state has none); corrupt/missing snapshot files fail closed rather than streaming
+  partial state. Snapshot files/state are validated fail-closed on startup.
 - **Encrypted HA scope and key limits**: HA at-rest encryption protects local
   `.axion-ha-state`/`.axion-ha-log`/`.axion-ha-snapshot` files (and `EncryptedEnv` protects
   engine WAL/SST/snapshot files). HA RPC/snapshot payloads remain plaintext on the wire
@@ -469,12 +591,15 @@ the new primary).
   tail; restore from standby/snapshot/backup. Wrong keys/tamper/truncation fail closed
   as tested, but host key compromise exposes local HA files and an attacker with the key
   can read all local HA data.
-- **Static membership / no draining helper**: voter membership is static in
-  `ha_peers`/`ha_*` config (immutable on SIGHUP); there is no online add/remove voter or
-  member-change protocol and no in-process drain/stepdown RPC helper. To change the
-  cluster, stop nodes and re-bootstrap/reconfigure with the new static voter list (or use
-  operator promotion/explicit external orchestration); `axion-ha status` exposes
-  role/epoch/fencing/lag/lease diagnostics but does not mutate membership.
+- **Dynamic membership / drain tooling limits**: see the dynamic membership section and
+  above bullet; `ha_peers`/`ha_*` config keys remain immutable on SIGHUP, while committed
+  state v4 membership overrides them at restart. Adding a voter requires an already
+  running/caught-up standby (add standby then promote); removing the current primary is
+  rejected (drain/transfer first); `promote_other` requires an auto-election target
+  (static standby still needs stop/restart operator promotion); failed membership changes
+  or post-request transfer failures fail closed/no-op as described. Multi-process
+  `axion serve` restart is still how static/manual role transitions happen; the packet
+  proxy harness lives in HA integration tests, not a production network emulator.
 - **TLS trust model**: TLS/mTLS is fail-closed with a single CA PEM per node and no
   system-root fallback, CRL/OCSP revocation, or separate server/client CA fields. In
   `ha_tls_require=false` mode the server still verifies any presented client certificate
