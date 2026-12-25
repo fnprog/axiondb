@@ -116,8 +116,10 @@ dependency in `axion-crypto`.
     the SNI/verification name (default: host from `server`). Missing TLS config, handshake
     failures, and StartTLS rejection return clear `AuthError::Unavailable` errors.
   - Bind/search modes (all remain compatible with legacy direct simple bind):
-    - direct bind uses `bind_dn_template` (`{user}`, `{base_dn}`) and `bind_dn_template`
-      defaults to `uid={user},{base_dn}`;
+    - direct bind uses `bind_dn_template` (`{user}` is RFC 4514 DN-escaped, `{base_dn}` is
+      substituted) and `bind_dn_template` defaults to `uid={user},{base_dn}`;
+    - `.with_sasl_plain()` (or `ldap_sasl: "plain"`) sends an LDAP v3 SASL PLAIN BindRequest
+      and is refused unless `tls_mode` is `StartTls` or `Ldaps`;
     - search/bind-or-search: when `user_search_base` is non-empty,
       `.with_user_search(base, filter)` searches for the user entry (filter template
       `{user}`/`{base_dn}`, LDAP-filter-escaped) using `.with_search_bind(dn, password)`
@@ -250,7 +252,7 @@ dependency in `axion-crypto`.
   OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
   documents are cached separately; discovery expiry alone does not force a JWKS refresh
   while the cached JWKS is still fresh.
-- LDAP: no SASL (EXTERNAL/PLAIN etc.), password change, or recursive referral chasing;
+- LDAP: SASL PLAIN is supported only over StartTLS/LDAPS (`with_sasl_plain`, `ldap_sasl: "plain"`); SASL EXTERNAL, other SASL mechanisms, password change, and recursive referral chasing are not implemented;
   referrals require opting in and always use anonymous binds on the referral connection.
   Paged search does not reuse the paging cookie across reconnect; search scope is fixed to
   wholeSubtree for primary searches (referral URLs may specify base/one/sub). StartTLS/LDAPS
@@ -259,8 +261,9 @@ dependency in `axion-crypto`.
   flag), with client certs via paired `ldap_tls_client_cert`/`ldap_tls_client_key` or
   library `load_client_tls_config_with_identity`/custom config. No nested groups; default
   role is `read_only`. LDAP shadows SCRAM password auth when both are configured (JWT and
-  API-key startup parameters still work). No `base_dn` search-scope override, SASL, or
-  password-change operations. SIGHUP swaps the whole authenticator for new connections only.
+  API-key startup parameters still work). No `base_dn` search-scope override, SASL
+  EXTERNAL/other mechanisms, or password-change operations; `{user}` in `bind_dn_template`
+  is RFC 4514-escaped. SIGHUP swaps the whole authenticator for new connections only.
 - KMS: envelope keys are XChaCha20-Poly1305 (not FIPS approved); no HSM/KMS network client;
   file/env providers reload only on explicit `reload()`. Backup repository rewrap is a manual
   resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.

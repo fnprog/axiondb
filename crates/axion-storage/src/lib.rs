@@ -313,6 +313,35 @@ fn insert_version(
     list.push((ts, value));
 }
 
+/// Validates a storage prefix used to derive on-disk file names. Rejects path
+/// separators/NUL and `.`/`..` so a prefix can never escape the environment root.
+pub fn validate_storage_prefix(prefix: &str) -> IoResult<()> {
+    if prefix.is_empty() {
+        return Err(IoError::InvalidInput(
+            "storage prefix must not be empty".to_string(),
+        ));
+    }
+    if prefix.len() > 256 {
+        return Err(IoError::InvalidInput(
+            "storage prefix exceeds 256 bytes".to_string(),
+        ));
+    }
+    if prefix == "." || prefix == ".." {
+        return Err(IoError::InvalidInput(format!(
+            "invalid storage prefix {prefix:?}"
+        )));
+    }
+    if prefix
+        .bytes()
+        .any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control())
+    {
+        return Err(IoError::InvalidInput(format!(
+            "invalid storage prefix {prefix:?}: path separators and control characters are not allowed"
+        )));
+    }
+    Ok(())
+}
+
 fn manifest_path(prefix: &str) -> String {
     format!("{prefix}.manifest")
 }
@@ -1206,6 +1235,7 @@ impl<E: Environment> RowStore<E> {
     /// Opens a `RowStore` rooted at `prefix`, cleans up any stale `.tmp` files,
     /// loads the latest verified manifest/snapshot, and replays the active WAL segment.
     pub fn open(env: &mut E, prefix: &str) -> IoResult<Self> {
+        validate_storage_prefix(prefix)?;
         let tmp_prefix = format!("{prefix}.");
         for path in env.list_files() {
             if path.starts_with(&tmp_prefix) && path.ends_with(".tmp") {
@@ -1299,6 +1329,7 @@ impl<E: Environment> RowStore<E> {
     /// Point-in-Time Recovery (destructive): opens `RowStore` rolled back to `target_lsn`,
     /// truncating any WAL records with `lsn > target_lsn`.
     pub fn open_at_lsn(env: &mut E, prefix: &str, target_lsn: u64) -> IoResult<Self> {
+        validate_storage_prefix(prefix)?;
         let tmp_prefix = format!("{prefix}.");
         for path in env.list_files() {
             if path.starts_with(&tmp_prefix) && path.ends_with(".tmp") {
@@ -1810,6 +1841,7 @@ pub fn verify_row_store<E: Environment>(
     env: &mut E,
     prefix: &str,
 ) -> IoResult<StorageVerifyReport> {
+    validate_storage_prefix(prefix)?;
     let mut report = StorageVerifyReport::default();
     let mut issues: Vec<VerifyIssue> = Vec::new();
     let m_path = manifest_path(prefix);
@@ -1966,6 +1998,7 @@ pub fn repair_row_store<E: Environment>(
     prefix: &str,
     options: RepairOptions,
 ) -> IoResult<RepairReport> {
+    validate_storage_prefix(prefix)?;
     let mut report = RepairReport::default();
     for path in env.list_files() {
         if path.starts_with(&format!("{prefix}."))
@@ -2061,6 +2094,7 @@ pub fn verify_store<E: Environment>(
     env: &mut E,
     prefix: &str,
 ) -> IoResult<StorageVerifyReport> {
+    validate_storage_prefix(prefix)?;
     let m_path = manifest_path(prefix);
     if env.file_exists(&m_path) {
         let bytes = read_file_bytes(env, &m_path)?;
@@ -2098,6 +2132,7 @@ pub fn repair_store<E: Environment>(
     prefix: &str,
     options: RepairOptions,
 ) -> IoResult<RepairReport> {
+    validate_storage_prefix(prefix)?;
     let m_path = manifest_path(prefix);
     if env.file_exists(&m_path) {
         let bytes = read_file_bytes(env, &m_path)?;
@@ -2319,5 +2354,31 @@ mod tests {
         for k in &keys {
             assert_eq!(final_store.get(k).unwrap(), durable_oracle.get(k).cloned());
         }
+    }
+}
+
+#[cfg(test)]
+mod security_prefix_tests {
+    use super::*;
+    use axion_hal::{FaultConfig, SimEnv};
+
+    #[test]
+    fn path_like_storage_prefixes_are_rejected() {
+        let mut env = SimEnv::new(7, FaultConfig::lossless());
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0prefix"] {
+            assert!(
+                RowStore::open(&mut env, bad).is_err(),
+                "RowStore accepted prefix {bad:?}"
+            );
+            assert!(
+                verify_store(&mut env, bad).is_err(),
+                "verify_store accepted prefix {bad:?}"
+            );
+            assert!(
+                repair_store(&mut env, bad, RepairOptions::default()).is_err(),
+                "repair_store accepted prefix {bad:?}"
+            );
+        }
+        assert!(RowStore::open(&mut env, "safe_prefix-1").is_ok());
     }
 }

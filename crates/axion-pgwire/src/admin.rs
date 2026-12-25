@@ -1,5 +1,6 @@
 //! Std-only HTTP/JSON admin surface for health, metrics, config, audit, keys, and quotas.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -176,14 +177,45 @@ fn read_request<S: Read>(
             "{\"error\":\"request headers too large\"}",
         ));
     }
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut content_length = 0usize;
+    let head = match std::str::from_utf8(&buf[..header_end]) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            return Err((
+                "400 Bad Request",
+                "{\"error\":\"request headers are not UTF-8\"}",
+            ))
+        }
+    };
+    let mut content_length: Option<usize> = None;
+    let mut seen_headers = BTreeSet::new();
     for line in head.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
-            continue;
+            return Err((
+                "400 Bad Request",
+                "{\"error\":\"malformed request header\"}",
+            ));
         };
         let name = name.trim();
         let value = value.trim();
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || value
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err((
+                "400 Bad Request",
+                "{\"error\":\"malformed request header\"}",
+            ));
+        }
+        if !seen_headers.insert(name.to_ascii_lowercase()) {
+            return Err((
+                "400 Bad Request",
+                "{\"error\":\"duplicate request header\"}",
+            ));
+        }
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err((
                 "400 Bad Request",
@@ -200,9 +232,18 @@ fn read_request<S: Read>(
                     "{\"error\":\"request body too large\"}",
                 ));
             }
-            content_length = parsed;
+            if let Some(previous) = content_length {
+                if previous != parsed {
+                    return Err((
+                        "400 Bad Request",
+                        "{\"error\":\"conflicting content-length\"}",
+                    ));
+                }
+            }
+            content_length = Some(parsed);
         }
     }
+    let content_length = content_length.unwrap_or(0);
     let mut body = buf[header_end + 4..].to_vec();
     if body.len() > content_length {
         body.truncate(content_length);
@@ -741,7 +782,11 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
-    if method.is_empty() || !raw_path.starts_with('/') || !version.starts_with("HTTP/") {
+    if method.is_empty()
+        || !raw_path.starts_with('/')
+        || !version.starts_with("HTTP/1.")
+        || parts.next().is_some()
+    {
         let mut reply = AdminReply {
             stream: &mut stream,
             metrics: &state.metrics,
@@ -1199,7 +1244,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
 
 fn respond<S: Write>(stream: &mut S, status: &str, content_type: &str, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());

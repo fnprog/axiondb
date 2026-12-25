@@ -852,4 +852,35 @@ mod tests {
         assert!(parse_copy_input(b"a\tb\n", CopyFormat::Text, false, 3).is_err());
         assert!(parse_copy_input(b"\"unterminated\n", CopyFormat::Csv, false, 1).is_err());
     }
+    #[test]
+    fn malformed_copy_statements_and_payloads_never_panic() {
+        let alphabet: Vec<char> =
+            "copyfromstdinstdout()()'\\,;\t\n\r\"abcXYZ019_*.`/*-\\ ".chars().collect();
+        let mut state = 0x5EED_1234_5678_9ABCu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..1200 {
+            let len = (next() % 96) as usize;
+            let mut sql = String::new();
+            for _ in 0..len {
+                sql.push(alphabet[(next() as usize) % alphabet.len()]);
+            }
+            let _ = parse_copy_statement(&sql);
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push((next() & 0xFF) as u8);
+            }
+            for format in [CopyFormat::Text, CopyFormat::Csv] {
+                let _ = parse_copy_input(&bytes, format, next() & 1 == 0, 1 + (next() % 8) as usize);
+            }
+        }
+        assert!(parse_copy_input(b"a", CopyFormat::Text, false, 2).is_err());
+        assert!(parse_copy_input(b"1,\"broken", CopyFormat::Csv, false, 2).is_err());
+        assert!(parse_copy_input(&[0xff, 0xfe], CopyFormat::Text, false, 1).is_err());
+    }
+
 }

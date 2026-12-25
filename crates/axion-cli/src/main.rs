@@ -137,6 +137,7 @@ pub(crate) fn print_usage() {
          \t--ldap-max-search-entries <n>       Maximum LDAP search entries (> 0, default 1024)\n\
          \t--ldap-max-search-pages <n>         Maximum LDAP paged-search pages (> 0, default 64)\n\
          \t--ldap-follow-referrals             Follow ldap:// / ldaps:// referrals anonymously (default: ignore)\n\
+         \t--ldap-sasl <plain>                 Use LDAP SASL PLAIN bind (requires start_tls or ldaps)\n\
          \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\
          \t--data-key-env <var>              Environment variable holding the 64-hex data key\n\
          \t--require-auth       Refuse startup unless SCRAM users, JWT/OIDC, or LDAP auth is configured\n\
@@ -145,6 +146,9 @@ pub(crate) fn print_usage() {
          \t--quota-file <path>               Durable quota state JSON file (loaded/flushed on resets/shutdown)\n\
          \t--metrics-file <path>             Durable metrics snapshot JSON file (loaded/flushed on shutdown)\n\
          \t--max-connections <n>             Maximum concurrent PGWire connections (> 0)\n\
+         \t--auth-max-failures <n>           Failed logins per username before lockout (0 disables, default 10)\n\
+         \t--auth-failure-window-secs <s>    Failed-login counting window in seconds (default 300)\n\
+         \t--auth-lockout-secs <s>           Lockout/backoff duration in seconds (default 30)\n\
          \t--read-timeout-ms <ms>            Socket read timeout (> 0, default none)\n\
          \t--write-timeout-ms <ms>           Socket write timeout (> 0, default none)\n\
          \t--idle-timeout-ms <ms>            Idle socket timeout combined with read timeout (> 0)\n\
@@ -624,6 +628,7 @@ impl CliKeySpec {
             return Ok(Some(CliKey::Raw(key)));
         }
         if let Some(path) = &self.file {
+            serve::check_secret_file_permissions(Path::new(path), "--key-file")?;
             let provider = FileKeyProvider::from_path(path.clone()).map_err(|e| e.to_string())?;
             return Ok(Some(CliKey::Provider(Arc::new(provider))));
         }

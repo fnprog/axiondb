@@ -25,7 +25,7 @@ use axion_schema::TableEngine;
 
 const MAX_STATE_FLUSH_INTERVAL_MS: u64 = 86_400_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServeAdminTokenSpec {
     pub token: Option<String>,
     pub token_env: Option<String>,
@@ -34,7 +34,19 @@ pub struct ServeAdminTokenSpec {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for ServeAdminTokenSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeAdminTokenSpec")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_env", &self.token_env)
+            .field("token_file", &self.token_file)
+            .field("scopes", &self.scopes)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServeConfig {
     pub addr: String,
     pub data_dir: PathBuf,
@@ -72,6 +84,7 @@ pub struct ServeConfig {
     pub ldap_tls_client_cert: Option<PathBuf>,
     pub ldap_tls_client_key: Option<PathBuf>,
     pub ldap_tls_server_name: Option<String>,
+    pub ldap_sasl: Option<String>,
     pub ldap_connect_timeout_secs: Option<u64>,
     pub ldap_io_timeout_secs: Option<u64>,
     pub ldap_bind_dn_template: Option<String>,
@@ -102,6 +115,9 @@ pub struct ServeConfig {
     pub write_timeout_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub shutdown_grace_ms: Option<u64>,
+    pub auth_max_failures: Option<u64>,
+    pub auth_failure_window_secs: Option<u64>,
+    pub auth_lockout_secs: Option<u64>,
     pub online_backup_repo: Option<PathBuf>,
     pub online_backup_prefix: Option<String>,
     pub online_backup_incremental: Option<bool>,
@@ -157,6 +173,7 @@ impl Default for ServeConfig {
             ldap_tls_client_cert: None,
             ldap_tls_client_key: None,
             ldap_tls_server_name: None,
+            ldap_sasl: None,
             ldap_connect_timeout_secs: None,
             ldap_io_timeout_secs: None,
             ldap_bind_dn_template: None,
@@ -187,6 +204,9 @@ impl Default for ServeConfig {
             write_timeout_ms: None,
             idle_timeout_ms: None,
             shutdown_grace_ms: None,
+            auth_max_failures: None,
+            auth_failure_window_secs: None,
+            auth_lockout_secs: None,
             online_backup_repo: None,
             online_backup_prefix: None,
             online_backup_incremental: None,
@@ -199,6 +219,33 @@ impl Default for ServeConfig {
             config_path: None,
             reload_args: None,
         }
+    }
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("addr", &self.addr)
+            .field("data_dir", &self.data_dir)
+            .field("admin_addr", &self.admin_addr)
+            .field("admin_auth_configured", &(self.admin_token.is_some() || self.admin_token_file.is_some() || self.admin_token_env.is_some() || !self.admin_tokens.is_empty() || self.admin_tokens_file.is_some()))
+            .field("admin_tokens_inline", &self.admin_tokens.len())
+            .field("admin_tls_configured", &self.admin_tls_cert.is_some())
+            .field("tls_configured", &self.tls_cert.is_some())
+            .field("users_inline", &self.users.len())
+            .field("user_file", &self.user_file)
+            .field("jwt_secret_configured", &(self.jwt_hs256_secret.is_some() || self.jwt_hs256_secret_file.is_some()))
+            .field("jwks_file", &self.jwks_file)
+            .field("oidc_discovery_url", &self.oidc_discovery_url)
+            .field("ldap_url", &self.ldap_url)
+            .field("ldap_sasl", &self.ldap_sasl)
+            .field("ldap_search_bind_password_configured", &self.ldap_search_bind_password.is_some())
+            .field("data_key_configured", &(self.data_key_file.is_some() || self.data_key_env.is_some()))
+            .field("require_auth", &self.require_auth)
+            .field("auth_max_failures", &self.auth_max_failures)
+            .field("auth_failure_window_secs", &self.auth_failure_window_secs)
+            .field("auth_lockout_secs", &self.auth_lockout_secs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -728,6 +775,7 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "ldap_tls_server_name" => {
                 cfg.ldap_tls_server_name = Some(json_string(&value, &key)?)
             }
+            "ldap_sasl" => cfg.ldap_sasl = Some(json_string(&value, &key)?),
             "ldap_connect_timeout_secs" => {
                 cfg.ldap_connect_timeout_secs = Some(json_u64(&value, &key)?)
             }
@@ -790,6 +838,11 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "write_timeout_ms" => cfg.write_timeout_ms = Some(json_u64(&value, &key)?),
             "idle_timeout_ms" => cfg.idle_timeout_ms = Some(json_u64(&value, &key)?),
             "shutdown_grace_ms" => cfg.shutdown_grace_ms = Some(json_u64(&value, &key)?),
+            "auth_max_failures" => cfg.auth_max_failures = Some(json_u64(&value, &key)?),
+            "auth_failure_window_secs" => {
+                cfg.auth_failure_window_secs = Some(json_u64(&value, &key)?)
+            }
+            "auth_lockout_secs" => cfg.auth_lockout_secs = Some(json_u64(&value, &key)?),
             "online_backup_repo" => {
                 cfg.online_backup_repo = Some(PathBuf::from(json_string(&value, &key)?))
             }
@@ -1022,6 +1075,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.ldap_tls_server_name =
                     Some(require_value(args, &mut i, "--ldap-tls-server-name")?)
             }
+            "--ldap-sasl" => cfg.ldap_sasl = Some(require_value(args, &mut i, "--ldap-sasl")?),
             "--ldap-connect-timeout-secs" => {
                 let val = require_value(args, &mut i, "--ldap-connect-timeout-secs")?;
                 cfg.ldap_connect_timeout_secs = Some(val.parse::<u64>().map_err(|_| {
@@ -1156,6 +1210,24 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 let val = require_value(args, &mut i, "--max-connections")?;
                 cfg.max_connections = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --max-connections value: {val}")
+                })?);
+            }
+            "--auth-max-failures" => {
+                let val = require_value(args, &mut i, "--auth-max-failures")?;
+                cfg.auth_max_failures = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --auth-max-failures value: {val}")
+                })?);
+            }
+            "--auth-failure-window-secs" => {
+                let val = require_value(args, &mut i, "--auth-failure-window-secs")?;
+                cfg.auth_failure_window_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --auth-failure-window-secs value: {val}")
+                })?);
+            }
+            "--auth-lockout-secs" => {
+                let val = require_value(args, &mut i, "--auth-lockout-secs")?;
+                cfg.auth_lockout_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --auth-lockout-secs value: {val}")
                 })?);
             }
             "--read-timeout-ms" => {
@@ -1311,6 +1383,7 @@ pub(crate) fn load_key_sources(
             "specify only one of {file_flag} or {env_flag}"
         )),
         (Some(path), None) => {
+            check_secret_file_permissions(path, file_flag)?;
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("failed to read {file_flag} {}: {e}", path.display()))?;
             parse_data_key(raw.trim(), &format!("{file_flag} {}", path.display())).map(Some)
@@ -1382,18 +1455,20 @@ fn add_user_spec(
     Ok(())
 }
 
+/// Refuses group/world-accessible regular files for credential/key material.
+/// Mirrors the `user_file` policy for all secret-bearing config file paths.
 #[cfg(unix)]
-fn check_user_file_permissions(path: &Path) -> Result<(), String> {
+pub(crate) fn check_secret_file_permissions(path: &Path, what: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::metadata(path)
-        .map_err(|e| format!("failed to stat user_file {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to stat {what} {}: {e}", path.display()))?;
     if !meta.is_file() {
-        return Err(format!("user_file {} is not a regular file", path.display()));
+        return Err(format!("{what} {} is not a regular file", path.display()));
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
-            "user_file {} has permissions {mode:04o}; refusing group/world accessible credential file (run chmod 600 {})",
+            "{what} {} has permissions {mode:04o}; refusing group/world accessible credential file (run chmod 600 {})",
             path.display(),
             path.display()
         ));
@@ -1402,11 +1477,11 @@ fn check_user_file_permissions(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn check_user_file_permissions(path: &Path) -> Result<(), String> {
+pub(crate) fn check_secret_file_permissions(path: &Path, what: &str) -> Result<(), String> {
     let meta = fs::metadata(path)
-        .map_err(|e| format!("failed to stat user_file {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to stat {what} {}: {e}", path.display()))?;
     if !meta.is_file() {
-        return Err(format!("user_file {} is not a regular file", path.display()));
+        return Err(format!("{what} {} is not a regular file", path.display()));
     }
     Ok(())
 }
@@ -1420,7 +1495,7 @@ fn load_users(cfg: &ServeConfig) -> Result<Option<PgAuthConfig>, String> {
         any = true;
     }
     if let Some(path) = &cfg.user_file {
-        check_user_file_permissions(path)?;
+        check_secret_file_permissions(path, "user_file")?;
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read user_file {}: {e}", path.display()))?;
         for (idx, raw) in text.lines().enumerate() {
@@ -1472,6 +1547,7 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
         jwt = jwt.with_hs256_secret(secret.as_bytes().to_vec());
     }
     if let Some(path) = &cfg.jwt_hs256_secret_file {
+        check_secret_file_permissions(path, "jwt_hs256_secret_file")?;
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read jwt_hs256_secret_file {}: {e}", path.display()))?;
         let secret = raw.trim_end_matches(['\r', '\n']);
@@ -1484,6 +1560,7 @@ fn load_jwt(cfg: &ServeConfig) -> Result<Option<JwtConfig>, String> {
         jwt = jwt.with_hs256_secret(secret.as_bytes().to_vec());
     }
     if let Some(path) = &cfg.jwks_file {
+        check_secret_file_permissions(path, "jwks_file")?;
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read jwks_file {}: {e}", path.display()))?;
         jwt = jwt.with_jwks_json(&text)
@@ -1672,6 +1749,7 @@ fn load_ldap(cfg: &ServeConfig) -> Result<Option<Arc<dyn PasswordAuthenticator>>
         || cfg.ldap_tls_client_cert.is_some()
         || cfg.ldap_tls_client_key.is_some()
         || cfg.ldap_tls_server_name.is_some()
+        || cfg.ldap_sasl.is_some()
         || cfg.ldap_connect_timeout_secs.is_some()
         || cfg.ldap_io_timeout_secs.is_some()
         || cfg.ldap_bind_dn_template.is_some()
@@ -1732,6 +1810,29 @@ fn load_ldap(cfg: &ServeConfig) -> Result<Option<Arc<dyn PasswordAuthenticator>>
                 .to_string(),
         );
     }
+    let sasl_plain = match cfg.ldap_sasl.as_deref() {
+        None => false,
+        Some("plain") => {
+            if tls_mode == LdapTlsMode::Plain {
+                return Err(
+                    "ldap_sasl \"plain\" requires ldap_tls_mode start_tls or an ldaps:// ldap_url (refusing cleartext SASL PLAIN)"
+                        .to_string(),
+                );
+            }
+            true
+        }
+        Some("external") => {
+            return Err(
+                "ldap_sasl \"external\" is not supported (only \"plain\" over TLS is supported)"
+                    .to_string(),
+            )
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid ldap_sasl {other:?} (supported: plain)"
+            ))
+        }
+    };
     let tls_server_name = ldap_config_nonblank(&cfg.ldap_tls_server_name, "ldap_tls_server_name")?;
     let client_identity = match (&cfg.ldap_tls_client_cert, &cfg.ldap_tls_client_key) {
         (None, None) => None,
@@ -1751,6 +1852,7 @@ fn load_ldap(cfg: &ServeConfig) -> Result<Option<Arc<dyn PasswordAuthenticator>>
                     cert_path.display()
                 )
             })?;
+            check_secret_file_permissions(key_path, "ldap_tls_client_key")?;
             let key = fs::read(key_path).map_err(|e| {
                 format!("failed to read ldap_tls_client_key {}: {e}", key_path.display())
             })?;
@@ -1916,6 +2018,9 @@ fn load_ldap(cfg: &ServeConfig) -> Result<Option<Arc<dyn PasswordAuthenticator>>
         .with_page_size(page_size)
         .with_max_search_entries(max_search_entries)
         .with_max_search_pages(max_search_pages);
+    if sasl_plain {
+        ldap = ldap.with_sasl_plain();
+    }
     if let Some(template) = bind_dn_template {
         ldap = ldap.with_bind_template(template);
     }
@@ -2036,6 +2141,7 @@ fn load_online_backup_config(
                 if path.as_os_str().is_empty() {
                     return Err("online_backup_key_file must not be empty".to_string());
                 }
+                check_secret_file_permissions(path, "online_backup_key_file")?;
                 let provider = FileKeyProvider::from_path(path.to_string_lossy().into_owned())
                     .map_err(|err| {
                     format!(
@@ -2104,7 +2210,11 @@ fn validate_state_file_path(key: &str, path: &Path) -> Result<(), String> {
         }
     }
     match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => {
+            if key == "api_keys_file" {
+                check_secret_file_permissions(path, key)?;
+            }
+        }
         Ok(_) => {
             return Err(format!(
                 "{key} {} must be a regular file",
@@ -2181,6 +2291,25 @@ fn validate_and_apply_ops_config(
     if let Some(ms) = cfg.shutdown_grace_ms {
         pg = pg.with_shutdown_grace(Duration::from_millis(ms));
     }
+    let max_failures = match cfg.auth_max_failures {
+        Some(0) => 0usize,
+        Some(value) => usize::try_from(value)
+            .map_err(|_| "auth_max_failures is too large".to_string())?,
+        None => axion_pgwire::auth::DEFAULT_AUTH_MAX_FAILURES,
+    };
+    let failure_window = cfg
+        .auth_failure_window_secs
+        .unwrap_or(axion_pgwire::auth::DEFAULT_AUTH_FAILURE_WINDOW_SECS);
+    let lockout = cfg
+        .auth_lockout_secs
+        .unwrap_or(axion_pgwire::auth::DEFAULT_AUTH_LOCKOUT_SECS);
+    if failure_window == 0 {
+        return Err("auth_failure_window_secs must be > 0".to_string());
+    }
+    if lockout == 0 {
+        return Err("auth_lockout_secs must be > 0".to_string());
+    }
+    pg = pg.with_auth_rate_limit(max_failures, failure_window, lockout);
     pg = pg.with_state_flush_interval(Duration::from_millis(cfg.state_flush_interval_ms));
     Ok(pg)
 }
@@ -2229,6 +2358,7 @@ fn resolve_admin_token_source(
     if path.as_os_str().is_empty() {
         return Err(format!("{context}: token_file must not be empty"));
     }
+    check_secret_file_permissions(path, context)?;
     let raw = fs::read_to_string(path).map_err(|e| {
         format!("failed to read {context} token_file {}: {e}", path.display())
     })?;
@@ -2260,6 +2390,7 @@ fn load_admin_tokens(
             Some(token.clone())
         }
         (None, Some(path), None) => {
+            check_secret_file_permissions(path, "admin_token_file")?;
             let raw = fs::read_to_string(path).map_err(|e| {
                 format!("failed to read admin_token_file {}: {e}", path.display())
             })?;
@@ -2289,6 +2420,7 @@ fn load_admin_tokens(
 
     let mut specs = cfg.admin_tokens.clone();
     if let Some(path) = &cfg.admin_tokens_file {
+        check_secret_file_permissions(path, "admin_tokens_file")?;
         let text = fs::read_to_string(path).map_err(|e| {
             format!("failed to read admin_tokens_file {}: {e}", path.display())
         })?;
@@ -2360,6 +2492,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         (Some(cert_path), Some(key_path)) => {
             let cert = fs::read(cert_path)
                 .map_err(|e| format!("failed to read tls_cert {}: {e}", cert_path.display()))?;
+            check_secret_file_permissions(key_path, "tls_key")?;
             let key = fs::read(key_path)
                 .map_err(|e| format!("failed to read tls_key {}: {e}", key_path.display()))?;
             let loaded = load_tls_config(&cert, &key)
@@ -2404,6 +2537,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             let cert = fs::read(cert_path).map_err(|e| {
                 format!("failed to read admin_tls_cert {}: {e}", cert_path.display())
             })?;
+            check_secret_file_permissions(key_path, "admin_tls_key")?;
             let key = fs::read(key_path).map_err(|e| {
                 format!("failed to read admin_tls_key {}: {e}", key_path.display())
             })?;
@@ -2473,6 +2607,9 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(write_timeout_ms);
     check_immutable!(idle_timeout_ms);
     check_immutable!(shutdown_grace_ms);
+    check_immutable!(auth_max_failures);
+    check_immutable!(auth_failure_window_secs);
+    check_immutable!(auth_lockout_secs);
     check_immutable!(online_backup_repo);
     check_immutable!(online_backup_prefix);
     check_immutable!(online_backup_incremental);
@@ -2729,6 +2866,11 @@ mod tests {
     fn write_file(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
         let path = dir.path().join(name);
         fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         path
     }
 
@@ -4469,4 +4611,207 @@ mod tests {
         assert_env::<OsEnv>();
         let _ = Value::Text("ok".into());
     }
+    #[test]
+    fn secret_and_key_files_reject_group_or_world_accessible_permissions() {
+        let dir = TempDir::new("secret_perms");
+        let hex_key = "11".repeat(32);
+
+        let data_key = write_file(&dir, "data.key", hex_key.as_bytes());
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.data_key_file = Some(data_key.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data_key, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = prepare_serve(&cfg).unwrap_err();
+            assert!(err.contains("permissions") && err.contains("data.key"), "{err}");
+            fs::set_permissions(&data_key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let jwt_secret = write_file(&dir, "jwt.secret", b"secret\n");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.jwt_hs256_secret_file = Some(jwt_secret.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        let jwks = write_file(
+            &dir,
+            "jwks.json",
+            br#"{"keys":[{"kty":"oct","kid":"k1","k":"c2VjcmV0"}]}"#,
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.jwks_file = Some(jwks.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        let token_file = write_file(&dir, "token", b"admin-token\n");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_token_file = Some(token_file.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        let tokens_file = write_file(
+            &dir,
+            "tokens.json",
+            br#"[{"token":"tok","scopes":["read"]}]"#,
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_tokens_file = Some(tokens_file.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, expected) in [
+                (&jwt_secret, "jwt_hs256_secret_file"),
+                (&jwks, "jwks_file"),
+                (&token_file, "admin_token_file"),
+                (&tokens_file, "admin_tokens_file"),
+            ] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+                let mut cfg = cfg_with_dir(&dir);
+                match expected {
+                    "jwt_hs256_secret_file" => cfg.jwt_hs256_secret_file = Some(path.clone()),
+                    "jwks_file" => cfg.jwks_file = Some(path.clone()),
+                    "admin_token_file" => cfg.admin_token_file = Some(path.clone()),
+                    _ => cfg.admin_tokens_file = Some(path.clone()),
+                }
+                let err = prepare_serve(&cfg).unwrap_err();
+                assert!(
+                    err.contains("permissions") && err.contains(expected),
+                    "{expected}: {err}"
+                );
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let backup_key = write_file(
+            &dir,
+            "backup.key",
+            format!("active=k1\nk1={hex_key}\n").as_bytes(),
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.online_backup_repo = Some(repo_dir.clone());
+        cfg.online_backup_key_file = Some(backup_key.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backup_key, fs::Permissions::from_mode(0o604)).unwrap();
+            let err = prepare_serve(&cfg).unwrap_err();
+            assert!(err.contains("online_backup_key_file") && err.contains("permissions"), "{err}");
+            fs::set_permissions(&backup_key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cert = write_file(
+            &dir,
+            "server_cert.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_cert.pem"),
+        );
+        let key = write_file(
+            &dir,
+            "server_key.pem",
+            include_bytes!("../../axion-cli/tests/fixtures/server_key.pem"),
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.tls_cert = Some(cert.clone());
+        cfg.tls_key = Some(key.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.admin_addr = Some("127.0.0.1:9090".into());
+        cfg.admin_tls_cert = Some(cert);
+        cfg.admin_tls_key = Some(key.clone());
+        assert!(prepare_serve(&cfg).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut tls_cfg = cfg_with_dir(&dir);
+            tls_cfg.tls_cert = Some(dir.path().join("server_cert.pem"));
+            tls_cfg.tls_key = Some(key.clone());
+            assert!(prepare_serve(&tls_cfg).unwrap_err().contains("tls_key"));
+            let mut admin_cfg = cfg_with_dir(&dir);
+            admin_cfg.admin_addr = Some("127.0.0.1:9090".into());
+            admin_cfg.admin_tls_cert = Some(dir.path().join("server_cert.pem"));
+            admin_cfg.admin_tls_key = Some(key.clone());
+            assert!(prepare_serve(&admin_cfg).unwrap_err().contains("admin_tls_key"));
+        }
+    }
+
+    #[test]
+    fn auth_rate_limit_and_ldap_sasl_config_parse_validate_and_redact() {
+        let mut cfg = parse_config_json(
+            r#"{"auth_max_failures":5,"auth_failure_window_secs":120,"auth_lockout_secs":15,"ldap_url":"ldaps://ldap.example","ldap_base_dn":"dc=example","ldap_sasl":"plain"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.auth_max_failures, Some(5));
+        assert_eq!(cfg.auth_failure_window_secs, Some(120));
+        assert_eq!(cfg.auth_lockout_secs, Some(15));
+        assert_eq!(cfg.ldap_sasl.as_deref(), Some("plain"));
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("admin-token"), "{debug}");
+
+        let args: Vec<String> = vec![
+            "--auth-max-failures".into(),
+            "7".into(),
+            "--auth-failure-window-secs".into(),
+            "90".into(),
+            "--auth-lockout-secs".into(),
+            "12".into(),
+            "--ldap-url".into(),
+            "ldaps://ldap.example".into(),
+            "--ldap-base-dn".into(),
+            "dc=example".into(),
+            "--ldap-sasl".into(),
+            "plain".into(),
+        ];
+        let parsed = parse_serve_args(&args).unwrap();
+        assert_eq!(parsed.auth_max_failures, Some(7));
+        assert_eq!(parsed.auth_failure_window_secs, Some(90));
+        assert_eq!(parsed.auth_lockout_secs, Some(12));
+        assert_eq!(parsed.ldap_sasl.as_deref(), Some("plain"));
+
+        let dir = TempDir::new("sasl_cfg");
+        cfg.data_dir = dir.path().join("data");
+        assert_eq!(
+            prepare_serve(&cfg).unwrap_err(),
+            "LDAP TLS requires ldap_tls_ca_file or ldap_tls_system_roots (explicit CA file wins; system roots read SSL_CERT_FILE or /etc/ssl/certs/ca-certificates.crt)"
+        );
+        let mut plain = parse_config_json(
+            r#"{"ldap_url":"ldap://ldap.example","ldap_base_dn":"dc=example","ldap_sasl":"plain"}"#,
+        )
+        .unwrap();
+        plain.data_dir = dir.path().join("data");
+        assert!(prepare_serve(&plain)
+            .unwrap_err()
+            .contains("requires ldap_tls_mode"));
+        let mut ext = parse_config_json(
+            r#"{"ldap_url":"ldaps://ldap.example","ldap_base_dn":"dc=example","ldap_sasl":"external"}"#,
+        )
+        .unwrap();
+        ext.data_dir = dir.path().join("data");
+        assert!(prepare_serve(&ext).unwrap_err().contains("not supported"));
+
+        let mut bad_window = cfg_with_dir(&dir);
+        bad_window.auth_failure_window_secs = Some(0);
+        assert!(prepare_serve(&bad_window).unwrap_err().contains("auth_failure_window_secs"));
+        let mut bad_lockout = cfg_with_dir(&dir);
+        bad_lockout.auth_lockout_secs = Some(0);
+        assert!(prepare_serve(&bad_lockout).unwrap_err().contains("auth_lockout_secs"));
+
+        // Debug redaction of inline secrets and token specs.
+        cfg.admin_token = Some("inline-admin-secret".into());
+        cfg.jwt_hs256_secret = Some("inline-jwt-secret".into());
+        cfg.users = vec!["u:admin:inline-user-pw".into()];
+        cfg.admin_tokens.push(ServeAdminTokenSpec {
+            token: Some("inline-scoped-secret".into()),
+            token_env: None,
+            token_file: None,
+            scopes: vec!["read".into()],
+            label: None,
+        });
+        let debug = format!("{cfg:?}");
+        for secret in ["inline-admin-secret", "inline-jwt-secret", "inline-user-pw", "inline-scoped-secret"] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        let spec_debug = format!("{:?}", cfg.admin_tokens[0]);
+        assert!(!spec_debug.contains("inline-scoped-secret"), "{spec_debug}");
+    }
+
 }

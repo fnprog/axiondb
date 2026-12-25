@@ -107,18 +107,39 @@ fn search_entry(message_id: &[u8], dn: &str, attrs: &[(String, Vec<String>)]) ->
     ber_tlv(0x30, &message)
 }
 
-fn parse_bind_request(content: &[u8]) -> (String, String) {
+enum BindAuth {
+    Simple { dn: String, password: String },
+    SaslPlain { authcid: String, password: String },
+}
+
+fn parse_bind_request(content: &[u8]) -> BindAuth {
     let mut pos = 0usize;
     let (tag, _version) = parse_tlv(content, &mut pos);
     assert_eq!(tag, 0x02);
     let (tag, dn) = parse_tlv(content, &mut pos);
     assert_eq!(tag, 0x04);
-    let (tag, password) = parse_tlv(content, &mut pos);
-    assert_eq!(tag, 0x80);
-    (
-        String::from_utf8_lossy(dn).into_owned(),
-        String::from_utf8_lossy(password).into_owned(),
-    )
+    let (tag, auth) = parse_tlv(content, &mut pos);
+    match tag {
+        0x80 => BindAuth::Simple {
+            dn: String::from_utf8_lossy(dn).into_owned(),
+            password: String::from_utf8_lossy(auth).into_owned(),
+        },
+        0xA3 => {
+            let mut inner = 0usize;
+            let (tag, mechanism) = parse_tlv(auth, &mut inner);
+            assert_eq!(tag, 0x04);
+            assert_eq!(mechanism, b"PLAIN");
+            let (tag, credentials) = parse_tlv(auth, &mut inner);
+            assert_eq!(tag, 0x04);
+            let mut parts = credentials.split(|b| *b == 0);
+            assert_eq!(parts.next(), Some(&b""[..]));
+            let authcid = String::from_utf8_lossy(parts.next().unwrap()).into_owned();
+            let password = String::from_utf8_lossy(parts.next().unwrap()).into_owned();
+            assert!(parts.next().is_none());
+            BindAuth::SaslPlain { authcid, password }
+        }
+        other => panic!("unexpected bind auth tag 0x{other:02x}"),
+    }
 }
 
 struct SearchRequest {
@@ -234,16 +255,25 @@ fn handle_directory<S: Read + Write>(stream: &mut S, directory: &MockDirectory) 
         let (message_id, op_tag, op_content) = split_message(&body);
         match op_tag {
             0x60 => {
-                let (dn, password) = parse_bind_request(&op_content);
-                let ok = if dn.is_empty() && password.is_empty() {
-                    directory.allow_anonymous
-                } else if dn == directory.service_dn && password == directory.service_password {
-                    true
-                } else {
-                    directory
+                let ok = match parse_bind_request(&op_content) {
+                    BindAuth::Simple { dn, password } => {
+                        if dn.is_empty() && password.is_empty() {
+                            directory.allow_anonymous
+                        } else if dn == directory.service_dn
+                            && password == directory.service_password
+                        {
+                            true
+                        } else {
+                            directory
+                                .users
+                                .iter()
+                                .any(|user| user.dn == dn && user.password == password)
+                        }
+                    }
+                    BindAuth::SaslPlain { authcid, password } => directory
                         .users
                         .iter()
-                        .any(|user| user.dn == dn && user.password == password)
+                        .any(|user| user.uid == authcid && user.password == password),
                 };
                 let response = ldap_result(&message_id, 0x61, if ok { 0 } else { 49 });
                 if stream.write_all(&response).is_err() {
@@ -435,6 +465,32 @@ fn ldap_ldaps_direct_bind_group_search_mapping() {
         identity.claims.get("groups").map(String::as_str),
         Some("devs,ops")
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn ldap_ldaps_sasl_plain_bind() {
+    let client_tls = load_client_tls_config(include_bytes!("fixtures/ca_cert.pem")).unwrap();
+    let server_tls = load_tls_config(
+        include_bytes!("fixtures/server_cert.pem"),
+        include_bytes!("fixtures/server_key.pem"),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = serve_ldaps(listener, MockDirectory::demo(), server_tls);
+    let config = LdapConfig::new(addr.to_string(), "dc=example,dc=org")
+        .with_bind_template("uid={user},ou=people,{base_dn}")
+        .with_ldaps(client_tls)
+        .with_sasl_plain()
+        .with_group_search("ou=groups,dc=example,dc=org", "(member={dn})", "cn")
+        .with_group_role("devs", PgRole::ReadWrite)
+        .with_group_role("ops", PgRole::Admin)
+        .with_group_tenant("devs", "acme");
+    let ldap = LdapAuthenticator::new(config);
+    let identity = ldap.authenticate("alice", "secret").unwrap();
+    assert_eq!(identity.role, PgRole::Admin);
+    assert_eq!(identity.tenant.as_deref(), Some("acme"));
     server.join().unwrap();
 }
 

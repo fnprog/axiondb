@@ -46,6 +46,11 @@ fn write_key(dir: &Path, name: &str, key: &[u8; 32]) -> PathBuf {
     let path = dir.join(name);
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&path, format!("{hex}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     path
 }
 

@@ -21,8 +21,8 @@ use crate::copy::{
 };
 use crate::auth::{
     check_session_sql_permission, generate_scram_nonce, scram_client_final, scram_client_first,
-    scram_server_start, scram_verify_server_final, ApiKeyError, PgAuthConfig, PgRole,
-    PgServerConfig, PgSession, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
+    scram_server_start, scram_verify_server_final, ApiKeyError, AuthRateLimiter, PgAuthConfig,
+    PgRole, PgServerConfig, PgSession, SCRAM_SHA_256, SQLSTATE_QUOTA_EXCEEDED,
 };
 use crate::ldap::PasswordAuthenticator;
 
@@ -993,7 +993,12 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
     config: &PgServerConfig,
 ) -> io::Result<()> {
     let audit = AuditLog::new();
-    serve_stream_config_with(stream, config, &audit, None, |session, sql, filters, _class| {
+    let limiter = AuthRateLimiter::new(
+        config.auth_max_failures,
+        config.auth_failure_window_secs,
+        config.auth_lockout_secs,
+    );
+    serve_stream_config_with(stream, config, &audit, None, &limiter, |session, sql, filters, _class| {
         let mut guard = match engine.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -1019,6 +1024,7 @@ pub(crate) fn serve_stream_with_committer_config<S: Read + Write, E>(
     config: &PgServerConfig,
     audit: &AuditLog,
     metrics: &Arc<Metrics>,
+    auth_limiter: &Arc<AuthRateLimiter>,
 ) -> io::Result<()>
 where
     E: Environment + Send + 'static,
@@ -1029,6 +1035,7 @@ where
         config,
         audit,
         Some(metrics),
+        auth_limiter,
         |session, sql, filters, class| committer.execute(session, sql, filters, class),
     )
 }
@@ -1845,6 +1852,7 @@ fn serve_stream_config_with<S, F>(
     config: &PgServerConfig,
     audit: &AuditLog,
     metrics: Option<&Arc<Metrics>>,
+    auth_limiter: &AuthRateLimiter,
     execute_sql: F,
 ) -> io::Result<()>
 where
@@ -1866,6 +1874,7 @@ where
                         config,
                         audit,
                         metrics,
+                        auth_limiter,
                         execute_sql,
                         None,
                         true,
@@ -1890,6 +1899,7 @@ where
                     config,
                     audit,
                     metrics,
+                    auth_limiter,
                     execute_sql,
                     Some(params),
                     false,
@@ -2555,11 +2565,26 @@ fn active_for_scope(qos: &QosRegistry, subject: &str, tenant: Option<&str>) -> u
     subject_active.max(tenant_active)
 }
 
+fn record_auth_lockout(
+    auth_limiter: &AuthRateLimiter,
+    metrics: Option<&Arc<Metrics>>,
+    method: &str,
+    user: &str,
+    now: u64,
+) {
+    if auth_limiter.record_failure(user, now).is_some() {
+        if let Some(metrics) = metrics {
+            metrics.inc("pgwire_auth_lockouts_total", &[("method", method)], 1);
+        }
+    }
+}
+
 fn serve_after_startup<S, F>(
     stream: S,
     config: &PgServerConfig,
     audit: &AuditLog,
     metrics: Option<&Arc<Metrics>>,
+    auth_limiter: &AuthRateLimiter,
     mut execute_sql: F,
     mut first_startup: Option<Vec<u8>>,
     tls_active: bool,
@@ -2608,6 +2633,44 @@ where
                 .map(|value| (value.as_str(), true))
         });
     let jwt_param = params.get("jwt").map(String::as_str);
+    let auth_method = if let Some((_, is_tenant)) = key_param {
+        if is_tenant { "tenant_token" } else { "api_key" }
+    } else if jwt_param.is_some() {
+        "jwt"
+    } else if let Some(authenticator) = &config.authenticator {
+        authenticator.method()
+    } else if config.auth.is_some() {
+        "scram"
+    } else {
+        "missing"
+    };
+    let auth_now = unix_now_secs();
+    if config.auth_required() {
+        if let Some(retry_after) = auth_limiter.retry_after(&user, auth_now) {
+            if let Some(metrics) = metrics {
+                metrics.inc(
+                    "pgwire_auth_rate_limited_total",
+                    &[("method", auth_method)],
+                    1,
+                );
+            }
+            audit.record(
+                &user,
+                PgRole::ReadOnly,
+                "<authenticate>",
+                false,
+                format!(
+                    "28000: too many failed authentication attempts; retry after {retry_after}s"
+                ),
+            );
+            reject_auth(
+                &mut stream,
+                "28000",
+                "too many failed authentication attempts; try again later",
+            )?;
+            return Ok(());
+        }
+    }
     let mut send_auth_ok_flag = !config.auth_required();
     let session = if let Some((token, is_tenant_token)) = key_param {
         match config.api_keys.authenticate(token, unix_now_secs()) {
@@ -2620,6 +2683,7 @@ where
                             1,
                         );
                     }
+                    record_auth_lockout(auth_limiter, metrics, "tenant_token", &user, auth_now);
                     audit.record(
                         &user,
                         PgRole::ReadOnly,
@@ -2633,6 +2697,7 @@ where
                 if let Some(metrics) = metrics {
                     metrics.inc("pgwire_auth_success_total", &[("method", "api_key")], 1);
                 }
+                auth_limiter.record_success(&user);
                 send_auth_ok_flag = true;
                 PgSession::from_api_key(&metadata)
             }
@@ -2640,6 +2705,7 @@ where
                 if let Some(metrics) = metrics {
                     metrics.inc("pgwire_auth_failures_total", &[("method", "api_key")], 1);
                 }
+                record_auth_lockout(auth_limiter, metrics, "api_key", &user, auth_now);
                 let detail = match err {
                     ApiKeyError::Expired => "28000: API key expired",
                     ApiKeyError::Revoked => "28000: API key revoked",
@@ -2657,6 +2723,7 @@ where
                     if let Some(metrics) = metrics {
                         metrics.inc("pgwire_auth_success_total", &[("method", "jwt")], 1);
                     }
+                    auth_limiter.record_success(&user);
                     send_auth_ok_flag = true;
                     PgSession::from_jwt(&identity)
                 }
@@ -2664,6 +2731,7 @@ where
                     if let Some(metrics) = metrics {
                         metrics.inc("pgwire_auth_failures_total", &[("method", "jwt")], 1);
                     }
+                    record_auth_lockout(auth_limiter, metrics, "jwt", &user, auth_now);
                     let detail = format!("28000: JWT authentication failed: {err}");
                     audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, &detail);
                     reject_auth(&mut stream, "28000", &detail)?;
@@ -2674,6 +2742,7 @@ where
                 if let Some(metrics) = metrics {
                     metrics.inc("pgwire_auth_failures_total", &[("method", "jwt")], 1);
                 }
+                record_auth_lockout(auth_limiter, metrics, "jwt", &user, auth_now);
                 audit.record(
                     &user,
                     PgRole::ReadOnly,
@@ -2695,6 +2764,7 @@ where
                         1,
                     );
                 }
+                auth_limiter.record_success(&user);
                 send_auth_ok_flag = true;
                 PgSession::from_authenticator(&identity)
             }
@@ -2706,6 +2776,13 @@ where
                         1,
                     );
                 }
+                record_auth_lockout(
+                    auth_limiter,
+                    metrics,
+                    authenticator.method(),
+                    &user,
+                    auth_now,
+                );
                 let detail = format!("28000: authentication failed: {err}");
                 audit.record(&user, PgRole::ReadOnly, "<authenticate>", false, &detail);
                 reject_auth(&mut stream, "28000", "authentication failed")?;
@@ -2714,8 +2791,23 @@ where
         }
     } else if let Some(auth) = &config.auth {
         if !authenticate_scram(&mut stream, auth, &user)? {
+            if let Some(metrics) = metrics {
+                metrics.inc("pgwire_auth_failures_total", &[("method", "scram")], 1);
+            }
+            record_auth_lockout(auth_limiter, metrics, "scram", &user, auth_now);
+            audit.record(
+                &user,
+                PgRole::ReadOnly,
+                "<authenticate>",
+                false,
+                "28000: password authentication failed",
+            );
             return Ok(());
         }
+        if let Some(metrics) = metrics {
+            metrics.inc("pgwire_auth_success_total", &[("method", "scram")], 1);
+        }
+        auth_limiter.record_success(&user);
         PgSession {
             user: user.clone(),
             role: auth.role_for(&user).unwrap_or(PgRole::ReadOnly),
@@ -2729,6 +2821,7 @@ where
         if let Some(metrics) = metrics {
             metrics.inc("pgwire_auth_failures_total", &[("method", "missing")], 1);
         }
+        record_auth_lockout(auth_limiter, metrics, "missing", &user, auth_now);
         audit.record(
             &user,
             PgRole::ReadOnly,

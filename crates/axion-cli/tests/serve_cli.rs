@@ -46,6 +46,15 @@ fn write_config(dir: &TempDir, body: &str) -> PathBuf {
     path
 }
 
+fn write_secret(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 #[test]
 fn help_documents_serve_flags_and_config_schema() {
     let output = axion().arg("--help").output().unwrap();
@@ -178,7 +187,7 @@ fn ephemeral_encrypted_loopback_serve_smoke() {
     let dir = TempDir::new("serve");
     let data_dir = dir.path().join("data");
     let key_file = dir.path().join("data.key");
-    fs::write(&key_file, "22".repeat(32)).unwrap();
+    write_secret(&key_file, "22".repeat(32));
     let config = write_config(
         &dir,
         &format!(
@@ -367,11 +376,10 @@ fn sighup_reloads_scoped_admin_tokens_from_config_and_file() {
     let dir = TempDir::new("sighup_admin_tokens");
     let data_dir = dir.path().join("data");
     let tokens_file = dir.path().join("admin_tokens.json");
-    fs::write(
+    write_secret(
         &tokens_file,
         r#"[{"token":"ops-old","scopes":["ops"],"label":"operator"}]"#,
-    )
-    .unwrap();
+    );
     let config_path = dir.path().join("serve.json");
     let config_body = format!(
         r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"admin_addr":"127.0.0.1:0","admin_tokens":[{{"token":"read-old","scopes":["read"],"label":"reader"}}],"admin_tokens_file":{}}}"#,
@@ -431,11 +439,10 @@ fn sighup_reloads_scoped_admin_tokens_from_config_and_file() {
         serde_string(tokens_file.to_str().unwrap())
     );
     fs::write(&config_path, new_config).unwrap();
-    fs::write(
+    write_secret(
         &tokens_file,
         r#"[{"token":"ops-new","scopes":["ops"],"label":"operator"}]"#,
-    )
-    .unwrap();
+    );
     let status = Command::new("kill")
         .arg("-HUP")
         .arg(child.id().to_string())

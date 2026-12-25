@@ -587,3 +587,55 @@ fn response_size_limit_and_concurrent_requests() {
         handle.join().unwrap();
     }
 }
+#[test]
+fn security_headers_strict_header_parsing_and_token_length_independence() {
+    let mut config = SqlHttpConfig::default();
+    config.auth_token = Some("long-secret-token-value".into());
+    let server = start_server("sec_headers", config, "CREATE TABLE t (id INT PRIMARY KEY);");
+
+    let (status, head, _) = http_get(server.addr, "/health", &[]);
+    assert_eq!(status, 200);
+    for header in [
+        "x-content-type-options: nosniff",
+        "cache-control: no-store",
+        "x-frame-options: deny",
+        "referrer-policy: no-referrer",
+        "content-security-policy: default-src 'none'; frame-ancestors 'none'",
+    ] {
+        assert!(
+            head.to_ascii_lowercase().contains(header),
+            "missing {header}: {head}"
+        );
+    }
+    let (status, head, _) = http_get(
+        server.addr,
+        "/tables",
+        &[("Authorization", "Bearer long-secret-token-value")],
+    );
+    assert_eq!(status, 200);
+    assert!(head.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+
+    // Wrong tokens of shorter, equal-wrong, and longer lengths all fail identically.
+    for token in ["x", "long-secret-token-valuf", "short", &"x".repeat(4096)] {
+        let (status, _, body) = http_get(
+            server.addr,
+            "/tables",
+            &[("Authorization", &format!("Bearer {token}"))],
+        );
+        assert_eq!(status, 401, "token length {} unexpectedly accepted: {body}", token.len());
+        assert!(body.contains("missing or invalid authentication token"));
+
+        let (status, _, _) = http_get(server.addr, "/tables", &[("X-API-Key", token)]);
+        assert_eq!(status, 401);
+    }
+
+    for raw in [
+        &b"GET /tables HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"[..],
+        &b"GET /tables HTTP/1.1\r\nHost: localhost\r\nX-Test: bad\x01value\r\n\r\n"[..],
+        &b"GET /tables HTTP/1.1\r\nHost: localhost\r\n: empty-name\r\n\r\n"[..],
+        &b"GET /tables HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n"[..],
+    ] {
+        let (status, _, _) = raw_request(server.addr, raw);
+        assert_eq!(status, 400, "malformed header request accepted: {:?}", String::from_utf8_lossy(raw));
+    }
+}

@@ -93,13 +93,17 @@ Scoped tokens can be supplied inline (`admin_tokens` JSON array with `token`, `s
 ]
 ```
 
-CLI flags: `--admin-token`, `--admin-token-file`, `--admin-token-env`, `--admin-tokens-file`, and repeatable `--admin-readonly-token` (adds a `read`-scoped token). Each admin token entry must resolve to a non-empty token with at least one scope; unknown scopes, duplicates, and conflicting sources fail before bind. Audit records for admin mutations (key create/revoke, backup create/cancel, quota reset, QoS cancel/clear/cancel-all) and denials use `admin:<label>` as the audit user (default labels `legacy`/`token-N`, never the token), mark `success` true/false, and metrics count every admin response in `pgwire_admin_requests_total{route,status}` with normalized route templates and numeric HTTP status.
+CLI flags: `--admin-token`, `--admin-token-file`, `--admin-token-env`, `--admin-tokens-file`, and repeatable `--admin-readonly-token` (adds a `read`-scoped token). Each admin token entry must resolve to a non-empty token with at least one scope; unknown scopes, duplicates, and conflicting sources fail before bind. Admin tokens are compared by hashing both sides to fixed-length SHA-256 digests before constant-time comparison (timing independent of token length, no early exit across entries). Admin HTTP responses include `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a restrictive `Content-Security-Policy`; malformed/duplicate headers, conflicting Content-Length, Transfer-Encoding, control characters, and oversized headers/bodies are rejected. Audit records for admin mutations (key create/revoke, backup create/cancel, quota reset, QoS cancel/clear/cancel-all) and denials use `admin:<label>` as the audit user (default labels `legacy`/`token-N`, never the token), mark `success` true/false, and metrics count every admin response in `pgwire_admin_requests_total{route,status}` with normalized route templates and numeric HTTP status.
 
 SQL introspection over PGWire simple query: `SHOW API_KEYS` (admin only, SQLSTATE `42501` otherwise) lists key metadata; `SHOW QUOTAS` lists the caller's subject/limits (admin sees all subjects).
 
 Admin TLS is enabled with `with_admin_tls(cert_pem, key_pem)` or paired `admin_tls_cert`/`admin_tls_key` (`admin_addr` required); plaintext remains default when unset. Online backup jobs hold the engine lock only for snapshot staging (WAL sync, metadata/catalog capture, SST hardlink/copy, mutable manifest/WAL copy); blob copy/encryption/manifest commit runs outside the lock while SQL executes (legacy lock-held copy fallback when staging is unavailable). Job history is bounded by `online_backup_max_jobs` (default 100) and persisted atomically (mode `0600` Unix) when `online_backup_jobs_file` is configured: loaded at bind, corrupt state fails closed, in-progress records restore as terminal failed with an interruption note. Configured via `online_backup_repo`/`_prefix`/`_incremental`/`_async`/`_max_jobs`/`_jobs_file`/`_key_*`; see `docs/backup.md` for body/response details.
 
 CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
+
+Failed-login protection is enabled by default per username across PGWire connections (`auth_max_failures` default 10 within `auth_failure_window_secs` default 300, then `auth_lockout_secs` default 30; `auth_max_failures=0` disables). Successful login clears the counter; locked-out attempts are rejected with SQLSTATE `28000` before credential verification, audited (`too many failed authentication attempts`), and counted in `pgwire_auth_rate_limited_total{method}` / `pgwire_auth_lockouts_total{method}` alongside `pgwire_auth_failures_total{method}`. CLI flags: `--auth-max-failures`, `--auth-failure-window-secs`, `--auth-lockout-secs`. These limits are immutable across SIGHUP reload (restart required).
+
+Credential/key file permission checks match `user_file`: on Unix, `user_file`, `data_key_file` (and offline `--data-key-file`/`--old-data-key-file`/`--new-data-key-file`), `jwt_hs256_secret_file`, `jwks_file`, `tls_key`, `admin_tls_key`, `admin_token_file`, `admin_tokens_file`/per-entry `token_file`, `ldap_tls_client_key`, `online_backup_key_file`, `api_keys_file` (existing), and backup/DR key files must be regular files with no group/world permission bits (`chmod 600`); failures are reported before bind/read without exposing contents. Secret-bearing Debug implementations (`ServeConfig`, `ServeAdminTokenSpec`, `PgAuthConfig`, `LdapConfig`/`StaticUser`, `SqlHttpConfig`, DR configs) redact passwords/tokens/keys.
 
 `axion serve --config <json>` exposes the builders above plus `admin_token`/
 `admin_token_file`/`admin_token_env`/`admin_tokens`/`admin_tokens_file`, `admin_tls_cert`,
@@ -114,6 +118,7 @@ mirroring CLI flags (`--admin-token`, `--admin-token-file`, `--admin-token-env`,
 `--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`,
 `--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
 `--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
+`--auth-max-failures`, `--auth-failure-window-secs`, `--auth-lockout-secs`,
 `--online-backup-async`, `--online-backup-max-jobs`, `--online-backup-jobs-file`, the
 `--oidc-*` flags, and the `--ldap-*` flags). Types/ranges
 are validated before bind; state paths are unique/non-empty/regular and their existing
@@ -127,8 +132,8 @@ settings/credentials/TLS files, and `admin_token`/`admin_tokens` (including re-r
 for new connections/admin requests (`PgServer::reload_config` now swaps the authenticator
 slot); existing connections keep their old snapshot. Invalid reloads or changes to
 immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout settings,
-`max_connections`, state/backup paths, online-backup async/max-jobs/jobs-file/key settings,
-data key) log an error and keep the previous configuration active. See `README.md` and
+`max_connections`, auth rate-limit settings, state/backup paths, online-backup
+async/max-jobs/jobs-file/key settings, data key) log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations
@@ -140,10 +145,12 @@ data key) log an error and keep the previous configuration active. See `README.m
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.
 - Roles are the static `ReadOnly`/`ReadWrite`/`Admin` model; per-operation grant tables are not implemented.
-- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and route-level scope authz (`read`/`ops`/`keys`/`backup`/`full`) for admin bearer tokens. There are no per-resource or per-key ACLs, and token labels are operator-supplied or default `token-N`; tokens are compared in constant time but length differences are not hidden. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
+- Admin HTTP is synchronous std-only with one request per connection, 5 s read/write timeouts, 8 KiB header/body limits, a 64-connection concurrency cap, optional rustls TLS (`with_admin_tls`/`admin_tls_cert`/`admin_tls_key`; plaintext remains the default), and route-level scope authz (`read`/`ops`/`keys`/`backup`/`full`) for admin bearer tokens. There are no per-resource or per-key ACLs, and token labels are operator-supplied or default `token-N`; token comparison hashes both sides before constant-time comparison (independent of length), but admin failed-auth attempts are not rate-limited/locked out. On TLS admin listeners, over-cap connections are closed instead of receiving a plaintext 503.
 - Online backups hold the engine lock only for snapshot staging (WAL flush/sync, metadata/catalog capture, SST hardlink/copy fallback, mutable manifest/WAL copy) and reject active transactions; blob copy/encryption/commit runs outside the lock with a lock-held legacy fallback when staging is unavailable. Job history is bounded by `online_backup_max_jobs` and persisted only when `online_backup_jobs_file` is configured (atomic JSON, corrupt state fails bind closed, in-progress jobs restore as failed with an interruption note); cancel is cooperative between files/blobs, there is no durable job queue or resumable cancel, and scheduling is external (curl/systemd timer).
 - The remote DR agent (`axion-dr-agent`) is asynchronous backup-repository replication with optional TLS/mTLS, token file/env sources, epoch/fence metadata, and optional advisory `flock` lease-gated auto-promotion; it is not quorum/consensus HA or synchronous SQL/WAL streaming, RPO is bounded by backup cadence + poll/transfer time, and critical failover needs external fencing and manual promotion.
-- At-rest/backup encryption is XChaCha20-Poly1305 only (no FIPS-validated cipher/module or HSM/KMS client); FIPS strict mode fails closed. OIDC/LDAP/Kafka connector limits are detailed in `docs/enterprise.md`, `docs/cdc-connectors.md`, and `docs/deployment.md` (OIDC no HTTPS proxy/proxy auth/revocation, LDAP no SASL/recursive referrals, Kafka at-least-once with limited transactions/no lz4-zstd/SASLprep/background heartbeat).
+- At-rest/backup encryption is XChaCha20-Poly1305 only (no FIPS-validated cipher/module or HSM/KMS client); FIPS strict mode fails closed. OIDC/LDAP/Kafka connector limits are detailed in `docs/enterprise.md`, `docs/cdc-connectors.md`, and `docs/deployment.md` (OIDC no HTTPS proxy endpoint/proxy auth/revocation, LDAP SASL PLAIN over TLS only with no SASL EXTERNAL/recursive referrals, Kafka at-least-once with limited transactions/no lz4-zstd/SASLprep/background heartbeat).
+- PGWire failed-login limiting is per username, not per client IP and not shared across processes; it can temporarily lock a targeted account (availability tradeoff). Failed-login counters are in-memory and reset on restart. Secret/key file permission checks are Unix-only; on non-Unix only regular-file checks apply.
+- Storage/backup/restore prefixes reject path separators, `.`/`..`, NUL, control characters and overlong values; `axion-sync-server` serves static files only inside the canonical `--static-root`, but the sync/search example server has no authentication or TLS and must not be exposed to untrusted networks.
 
 ## Second Enterprise Slice
 
@@ -164,7 +171,7 @@ drop) plus deterministic `OidcRuntime::refresh_now(now)`. `axion serve` wires th
 `oidc_background_refresh_secs` (all reloadable on SIGHUP). Limits: no HTTPS proxy endpoints,
 proxy authentication, HTTP/2, or certificate revocation checks; in-process cache only.
 
-LDAP now supports RFC 2696 paged results (`with_page_size`, cookie following with
+LDAP now supports SASL PLAIN bind over StartTLS/LDAPS (`with_sasl_plain()`, `ldap_sasl: "plain"`; plaintext transport is refused), RFC 4514 DN escaping for `{user}` in `bind_dn_template`, RFC 2696 paged results (`with_page_size`, cookie following with
 `max_search_entries` default 1024 and `max_search_pages` default 64), compound BER filters
 (AND/OR/NOT, equality/present/substring/>=/<=/~=, escaped values, depth <= 32, input <= 16 KiB),
 and optional `SearchResultReference` referral following (`with_follow_referrals(true)`,
@@ -173,7 +180,8 @@ no recursion; disabled/ignored by default). SASL remains unimplemented. `axion s
 LDAP through strict JSON/CLI fields (`ldap_url`, `ldap_base_dn`, `ldap_tls_mode`,
 `ldap_tls_ca_file`, `ldap_tls_system_roots`, paired `ldap_tls_client_cert`/`ldap_tls_client_key`,
 `ldap_tls_server_name`, `ldap_connect_timeout_secs`/`ldap_io_timeout_secs`,
-`ldap_bind_dn_template` or `ldap_search_bind_dn`/`ldap_search_bind_password`,
+`ldap_bind_dn_template` or `ldap_search_bind_dn`/`ldap_search_bind_password`, optional
+`ldap_sasl` (`plain` over TLS only; `external` rejected),
 `ldap_user_search_base`/`ldap_user_search_filter`/`ldap_user_groups_attribute`,
 `ldap_group_search_base`/`ldap_group_search_filter`/`ldap_group_attribute`,
 `ldap_group_roles`/`ldap_group_tenants`, `ldap_tenant_attribute`, `ldap_page_size`,

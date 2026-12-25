@@ -44,8 +44,8 @@ pub use axion_metrics::{
 };
 pub use jwt::{JwtAlgorithm, JwtConfig, JwtError, JwtIdentity};
 pub use ldap::{
-    resolve_group_role, AuthError, AuthenticatedIdentity, LdapAuthenticator, LdapConfig,
-    LdapTlsMode, PasswordAuthenticator, StaticAuthenticator,
+    resolve_group_role, AuthError, AuthenticatedIdentity, LdapAuthenticator, LdapBindMode,
+    LdapConfig, LdapTlsMode, PasswordAuthenticator, StaticAuthenticator,
 };
 pub use oidc::{HttpResponse, OidcConfig, OidcHttpTransport, OidcRuntime, StdOidcHttpTransport};
 pub use online_backup::{
@@ -67,6 +67,7 @@ pub struct PgServer<E: Environment + Send + 'static> {
     audit: Arc<AuditLog>,
     config: Arc<RwLock<PgServerConfig>>,
     active_connections: Arc<AtomicUsize>,
+    auth_limiter: Arc<auth::AuthRateLimiter>,
     _marker: std::marker::PhantomData<E>,
 }
 
@@ -176,6 +177,9 @@ fn validate_reload_config(
     check_immutable!(write_timeout);
     check_immutable!(idle_timeout);
     check_immutable!(shutdown_grace);
+    check_immutable!(auth_max_failures);
+    check_immutable!(auth_failure_window_secs);
+    check_immutable!(auth_lockout_secs);
     check_immutable!(state_flush_interval);
     check_immutable!(online_backup_jobs_file);
     if !online_backup_same(old.online_backup.as_ref(), new.online_backup.as_ref()) {
@@ -265,6 +269,11 @@ impl<E: Environment + Send + 'static> PgServer<E> {
         );
 
         let active_connections = Arc::new(AtomicUsize::new(0));
+        let auth_limiter = Arc::new(auth::AuthRateLimiter::new(
+            config.auth_max_failures,
+            config.auth_failure_window_secs,
+            config.auth_lockout_secs,
+        ));
         let committer = GroupCommitter::spawn_with_metrics(
             Arc::clone(&engine),
             Arc::clone(&metrics),
@@ -295,6 +304,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             audit,
             config: Arc::new(RwLock::new(config)),
             active_connections,
+            auth_limiter,
             _marker: std::marker::PhantomData,
         })
     }
@@ -537,6 +547,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             &config,
             &self.audit,
             &self.metrics,
+            &self.auth_limiter,
         )
     }
 
@@ -601,10 +612,16 @@ impl<E: Environment + Send + 'static> PgServer<E> {
                     let committer = self.committer.clone();
                     let audit = Arc::clone(&self.audit);
                     let metrics = Arc::clone(&self.metrics);
+                    let auth_limiter = Arc::clone(&self.auth_limiter);
                     handles.push(thread::spawn(move || {
                         let _guard = guard;
                         let _ = serve_stream_with_committer_config(
-                            stream, &committer, &config, &audit, &metrics,
+                            stream,
+                            &committer,
+                            &config,
+                            &audit,
+                            &metrics,
+                            &auth_limiter,
                         );
                     }));
                     let mut i = 0;
