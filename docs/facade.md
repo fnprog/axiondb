@@ -1,8 +1,10 @@
 # Axion Facade and Manifest (Phase 0/1)
 
 Status: embedded facade + manifest core implemented (2026-12-25); optional
-capability crates are feature-gated adapters and `cluster`/hybrid execution are
-still planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
+capability crates are feature-gated adapters. Normal-SQL hybrid routing is wired
+in the facade behind the optional `hybrid`/`hybrid-lakehouse` features;
+`cluster` and server-frontend hybrid/DataFusion execution remain planned. See
+[adaptive-plan.md](adaptive-plan.md) for the full roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -51,6 +53,14 @@ Key APIs:
   shortest path (unweighted/weighted), PageRank, and triangles. Disk `reopen()`/fresh opens
   reload the sidecar; `checkpoint()` does not save graph state automatically, and memory handles
   return `MemoryBackendNotPersistent` from `save_graph()`. See [graph.md](graph.md).
+- With Cargo feature `hybrid` (optional path dep `axion-hybrid`; `hybrid-lakehouse`
+  also enables its cold lakehouse tier): capability/profile `hybrid`, normal
+  `execute_sql`/`query` routing for eligible single-table SELECTs, `execute_sql_routed`,
+  `execute_sql_with_row_filters`, `query_routed`, `query_routed_with_consistency`,
+  `query_routed_with_row_filters`, `refresh_hybrid(table)`, `hybrid_stats(table)`,
+  `set_hybrid_policy`, and (`hybrid-lakehouse`) `refresh_hybrid_cold(table)`. Disk/memory
+  reopen, transactions, checkpoint, RLS row filters, and schema errors preserve row-engine
+  semantics. See [hybrid-table.md](hybrid-table.md#facade-and-normal-sql-wiring-axion-features-hybrid--hybrid-lakehouse).
 - With Cargo feature `compiler` (optional path dep `axion-compiler`):
   `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
   &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
@@ -67,7 +77,10 @@ Key APIs:
 Limits of this phase: online backup/restore is not wrapped yet (use
 `axion-backup` directly); `reopen` only applies to on-disk handles; the facade
 server currently shares one disk engine only (in-memory `SimEnv` handles cannot
-be served).
+be served). With profile `hybrid`, facade `execute_sql`/`query`/`query_routed`
+route eligible single-table SELECTs; `AxionServer` extracts the `TableEngine`,
+so PGWire/SQL HTTP/admin remain row-only and lose warm/cold routing (documented
+in [hybrid-table.md](hybrid-table.md)).
 
 ## Unified server surface (`server` / `sql-http` features)
 
@@ -182,6 +195,7 @@ build.
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery`; SQL/PGQ parser/planner not yet wired |
+| `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections; server frontends still row-only |
 | `cluster` | `server`, `ha` | `server` + `ha` | Planned | Composition gate only; no sharded SQL router yet |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
@@ -293,6 +307,11 @@ Documented, not yet wired into `TableEngine`:
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).
+- `cargo test -p axion --features hybrid,hybrid-lakehouse,compiler` — hybrid
+  capability gating, normal-SQL routing parity across Row/Columnar/Cold,
+  multi-table switching, transactions/row-filter/reopen/error semantics, and
+  manifest layout-hint projection materialization; default build confirms
+  `hybrid` fails closed and stays dependency-free.
 - `axion-cli` compiler tests (`tests/compiler_cli.rs`) cover `axion compile
   --manifest-out`/`--manifest-stdout`, `axion manifest validate`, and `axion
   schema apply` round-trip/reopen and fail-closed errors; serve tests cover

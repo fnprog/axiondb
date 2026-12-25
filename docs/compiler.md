@@ -283,3 +283,14 @@ capability/profile mismatch fail-closed, malformed/incompatible manifests.
 stdout→validate→schema apply→reopen, profile mismatch, malformed manifests,
 incompatible re-apply, and help text; existing compile/codegen tests remain
 unchanged.
+
+
+## Hybrid layout/projection hints
+
+`@layout(hybrid|columnar|lakehouse)` and materialized `@projection(...)` descriptors are
+preserved in the manifest and validated by the compiler. When the `axion` facade is built
+with feature `hybrid` and the active profile includes capability `hybrid`,
+`Axion::apply_manifest` materializes a warm `.axcol` projection for affected tables
+(and `open_with_manifest` selects profile `hybrid` automatically when the manifest
+requests capability `hybrid`). Materialization is explicit on `apply_manifest`; later writes
+leave the projection stale until `refresh_hybrid`/auto-refresh policy repairs it.
