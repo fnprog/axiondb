@@ -1,0 +1,29 @@
+//! Deterministic std-only property graph capability for AxionDB.
+//!
+//! Compares to the Kuzu/TOGET property-graph slot: typed nodes and edges using
+//! [`axion_schema::Value`] properties, deterministic ordering, lazily rebuilt CSR adjacency
+//! indices, traversal/shortest-path/component/PageRank/triangle algorithms, and versioned
+//! checksummed snapshots persisted atomically through the HAL [`axion_hal::Environment`].
+//!
+//! All mutation and query APIs take `&mut self` so adjacency caches can be invalidated on
+//! mutation and rebuilt lazily on the next read without interior mutability. There is no
+//! wall-clock time, OS entropy, nondeterministic iteration, direct OS I/O, or async runtime.
+
+pub mod algo;
+pub mod capability;
+pub mod error;
+pub mod graph;
+pub mod snapshot;
+pub mod types;
+
+pub use capability::{
+    graph_capability, GraphCapability, GraphOperation, GraphPlanHint, GraphPlanRequest,
+    PlannerRoute, CAPABILITY_NAME, CAPABILITY_VERSION, PLANNER_SLOT,
+};
+pub use error::{GraphError, GraphResult};
+pub use graph::{Graph, GraphStats};
+pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
+pub use types::{
+    value_eq, Direction, Edge, GraphId, Node, NodeFilter, PageRankConfig, PropPredicate,
+    ShortestPath, TraversalOptions, TraversalResult, VisitedNode, WeightSpec,
+};

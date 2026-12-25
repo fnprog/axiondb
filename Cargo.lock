@@ -482,6 +482,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-graph"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-ha"
 version = "0.1.0"
 dependencies = [
