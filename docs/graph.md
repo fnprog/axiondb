@@ -6,8 +6,10 @@ descriptors. It is the TOGET/Kuzu-inspired property-graph slot: deterministic ty
 nodes/edges, CSR adjacency indices, graph algorithms, and versioned checksummed snapshots over
 the HAL `Environment`. It has path dependencies only on `axion-hal` and `axion-schema` (no
 external dependencies, no wall clock, no OS entropy, no direct OS I/O, no nondeterministic
-iteration). SQL/PGQ/Cypher parsing is still not implemented; see the facade and next-step
-sections below for the exact supported surface.
+iteration). A bounded, read-only SQL/PGQ subset (`MATCH ... RETURN ...` and
+`CALL GRAPH.<algorithm>(...)`) is implemented in `axion-graph::pgq`; see [SQL/PGQ
+subset](#sqlpgq-subset) for the exact grammar and limits. Mutations and full Cypher/SQL
+DDL/DML stay on the typed `Graph` API.
 
 ## Model and API
 
@@ -114,6 +116,111 @@ snapshot untouched. `Graph::load(env, path)` reads through the HAL and validates
 snapshot. Both `SimEnv` (crash/torn-write/fault-injection disk) and `OsEnv` (reopened on-disk
 directory) are covered by tests.
 
+## SQL/PGQ subset
+
+`axion_graph::pgq` (re-exported as `axion_graph::execute_graph_sql` and
+`axion_graph::plan_graph_sql`) implements a deterministic, std-only, read-only subset. It
+never mutates the graph. All parse/validation/runtime failures are `GraphError::Sql(String)`.
+
+### Grammar (case-insensitive keywords, ASCII identifiers)
+
+```ebnf
+statement       = match_query | call_query ;          (* optional single trailing `;` *)
+match_query     = "MATCH" pattern [ "WHERE" bool_expr ]
+                  "RETURN" return_item { "," return_item }
+                  [ "ORDER" "BY" order_item { "," order_item } ]
+                  [ "LIMIT" uint ] ;
+pattern         = node_pattern { edge_pattern node_pattern } ;
+node_pattern    = "(" [ ident ] [ ":" ident ] [ prop_map ] ")" ;
+edge_pattern    = "-[" [ ident ] [ ":" ident ] [ prop_map ] "]" "->"   (* outgoing *)
+                | "<-[" [ ident ] [ ":" ident ] [ prop_map ] "]-"    (* incoming *)
+                | "-[" [ ident ] [ ":" ident ] [ prop_map ] "]-" ;   (* undirected *)
+prop_map        = "{" [ ident ":" literal { "," ident ":" literal } ] "}" ;
+return_item     = value_expr [ "AS" ident ] ;
+order_item      = ( value_expr | ident ) [ "ASC" | "DESC" ] ;
+value_expr      = ident | ident "." ident | "id" "(" ident ")" ;
+bool_expr       = bool_or ;
+bool_or         = bool_and { "OR" bool_and } ;
+bool_and        = bool_not { "AND" bool_not } ;
+bool_not        = "NOT" bool_not | "(" bool_expr ")" | predicate ;
+predicate       = operand ( ("=" | "!=" | "<>" | "<" | "<=" | ">" | ">=") operand
+                          | "IS" [ "NOT" ] "NULL" ) ;
+operand         = value_expr | literal ;
+literal         = ["-"] number | string | "TRUE" | "FALSE" | "NULL" ;
+call_query      = "CALL" "GRAPH" "." ident "(" [ literal { "," literal } ] ")" ;
+```
+
+- Strings use SQL single quotes with `''` as the only escape; backslash has no special
+  meaning. Comments, parameters, quoted identifiers, `OPTIONAL MATCH`, `UNION`, `OFFSET`,
+  expressions in `RETURN`/`ORDER BY` beyond the forms above, aggregation, and multiple
+  statements are unsupported and fail closed. Reserved keywords (`MATCH`, `WHERE`, `AND`,
+  `OR`, `NOT`, `RETURN`, `ORDER`, `BY`, `ASC`, `DESC`, `LIMIT`, `AS`, `IS`, `NULL`, `TRUE`,
+  `FALSE`, `CALL`) cannot be variable/label/alias identifiers; property names after `.` or
+  before `:` in `{...}` may be any identifier including those spellings.
+- Pattern property maps accept only literals and match by strict typed equality
+  (`value_eq`); a missing property compares equal to `NULL` (`{k: NULL}` matches missing or
+  null keys). Duplicate property keys, multiple labels per element, and reusing one variable
+  name for both a node and an edge are rejected. Repeating a node/edge variable in the same
+  path enforces same-element equality (enables cycles and self-loops).
+- Patterns are linear paths. Matching iterates starting nodes in ascending `GraphId` order
+  and edges in ascending edge-id order, so row order without `ORDER BY` is deterministic.
+  Parallel edges produce separate rows; an undirected self-loop is emitted once.
+- `WHERE` uses SQL three-valued logic: comparisons with `NULL` (including missing
+  properties) are `UNKNOWN` and filtered out; `IS NULL` / `IS NOT NULL` are explicit.
+  `=` / `<>` / `!=` use strict typed equality (no int/float coercion); `< <= > >=` compare
+  numeric `Int`/`Float` cross-type and same-variant values only, other type mismatches are
+  false. `AND`/`OR`/`NOT` follow standard SQL `TRUE`/`FALSE`/`UNKNOWN` tables.
+- `RETURN var` (bare node/edge variable) and `id(var)` project the element id as
+  `Value::Int` or `Value::Text`; `var.prop` projects the property or `Value::Null`.
+  Duplicate output column names are rejected (use `AS`). Output columns are named by alias
+  or canonical expression text (`var`, `var.prop`, `id(var)`).
+- `ORDER BY` accepts aliases, bound variables, `var.prop`, or `id(var)` (including
+  non-projected properties); default is `ASC`. Ordering uses `axion_schema::cmp_value` with
+  `NULL`s last for both `ASC` and `DESC`; sorting is stable with match order as tie-break.
+  `LIMIT` is a non-negative integer literal (`LIMIT 0` returns zero rows).
+
+### `CALL GRAPH.<function>(...)` signatures
+
+Arguments are literal values only (no variables/expressions). Node ids are `Int` or
+non-empty `Text`; edge labels are `Text` or `NULL`; limits are non-negative `Int` or `NULL`.
+
+- `CALL GRAPH.NEIGHBORS(node [, direction] [, edge_label] [, limit])` — `direction` is
+  `'OUT'` (default), `'IN'`, `'BOTH'`/`'UNDIRECTED'`, or `NULL`; distinct neighbors sorted
+  by id. Columns: `node`.
+- `CALL GRAPH.SHORTEST_PATH(from, to [, edge_label])` — unweighted BFS shortest path.
+  Columns: `nodes` (array of ids), `edges` (array of edge ids), `cost` (float); no path is
+  one row of three `NULL`s.
+- `CALL GRAPH.PAGERANK([edge_label])` — default `PageRankConfig`; columns `node`, `score`
+  in descending score/id order.
+- `CALL GRAPH.TRIANGLES()` — no arguments; one row with column `triangles` (`Int`).
+
+Weighted paths, components, and node filters are only available through the typed
+`GraphQuery`/`Graph` APIs.
+
+### Rust, facade, planner, and CLI APIs
+
+- `axion_graph::execute_graph_sql(&mut Graph, sql) -> GraphResult<GraphSqlResult>`;
+  `GraphSqlResult { columns: Vec<String>, rows: Vec<Vec<Value>> }` with `column_names()`,
+  `into_query_result()`/`to_query_result()` (infers `ColumnType` from the first non-null
+  value per column; all-null/empty defaults to `Text`; uses `ScanPlan::FullTableScan`).
+- `axion_graph::plan_graph_sql(sql) -> GraphSqlPlan` never executes and never errors:
+  supported `MATCH`/`CALL GRAPH` statements route to `Graph` via `GraphCapability::plan`
+  (MATCH maps to new `GraphOperation::Match` / algorithm `pgq-pattern-match`; CALL maps to
+  `Neighbors`/`ShortestPath`/`PageRank`/`TriangleCount`), while non-graph SQL and malformed
+  or unsupported graph-prefixed SQL return `GraphSqlRoute::RowFallback` with a `Row`
+  backend, no hint, and diagnostic messages. The row backend remains responsible for
+  relational SQL and will reject unsupported property-graph syntax if it reaches it.
+- Facade (`feature = "graph"`): `Axion::execute_graph_sql(&mut self, sql)` returns
+  `GraphSqlResult`, `Axion::plan_graph_sql(&self, sql)` returns `GraphSqlPlan`; both enforce
+  profile `graph` (`CapabilityNotEnabled("graph")`) and closed-handle checks. Queries are
+  read-only and do not save the sidecar; use `graph_mut()` for mutations then call
+  `save_graph()` to persist `graph.snap`.
+- CLI: `axion graph query --data-dir <dir> --sql <sql> [--profile <list>]` opens the data
+  dir (default profile `graph`, loading `graph.snap`), executes one read-only statement, and
+  prints a tab-separated header plus rows (`NULL` as `NULL`, text quoted). `axion graph plan
+  --sql <sql>` prints the planner route/backend/algorithm/reason/columns/diagnostics.
+  PGWire/HTTP SQL routing for graph statements is not wired yet.
+
 ## Facade, manifest, and compiler integration
 
 - **Facade (`axion` feature `graph`)**: `graph = ["dep:axion-graph"]` is an optional path
@@ -133,12 +240,15 @@ directory) are covered by tests.
 - **Facade APIs** (behind `feature = "graph"`, re-exported `axion::graph` = `axion_graph`):
   `Axion::graph() -> Result<&Graph, AxionError>`, `graph_mut()`, `save_graph()`,
   `graph_snapshot_path()`, `execute_graph_query(&GraphQuery) -> Result<GraphQueryResult,
-  AxionError>`, and `axion::{GraphQuery, GraphQueryResult}`.
+  AxionError>`, `execute_graph_sql(&mut self, &str) -> Result<GraphSqlResult, AxionError>`,
+  `plan_graph_sql(&self, &str) -> Result<GraphSqlPlan, AxionError>`, and
+  `axion::{GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlResult, GraphSqlRoute}`.
   `GraphQuery` supports exactly: `Neighbors { node, direction, edge_label, node_filter, limit }`,
   `ShortestPath { from, to, edge_label, node_filter, weighted: Option<WeightSpec> }`,
   `PageRank { config, edge_label, node_filter }`, and `Triangles { node_filter }`. Results are
   `Nodes(Vec<GraphId>)`, `Path(Option<ShortestPath>)`, `PageRank(Vec<(GraphId, f64)>)`, and
-  `TriangleCount(u64)`. This is a typed embedding API, not SQL/Cypher/PGQ.
+  `TriangleCount(u64)`. The typed API remains available alongside the bounded SQL/PGQ subset
+  (`MATCH ... RETURN ...` / `CALL GRAPH.<fn>(...)`) described above; graph SQL is read-only.
 - **Manifest**: `axion_manifest::GraphDescriptor { name, snapshot_path, node_labels,
   edge_labels }` is stored in reserved `graph.<name>.*` extension keys (so v1 wire bytes and
   format version are unchanged); `AxionManifest::set_graph_descriptor` / `graph_descriptors`
@@ -150,18 +260,21 @@ directory) are covered by tests.
   capability.
 - **Capability / planner slot**: `axion_graph::capability` provides `GraphCapability`
   (`CAPABILITY_NAME = "graph"`, `CAPABILITY_VERSION = 1`, `PLANNER_SLOT = "Graph"`) plus
-  `GraphOperation` descriptors, `GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute`
-  (`Graph`/`RowFallback`). `GraphCapability::plan` routes native operations to the `Graph`
-  backend with their algorithm name; SQL/PGQ front-ends can call it after parsing graph
-  patterns and fall back to row SQL for non-graph shapes.
+  `GraphOperation` descriptors (including `Match` for SQL/PGQ patterns),
+  `GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute` (`Graph`/`RowFallback`).
+  `GraphCapability::plan` routes native operations to the `Graph` backend with their
+  algorithm name; `plan_graph_sql` uses it to produce `GraphSqlPlan` for accepted
+  `MATCH`/`CALL GRAPH` statements and explicit `RowFallback` diagnostics otherwise.
+- **CLI**: `axion graph query --data-dir <dir> --sql <sql> [--profile <list>]` and `axion
+  graph plan --sql <sql>` (the CLI compiles the `graph` facade feature).
 
-How SQL/PGQ/planner plugs in next: (1) parse property-graph DDL/pattern matching in
-`axion-schema` (or a parser module) into `GraphQuery`/`GraphOperation` calls using
-`NodeFilter` for label/property predicates; (2) register the `Graph` slot in the adaptive
-planner and route eligible plan fragments via `GraphPlanHint` (row fallback otherwise);
-(3) persist graph sidecar updates alongside commit/schema events (or fold graph into WAL
-transactions) and refresh projections; (4) add SQL-visible graph tables/functions only when
-the planner can own transaction/visibility semantics rather than faking SQL coverage.
+How SQL/PGQ/planner plugs in next: (1) wire graph statements into PGWire/HTTP SQL routing
+and transaction visibility (currently embedded facade/CLI read-only only); (2) extend the
+bounded grammar (aggregation, projections/expressions, edge property filters in typed
+traversal options, weighted `CALL`); (3) persist graph sidecar updates alongside
+commit/schema events (or fold graph into WAL transactions) and refresh projections; (4)
+keep mutations on the typed API until the planner can own transaction/visibility semantics
+rather than faking SQL coverage.
 
 ## Verification and benchmark
 
@@ -178,6 +291,14 @@ Tests in `crates/axion-graph/tests/` (plus facade `crates/axion/tests/graph.rs`,
   header/CRC/truncation/trailing/version tamper rejection, `SimEnv` atomic save/crash/fault
   injection (rename failure preserves old snapshot, temp cleanup), and `OsEnv` reopen,
   corruption, repair, and missing-path fail-closed checks.
+- `pgq.rs` (crates/axion-graph/tests): MATCH directions/labels/property filters/multihop/
+  cycles/self-loops/parallel edges, WHERE operators and NULL three-valued logic, ORDER
+  BY/LIMIT deterministic ordering, all `Value` variants, `CALL GRAPH` algorithms, parser/
+  unsupported-form fail-closed errors, injection-like string literals, `GraphSqlResult`
+  conversion, and planner Graph/RowFallback routing diagnostics. Facade `crates/axion/tests/
+  graph.rs` covers SQL queries/planning, read-only rejection, capability gating, and
+  reopened-sidecar queries; `crates/axion-cli/tests/graph_cli.rs` covers `axion graph
+  query`/`plan`, CLI errors, and profile gating.
 
 `examples/graph_bench.rs` is an edge measurement example (wall-clock timers only for
 reporting). Sample release run (`cargo run --release -p axion-graph --example graph_bench
@@ -201,9 +322,11 @@ These are single-threaded results on the development machine and are indicative 
   isolation semantics.
 - Any mutation followed by a query rebuilds all CSR/label caches lazily in O(V + E); there is
   no incremental CSR maintenance. Bulk loading should add all nodes/edges first, then query.
-- No secondary property indexes/zone maps beyond the optional node filters and snapshot
-  format; no SQL/Cypher/PGQ parser or planner integration yet (the facade exposes only the
-  typed `GraphQuery` surface above).
+- No secondary property indexes/zone maps beyond the optional node filters, snapshot
+  format, and bounded SQL/PGQ parser; graph SQL matching scans nodes/edges deterministically
+  (O(pattern hops x edges)) rather than using CSRs, and supports only the read-only subset
+  documented above (no mutations, aggregation, DDL/DML, weighted paths, or PGWire/HTTP
+  routing). There is no full Cypher/PGQ implementation.
 - Facade graph state is not transactional with SQL tables/transactions; it is an explicit
   in-memory `Graph` with a separate `graph.snap` sidecar written on `save_graph()` and reloaded
   on open/reopen (no automatic save on mutation/checkpoint, no sidecar for `open_memory`), and

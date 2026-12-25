@@ -1,3 +1,4 @@
+mod graph;
 mod lock;
 mod rekey;
 mod search;
@@ -46,6 +47,8 @@ pub(crate) fn print_usage() {
          \taxion compile <schema.axion> [--out <file.rs>] [--manifest-out <file>] [--manifest-stdout] [--profile <list>]\n\
          \taxion manifest validate <manifest> [--profile <list>]\n\
          \taxion schema apply --data-dir <dir> --manifest <file> [--profile <list>]\n\
+         \taxion graph query --data-dir <dir> --sql <sql> [--profile <list>]\n\
+         \taxion graph plan --sql <sql>\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental]\n\
          \t              [--key <hex64> | --key-file <path> | --key-env <var>]\n\
          \t              [--data-key-file <path> | --data-key-env <var>]\n\
@@ -114,7 +117,7 @@ pub(crate) fn print_usage() {
          	--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; separate prefix/dir from TableEngine tables)
          	--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)
          		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`.
-         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, and graph; analytics/cluster fail closed. HA remains configured by --ha-* flags; sync starts only when sync_addr is set (and fails closed with encrypted data dirs); graph SQL/PGQ serving is not started.
+         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, and graph; analytics/cluster fail closed. HA remains configured by --ha-* flags; sync starts only when sync_addr is set (and fails closed with encrypted data dirs); graph SQL/PGQ is available through the embedded facade and `axion graph query`; PGWire SQL routing for graph statements is not started.
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
@@ -257,6 +260,10 @@ pub(crate) fn print_usage() {
          \t--data-dir <dir>     Storage directory (default: ./axion_data)\n\
          \t--manifest <file>    Binary AxionManifest v1 file to apply\n\
          \t--profile <list>     Capability profile for the facade handle (default: embedded)\n\
+         OPTIONS (graph):\n\
+         \t--data-dir <dir>     Data directory containing graph.snap (default: ./axion_data)\n\
+         \t--sql <sql>          Read-only MATCH ... RETURN ... or CALL GRAPH.<fn>(...) statement\n\
+         \t--profile <list>     Capability profile for graph query (default: graph)\n\
          \n\
          \t-h, --help           Print help"
     );
@@ -1470,6 +1477,12 @@ fn main() {
             if let Err(err) = run_schema_command(&args[1..]) {
                 eprintln!("Error: {err}");
                 process::exit(1);
+            }
+        }
+        "graph" => {
+            if let Err(err) = graph::run(&args[1..]) {
+                eprintln!("Error: {err}");
+                process::exit(2);
             }
         }
         "lakehouse" => {

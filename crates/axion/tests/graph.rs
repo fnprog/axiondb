@@ -8,7 +8,7 @@ use axion::graph::{Direction, GraphId, WeightSpec};
 use axion::manifest::{AxionManifest, GraphDescriptor};
 use axion::{
     Axion, AxionError, CapabilityId, CapabilityStatus, GraphQuery, GraphQueryResult,
-    GRAPH_SNAPSHOT_FILE,
+    GraphSqlRoute, GRAPH_SNAPSHOT_FILE,
 };
 use axion_schema::Value;
 
@@ -153,6 +153,97 @@ fn graph_memory_queries_and_capability_gate() {
         embedded.save_graph(),
         Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
     ));
+    assert!(matches!(
+        embedded.execute_graph_sql("MATCH (a) RETURN a"),
+        Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
+    ));
+    assert!(matches!(
+        embedded.plan_graph_sql("SELECT 1"),
+        Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
+    ));
+}
+
+#[test]
+fn graph_sql_queries_planning_and_read_only_errors() {
+    let mut db = Axion::open_memory_with_profile(42, "graph").expect("open graph memory");
+    build_sample_graph(&mut db);
+
+    let result = db
+        .execute_graph_sql(
+            "MATCH (a:Person)-[:KNOWS]->(b:Person {age: 30}) RETURN a, b ORDER BY a, b",
+        )
+        .unwrap();
+    assert_eq!(result.columns, vec!["a", "b"]);
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(3)],
+            vec![Value::Int(2), Value::Int(3)],
+        ]
+    );
+
+    let projected = db
+        .execute_graph_sql(
+            "MATCH (a:Person)-[e:KNOWS]->(b:Person {age: 30}) RETURN b.name AS name, a, id(e) ORDER BY a",
+        )
+        .unwrap();
+    assert_eq!(
+        projected.rows,
+        vec![
+            vec![Value::Null, Value::Int(1), Value::Text("e3".into())],
+            vec![Value::Null, Value::Int(2), Value::Text("e2".into())],
+        ]
+    );
+
+    let call = db.execute_graph_sql("CALL GRAPH.TRIANGLES()").unwrap();
+    assert_eq!(call.rows, vec![vec![Value::Int(1)]]);
+    let path = db
+        .execute_graph_sql("CALL GRAPH.SHORTEST_PATH(1, 3)")
+        .unwrap();
+    assert_eq!(
+        path.rows,
+        vec![vec![
+            Value::Array(vec![Value::Int(1), Value::Int(3)]),
+            Value::Array(vec![Value::Text("e3".into())]),
+            Value::Float(1.0),
+        ]]
+    );
+
+    let converted = projected.to_query_result();
+    match converted {
+        axion::QueryResult::Rows { columns, .. } => {
+            assert_eq!(columns[0].1, axion::schema::ColumnType::Text);
+            assert_eq!(columns[1].1, axion::schema::ColumnType::Int);
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+
+    let graph_plan = db
+        .plan_graph_sql("MATCH (a:Person)-[:KNOWS]->(b) RETURN a, b")
+        .unwrap();
+    assert_eq!(graph_plan.route, GraphSqlRoute::Graph);
+    assert_eq!(graph_plan.backend, "Graph");
+    assert_eq!(graph_plan.algorithm, "pgq-pattern-match");
+    assert!(graph_plan.hint.is_some());
+    let row_plan = db.plan_graph_sql("SELECT 1").unwrap();
+    assert_eq!(row_plan.route, GraphSqlRoute::RowFallback);
+    assert!(!row_plan.diagnostics.is_empty());
+
+    // Graph SQL is read-only and fails closed on mutations or malformed input.
+    for sql in [
+        "INSERT INTO people VALUES (1)",
+        "CREATE NODE 9",
+        "MATCH (a) DELETE a",
+        "MATCH (a) RETURN",
+        "CALL GRAPH.NOPE()",
+    ] {
+        assert!(
+            matches!(db.execute_graph_sql(sql), Err(AxionError::Graph(_))),
+            "expected graph SQL error for {sql:?}"
+        );
+    }
+    assert_eq!(db.graph().unwrap().node_count(), 3);
+    assert_eq!(db.graph().unwrap().edge_count(), 3);
 }
 
 #[test]
@@ -178,6 +269,12 @@ fn graph_sidecar_persists_across_save_checkpoint_reopen_and_fresh_open() {
             .unwrap(),
         GraphQueryResult::Nodes(vec![GraphId::Int(2), GraphId::Int(3)])
     );
+    assert_eq!(
+        db.execute_graph_sql("MATCH (a:Person {age: 30}) RETURN a")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Int(3)]]
+    );
 
     // A fresh handle with the graph profile loads the same sidecar.
     drop(db);
@@ -188,6 +285,16 @@ fn graph_sidecar_persists_across_save_checkpoint_reopen_and_fresh_open() {
             .execute_graph_query(&GraphQuery::triangles())
             .unwrap(),
         GraphQueryResult::TriangleCount(1)
+    );
+    assert_eq!(
+        reopened
+            .execute_graph_sql("MATCH (a)-[:KNOWS]->(b {age: 30}) RETURN a, b ORDER BY a")
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::Int(1), Value::Int(3)],
+            vec![Value::Int(2), Value::Int(3)],
+        ]
     );
 
     // Embedded profile ignores and never loads the graph sidecar.
