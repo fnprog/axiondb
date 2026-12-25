@@ -80,6 +80,8 @@ pub(crate) fn print_usage() {
          \t--old-data-key-env <var>    Environment variable holding the old 64-hex data key for offline rekey\n\
          \t--new-data-key-file <path>  64-hex new data key file for offline rekey of an encrypted data dir\n\
          \t--new-data-key-env <var>    Environment variable holding the new 64-hex data key for offline rekey\n\
+         \t--old-ha-key-file <path> / --old-ha-key-env <var>  Optional old HA at-rest key for .axion-ha-* files (defaults to old data key)\n\
+         \t--new-ha-key-file <path> / --new-ha-key-env <var>  Optional new HA at-rest key for .axion-ha-* files (defaults to new data key)\n\
          \t--force              With restore, allow a non-empty target (only target-prefix files are cleaned); with rekey, clean only files recorded by a prior marked rekey run\n\
          \t--backup-id <id>     Explicit backup id to restore/verify\n\
          \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
@@ -207,6 +209,7 @@ pub(crate) fn print_usage() {
          \t--ha-quorum-timeout-ms <ms>      Max wait for quorum before fencing primary (default 5000)\n\
          \t--ha-io-timeout-ms <ms>          HA TCP connect/read/write timeout (default 5000)\n\
          \t--ha-token <token> | --ha-token-file <path> | --ha-token-env <var>  Shared HA RPC token\n\
+         \t--ha-key-file <path> | --ha-key-env <var>  Optional separate HA at-rest key (defaults to data key; encrypted HA state/log/snapshot)\n\
          \t--ha-tls-cert <pem> --ha-tls-key <pem> --ha-tls-ca <pem>  Enable TLS/mTLS on HA RPCs (fail closed; no plaintext fallback)\n\
          \t--ha-tls-require                 Require mTLS client certificates (with --ha-tls-ca and client identity)\n\
          \t--ha-tls-client-cert <pem> --ha-tls-client-key <pem>  Client certificate/key for outbound HA mTLS\n\

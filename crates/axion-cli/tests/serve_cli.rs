@@ -155,6 +155,8 @@ fn help_documents_serve_flags_and_config_schema() {
         "--ha-token",
         "--ha-token-file",
         "--ha-token-env",
+        "--ha-key-file",
+        "--ha-key-env",
         "--ha-tls-cert",
         "--ha-tls-key",
         "--ha-tls-ca",
@@ -1369,4 +1371,46 @@ fn serde_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+
+#[test]
+fn encrypted_ha_primary_loopback_serve_smoke_writes_encrypted_ha_state() {
+    let dir = TempDir::new("enc_ha_serve");
+    let data_dir = dir.path().join("data");
+    let data_key_file = dir.path().join("data.key");
+    let ha_key_file = dir.path().join("ha.key");
+    write_secret(&data_key_file, "55".repeat(32));
+    write_secret(&ha_key_file, "66".repeat(32));
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"data_key_file":{},"ha_key_file":{},"maintenance_interval_ms":0,"ha_role":"primary","ha_node_id":"a","ha_listen":"127.0.0.1:0","ha_peers":["a=127.0.0.1:7000","b=127.0.0.1:7001"],"ha_token":"tok","ha_io_timeout_ms":200,"ha_quorum_timeout_ms":200}}"#,
+            serde_string(data_dir.to_str().unwrap()),
+            serde_string(data_key_file.to_str().unwrap()),
+            serde_string(ha_key_file.to_str().unwrap()),
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let read = stdout.read_line(&mut line);
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    assert!(read.is_ok(), "failed reading server stdout: {read:?}");
+    if output.status.success() || line.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("encrypted HA serve failed before listening: status={:?} stderr={stderr}", output.status);
+    }
+    assert!(line.contains("storage: encrypted"), "line: {line}");
+    assert!(line.contains("ha=primary"), "line: {line}");
+    let state = fs::read(data_dir.join(".axion-ha-state")).expect("encrypted HA state file");
+    assert!(state.len() >= 8 && state[..4] == *b"AXHE", "HA state not AXHE encrypted");
 }

@@ -6,8 +6,9 @@ For Helm, use the production chart in [`../helm/axion/`](../helm/axion/)
 Manifest: [`axion.yaml`](axion.yaml). This is a **single-node** deployment: one
 replica, `ReadWriteOnce` PVC, and `Recreate` strategy. There is no automatic
 leader election. Synchronous HA is available through per-node
-`axion serve --ha-*` configuration with static voters and operator-initiated
-promotion (see `docs/ha.md`), outside this single-replica manifest.
+`axion serve --ha-*` configuration with static voters, operator promotion or
+opt-in automatic election, and optional encrypted HA at-rest files (`data_key_*`
+and optional `ha_key_*`; see `docs/ha.md`), outside this single-replica manifest.
 
 ## Before applying
 

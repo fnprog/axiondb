@@ -163,7 +163,10 @@ This audit does **not** constitute or imply independent certification. In partic
   measurement was performed; constant-time claims rest on source review and standard
   library primitives (`ring`/`subtle`) plus algorithmic fixed-length digest comparison.
 - **Cryptography/FIPS:** no independent cryptographic review of `ring`/`rustls` or
-  `chacha20poly1305`/`ring`; at-rest/backup encryption supports XChaCha20-Poly1305
+  `chacha20poly1305`/`ring`; synchronous HA metadata/log/snapshot files use
+  domain-separated `AXHE` AEAD containers (XChaCha20-Poly1305/AES-256-GCM, OS RNG nonces,
+  fail-closed wrong key/tamper/truncation, encrypted `EncryptedEnv` data-dir support) and
+  at-rest/backup encryption supports XChaCha20-Poly1305
   (default) and AES-256-GCM v2 envelopes plus an optional plaintext-HTTP external KMS
   wrap/unwrap provider with operator-declared attestation metadata. AxionDB is not FIPS 140
   certified/validated; strict FIPS policy is a fail-closed configuration gate, KMS is not an

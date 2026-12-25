@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby, HaTlsConfig, NodeStatus};
-use axion_hal::OsEnv;
+use axion_crypto::{CryptoAlgorithm, EncryptedEnv, EncryptedFile};
+use axion_ha::{HaConfig, HaEncryption, HaPeer, HaPrimary, HaRole, HaStandby, HaTlsConfig, NodeStatus};
+use axion_hal::{Environment, IoResult, Network, OsEnv, OsFile, Scheduler, StorageFile, VirtualTimestamp};
 use axion_pgwire::{PgClient, PgServer, PgServerConfig};
 use axion_schema::TableEngine;
 
@@ -53,6 +54,114 @@ pub fn wait_until(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool)
         thread::sleep(Duration::from_millis(10));
     }
     panic!("condition not met within {:?}: {}", timeout, what);
+}
+
+pub enum TestFile {
+    Plain(OsFile),
+    Encrypted(EncryptedFile<OsFile>),
+}
+
+impl StorageFile for TestFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
+        match self {
+            TestFile::Plain(f) => f.read_at(offset, buf),
+            TestFile::Encrypted(f) => f.read_at(offset, buf),
+        }
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> IoResult<usize> {
+        match self {
+            TestFile::Plain(f) => f.write_at(offset, data),
+            TestFile::Encrypted(f) => f.write_at(offset, data),
+        }
+    }
+    fn sync_all(&mut self) -> IoResult<()> {
+        match self {
+            TestFile::Plain(f) => f.sync_all(),
+            TestFile::Encrypted(f) => f.sync_all(),
+        }
+    }
+    fn len(&self) -> IoResult<u64> {
+        match self {
+            TestFile::Plain(f) => f.len(),
+            TestFile::Encrypted(f) => f.len(),
+        }
+    }
+    fn set_len(&mut self, size: u64) -> IoResult<()> {
+        match self {
+            TestFile::Plain(f) => f.set_len(size),
+            TestFile::Encrypted(f) => f.set_len(size),
+        }
+    }
+}
+
+pub enum TestEnv {
+    Plain(OsEnv),
+    Encrypted(EncryptedEnv<OsEnv>),
+}
+
+impl Environment for TestEnv {
+    type File = TestFile;
+
+    fn now(&self) -> VirtualTimestamp {
+        match self {
+            TestEnv::Plain(env) => env.now(),
+            TestEnv::Encrypted(env) => env.now(),
+        }
+    }
+    fn advance_time(&mut self, ticks: u64) {
+        match self {
+            TestEnv::Plain(env) => env.advance_time(ticks),
+            TestEnv::Encrypted(env) => env.advance_time(ticks),
+        }
+    }
+    fn random_u64(&mut self) -> u64 {
+        match self {
+            TestEnv::Plain(env) => env.random_u64(),
+            TestEnv::Encrypted(env) => env.random_u64(),
+        }
+    }
+    fn open_file(&mut self, path: &str) -> IoResult<Self::File> {
+        Ok(match self {
+            TestEnv::Plain(env) => TestFile::Plain(env.open_file(path)?),
+            TestEnv::Encrypted(env) => TestFile::Encrypted(env.open_file(path)?),
+        })
+    }
+    fn file_exists(&self, path: &str) -> bool {
+        match self {
+            TestEnv::Plain(env) => env.file_exists(path),
+            TestEnv::Encrypted(env) => env.file_exists(path),
+        }
+    }
+    fn remove_file(&mut self, path: &str) -> IoResult<()> {
+        match self {
+            TestEnv::Plain(env) => env.remove_file(path),
+            TestEnv::Encrypted(env) => env.remove_file(path),
+        }
+    }
+    fn rename_file(&mut self, from: &str, to: &str) -> IoResult<()> {
+        match self {
+            TestEnv::Plain(env) => env.rename_file(from, to),
+            TestEnv::Encrypted(env) => env.rename_file(from, to),
+        }
+    }
+    fn list_files(&self) -> Vec<String> {
+        match self {
+            TestEnv::Plain(env) => env.list_files(),
+            TestEnv::Encrypted(env) => env.list_files(),
+        }
+    }
+    fn scheduler(&mut self) -> &mut dyn Scheduler {
+        match self {
+            TestEnv::Plain(env) => env.scheduler(),
+            TestEnv::Encrypted(env) => env.scheduler(),
+        }
+    }
+    fn network(&mut self) -> &mut dyn Network {
+        match self {
+            TestEnv::Plain(env) => env.network(),
+            TestEnv::Encrypted(env) => env.network(),
+        }
+    }
 }
 
 struct Hook(Arc<HaPrimary>);
@@ -101,8 +210,8 @@ pub struct Node {
     pub dir: PathBuf,
     pub ha_addr: String,
     pub pg_addr: SocketAddr,
-    pub engine: Arc<Mutex<TableEngine<OsEnv>>>,
-    pub server: Arc<PgServer<OsEnv>>,
+    pub engine: Arc<Mutex<TableEngine<TestEnv>>>,
+    pub server: Arc<PgServer<TestEnv>>,
     pg_shutdown: Arc<AtomicBool>,
     pg_handle: Option<JoinHandle<std::io::Result<()>>>,
     pub primary: Option<Arc<HaPrimary>>,
@@ -130,6 +239,9 @@ pub struct StartOpts {
     pub heartbeat_interval: Duration,
     pub leader_lease: Duration,
     pub read_max_staleness: Option<Duration>,
+    pub data_key: Option<[u8; 32]>,
+    pub data_algorithm: CryptoAlgorithm,
+    pub ha_key: Option<[u8; 32]>,
 }
 
 impl StartOpts {
@@ -152,6 +264,9 @@ impl StartOpts {
             heartbeat_interval: Duration::from_millis(80),
             leader_lease: Duration::from_millis(350),
             read_max_staleness: None,
+            data_key: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            ha_key: None,
         }
     }
 }
@@ -192,6 +307,9 @@ impl Node {
         ha.heartbeat_interval = opts.heartbeat_interval;
         ha.leader_lease = opts.leader_lease;
         ha.read_max_staleness = opts.read_max_staleness;
+        if let Some(key) = opts.ha_key.or(opts.data_key) {
+            ha.encryption = Some(HaEncryption::new(key, opts.data_algorithm));
+        }
         ha
     }
 
@@ -200,7 +318,15 @@ impl Node {
     }
 
     pub fn try_start(opts: StartOpts) -> Result<Self, String> {
-        let env = OsEnv::new(opts.dir.clone()).map_err(|e| e.to_string())?;
+        let raw_env = OsEnv::new(opts.dir.clone()).map_err(|e| e.to_string())?;
+        let env = match opts.data_key {
+            Some(key) => TestEnv::Encrypted(EncryptedEnv::new_with_algorithm(
+                raw_env,
+                key,
+                opts.data_algorithm,
+            )),
+            None => TestEnv::Plain(raw_env),
+        };
         let engine = Arc::new(Mutex::new(
             TableEngine::open_owned(env, PREFIX).map_err(|e| e.to_string())?,
         ));

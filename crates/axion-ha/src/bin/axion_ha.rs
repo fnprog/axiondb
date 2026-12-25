@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axion_ha::{query_status_tls, state, HaError, HaTlsConfig};
+use axion_crypto::CryptoAlgorithm;
+use axion_ha::{query_status_tls, state, HaEncryption, HaError, HaTlsConfig};
 
 fn usage() {
     eprintln!(
@@ -12,10 +13,11 @@ fn usage() {
          USAGE:\n\
          \taxion-ha status --addr <host:port> [--token <t> | --token-file <path> | --token-env <var>] [--timeout-ms <ms>]\n\
          \t                 [--tls-ca <pem> [--tls-client-cert <pem> --tls-client-key <pem>] [--tls-server-name <name>]]\n\
-         \taxion-ha state --data-dir <path>\n\
+         \taxion-ha state --data-dir <path> [--data-key-file <path> | --data-key-env <var>]\n\
+         \t              [--ha-key-file <path> | --ha-key-env <var>]\n\
          \n\
          `status` queries a running node's HA listener and prints role/epoch/fencing/index/LSN/log/compaction fields.\n\
-         `state` decodes the durable .axion-ha-state file in a data directory offline.\n\
+         `state` decodes the durable .axion-ha-state file in a data directory offline (encrypted HA files\nrequire --data-key-*/--ha-key-* with the node's at-rest key).\n\
          TLS is enabled when --tls-* flags are supplied (certificate verification, no plaintext fallback);\n\
          Primary/standby serving is configured through `axion serve --ha-*` flags (see `axion --help` and docs/ha.md)."
     );
@@ -176,8 +178,80 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
     Ok(())
 }
 
+fn parse_key_hex(raw: &str, source: &str) -> Result<[u8; 32], HaError> {
+    let raw = raw.trim();
+    if raw.len() != 64 {
+        return Err(HaError::InvalidArgument(format!(
+            "{source}: key must be exactly 64 hex characters"
+        )));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HaError::InvalidArgument(format!(
+            "{source}: key contains non-hex characters"
+        )));
+    }
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16)
+            .map_err(|_| HaError::InvalidArgument(format!("{source}: invalid hex key")))?;
+    }
+    Ok(key)
+}
+
+fn load_key(
+    file: Option<&PathBuf>,
+    env: Option<&String>,
+    file_flag: &str,
+    env_flag: &str,
+) -> Result<Option<[u8; 32]>, HaError> {
+    match (file, env) {
+        (Some(_), Some(_)) => Err(HaError::InvalidArgument(format!(
+            "specify only one of {file_flag} or {env_flag}"
+        ))),
+        (Some(path), None) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(path)
+                    .map_err(|e| HaError::Io(format!("stat {file_flag} {}: {e}", path.display())))?;
+                if !meta.is_file() {
+                    return Err(HaError::InvalidArgument(format!(
+                        "{file_flag} {} is not a regular file",
+                        path.display()
+                    )));
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    return Err(HaError::InvalidArgument(format!(
+                        "{file_flag} {} has permissions {mode:04o}; run chmod 600",
+                        path.display()
+                    )));
+                }
+            }
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| HaError::Io(format!("read {file_flag} {}: {e}", path.display())))?;
+            parse_key_hex(&raw, &format!("{file_flag} {}", path.display())).map(Some)
+        }
+        (None, Some(var)) => {
+            if var.is_empty() {
+                return Err(HaError::InvalidArgument(format!(
+                    "{env_flag} must not be empty"
+                )));
+            }
+            let raw = std::env::var(var)
+                .map_err(|_| HaError::Io(format!("environment variable {var} is not set")))?;
+            parse_key_hex(&raw, &format!("environment variable {var}")).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 fn run_state(args: &[String]) -> Result<(), HaError> {
     let mut data_dir: Option<PathBuf> = None;
+    let mut data_key_file: Option<PathBuf> = None;
+    let mut data_key_env: Option<String> = None;
+    let mut ha_key_file: Option<PathBuf> = None;
+    let mut ha_key_env: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -185,6 +259,28 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
                 data_dir = Some(PathBuf::from(
                     require(args, &mut i, "--data-dir").map_err(HaError::InvalidArgument)?,
                 ));
+            }
+            "--data-key-file" => {
+                data_key_file = Some(PathBuf::from(
+                    require(args, &mut i, "--data-key-file")
+                        .map_err(HaError::InvalidArgument)?,
+                ));
+            }
+            "--data-key-env" => {
+                data_key_env = Some(
+                    require(args, &mut i, "--data-key-env")
+                        .map_err(HaError::InvalidArgument)?,
+                );
+            }
+            "--ha-key-file" => {
+                ha_key_file = Some(PathBuf::from(
+                    require(args, &mut i, "--ha-key-file").map_err(HaError::InvalidArgument)?,
+                ));
+            }
+            "--ha-key-env" => {
+                ha_key_env = Some(
+                    require(args, &mut i, "--ha-key-env").map_err(HaError::InvalidArgument)?,
+                );
             }
             "-h" | "--help" => {
                 usage();
@@ -200,7 +296,22 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
     }
     let data_dir =
         data_dir.ok_or_else(|| HaError::InvalidArgument("--data-dir is required".to_string()))?;
-    let st = state::load_state(&data_dir)?
+    let data_key = load_key(
+        data_key_file.as_ref(),
+        data_key_env.as_ref(),
+        "--data-key-file",
+        "--data-key-env",
+    )?;
+    let ha_key = load_key(
+        ha_key_file.as_ref(),
+        ha_key_env.as_ref(),
+        "--ha-key-file",
+        "--ha-key-env",
+    )?;
+    let encryption = ha_key
+        .or(data_key)
+        .map(|key| HaEncryption::new(key, CryptoAlgorithm::XChaCha20Poly1305));
+    let st = state::load_state_with_encryption(&data_dir, encryption.as_ref())?
         .ok_or_else(|| HaError::Corrupt(format!("no HA state in {}", data_dir.display())))?;
     println!(
         "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} lease_epoch={} lease_expires_at_ms={} snapshot={:?} pending={:?}",

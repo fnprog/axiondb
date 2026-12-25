@@ -487,6 +487,7 @@ name = "axion-ha"
 version = "0.1.0"
 dependencies = [
  "axion-backup",
+ "axion-crypto",
  "axion-hal",
  "axion-pgwire",
  "axion-schema",

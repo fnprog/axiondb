@@ -13,12 +13,14 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+pub mod at_rest;
 pub mod primary;
 pub mod proto;
 pub mod standby;
 pub mod state;
 pub mod tls;
 
+pub use at_rest::HaEncryption;
 pub use primary::HaPrimary;
 pub use proto::{NodeStatus, VoteReply};
 pub use standby::HaStandby;
@@ -128,6 +130,9 @@ pub struct HaConfig {
     /// Optional bounded-staleness read guard for standby SQL reads: wait for
     /// fresh primary contact and zero known lag, failing when older than this.
     pub read_max_staleness: Option<Duration>,
+    /// Optional authenticated at-rest encryption for HA state/log/snapshot files.
+    /// None preserves legacy plaintext HA data directories.
+    pub encryption: Option<HaEncryption>,
 }
 
 impl std::fmt::Debug for HaConfig {
@@ -160,6 +165,11 @@ impl std::fmt::Debug for HaConfig {
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("leader_lease", &self.leader_lease)
             .field("read_max_staleness", &self.read_max_staleness)
+            .field("encrypted", &self.encryption.is_some())
+            .field(
+                "encryption_algorithm",
+                &self.encryption.as_ref().map(|e| e.algorithm().config_name()),
+            )
             .finish()
     }
 }
@@ -199,6 +209,7 @@ impl HaConfig {
             heartbeat_interval: Duration::from_millis(100),
             leader_lease: Duration::from_millis(800),
             read_max_staleness: None,
+            encryption: None,
         }
     }
 
@@ -256,6 +267,16 @@ impl HaConfig {
     pub fn with_compaction(mut self, after_entries: usize, after_bytes: u64) -> Self {
         self.compact_after_entries = after_entries;
         self.compact_after_bytes = after_bytes;
+        self
+    }
+
+    /// Enables authenticated encryption at rest for HA metadata/log/snapshot files.
+    pub fn with_encryption(
+        mut self,
+        key: [u8; 32],
+        algorithm: axion_crypto::CryptoAlgorithm,
+    ) -> Self {
+        self.encryption = Some(HaEncryption::new(key, algorithm));
         self
     }
 
@@ -495,6 +516,59 @@ pub(crate) fn send_vote(
     }
 }
 
+fn parse_wal_frames(
+    name: &str,
+    bytes: &[u8],
+    min_lsn: u64,
+    max_lsn: u64,
+    out: &mut Vec<(u64, Vec<u8>)>,
+) -> Result<(), HaError> {
+    if bytes.len() < 8 {
+        return Ok(());
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if magic != 0x4158_5746 || version != 1 {
+        return Err(HaError::Corrupt(format!(
+            "unexpected WAL header in {name}: magic={magic:#x} version={version}"
+        )));
+    }
+    let mut pos = 8usize;
+    while pos + 20 <= bytes.len() {
+        let frame_magic = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        if frame_magic != 0x4158_574C {
+            return Err(HaError::Corrupt(format!(
+                "unexpected WAL frame magic in {name} at {pos}"
+            )));
+        }
+        let lsn = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
+        let Some(end) = pos.checked_add(20).and_then(|n| n.checked_add(len)) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 20..end];
+        let mut crc_input = Vec::with_capacity(16 + payload.len());
+        crc_input.extend_from_slice(&bytes[pos..pos + 4]);
+        crc_input.extend_from_slice(&bytes[pos + 4..pos + 12]);
+        crc_input.extend_from_slice(&bytes[pos + 12..pos + 16]);
+        crc_input.extend_from_slice(payload);
+        if crc32c(&crc_input) != crc {
+            return Err(HaError::Corrupt(format!(
+                "WAL CRC mismatch in {name} at lsn {lsn}"
+            )));
+        }
+        if lsn > min_lsn && lsn <= max_lsn {
+            out.push((lsn, payload.to_vec()));
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
 /// Reads LSM WAL files in `dir` matching `{prefix}.wal.*`, returning complete valid
 /// records with `min_lsn < lsn <= max_lsn`, in ascending LSN order.
 pub(crate) fn scan_wal_frames(
@@ -521,49 +595,48 @@ pub(crate) fn scan_wal_frames(
     for (name, path) in files {
         let bytes = fs::read(&path)
             .map_err(|e| HaError::Io(format!("read WAL {}: {e}", path.display())))?;
-        if bytes.len() < 8 {
-            continue;
+        parse_wal_frames(&name, &bytes, min_lsn, max_lsn, &mut out)?;
+    }
+    out.sort_by_key(|(lsn, _)| *lsn);
+    Ok(out)
+}
+
+/// Environment-generic WAL tail scan used by HA crash recovery so encrypted WAL
+/// files are read through `EncryptedEnv` instead of bypassing the environment.
+pub(crate) fn scan_wal_frames_env<E: axion_hal::Environment>(
+    env: &mut E,
+    prefix: &str,
+    min_lsn: u64,
+    max_lsn: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, HaError> {
+    use axion_hal::StorageFile;
+    let file_prefix = format!("{prefix}.wal.");
+    let mut files = Vec::new();
+    for path in env.list_files() {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if let Some(suffix) = name.strip_prefix(&file_prefix) {
+            if suffix.len() == 16 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+                files.push((suffix.to_string(), path));
+            }
         }
-        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if magic != 0x4158_5746 || version != 1 {
-            return Err(HaError::Corrupt(format!(
-                "unexpected WAL header in {name}: magic={magic:#x} version={version}"
-            )));
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for (name, path) in files {
+        let file = env.open_file(&path).map_err(|e| {
+            HaError::Corrupt(format!("open WAL {path} through environment: {e}"))
+        })?;
+        let len = file
+            .len()
+            .map_err(|e| HaError::Corrupt(format!("stat WAL {path}: {e}")))?;
+        let len_usize = usize::try_from(len)
+            .map_err(|_| HaError::Corrupt(format!("WAL {path} too large")))?;
+        let mut bytes = vec![0u8; len_usize];
+        if len_usize > 0 {
+            file.read_exact_at(0, &mut bytes)
+                .map_err(|e| HaError::Corrupt(format!("read WAL {path}: {e}")))?;
         }
-        let mut pos = 8usize;
-        while pos + 20 <= bytes.len() {
-            let frame_magic = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            if frame_magic != 0x4158_574C {
-                return Err(HaError::Corrupt(format!(
-                    "unexpected WAL frame magic in {name} at {pos}"
-                )));
-            }
-            let lsn = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
-            let len = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
-            let Some(end) = pos.checked_add(20).and_then(|n| n.checked_add(len)) else {
-                break;
-            };
-            if end > bytes.len() {
-                break;
-            }
-            let payload = &bytes[pos + 20..end];
-            let mut crc_input = Vec::with_capacity(16 + payload.len());
-            crc_input.extend_from_slice(&bytes[pos..pos + 4]);
-            crc_input.extend_from_slice(&bytes[pos + 4..pos + 12]);
-            crc_input.extend_from_slice(&bytes[pos + 12..pos + 16]);
-            crc_input.extend_from_slice(payload);
-            if crc32c(&crc_input) != crc {
-                return Err(HaError::Corrupt(format!(
-                    "WAL CRC mismatch in {name} at lsn {lsn}"
-                )));
-            }
-            if lsn > min_lsn && lsn <= max_lsn {
-                out.push((lsn, payload.to_vec()));
-            }
-            pos = end;
-        }
+        parse_wal_frames(&name, &bytes, min_lsn, max_lsn, &mut out)?;
     }
     out.sort_by_key(|(lsn, _)| *lsn);
     Ok(out)

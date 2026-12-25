@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use axion_crypto::{validate_encrypted_file_header, CryptoAlgorithm, CryptoKey, EncryptedEnv};
+use axion_ha::{state as ha_state, HaEncryption};
 use axion_hal::{Environment, OsEnv, StorageFile};
 use axion_schema::TableEngine;
 use axion_storage::verify_store;
@@ -25,6 +26,10 @@ struct RekeyArgs {
     old_data_key_env: Option<String>,
     new_data_key_file: Option<PathBuf>,
     new_data_key_env: Option<String>,
+    old_ha_key_file: Option<PathBuf>,
+    old_ha_key_env: Option<String>,
+    new_ha_key_file: Option<PathBuf>,
+    new_ha_key_env: Option<String>,
     prefix: String,
     data_cipher: Option<CryptoAlgorithm>,
     force: bool,
@@ -37,6 +42,10 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
     let mut old_data_key_env = None;
     let mut new_data_key_file = None;
     let mut new_data_key_env = None;
+    let mut old_ha_key_file = None;
+    let mut old_ha_key_env = None;
+    let mut new_ha_key_file = None;
+    let mut new_ha_key_env = None;
     let mut prefix = "axion".to_string();
     let mut data_cipher = None;
     let mut force = false;
@@ -87,6 +96,34 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
                         .clone(),
                 );
             }
+            "--old-ha-key-file" => {
+                i += 1;
+                old_ha_key_file = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    "missing value for --old-ha-key-file".to_string()
+                })?));
+            }
+            "--old-ha-key-env" => {
+                i += 1;
+                old_ha_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --old-ha-key-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--new-ha-key-file" => {
+                i += 1;
+                new_ha_key_file = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    "missing value for --new-ha-key-file".to_string()
+                })?));
+            }
+            "--new-ha-key-env" => {
+                i += 1;
+                new_ha_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --new-ha-key-env".to_string())?
+                        .clone(),
+                );
+            }
             "--prefix" => {
                 i += 1;
                 prefix = args
@@ -126,6 +163,10 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
         old_data_key_env,
         new_data_key_file,
         new_data_key_env,
+        old_ha_key_file,
+        old_ha_key_env,
+        new_ha_key_file,
+        new_ha_key_env,
         prefix,
         data_cipher,
         force,
@@ -429,6 +470,36 @@ fn copy_one_encrypted<E: Environment>(
     Ok(plaintext.len() as u64)
 }
 
+fn copy_one_ha(
+    src: &Path,
+    out: &Path,
+    path: &str,
+    old_ha: &HaEncryption,
+    new_ha: &HaEncryption,
+) -> Result<u64, String> {
+    let raw = fs::read(src.join(path))
+        .map_err(|e| format!("failed to read source HA file {path}: {e}"))?;
+    let bytes = ha_state::reencrypt_ha_file_bytes(path, &raw, Some(old_ha), Some(new_ha))
+        .map_err(|e| format!("failed to rekey HA file {path}: {e}"))?;
+    let target = out.join(path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp = out.join(format!("{path}{TMP_SUFFIX}"));
+    {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|e| format!("failed to create staging file {}: {e}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("failed to write staging file {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync staging file {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("failed to rename {} to {}: {e}", tmp.display(), target.display()))?;
+    Ok(bytes.len() as u64)
+}
+
 fn verify_output(
     out: &Path,
     new_key: CryptoKey,
@@ -478,6 +549,25 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     .ok_or_else(|| {
         "rekey requires --new-data-key-file <path> or --new-data-key-env <var>".to_string()
     })?;
+    let old_ha_key = crate::serve::load_key_sources(
+        parsed.old_ha_key_file.as_deref(),
+        parsed.old_ha_key_env.as_deref(),
+        "--old-ha-key-file",
+        "--old-ha-key-env",
+    )?
+    .unwrap_or(old_key);
+    let new_ha_key = crate::serve::load_key_sources(
+        parsed.new_ha_key_file.as_deref(),
+        parsed.new_ha_key_env.as_deref(),
+        "--new-ha-key-file",
+        "--new-ha-key-env",
+    )?
+    .unwrap_or(new_key);
+    let data_cipher = parsed
+        .data_cipher
+        .unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
+    let old_ha = HaEncryption::new(old_ha_key, CryptoAlgorithm::XChaCha20Poly1305);
+    let new_ha = HaEncryption::new(new_ha_key, data_cipher);
 
     let src = parsed.data_dir.clone();
     let out = parsed.out.clone();
@@ -540,9 +630,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if !meta.file_type().is_file() {
             return Err(format!("source entry {path} is not a regular file"));
         }
-        validate_encrypted_file_header(&mut raw_src, path, &old_key).map_err(|e| {
-            format!("source file {path} is not encrypted with the old data key or is corrupt: {e}")
-        })?;
+        if ha_state::is_ha_file_name(path) {
+            let raw = fs::read(src.join(path))
+                .map_err(|e| format!("failed to read source HA file {path}: {e}"))?;
+            ha_state::reencrypt_ha_file_bytes(path, &raw, Some(&old_ha), None).map_err(|e| {
+                format!("source HA file {path} is not encrypted with the old HA key or is corrupt: {e}")
+            })?;
+        } else {
+            validate_encrypted_file_header(&mut raw_src, path, &old_key).map_err(|e| {
+                format!("source file {path} is not encrypted with the old data key or is corrupt: {e}")
+            })?;
+        }
     }
 
     let _out_lock = DataDirLock::acquire(&out)?;
@@ -561,9 +659,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let data_cipher = parsed
-        .data_cipher
-        .unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
     let mut old_env = EncryptedEnv::new(raw_src, old_key);
     let target_os = OsEnv::new(out.clone())
         .map_err(|e| format!("failed to open output directory {}: {e}", out.display()))?;
@@ -574,7 +669,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let copy_result = (|| -> Result<(), String> {
         write_state(&out, "in-progress", None, &files)?;
         for path in &files {
-            bytes += copy_one_encrypted(&mut old_env, &mut new_env, path)?;
+            if ha_state::is_ha_file_name(path) {
+                bytes += copy_one_ha(&src, &out, path, &old_ha, &new_ha)?;
+            } else {
+                bytes += copy_one_encrypted(&mut old_env, &mut new_env, path)?;
+            }
             copied += 1;
         }
         Ok(())
