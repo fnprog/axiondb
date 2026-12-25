@@ -64,6 +64,99 @@ fn test_lsm_memtable_only_and_no_overlap_scans() {
     );
 }
 
+fn scan_visit_all(
+    store: &LsmStore<SimEnv>,
+    start: &[u8],
+    end: &[u8],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    store
+        .scan_visit::<axion_hal::IoError, _>(start, end, |key, value| {
+            out.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn test_scan_visit_matches_scan_across_multiple_ssts_and_overlays() {
+    let mut env = SimEnv::new(4_244, FaultConfig::lossless());
+    let mut store = LsmStore::open_with_compaction_threshold(&mut env, "lsm_visit_multi", 16).unwrap();
+    let payload = "x".repeat(200);
+    let value_for = |round: u32, i: u32| format!("r{round}-{i:05}-{payload}").into_bytes();
+    let key_for = |i: u32| format!("k:{i:05}").into_bytes();
+
+    let mut batch = WriteBatch::new();
+    for i in 0..400u32 {
+        batch.put(key_for(i), value_for(0, i));
+    }
+    store.apply_batch(&batch).unwrap();
+    store.checkpoint(&mut env).unwrap();
+
+    // Second SST: update, tombstone, and append keys to overlap SST 1.
+    let mut batch = WriteBatch::new();
+    for i in (0..400u32).filter(|i| i % 3 == 0) {
+        batch.put(key_for(i), value_for(1, i));
+    }
+    for i in (0..400u32).filter(|i| i % 7 == 0) {
+        batch.delete(key_for(i));
+    }
+    for i in 400..500u32 {
+        batch.put(key_for(i), value_for(1, i));
+    }
+    store.apply_batch(&batch).unwrap();
+    store.checkpoint(&mut env).unwrap();
+
+    // Third SST: resurrect some keys, tombstone others, and append again.
+    let mut batch = WriteBatch::new();
+    for i in (0..500u32).filter(|i| i % 5 == 0) {
+        batch.put(key_for(i), value_for(2, i));
+    }
+    for i in (0..500u32).filter(|i| i % 11 == 0) {
+        batch.delete(key_for(i));
+    }
+    for i in 500..550u32 {
+        batch.put(key_for(i), value_for(2, i));
+    }
+    store.apply_batch(&batch).unwrap();
+    store.checkpoint(&mut env).unwrap();
+    assert!(store.active_sstable_count() >= 3);
+
+    // Unflushed memtable overlay shadows and tombstones across all SSTs.
+    let mut batch = WriteBatch::new();
+    for i in 0..550u32 {
+        if i % 9 == 0 {
+            batch.put(key_for(i), value_for(3, i));
+        }
+        if i % 13 == 0 {
+            batch.delete(key_for(i));
+        }
+    }
+    for i in 550..560u32 {
+        batch.put(key_for(i), value_for(3, i));
+    }
+    store.apply_batch(&batch).unwrap();
+
+    let ranges: [(&[u8], &[u8]); 8] = [
+        (b"", b"\xff"),
+        (b"k:00000", b"k:00560"),
+        (b"k:00050", b"k:00120"),
+        (b"k:00390", b"k:00560"),
+        (b"k:00000", b"k:00005"),
+        (b"k:00555", b"k:00560"),
+        (b"k:00560", b"k:00560"),
+        (b"k:00560", b"k:00000"),
+    ];
+    for (start, end) in ranges {
+        let expected = store.scan(start, end).unwrap();
+        assert_eq!(scan_visit_all(&store, start, end), expected);
+        if start < end {
+            assert_eq!(store.scan_committed(start, end).unwrap(), expected);
+        }
+    }
+}
+
 #[test]
 fn test_lsm_snapshot_history_skip_and_conflict_semantics() {
     let mut env = SimEnv::new(4_343, FaultConfig::lossless());

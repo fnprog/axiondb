@@ -509,66 +509,171 @@ pub fn decode_row_projected(
     selected_indices: &[usize],
     total_columns: usize,
 ) -> Result<Vec<Value>, SchemaError> {
-    let mut pos = 0usize;
-    let count = read_u32(bytes, &mut pos)? as usize;
+    let mut values = Vec::new();
+    decode_row_projected_into(bytes, selected_indices, total_columns, &mut values)?;
+    Ok(values)
+}
+
+/// Same as [`decode_row_projected`] but reuses `values`' allocation across rows.
+pub(crate) fn decode_row_projected_into(
+    bytes: &[u8],
+    selected_indices: &[usize],
+    total_columns: usize,
+    values: &mut Vec<Value>,
+) -> Result<(), SchemaError> {
+    decode_row_projected_into_impl(bytes, selected_indices, total_columns, values, true)
+}
+
+/// Like [`decode_row_projected_into`], but assumes `values` is already initialized to
+/// `total_columns` `Value::Null`s for the same selected set; skipped slots stay untouched.
+pub(crate) fn decode_row_projected_into_reuse(
+    bytes: &[u8],
+    selected_indices: &[usize],
+    total_columns: usize,
+    values: &mut Vec<Value>,
+) -> Result<(), SchemaError> {
+    decode_row_projected_into_impl(bytes, selected_indices, total_columns, values, false)
+}
+
+fn decode_row_projected_into_impl(
+    bytes: &[u8],
+    selected_indices: &[usize],
+    total_columns: usize,
+    values: &mut Vec<Value>,
+    reset_all: bool,
+) -> Result<(), SchemaError> {
+    let bytes_len = bytes.len();
+    if bytes_len < 4 {
+        return Err(SchemaError::CorruptCatalog(
+            "unexpected EOF decoding row".to_string(),
+        ));
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
     if count > total_columns {
         return Err(SchemaError::CorruptCatalog(format!(
             "row has {count} columns but table has {total_columns}"
         )));
     }
-    let mut values = vec![Value::Null; total_columns];
+    if reset_all {
+        values.clear();
+        values.resize(total_columns, Value::Null);
+    } else {
+        debug_assert_eq!(values.len(), total_columns);
+    }
 
+    // Avoid a per-row linear scan of `selected_indices` for ordinary table widths.
+    let mut selected_mask: u64 = 0;
+    let use_mask = total_columns <= 64;
+    if use_mask {
+        for &idx in selected_indices {
+            if idx < total_columns {
+                selected_mask |= 1u64 << idx;
+            }
+        }
+    }
+
+    let eof = || {
+        SchemaError::CorruptCatalog("unexpected EOF decoding row".to_string())
+    };
+    let mut pos = 4usize;
     for col_idx in 0..count {
-        let wanted = selected_indices.contains(&col_idx);
-        let tag = read_u8(bytes, &mut pos)?;
+        let wanted = if use_mask {
+            (selected_mask >> col_idx) & 1 != 0
+        } else {
+            selected_indices.contains(&col_idx)
+        };
+        let tag = *bytes.get(pos).ok_or_else(eof)?;
+        pos += 1;
         match tag {
-            KEY_NULL => {}
+            KEY_NULL => {
+                if wanted {
+                    values[col_idx] = Value::Null;
+                }
+            }
             KEY_BOOL => {
-                let b = read_u8(bytes, &mut pos)? != 0;
+                let b = *bytes.get(pos).ok_or_else(eof)? != 0;
+                pos += 1;
                 if wanted {
                     values[col_idx] = Value::Bool(b);
                 }
             }
             KEY_INT => {
-                let raw = take(bytes, &mut pos, 8)?;
+                if bytes_len - pos < 8 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 8];
+                pos += 8;
                 if wanted {
                     values[col_idx] =
                         Value::Int(i64::from_le_bytes(raw.try_into().unwrap()));
                 }
             }
             KEY_FLOAT => {
-                let raw = take(bytes, &mut pos, 8)?;
+                if bytes_len - pos < 8 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 8];
+                pos += 8;
                 if wanted {
                     values[col_idx] =
                         Value::Float(f64::from_le_bytes(raw.try_into().unwrap()));
                 }
             }
             KEY_TEXT => {
-                let len = read_u32(bytes, &mut pos)? as usize;
-                let s_bytes = take(bytes, &mut pos, len)?;
-                let s = std::str::from_utf8(s_bytes).map_err(|e| {
-                    SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}"))
-                })?;
+                if bytes_len - pos < 4 {
+                    return Err(eof());
+                }
+                let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if bytes_len - pos < len {
+                    return Err(eof());
+                }
+                let s_bytes = &bytes[pos..pos + len];
+                pos += len;
                 if wanted {
+                    let s = std::str::from_utf8(s_bytes).map_err(|e| {
+                        SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}"))
+                    })?;
                     values[col_idx] = Value::Text(s.to_owned());
+                } else if !s_bytes.is_ascii() {
+                    // Skipped TEXT still needs UTF-8 validation, but ASCII checks are cheaper.
+                    std::str::from_utf8(s_bytes).map_err(|e| {
+                        SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}"))
+                    })?;
                 }
             }
             KEY_BLOB => {
-                let len = read_u32(bytes, &mut pos)? as usize;
-                let b_bytes = take(bytes, &mut pos, len)?;
+                if bytes_len - pos < 4 {
+                    return Err(eof());
+                }
+                let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if bytes_len - pos < len {
+                    return Err(eof());
+                }
+                let b_bytes = &bytes[pos..pos + len];
+                pos += len;
                 if wanted {
                     values[col_idx] = Value::Blob(b_bytes.to_vec());
                 }
             }
             KEY_DATE => {
-                let raw = take(bytes, &mut pos, 4)?;
+                if bytes_len - pos < 4 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 4];
+                pos += 4;
                 if wanted {
                     values[col_idx] =
                         Value::Date(i32::from_le_bytes(raw.try_into().unwrap()));
                 }
             }
             KEY_TIMESTAMP => {
-                let raw = take(bytes, &mut pos, 8)?;
+                if bytes_len - pos < 8 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 8];
+                pos += 8;
                 if wanted {
                     values[col_idx] =
                         Value::Timestamp(i64::from_le_bytes(raw.try_into().unwrap()));
@@ -582,12 +687,12 @@ pub fn decode_row_projected(
         }
     }
 
-    if pos != bytes.len() {
+    if pos != bytes_len {
         return Err(SchemaError::CorruptCatalog(
             "trailing bytes in encoded row".to_string(),
         ));
     }
-    Ok(values)
+    Ok(())
 }
 
 fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SchemaError> {
@@ -718,5 +823,82 @@ mod tests {
         bad_tag[4] = 0x7F;
         assert!(decode_row_projected(&bad_tag, &[1], 2).is_err());
         assert!(decode_row_projected(&encoded, &[0], 4).is_err());
+    }
+
+    #[test]
+    fn test_row_decode_projected_into_reuses_buffer_and_wide_rows() {
+        let first = encode_row(&[
+            Value::Int(1),
+            Value::Text("héllo".to_string()),
+            Value::Blob(vec![1, 2, 3]),
+            Value::Null,
+        ]);
+        let second = encode_row(&[
+            Value::Int(2),
+            Value::Null,
+            Value::Blob(vec![9]),
+            Value::Float(1.25),
+        ]);
+        let mut buf = Vec::new();
+        decode_row_projected_into(&first, &[0, 1, 2], 4, &mut buf).unwrap();
+        assert_eq!(
+            buf,
+            vec![
+                Value::Int(1),
+                Value::Text("héllo".into()),
+                Value::Blob(vec![1, 2, 3]),
+                Value::Null,
+            ]
+        );
+        let mut reuse = vec![Value::Null; 4];
+        decode_row_projected_into_reuse(&first, &[0, 1, 2], 4, &mut reuse).unwrap();
+        assert_eq!(
+            reuse,
+            vec![
+                Value::Int(1),
+                Value::Text("héllo".into()),
+                Value::Blob(vec![1, 2, 3]),
+                Value::Null,
+            ]
+        );
+        decode_row_projected_into_reuse(&second, &[0, 1, 2], 4, &mut reuse).unwrap();
+        assert_eq!(
+            reuse,
+            vec![
+                Value::Int(2),
+                Value::Null,
+                Value::Blob(vec![9]),
+                Value::Null,
+            ]
+        );
+        decode_row_projected_into(&second, &[0, 1, 2, 3], 5, &mut buf).unwrap();
+        assert_eq!(
+            buf,
+            vec![
+                Value::Int(2),
+                Value::Null,
+                Value::Blob(vec![9]),
+                Value::Float(1.25),
+                Value::Null,
+            ]
+        );
+
+        let wide: Vec<Value> = (0..70i64)
+            .map(|i| match i % 3 {
+                0 => Value::Null,
+                1 => Value::Int(i * 10),
+                _ => Value::Text(format!("v{i}")),
+            })
+            .collect();
+        let encoded = encode_row(&wide);
+        let projected = decode_row_projected(&encoded, &[0, 1, 2, 18, 19, 68, 69], 70).unwrap();
+        assert_eq!(projected.len(), 70);
+        for (idx, value) in projected.iter().enumerate() {
+            if [0, 1, 2, 18, 19, 68, 69].contains(&idx) {
+                assert_eq!(value, &wide[idx]);
+            } else {
+                assert_eq!(value, &Value::Null);
+            }
+        }
     }
 }

@@ -1521,6 +1521,84 @@ fn visible_range_keys<E: Environment>(
         .collect())
 }
 
+/// One sorted block-streaming cursor over an SST table's entries in `[start, end)`.
+struct SstRangeCursor<'a, E: Environment> {
+    table: &'a SstTable<E>,
+    start: &'a [u8],
+    end: &'a [u8],
+    next_block: usize,
+    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pos: usize,
+    block_buf: Vec<u8>,
+}
+
+impl<'a, E: Environment> SstRangeCursor<'a, E> {
+    fn new(table: &'a SstTable<E>, start: &'a [u8], end: &'a [u8]) -> Self {
+        let next_block = table
+            .blocks
+            .partition_point(|meta| meta.last_key.as_slice() < start);
+        Self {
+            table,
+            start,
+            end,
+            next_block,
+            entries: Vec::new(),
+            pos: 0,
+            block_buf: Vec::new(),
+        }
+    }
+
+    fn refill(&mut self) -> IoResult<bool> {
+        self.entries.clear();
+        self.pos = 0;
+        while self.next_block < self.table.blocks.len() {
+            let idx = self.next_block;
+            let meta = &self.table.blocks[idx];
+            if meta.first_key.as_slice() >= self.end {
+                self.next_block = self.table.blocks.len();
+                return Ok(false);
+            }
+            self.next_block += 1;
+            self.table.read_block_into(idx, &mut self.block_buf)?;
+            let mut entries = std::mem::take(&mut self.entries);
+            entries.clear();
+            let (start, end) = (self.start, self.end);
+            let table = self.table;
+            table.parse_block_entries(&self.block_buf, |key, value| {
+                if key >= start && key < end {
+                    entries.push((key.to_vec(), value.map(|v| v.to_vec())));
+                }
+            })?;
+            self.entries = entries;
+            if !self.entries.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_active(&self) -> bool {
+        self.pos < self.entries.len()
+    }
+
+    fn current_key(&self) -> &[u8] {
+        self.entries[self.pos].0.as_slice()
+    }
+
+    fn current_value(&self) -> Option<&[u8]> {
+        self.entries[self.pos].1.as_deref()
+    }
+
+    fn advance(&mut self) -> IoResult<bool> {
+        self.pos += 1;
+        if self.pos < self.entries.len() {
+            Ok(true)
+        } else {
+            self.refill()
+        }
+    }
+}
+
 impl<E: Environment> LsmStore<E> {
     pub fn open(env: &mut E, prefix: &str) -> IoResult<Self> {
         Self::open_with_config(env, prefix, LsmConfig::default())
@@ -1757,27 +1835,98 @@ impl<E: Environment> LsmStore<E> {
                 }
                 return Ok(());
             }
-            let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let mut cursors: Vec<SstRangeCursor<'_, E>> = Vec::new();
             for table in &self.tables {
                 if !table.overlaps(start, end) {
                     continue;
                 }
-                for (key, value) in table.scan_range(start, end).map_err(ErrT::from)? {
-                    merged.insert(key, value);
+                let mut cursor = SstRangeCursor::new(table, start, end);
+                if cursor.refill().map_err(ErrT::from)? {
+                    cursors.push(cursor);
                 }
             }
-            for (key, value) in self
+            let mut mem_iter = self
                 .memtable
-                    .range((
-                        Bound::Included(MemKey::from_slice(start)),
-                        Bound::Excluded(MemKey::from_slice(end)),
-                    ))
-            {
-                merged.insert(key.to_vec(), value.clone());
-            }
-            for (key, value) in &merged {
-                if let Some(value) = value {
-                    visit(key, value)?;
+                .range((
+                    Bound::Included(MemKey::from_slice(start)),
+                    Bound::Excluded(MemKey::from_slice(end)),
+                ))
+                .peekable();
+            let mut key_buf = Vec::with_capacity(32);
+            loop {
+                let has_mem = mem_iter.peek().is_some();
+                let mut found = false;
+                let mut min_is_mem = false;
+                let mut min_idx = 0usize;
+                for (idx, cursor) in cursors.iter().enumerate() {
+                    if !cursor.is_active() {
+                        continue;
+                    }
+                    let key = cursor.current_key();
+                    if !found {
+                        found = true;
+                        min_idx = idx;
+                    } else {
+                        let current = if min_is_mem {
+                            mem_iter.peek().unwrap().0.as_slice()
+                        } else {
+                            cursors[min_idx].current_key()
+                        };
+                        if key < current {
+                            min_idx = idx;
+                            min_is_mem = false;
+                        }
+                    }
+                }
+                if has_mem {
+                    let key = mem_iter.peek().unwrap().0.as_slice();
+                    if !found {
+                        found = true;
+                        min_is_mem = true;
+                    } else {
+                        let current = if min_is_mem {
+                            key
+                        } else {
+                            cursors[min_idx].current_key()
+                        };
+                        if key < current {
+                            min_is_mem = true;
+                        }
+                    }
+                }
+                if !found {
+                    break;
+                }
+                key_buf.clear();
+                if min_is_mem {
+                    key_buf.extend_from_slice(mem_iter.peek().unwrap().0.as_slice());
+                } else {
+                    key_buf.extend_from_slice(cursors[min_idx].current_key());
+                }
+                // Newer sources win: memtable, then SST tables newest to oldest.
+                let mut visited = None;
+                if has_mem && mem_iter.peek().unwrap().0.as_slice() == key_buf.as_slice() {
+                    visited = Some(mem_iter.peek().unwrap().1.as_deref());
+                } else {
+                    for cursor in cursors.iter().rev() {
+                        if cursor.is_active() && cursor.current_key() == key_buf.as_slice() {
+                            visited = Some(cursor.current_value());
+                            break;
+                        }
+                    }
+                }
+                if let Some(Some(value)) = visited {
+                    visit(key_buf.as_slice(), value)?;
+                }
+                for cursor in cursors.iter_mut() {
+                    if cursor.is_active() && cursor.current_key() == key_buf.as_slice() {
+                        cursor.advance().map_err(ErrT::from)?;
+                    }
+                }
+                if let Some((key, _)) = mem_iter.peek() {
+                    if key.as_slice() == key_buf.as_slice() {
+                        mem_iter.next();
+                    }
                 }
             }
             return Ok(());
