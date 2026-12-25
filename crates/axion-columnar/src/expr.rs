@@ -1,7 +1,11 @@
 //! Deterministic columnar scalar expressions, arithmetic, and multi-column projections.
 
 use axion_hal::{IoError, IoResult};
-use axion_schema::{ColumnType, Value};
+use axion_schema::{
+    cmp_value, format_array, format_date, format_inet, format_timestamp, format_timestamptz,
+    format_uuid, parse_array_text, parse_date, parse_inet, parse_timestamp, parse_timestamptz,
+    parse_uuid, ColumnType, Value,
+};
 
 use crate::array::{push_offset, ColumnArray, ColumnBatch, NullBitmap};
 
@@ -74,6 +78,39 @@ pub enum ScalarExpr {
         func: ScalarFunc,
         args: Vec<ScalarExpr>,
     },
+    Case {
+        operand: Option<Box<ScalarExpr>>,
+        whens: Vec<(ScalarExpr, ScalarExpr)>,
+        else_expr: Option<Box<ScalarExpr>>,
+    },
+    Cast {
+        expr: Box<ScalarExpr>,
+        target: ColumnType,
+    },
+    /// Boolean comparison; NULL operands yield NULL.
+    Compare {
+        left: Box<ScalarExpr>,
+        op: crate::exec::CompareOp,
+        right: Box<ScalarExpr>,
+    },
+    IsNull {
+        expr: Box<ScalarExpr>,
+        negated: bool,
+    },
+    IsBool {
+        expr: Box<ScalarExpr>,
+        value: bool,
+        negated: bool,
+    },
+    Like {
+        expr: Box<ScalarExpr>,
+        pattern: Box<ScalarExpr>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    LogicalAnd(Box<ScalarExpr>, Box<ScalarExpr>),
+    LogicalOr(Box<ScalarExpr>, Box<ScalarExpr>),
+    LogicalNot(Box<ScalarExpr>),
 }
 
 impl ScalarExpr {
@@ -115,6 +152,74 @@ impl ScalarExpr {
 
     pub fn func(func: ScalarFunc, args: Vec<ScalarExpr>) -> Self {
         ScalarExpr::Func { func, args }
+    }
+
+    pub fn case(
+        operand: Option<Box<ScalarExpr>>,
+        whens: Vec<(ScalarExpr, ScalarExpr)>,
+        else_expr: Option<Box<ScalarExpr>>,
+    ) -> Self {
+        ScalarExpr::Case {
+            operand,
+            whens,
+            else_expr,
+        }
+    }
+
+    pub fn cast(expr: ScalarExpr, target: ColumnType) -> Self {
+        ScalarExpr::Cast {
+            expr: Box::new(expr),
+            target,
+        }
+    }
+
+    pub fn compare(left: ScalarExpr, op: crate::exec::CompareOp, right: ScalarExpr) -> Self {
+        ScalarExpr::Compare {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        }
+    }
+
+    pub fn is_null(expr: ScalarExpr, negated: bool) -> Self {
+        ScalarExpr::IsNull {
+            expr: Box::new(expr),
+            negated,
+        }
+    }
+
+    pub fn is_bool(expr: ScalarExpr, value: bool, negated: bool) -> Self {
+        ScalarExpr::IsBool {
+            expr: Box::new(expr),
+            value,
+            negated,
+        }
+    }
+
+    pub fn like(
+        expr: ScalarExpr,
+        pattern: ScalarExpr,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> Self {
+        ScalarExpr::Like {
+            expr: Box::new(expr),
+            pattern: Box::new(pattern),
+            case_insensitive,
+            negated,
+        }
+    }
+
+    pub fn logical_and(left: ScalarExpr, right: ScalarExpr) -> Self {
+        ScalarExpr::LogicalAnd(Box::new(left), Box::new(right))
+    }
+
+    pub fn logical_or(left: ScalarExpr, right: ScalarExpr) -> Self {
+        ScalarExpr::LogicalOr(Box::new(left), Box::new(right))
+    }
+
+    pub fn logical_not(expr: ScalarExpr) -> Self {
+        ScalarExpr::LogicalNot(Box::new(expr))
     }
 }
 
@@ -363,6 +468,67 @@ fn infer_type(
             )
         }
         ScalarExpr::Func { func, args } => infer_func_type(batch, *func, args, null_hint),
+        ScalarExpr::Cast { target, .. } => Ok(*target),
+        ScalarExpr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                infer_type(batch, operand, null_hint)?;
+            }
+            let mut chosen: Option<ColumnType> = None;
+            for (cond, result) in whens {
+                if let Some(operand) = operand {
+                    infer_type(batch, cond, infer_type(batch, operand, None).ok())?;
+                } else {
+                    let ty = infer_type(batch, cond, Some(ColumnType::Bool))?;
+                    if ty != ColumnType::Bool {
+                        return Err(invalid(format!(
+                            "CASE WHEN condition must be Bool, got {ty:?}"
+                        )));
+                    }
+                }
+                if !matches!(result, ScalarExpr::Literal(Value::Null)) {
+                    let ty = infer_type(batch, result, chosen)?;
+                    match chosen {
+                        None => chosen = Some(ty),
+                        Some(existing) if existing == ty => {}
+                        Some(existing) => {
+                            return Err(invalid(format!(
+                                "CASE result types differ: {existing:?} vs {ty:?}"
+                            )))
+                        }
+                    }
+                }
+            }
+            if let Some(else_expr) = else_expr {
+                if !matches!(else_expr.as_ref(), ScalarExpr::Literal(Value::Null)) {
+                    let ty = infer_type(batch, else_expr, chosen)?;
+                    match chosen {
+                        None => chosen = Some(ty),
+                        Some(existing) if existing == ty => {}
+                        Some(existing) => {
+                            return Err(invalid(format!(
+                                "CASE result types differ: {existing:?} vs {ty:?}"
+                            )))
+                        }
+                    }
+                }
+            }
+            Ok(chosen.or(null_hint).unwrap_or(ColumnType::Int))
+        }
+        ScalarExpr::Compare { left, right, .. } => {
+            infer_type(batch, left, null_hint)?;
+            infer_type(batch, right, null_hint)?;
+            Ok(ColumnType::Bool)
+        }
+        ScalarExpr::IsNull { .. }
+        | ScalarExpr::IsBool { .. }
+        | ScalarExpr::Like { .. }
+        | ScalarExpr::LogicalAnd(_, _)
+        | ScalarExpr::LogicalOr(_, _)
+        | ScalarExpr::LogicalNot(_) => Ok(ColumnType::Bool),
     }
 }
 
@@ -564,6 +730,195 @@ fn eval_inner(
             eval_binary(*op, &left_arr, &right_arr, out_ty)
         }
         ScalarExpr::Func { func, args } => eval_func(batch, selection, *func, args, null_hint),
+        ScalarExpr::Cast { expr, target } => {
+            let arr = eval_inner(batch, selection, expr, None)?;
+            let n = arr.len();
+            let mut values = Vec::with_capacity(n);
+            for row in 0..n {
+                let value = arr.get_value(row);
+                values.push(cast_value(&value, *target)?);
+            }
+            column_from_values(*target, &values)
+        }
+        ScalarExpr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            let ty = infer_type(batch, expr, null_hint)?;
+            let n = selection.map_or(batch.num_rows, |rows| rows.len());
+            let operand_arr = match operand {
+                Some(operand) => Some(eval_inner(batch, selection, operand, None)?),
+                None => None,
+            };
+            let mut cond_arrays = Vec::with_capacity(whens.len());
+            let mut result_arrays = Vec::with_capacity(whens.len());
+            for (cond, result) in whens {
+                let cond_arr = if let Some(operand_arr) = &operand_arr {
+                    let cond_val = eval_inner(batch, selection, cond, None)?;
+                    let mut out = Vec::with_capacity(n);
+                    for row in 0..n {
+                        let a = operand_arr.get_value(row);
+                        let b = cond_val.get_value(row);
+                        out.push(Value::Bool(
+                            !a.is_null() && !b.is_null() && cmp_value(&a, &b) == std::cmp::Ordering::Equal,
+                        ));
+                    }
+                    column_from_values(ColumnType::Bool, &out)?
+                } else {
+                    let arr = eval_inner(batch, selection, cond, Some(ColumnType::Bool))?;
+                    if arr.col_type() != ColumnType::Bool {
+                        return Err(invalid(format!(
+                            "CASE WHEN condition must be Bool, got {:?}",
+                            arr.col_type()
+                        )));
+                    }
+                    arr
+                };
+                cond_arrays.push(cond_arr);
+                result_arrays.push(eval_inner(batch, selection, result, Some(ty))?);
+            }
+            let else_arr = match else_expr {
+                Some(expr) => Some(eval_inner(batch, selection, expr, Some(ty))?),
+                None => None,
+            };
+            let mut values = Vec::with_capacity(n);
+            for row in 0..n {
+                let mut chosen = else_arr
+                    .as_ref()
+                    .map(|arr| arr.get_value(row))
+                    .unwrap_or(Value::Null);
+                for (cond_arr, result_arr) in cond_arrays.iter().zip(&result_arrays) {
+                    let matched = matches!(cond_arr.get_value(row), Value::Bool(true));
+                    if matched {
+                        chosen = result_arr.get_value(row);
+                        break;
+                    }
+                }
+                values.push(chosen);
+            }
+            column_from_values(ty, &values)
+        }
+        ScalarExpr::Compare { left, op, right } => {
+            let l_arr = eval_inner(batch, selection, left, None)?;
+            let r_arr = eval_inner(batch, selection, right, None)?;
+            let n = l_arr.len();
+            let mut values = Vec::with_capacity(n);
+            for row in 0..n {
+                let l = l_arr.get_value(row);
+                let r = r_arr.get_value(row);
+                if l.is_null() || r.is_null() {
+                    values.push(Value::Null);
+                } else {
+                    let ord = cmp_value(&l, &r);
+                    let matched = match op {
+                        crate::exec::CompareOp::Eq => ord == std::cmp::Ordering::Equal,
+                        crate::exec::CompareOp::Neq => ord != std::cmp::Ordering::Equal,
+                        crate::exec::CompareOp::Lt => ord == std::cmp::Ordering::Less,
+                        crate::exec::CompareOp::Le => ord != std::cmp::Ordering::Greater,
+                        crate::exec::CompareOp::Gt => ord == std::cmp::Ordering::Greater,
+                        crate::exec::CompareOp::Ge => ord != std::cmp::Ordering::Less,
+                    };
+                    values.push(Value::Bool(matched));
+                }
+            }
+            column_from_values(ColumnType::Bool, &values)
+        }
+        ScalarExpr::IsNull { expr, negated } => {
+            let arr = eval_inner(batch, selection, expr, None)?;
+            let values: Vec<Value> = (0..arr.len())
+                .map(|row| Value::Bool(arr.get_value(row).is_null() ^ *negated))
+                .collect();
+            column_from_values(ColumnType::Bool, &values)
+        }
+        ScalarExpr::IsBool {
+            expr,
+            value,
+            negated,
+        } => {
+            let arr = eval_inner(batch, selection, expr, None)?;
+            let values: Vec<Value> = (0..arr.len())
+                .map(|row| {
+                    let matched = matches!(arr.get_value(row), Value::Bool(b) if b == *value);
+                    Value::Bool(matched ^ *negated)
+                })
+                .collect();
+            column_from_values(ColumnType::Bool, &values)
+        }
+        ScalarExpr::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => {
+            let arr = eval_inner(batch, selection, expr, None)?;
+            let pat = eval_inner(batch, selection, pattern, None)?;
+            let mut values = Vec::with_capacity(arr.len());
+            for row in 0..arr.len() {
+                let a = arr.get_value(row);
+                let p = pat.get_value(row);
+                if a.is_null() || p.is_null() {
+                    values.push(Value::Null);
+                } else if let (Value::Text(text), Value::Text(pat)) = (a, p) {
+                    values.push(Value::Bool(
+                        like_match(&text, &pat, *case_insensitive) ^ *negated,
+                    ));
+                } else {
+                    return Err(invalid("LIKE requires Text operands"));
+                }
+            }
+            column_from_values(ColumnType::Bool, &values)
+        }
+        ScalarExpr::LogicalAnd(left, right) | ScalarExpr::LogicalOr(left, right) => {
+            let is_and = matches!(expr, ScalarExpr::LogicalAnd(_, _));
+            let l_arr = eval_inner(batch, selection, left, None)?;
+            let r_arr = eval_inner(batch, selection, right, None)?;
+            let mut values = Vec::with_capacity(l_arr.len());
+            for row in 0..l_arr.len() {
+                let to_tri = |v: Value| -> IoResult<Option<bool>> {
+                    match v {
+                        Value::Null => Ok(None),
+                        Value::Bool(b) => Ok(Some(b)),
+                        other => Err(invalid(format!(
+                            "boolean operator requires Bool, got {other:?}"
+                        ))),
+                    }
+                };
+                let l = to_tri(l_arr.get_value(row))?;
+                let r = to_tri(r_arr.get_value(row))?;
+                let result = if is_and {
+                    match (l, r) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    }
+                } else {
+                    match (l, r) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    }
+                };
+                values.push(result.map(Value::Bool).unwrap_or(Value::Null));
+            }
+            column_from_values(ColumnType::Bool, &values)
+        }
+        ScalarExpr::LogicalNot(inner) => {
+            let arr = eval_inner(batch, selection, inner, None)?;
+            let mut values = Vec::with_capacity(arr.len());
+            for row in 0..arr.len() {
+                values.push(match arr.get_value(row) {
+                    Value::Null => Value::Null,
+                    Value::Bool(b) => Value::Bool(!b),
+                    other => {
+                        return Err(invalid(format!(
+                            "NOT requires Bool, got {other:?}"
+                        )))
+                    }
+                });
+            }
+            column_from_values(ColumnType::Bool, &values)
+        }
     }
 }
 
@@ -1528,4 +1883,367 @@ fn apply_trim(
         data: out_data,
         validity: out_valid,
     })
+}
+
+/// Infers the output column type of a scalar expression against a schema.
+pub fn infer_expr_type(
+    schema: &[(String, ColumnType)],
+    expr: &ScalarExpr,
+) -> IoResult<ColumnType> {
+    let columns: Vec<ColumnArray> = schema
+        .iter()
+        .map(|(_, ty)| null_column(*ty, 0))
+        .collect();
+    let batch = ColumnBatch::new(schema.to_vec(), columns, 0);
+    infer_type(&batch, expr, None)
+}
+
+/// Builds a typed `ColumnArray` from already-cast row values.
+fn column_from_values(ty: ColumnType, values: &[Value]) -> IoResult<ColumnArray> {
+    let mut validity = NullBitmap::new_empty();
+    let bad = |v: &Value| invalid(format!("value {v:?} does not match cast target {ty:?}"));
+    match ty {
+        ColumnType::Int => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                    out.push(0);
+                } else if let Value::Int(x) = v {
+                    validity.push(true);
+                    out.push(*x);
+                } else {
+                    return Err(bad(v));
+                }
+            }
+            Ok(ColumnArray::Int64 {
+                values: out,
+                validity,
+            })
+        }
+        ColumnType::Float => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                    out.push(0.0);
+                } else if let Value::Float(x) = v {
+                    validity.push(true);
+                    out.push(*x);
+                } else {
+                    return Err(bad(v));
+                }
+            }
+            Ok(ColumnArray::Float64 {
+                values: out,
+                validity,
+            })
+        }
+        ColumnType::Bool => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                    out.push(false);
+                } else if let Value::Bool(x) = v {
+                    validity.push(true);
+                    out.push(*x);
+                } else {
+                    return Err(bad(v));
+                }
+            }
+            Ok(ColumnArray::Bool {
+                values: out,
+                validity,
+            })
+        }
+        ColumnType::Text
+        | ColumnType::Jsonb
+        | ColumnType::Uuid
+        | ColumnType::Array
+        | ColumnType::Inet => {
+            let mut offsets = vec![0u32];
+            let mut data = Vec::new();
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                } else {
+                    validity.push(true);
+                    let text = match v {
+                        Value::Text(s) => s.clone(),
+                        Value::Jsonb(j) => j.to_json_string(),
+                        Value::Uuid(bytes) => format_uuid(bytes),
+                        Value::Array(items) => format_array(items),
+                        Value::Inet(addr) => format_inet(addr),
+                        other => return Err(bad(other)),
+                    };
+                    data.extend_from_slice(text.as_bytes());
+                }
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Utf8 {
+                offsets,
+                data,
+                validity,
+            })
+        }
+        ColumnType::Blob => {
+            let mut offsets = vec![0u32];
+            let mut data = Vec::new();
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                } else if let Value::Blob(bytes) = v {
+                    validity.push(true);
+                    data.extend_from_slice(bytes);
+                } else {
+                    return Err(bad(v));
+                }
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Binary {
+                offsets,
+                data,
+                validity,
+            })
+        }
+        ColumnType::Date => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                    out.push(0);
+                } else if let Value::Date(x) = v {
+                    validity.push(true);
+                    out.push(*x);
+                } else {
+                    return Err(bad(v));
+                }
+            }
+            Ok(ColumnArray::Date32 {
+                values: out,
+                validity,
+            })
+        }
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.is_null() {
+                    validity.push(false);
+                    out.push(0);
+                } else {
+                    let raw = match v {
+                        Value::Timestamp(x) | Value::TimestampTz(x) => *x,
+                        _ => return Err(bad(v)),
+                    };
+                    validity.push(true);
+                    out.push(raw);
+                }
+            }
+            Ok(ColumnArray::Timestamp64 {
+                values: out,
+                validity,
+            })
+        }
+    }
+}
+
+/// Deterministic SQL cast semantics matching the row SQL engine's `cast_value`.
+fn cast_value(value: &Value, target: ColumnType) -> IoResult<Value> {
+    let mismatch = || invalid(format!("cannot cast {value:?} to {target:?}"));
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match target {
+        ColumnType::Int => match value {
+            Value::Int(v) => Ok(Value::Int(*v)),
+            Value::Float(v) => {
+                if !v.is_finite() || *v < i64::MIN as f64 || *v >= i64::MAX as f64 {
+                    return Err(mismatch());
+                }
+                Ok(Value::Int(v.trunc() as i64))
+            }
+            Value::Bool(v) => Ok(Value::Int(i64::from(*v))),
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| mismatch()),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Float => match value {
+            Value::Int(v) => Ok(Value::Float(*v as f64)),
+            Value::Float(v) => Ok(Value::Float(*v)),
+            Value::Bool(v) => Ok(Value::Float(if *v { 1.0 } else { 0.0 })),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| mismatch()),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Bool => match value {
+            Value::Bool(v) => Ok(Value::Bool(*v)),
+            Value::Int(v) => Ok(Value::Bool(*v != 0)),
+            Value::Float(v) => Ok(Value::Bool(*v != 0.0)),
+            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Ok(Value::Bool(true)),
+                "false" | "f" | "0" => Ok(Value::Bool(false)),
+                _ => Err(mismatch()),
+            },
+            _ => Err(mismatch()),
+        },
+        ColumnType::Text => match value {
+            Value::Text(s) => Ok(Value::Text(s.clone())),
+            Value::Int(v) => Ok(Value::Text(v.to_string())),
+            Value::Float(v) => {
+                let norm = if *v == 0.0 { 0.0 } else { *v };
+                Ok(Value::Text(norm.to_string()))
+            }
+            Value::Bool(v) => Ok(Value::Text(if *v { "true" } else { "false" }.to_string())),
+            Value::Date(days) => Ok(Value::Text(format_date(*days))),
+            Value::Timestamp(micros) => Ok(Value::Text(format_timestamp(*micros))),
+            Value::TimestampTz(micros) => Ok(Value::Text(format_timestamptz(*micros))),
+            Value::Uuid(bytes) => Ok(Value::Text(format_uuid(bytes))),
+            Value::Jsonb(v) => Ok(Value::Text(v.to_json_string())),
+            Value::Array(items) => Ok(Value::Text(format_array(items))),
+            Value::Inet(addr) => Ok(Value::Text(format_inet(addr))),
+            Value::Blob(_) => Err(mismatch()),
+            Value::Null => Ok(Value::Null),
+        },
+        ColumnType::Date => match value {
+            Value::Date(days) => Ok(Value::Date(*days)),
+            Value::Timestamp(micros) => {
+                Ok(Value::Date(micros.div_euclid(86_400_000_000) as i32))
+            }
+            Value::Text(s) => parse_date(s).map(Value::Date).ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Timestamp => match value {
+            Value::Timestamp(micros) | Value::TimestampTz(micros) => {
+                Ok(Value::Timestamp(*micros))
+            }
+            Value::Date(days) => Ok(Value::Timestamp((*days as i64) * 86_400_000_000)),
+            Value::Text(s) => parse_timestamp(s)
+                .map(Value::Timestamp)
+                .ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::TimestampTz => match value {
+            Value::TimestampTz(micros) => Ok(Value::TimestampTz(*micros)),
+            Value::Timestamp(micros) => Ok(Value::TimestampTz(*micros)),
+            Value::Date(days) => Ok(Value::TimestampTz((*days as i64) * 86_400_000_000)),
+            Value::Text(s) => parse_timestamptz(s)
+                .map(Value::TimestampTz)
+                .ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Uuid => match value {
+            Value::Uuid(bytes) => Ok(Value::Uuid(*bytes)),
+            Value::Text(s) => parse_uuid(s).map(Value::Uuid).ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Inet => match value {
+            Value::Inet(addr) => Ok(Value::Inet(*addr)),
+            Value::Text(s) => parse_inet(s).map(Value::Inet).ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Array => match value {
+            Value::Array(items) => Ok(Value::Array(items.clone())),
+            Value::Text(s) => parse_array_text(s)
+                .map(|items| {
+                    Value::Array(
+                        items
+                            .into_iter()
+                            .map(|item| {
+                                if item.eq_ignore_ascii_case("null") {
+                                    Value::Null
+                                } else {
+                                    Value::Text(item)
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .ok_or_else(mismatch),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Blob => match value {
+            Value::Blob(bytes) => Ok(Value::Blob(bytes.clone())),
+            Value::Text(s) => Ok(Value::Blob(s.as_bytes().to_vec())),
+            _ => Err(mismatch()),
+        },
+        ColumnType::Jsonb => match value {
+            Value::Jsonb(v) => Ok(Value::Jsonb(v.clone())),
+            Value::Text(_) => value
+                .coerce_for_column(ColumnType::Jsonb)
+                .map_err(|_| mismatch()),
+            _ => Err(mismatch()),
+        },
+    }
+}
+
+/// SQL LIKE matcher (`%` any sequence, `_` any char, `\\` escapes).
+pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        AnySeq,
+        AnyChar,
+        Lit(char),
+    }
+    let mut chars = pattern.chars();
+    let mut tokens = Vec::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => tokens.push(Tok::Lit(chars.next().unwrap_or('\\'))),
+            '%' => tokens.push(Tok::AnySeq),
+            '_' => tokens.push(Tok::AnyChar),
+            other => tokens.push(Tok::Lit(other)),
+        }
+    }
+    let eq = |a: char, b: char| {
+        if case_insensitive {
+            a.to_lowercase().eq(b.to_lowercase())
+        } else {
+            a == b
+        }
+    };
+    let text: Vec<char> = text.chars().collect();
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        if pi < tokens.len() {
+            match tokens[pi] {
+                Tok::AnySeq => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                Tok::AnyChar => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                Tok::Lit(expected) if eq(text[ti], expected) => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some((star_pi, star_ti)) = star {
+            let next_ti = star_ti + 1;
+            star = Some((star_pi, next_ti));
+            ti = next_ti;
+            pi = star_pi + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < tokens.len() && matches!(tokens[pi], Tok::AnySeq) {
+        pi += 1;
+    }
+    pi == tokens.len()
 }

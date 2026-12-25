@@ -64,9 +64,12 @@ fn feed_row(accums: &mut [AggAccum], aggs: &[AggFunc], row: &[Value]) {
     for (acc, &func) in accums.iter_mut().zip(aggs) {
         let value = match func {
             AggFunc::Count => &null,
-            AggFunc::Sum(col) | AggFunc::Min(col) | AggFunc::Max(col) | AggFunc::Avg(col) => {
-                row.get(col).unwrap_or(&null)
-            }
+            AggFunc::CountCol(col)
+            | AggFunc::CountDistinct(col)
+            | AggFunc::Sum(col)
+            | AggFunc::Min(col)
+            | AggFunc::Max(col)
+            | AggFunc::Avg(col) => row.get(col).unwrap_or(&null),
         };
         acc.feed_value(func, value);
     }

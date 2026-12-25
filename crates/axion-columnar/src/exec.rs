@@ -3,9 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use axion_schema::{cmp_value, Value};
+use axion_schema::{cmp_value, codec, Value};
 
 use crate::array::{ColumnArray, ColumnBatch};
+use crate::expr::{eval_expr, like_match, ScalarExpr};
 use crate::selection::SelectionBitmap;
 
 #[derive(Debug, Clone)]
@@ -18,12 +19,73 @@ pub enum ColumnPredicate {
     Ge(usize, Value),
     IsNotNull(usize),
     IsNull(usize),
+    /// Column `IN (values...)` with SQL NULL / three-valued list semantics.
+    In {
+        col: usize,
+        values: Vec<Value>,
+        negated: bool,
+    },
+    /// Column `BETWEEN low AND high` (or `NOT BETWEEN`).
+    Between {
+        col: usize,
+        low: Value,
+        high: Value,
+        negated: bool,
+    },
+    /// Text column `LIKE pattern` / `ILIKE pattern` (escapes with `\\`).
+    Like {
+        col: usize,
+        pattern: String,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    /// Column `IS [NOT] TRUE/FALSE` (never UNKNOWN).
+    IsBool {
+        col: usize,
+        value: bool,
+        negated: bool,
+    },
+}
+
+/// Comparison operator for scalar-expression predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 /// Boolean predicate tree with SQL three-valued NULL semantics (`AND`/`OR`/`NOT`).
 #[derive(Debug, Clone)]
 pub enum FilterExpr {
     Pred(ColumnPredicate),
+    /// General scalar expression comparison (`left op right`) with three-valued NULLs.
+    ScalarCompare {
+        left: ScalarExpr,
+        op: CompareOp,
+        right: ScalarExpr,
+    },
+    /// Scalar expression `IS [NOT] NULL` (never UNKNOWN).
+    ScalarIsNull {
+        expr: ScalarExpr,
+        negated: bool,
+    },
+    /// Scalar expression `IS [NOT] TRUE/FALSE` (never UNKNOWN).
+    ScalarIsBool {
+        expr: ScalarExpr,
+        value: bool,
+        negated: bool,
+    },
+    /// Scalar expression `LIKE/ILIKE pattern expression`.
+    ScalarLike {
+        expr: ScalarExpr,
+        pattern: ScalarExpr,
+        case_insensitive: bool,
+        negated: bool,
+    },
     And(Vec<FilterExpr>),
     Or(Vec<FilterExpr>),
     Not(Box<FilterExpr>),
@@ -32,6 +94,36 @@ pub enum FilterExpr {
 impl FilterExpr {
     pub fn pred(pred: ColumnPredicate) -> Self {
         FilterExpr::Pred(pred)
+    }
+
+    pub fn scalar_compare(left: ScalarExpr, op: CompareOp, right: ScalarExpr) -> Self {
+        FilterExpr::ScalarCompare { left, op, right }
+    }
+
+    pub fn scalar_is_null(expr: ScalarExpr, negated: bool) -> Self {
+        FilterExpr::ScalarIsNull { expr, negated }
+    }
+
+    pub fn scalar_is_bool(expr: ScalarExpr, value: bool, negated: bool) -> Self {
+        FilterExpr::ScalarIsBool {
+            expr,
+            value,
+            negated,
+        }
+    }
+
+    pub fn scalar_like(
+        expr: ScalarExpr,
+        pattern: ScalarExpr,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> Self {
+        FilterExpr::ScalarLike {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        }
     }
 
     pub fn and(exprs: Vec<FilterExpr>) -> Self {
@@ -55,7 +147,7 @@ fn eval_cmp(ord: Ordering, pred: &ColumnPredicate) -> bool {
         ColumnPredicate::Le(_, _) => ord != Ordering::Greater,
         ColumnPredicate::Gt(_, _) => ord == Ordering::Greater,
         ColumnPredicate::Ge(_, _) => ord != Ordering::Less,
-        ColumnPredicate::IsNotNull(_) | ColumnPredicate::IsNull(_) => true,
+        _ => true,
     }
 }
 
@@ -130,6 +222,59 @@ fn for_each_row<F: FnMut(usize)>(len: usize, universe: Option<&[usize]>, mut f: 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    fn and(self, other: Tri) -> Tri {
+        match (self, other) {
+            (Tri::False, _) | (_, Tri::False) => Tri::False,
+            (Tri::True, Tri::True) => Tri::True,
+            _ => Tri::Unknown,
+        }
+    }
+
+    fn not(self) -> Tri {
+        match self {
+            Tri::True => Tri::False,
+            Tri::False => Tri::True,
+            Tri::Unknown => Tri::Unknown,
+        }
+    }
+}
+
+fn mark_tri(mask: &mut TruthMask, row: usize, tri: Tri) {
+    match tri {
+        Tri::True => mask.mark_true(row),
+        Tri::False => mask.mark_false(row),
+        Tri::Unknown => {}
+    }
+}
+
+fn tri_cmp(op: CompareOp, left: &Value, right: &Value) -> Tri {
+    if left.is_null() || right.is_null() {
+        return Tri::Unknown;
+    }
+    let ord = cmp_value(left, right);
+    let matched = match op {
+        CompareOp::Eq => ord == Ordering::Equal,
+        CompareOp::Neq => ord != Ordering::Equal,
+        CompareOp::Lt => ord == Ordering::Less,
+        CompareOp::Le => ord != Ordering::Greater,
+        CompareOp::Gt => ord == Ordering::Greater,
+        CompareOp::Ge => ord != Ordering::Less,
+    };
+    if matched {
+        Tri::True
+    } else {
+        Tri::False
+    }
+}
+
 fn eval_predicate_mask(
     batch: &ColumnBatch,
     pred: &ColumnPredicate,
@@ -145,7 +290,11 @@ fn eval_predicate_mask(
         | ColumnPredicate::Gt(c, _)
         | ColumnPredicate::Ge(c, _)
         | ColumnPredicate::IsNotNull(c)
-        | ColumnPredicate::IsNull(c) => *c,
+        | ColumnPredicate::IsNull(c)
+        | ColumnPredicate::In { col: c, .. }
+        | ColumnPredicate::Between { col: c, .. }
+        | ColumnPredicate::Like { col: c, .. }
+        | ColumnPredicate::IsBool { col: c, .. } => *c,
     };
     let arr = &batch.columns[col_idx];
     let validity = arr.validity();
@@ -168,6 +317,120 @@ fn eval_predicate_mask(
                 } else {
                     out.mark_true(row);
                 }
+            });
+            return out;
+        }
+        ColumnPredicate::IsBool {
+            value, negated, ..
+        } => {
+            for_each_row(len, universe, |row| {
+                let matched = match arr.get_value(row) {
+                    Value::Bool(b) => b == *value,
+                    Value::Null => false,
+                    _ => false,
+                };
+                mark_tri(
+                    &mut out,
+                    row,
+                    if matched ^ *negated {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    },
+                );
+            });
+            return out;
+        }
+        ColumnPredicate::Like {
+            pattern,
+            case_insensitive,
+            negated,
+            ..
+        } => {
+            for_each_row(len, universe, |row| {
+                if !validity.is_valid(row) {
+                    return;
+                }
+                let tri = match arr.get_value(row) {
+                    Value::Text(text) => {
+                        let matched = like_match(&text, pattern, *case_insensitive);
+                        if matched ^ *negated {
+                            Tri::True
+                        } else {
+                            Tri::False
+                        }
+                    }
+                    _ => Tri::False,
+                };
+                mark_tri(&mut out, row, tri);
+            });
+            return out;
+        }
+        ColumnPredicate::In {
+            values, negated, ..
+        } => {
+            for_each_row(len, universe, |row| {
+                if !validity.is_valid(row) {
+                    return;
+                }
+                let value = arr.get_value(row);
+                let mut has_null = false;
+                let mut found = false;
+                for item in values {
+                    if item.is_null() {
+                        has_null = true;
+                    } else if cmp_value(&value, item) == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
+                }
+                let tri = if found {
+                    if *negated {
+                        Tri::False
+                    } else {
+                        Tri::True
+                    }
+                } else if has_null {
+                    Tri::Unknown
+                } else if *negated {
+                    Tri::True
+                } else {
+                    Tri::False
+                };
+                mark_tri(&mut out, row, tri);
+            });
+            return out;
+        }
+        ColumnPredicate::Between {
+            low,
+            high,
+            negated,
+            ..
+        } => {
+            for_each_row(len, universe, |row| {
+                if !validity.is_valid(row) {
+                    return;
+                }
+                let value = arr.get_value(row);
+                let ge = if low.is_null() {
+                    Tri::Unknown
+                } else if cmp_value(&value, low) != Ordering::Less {
+                    Tri::True
+                } else {
+                    Tri::False
+                };
+                let le = if high.is_null() {
+                    Tri::Unknown
+                } else if cmp_value(&value, high) != Ordering::Greater {
+                    Tri::True
+                } else {
+                    Tri::False
+                };
+                let mut tri = ge.and(le);
+                if *negated {
+                    tri = tri.not();
+                }
+                mark_tri(&mut out, row, tri);
             });
             return out;
         }
@@ -300,6 +563,145 @@ fn eval_predicate_mask(
     out
 }
 
+fn eval_scalar_filter(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    universe: Option<&[usize]>,
+) -> Result<TruthMask, axion_hal::IoError> {
+    let len = batch.num_rows;
+    let mut out = TruthMask::new(len);
+    match expr {
+        FilterExpr::ScalarCompare { left, op, right } => {
+            let left_arr = eval_expr(batch, None, left)?;
+            let right_arr = eval_expr(batch, None, right)?;
+            for_each_row(len, universe, |row| {
+                let tri = tri_cmp(
+                    *op,
+                    &left_arr.get_value(row),
+                    &right_arr.get_value(row),
+                );
+                mark_tri(&mut out, row, tri);
+            });
+        }
+        FilterExpr::ScalarIsNull { expr, negated } => {
+            let arr = eval_expr(batch, None, expr)?;
+            for_each_row(len, universe, |row| {
+                let is_null = arr.get_value(row).is_null();
+                mark_tri(
+                    &mut out,
+                    row,
+                    if is_null ^ *negated {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    },
+                );
+            });
+        }
+        FilterExpr::ScalarIsBool {
+            expr,
+            value,
+            negated,
+        } => {
+            let arr = eval_expr(batch, None, expr)?;
+            for_each_row(len, universe, |row| {
+                let matched = matches!(arr.get_value(row), Value::Bool(b) if b == *value);
+                mark_tri(
+                    &mut out,
+                    row,
+                    if matched ^ *negated {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    },
+                );
+            });
+        }
+        FilterExpr::ScalarLike {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => {
+            let arr = eval_expr(batch, None, expr)?;
+            let pat_arr = eval_expr(batch, None, pattern)?;
+            for_each_row(len, universe, |row| {
+                let value = arr.get_value(row);
+                let pat = pat_arr.get_value(row);
+                let (Value::Text(text), Value::Text(pat)) = (value, pat) else {
+                    return;
+                };
+                let matched = like_match(&text, &pat, *case_insensitive);
+                mark_tri(
+                    &mut out,
+                    row,
+                    if matched ^ *negated {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    },
+                );
+            });
+        }
+        _ => unreachable!(),
+    }
+    Ok(out)
+}
+
+fn eval_filter_expr_checked(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    universe: Option<&[usize]>,
+) -> Result<TruthMask, axion_hal::IoError> {
+    let len = batch.num_rows;
+    Ok(match expr {
+        FilterExpr::Pred(pred) => eval_predicate_mask(batch, pred, universe),
+        FilterExpr::ScalarCompare { .. }
+        | FilterExpr::ScalarIsNull { .. }
+        | FilterExpr::ScalarIsBool { .. }
+        | FilterExpr::ScalarLike { .. } => eval_scalar_filter(batch, expr, universe)?,
+        FilterExpr::Not(inner) => {
+            let mut mask = eval_filter_expr_checked(batch, inner, universe)?;
+            std::mem::swap(&mut mask.t, &mut mask.f);
+            mask
+        }
+        FilterExpr::And(children) => {
+            if children.is_empty() {
+                return Ok(universe_truth(len, universe, true));
+            }
+            let mut iter = children.iter();
+            let first = iter.next().unwrap();
+            let mut acc = eval_filter_expr_checked(batch, first, universe)?;
+            for child in iter {
+                let rhs = eval_filter_expr_checked(batch, child, universe)?;
+                acc = combine_and(acc, rhs);
+            }
+            acc
+        }
+        FilterExpr::Or(children) => {
+            if children.is_empty() {
+                return Ok(universe_truth(len, universe, false));
+            }
+            let mut iter = children.iter();
+            let first = iter.next().unwrap();
+            let mut acc = eval_filter_expr_checked(batch, first, universe)?;
+            for child in iter {
+                let rhs = eval_filter_expr_checked(batch, child, universe)?;
+                acc = combine_or(acc, rhs);
+            }
+            acc
+        }
+    })
+}
+
+fn eval_filter_expr(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    universe: Option<&[usize]>,
+) -> TruthMask {
+    eval_filter_expr_checked(batch, expr, universe).unwrap_or_else(|_| TruthMask::new(batch.num_rows))
+}
+
 fn combine_and(mut left: TruthMask, right: TruthMask) -> TruthMask {
     left.t.and_assign(&right.t);
     left.f.or_assign(&right.f);
@@ -322,48 +724,6 @@ fn universe_truth(len: usize, universe: Option<&[usize]>, true_value: bool) -> T
         }
     });
     out
-}
-
-fn eval_filter_expr(
-    batch: &ColumnBatch,
-    expr: &FilterExpr,
-    universe: Option<&[usize]>,
-) -> TruthMask {
-    let len = batch.num_rows;
-    match expr {
-        FilterExpr::Pred(pred) => eval_predicate_mask(batch, pred, universe),
-        FilterExpr::Not(inner) => {
-            let mut mask = eval_filter_expr(batch, inner, universe);
-            std::mem::swap(&mut mask.t, &mut mask.f);
-            mask
-        }
-        FilterExpr::And(children) => {
-            if children.is_empty() {
-                return universe_truth(len, universe, true);
-            }
-            let mut iter = children.iter();
-            let first = iter.next().unwrap();
-            let mut acc = eval_filter_expr(batch, first, universe);
-            for child in iter {
-                let rhs = eval_filter_expr(batch, child, universe);
-                acc = combine_and(acc, rhs);
-            }
-            acc
-        }
-        FilterExpr::Or(children) => {
-            if children.is_empty() {
-                return universe_truth(len, universe, false);
-            }
-            let mut iter = children.iter();
-            let first = iter.next().unwrap();
-            let mut acc = eval_filter_expr(batch, first, universe);
-            for child in iter {
-                let rhs = eval_filter_expr(batch, child, universe);
-                acc = combine_or(acc, rhs);
-            }
-            acc
-        }
-    }
 }
 
 /// Evaluates predicates as a conjunction and returns the matching-row bitmap.
@@ -391,6 +751,24 @@ pub fn filter_batch_expr(batch: &ColumnBatch, expr: &FilterExpr) -> Vec<usize> {
     eval_filter_expr(batch, expr, None).t.indices()
 }
 
+/// Fallible variant of [`filter_batch_expr`] that surfaces scalar expression errors.
+pub fn try_filter_batch_expr(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+) -> axion_hal::IoResult<Vec<usize>> {
+    Ok(eval_filter_expr_checked(batch, expr, None)?.t.indices())
+}
+
+/// Fallible variant of [`filter_bitmap_expr`] that surfaces scalar expression errors.
+pub fn try_filter_bitmap_expr(
+    batch: &ColumnBatch,
+    expr: &FilterExpr,
+    selection: Option<&SelectionBitmap>,
+) -> axion_hal::IoResult<SelectionBitmap> {
+    let indices = selection.map(|s| s.indices());
+    Ok(eval_filter_expr_checked(batch, expr, indices.as_deref())?.t)
+}
+
 /// Evaluates column predicates across `batch` and returns matching row indices.
 pub fn filter_batch(batch: &ColumnBatch, preds: &[ColumnPredicate]) -> Vec<usize> {
     filter_bitmap(batch, preds).indices()
@@ -399,6 +777,10 @@ pub fn filter_batch(batch: &ColumnBatch, preds: &[ColumnPredicate]) -> Vec<usize
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFunc {
     Count,
+    /// `COUNT(column)` counting non-NULL values.
+    CountCol(usize),
+    /// `COUNT(DISTINCT column)` counting distinct non-NULL values.
+    CountDistinct(usize),
     Sum(usize),
     Min(usize),
     Max(usize),
@@ -407,6 +789,7 @@ pub enum AggFunc {
 
 enum AggAccum {
     Count(i64),
+    CountDistinct(std::collections::BTreeSet<Vec<u8>>),
     Sum {
         int_sum: i64,
         float_sum: f64,
@@ -473,6 +856,8 @@ impl AggAccum {
     fn new(func: AggFunc) -> Self {
         match func {
             AggFunc::Count => AggAccum::Count(0),
+            AggFunc::CountCol(_) => AggAccum::Count(0),
+            AggFunc::CountDistinct(_) => AggAccum::CountDistinct(Default::default()),
             AggFunc::Sum(_) => AggAccum::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
@@ -489,6 +874,18 @@ impl AggAccum {
         match (self, func) {
             (AggAccum::Count(c), AggFunc::Count) => {
                 *c += 1;
+            }
+            (AggAccum::Count(c), AggFunc::CountCol(col)) => {
+                if !batch.columns[col].is_null(row) {
+                    *c += 1;
+                }
+            }
+            (AggAccum::CountDistinct(seen), AggFunc::CountDistinct(col)) => {
+                if !batch.columns[col].is_null(row) {
+                    let value = batch.columns[col].get_value(row);
+                    let key = codec::encode_key_value(&value);
+                    seen.insert(key);
+                }
             }
             (
                 AggAccum::Sum {
@@ -572,6 +969,7 @@ impl AggAccum {
     fn finish(self) -> Value {
         match self {
             AggAccum::Count(c) => Value::Int(c),
+            AggAccum::CountDistinct(seen) => Value::Int(seen.len() as i64),
             AggAccum::Sum {
                 int_sum,
                 float_sum,

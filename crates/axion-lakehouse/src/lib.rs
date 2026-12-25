@@ -15,6 +15,7 @@ pub mod http_store;
 pub mod manifest;
 pub mod object_store;
 pub mod retention;
+pub mod scan;
 pub mod segment;
 pub mod sigv4;
 mod wire;
@@ -38,6 +39,7 @@ pub use object_store::{
     EnvObjectStore, LocalObjectStore, MemoryObjectStore, ObjectMeta, ObjectStore,
 };
 pub use retention::{RetentionMetrics, RetentionPlan, RetentionPolicy, RetentionReport};
+pub use scan::ScanStats;
 pub use segment::{
     batch_from_rows, decode_segment, decode_segment_projected, encode_segment,
     encode_segment_with_row_group_rows, rows_from_batch, segment_info, segment_schema,
@@ -51,11 +53,8 @@ pub use sigv4::{
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_columnar::{
-    aggregate as columnar_aggregate, filter_batch_expr, project_batch_named, AggFunc, ColumnBatch,
-    FilterExpr, ScalarExpr,
-};
-use axion_schema::{codec::encode_key_value, ColumnType, Value};
+use axion_columnar::{AggFunc, ColumnBatch, FilterExpr};
+use axion_schema::{codec::encode_key_value, Value};
 
 const MAX_RETRIES: usize = 64;
 
@@ -472,7 +471,7 @@ impl<S: ObjectStore> Lakehouse<S> {
         })
     }
 
-    /// Scans into a `ColumnBatch`, optionally applying an `axion-columnar` filter and projection.
+    /// Scans into a `ColumnBatch` using filter/projection/row-group pushdown (no limit).
     pub fn scan_batch(
         &mut self,
         table: &str,
@@ -480,35 +479,10 @@ impl<S: ObjectStore> Lakehouse<S> {
         filter: Option<&FilterExpr>,
         projection: Option<&[String]>,
     ) -> Result<ColumnBatch, LakehouseError> {
-        let scanned = self.scan_rows(table, r)?;
-        let pairs: Vec<(String, ColumnType)> = scanned
-            .schema
-            .iter()
-            .map(|c| (c.name.clone(), c.col_type))
-            .collect();
-        let batch = batch_from_rows(&pairs, &scanned.rows)?;
-        let selection = filter.map(|expr| filter_batch_expr(&batch, expr));
-        let projections: Vec<(String, ScalarExpr)> = match projection {
-            None => pairs
-                .iter()
-                .enumerate()
-                .map(|(idx, (name, _))| (name.clone(), ScalarExpr::col(idx)))
-                .collect(),
-            Some(names) => {
-                let mut out = Vec::with_capacity(names.len());
-                for name in names {
-                    let idx = batch.column_index(name).ok_or_else(|| {
-                        LakehouseError::Schema(format!("projection column {name} not found"))
-                    })?;
-                    out.push((name.clone(), ScalarExpr::col(idx)));
-                }
-                out
-            }
-        };
-        project_batch_named(&batch, selection.as_deref(), &projections).map_err(Into::into)
+        self.scan_batch_pushdown(table, r, filter, projection)
     }
 
-    /// Runs columnar aggregates over a filtered scan; aggregate column indices match table schema.
+    /// Runs columnar aggregates over a filtered scan with pushdown counters.
     pub fn aggregate(
         &mut self,
         table: &str,
@@ -516,8 +490,8 @@ impl<S: ObjectStore> Lakehouse<S> {
         filter: Option<&FilterExpr>,
         aggs: &[AggFunc],
     ) -> Result<Vec<Value>, LakehouseError> {
-        let batch = self.scan_batch(table, r, filter, None)?;
-        Ok(columnar_aggregate(&batch, None, aggs))
+        self.aggregate_with_stats(table, r, filter, aggs)
+            .map(|(values, _)| values)
     }
 
     fn commit_request(

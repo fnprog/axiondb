@@ -11,6 +11,7 @@ server = ["sql-http", "dep:axion-pgwire", "dep:axion-sql-http"]
 sql-http = ["dep:axion-sql-http"]
 search = ["dep:axion-search"]
 analytics = ["dep:axion-columnar", "dep:axion-arrow", "dep:axion-lakehouse"]
+analytics-parquet = ["analytics", "axion-arrow/parquet"]
 sync = ["dep:axion-sync", "dep:axion-sync-server"]
 ha = ["dep:axion-ha"]
 graph = ["dep:axion-graph"]
@@ -39,5 +40,9 @@ axion-doc = { path = "../axion-doc", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
 axion-hybrid = { path = "../axion-hybrid", optional = true }
 axion-sharding = { path = "../axion-sharding", optional = true }
+
+[[example]]
+name = "analytics_bench"
+required-features = ["analytics", "hybrid"]
 
 [dev-dependencies]

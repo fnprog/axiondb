@@ -131,10 +131,21 @@ fn execute_sql_routed_honors_ineligible_fallback_transactions_rows_and_errors() 
         assert_eq!(rows(&routed.results[0]).1, row_oracle);
     }
 
-    // Planner-ineligible single SELECT falls back to the row engine with a reason.
-    let ineligible = hybrid
+    // Expressions are now pushed down (arithmetic projection + routing metadata).
+    let pushed = hybrid
         .execute_sql_routed(
             "SELECT id, val + 1 FROM items ORDER BY id;",
+            &[],
+            ReadConsistency::Auto,
+        )
+        .unwrap();
+    assert_eq!(pushed.path, ReadPath::Columnar);
+    assert_eq!(rows(&pushed.results[0]).1[0][1], Value::Int(11));
+
+    // Planner-ineligible single SELECT (table alias) falls back to the row engine.
+    let ineligible = hybrid
+        .execute_sql_routed(
+            "SELECT id, val + 1 FROM items AS it ORDER BY id;",
             &[],
             ReadConsistency::Auto,
         )
@@ -145,7 +156,7 @@ fn execute_sql_routed_honors_ineligible_fallback_transactions_rows_and_errors() 
     assert!(matches!(
         hybrid
             .execute_sql_routed(
-                "SELECT id, val + 1 FROM items ORDER BY id;",
+                "SELECT id, val + 1 FROM items AS it ORDER BY id;",
                 &[],
                 ReadConsistency::Columnar,
             )
@@ -153,7 +164,7 @@ fn execute_sql_routed_honors_ineligible_fallback_transactions_rows_and_errors() 
         HybridError::Unsupported(_)
     ));
     assert!(matches!(
-        hybrid.plan_sql("SELECT id, val + 1 FROM items ORDER BY id;").unwrap(),
+        hybrid.plan_sql("SELECT id, val + 1 FROM items AS it ORDER BY id;").unwrap(),
         SqlPlan::RowFallback { .. }
     ));
 
@@ -259,6 +270,7 @@ fn execute_sql_routed_covers_cold_tier_and_cross_tier_parity() {
         "SELECT DISTINCT grp FROM items ORDER BY grp;",
         "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val), AVG(val) FROM items GROUP BY grp HAVING SUM(val) >= 20 ORDER BY grp;",
         "SELECT id, val FROM items WHERE id >= 2 ORDER BY val DESC, id ASC LIMIT 2 OFFSET 1;",
+        "SELECT id, val + 1 AS bumped FROM items ORDER BY id;",
     ];
     for sql in queries {
         let row = hybrid
@@ -294,7 +306,7 @@ fn execute_sql_routed_covers_cold_tier_and_cross_tier_parity() {
     assert!(matches!(
         hybrid
             .execute_sql_routed(
-                "SELECT id, val + 1 FROM items;",
+                "SELECT id, val + 1 FROM items AS it ORDER BY id;",
                 &[],
                 ReadConsistency::Cold,
             )

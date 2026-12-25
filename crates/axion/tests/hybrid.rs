@@ -124,7 +124,7 @@ fn normal_sql_routes_across_tiers_and_matches_row_oracle() {
 
     let ineligible = db
         .execute_sql_routed(
-            "SELECT id, qty + 1 FROM items ORDER BY id;",
+            "SELECT id, qty + 1 FROM items AS it ORDER BY id;",
             &[],
             ReadConsistency::Auto,
         )

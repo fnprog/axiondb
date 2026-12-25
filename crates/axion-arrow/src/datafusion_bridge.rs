@@ -67,7 +67,7 @@ use std::sync::{Arc as StdArc, Mutex};
 use arrow_array::RecordBatch as LakeRecordBatch;
 use arrow_schema::{Field as LakeField, Schema as LakeSchema, SchemaRef as LakeSchemaRef};
 use axion_columnar::{ColumnPredicate, FilterExpr as AxionFilterExpr};
-use axion_lakehouse::{ColumnSpec as LakeColumnSpec, Lakehouse, ObjectStore, TableRef};
+use axion_lakehouse::{ColumnSpec as LakeColumnSpec, Lakehouse, ObjectStore, ScanStats, TableRef};
 use axion_schema::{ColumnType, Value};
 use datafusion::catalog::Session;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -102,8 +102,16 @@ fn scalar_to_value(scalar: &ScalarValue, col_type: ColumnType) -> Option<Value> 
         (ColumnType::Int, ScalarValue::Int32(Some(v))) => Some(V::Int(*v as i64)),
         (ColumnType::Int, ScalarValue::Int16(Some(v))) => Some(V::Int(*v as i64)),
         (ColumnType::Int, ScalarValue::Int8(Some(v))) => Some(V::Int(*v as i64)),
-        (ColumnType::Float, ScalarValue::Float64(Some(v))) => Some(V::Float(*v)),
+        (ColumnType::Int, ScalarValue::UInt8(Some(v))) => Some(V::Int(*v as i64)),
+        (ColumnType::Int, ScalarValue::UInt16(Some(v))) => Some(V::Int(*v as i64)),
+        (ColumnType::Int, ScalarValue::UInt32(Some(v))) => Some(V::Int(*v as i64)),
+        (ColumnType::Int, ScalarValue::UInt64(Some(v))) => i64::try_from(*v).ok().map(V::Int),
+        (ColumnType::Float, ScalarValue::Float16(Some(v))) => Some(V::Float(v.to_f64())),
         (ColumnType::Float, ScalarValue::Float32(Some(v))) => Some(V::Float(*v as f64)),
+        (ColumnType::Float, ScalarValue::Int32(Some(v))) => Some(V::Float(*v as f64)),
+        (ColumnType::Float, ScalarValue::Int16(Some(v))) => Some(V::Float(*v as f64)),
+        (ColumnType::Float, ScalarValue::Int8(Some(v))) => Some(V::Float(*v as f64)),
+        (ColumnType::Float, ScalarValue::Float64(Some(v))) => Some(V::Float(*v)),
         (ColumnType::Float, ScalarValue::Int64(Some(v))) => Some(V::Float(*v as f64)),
         (ColumnType::Bool, ScalarValue::Boolean(Some(v))) => Some(V::Bool(*v)),
         (ColumnType::Text, ScalarValue::Utf8(Some(v)))
@@ -204,6 +212,121 @@ fn lake_expr_to_filter(expr: &LakeExpr, schema: &LakeSchema) -> Option<AxionFilt
             let (idx, _) = column_info(inner, schema)?;
             Some(AxionFilterExpr::pred(ColumnPredicate::IsNotNull(idx)))
         }
+        other => lake_expr_to_filter_more(other, schema),
+    }
+}
+
+fn literal_value_for_column(expr: &LakeExpr, col_type: ColumnType) -> Option<Value> {
+    let LakeExpr::Literal(scalar, _) = expr else {
+        return None;
+    };
+    let value = scalar_to_value(scalar, col_type)?;
+    value.coerce_for_column(col_type).ok()
+}
+
+fn float_literal_for_col(expr: &LakeExpr, col_type: ColumnType) -> Option<Value> {
+    literal_value_for_column(expr, col_type)
+}
+
+fn lake_expr_to_filter_more(expr: &LakeExpr, schema: &LakeSchema) -> Option<AxionFilterExpr> {
+    match expr {
+        LakeExpr::Like(like) => {
+            let (idx, col_type) = column_info(&like.expr, schema)?;
+            if col_type != ColumnType::Text
+                || !matches!(like.escape_char, None | Some('\\'))
+            {
+                return None;
+            }
+            let LakeExpr::Literal(ScalarValue::Utf8(Some(pattern)), _) = like.pattern.as_ref()
+            else {
+                return None;
+            };
+            Some(AxionFilterExpr::pred(ColumnPredicate::Like {
+                col: idx,
+                pattern: pattern.clone(),
+                case_insensitive: like.case_insensitive,
+                negated: like.negated,
+            }))
+        }
+        LakeExpr::InList(in_list) => {
+            let (idx, col_type) = column_info(&in_list.expr, schema)?;
+            let mut values = Vec::with_capacity(in_list.list.len());
+            for item in &in_list.list {
+                values.push(float_literal_for_col(item, col_type)?);
+            }
+            Some(AxionFilterExpr::pred(ColumnPredicate::In {
+                col: idx,
+                values,
+                negated: in_list.negated,
+            }))
+        }
+        LakeExpr::Between(between) => {
+            let (idx, col_type) = column_info(&between.expr, schema)?;
+            let low = float_literal_for_col(&between.low, col_type)?;
+            let high = float_literal_for_col(&between.high, col_type)?;
+            Some(AxionFilterExpr::pred(ColumnPredicate::Between {
+                col: idx,
+                low,
+                high,
+                negated: between.negated,
+            }))
+        }
+        LakeExpr::IsTrue(inner) => {
+            let (idx, col_type) = column_info(inner, schema)?;
+            if col_type != ColumnType::Bool {
+                return None;
+            }
+            Some(AxionFilterExpr::pred(ColumnPredicate::IsBool {
+                col: idx,
+                value: true,
+                negated: false,
+            }))
+        }
+        LakeExpr::IsFalse(inner) => {
+            let (idx, col_type) = column_info(inner, schema)?;
+            if col_type != ColumnType::Bool {
+                return None;
+            }
+            Some(AxionFilterExpr::pred(ColumnPredicate::IsBool {
+                col: idx,
+                value: false,
+                negated: false,
+            }))
+        }
+        LakeExpr::IsNotTrue(inner) => {
+            let (idx, col_type) = column_info(inner, schema)?;
+            if col_type != ColumnType::Bool {
+                return None;
+            }
+            Some(AxionFilterExpr::pred(ColumnPredicate::IsBool {
+                col: idx,
+                value: true,
+                negated: true,
+            }))
+        }
+        LakeExpr::IsNotFalse(inner) => {
+            let (idx, col_type) = column_info(inner, schema)?;
+            if col_type != ColumnType::Bool {
+                return None;
+            }
+            Some(AxionFilterExpr::pred(ColumnPredicate::IsBool {
+                col: idx,
+                value: false,
+                negated: true,
+            }))
+        }
+        LakeExpr::IsUnknown(inner) | LakeExpr::IsNotUnknown(inner) => {
+            let (idx, col_type) = column_info(inner, schema)?;
+            if col_type != ColumnType::Bool {
+                return None;
+            }
+            let negated = matches!(expr, LakeExpr::IsNotUnknown(_));
+            Some(AxionFilterExpr::pred(if negated {
+                ColumnPredicate::IsNotNull(idx)
+            } else {
+                ColumnPredicate::IsNull(idx)
+            }))
+        }
         _ => None,
     }
 }
@@ -214,6 +337,7 @@ pub struct LakehouseTableProvider<S: ObjectStore + Send + 'static> {
     table: String,
     table_ref: TableRef,
     schema: LakeSchemaRef,
+    last_scan_stats: Mutex<ScanStats>,
 }
 
 impl<S: ObjectStore + Send + 'static> fmt::Debug for LakehouseTableProvider<S> {
@@ -241,11 +365,20 @@ impl<S: ObjectStore + Send + 'static> LakehouseTableProvider<S> {
             table: table.to_string(),
             table_ref,
             schema,
+            last_scan_stats: Mutex::new(ScanStats::default()),
         })
     }
 
     pub fn table_ref(&self) -> &TableRef {
         &self.table_ref
+    }
+
+    /// Pushdown/pruning counters from the most recent provider scan.
+    pub fn last_scan_stats(&self) -> ScanStats {
+        self.last_scan_stats
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn apply_filters_and_projection(
@@ -285,20 +418,24 @@ impl<S: ObjectStore + Send + 'static> LakehouseTableProvider<S> {
             Some(indices) => StdArc::new(self.schema.project(indices)?),
             None => self.schema.clone(),
         };
-        let batch = {
+        let (batch, scan_stats) = {
             let mut guard = self
                 .lakehouse
                 .lock()
                 .map_err(|_| DataFusionError::Execution("lakehouse mutex poisoned".to_string()))?;
             guard
-                .scan_batch(
+                .scan_batch_with_stats(
                     &self.table,
                     &self.table_ref,
                     axion_filter.as_ref(),
                     projected_names.as_deref(),
+                    limit,
                 )
                 .map_err(to_df_error)?
         };
+        if let Ok(mut stats) = self.last_scan_stats.lock() {
+            *stats = scan_stats;
+        }
         let row_count = batch.num_rows;
         if batch.schema.len() != planned_schema.fields().len() {
             return Err(DataFusionError::Execution(
@@ -327,15 +464,6 @@ impl<S: ObjectStore + Send + 'static> LakehouseTableProvider<S> {
             )?
         } else {
             LakeRecordBatch::try_new(planned_schema.clone(), arrays)?
-        };
-        let record = if let Some(limit) = limit {
-            if record.num_rows() > limit {
-                record.slice(0, limit)
-            } else {
-                record
-            }
-        } else {
-            record
         };
         Ok(vec![record])
     }

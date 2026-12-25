@@ -1002,6 +1002,122 @@ mod datafusion_tests {
     }
 
     #[tokio::test]
+    async fn datafusion_new_predicates_filter_projection_and_limit_pushdown() {
+        use std::sync::Arc;
+        let mut lh = Lakehouse::new(MemoryObjectStore::new());
+        lh.create_table(
+            "big",
+            vec![
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("region", ColumnType::Text, true),
+                ColumnSpec::new("amount", ColumnType::Int, true),
+                ColumnSpec::new("active", ColumnType::Bool, true),
+            ],
+            "id",
+        )
+        .unwrap();
+        let rows: Vec<Vec<Value>> = (1..=2050i64)
+            .map(|id| {
+                vec![
+                    Value::Int(id),
+                    if id % 3 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Text(format!("region-{}", id % 5))
+                    },
+                    if id % 7 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Int(id % 100)
+                    },
+                    if id % 11 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Bool(id % 2 == 0)
+                    },
+                ]
+            })
+            .collect();
+        lh.append_rows("big", "main", rows).unwrap();
+        let provider = Arc::new(
+            LakehouseTableProvider::new(lh, "big", TableRef::main()).unwrap(),
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table("big", provider.clone()).unwrap();
+
+        let batches = ctx
+            .sql("SELECT id, region FROM big WHERE id BETWEEN 1025 AND 1030 ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[1025, 1026, 1027, 1028, 1029, 1030]);
+        let stats = provider.last_scan_stats();
+        assert!(stats.row_groups_pruned >= 2, "{stats:?}");
+
+        let batches = ctx
+            .sql("SELECT id FROM big WHERE id IN (1, 2049) ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[1, 2049]);
+
+        let batches = ctx
+            .sql("SELECT id, region FROM big WHERE region LIKE 'region-1%' ORDER BY id LIMIT 3")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 3);
+
+        let batches = ctx
+            .sql("SELECT id FROM big WHERE active IS TRUE ORDER BY id LIMIT 4")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[2, 4, 6, 8]);
+
+        // Unordered LIMIT can be pushed into the provider scan (single-insert fast path).
+        let batches = ctx
+            .sql("SELECT id, amount FROM big LIMIT 3")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 3);
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[1, 2, 3]);
+        let stats = provider.last_scan_stats();
+        assert!(stats.row_groups_scanned <= 1, "{stats:?}");
+    }
+
+    #[tokio::test]
     async fn datafusion_lakehouse_snapshot_time_travel() {
         let mut lh = sample_lakehouse();
         let snapshot = lh.resolve_manifest("sales", &TableRef::main()).unwrap().id;
@@ -1027,5 +1143,109 @@ mod datafusion_tests {
         .await
         .unwrap();
         assert_eq!(old.rows, vec![vec![Value::Int(100)]]);
+    }
+}
+
+
+#[cfg(all(feature = "parquet", feature = "datafusion"))]
+mod parquet_datafusion_combined_tests {
+    use std::sync::Arc;
+
+    use axion_arrow::{
+        export_lakehouse_parquet, import_lakehouse_parquet, LakehouseTableProvider,
+        ParquetExportOptions, ParquetImportOptions,
+    };
+    use axion_lakehouse::{ColumnSpec, Lakehouse, MemoryObjectStore, TableRef};
+    use axion_schema::{ColumnType, Value};
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn parquet_roundtrip_after_schema_evolution_queries_through_datafusion() {
+        let mut lh = Lakehouse::new(MemoryObjectStore::new());
+        lh.create_table(
+            "events",
+            vec![
+                ColumnSpec::new("id", ColumnType::Int, false),
+                ColumnSpec::new("kind", ColumnType::Text, true),
+                ColumnSpec::new("score", ColumnType::Float, true),
+                ColumnSpec::new("day", ColumnType::Date, true),
+                ColumnSpec::new("ts", ColumnType::Timestamp, true),
+            ],
+            "id",
+        )
+        .unwrap();
+        let rows: Vec<Vec<Value>> = (1..=2050i64)
+            .map(|id| {
+                vec![
+                    Value::Int(id),
+                    if id % 5 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Text(format!("k{}", id % 4))
+                    },
+                    if id % 9 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(id as f64 * 0.5)
+                    },
+                    if id % 13 == 0 { Value::Null } else { Value::Date(19_000 + id as i32) },
+                    if id % 17 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Timestamp(id * 1_000_000)
+                    },
+                ]
+            })
+            .collect();
+        lh.append_rows("events", "main", rows).unwrap();
+        lh.add_column(
+            "events",
+            "main",
+            ColumnSpec::new("extra", ColumnType::Int, false).with_default(Value::Int(7)),
+        )
+        .unwrap();
+        let bytes = export_lakehouse_parquet(
+            &mut lh,
+            "events",
+            &TableRef::main(),
+            &ParquetExportOptions::default(),
+        )
+        .unwrap();
+        let mut copied = Lakehouse::new(MemoryObjectStore::new());
+        import_lakehouse_parquet(
+            &mut copied,
+            "events_copy",
+            "main",
+            &bytes,
+            &ParquetImportOptions::default(),
+        )
+        .unwrap();
+        // Imported table has the evolved extra column with defaults preserved.
+        let provider = Arc::new(
+            LakehouseTableProvider::new(copied, "events_copy", TableRef::main()).unwrap(),
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table("events_copy", provider.clone()).unwrap();
+        let batches = ctx
+            .sql(
+                "SELECT id, kind, extra FROM events_copy                  WHERE id BETWEEN 2046 AND 2050 AND kind LIKE 'k%'                  ORDER BY id LIMIT 4",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[2046, 2047, 2048, 2049]);
+        let extras = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(extras.values(), &[7, 7, 7, 7]);
     }
 }

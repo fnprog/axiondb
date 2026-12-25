@@ -12,12 +12,13 @@ pub mod sort;
 pub use array::{ColumnArray, ColumnBatch, NullBitmap};
 pub use exec::{
     aggregate, filter_batch, filter_batch_expr, filter_bitmap, filter_bitmap_expr,
-    group_by_aggregate, hash_group_by_aggregate, AggFunc, ColumnPredicate, FilterExpr,
+    group_by_aggregate, hash_group_by_aggregate, try_filter_batch_expr, try_filter_bitmap_expr,
+    AggFunc, ColumnPredicate, CompareOp, FilterExpr,
 };
 pub use export::{pivot_rows_to_batch, TableColumnarExport};
 pub use expr::{
-    eval_expr, project_batch, project_batch_named, project_batch_selected, BinaryOp, ScalarExpr,
-    ScalarFunc,
+    eval_expr, infer_expr_type, like_match, project_batch, project_batch_named,
+    project_batch_selected, BinaryOp, ScalarExpr, ScalarFunc,
 };
 pub use join::{hash_join, hash_join_batch, hash_join_indices, JoinResult, JoinType};
 pub use segment::{

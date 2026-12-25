@@ -246,6 +246,7 @@ fn oracle_pred(pred: &ColumnPredicate, row: &[Value]) -> Option<bool> {
         | ColumnPredicate::Ge(c, _)
         | ColumnPredicate::IsNotNull(c)
         | ColumnPredicate::IsNull(c) => *c,
+        _ => return None,
     };
     match pred {
         ColumnPredicate::IsNotNull(_) => Some(!row[col].is_null()),
@@ -311,6 +312,7 @@ fn oracle_filter_expr(expr: &FilterExpr, row: &[Value]) -> Option<bool> {
                 Some(false)
             }
         }
+        _ => None,
     }
 }
 
@@ -516,6 +518,7 @@ fn oracle_expr(row: &[Value], expr: &ScalarExpr) -> Value {
                 }
             }
         }
+        _ => panic!("oracle_expr unsupported: {expr:?}"),
     }
 }
 
@@ -539,7 +542,8 @@ enum OracleAcc {
 impl OracleAcc {
     fn new(func: AggFunc) -> Self {
         match func {
-            AggFunc::Count => OracleAcc::Count(0),
+            AggFunc::Count | AggFunc::CountCol(_) => OracleAcc::Count(0),
+            AggFunc::CountDistinct(_) => OracleAcc::Count(0),
             AggFunc::Sum(_) => OracleAcc::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
@@ -555,6 +559,12 @@ impl OracleAcc {
     fn feed(&mut self, row: &[Value], func: AggFunc) {
         match (self, func) {
             (OracleAcc::Count(c), AggFunc::Count) => *c += 1,
+            (OracleAcc::Count(c), AggFunc::CountCol(col)) => {
+                if !row[col].is_null() {
+                    *c += 1;
+                }
+            }
+            (OracleAcc::Count(_), AggFunc::CountDistinct(_)) => {}
             (
                 OracleAcc::Sum {
                     int_sum,

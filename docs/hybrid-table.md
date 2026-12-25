@@ -1,6 +1,6 @@
 # HybridTable — Row/Columnar HTAP Table with Optional Lakehouse Cold Tier
 
-Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`; normal-SQL facade routing in `feat/w5-hybsql`; shared server-frontend routing in `feat/w6-hybserver`). Default builds
+Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`; normal-SQL facade routing in `feat/w5-hybsql`; shared server-frontend routing in `feat/w6-hybserver`; broadened expression/predicate/aggregate SQL routing and lakehouse pushdown in `feat/w7-lakepush`). Default builds
 remain std-only, deterministic, and external-dependency-free over path crates `axion-hal`,
 `axion-schema`, and `axion-columnar`. Off-by-default feature `lakehouse` adds the std-only path
 dependency `axion-lakehouse` for a versioned cold snapshot tier; off-by-default feature
@@ -114,41 +114,45 @@ Key API pieces:
 `query_sql_with_consistency(sql, consistency)` and
 `query_sql_with_row_filters(sql, &[RowFilter], consistency)` expose strictness/RLS behavior.
 
-The conservative planner (`plan_sql` / `plan_analytical_sql`) maps only this single-table subset
-to an `AnalyticalQuery`:
+The conservative planner (`plan_sql` / `plan_analytical_sql`) maps this single-table
+subset to an `AnalyticalQuery` (falling back to the row SQL engine for anything else):
 
 ```
-SELECT [DISTINCT] (* | <column list> | <aggregates>)
+SELECT [DISTINCT] (* | <expr> [AS alias], ...)
 FROM <table>
 [WHERE <bool-expr>]
-[GROUP BY <column>, ...]
-[HAVING <having-bool-expr>]
-[ORDER BY <output-column | ordinal> [ASC|DESC], ...]
+[GROUP BY <expr> [, ...]]
+[HAVING <bool-expr>]
+[ORDER BY <expr | alias | ordinal> [ASC|DESC], ...]
 [LIMIT <n>] [OFFSET <n>]      -- LIMIT/OFFSET accepted in either order; either may be omitted
 ```
 
-Supported exact shapes:
+Supported exact shapes (wave 7 broadened):
 
 | Shape | Supported | Notes / parity |
 | --- | --- | --- |
-| Projection | `*`, plain source columns | duplicates/order preserved; no expressions/aliases |
-| WHERE boolean | comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `AND`/`OR`/`NOT`, parentheses | arbitrary nesting; SQL three-valued NULL logic; literals coerced to column type |
-| Aggregate functions | `COUNT(*)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, `AVG(col)` | `COUNT(col)` intentionally fallback (skips NULLs); `SUM`/`AVG` only numeric columns |
-| GROUP BY | one or more source columns | multi-column keys, NULL groups; SELECT plain columns must match GROUP BY list in order |
-| HAVING | boolean `AND`/`OR`/`NOT`/parentheses over comparisons/`IS [NOT] NULL` on GROUP BY columns and **selected** aggregate calls | aggregate referenced by HAVING must also appear in SELECT (otherwise fallback); no alias refs |
-| DISTINCT | SELECT-level distinct output rows | applied after ordering/projection, before OFFSET/LIMIT; works with GROUP BY/aggregates |
-| ORDER BY | output column name (first match) or positive ordinal, `ASC`/`DESC` | `cmp_value` order: ASC NULLs first, DESC NULLs last; no expressions/NULLS/COLLATE |
+| Projection | `*`, source columns, scalar expressions, aliases | `+ - * /`, unary `-`, `lower`/`upper`/`length`/`abs`/`round`/`coalesce`/`concat`/`substr`/`trim`/`ltrim`/`rtrim`, `CASE` (simple/searched), `CAST`; output names match row engine defaults/aliases |
+| WHERE boolean | comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`, `LIKE`/`ILIKE` (backslash escapes), `[NOT] IN (literals)`, `[NOT] BETWEEN`, `AND`/`OR`/`NOT`, parentheses | general scalar comparison predicates (`col + 1 >= 3`, `lower(col) LIKE 'a%'`, `CAST(col AS TEXT) = '3'`) compile to scalar-expression predicates; SQL three-valued NULL logic including NULL IN lists/NULL bounds; literals coerced to column types where the column side is direct |
+| Aggregate functions | `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, `AVG(col)` | NULL-skipping counts; `SUM`/`AVG` numeric; `COUNT(DISTINCT)` binary-collation keys; aggregate output names `count`/`sum`/... or alias |
+| GROUP BY | columns, scalar expressions, ordinals | selected non-aggregate expressions must match GROUP BY keys exactly (order may differ; selected output order is used); plain-column groups use columnar `group_by`, expression groups evaluate group columns then hash-group |
+| HAVING | boolean predicates over selected group/aggregate output columns and aliases | aliases and source group expressions resolve to output indices; aggregate must also be selected; supports `LIKE`/`IN`/`BETWEEN`/`IS TRUE/FALSE` on outputs |
+| DISTINCT | SELECT-level distinct output rows | applied after ordering/projection, before OFFSET/LIMIT; works with GROUP BY/aggregates/expressions |
+| ORDER BY | output alias/name, positive ordinal, source columns/expressions (non-aggregate), `ASC`/`DESC` | non-aggregate source expressions (including unselected source columns) evaluate via `order_by_exprs`; ASC NULLs first, DESC NULLs last matching row engine; aggregate ORDER BY must resolve to a selected output; `NULLS FIRST/LAST`/`COLLATE` clauses fallback |
 | LIMIT / OFFSET | non-negative integer literals; either order | OFFSET applied after distinct/order, then LIMIT; OFFSET without LIMIT supported |
 
 Deliberately ineligible shapes fall back to the row SQL engine (planner returns
-`RowFallback { reason }`): joins, table/column aliases (`AS`), arithmetic/scalar expressions or
-functions in SELECT/WHERE/ORDER BY/HAVING, subqueries/IN/BETWEEN/LIKE, `HAVING` aggregates not
-selected, `COUNT(col)`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), `ORDER BY` source columns
-not in output, `NULL` comparison literals, multi-statement text, INSERT/UPDATE/DDL, unknown
-tables/columns, incompatible literals, syntax errors, and tables with non-binary column
-collations (row SQL remains authoritative; direct analytical queries reject non-binary
-collations fail-closed while materialization still stores rows/schema CRC). Ineligible SQL always falls back to
-the authoritative row engine with `RouteReason::SqlIneligible` + `fallback_reason` (including row
+`RowFallback { reason }`): joins between tables (including hybrid tables), table aliases or
+qualified column names, subqueries/`EXISTS`/`IN (SELECT ...)`, scalar boolean comparisons in
+SELECT outside `CASE` conditions (e.g. `SELECT (a > 1)`), multi-column/`DISTINCT` non-COUNT
+aggregates, nested aggregates, aggregate expressions not representable as simple
+column arguments, unselected HAVING aggregates, sparse/extra GROUP BY keys not selected,
+single aggregate ordering/selection interleaving (plain group items must precede aggregates
+in SELECT), `NULLS FIRST/LAST`/`COLLATE` syntax, set operations (`UNION`/`INTERSECT`/`EXCEPT`),
+`NULL` comparison literals, multi-statement text, INSERT/UPDATE/DDL, unknown tables/columns,
+incompatible literals, syntax errors, and tables with non-binary column collations (row SQL
+remains authoritative; direct analytical queries reject non-binary collations fail-closed while
+materialization still stores rows/schema CRC). Ineligible SQL always falls back to the
+authoritative row engine with `RouteReason::SqlIneligible` + `fallback_reason` (including row
 SQL errors/semantics); strict `Columnar`/`Cold` return `Unsupported`.
 
 Routing/consistency semantics:
@@ -526,9 +530,16 @@ Prototype limits (intentional):
   background materializer is single-target, serialized by the shared table handle, and
   policy-gated (no parallel materializer pool or spill path). Auto-refresh maintenance itself
   remains synchronous.
-- SQL routing is a conservative textual parser subset (no cached prepared plans, joins, aliases,
-  expressions/functions, unselected HAVING aggregates, subqueries, `COUNT(col)`, NULL comparison
-  literals, or set operations); ineligible SQL always falls back to the row engine.
+- SQL routing remains a conservative textual parser subset (no cached prepared plans, join
+  pushdown, table aliases/qualified names, subqueries, unselected HAVING aggregates,
+  scalar boolean projections outside CASE, `NULL` comparison literals, or set operations);
+  joins between tables always execute on the row engine. In wave 7, expressions (arithmetic,
+  scalar functions, `CASE`, `CAST`), `LIKE`/`ILIKE`, `IN`/`BETWEEN`, `IS [NOT] TRUE/FALSE`,
+  `COUNT(col)`, `COUNT(DISTINCT col)`, aliases, expression/ordinal/alias/source ORDER BY, and
+  expression GROUP BY/HAVING aliases route warm/cold; expression evaluation uses columnar scalar
+  kernels with an independent row oracle. For some shapes (e.g. `LIKE` over unselective text or
+  expression GROUP BY) columnar dynamic expression evaluation can be slower than the row SQL
+  engine on small/random data (see `docs/benchmarks-and-status.md` §4.3.4).
 - Cold reads use a bounded in-memory segment cache; cache hits still read/verify segment bytes
   to detect tampering, and multi-segment snapshots merge key maps per query. Cache bounds are
   configured per table in memory (no shared/process-global cache), and cold p50 can remain

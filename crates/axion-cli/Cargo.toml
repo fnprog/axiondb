@@ -12,7 +12,8 @@ path = "src/main.rs"
 [features]
 default = []
 lakehouse = ["dep:axion-lakehouse", "dep:axion-arrow"]
-lakehouse-parquet = ["lakehouse", "axion-arrow/parquet"]
+analytics-parquet = ["axion/analytics-parquet", "axion-arrow/parquet"]
+lakehouse-parquet = ["lakehouse", "axion-arrow/parquet", "analytics-parquet"]
 lakehouse-datafusion = ["lakehouse", "axion-arrow/datafusion"]
 
 [dependencies]
