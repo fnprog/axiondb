@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axion_hal::crc32c;
 
@@ -13,11 +14,15 @@ use crate::HaError;
 
 pub const STATE_FILE_NAME: &str = ".axion-ha-state";
 pub const LOG_FILE_NAME: &str = ".axion-ha-log";
+pub const SNAPSHOT_FILE_NAME: &str = ".axion-ha-snapshot";
 
 const STATE_MAGIC: u32 = 0x4158_4841; // AXHA
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const LOG_MAGIC: u32 = 0x4158_484C; // AXHL
 const LOG_VERSION: u32 = 1;
+const SNAPSHOT_MAGIC: u32 = 0x4158_4853; // AXHS
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_LEN: usize = 56;
 
 pub const ROLE_PRIMARY: u8 = 1;
 pub const ROLE_STANDBY: u8 = 2;
@@ -28,6 +33,16 @@ pub struct PendingApply {
     pub epoch: u64,
     pub lsn: u64,
     pub log_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SnapshotMeta {
+    pub index: u64,
+    pub lsn: u64,
+    pub log_epoch: u64,
+    pub bytes: u64,
+    pub crc32c: u32,
+    pub state_checksum: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +60,8 @@ pub struct NodeState {
     pub last_log_epoch: u64,
     pub local_lsn: u64,
     pub pending: Option<PendingApply>,
+    pub snapshot: Option<SnapshotMeta>,
+    pub compactions: u64,
 }
 
 impl NodeState {
@@ -63,6 +80,8 @@ impl NodeState {
             last_log_epoch: 0,
             local_lsn,
             pending: None,
+            snapshot: None,
+            compactions: 0,
         }
     }
 }
@@ -161,6 +180,19 @@ fn encode_state(state: &NodeState) -> Vec<u8> {
         }
         None => body.push(0),
     }
+    match &state.snapshot {
+        Some(snap) => {
+            body.push(1);
+            put_u64(&mut body, snap.index);
+            put_u64(&mut body, snap.lsn);
+            put_u64(&mut body, snap.log_epoch);
+            put_u64(&mut body, snap.bytes);
+            put_u32(&mut body, snap.crc32c);
+            put_u64(&mut body, snap.state_checksum);
+        }
+        None => body.push(0),
+    }
+    put_u64(&mut body, state.compactions);
     let crc = crc32c(&body);
     put_u32(&mut body, crc);
     body
@@ -179,7 +211,8 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
     if c.u32()? != STATE_MAGIC {
         return Err(HaError::Corrupt("bad HA state magic".to_string()));
     }
-    if c.u32()? != STATE_VERSION {
+    let version = c.u32()?;
+    if version != 1 && version != STATE_VERSION {
         return Err(HaError::Corrupt("unsupported HA state version".to_string()));
     }
     let node_id = c.string()?;
@@ -206,6 +239,23 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
     } else {
         None
     };
+    let (snapshot, compactions) = if version >= 2 {
+        let snapshot = if c.u8()? == 1 {
+            Some(SnapshotMeta {
+                index: c.u64()?,
+                lsn: c.u64()?,
+                log_epoch: c.u64()?,
+                bytes: c.u64()?,
+                crc32c: c.u32()?,
+                state_checksum: c.u64()?,
+            })
+        } else {
+            None
+        };
+        (snapshot, c.u64()?)
+    } else {
+        (None, 0)
+    };
     c.finish()?;
     Ok(NodeState {
         node_id,
@@ -221,6 +271,8 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
         last_log_epoch,
         local_lsn,
         pending,
+        snapshot,
+        compactions,
     })
 }
 
@@ -230,6 +282,10 @@ pub fn state_path(state_dir: &Path) -> PathBuf {
 
 pub fn log_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOG_FILE_NAME)
+}
+
+pub fn snapshot_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(SNAPSHOT_FILE_NAME)
 }
 
 pub fn load_state(state_dir: &Path) -> Result<Option<NodeState>, HaError> {
@@ -255,13 +311,16 @@ fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), HaError> {
     fs::create_dir_all(dir)
         .map_err(|e| HaError::Io(format!("failed to create {}: {e}", dir.display())))?;
     let tmp = dir.join(format!(
-        ".tmp-{}-{}",
+        ".tmp-{}-{}-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("ha"),
-        std::process::id()
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     {
         let mut f = OpenOptions::new()
@@ -347,6 +406,123 @@ pub fn reset_log(path: &Path) -> Result<(), HaError> {
     put_u32(&mut header, LOG_VERSION);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     write_atomic(parent, path, &header)
+}
+
+pub fn write_log_atomic(path: &Path, entries: &[LogEntry]) -> Result<(), HaError> {
+    let mut out = Vec::with_capacity(8);
+    put_u32(&mut out, LOG_MAGIC);
+    put_u32(&mut out, LOG_VERSION);
+    for entry in entries {
+        out.extend_from_slice(&encode_log_record(entry)?);
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    write_atomic(parent, path, &out)
+}
+
+pub fn log_file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn encode_snapshot_file(meta: &SnapshotMeta, payload: &[u8]) -> Result<Vec<u8>, HaError> {
+    if meta.bytes != payload.len() as u64 {
+        return Err(HaError::InvalidArgument(
+            "snapshot metadata length mismatch".to_string(),
+        ));
+    }
+    if crc32c(payload) != meta.crc32c {
+        return Err(HaError::Corrupt("snapshot payload CRC mismatch".to_string()));
+    }
+    let mut header = Vec::with_capacity(SNAPSHOT_HEADER_LEN);
+    put_u32(&mut header, SNAPSHOT_MAGIC);
+    put_u32(&mut header, SNAPSHOT_VERSION);
+    put_u64(&mut header, meta.index);
+    put_u64(&mut header, meta.lsn);
+    put_u64(&mut header, meta.log_epoch);
+    put_u64(&mut header, meta.bytes);
+    put_u64(&mut header, meta.state_checksum);
+    let header_crc = crc32c(&header);
+    put_u32(&mut header, header_crc);
+    put_u32(&mut header, meta.crc32c);
+    debug_assert_eq!(header.len(), SNAPSHOT_HEADER_LEN);
+    let mut out = header;
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub fn decode_snapshot_file(bytes: &[u8]) -> Result<(SnapshotMeta, Vec<u8>), HaError> {
+    if bytes.len() < SNAPSHOT_HEADER_LEN {
+        return Err(HaError::Corrupt("HA snapshot file too short".to_string()));
+    }
+    let mut c = Cursor::new(&bytes[..48]);
+    if c.u32()? != SNAPSHOT_MAGIC {
+        return Err(HaError::Corrupt("bad HA snapshot magic".to_string()));
+    }
+    if c.u32()? != SNAPSHOT_VERSION {
+        return Err(HaError::Corrupt("unsupported HA snapshot version".to_string()));
+    }
+    let index = c.u64()?;
+    let lsn = c.u64()?;
+    let log_epoch = c.u64()?;
+    let len = c.u64()?;
+    let state_checksum = c.u64()?;
+    let stored_header_crc = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+    if crc32c(&bytes[..48]) != stored_header_crc {
+        return Err(HaError::Corrupt("HA snapshot header CRC mismatch".to_string()));
+    }
+    let stored_payload_crc = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
+    let payload = &bytes[SNAPSHOT_HEADER_LEN..];
+    if payload.len() as u64 != len {
+        return Err(HaError::Corrupt("HA snapshot payload length mismatch".to_string()));
+    }
+    if crc32c(payload) != stored_payload_crc {
+        return Err(HaError::Corrupt("HA snapshot payload CRC mismatch".to_string()));
+    }
+    Ok((
+        SnapshotMeta {
+            index,
+            lsn,
+            log_epoch,
+            bytes: len,
+            crc32c: stored_payload_crc,
+            state_checksum,
+        },
+        payload.to_vec(),
+    ))
+}
+
+pub fn write_snapshot_file(
+    state_dir: &Path,
+    meta: &SnapshotMeta,
+    payload: &[u8],
+) -> Result<(), HaError> {
+    let bytes = encode_snapshot_file(meta, payload)?;
+    write_atomic(state_dir, &snapshot_file_path(state_dir), &bytes)
+}
+
+pub fn read_snapshot_file(
+    state_dir: &Path,
+) -> Result<Option<(SnapshotMeta, Vec<u8>)>, HaError> {
+    let path = snapshot_file_path(state_dir);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(decode_snapshot_file(&bytes)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HaError::Io(format!(
+            "failed to read HA snapshot {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+pub fn remove_snapshot_file(state_dir: &Path) -> Result<(), HaError> {
+    let path = snapshot_file_path(state_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(HaError::Io(format!(
+            "failed to remove HA snapshot {}: {err}",
+            path.display()
+        ))),
+    }
 }
 
 pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, HaError> {

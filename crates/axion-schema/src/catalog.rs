@@ -945,6 +945,28 @@ impl<E: Environment> TableEngine<E> {
         self.owned_env.is_some()
     }
 
+    /// Atomically replaces the committed engine state with a verified HA snapshot
+    /// at `snapshot_lsn` using the owned environment, refreshing schema/trigger caches.
+    pub fn install_snapshot_owned(
+        &mut self,
+        snapshot_lsn: u64,
+        bytes: &[u8],
+    ) -> Result<(), SchemaError> {
+        let Some(env) = self.owned_env.as_mut() else {
+            return Err(SchemaError::ParseError(
+                "TableEngine does not own an Environment".to_string(),
+            ));
+        };
+        self.store.install_snapshot_bytes(env, snapshot_lsn, bytes)?;
+        self.has_foreign_keys = self.validate_catalog()?;
+        let (has_functions, has_triggers) = self.detect_optional_entries()?;
+        self.has_functions = has_functions;
+        self.has_triggers = has_triggers;
+        self.schema_cache.replace(None);
+        self.txn_meta_cache = None;
+        Ok(())
+    }
+
     fn maybe_auto_flush(&mut self) -> Result<(), SchemaError> {
         if self.store.should_auto_flush() {
             if let Some(env) = self.owned_env.as_mut() {

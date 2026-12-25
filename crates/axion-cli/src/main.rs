@@ -195,8 +195,17 @@ pub(crate) fn print_usage() {
          \t--ha-quorum-timeout-ms <ms>      Max wait for quorum before fencing primary (default 5000)\n\
          \t--ha-io-timeout-ms <ms>          HA TCP connect/read/write timeout (default 5000)\n\
          \t--ha-token <token> | --ha-token-file <path> | --ha-token-env <var>  Shared HA RPC token\n\
+         \t--ha-tls-cert <pem> --ha-tls-key <pem> --ha-tls-ca <pem>  Enable TLS/mTLS on HA RPCs (fail closed; no plaintext fallback)\n\
+         \t--ha-tls-require                 Require mTLS client certificates (with --ha-tls-ca and client identity)\n\
+         \t--ha-tls-client-cert <pem> --ha-tls-client-key <pem>  Client certificate/key for outbound HA mTLS\n\
+         \t--ha-tls-server-name <name>      TLS SNI/verification name override (default: peer address host)\n\
+         \t--ha-compact-after-entries <n>   Auto checkpoint/compact HA log after n entries (0 disables, default 1024)\n\
+         \t--ha-compact-after-bytes <bytes> Auto checkpoint/compact HA log after n bytes (0 disables, default 64MiB)\n\
          \tAcknowledged SQL writes wait for the configured quorum (default majority). Standbys are read-only,\n\
          \tapply exact WAL frames under the engine lock, persist resume state, and discover promoted primaries.\n\
+         \tHA TLS enables rustls server/client verification; configured TLS with missing/bad cert/key/CA fails closed.\n\
+         \tLog compaction checkpoints the committed LSM state into .axion-ha-snapshot, advances base index/LSN,\n\
+         \tand compacts covered log entries; lagging standbys stream the snapshot in CRC32C-checked chunks and resume the tail.\n\
          \tFenced primaries reject SQL; promotion requires a majority vote (or explicit --ha-force-promote).\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tAPI keys and audit appends are synchronous; quota/metrics can lose up to state_flush_interval_ms on hard crash. QoS/session state stays in memory.\n\

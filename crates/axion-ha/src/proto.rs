@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
 
 pub const MSG_JOIN: u8 = 0x01;
@@ -14,7 +14,12 @@ pub const MSG_HELLO_OK: u8 = 0x81;
 pub const MSG_ENTRY: u8 = 0x82;
 pub const MSG_VOTE_OK: u8 = 0x83;
 pub const MSG_STATUS_OK: u8 = 0x84;
+pub const MSG_SNAPSHOT_START: u8 = 0x85;
+pub const MSG_SNAPSHOT_CHUNK: u8 = 0x86;
+pub const MSG_SNAPSHOT_END: u8 = 0x87;
 pub const MSG_ERROR: u8 = 0x7f;
+pub const SNAPSHOT_CHUNK_LEN: usize = 64 * 1024;
+pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const ERR_BAD_REQUEST: u16 = 1;
 pub const ERR_UNAUTHORIZED: u16 = 2;
@@ -382,6 +387,11 @@ pub struct NodeStatus {
     pub last_log_epoch: u64,
     pub local_lsn: u64,
     pub last_error: String,
+    pub log_entries: u64,
+    pub log_bytes: u64,
+    pub compactions: u64,
+    pub snapshot_index: u64,
+    pub snapshot_lsn: u64,
 }
 
 impl NodeStatus {
@@ -411,6 +421,11 @@ pub fn encode_status_reply(s: &NodeStatus) -> Vec<u8> {
     e.u64(s.last_log_epoch);
     e.u64(s.local_lsn);
     e.str(&s.last_error);
+    e.u64(s.log_entries);
+    e.u64(s.log_bytes);
+    e.u64(s.compactions);
+    e.u64(s.snapshot_index);
+    e.u64(s.snapshot_lsn);
     b
 }
 
@@ -429,9 +444,115 @@ pub fn decode_status_reply(body: &[u8]) -> Result<NodeStatus, String> {
         last_log_epoch: d.u64()?,
         local_lsn: d.u64()?,
         last_error: d.str()?,
+        log_entries: d.u64()?,
+        log_bytes: d.u64()?,
+        compactions: d.u64()?,
+        snapshot_index: d.u64()?,
+        snapshot_lsn: d.u64()?,
     };
     d.finish()?;
     Ok(s)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotStart {
+    pub epoch: u64,
+    pub base_index: u64,
+    pub base_lsn: u64,
+    pub base_log_epoch: u64,
+    pub total_len: u64,
+    pub crc32c: u32,
+    pub state_checksum: u64,
+    pub primary_id: String,
+}
+
+pub fn encode_snapshot_start(s: &SnapshotStart) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u16(PROTOCOL_VERSION);
+    e.u64(s.epoch);
+    e.u64(s.base_index);
+    e.u64(s.base_lsn);
+    e.u64(s.base_log_epoch);
+    e.u64(s.total_len);
+    e.u32(s.crc32c);
+    e.u64(s.state_checksum);
+    e.str(&s.primary_id);
+    b
+}
+
+pub fn decode_snapshot_start(body: &[u8]) -> Result<SnapshotStart, String> {
+    let mut d = Dec::new(body);
+    let ver = d.u16()?;
+    if ver != PROTOCOL_VERSION {
+        return Err(format!("unsupported HA protocol version {ver}"));
+    }
+    let s = SnapshotStart {
+        epoch: d.u64()?,
+        base_index: d.u64()?,
+        base_lsn: d.u64()?,
+        base_log_epoch: d.u64()?,
+        total_len: d.u64()?,
+        crc32c: d.u32()?,
+        state_checksum: d.u64()?,
+        primary_id: d.str()?,
+    };
+    d.finish()?;
+    Ok(s)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotChunk {
+    pub offset: u64,
+    pub crc32c: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn encode_snapshot_chunk(c: &SnapshotChunk) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u64(c.offset);
+    e.u32(c.crc32c);
+    e.bytes(&c.data);
+    b
+}
+
+pub fn decode_snapshot_chunk(body: &[u8]) -> Result<SnapshotChunk, String> {
+    let mut d = Dec::new(body);
+    let c = SnapshotChunk {
+        offset: d.u64()?,
+        crc32c: d.u32()?,
+        data: d.bytes()?,
+    };
+    d.finish()?;
+    Ok(c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotEnd {
+    pub base_index: u64,
+    pub total_len: u64,
+    pub crc32c: u32,
+}
+
+pub fn encode_snapshot_end(e: &SnapshotEnd) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut enc = Enc(&mut b);
+    enc.u64(e.base_index);
+    enc.u64(e.total_len);
+    enc.u32(e.crc32c);
+    b
+}
+
+pub fn decode_snapshot_end(body: &[u8]) -> Result<SnapshotEnd, String> {
+    let mut d = Dec::new(body);
+    let e = SnapshotEnd {
+        base_index: d.u64()?,
+        total_len: d.u64()?,
+        crc32c: d.u32()?,
+    };
+    d.finish()?;
+    Ok(e)
 }
 
 pub fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<std::net::TcpStream> {

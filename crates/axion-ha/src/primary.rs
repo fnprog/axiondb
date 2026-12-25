@@ -10,12 +10,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axion_hal::Environment;
+use axion_hal::{crc32c, Environment};
 use axion_schema::TableEngine;
 use axion_storage::{StorageEngine, WalFrame};
 
 use crate::proto::*;
 use crate::state::*;
+use crate::tls::{HaStream, HaTls};
 use crate::{constant_time_eq, HaConfig, HaError, HaRole, QuorumConfig};
 
 struct ReplicaSession {
@@ -46,6 +47,9 @@ pub struct PrimaryShared {
     pub(crate) io_timeout: Duration,
     pub(crate) state_dir: PathBuf,
     log_path: PathBuf,
+    tls: Option<HaTls>,
+    compact_after_entries: usize,
+    compact_after_bytes: u64,
     inner: Mutex<PrimaryInner>,
     cv: Condvar,
     shutdown: Arc<AtomicBool>,
@@ -116,6 +120,11 @@ impl PrimaryShared {
             last_log_epoch: inner.state.last_log_epoch,
             local_lsn: inner.local_lsn,
             last_error: inner.last_error.clone(),
+            log_entries: inner.entries.len() as u64,
+            log_bytes: log_file_len(&self.log_path),
+            compactions: inner.state.compactions,
+            snapshot_index: inner.state.snapshot.map(|s| s.index).unwrap_or(0),
+            snapshot_lsn: inner.state.snapshot.map(|s| s.lsn).unwrap_or(0),
         }
     }
 
@@ -309,14 +318,21 @@ impl PrimaryShared {
     }
 }
 
-fn send_error(stream: &mut TcpStream, code: u16, msg: &str) {
+fn send_error(stream: &mut HaStream, code: u16, msg: &str) {
     let _ = write_frame(stream, MSG_ERROR, &encode_error(code, msg));
 }
 
-fn handle_connection(shared: Arc<PrimaryShared>, mut stream: TcpStream) {
+fn handle_connection(shared: Arc<PrimaryShared>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(shared.io_timeout));
     let _ = stream.set_read_timeout(Some(shared.io_timeout));
+    let mut stream = match &shared.tls {
+        Some(tls) => match tls.accept(stream) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+        None => crate::tls::plain_stream(stream),
+    };
     let (tag, body) = match read_frame(&mut stream) {
         Ok(v) => v,
         Err(_) => return,
@@ -361,7 +377,42 @@ fn handle_connection(shared: Arc<PrimaryShared>, mut stream: TcpStream) {
     }
 }
 
-fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>) {
+fn send_snapshot(
+    stream: &mut HaStream,
+    start: &SnapshotStart,
+    payload: &[u8],
+) -> Result<(), HaError> {
+    if start.total_len != payload.len() as u64 || crc32c(payload) != start.crc32c {
+        return Err(HaError::Corrupt(
+            "snapshot metadata does not match payload".to_string(),
+        ));
+    }
+    write_frame(stream, MSG_SNAPSHOT_START, &encode_snapshot_start(start))
+        .map_err(|e| HaError::Io(format!("send snapshot start: {e}")))?;
+    for (idx, chunk) in payload.chunks(SNAPSHOT_CHUNK_LEN).enumerate() {
+        let offset = (idx * SNAPSHOT_CHUNK_LEN) as u64;
+        let frame = SnapshotChunk {
+            offset,
+            crc32c: crc32c(chunk),
+            data: chunk.to_vec(),
+        };
+        write_frame(stream, MSG_SNAPSHOT_CHUNK, &encode_snapshot_chunk(&frame))
+            .map_err(|e| HaError::Io(format!("send snapshot chunk: {e}")))?;
+    }
+    write_frame(
+        stream,
+        MSG_SNAPSHOT_END,
+        &encode_snapshot_end(&SnapshotEnd {
+            base_index: start.base_index,
+            total_len: start.total_len,
+            crc32c: start.crc32c,
+        }),
+    )
+    .map_err(|e| HaError::Io(format!("send snapshot end: {e}")))?;
+    Ok(())
+}
+
+fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) {
     let req = match decode_join(&body) {
         Ok(r) => r,
         Err(msg) => {
@@ -381,7 +432,12 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
         );
         return;
     }
-    let (reply, conn_id, stop) = {
+    enum JoinAction {
+        Resume(JoinReply, u64, Arc<AtomicBool>),
+        Snapshot(SnapshotStart, Vec<u8>),
+        Error(u16, String),
+    }
+    let action = {
         let mut inner = shared.lock();
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
@@ -449,7 +505,7 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
         };
         let Some((baseline_index, baseline_log_epoch, baseline_lsn)) = baseline else {
             let msg = format!(
-                "standby {} at index {} lsn {} cannot resume from primary base index {} lsn {} / last index {} lsn {}; restore a fresh backup (resnapshot required)",
+                "standby {} at index {} lsn {} cannot resume from primary base index {} lsn {} / last index {} lsn {}; snapshot bootstrap required",
                 req.node_id,
                 req.last_index,
                 req.local_lsn,
@@ -463,9 +519,54 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
                     .unwrap_or(inner.state.base_lsn)
             );
             inner.last_error = msg.clone();
+            let snapshot = if let Some(snap_meta) = inner.state.snapshot {
+                match read_snapshot_file(&shared.state_dir) {
+                    Ok(Some((meta, payload)))
+                        if meta == snap_meta
+                            && meta.index == inner.state.base_index
+                            && meta.lsn == inner.state.base_lsn
+                            && meta.log_epoch == inner.state.base_log_epoch =>
+                    {
+                        JoinAction::Snapshot(
+                            SnapshotStart {
+                                epoch: inner.state.epoch,
+                                base_index: meta.index,
+                                base_lsn: meta.lsn,
+                                base_log_epoch: meta.log_epoch,
+                                total_len: payload.len() as u64,
+                                crc32c: meta.crc32c,
+                                state_checksum: meta.state_checksum,
+                                primary_id: shared.node_id.clone(),
+                            },
+                            payload,
+                        )
+                    }
+                    Ok(_) => JoinAction::Error(
+                        ERR_INTERNAL,
+                        "HA snapshot file is missing or does not match committed state".to_string(),
+                    ),
+                    Err(err) => JoinAction::Error(
+                        ERR_INTERNAL,
+                        format!("HA snapshot unreadable: {err}"),
+                    ),
+                }
+            } else {
+                JoinAction::Error(ERR_RESNAPSHOT, msg)
+            };
             drop(inner);
-            send_error(&mut stream, ERR_RESNAPSHOT, &msg);
-            return;
+            match snapshot {
+                JoinAction::Snapshot(start, payload) => {
+                    if let Err(err) = send_snapshot(&mut stream, &start, &payload) {
+                        eprintln!("axion-ha primary: snapshot send to {} failed: {err}", req.node_id);
+                    }
+                    return;
+                }
+                JoinAction::Error(code, msg) => {
+                    send_error(&mut stream, code, &msg);
+                    return;
+                }
+                JoinAction::Resume(..) => unreachable!(),
+            }
         };
         inner.next_conn_id = inner.next_conn_id.wrapping_add(1).max(1);
         let conn_id = inner.next_conn_id;
@@ -496,40 +597,83 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
             baseline_lsn,
             primary_id: shared.node_id.clone(),
         };
-        (reply, conn_id, stop)
+        JoinAction::Resume(reply, conn_id, stop)
+    };
+    let JoinAction::Resume(reply, conn_id, stop) = action else {
+        return;
     };
     if write_frame(&mut stream, MSG_HELLO_OK, &encode_join_reply(&reply)).is_err() {
         shared.remove_session(&req.node_id, conn_id);
         return;
     }
-    let writer_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => {
-            shared.remove_session(&req.node_id, conn_id);
-            return;
-        }
-    };
-    let writer_shared = Arc::clone(&shared);
-    let writer_node = req.node_id.clone();
-    let writer = thread::spawn(move || {
-        session_writer(
-            writer_shared,
-            writer_node,
-            conn_id,
-            writer_stream,
-            reply.baseline_index,
-        );
-    });
-    let mut reader = stream;
-    let _ = reader.set_read_timeout(Some(Duration::from_millis(100)));
-    loop {
+    joined_session(
+        Arc::clone(&shared),
+        req.node_id.clone(),
+        conn_id,
+        Arc::clone(&stop),
+        stream,
+        reply.baseline_index,
+    );
+    shared.remove_session(&req.node_id, conn_id);
+    stop.store(true, Ordering::SeqCst);
+}
+
+fn joined_session(
+    shared: Arc<PrimaryShared>,
+    node_id: String,
+    conn_id: u64,
+    stop: Arc<AtomicBool>,
+    mut stream: HaStream,
+    baseline_index: u64,
+) {
+    let _ = stream.set_write_timeout(Some(shared.io_timeout));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
+    let mut sent = baseline_index;
+    'session: loop {
         if shared.shutdown.load(Ordering::SeqCst)
             || stop.load(Ordering::SeqCst)
             || shared.check_fenced().is_err()
         {
             break;
         }
-        match read_frame(&mut reader) {
+        // Push any newly committed entries.
+        loop {
+            let next = {
+                let inner = shared.lock();
+                let stop_alive = match inner.sessions.get(&node_id) {
+                    Some(s) if s.conn_id == conn_id && s.alive => Arc::clone(&s.stop),
+                    _ => return,
+                };
+                if stop_alive.load(Ordering::SeqCst)
+                    || inner.fenced_reason.is_some()
+                    || inner.state.fenced_primary
+                {
+                    return;
+                }
+                let Some(next_idx) = sent.checked_add(1) else {
+                    return;
+                };
+                if next_idx <= inner.state.base_index {
+                    return;
+                }
+                let pos = (next_idx - inner.state.base_index - 1) as usize;
+                inner.entries.get(pos).cloned()
+            };
+            let Some(entry) = next else {
+                break;
+            };
+            let frame = EntryFrame {
+                index: entry.index,
+                epoch: entry.epoch,
+                primary_lsn: entry.primary_lsn,
+                payload: entry.payload,
+            };
+            if write_frame(&mut stream, MSG_ENTRY, &encode_entry(&frame)).is_err() {
+                break 'session;
+            }
+            sent = entry.index;
+        }
+        match read_frame(&mut stream) {
             Ok((MSG_ACK, ack_body)) => {
                 if let Ok(ack) = decode_ack(&ack_body) {
                     let mut inner = shared.lock();
@@ -538,15 +682,14 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
                         ack.local_lsn == inner.state.base_lsn
                     } else if ack.last_index > inner.state.base_index {
                         let pos = (ack.last_index - inner.state.base_index - 1) as usize;
-                        inner
-                            .entries
-                            .get(pos)
-                            .is_some_and(|e| e.index == ack.last_index && e.primary_lsn == ack.local_lsn)
+                        inner.entries.get(pos).is_some_and(|e| {
+                            e.index == ack.last_index && e.primary_lsn == ack.local_lsn
+                        })
                     } else {
                         false
                     };
                     if ack_lsn_valid {
-                        if let Some(session) = inner.sessions.get_mut(&req.node_id) {
+                        if let Some(session) = inner.sessions.get_mut(&node_id) {
                             if session.conn_id == conn_id
                                 && session.epoch == ack.epoch
                                 && ack.epoch == current_epoch
@@ -576,73 +719,135 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>)
             Err(_) => break,
         }
     }
-    shared.remove_session(&req.node_id, conn_id);
-    stop.store(true, Ordering::SeqCst);
-    let _ = reader.shutdown(Shutdown::Both);
-    let _ = writer.join();
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn session_writer(
-    shared: Arc<PrimaryShared>,
-    node_id: String,
-    conn_id: u64,
-    mut stream: TcpStream,
-    baseline_index: u64,
-) {
-    let mut sent = baseline_index;
-    loop {
-        if shared.shutdown.load(Ordering::SeqCst) {
-            break;
+fn compact_with_engine<E>(
+    shared: &PrimaryShared,
+    engine: &Arc<Mutex<TableEngine<E>>>,
+) -> Result<Option<SnapshotMeta>, HaError>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    let guard = engine
+        .lock()
+        .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
+    let mut inner = shared.lock();
+    if let Some(reason) = &inner.fenced_reason {
+        return Err(HaError::Fenced(reason.clone()));
+    }
+    if inner.state.fenced_primary {
+        return Err(HaError::Fenced("primary is fenced".to_string()));
+    }
+    let lsn = inner.local_lsn;
+    if guard.store().latest_lsn() != lsn {
+        return Ok(None);
+    }
+    let index = inner.state.last_index;
+    if inner.entries.is_empty()
+        && inner.state.snapshot.is_some()
+        && inner.state.base_index == index
+        && inner.state.base_lsn == lsn
+    {
+        return Ok(inner.state.snapshot);
+    }
+    let log_epoch = inner
+        .entries
+        .last()
+        .map(|e| e.epoch)
+        .unwrap_or(inner.state.base_log_epoch);
+    let (snap_lsn, payload) = guard
+        .store()
+        .export_snapshot_bytes()
+        .map_err(|e| HaError::Io(format!("export HA snapshot: {e}")))?;
+    if snap_lsn != lsn {
+        return Ok(None);
+    }
+    let state_checksum = guard
+        .store()
+        .committed_state_checksum()
+        .map_err(|e| HaError::Io(format!("snapshot state checksum: {e}")))?;
+    let meta = SnapshotMeta {
+        index,
+        lsn: snap_lsn,
+        log_epoch,
+        bytes: payload.len() as u64,
+        crc32c: crc32c(&payload),
+        state_checksum,
+    };
+    drop(guard);
+    write_snapshot_file(&shared.state_dir, &meta, &payload)?;
+    let mut new_state = inner.state.clone();
+    new_state.base_index = meta.index;
+    new_state.base_lsn = meta.lsn;
+    new_state.base_log_epoch = meta.log_epoch;
+    new_state.snapshot = Some(meta);
+    new_state.compactions = new_state.compactions.saturating_add(1);
+    save_state(&shared.state_dir, &new_state)?;
+    let retained: Vec<LogEntry> = inner
+        .entries
+        .iter()
+        .filter(|e| e.index > meta.index)
+        .cloned()
+        .collect();
+    if let Err(err) = write_log_atomic(&shared.log_path, &retained) {
+        let reason = format!("failed to compact HA log: {err}");
+        inner.state = new_state;
+        shared.fence_primary_locked(&mut inner, &reason);
+        return Err(HaError::Io(reason));
+    }
+    inner.state = new_state;
+    inner.entries = retained;
+    for session in inner.sessions.values_mut() {
+        if session.alive && session.acked_index < meta.index {
+            session.alive = false;
+            session.stop.store(true, Ordering::SeqCst);
         }
-        let next = {
+    }
+    shared.cv.notify_all();
+    Ok(Some(meta))
+}
+
+fn compaction_loop<E>(
+    engine: Arc<Mutex<TableEngine<E>>>,
+    shared: Arc<PrimaryShared>,
+    shutdown: Arc<AtomicBool>,
+) where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    loop {
+        let mut slept = Duration::ZERO;
+        while slept < Duration::from_millis(25) {
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+            slept += Duration::from_millis(5);
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let needs = {
             let inner = shared.lock();
-            let stop = match inner.sessions.get(&node_id) {
-                Some(s) if s.conn_id == conn_id && s.alive => Arc::clone(&s.stop),
-                _ => return,
-            };
-            if stop.load(Ordering::SeqCst)
-                || inner.fenced_reason.is_some()
-                || inner.state.fenced_primary
-            {
-                return;
+            if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                continue;
             }
-            let Some(next_idx) = sent.checked_add(1) else {
-                return;
-            };
-            if next_idx <= inner.state.base_index {
-                return;
-            }
-            let pos = (next_idx - inner.state.base_index - 1) as usize;
-            match inner.entries.get(pos).cloned() {
-                Some(entry) => Some((entry, stop)),
-                None => {
-                    let (guard, _) = shared
-                        .cv
-                        .wait_timeout(inner, Duration::from_millis(100))
-                        .unwrap_or_else(|p| p.into_inner());
-                    drop(guard);
-                    None
+            let entries = inner.entries.len() as u64;
+            let bytes = log_file_len(&shared.log_path);
+            (shared.compact_after_entries > 0
+                && entries >= shared.compact_after_entries as u64)
+                || (shared.compact_after_bytes > 0 && bytes >= shared.compact_after_bytes)
+        };
+        if needs {
+            if let Err(err) = compact_with_engine(&shared, &engine) {
+                if !matches!(err, HaError::Fenced(_)) {
+                    eprintln!("axion-ha primary: log compaction failed: {err}");
                 }
             }
-        };
-        let Some((entry, stop)) = next else {
-            continue;
-        };
-        if stop.load(Ordering::SeqCst) || shared.check_fenced().is_err() {
-            break;
         }
-        let frame = EntryFrame {
-            index: entry.index,
-            epoch: entry.epoch,
-            primary_lsn: entry.primary_lsn,
-            payload: entry.payload,
-        };
-        if write_frame(&mut stream, MSG_ENTRY, &encode_entry(&frame)).is_err() {
-            break;
-        }
-        sent = entry.index;
     }
-    let _ = stream.shutdown(Shutdown::Both);
 }
 
 pub struct HaPrimary {
@@ -662,6 +867,7 @@ impl HaPrimary {
         E::File: Send,
     {
         let quorum = crate::validate_quorum(&cfg)?;
+        let tls = cfg.tls_settings().build()?;
         let (promote, force_promote) = match &cfg.role {
             HaRole::Primary {
                 promote,
@@ -755,7 +961,7 @@ impl HaPrimary {
                         last_index: state.last_index,
                         last_log_epoch: state.last_log_epoch,
                     };
-                    match crate::send_vote(&peer.addr, &req, cfg.io_timeout) {
+                    match crate::send_vote(&peer.addr, &req, cfg.io_timeout, tls.as_ref()) {
                         Ok(reply) => {
                             if reply.epoch > max_observed_epoch {
                                 max_observed_epoch = reply.epoch;
@@ -794,8 +1000,10 @@ impl HaPrimary {
             state.base_log_epoch = state.last_log_epoch;
             state.local_lsn = store_lsn;
             state.pending = None;
+            state.snapshot = None;
             save_state(&cfg.state_dir, &state)?;
             reset_log(&log_path(&cfg.state_dir))?;
+            remove_snapshot_file(&cfg.state_dir)?;
         } else {
             if state.fenced_primary {
                 return Err(HaError::Fenced(
@@ -819,11 +1027,50 @@ impl HaPrimary {
             }
         }
 
-        let mut entries = read_log(&log_path(&cfg.state_dir))?;
+        let log_path_buf = log_path(&cfg.state_dir);
+        let mut entries = read_log(&log_path_buf)?;
         let base_index = state.base_index;
         let base_lsn = state.base_lsn;
+        // Recover a crash after state/snapshot commit but before log compaction
+        // (or after compaction) by dropping entries covered by the base snapshot.
+        if entries.iter().any(|e| e.index <= base_index) {
+            if let Some(at_base) = entries.iter().find(|e| e.index == base_index) {
+                if at_base.primary_lsn != base_lsn {
+                    return Err(HaError::Corrupt(format!(
+                        "HA log entry at base index {base_index} has LSN {}, state base LSN is {base_lsn}",
+                        at_base.primary_lsn
+                    )));
+                }
+            }
+            entries.retain(|e| e.index > base_index);
+            write_log_atomic(&log_path_buf, &entries)?;
+        }
+        if let Some(snap) = &state.snapshot {
+            let Some((meta, _payload)) = read_snapshot_file(&cfg.state_dir)? else {
+                return Err(HaError::Corrupt(format!(
+                    "HA state references snapshot at index {} but snapshot file is missing",
+                    snap.index
+                )));
+            };
+            if meta != *snap
+                || meta.index != state.base_index
+                || meta.lsn != state.base_lsn
+                || meta.log_epoch != state.base_log_epoch
+            {
+                return Err(HaError::Corrupt(format!(
+                    "HA snapshot metadata mismatch for base index {} lsn {}",
+                    state.base_index, state.base_lsn
+                )));
+            }
+        }
         if let Some(first) = entries.first() {
             if first.index != base_index.saturating_add(1) {
+                if first.index > base_index.saturating_add(1) {
+                    return Err(HaError::Corrupt(format!(
+                        "HA log first index {} does not follow base index {base_index}",
+                        first.index
+                    )));
+                }
                 return Err(HaError::Corrupt(format!(
                     "HA log first index {} does not follow base index {base_index}",
                     first.index
@@ -932,6 +1179,9 @@ impl HaPrimary {
             io_timeout: cfg.io_timeout,
             state_dir: cfg.state_dir.clone(),
             log_path: log_path(&cfg.state_dir),
+            tls,
+            compact_after_entries: cfg.compact_after_entries,
+            compact_after_bytes: cfg.compact_after_bytes,
             inner: Mutex::new(PrimaryInner {
                 state,
                 entries,
@@ -948,7 +1198,12 @@ impl HaPrimary {
         let local_epoch = shared.lock().state.epoch;
         let probe_timeout = cfg.io_timeout.min(Duration::from_millis(250));
         for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
-            if let Ok(status) = crate::query_status(&peer.addr, &token, probe_timeout) {
+            if let Ok(status) = crate::query_status_tls(
+                &peer.addr,
+                &token,
+                probe_timeout,
+                shared.tls.as_ref(),
+            ) {
                 let competing = status.epoch > local_epoch
                     || (status.role == ROLE_PRIMARY
                         && status.node_id != cfg.node_id
@@ -1026,7 +1281,12 @@ impl HaPrimary {
                 .iter()
                 .filter(|p| p.id != probe_shared.node_id)
             {
-                if let Ok(status) = crate::query_status(&peer.addr, &probe_token, timeout) {
+                if let Ok(status) = crate::query_status_tls(
+                    &peer.addr,
+                    &probe_token,
+                    timeout,
+                    probe_shared.tls.as_ref(),
+                ) {
                     let competing = status.epoch > local_epoch
                         || (status.role == ROLE_PRIMARY
                             && status.node_id != probe_shared.node_id
@@ -1049,11 +1309,17 @@ impl HaPrimary {
                 }
             }
         });
+        let compact_engine = Arc::clone(&engine);
+        let compact_shared = Arc::clone(&shared);
+        let compact_shutdown = Arc::clone(&shutdown);
+        let compact_handle = thread::spawn(move || {
+            compaction_loop(compact_engine, compact_shared, compact_shutdown)
+        });
         Ok(Self {
             shared,
             shutdown,
             local_addr,
-            threads: vec![accept_handle, probe_handle],
+            threads: vec![accept_handle, probe_handle, compact_handle],
         })
     }
 
@@ -1071,6 +1337,19 @@ impl HaPrimary {
 
     pub fn replicate_frames(&self, frames: &[WalFrame]) -> Result<(), HaError> {
         self.shared.replicate_frames(frames)
+    }
+
+    /// Checkpoints the current committed engine state into a durable HA snapshot,
+    /// advances the log base, and compacts all log entries covered by the snapshot.
+    pub fn compact_log<E>(
+        &self,
+        engine: &Arc<Mutex<TableEngine<E>>>,
+    ) -> Result<Option<SnapshotMeta>, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        compact_with_engine(&self.shared, engine)
     }
 
     pub fn signal_shutdown(&self) {

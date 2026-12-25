@@ -460,6 +460,9 @@ dependencies = [
  "axion-pgwire",
  "axion-schema",
  "axion-storage",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
 ]
 
 [[package]]
