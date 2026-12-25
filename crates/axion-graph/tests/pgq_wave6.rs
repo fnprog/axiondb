@@ -215,7 +215,8 @@ fn scalar_expressions_functions_and_null_logic() {
         "RETURN nope(1) AS x",
         "RETURN missing AS x",
         "RETURN lower('a', 'b') AS x",
-        "RETURN count(DISTINCT 1) AS x",
+        "RETURN lower(DISTINCT 'a') AS x",
+        "RETURN count(DISTINCT *) AS x",
     ] {
         let err = execute_graph_sql(&mut g, bad).unwrap_err();
         assert!(matches!(err, GraphError::Sql(_)), "{bad:?} -> {err:?}");
@@ -658,13 +659,12 @@ fn prepared_normalized_and_planner_integration() {
 
     for bad_sql in [
         "PREPARE x AS MATCH (a) RETURN a",
-        "MATCH (a) RETURN DISTINCT a",
         "MATCH (a) WITH p, count(a) RETURN p",
-        "MATCH (a) RETURN a GROUP BY a",
-        "MATCH (a) RETURN a HAVING count(a) > 1",
-        "MATCH (a) RETURN CASE WHEN a.x THEN 1 ELSE 2 END",
-        "MATCH (a) RETURN a IN [1, 2]",
-        "MATCH (a) RETURN a LIKE 'x'",
+        "MATCH (a) RETURN a UNION MATCH (a) RETURN a, a",
+        "MATCH (a) RETURN 1 AS x UNION MATCH (a) RETURN 's' AS x",
+        "MATCH (a) RETURN count(sum(a)) AS x",
+        "MATCH (a) RETURN a GROUP BY nope",
+        "MATCH (a) RETURN a HAVING count(a) > 1 ORDER BY nope",
     ] {
         assert!(
             prepare_graph_sql(bad_sql).is_err(),

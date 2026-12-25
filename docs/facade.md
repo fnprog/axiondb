@@ -351,7 +351,7 @@ build.
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
-| `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ with mutations/transactions/prepared plans (`execute_graph_sql(_script)`, `plan_graph_sql`, `axion graph query|exec|plan`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no full Cypher/PGQ, no graph WAL/HA replication) |
+| `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ/Cypher-like engine (pattern-level SET/DELETE, DISTINCT/GROUP BY/HAVING, CASE/IN/LIKE/BETWEEN/IS, list/map indexing, correlated EXISTS, MERGE NODE/EDGE, label DDL with optional property schemas, `$param` bindings, WITH ORDER/LIMIT/OFFSET, UNION type checks, snapshot v2 catalog with v1 decode, mutations/transactions/prepared plans, CLI `axion graph query|exec|plan --param`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no SQL-table joins/full Cypher/general subqueries, no graph WAL/HA replication) |
 | `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections plus shared `HybridServerRouter` routing for PGWire/SQL HTTP/analytics/`axion serve` single-table SELECTs; writes/txns/row filters fall back to row engine |
 | `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP frontend over `SqlShardCluster` with disk shards/mirrored coordinator dirs (`cluster_http_addr`/`cluster_*` options); without sharded options, `cluster` remains the server+HA composition gate requiring complete HA config |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
@@ -483,9 +483,10 @@ Documented, not yet wired into `TableEngine`:
 - `cargo test -p axion --features graph` — graph facade capability gating, memory
   queries/capability mismatch, sidecar save/checkpoint/reopen/fresh-open persistence,
   corrupt-sidecar fail-closed open, manifest graph descriptor roundtrip, plus
-  `execute_graph_sql`/`plan_graph_sql` queries, planning, read-only rejection, and
-  reopened-sidecar SQL queries; default feature build confirms `graph` fails closed and
-  stays dependency-free.
+  `execute_graph_sql`/`plan_graph_sql` queries, planning, read-only rejection, reopened-
+  sidecar SQL queries, and wave7 DDL catalog/MERGE/pattern mutations/advanced query/
+  parameter/prepared/sidecar save-failure coverage; default feature build confirms `graph`
+  fails closed and stays dependency-free.
 - `cargo test -p axion-cli --test graph_cli` — `axion graph query|exec` against a saved
   `graph.snap` (MATCH/CALL/mutations/transactions/persistence), `axion graph plan`
   Graph/RowFallback diagnostics, malformed SQL failure, and embedded-profile capability

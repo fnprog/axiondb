@@ -309,3 +309,87 @@ fn graph_exec_mutations_transactions_and_plan() {
     assert!(!out.status.success());
     assert!(output_text(&out).contains("already exists"), "{}", output_text(&out));
 }
+
+#[test]
+fn graph_wave7_params_ddl_merge_and_new_clauses() {
+    let dir = TempDir::new("wave7");
+    let path = dir.path().to_str().unwrap();
+
+    let out = axion()
+        .args([
+            "graph",
+            "exec",
+            "--data-dir",
+            path,
+            "--sql",
+            "CREATE NODE TABLE Person (name TEXT NOT NULL, age INT); MERGE NODE 1 :Person {name: 'Alice', age: 30}; MERGE NODE 2 :Person {name: 'Bob', age: 25}; CREATE EDGE 10 :KNOWS FROM 1 TO 2;",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "exec failed: {}", output_text(&out));
+
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            path,
+            "--sql",
+            "MATCH (p:Person) WHERE p.name = $name SET p.age = p.age + $bump RETURN p.name AS n, p.age AS a",
+            "--param",
+            "name='Alice'",
+            "--param",
+            "bump=5",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "query failed: {}", output_text(&out));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "n\ta\n\"Alice\"\t35\n"
+    );
+
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            path,
+            "--sql",
+            "MATCH (p:Person) RETURN DISTINCT p.age >= 30 AS senior ORDER BY senior; MATCH (p:Person) WHERE EXISTS { (p)-[:KNOWS]->(f) } RETURN count(*) AS c HAVING count(*) > 0",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "query failed: {}", output_text(&out));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("senior\nfalse\ntrue"), "{stdout}");
+    assert!(stdout.contains("c\n1"), "{stdout}");
+
+    // Persisted catalog stays active across CLI invocations.
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            path,
+            "--sql",
+            "CREATE NODE 9 :Person {age: 1}",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(output_text(&out).contains("NOT NULL"), "{}", output_text(&out));
+
+    let out = axion()
+        .args([
+            "graph",
+            "plan",
+            "--sql",
+            "MATCH (p:Person) SET p.age = 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "plan failed: {}", output_text(&out));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("algorithm: pgq-pattern-mutation"), "{stdout}");
+}

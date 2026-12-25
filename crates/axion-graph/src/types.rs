@@ -329,6 +329,207 @@ impl Default for PageRankConfig {
     }
 }
 
+
+/// Declared property type for a graph label schema (strict variant matching; `Any` accepts all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LabelFieldType {
+    Any,
+    Int,
+    Float,
+    Bool,
+    Text,
+    Blob,
+    Date,
+    Timestamp,
+    TimestampTz,
+    Uuid,
+    Jsonb,
+    Array,
+    Inet,
+}
+
+impl LabelFieldType {
+    pub fn parse(word: &str) -> Option<Self> {
+        let upper = word.to_ascii_uppercase();
+        match upper.as_str() {
+            "ANY" => Some(Self::Any),
+            "INT" | "INTEGER" | "BIGINT" => Some(Self::Int),
+            "FLOAT" | "DOUBLE" | "REAL" => Some(Self::Float),
+            "BOOL" | "BOOLEAN" => Some(Self::Bool),
+            "TEXT" | "STRING" => Some(Self::Text),
+            "BLOB" | "BYTEA" => Some(Self::Blob),
+            "DATE" => Some(Self::Date),
+            "TIMESTAMP" => Some(Self::Timestamp),
+            "TIMESTAMPTZ" => Some(Self::TimestampTz),
+            "UUID" => Some(Self::Uuid),
+            "JSONB" | "JSON" => Some(Self::Jsonb),
+            "ARRAY" => Some(Self::Array),
+            "INET" => Some(Self::Inet),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::Int => "INT",
+            Self::Float => "FLOAT",
+            Self::Bool => "BOOL",
+            Self::Text => "TEXT",
+            Self::Blob => "BLOB",
+            Self::Date => "DATE",
+            Self::Timestamp => "TIMESTAMP",
+            Self::TimestampTz => "TIMESTAMPTZ",
+            Self::Uuid => "UUID",
+            Self::Jsonb => "JSONB",
+            Self::Array => "ARRAY",
+            Self::Inet => "INET",
+        }
+    }
+
+    pub fn accepts(self, value: &Value) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Int => matches!(value, Value::Int(_)),
+            Self::Float => matches!(value, Value::Float(_)),
+            Self::Bool => matches!(value, Value::Bool(_)),
+            Self::Text => matches!(value, Value::Text(_)),
+            Self::Blob => matches!(value, Value::Blob(_)),
+            Self::Date => matches!(value, Value::Date(_)),
+            Self::Timestamp => matches!(value, Value::Timestamp(_)),
+            Self::TimestampTz => matches!(value, Value::TimestampTz(_)),
+            Self::Uuid => matches!(value, Value::Uuid(_)),
+            Self::Jsonb => matches!(value, Value::Jsonb(_)),
+            Self::Array => matches!(value, Value::Array(_)),
+            Self::Inet => matches!(value, Value::Inet(_)),
+        }
+    }
+
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::Int => 1,
+            Self::Float => 2,
+            Self::Bool => 3,
+            Self::Text => 4,
+            Self::Blob => 5,
+            Self::Date => 6,
+            Self::Timestamp => 7,
+            Self::TimestampTz => 8,
+            Self::Uuid => 9,
+            Self::Jsonb => 10,
+            Self::Array => 11,
+            Self::Inet => 12,
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Any,
+            1 => Self::Int,
+            2 => Self::Float,
+            3 => Self::Bool,
+            4 => Self::Text,
+            5 => Self::Blob,
+            6 => Self::Date,
+            7 => Self::Timestamp,
+            8 => Self::TimestampTz,
+            9 => Self::Uuid,
+            10 => Self::Jsonb,
+            11 => Self::Array,
+            12 => Self::Inet,
+            _ => return None,
+        })
+    }
+}
+
+/// One declared property field in a label schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelField {
+    pub ty: LabelFieldType,
+    pub not_null: bool,
+}
+
+/// Optional fixed property schema attached to a declared node/edge label.
+///
+/// `constrained = false` means the label is declared but properties remain open (dynamic).
+/// `constrained = true` restricts properties to `fields` and validates types/nullability.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LabelSchema {
+    pub constrained: bool,
+    pub fields: BTreeMap<String, LabelField>,
+}
+
+impl LabelSchema {
+    pub fn open() -> Self {
+        Self::default()
+    }
+
+    pub fn constrained(fields: BTreeMap<String, LabelField>) -> Self {
+        Self {
+            constrained: true,
+            fields,
+        }
+    }
+
+    pub(crate) fn validate_properties(
+        &self,
+        element: &str,
+        label: &str,
+        properties: &BTreeMap<String, Value>,
+    ) -> GraphResult<()> {
+        if !self.constrained {
+            return Ok(());
+        }
+        for (key, value) in properties {
+            let Some(field) = self.fields.get(key) else {
+                return Err(crate::GraphError::InvalidProperty(format!(
+                    "{element} label `{label}` does not declare property `{key}`"
+                )));
+            };
+            if matches!(value, Value::Null) {
+                if field.not_null {
+                    return Err(crate::GraphError::InvalidProperty(format!(
+                        "{element} property `{key}` on label `{label}` must not be NULL"
+                    )));
+                }
+            } else if !field.ty.accepts(value) {
+                return Err(crate::GraphError::InvalidProperty(format!(
+                    "{element} property `{key}` on label `{label}` expects {}, got {}",
+                    field.ty.name(),
+                    value_variant_name(value)
+                )));
+            }
+        }
+        for (key, field) in &self.fields {
+            if field.not_null && !properties.contains_key(key) {
+                return Err(crate::GraphError::InvalidProperty(format!(
+                    "{element} property `{key}` on label `{label}` is NOT NULL and required"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn value_variant_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Int(_) => "INT",
+        Value::Float(_) => "FLOAT",
+        Value::Bool(_) => "BOOL",
+        Value::Text(_) => "TEXT",
+        Value::Blob(_) => "BLOB",
+        Value::Date(_) => "DATE",
+        Value::Timestamp(_) => "TIMESTAMP",
+        Value::TimestampTz(_) => "TIMESTAMPTZ",
+        Value::Uuid(_) => "UUID",
+        Value::Jsonb(_) => "JSONB",
+        Value::Array(_) => "ARRAY",
+        Value::Inet(_) => "INET",
+    }
+}
+
 /// Validate a property map and canonicalize -0.0 floats to +0.0.
 pub(crate) fn normalize_properties(
     properties: &BTreeMap<String, Value>,

@@ -311,3 +311,52 @@ fn os_env_reopen_persistence_and_corruption_rejection() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn legacy_v1_snapshot_without_label_catalog_decodes_and_reencodes_v2() {
+    use axion_graph::{Graph, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V1};
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u64.to_le_bytes()); // node count
+    payload.push(0); // Int id tag
+    payload.extend_from_slice(&7i64.to_le_bytes());
+    let label = b"Legacy";
+    payload.extend_from_slice(&(label.len() as u64).to_le_bytes());
+    payload.extend_from_slice(label);
+    payload.extend_from_slice(&0u64.to_le_bytes()); // no properties
+    payload.extend_from_slice(&0u64.to_le_bytes()); // no edges
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
+    bytes.push(SNAPSHOT_VERSION_V1);
+    bytes.extend_from_slice(&[0, 0, 0]);
+    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&axion_hal::crc32c(&payload).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+
+    let decoded = Graph::decode_snapshot(&bytes).unwrap();
+    assert_eq!(decoded.node_count(), 1);
+    assert_eq!(decoded.node(&GraphId::Int(7)).unwrap().label, "Legacy");
+    assert!(decoded.node_label_catalog().is_empty());
+    assert!(decoded.edge_label_catalog().is_empty());
+    assert_eq!(decoded.node(&GraphId::Int(7)).unwrap().properties.len(), 0);
+
+    let reencoded = decoded.encode_snapshot();
+    assert_eq!(reencoded[4], SNAPSHOT_VERSION);
+    assert_eq!(Graph::decode_snapshot(&reencoded).unwrap(), decoded);
+
+    // v1 payload with extra trailing catalog bytes fails closed.
+    let mut trailing_payload = payload.clone();
+    trailing_payload.extend_from_slice(&0u64.to_le_bytes());
+    let mut trailing = Vec::new();
+    trailing.extend_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
+    trailing.push(SNAPSHOT_VERSION_V1);
+    trailing.extend_from_slice(&[0, 0, 0]);
+    trailing.extend_from_slice(&(trailing_payload.len() as u64).to_le_bytes());
+    trailing.extend_from_slice(&axion_hal::crc32c(&trailing_payload).to_le_bytes());
+    trailing.extend_from_slice(&trailing_payload);
+    assert!(matches!(
+        Graph::decode_snapshot(&trailing),
+        Err(GraphError::CorruptSnapshot(_))
+    ));
+}

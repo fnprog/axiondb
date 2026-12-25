@@ -7,6 +7,7 @@
 //! mutations/commits auto-persist the sidecar for disk handles; explicit
 //! transactions keep changes staged until `COMMIT`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +21,9 @@ pub use axion_graph::{
     GraphSqlPlan, GraphSqlPlanStatement, GraphSqlResult, GraphSqlRoute, PreparedGraphSql,
 };
 use axion_hal::{Environment, IoError, OsEnv};
-use axion_schema::{QueryResult, SchemaError};
+#[cfg(feature = "sql-http")]
+use axion_schema::QueryResult;
+use axion_schema::{SchemaError, Value};
 
 use crate::{Axion, AxionError, CapabilityId};
 
@@ -108,6 +111,16 @@ impl GraphSqlService {
         sql: &str,
         read_only: bool,
     ) -> Result<GraphSqlScriptResult, SchemaError> {
+        let params = BTreeMap::new();
+        self.execute_sql_text_with_params(sql, read_only, &params)
+    }
+
+    fn execute_sql_text_with_params(
+        &self,
+        sql: &str,
+        read_only: bool,
+        params: &BTreeMap<String, axion_schema::Value>,
+    ) -> Result<GraphSqlScriptResult, SchemaError> {
         let prepared =
             axion_graph::prepare_graph_sql(sql).map_err(graph_error_to_schema)?;
         if read_only && prepared.is_mutating() {
@@ -120,7 +133,7 @@ impl GraphSqlService {
         })?;
         let before = graph.clone();
         let script = prepared
-            .execute_script(&mut graph)
+            .execute_script_with_params(&mut graph, params)
             .map_err(graph_error_to_schema)?;
         if script.mutated && !script.in_transaction {
             if let Some(sidecar) = &self.sidecar {
@@ -144,6 +157,49 @@ impl GraphSqlService {
         self.execute_sql_text(sql, read_only)
     }
 
+    /// Executes graph SQL with named parameter bindings (read-only denies mutations).
+    pub fn execute_with_params(
+        &self,
+        sql: &str,
+        read_only: bool,
+        params: &BTreeMap<String, axion_schema::Value>,
+    ) -> Result<GraphSqlScriptResult, SchemaError> {
+        self.execute_sql_text_with_params(sql, read_only, params)
+    }
+
+    /// Executes a pre-prepared graph SQL script with named parameter bindings.
+    pub fn execute_prepared_with_params(
+        &self,
+        prepared: &PreparedGraphSql,
+        read_only: bool,
+        params: &BTreeMap<String, axion_schema::Value>,
+    ) -> Result<GraphSqlScriptResult, SchemaError> {
+        if read_only && prepared.is_mutating() {
+            return Err(SchemaError::PermissionDenied(
+                "read-only mode denies graph mutation statements".to_string(),
+            ));
+        }
+        let mut graph = self.graph.lock().map_err(|_| {
+            SchemaError::Io(IoError::Other("graph mutex poisoned".to_string()))
+        })?;
+        let before = graph.clone();
+        let script = prepared
+            .execute_script_with_params(&mut graph, params)
+            .map_err(graph_error_to_schema)?;
+        if script.mutated && !script.in_transaction {
+            if let Some(sidecar) = &self.sidecar {
+                if let Err(err) = sidecar.save_graph(&graph) {
+                    *graph = before;
+                    return Err(SchemaError::Io(IoError::Other(format!(
+                        "graph sidecar save failed: {err}"
+                    ))));
+                }
+            }
+        }
+        Ok(script)
+    }
+
+    #[cfg(any(feature = "server", feature = "sql-http"))]
     fn in_transaction_locked(&self) -> bool {
         self.graph
             .lock()
@@ -381,13 +437,22 @@ impl Axion {
         &mut self,
         prepared: &PreparedGraphSql,
     ) -> Result<GraphSqlScriptResult, AxionError> {
+        let params = BTreeMap::new();
+        self.execute_prepared_graph_script_with_params(prepared, &params)
+    }
+
+    fn execute_prepared_graph_script_with_params(
+        &mut self,
+        prepared: &PreparedGraphSql,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<GraphSqlScriptResult, AxionError> {
         self.ensure_graph_enabled()?;
         if self.engine.is_none() {
             return Err(AxionError::Closed);
         }
         let before = self.graph.clone();
         let script = prepared
-            .execute_script(&mut self.graph)
+            .execute_script_with_params(&mut self.graph, params)
             .map_err(AxionError::from)?;
         if script.mutated && !script.in_transaction {
             if let Some(path) = self.path.clone() {
@@ -422,6 +487,33 @@ impl Axion {
         Ok(self.execute_prepared_graph_script(&prepared)?.results)
     }
 
+    /// Parses and executes one graph SQL script with named parameter bindings.
+    pub fn execute_graph_sql_with_params(
+        &mut self,
+        sql: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<GraphSqlResult, AxionError> {
+        let prepared = self.prepare_graph_sql(sql)?;
+        let script = self.execute_prepared_graph_script_with_params(&prepared, params)?;
+        script
+            .results
+            .into_iter()
+            .last()
+            .ok_or_else(|| AxionError::Graph(GraphError::Sql("empty graph SQL script".into())))
+    }
+
+    /// Parses and executes one graph SQL script with named parameter bindings and returns all results.
+    pub fn execute_graph_sql_script_with_params(
+        &mut self,
+        sql: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Vec<GraphSqlResult>, AxionError> {
+        let prepared = self.prepare_graph_sql(sql)?;
+        Ok(self
+            .execute_prepared_graph_script_with_params(&prepared, params)?
+            .results)
+    }
+
     /// Executes a prepared graph SQL script, returning the last statement result.
     pub fn execute_prepared_graph_sql(
         &mut self,
@@ -441,6 +533,32 @@ impl Axion {
         prepared: &PreparedGraphSql,
     ) -> Result<Vec<GraphSqlResult>, AxionError> {
         Ok(self.execute_prepared_graph_script(prepared)?.results)
+    }
+
+    /// Executes a prepared graph SQL script with named parameter bindings, returning the
+    /// last statement result.
+    pub fn execute_prepared_graph_sql_with_params(
+        &mut self,
+        prepared: &PreparedGraphSql,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<GraphSqlResult, AxionError> {
+        let script = self.execute_prepared_graph_script_with_params(prepared, params)?;
+        script
+            .results
+            .into_iter()
+            .last()
+            .ok_or_else(|| AxionError::Graph(GraphError::Sql("empty graph SQL script".into())))
+    }
+
+    /// Executes a prepared graph SQL script with named parameter bindings and returns all results.
+    pub fn execute_prepared_graph_sql_script_with_params(
+        &mut self,
+        prepared: &PreparedGraphSql,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Vec<GraphSqlResult>, AxionError> {
+        Ok(self
+            .execute_prepared_graph_script_with_params(prepared, params)?
+            .results)
     }
 
     /// Plans a SQL statement for the adaptive planner without executing it. Supported

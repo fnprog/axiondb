@@ -10,7 +10,11 @@ use crate::graph::Graph;
 use crate::types::GraphId;
 
 pub const SNAPSHOT_MAGIC: u32 = 0x4158_4752; // "AXGR"
-pub const SNAPSHOT_VERSION: u8 = 1;
+/// Current snapshot version. Version 2 adds the optional node/edge label schema catalog;
+/// version 1 snapshots (payload without catalog) still decode with an empty catalog.
+pub const SNAPSHOT_VERSION: u8 = 2;
+/// Legacy version accepted on decode for backward compatibility.
+pub const SNAPSHOT_VERSION_V1: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 3 + 8 + 4;
 
 fn push_u32(buf: &mut Vec<u8>, value: u32) {
@@ -102,6 +106,23 @@ fn push_properties(buf: &mut Vec<u8>, properties: &BTreeMap<String, Value>) {
     }
 }
 
+fn push_label_catalog(
+    buf: &mut Vec<u8>,
+    catalog: &BTreeMap<String, crate::types::LabelSchema>,
+) {
+    push_u64(buf, catalog.len() as u64);
+    for (label, schema) in catalog {
+        push_str(buf, label);
+        buf.push(u8::from(schema.constrained));
+        push_u64(buf, schema.fields.len() as u64);
+        for (name, field) in &schema.fields {
+            push_str(buf, name);
+            buf.push(field.ty.tag());
+            buf.push(u8::from(field.not_null));
+        }
+    }
+}
+
 fn encode_payload(graph: &Graph) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u64(&mut buf, graph.node_count() as u64);
@@ -118,6 +139,8 @@ fn encode_payload(graph: &Graph) -> Vec<u8> {
         push_id(&mut buf, &edge.to);
         push_properties(&mut buf, &edge.properties);
     }
+    push_label_catalog(&mut buf, &graph.node_label_catalog);
+    push_label_catalog(&mut buf, &graph.edge_label_catalog);
     buf
 }
 
@@ -263,6 +286,64 @@ impl<'a> Reader<'a> {
         }
         Ok(properties)
     }
+
+    fn read_bool(&mut self, what: &str) -> GraphResult<bool> {
+        match self.read_u8(what)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(GraphError::CorruptSnapshot(format!(
+                "invalid {what} boolean {other}"
+            ))),
+        }
+    }
+
+    fn read_label_catalog(
+        &mut self,
+        edge: bool,
+        graph: &mut Graph,
+    ) -> GraphResult<()> {
+        let what = if edge { "edge label catalog" } else { "node label catalog" };
+        let count = self.read_count(what)?;
+        for _ in 0..count {
+            let label = self.read_str("label name")?;
+            let constrained = self.read_bool("label constrained flag")?;
+            let field_count = self.read_count("label fields")?;
+            let mut fields = BTreeMap::new();
+            for _ in 0..field_count {
+                let name = self.read_str("label field name")?;
+                if name.is_empty() {
+                    return Err(GraphError::CorruptSnapshot(
+                        "label field name must not be empty".to_string(),
+                    ));
+                }
+                let tag = self.read_u8("label field type")?;
+                let ty = crate::types::LabelFieldType::from_tag(tag).ok_or_else(|| {
+                    GraphError::CorruptSnapshot(format!("unknown label field type tag {tag}"))
+                })?;
+                let not_null = self.read_bool("label field not-null flag")?;
+                if fields
+                    .insert(
+                        name.clone(),
+                        crate::types::LabelField { ty, not_null },
+                    )
+                    .is_some()
+                {
+                    return Err(GraphError::CorruptSnapshot(format!(
+                        "duplicate label field {name:?}"
+                    )));
+                }
+            }
+            graph.insert_decoded_label(
+                edge,
+                label,
+                crate::types::LabelSchema {
+                    constrained,
+                    fields,
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Graph {
@@ -298,7 +379,7 @@ impl Graph {
             )));
         }
         let version = header.read_u8("version")?;
-        if version != SNAPSHOT_VERSION {
+        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V1 {
             return Err(GraphError::CorruptSnapshot(format!(
                 "unsupported snapshot version {version}"
             )));
@@ -361,6 +442,32 @@ impl Graph {
                 .map_err(|err| {
                     GraphError::CorruptSnapshot(format!("invalid edge in snapshot: {err}"))
                 })?;
+        }
+        if version >= 2 {
+            reader.read_label_catalog(false, &mut graph)?;
+            reader.read_label_catalog(true, &mut graph)?;
+            for node in graph.nodes() {
+                if let Some(schema) = graph.node_label_catalog.get(&node.label) {
+                    schema
+                        .validate_properties("node", &node.label, &node.properties)
+                        .map_err(|err| {
+                            GraphError::CorruptSnapshot(format!(
+                                "inconsistent node label schema in snapshot: {err}"
+                            ))
+                        })?;
+                }
+            }
+            for edge in graph.edges() {
+                if let Some(schema) = graph.edge_label_catalog.get(&edge.label) {
+                    schema
+                        .validate_properties("edge", &edge.label, &edge.properties)
+                        .map_err(|err| {
+                            GraphError::CorruptSnapshot(format!(
+                                "inconsistent edge label schema in snapshot: {err}"
+                            ))
+                        })?;
+                }
+            }
         }
         if reader.remaining() != 0 {
             return Err(GraphError::CorruptSnapshot(format!(

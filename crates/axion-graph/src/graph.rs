@@ -6,7 +6,8 @@ use axion_schema::Value;
 
 use crate::error::{GraphError, GraphResult};
 use crate::types::{
-    normalize_properties, validate_id, validate_label, Direction, Edge, GraphId, Node,
+    normalize_properties, validate_id, validate_label, Direction, Edge, GraphId, LabelSchema,
+    Node,
 };
 
 /// CSR adjacency over dense node slots; each entry is a deterministic edge id.
@@ -80,6 +81,8 @@ pub struct GraphStats {
 pub(crate) struct GraphData {
     nodes: BTreeMap<GraphId, Node>,
     edges: BTreeMap<GraphId, Edge>,
+    node_label_catalog: BTreeMap<String, LabelSchema>,
+    edge_label_catalog: BTreeMap<String, LabelSchema>,
     version: u64,
 }
 
@@ -101,6 +104,8 @@ pub(crate) struct GraphTxn {
 pub struct Graph {
     pub(crate) nodes: BTreeMap<GraphId, Node>,
     pub(crate) edges: BTreeMap<GraphId, Edge>,
+    pub(crate) node_label_catalog: BTreeMap<String, LabelSchema>,
+    pub(crate) edge_label_catalog: BTreeMap<String, LabelSchema>,
     pub(crate) indices: Option<Indices>,
     version: u64,
     pub(crate) txn: Option<GraphTxn>,
@@ -114,7 +119,10 @@ impl Default for Graph {
 
 impl PartialEq for Graph {
     fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes && self.edges == other.edges
+        self.nodes == other.nodes
+            && self.edges == other.edges
+            && self.node_label_catalog == other.node_label_catalog
+            && self.edge_label_catalog == other.edge_label_catalog
     }
 }
 
@@ -123,6 +131,8 @@ impl Graph {
         Self {
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
+            node_label_catalog: BTreeMap::new(),
+            edge_label_catalog: BTreeMap::new(),
             indices: None,
             version: 0,
             txn: None,
@@ -211,6 +221,8 @@ impl Graph {
         GraphData {
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
+            node_label_catalog: self.node_label_catalog.clone(),
+            edge_label_catalog: self.edge_label_catalog.clone(),
             version: self.version,
         }
     }
@@ -218,6 +230,8 @@ impl Graph {
     pub(crate) fn restore_data(&mut self, data: GraphData) {
         self.nodes = data.nodes;
         self.edges = data.edges;
+        self.node_label_catalog = data.node_label_catalog;
+        self.edge_label_catalog = data.edge_label_catalog;
         self.version = data.version;
         self.indices = None;
     }
@@ -233,9 +247,12 @@ impl Graph {
     }
 
     pub(crate) fn txn_has_data_changes(&self) -> bool {
-        self.txn
-            .as_ref()
-            .is_some_and(|txn| txn.base.nodes != self.nodes || txn.base.edges != self.edges)
+        self.txn.as_ref().is_some_and(|txn| {
+            txn.base.nodes != self.nodes
+                || txn.base.edges != self.edges
+                || txn.base.node_label_catalog != self.node_label_catalog
+                || txn.base.edge_label_catalog != self.edge_label_catalog
+        })
     }
 
     pub(crate) fn mark_txn_aborted(&mut self) {
@@ -307,6 +324,8 @@ impl Graph {
         let snapshot = GraphData {
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
+            node_label_catalog: self.node_label_catalog.clone(),
+            edge_label_catalog: self.edge_label_catalog.clone(),
             version: self.version,
         };
         txn.savepoints.push((name.to_string(), snapshot));
@@ -356,6 +375,150 @@ impl Graph {
         Ok(())
     }
 
+
+    /// Declares a node label in the graph catalog. `None` declares an open label
+    /// (dynamic properties allowed); `Some(schema)` enforces a fixed property schema on
+    /// all existing and future nodes with this label. Fails if already declared or if
+    /// existing nodes violate the schema.
+    pub fn declare_node_label(
+        &mut self,
+        label: &str,
+        schema: Option<LabelSchema>,
+    ) -> GraphResult<()> {
+        validate_label(label)?;
+        if self.node_label_catalog.contains_key(label) {
+            return Err(GraphError::InvalidLabel(format!(
+                "node label `{label}` is already declared"
+            )));
+        }
+        let schema = schema.unwrap_or_else(LabelSchema::open);
+        if schema.constrained {
+            for name in schema.fields.keys() {
+                if name.is_empty() {
+                    return Err(GraphError::InvalidProperty(
+                        "label field name must not be empty".to_string(),
+                    ));
+                }
+            }
+            for node in self.nodes.values().filter(|node| node.label == label) {
+                schema.validate_properties("node", label, &node.properties)?;
+            }
+        }
+        self.node_label_catalog.insert(label.to_string(), schema);
+        self.touch();
+        Ok(())
+    }
+
+    /// Declares an edge label; see [`Graph::declare_node_label`].
+    pub fn declare_edge_label(
+        &mut self,
+        label: &str,
+        schema: Option<LabelSchema>,
+    ) -> GraphResult<()> {
+        validate_label(label)?;
+        if self.edge_label_catalog.contains_key(label) {
+            return Err(GraphError::InvalidLabel(format!(
+                "edge label `{label}` is already declared"
+            )));
+        }
+        let schema = schema.unwrap_or_else(LabelSchema::open);
+        if schema.constrained {
+            for name in schema.fields.keys() {
+                if name.is_empty() {
+                    return Err(GraphError::InvalidProperty(
+                        "label field name must not be empty".to_string(),
+                    ));
+                }
+            }
+            for edge in self.edges.values().filter(|edge| edge.label == label) {
+                schema.validate_properties("edge", label, &edge.properties)?;
+            }
+        }
+        self.edge_label_catalog.insert(label.to_string(), schema);
+        self.touch();
+        Ok(())
+    }
+
+    /// Drops a declared node label if no node still uses it.
+    pub fn drop_node_label(&mut self, label: &str) -> GraphResult<()> {
+        validate_label(label)?;
+        if !self.node_label_catalog.contains_key(label) {
+            return Err(GraphError::InvalidLabel(format!(
+                "node label `{label}` is not declared"
+            )));
+        }
+        let in_use = self.nodes.values().filter(|node| node.label == label).count();
+        if in_use > 0 {
+            return Err(GraphError::InvalidLabel(format!(
+                "cannot drop node label `{label}`: {in_use} node(s) still use it"
+            )));
+        }
+        self.node_label_catalog.remove(label);
+        self.touch();
+        Ok(())
+    }
+
+    /// Drops a declared edge label if no edge still uses it.
+    pub fn drop_edge_label(&mut self, label: &str) -> GraphResult<()> {
+        validate_label(label)?;
+        if !self.edge_label_catalog.contains_key(label) {
+            return Err(GraphError::InvalidLabel(format!(
+                "edge label `{label}` is not declared"
+            )));
+        }
+        let in_use = self.edges.values().filter(|edge| edge.label == label).count();
+        if in_use > 0 {
+            return Err(GraphError::InvalidLabel(format!(
+                "cannot drop edge label `{label}`: {in_use} edge(s) still use it"
+            )));
+        }
+        self.edge_label_catalog.remove(label);
+        self.touch();
+        Ok(())
+    }
+
+    pub fn node_label_schema(&self, label: &str) -> Option<&LabelSchema> {
+        self.node_label_catalog.get(label)
+    }
+
+    pub fn edge_label_schema(&self, label: &str) -> Option<&LabelSchema> {
+        self.edge_label_catalog.get(label)
+    }
+
+    pub fn node_label_catalog(&self) -> &BTreeMap<String, LabelSchema> {
+        &self.node_label_catalog
+    }
+
+    pub fn edge_label_catalog(&self) -> &BTreeMap<String, LabelSchema> {
+        &self.edge_label_catalog
+    }
+
+    /// Resets and loads a schema catalog entry; snapshot decode uses this after structural checks.
+    pub(crate) fn insert_decoded_label(
+        &mut self,
+        edge: bool,
+        label: String,
+        schema: LabelSchema,
+    ) -> GraphResult<()> {
+        validate_label(&label)?;
+        if label.is_empty() {
+            return Err(GraphError::CorruptSnapshot(
+                "schema label must not be empty".to_string(),
+            ));
+        }
+        let catalog = if edge {
+            &mut self.edge_label_catalog
+        } else {
+            &mut self.node_label_catalog
+        };
+        if catalog.insert(label.clone(), schema).is_some() {
+            return Err(GraphError::CorruptSnapshot(format!(
+                "duplicate label schema {label:?}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn add_node(
         &mut self,
         id: impl Into<GraphId>,
@@ -370,6 +533,9 @@ impl Graph {
         let label = label.into();
         validate_label(&label)?;
         let properties = normalize_properties(&properties)?;
+        if let Some(schema) = self.node_label_catalog.get(&label) {
+            schema.validate_properties("node", &label, &properties)?;
+        }
         self.nodes.insert(
             id.clone(),
             Node {
@@ -406,6 +572,9 @@ impl Graph {
             return Err(GraphError::NodeNotFound(to));
         }
         let properties = normalize_properties(&properties)?;
+        if let Some(schema) = self.edge_label_catalog.get(&label) {
+            schema.validate_properties("edge", &label, &properties)?;
+        }
         self.edges.insert(
             id.clone(),
             Edge {
@@ -422,6 +591,13 @@ impl Graph {
 
     pub fn set_node_label(&mut self, id: &GraphId, label: &str) -> GraphResult<()> {
         validate_label(label)?;
+        let existing = self
+            .nodes
+            .get(id)
+            .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
+        if let Some(schema) = self.node_label_catalog.get(label) {
+            schema.validate_properties("node", label, &existing.properties)?;
+        }
         let node = self
             .nodes
             .get_mut(id)
@@ -437,6 +613,13 @@ impl Graph {
         properties: BTreeMap<String, Value>,
     ) -> GraphResult<()> {
         let normalized = normalize_properties(&properties)?;
+        let existing = self
+            .nodes
+            .get(id)
+            .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
+        if let Some(schema) = self.node_label_catalog.get(&existing.label) {
+            schema.validate_properties("node", &existing.label, &normalized)?;
+        }
         let node = self
             .nodes
             .get_mut(id)
@@ -448,6 +631,13 @@ impl Graph {
 
     pub fn set_edge_label(&mut self, id: &GraphId, label: &str) -> GraphResult<()> {
         validate_label(label)?;
+        let existing = self
+            .edges
+            .get(id)
+            .ok_or_else(|| GraphError::EdgeNotFound(id.clone()))?;
+        if let Some(schema) = self.edge_label_catalog.get(label) {
+            schema.validate_properties("edge", label, &existing.properties)?;
+        }
         let edge = self
             .edges
             .get_mut(id)
@@ -463,6 +653,13 @@ impl Graph {
         properties: BTreeMap<String, Value>,
     ) -> GraphResult<()> {
         let normalized = normalize_properties(&properties)?;
+        let existing = self
+            .edges
+            .get(id)
+            .ok_or_else(|| GraphError::EdgeNotFound(id.clone()))?;
+        if let Some(schema) = self.edge_label_catalog.get(&existing.label) {
+            schema.validate_properties("edge", &existing.label, &normalized)?;
+        }
         let edge = self
             .edges
             .get_mut(id)
