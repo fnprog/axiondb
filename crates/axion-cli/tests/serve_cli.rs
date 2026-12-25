@@ -66,6 +66,17 @@ fn help_documents_serve_flags_and_config_schema() {
     );
     for flag in [
         "--config",
+        "--profile",
+        "--sql-http-addr",
+        "--sql-http-token",
+        "--sql-http-token-file",
+        "--sql-http-token-env",
+        "--sql-http-read-only",
+        "--sql-http-max-request-bytes",
+        "--sql-http-max-sql-bytes",
+        "--sql-http-max-result-rows",
+        "--sql-http-max-response-bytes",
+        "--sql-http-max-statements",
         "--state-flush-interval-ms",
         "--admin-token-file",
         "--admin-token-env",
@@ -179,6 +190,48 @@ fn invalid_config_exits_nonzero_before_binding_or_creating_data_dir() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unknown config key"), "{stderr}");
     assert!(!data_dir.exists(), "data dir created despite invalid config");
+}
+
+#[test]
+fn profile_and_sql_http_validation_fail_closed_before_bind() {
+    let dir = TempDir::new("profile_invalid");
+    for (extra, needle) in [
+        (r#""profile":"server,sync""#, "not compiled"),
+        (r#""profile":"embedded""#, "requires the `server` capability"),
+        (r#""profile":"server,nope""#, "invalid serve profile"),
+        (r#""sql_http_addr":"0.0.0.0:0""#, "non-loopback sql_http_addr"),
+        (r#""sql_http_token":"tok""#, "sql_http_addr is required"),
+        (
+            r#""sql_http_addr":"127.0.0.1:0","sql_http_max_result_rows":0"#,
+            "must be > 0",
+        ),
+        (
+            r#""sql_http_addr":"127.0.0.1:0","sql_http_token":"a","sql_http_token_env":"AXION_TEST_TOKEN""#,
+            "specify only one",
+        ),
+    ] {
+        let data_dir = dir.path().join(format!(
+            "data_{}",
+            needle.replace([' ', '`', '>', '='], "_")
+        ));
+        let config = write_config(
+            &dir,
+            &format!(
+                r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,{extra}}}"#,
+                serde_string(data_dir.to_str().unwrap())
+            ),
+        );
+        let output = axion()
+            .arg("serve")
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "expected failure for {extra}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(needle), "extra={extra} stderr={stderr}");
+        assert!(!data_dir.exists(), "data dir created for invalid config {extra}");
+    }
 }
 
 #[test]
@@ -880,6 +933,113 @@ fn online_backup_endpoint_works_while_serve_holds_data_lock() {
             assert_eq!(ids, vec![1, 2]);
         }
         _ => panic!("expected rows"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_and_sql_http_share_engine_and_sigterm_stops_both() {
+    let dir = TempDir::new("profile_http");
+    let data_dir = dir.path().join("data");
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"server,search","sql_http_addr":"127.0.0.1:0","sql_http_max_result_rows":50}}"#,
+            serde_string(data_dir.to_str().unwrap())
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut pg_line = String::new();
+    stdout.read_line(&mut pg_line).unwrap();
+    assert!(
+        pg_line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {pg_line:?}"
+    );
+    let pg_addr = pg_line
+        .split("listening on ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let mut http_line = String::new();
+    stdout.read_line(&mut http_line).unwrap();
+    assert!(
+        http_line.starts_with("AxionDB SQL HTTP listening on 127.0.0.1:"),
+        "unexpected SQL HTTP line: {http_line:?}"
+    );
+    let http_addr = http_line
+        .trim()
+        .strip_prefix("AxionDB SQL HTTP listening on ")
+        .unwrap()
+        .to_string();
+
+    let post_sql = |sql: &str| {
+        let body = format!("{{\"sql\":{}}}", serde_string(sql));
+        tcp_http(
+            &http_addr,
+            &format!(
+                "POST /query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    let mut pg = PgClient::connect(
+        TcpStream::connect(&pg_addr).unwrap(),
+        "postgres",
+        "axiondb",
+        false,
+    )
+    .unwrap();
+    assert!(pg
+        .query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(pg
+        .query("INSERT INTO items VALUES (1, 'from-pg');")
+        .unwrap()
+        .error
+        .is_none());
+    let response = post_sql("SELECT name FROM items WHERE id = 1");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.contains("from-pg"), "{response}");
+    let response = post_sql("INSERT INTO items VALUES (2, 'from-http')");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    let out = pg
+        .query("SELECT name FROM items WHERE id = 2;")
+        .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.rows, vec![vec![Some("from-http".to_string())]]);
+    pg.close().unwrap();
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

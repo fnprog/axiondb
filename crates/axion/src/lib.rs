@@ -8,6 +8,8 @@
 pub mod contracts;
 pub mod error;
 pub mod profile;
+#[cfg(any(feature = "server", feature = "sql-http"))]
+pub mod server;
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +26,8 @@ pub use profile::{
     capability, capability_registry, resolve_capabilities, resolve_profile, Capabilities,
     CapabilityDescriptor, CapabilityId, CapabilityStatus, Profile,
 };
+#[cfg(any(feature = "server", feature = "sql-http"))]
+pub use server::{AxionServer, ServeConfig};
 
 const ENGINE_PREFIX: &str = "axion";
 
@@ -202,6 +206,24 @@ impl Axion {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Consumes the facade handle and returns the owned disk-backed engine so
+    /// network frontends (`PgServer`, `SqlHttpServer`) can share it. In-memory
+    /// simulation handles cannot be served and return `MemoryBackendNotShareable`.
+    pub fn into_engine(self) -> Result<TableEngine<OsEnv>, AxionError> {
+        match self.engine {
+            Some(Engine::Disk(engine)) => Ok(engine),
+            Some(Engine::Memory(_)) => Err(AxionError::MemoryBackendNotShareable),
+            None => Err(AxionError::Closed),
+        }
+    }
+
+    /// Consumes the facade handle and starts the unified server surface for the
+    /// effective profile (this handle's profile unless `config.profile` overrides it).
+    #[cfg(any(feature = "server", feature = "sql-http"))]
+    pub fn serve(self, config: ServeConfig) -> Result<AxionServer, AxionError> {
+        AxionServer::from_axion(self, config)
     }
 }
 

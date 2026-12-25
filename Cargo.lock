@@ -386,6 +386,7 @@ dependencies = [
 name = "axion-cli"
 version = "0.1.0"
 dependencies = [
+ "axion",
  "axion-arrow",
  "axion-backup",
  "axion-codegen",
@@ -397,6 +398,7 @@ dependencies = [
  "axion-pgwire",
  "axion-schema",
  "axion-search",
+ "axion-sql-http",
  "axion-storage",
  "axion-wal",
 ]

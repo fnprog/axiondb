@@ -23,6 +23,12 @@ pub enum AxionError {
     /// `query` received a statement that did not produce rows.
     ExpectedRows,
     MemoryBackendNotReopenable,
+    /// Only disk-backed engines (`OsEnv`) can be handed to network frontends.
+    MemoryBackendNotShareable,
+    /// Invalid server configuration or unsupported endpoint/profile combination.
+    ServerConfig(String),
+    /// Server lifecycle failure (thread/spawn/lock).
+    Server(String),
 }
 
 impl fmt::Display for AxionError {
@@ -55,6 +61,11 @@ impl fmt::Display for AxionError {
             AxionError::MemoryBackendNotReopenable => {
                 write!(f, "in-memory database cannot be reopened")
             }
+            AxionError::MemoryBackendNotShareable => {
+                write!(f, "in-memory database cannot be shared with a server")
+            }
+            AxionError::ServerConfig(msg) => write!(f, "server configuration error: {msg}"),
+            AxionError::Server(msg) => write!(f, "server error: {msg}"),
         }
     }
 }
