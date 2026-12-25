@@ -274,8 +274,8 @@ It covers `point_select`, `indexed_range`, `aggregate_group_by`, `count_star`,
 state aggregates per engine. See [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md#43-inspirations-relational-sql-benchmark-postgresql-sqlite-turso-duckdb-axiondb)
 for methodology and measured results.
 
-Compare features borrowed from TigerBeetle, Kuzu, LanceDB, Dolt, and Zero with five sequential
-harnesses (methodology, observed local results, and caveats in
+Compare features borrowed from TigerBeetle, Kuzu, LanceDB, Dolt, Zero, Meilisearch, and Qdrant
+with seven sequential harnesses (methodology, observed local results, and caveats in
 [docs/inspiration-benchmarks.md](docs/inspiration-benchmarks.md)):
 
 ```sh
@@ -304,6 +304,20 @@ CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion
   --sync-bench-bin target/release/sync_bench --counts 1000,10000
 /tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_zero_sync.py \
   --counts 1000,10000 --workspace-dir /tmp/opencode/zero-bench --npm-cache /tmp/opencode/npm-cache
+
+# Meilisearch-style search features vs in-process Rust search_features_bench (needs Meilisearch binary)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+  cargo build --release -p axion-search --bin search_features_bench --bin vector_bench
+python3 scripts/bench_inspirations_search.py --self-check
+python3 scripts/bench_inspirations_search.py \
+  --meili-bin /path/to/meilisearch --search-bench-bin target/release/search_features_bench \
+  --n-list 1000,10000 --queries 100 --k 10 --json-out /tmp/bench-search.json
+
+# Qdrant HNSW style vector search vs axion-search vector_bench (needs Qdrant binary + numpy)
+python3 scripts/bench_inspirations_qdrant.py --self-check
+python3 scripts/bench_inspirations_qdrant.py \
+  --qdrant-bin /path/to/qdrant --vector-bench-bin target/release/vector_bench \
+  --n-list 1000,10000 --dims-list 32,64 --queries 100 --k 10 --json-out /tmp/bench-qdrant.json
 ```
 
 `scripts/zero_sync_app/` holds the minimal Zero schema/query/mutator API server and Node client

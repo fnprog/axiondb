@@ -611,3 +611,244 @@ cargo run -p axion-cli -- sim --cycles 100000 --seed 42
 /tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_sync.py --self-check
 /tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_zero_sync.py --self-check
 ```
+
+
+## Appendix A — Meilisearch/Qdrant-inspired search and vector benchmarks (2026-12-25)
+
+Two additional sequential deterministic harnesses benchmark search/vector features borrowed
+from Meilisearch and Qdrant on the same host and release build. JSON/Markdown outputs stayed
+outside the repository (`/tmp/opencode/insp-search.*`, `/tmp/opencode/insp-qdrant.*`).
+
+### Environment, binaries, and build
+
+- Host: Linux `7.3.7-2-cachyos` x86_64, 12 CPUs, ~15 GiB RAM; `/tmp` is tmpfs on this host.
+- Python: system `python3` `3.14.10` with `numpy 2.5.5` (the earlier `/tmp/opencode/insp-venv`
+  path was not present in this session; scripts use stdlib HTTP only plus numpy for Qdrant
+  brute-force recall/reference).
+- Meilisearch `1.60.2` (`meilisearch-linux-amd64`) at `/tmp/opencode/insp-bench/meilisearch`.
+- Qdrant `1.21.0` (`qdrant-x86_64-unknown-linux-musl`) at `/tmp/opencode/insp-bench/qdrant`.
+- Axion build (no new dependencies; `search_features_bench` and `vector_bench` use only
+  `axion-search`/`axion-schema`/`std`):
+
+```bash
+cd /tmp/opencode/axion-searchinsp
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-searchinsp \
+cargo build --release -p axion-search \
+  --bin search_features_bench --bin vector_bench --bin search_bench
+```
+
+### Commands
+
+```bash
+python3 scripts/bench_inspirations_search.py --self-check
+python3 scripts/bench_inspirations_search.py \
+  --n-list 1000,10000 --queries 100 --k 10 \
+  --meili-bin /tmp/opencode/insp-bench/meilisearch \
+  --search-bench-bin /tmp/opencode/axion-t-searchinsp/release/search_features_bench \
+  --json-out /tmp/opencode/insp-search.json \
+  --markdown-out /tmp/opencode/insp-search.md
+
+python3 scripts/bench_inspirations_qdrant.py --self-check
+python3 scripts/bench_inspirations_qdrant.py \
+  --n-list 1000,10000 --dims-list 32,64 --queries 100 --k 10 \
+  --qdrant-bin /tmp/opencode/insp-bench/qdrant \
+  --vector-bench-bin /tmp/opencode/axion-t-searchinsp/release/vector_bench \
+  --json-out /tmp/opencode/insp-qdrant.json \
+  --markdown-out /tmp/opencode/insp-qdrant.md
+```
+
+Each script starts its native server on an ephemeral localhost port with a temporary data dir,
+no auth/master key, verifies health, and terminates it in a `finally` block; all runs are
+sequential and single-client. Self-checks validate deterministic generation/checksum/percentile
+helpers and pass.
+
+### Dataset, methodology, and verification
+
+- **Shared deterministic dataset**: `N=1000/10000` documents; vector dimension 32 (Qdrant also
+  runs dimension 64), clusters 8, 100 queries, `k=10`, L2 metric. Vectors and queries use the
+  exact same LCG seed/formulas as `vector_bench`; Rust and Python FNV-1a-64 dataset/query
+  checksums were cross-checked and matched (`7c50437c9b524ba4` / `fef6f2c2a32ab574` at N=1000,
+  100 queries). Text templates (`alpha beta ... docNNNN codeNNN`, quick-brown-fox/vector/phoenix/
+  rare-keyword terms), metadata (`lang=en/fr/de/es`, `category=i%10`, `price=i%1000`), and geo
+  points (four city bases with deterministic ±0.05° jitter) are mirrored in Rust and Python.
+- **Axion `search_features_bench`** (new committed Rust binary, in-process):
+  `ingest_ms` times `SearchIndex::upsert` for all docs; `search_index_rebuild_ms` times explicit
+  `SearchIndex::rebuild` (BM25, exact vectors, bitmap filters); query workloads cover BM25,
+  narrow/broad metadata filters, term facets, regex (`phoenix[0-9]+`), geo radius/bbox, hybrid
+  RRF/weighted fusion, and vector exact/IVF (`auto ceil(sqrt(N))`, `nprobe=8`)/HNSW (`m=16`,
+  `ef_construction=100`, `ef_search=64`, quantization none). Every returned ID/count, filter,
+  facet distribution, regex match, geo distance/bbox, fusion ordering, and vector recall@10 is
+  verified.
+- **Meilisearch**: index settings `searchableAttributes=["text"]`,
+  `filterableAttributes=["lang","category","price","_geo"]`, `sortableAttributes=["price"]`,
+  `faceting.maxValuesPerFacet=100`; documents added in batches of 1,000 with task completion
+  awaited. Timed REST workloads: text search, filter `lang = en AND price < 500`, term facets
+  `category`/`lang`, sort `price:asc`, `_geoRadius(37.7749, -122.4194, 20000)`,
+  `_geoBoundingBox([37.85, -122.35], [37.70, -122.50])`. Verification checked document count,
+  hit counts/content, filter fields, exact facet distributions, sorted prices, and geo
+  coordinates (haversine/bbox). Meilisearch has no native full-text regex or vector search in
+  this setup (not paired); Axion has no separate sort API in `axion-search`.
+- **Qdrant**: collection `Euclid`, `hnsw_config` `m=16`, `ef_construct=100`,
+  `full_scan_threshold=10`, `optimizers_config.indexing_threshold=1` (to force HNSW indexing
+  and HNSW search at these small N rather than default full scan), payload indexes on
+  `lang` (keyword) and `price` (integer), query `hnsw_ef=64`. Points upserted in batches of
+  1,000 (`wait=true`), then optimizer wait measured until status green and
+  `indexed_vectors_count >= N`. Unfiltered and filtered (`lang=en AND price<500`) HNSW queries
+  measured; exact Qdrant filter count checked (`125`/`1250` matching expected); recall@k
+  computed against independent numpy brute-force top-k sets (unfiltered and masked filtered).
+  A Python/numpy per-query brute-force row is included as a reference only.
+- **Percentiles/timing**: nearest-rank p50/p95/p99 over 100 sequential queries. Axion latency is
+  in-process call time; Meilisearch/Qdrant latency is client-observed HTTP request/read time
+  (excluding JSON decode), including the server process/loopback stack. Server startup, Meili
+  index/settings setup, and Qdrant payload-index creation were untimed. Axion `ingest_ms` is
+  separate from explicit build; Meili indexing includes server-side index construction; Qdrant
+  reports upsert time and async HNSW build-wait separately.
+
+### Observed results — search features (Meilisearch vs Axion, 2026-12-25)
+
+#### Ingest / Build
+
+| N | Engine | Ingest (ms) | Docs/s | Index build (ms) | Verify |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,000 | axion-search | 0.660 | 1,516,012.89 | 16.461 | OK |
+| 1,000 | meilisearch | 37.878 | 26,400.24 | n/a | OK |
+| 10,000 | axion-search | 7.130 | 1,402,440.75 | 188.251 | OK |
+| 10,000 | meilisearch | 453.401 | 22,055.54 | n/a | OK |
+
+#### Queries
+
+| N | Engine | Workload | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Recall@k | Avg results | Verify |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1,000 | axion-search | bm25_fulltext | 9,932.70 | 0.0616 | 0.3212 | 0.3412 | n/a | 10.00 | OK |
+| 1,000 | axion-search | metadata_filter_narrow | 11,942.08 | 0.0818 | 0.0901 | 0.0951 | n/a | 10.00 | OK |
+| 1,000 | axion-search | metadata_filter_broad | 1,847.16 | 0.5168 | 0.7067 | 0.8972 | n/a | 10.00 | OK |
+| 1,000 | axion-search | facets_terms | 16,355.20 | 0.0577 | 0.0611 | 0.1754 | n/a | 14.00 | OK |
+| 1,000 | axion-search | regex | 362.99 | 2.7039 | 3.0207 | 3.7669 | n/a | 10.00 | OK |
+| 1,000 | axion-search | geo_radius | 6,712.13 | 0.1437 | 0.1808 | 0.1945 | n/a | 10.00 | OK |
+| 1,000 | axion-search | geo_bbox | 7,321.98 | 0.1325 | 0.1581 | 0.1819 | n/a | 10.00 | OK |
+| 1,000 | axion-search | hybrid_rrf | 5,450.90 | 0.1361 | 0.4392 | 0.5019 | n/a | 10.00 | OK |
+| 1,000 | axion-search | hybrid_weighted | 5,503.51 | 0.1380 | 0.4310 | 0.4473 | n/a | 10.00 | OK |
+| 1,000 | axion-search | vector_exact | 15,334.74 | 0.0613 | 0.0849 | 0.1015 | 1.0000 | 10.00 | OK |
+| 1,000 | axion-search | vector_ivf | 44,795.10 | 0.0201 | 0.0231 | 0.1116 | 0.8620 | 10.00 | OK |
+| 1,000 | axion-search | vector_hnsw | 9,784.94 | 0.0978 | 0.1195 | 0.1286 | 1.0000 | 10.00 | OK |
+| 1,000 | meilisearch | text_search | 913.53 | 1.0111 | 1.6137 | 1.9883 | n/a | 10.00 | OK |
+| 1,000 | meilisearch | metadata_filter | 1,190.13 | 0.6854 | 1.4711 | 2.2376 | n/a | 10.00 | OK |
+| 1,000 | meilisearch | facets_terms | 909.83 | 0.9468 | 1.6711 | 1.7426 | n/a | 14.00 | OK |
+| 1,000 | meilisearch | sort | 1,616.02 | 0.5748 | 0.7475 | 0.7896 | n/a | 10.00 | OK |
+| 1,000 | meilisearch | geo_radius | 1,631.98 | 0.5774 | 0.7899 | 0.8250 | n/a | 10.00 | OK |
+| 1,000 | meilisearch | geo_bbox | 1,662.58 | 0.5761 | 0.7638 | 0.8645 | n/a | 10.00 | OK |
+| 10,000 | axion-search | bm25_fulltext | 600.38 | 1.0558 | 5.3536 | 5.8829 | n/a | 10.00 | OK |
+| 10,000 | axion-search | metadata_filter_narrow | 779.07 | 1.2456 | 1.5012 | 1.8058 | n/a | 10.00 | OK |
+| 10,000 | axion-search | metadata_filter_broad | 139.83 | 7.0319 | 7.8816 | 8.9483 | n/a | 10.00 | OK |
+| 10,000 | axion-search | facets_terms | 1,166.38 | 0.7559 | 1.4557 | 1.6020 | n/a | 14.00 | OK |
+| 10,000 | axion-search | regex | 34.00 | 28.8948 | 32.9152 | 33.6180 | n/a | 10.00 | OK |
+| 10,000 | axion-search | geo_radius | 511.72 | 1.8713 | 2.6281 | 2.8424 | n/a | 10.00 | OK |
+| 10,000 | axion-search | geo_bbox | 503.48 | 1.9033 | 2.5248 | 3.0022 | n/a | 10.00 | OK |
+| 10,000 | axion-search | hybrid_rrf | 414.94 | 1.8242 | 6.1837 | 6.4349 | n/a | 10.00 | OK |
+| 10,000 | axion-search | hybrid_weighted | 405.63 | 1.8158 | 6.2855 | 6.6748 | n/a | 10.00 | OK |
+| 10,000 | axion-search | vector_exact | 1,457.35 | 0.6776 | 0.7321 | 0.7862 | 1.0000 | 10.00 | OK |
+| 10,000 | axion-search | vector_ivf | 5,478.41 | 0.2348 | 0.3175 | 0.3449 | 0.5730 | 10.00 | OK |
+| 10,000 | axion-search | vector_hnsw | 5,559.45 | 0.1785 | 0.1899 | 0.2016 | 0.9960 | 10.00 | OK |
+| 10,000 | meilisearch | text_search | 868.31 | 1.0050 | 1.9954 | 2.4952 | n/a | 10.00 | OK |
+| 10,000 | meilisearch | metadata_filter | 1,059.59 | 0.9265 | 1.2031 | 1.3074 | n/a | 10.00 | OK |
+| 10,000 | meilisearch | facets_terms | 1,709.89 | 0.5003 | 0.9544 | 1.1432 | n/a | 14.00 | OK |
+| 10,000 | meilisearch | sort | 1,287.39 | 0.7202 | 1.1268 | 1.2462 | n/a | 10.00 | OK |
+| 10,000 | meilisearch | geo_radius | 715.26 | 1.4010 | 1.7449 | 1.8224 | n/a | 10.00 | OK |
+| 10,000 | meilisearch | geo_bbox | 1,067.44 | 0.8872 | 1.2895 | 1.3623 | n/a | 10.00 | OK |
+
+### Observed results — vector search (Qdrant HNSW vs Axion `vector_bench`, 2026-12-25)
+
+#### Ingest / Index Build
+
+| N | Dims | Engine | Upsert (ms) | Docs/s | HNSW build wait (ms) | Filter count | Verify |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 1,000 | 32 | qdrant | 21.036 | 47,537.24 | 75.810 | 125 | OK |
+| 1,000 | 64 | qdrant | 30.047 | 33,281.65 | 142.762 | 125 | OK |
+| 10,000 | 32 | qdrant | 160.503 | 62,304.06 | 425.315 | 1250 | OK |
+| 10,000 | 64 | qdrant | 202.140 | 49,470.72 | 454.378 | 1250 | OK |
+
+#### Queries
+
+| N | Dims | Engine | Workload | Build (ms) | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Recall@k | Avg results | Verify |
+| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1,000 | 32 | axion-search | exact_flat | 0.133 | 15,492.25 | 0.0627 | 0.0733 | 0.0827 | 1.0000 | 10.00 | OK |
+| 1,000 | 32 | axion-search | ivf_auto_nprobe8 | 9.884 | 51,080.79 | 0.0191 | 0.0219 | 0.0261 | 0.8620 | 10.00 | OK |
+| 1,000 | 32 | axion-search | hnsw_m16_ef100_efs64 | 250.727 | 8,642.65 | 0.1126 | 0.1465 | 0.1990 | 1.0000 | 10.00 | OK |
+| 1,000 | 32 | qdrant | vector_hnsw_ef64 | 75.810 | 2,338.90 | 0.3585 | 0.7148 | 0.9481 | 1.0000 | 10.00 | OK |
+| 1,000 | 32 | qdrant | vector_filtered_hnsw_ef64 | 75.810 | 2,447.30 | 0.3936 | 0.5510 | 0.5978 | 1.0000 | 10.00 | OK |
+| 1,000 | 32 | numpy-reference | bruteforce_exact | n/a | 14,643.01 | 0.0667 | 0.0802 | 0.0838 | 1.0000 | 10.00 | OK |
+| 1,000 | 64 | axion-search | exact_flat | 0.268 | 7,492.02 | 0.1302 | 0.1498 | 0.1563 | 1.0000 | 10.00 | OK |
+| 1,000 | 64 | axion-search | ivf_auto_nprobe8 | 18.017 | 40,809.01 | 0.0241 | 0.0261 | 0.0306 | 0.8840 | 10.00 | OK |
+| 1,000 | 64 | axion-search | hnsw_m16_ef100_efs64 | 339.892 | 8,121.08 | 0.1224 | 0.1300 | 0.1328 | 1.0000 | 10.00 | OK |
+| 1,000 | 64 | qdrant | vector_hnsw_ef64 | 142.762 | 1,995.78 | 0.4946 | 0.6911 | 0.7884 | 1.0000 | 10.00 | OK |
+| 1,000 | 64 | qdrant | vector_filtered_hnsw_ef64 | 142.762 | 2,294.59 | 0.4024 | 0.5675 | 1.2443 | 1.0000 | 10.00 | OK |
+| 1,000 | 64 | numpy-reference | bruteforce_exact | n/a | 12,463.09 | 0.0773 | 0.0880 | 0.1001 | 1.0000 | 10.00 | OK |
+| 10,000 | 32 | axion-search | exact_flat | 2.566 | 1,227.68 | 0.7760 | 1.1629 | 1.2767 | 1.0000 | 10.00 | OK |
+| 10,000 | 32 | axion-search | ivf_auto_nprobe8 | 305.793 | 5,528.64 | 0.2360 | 0.3265 | 0.3504 | 0.5730 | 10.00 | OK |
+| 10,000 | 32 | axion-search | hnsw_m16_ef100_efs64 | 4,059.786 | 5,259.34 | 0.1831 | 0.2268 | 0.2555 | 0.9960 | 10.00 | OK |
+| 10,000 | 32 | qdrant | vector_hnsw_ef64 | 425.315 | 2,498.95 | 0.3583 | 0.6632 | 0.8593 | 1.0000 | 10.00 | OK |
+| 10,000 | 32 | qdrant | vector_filtered_hnsw_ef64 | 425.315 | 2,400.42 | 0.4309 | 0.5434 | 0.5791 | 0.9940 | 10.00 | OK |
+| 10,000 | 32 | numpy-reference | bruteforce_exact | n/a | 1,624.00 | 0.5797 | 0.7155 | 0.9211 | 1.0000 | 10.00 | OK |
+| 10,000 | 64 | axion-search | exact_flat | 2.180 | 1,071.98 | 0.9228 | 1.0175 | 1.1163 | 1.0000 | 10.00 | OK |
+| 10,000 | 64 | axion-search | ivf_auto_nprobe8 | 1,040.460 | 14,029.45 | 0.0755 | 0.1165 | 0.1269 | 0.7200 | 10.00 | OK |
+| 10,000 | 64 | axion-search | hnsw_m16_ef100_efs64 | 4,906.776 | 3,376.60 | 0.2902 | 0.3418 | 0.3610 | 0.9570 | 10.00 | OK |
+| 10,000 | 64 | qdrant | vector_hnsw_ef64 | 454.378 | 1,937.15 | 0.5143 | 0.8221 | 1.1446 | 0.9970 | 10.00 | OK |
+| 10,000 | 64 | qdrant | vector_filtered_hnsw_ef64 | 454.378 | 2,527.62 | 0.3508 | 0.5535 | 0.6037 | 0.9860 | 10.00 | OK |
+| 10,000 | 64 | numpy-reference | bruteforce_exact | n/a | 1,368.06 | 0.7053 | 0.8887 | 0.9964 | 1.0000 | 10.00 | OK |
+
+### Cross-stack caveats and limitations
+
+- **Different stacks**: Axion `search_features_bench`/`vector_bench` are in-process release Rust
+  calls; Meilisearch and Qdrant are native HTTP/JSON servers driven sequentially from Python
+  stdlib `http.client`. Meili/Qdrant p50/p95/p99 include HTTP/loopback/JSON request overhead and
+  server architecture; Axion timings have no client/server split. Qdrant/numpy reference timing
+  is Python/numpy only and is not a fair engine comparison.
+- **Algorithms/configs differ**: Axion IVF/HNSW are deterministic in-crate implementations;
+  Qdrant uses its own HNSW with optimized/configurable segment behavior. Small-N thresholds were
+  explicitly lowered (`indexing_threshold=1`, `full_scan_threshold=10`) to force Qdrant HNSW;
+  Axion HNSW/IVF configs match `vector_bench`. Recall/latency can vary with ef/nprobe/config,
+  dataset seed, and N; results are local engineering baselines, not universal claims.
+- **Feature coverage asymmetry**: Meilisearch owns sort (Axion `axion-search` has no sort API in
+  this benchmark), Axion owns regex and vector search (not paired here), and Meilisearch's
+  indexed search is tuned/compressed while Axion rebuilds in-memory indexes. At 1k rows Axion's
+  in-process p50 was lower than Meilisearch's HTTP-inclusive p50 for text/filter/facet/geo; at
+  10k rows Meilisearch's p50 was lower on those four (roughly flat with N), while Axion's
+  hybrid/regex/vector rows are unpaired with Meilisearch. Qdrant recall stayed in
+  `0.986`–`1.000` (lowest was filtered 64-dim at 10k), while Axion HNSW recall was
+  `0.957`–`1.000` and Axion IVF dropped to `0.573`/`0.720` at 10k (nprobe=8).
+- **Storage/durability**: Both servers and Axion used temporary `/tmp` storage (tmpfs on this
+  host); no fsync/physical-disk durability, concurrency, persistence/reopen, or crash tests were
+  benchmarked. Index sizes/stats and setup latencies were recorded in JSON outputs but are not
+  all expanded in these tables.
+- **No Docker pulled**: Binaries were downloaded directly to `/tmp/opencode/insp-bench`;
+  `/tmp/opencode/insp-venv` was absent, so system Python 3.14.10 with numpy was used. No root
+  disk usage beyond normal repo edits.
+
+### Validation run (this branch, 2026-12-25)
+
+```bash
+cd /tmp/opencode/axion-searchinsp
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-searchinsp cargo test -p axion-search
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-searchinsp cargo test --workspace
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-searchinsp \
+cargo run -p axion-cli -- sim --cycles 100000 --seed 42
+```
+
+`cargo test -p axion-search` passed (including new `search_features_bench` 2 tests and
+`vector_bench` 1 test), `cargo test --workspace` passed, and the sim printed
+`AxionDB WAL DST PASSED` (`seed: 42`, `ops: 100000`, `epochs: 400`, `crashes: 13102`,
+`elapsed_ms: 1128`). Self-checks passed:
+
+```bash
+python3 scripts/bench_inspirations_search.py --self-check
+python3 scripts/bench_inspirations_qdrant.py --self-check
+/tmp/opencode/axion-t-searchinsp/release/search_features_bench --self-check
+/tmp/opencode/axion-t-searchinsp/release/vector_bench --self-check
+```

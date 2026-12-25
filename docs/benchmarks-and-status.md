@@ -613,11 +613,12 @@ Inserted-row throughput (`rows/s`) from the 10k run:
   repository; `python3 scripts/bench_inspirations_sql.py --self-check` validates plan determinism
   and normalization/percentile helpers with stdlib only.
 
-## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero)
+## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero, Meilisearch, Qdrant)
 
-Five additional reproducible sequential harnesses benchmark features borrowed from other
-databases/sync systems on this Linux host; full methodology, commands, observed results, and
-limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
+Seven additional reproducible sequential harnesses benchmark features borrowed from other
+databases/search systems on this Linux host; full methodology, commands, observed results, and
+limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md) (Meilisearch and
+Qdrant additions are in Appendix A).
 
 - **`scripts/bench_inspirations_ledger.py`** — TigerBeetle native ledger (`tigerbeetle format`/
   `start --development` single node on a temporary `/dev/shm` file, driven through the
@@ -647,6 +648,23 @@ limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
   `1.000`/`0.996` (HNSW build `233.279`/`3,976.313 ms`). LanceDB query latency includes Python
   binding/Arrow conversion; all queries verified; no filtered/persistence/concurrency vector
   benchmarks were run.
+- **`scripts/bench_inspirations_search.py` + `crates/axion-search/src/bin/search_features_bench.rs`**
+  and **`scripts/bench_inspirations_qdrant.py`** — Meilisearch 1.60.2 / Qdrant 1.21.0 binaries on
+  ephemeral localhost ports (temporary data dirs, no auth, stdlib HTTP) vs in-process Axion
+  search/vector benches on a shared deterministic N=1000/10000 dataset (text/metadata/geo/facets
+  + dims 32/64 clustered L2 vectors, cross-checked FNV-1a-64 checksums). Observed 1k/10k p50:
+  Axion BM25 `0.0616`/`1.0558 ms` vs Meilisearch text `1.0111`/`1.0050 ms`; Axion narrow filter
+  `0.0818`/`1.2456 ms` vs Meili `0.6854`/`0.9265 ms`; Axion facets `0.0577`/`0.7559 ms` vs Meili
+  `0.9468`/`0.5003 ms`; Axion geo radius `0.1437`/`1.8713 ms` vs Meili `0.5774`/`1.4010 ms`;
+  Meili sort `0.5748`/`0.7202 ms`; Axion regex `2.7039`/`28.8948 ms`, hybrid RRF
+  `0.1361`/`1.8242 ms`, vector exact `0.0613`/`0.6776 ms` (recall 1.0), IVF
+  `0.0201`/`0.2348 ms` (recall `0.862`/`0.573`), HNSW `0.0978`/`0.1785 ms` (recall
+  `1.000`/`0.996`); ingest Axion `0.660`/`7.130 ms` vs Meili `37.878`/`453.401 ms`. Qdrant
+  upsert+HNSW wait at 10k dims 32/64: `160.5`+`425.3` / `202.1`+`454.4 ms`; Qdrant HNSW p50 at
+  10k dims 32/64 `0.3583`/`0.5143 ms` recall `1.000`/`0.997` (filtered p50
+  `0.4309`/`0.3508 ms` recall `0.994`/`0.986`) vs Axion HNSW p50 `0.1831`/`0.2902 ms` recall
+  `0.996`/`0.957`. Cross-stack caveat: in-process Rust vs native HTTP/JSON servers with
+  loopback overhead; unpaired Meili/Axion features (regex/vector vs sort) documented.
 - **`scripts/bench_inspirations_versioning.py` + `crates/axion-lakehouse/src/bin/lakehouse_version_bench.rs`**
   — deterministic N=1,000/10,000 `events` rows (`splitmix64`, shared FNV-1a-64 checksums) comparing
   Dolt 2.9.1 `dolt sql-server` (MySQL protocol/pymysql: initial load + `DOLT_COMMIT`, 50
