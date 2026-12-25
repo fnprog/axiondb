@@ -589,6 +589,41 @@ Inserted-row throughput (`rows/s`) from the 10k run:
   repository; `python3 scripts/bench_inspirations_sql.py --self-check` validates plan determinism
   and normalization/percentile helpers with stdlib only.
 
+## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB)
+
+Three additional reproducible sequential harnesses benchmark features borrowed from other
+databases on this Linux host; full methodology, commands, observed results, and limitations are
+in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
+
+- **`scripts/bench_inspirations_ledger.py`** — TigerBeetle native ledger (`tigerbeetle format`/
+  `start --development` single node on a temporary `/dev/shm` file, driven through the
+  interactive REPL with PTY cursor-response emulation, batches of up to 5 transfers) vs AxionDB
+  SQL `BEGIN; 2×UPDATE accounts; INSERT transfer; COMMIT` over PGWire. Observed at 1,000/10,000
+  transfers: AxionDB `6,888.19`/`9,477.06` transfers/s (p50 `0.1397`/`0.0909 ms`),
+  TigerBeetle REPL `2,262.10`/`2,242.97` transfers/s by command-latency (`295.52`/`295.05`
+  transfers/s wall including ~15 ms/command REPL handshake; per-5-transfer command p50
+  `2.1792`/`2.1681 ms`). Both verified final account sums/balances and transfer rows. Cross-stack
+  caveat: native ledger/REPL/JSON client vs SQL multi-statement transaction, `--development`
+  tmpfs storage vs Axion temp dir on tmpfs.
+- **`scripts/bench_inspirations_graph.py`** — Kuzu embedded Python `Parent`/`Child` node tables
+  plus `HAS_PARENT` relationship vs AxionDB SQL indexed parent/child `INNER JOIN`, using the
+  same `axion-sql-bench` `join_lookup` splitmix64 dataset/query formulas and full ordered-row
+  verification. Observed for 1,000/10,000 rows (`join_lookup`): Kuzu `829.71`/`554.76` ops/s
+  (p50 `1.1376`/`1.7796 ms`), AxionDB `11,082.99`/`20,311.81` ops/s (p50 `0.0851`/`0.0472 ms`);
+  filtered (`val >= 500000`) variants also verified. Reference embedded `axion-sql-bench
+  join_lookup`: `124,954.39`/`62,755.61` ops/s (p50 `5.717`/`13.471 us`). Kuzu is in-process
+  Python while AxionDB is reached over TCP PGWire; no 2-hop traversal was run.
+- **`scripts/bench_inspirations_vector.py` + `crates/axion-search/src/bin/vector_bench.rs`** —
+  deterministic clustered L2 float32 vectors (`N=1000/10000`, dim 32, clusters 8, 100 queries,
+  k=10) with cross-checked dataset/query FNV-1a-64 checksums. LanceDB Python `flat`, `IVF_FLAT`,
+  `IVF_PQ` (`refine_factor=4`), and `HNSW_SQ` vs Axion `axion-search` exact flat, IVF
+  (`nprobe=8`), and HNSW (`m=16`, `ef_construction=100`, `ef_search=64`). Observed p50 at
+  1k/10k: LanceDB `1.2066`/`1.9514 ms` flat with recall 1.0; Axion exact `0.0763`/`0.6565 ms`
+  recall 1.0, IVF `0.0189`/`0.2433 ms` recall `0.862`/`0.573`, HNSW `0.0963`/`0.1822 ms` recall
+  `1.000`/`0.996` (HNSW build `233.279`/`3,976.313 ms`). LanceDB query latency includes Python
+  binding/Arrow conversion; all queries verified; no filtered/persistence/concurrency vector
+  benchmarks were run.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

@@ -274,6 +274,27 @@ It covers `point_select`, `indexed_range`, `aggregate_group_by`, `count_star`,
 state aggregates per engine. See [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md#43-inspirations-relational-sql-benchmark-postgresql-sqlite-turso-duckdb-axiondb)
 for methodology and measured results.
 
+Compare features borrowed from TigerBeetle, Kuzu, and LanceDB with three sequential harnesses
+(methodology, observed local results, and caveats in
+[docs/inspiration-benchmarks.md](docs/inspiration-benchmarks.md)):
+
+```sh
+# TigerBeetle ledger (needs a TigerBeetle 0.18.x binary) vs Axion SQL transactions
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_ledger.py \
+  --axion-bin target/release/axion --tigerbeetle-bin /path/to/tigerbeetle --counts 1000,10000
+
+# Kuzu embedded graph traversal vs Axion SQL indexed join (needs Python kuzu)
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_graph.py \
+  --axion-bin target/release/axion --rows-list 1000,10000 --repeat 100 --seed 42
+
+# LanceDB vector search vs axion-search vector_bench (needs lancedb/pyarrow/numpy)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-search --bin vector_bench
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_vector.py \
+  --vector-bench-bin target/release/vector_bench --n-list 1000,10000 --queries 100 --k 10
+```
+
+Each script supports `--self-check`, `--json-out`, and `--markdown-out`.
+
 ## Operations, Security & Multi-Tenancy
 
 - **Scoped API keys** (`axk_<id>_<base64url-secret>`): minted via `ApiKeyStore::create(ApiKeySpec)`, stored only as salted PBKDF2-HMAC-SHA256 hashes (constant-time verify), with role, table/index scopes (exact, `*`, or `prefix*`), optional claims, expiry, revoke/list metadata (never secrets/hashes). Clients connect with `PgClient::connect_with_api_key` / `connect_with_tenant_token`; startup accepts `api_key` or `tenant_token` alongside existing SCRAM/TLS.
