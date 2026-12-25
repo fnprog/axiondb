@@ -31,6 +31,7 @@ members = [
     "crates/axion-parallel",
     "crates/axion-arrow",
     "crates/axion-codegen",
+    "crates/axion-compiler",
     "crates/axion-cli",
     "crates/axion-tpch-bench",
     "crates/axion-loadtest",

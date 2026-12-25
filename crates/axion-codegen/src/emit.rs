@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ast::{AxionSchema, FieldDef, FieldType, ModelDef};
+use crate::ast::{AxionSchema, DefaultValue, FieldDef, FieldType, ModelDef};
 
 fn to_snake_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
@@ -49,6 +49,24 @@ fn rust_field_type(f: &FieldDef) -> String {
         format!("Option<{base}>")
     } else {
         base.to_string()
+    }
+}
+
+fn rust_default_expr(f: &FieldDef) -> String {
+    match &f.default {
+        None => "None".to_string(),
+        Some(value) => {
+            let expr = match value {
+                DefaultValue::Int(v) => format!("Value::Int({v})"),
+                DefaultValue::Float(v) => format!("Value::Float({v})"),
+                DefaultValue::Bool(v) => format!("Value::Bool({v})"),
+                DefaultValue::Text(v) => format!("Value::Text({v:?}.to_string())"),
+                DefaultValue::Blob(v) => format!("Value::Blob(vec!{v:?})"),
+                DefaultValue::Date(v) => format!("Value::Date({v})"),
+                DefaultValue::Timestamp(v) => format!("Value::Timestamp({v})"),
+            };
+            format!("Some({expr})")
+        }
     }
 }
 
@@ -231,12 +249,13 @@ fn emit_open_method(out: &mut String, schema: &AxionSchema) {
         for f in &model.fields {
             writeln!(
                 out,
-                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: None, generated: None }},",
+                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: {}, generated: None }},",
                 f.name,
                 schema_col_type(f.field_type),
                 f.nullable,
                 f.primary_key,
-                f.unique
+                f.unique,
+                rust_default_expr(f)
             )
             .unwrap();
         }

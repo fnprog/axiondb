@@ -94,3 +94,32 @@ fn test_generated_typed_db_crud_and_crash_recovery() {
     let err: SchemaError = reopened.engine().get_table("nonexistent").unwrap_err();
     assert_eq!(err.sqlstate(), "42P01");
 }
+
+#[test]
+fn test_defaults_and_annotations_roundtrip_in_codegen() {
+    let schema = parse_schema(
+        r#"
+        @schema_version(2)
+        model Item {
+            @layout(hybrid)
+            id: int @pk
+            qty: int @default(5) @index
+            label: text? @default('hello')
+            active: bool @default(true)
+        }
+        "#,
+    )
+    .expect("extended schema parses");
+    assert_eq!(schema.directives.len(), 1);
+    assert_eq!(schema.directives[0].name, "schema_version");
+    assert_eq!(schema.models[0].attributes.len(), 1);
+    assert_eq!(
+        schema.models[0].fields[1].default,
+        Some(axion_codegen::DefaultValue::Int(5))
+    );
+    let generated = generate_rust(&schema);
+    assert!(generated.contains("default: Some(Value::Int(5))"));
+    assert!(generated.contains("default: Some(Value::Text(\"hello\".to_string()))"));
+    assert!(generated.contains("default: Some(Value::Bool(true))"));
+    assert!(generated.contains("engine.create_index(\"item\", \"idx_item_qty\""));
+}

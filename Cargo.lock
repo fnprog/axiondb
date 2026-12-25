@@ -419,6 +419,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-compiler"
+version = "0.1.0"
+dependencies = [
+ "axion-codegen",
+ "axion-hal",
+ "axion-manifest",
+ "axion-schema",
+]
+
+[[package]]
 name = "axion-consensus"
 version = "0.1.0"
 dependencies = [

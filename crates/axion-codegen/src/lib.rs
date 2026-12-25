@@ -4,6 +4,8 @@ pub mod ast;
 pub mod emit;
 pub mod parser;
 
-pub use ast::{AxionSchema, CodegenError, FieldDef, FieldType, ModelDef};
+pub use ast::{
+    Attribute, AxionSchema, CodegenError, DefaultValue, FieldDef, FieldType, ModelDef,
+};
 pub use emit::generate_rust;
 pub use parser::parse_schema;

@@ -1,0 +1,11 @@
+[package]
+name = "axion-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic .axion/SQL schema compiler, workload advisor, and manifest applier for AxionDB"
+
+[dependencies]
+axion-codegen = { path = "../axion-codegen" }
+axion-hal = { path = "../axion-hal" }
+axion-manifest = { path = "../axion-manifest" }
+axion-schema = { path = "../axion-schema" }
