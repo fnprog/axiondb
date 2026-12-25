@@ -38,6 +38,7 @@ enum Token {
     LParen,
     RParen,
     Star,
+    Dot,
     Plus,
     Minus,
     Eq,
@@ -96,6 +97,10 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             }
             b')' => {
                 tokens.push(Token::RParen);
+                i += 1;
+            }
+            b'.' => {
+                tokens.push(Token::Dot);
                 i += 1;
             }
             b'*' => {
@@ -866,6 +871,78 @@ fn convert_having(
 /// Plans SQL against `(schema, table)`. Any unsupported syntax, name/shape mismatch, or
 /// semantic validation failure is reported as `RowFallback` rather than an error so the row
 /// SQL engine remains the single source of truth for errors and edge semantics.
+/// Cheap lexical check used only for fallback routing decisions.
+pub fn starts_with_select(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = match after.find('\n') {
+                Some(idx) => &after[idx + 1..],
+                None => "",
+            };
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            let Some(end) = after.find("*/") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+        } else {
+            break;
+        }
+    }
+    let Some(head) = rest.get(..6) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("select") {
+        return false;
+    }
+    rest[6..]
+        .chars()
+        .next()
+        .map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Returns the lower-cased target table of a single-statement `SELECT` if the
+/// SQL text can be scanned, or `None` for non-SELECT/multi-statement/malformed
+/// text. This only selects which per-table sidecar state to load; eligibility
+/// and fallback semantics stay with [`plan_sql`].
+pub fn single_select_table(sql: &str) -> Option<String> {
+    let tokens = tokenize(sql).ok()?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let semi_positions: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tok)| matches!(tok, Token::Semi).then_some(i))
+        .collect();
+    if semi_positions.len() > 1
+        || semi_positions
+            .first()
+            .is_some_and(|&i| i + 1 != tokens.len())
+    {
+        return None;
+    }
+    if !matches!(tokens.first(), Some(Token::Ident(s)) if s == "select") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for i in 0..tokens.len() {
+        match &tokens[i] {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Ident(s) if depth == 0 && s == "from" => {
+                if let Some(Token::Ident(table)) = tokens.get(i + 1) {
+                    return Some(table.clone());
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
     let tokens = match tokenize(sql) {
         Ok(tokens) if !tokens.is_empty() => tokens,

@@ -37,6 +37,9 @@ pub enum AxionError {
     /// Property-graph operation failure.
     #[cfg(feature = "graph")]
     Graph(axion_graph::GraphError),
+    /// Hybrid row/columnar operation failure.
+    #[cfg(feature = "hybrid")]
+    Hybrid(axion_hybrid::HybridError),
 }
 
 impl fmt::Display for AxionError {
@@ -81,6 +84,8 @@ impl fmt::Display for AxionError {
             AxionError::Compiler(msg) => write!(f, "compiler error: {msg}"),
             #[cfg(feature = "graph")]
             AxionError::Graph(err) => write!(f, "graph error: {err}"),
+            #[cfg(feature = "hybrid")]
+            AxionError::Hybrid(err) => write!(f, "hybrid error: {err}"),
         }
     }
 }
@@ -109,6 +114,17 @@ impl From<ManifestError> for AxionError {
 impl From<axion_graph::GraphError> for AxionError {
     fn from(err: axion_graph::GraphError) -> Self {
         AxionError::Graph(err)
+    }
+}
+
+#[cfg(feature = "hybrid")]
+impl From<axion_hybrid::HybridError> for AxionError {
+    fn from(err: axion_hybrid::HybridError) -> Self {
+        match err {
+            axion_hybrid::HybridError::Schema(err) => AxionError::Schema(err),
+            axion_hybrid::HybridError::Io(err) => AxionError::Io(err),
+            other => AxionError::Hybrid(other),
+        }
     }
 }
 

@@ -329,6 +329,7 @@ dependencies = [
  "axion-graph",
  "axion-ha",
  "axion-hal",
+ "axion-hybrid",
  "axion-lakehouse",
  "axion-manifest",
  "axion-pgwire",

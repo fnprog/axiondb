@@ -13,7 +13,7 @@ pub mod error;
 pub mod manifest;
 pub mod query;
 
-use std::collections::{BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use axion_columnar::{
     aggregate, filter_batch_expr, hash_group_by_aggregate, pivot_rows_to_batch,
@@ -22,8 +22,8 @@ use axion_columnar::{
 };
 use axion_hal::{crc32c, Environment, StorageFile};
 use axion_schema::{
-    cmp_value, codec, ColumnType, HistoryOp, QueryResult, RowFilter, SchemaError, TableEngine,
-    TableSchema, Value,
+    cmp_value, codec, ColumnType, HistoryOp, QueryResult, RowFilter, ScanPlan, SchemaError,
+    TableEngine, TableSchema, Value,
 };
 
 pub mod sql;
@@ -183,6 +183,25 @@ struct MaintenanceCounters {
     auto_compactions: u64,
 }
 
+#[derive(Default)]
+struct TableState {
+    manifest: Option<ProjectionManifest>,
+    manifest_error: Option<String>,
+    counters: MaintenanceCounters,
+    #[cfg(feature = "lakehouse")]
+    cold: cold::ColdState,
+}
+
+/// Result of executing normal SQL through the routed hybrid path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutedSqlResult {
+    pub results: Vec<QueryResult>,
+    pub path: ReadPath,
+    pub reason: RouteReason,
+    pub snapshot_seq: u64,
+    pub fallback_reason: Option<String>,
+}
+
 pub struct HybridTable<E: Environment> {
     engine: TableEngine<E>,
     prefix: String,
@@ -193,6 +212,8 @@ pub struct HybridTable<E: Environment> {
     counters: MaintenanceCounters,
     #[cfg(feature = "lakehouse")]
     cold: cold::ColdState,
+    /// Per-table projection state saved when routing normal SQL across tables.
+    saved: BTreeMap<String, TableState>,
 }
 
 impl<E: Environment> HybridTable<E> {
@@ -207,6 +228,18 @@ impl<E: Environment> HybridTable<E> {
         policy: RefreshPolicy,
     ) -> HybridResult<Self> {
         let engine = TableEngine::open_owned(env, prefix)?;
+        Self::from_engine(engine, prefix, table, policy)
+    }
+
+    /// Wraps an already-open owned `TableEngine` (for example one created by a
+    /// facade) without reopening storage. `table` may be empty to defer table
+    /// selection until [`HybridTable::switch_table`] is called.
+    pub fn from_engine(
+        engine: TableEngine<E>,
+        prefix: &str,
+        table: &str,
+        policy: RefreshPolicy,
+    ) -> HybridResult<Self> {
         let mut hybrid = Self {
             engine,
             prefix: prefix.to_string(),
@@ -217,12 +250,56 @@ impl<E: Environment> HybridTable<E> {
             counters: MaintenanceCounters::default(),
             #[cfg(feature = "lakehouse")]
             cold: cold::ColdState::default(),
+            saved: BTreeMap::new(),
         };
-        hybrid.cleanup_stale_temps();
-        hybrid.reload_manifest()?;
-        #[cfg(feature = "lakehouse")]
-        hybrid.reload_cold_manifest()?;
+        if !table.is_empty() {
+            hybrid.cleanup_stale_temps();
+            hybrid.reload_manifest()?;
+            #[cfg(feature = "lakehouse")]
+            hybrid.reload_cold_manifest()?;
+        }
         Ok(hybrid)
+    }
+
+    /// Switches the active per-table projection state for multi-table routing,
+    /// saving the previous table's manifest/counters/cold state and restoring
+    /// the target table's state from memory or the sidecar files.
+    pub fn switch_table(&mut self, table: &str) -> HybridResult<()> {
+        if table == self.table {
+            return Ok(());
+        }
+        let old_table = std::mem::replace(&mut self.table, table.to_string());
+        if !old_table.is_empty() {
+            let state = TableState {
+                manifest: self.manifest.take(),
+                manifest_error: self.manifest_error.take(),
+                counters: std::mem::take(&mut self.counters),
+                #[cfg(feature = "lakehouse")]
+                cold: std::mem::take(&mut self.cold),
+            };
+            self.saved.insert(old_table, state);
+        }
+        if let Some(state) = self.saved.remove(table) {
+            self.manifest = state.manifest;
+            self.manifest_error = state.manifest_error;
+            self.counters = state.counters;
+            #[cfg(feature = "lakehouse")]
+            {
+                self.cold = state.cold;
+            }
+        } else {
+            self.manifest = None;
+            self.manifest_error = None;
+            self.counters = MaintenanceCounters::default();
+            #[cfg(feature = "lakehouse")]
+            {
+                self.cold = cold::ColdState::default();
+            }
+        }
+        self.reload_manifest()?;
+        #[cfg(feature = "lakehouse")]
+        self.reload_cold_manifest()?;
+        Ok(())
     }
 
     pub fn engine(&self) -> &TableEngine<E> {
@@ -267,6 +344,119 @@ impl<E: Environment> HybridTable<E> {
         let results = self.engine.execute_sql(sql)?;
         self.maintain_after_write();
         Ok(results)
+    }
+
+    /// Executes normal SQL through the conservative analytical router when the
+    /// statement is a single `SELECT` (switching per-table projection state as
+    /// needed). Non-query or multi-statement SQL runs on the authoritative row
+    /// engine and reports `Row`/`SqlIneligible` or `ForcedRow`. Transactions,
+    /// row filters, and `Auto` fallback errors follow [`Self::query_sql_with_row_filters`].
+    pub fn execute_sql_routed(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+        consistency: ReadConsistency,
+    ) -> HybridResult<RoutedSqlResult> {
+        if sql::single_select_table(sql).is_some() {
+            let query = self.route_query_sql(sql, row_filters, consistency)?;
+            let result = QueryResult::Rows {
+                columns: query.columns,
+                rows: query.rows,
+                plan: ScanPlan::FullTableScan,
+            };
+            return Ok(RoutedSqlResult {
+                results: vec![result],
+                path: query.path,
+                reason: query.reason,
+                snapshot_seq: query.snapshot_seq,
+                fallback_reason: query.fallback_reason,
+            });
+        }
+        if matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold) {
+            return Err(HybridError::Unsupported(
+                "SQL statement is not a single SELECT eligible for analytical execution"
+                    .to_string(),
+            ));
+        }
+        let results = if row_filters.is_empty() {
+            self.engine.execute_sql(sql)?
+        } else {
+            self.engine.execute_sql_with_row_filters(sql, row_filters)?
+        };
+        self.maintain_after_write();
+        let snapshot_seq = self.engine.current_history_seq()?;
+        Ok(RoutedSqlResult {
+            results,
+            path: ReadPath::Row,
+            reason: if consistency == ReadConsistency::Row {
+                RouteReason::ForcedRow
+            } else {
+                RouteReason::SqlIneligible
+            },
+            snapshot_seq,
+            fallback_reason: Some("not a single SELECT statement".to_string()),
+        })
+    }
+
+    /// Routes a single normal SQL `SELECT` after selecting its target table from
+    /// the SQL text. Ineligible shapes still fall back to row SQL with the row
+    /// engine's exact error/semantics.
+    pub fn route_query_sql(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+        consistency: ReadConsistency,
+    ) -> HybridResult<SqlQueryResult> {
+        let Some(table) = sql::single_select_table(sql) else {
+            if !sql::starts_with_select(sql) {
+                return Err(HybridError::InvalidQuery(
+                    "expected a single SELECT statement".to_string(),
+                ));
+            }
+            if !row_filters.is_empty()
+                && matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold)
+            {
+                return Err(HybridError::Unsupported(
+                    "row filters require row SQL execution".to_string(),
+                ));
+            }
+            if matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold) {
+                return Err(HybridError::Unsupported(
+                    "SQL shape is not eligible for analytical execution".to_string(),
+                ));
+            }
+            let results = if row_filters.is_empty() {
+                self.engine.execute_sql(sql)?
+            } else {
+                self.engine.execute_sql_with_row_filters(sql, row_filters)?
+            };
+            if results.len() != 1 {
+                return Err(HybridError::InvalidQuery(format!(
+                    "query_sql expects exactly one SELECT statement, got {} results",
+                    results.len()
+                )));
+            }
+            let snapshot_seq = self.engine.current_history_seq()?;
+            return match results.into_iter().next().unwrap() {
+                QueryResult::Rows { columns, rows, .. } => Ok(SqlQueryResult {
+                    columns,
+                    rows,
+                    path: ReadPath::Row,
+                    reason: if row_filters.is_empty() {
+                        RouteReason::SqlIneligible
+                    } else {
+                        RouteReason::RowFilters
+                    },
+                    snapshot_seq,
+                    fallback_reason: Some("SQL could not be scanned for hybrid routing".to_string()),
+                }),
+                QueryResult::Command { tag } => Err(HybridError::InvalidQuery(format!(
+                    "query_sql expected a SELECT result, got command {tag}"
+                ))),
+            };
+        };
+        self.switch_table(&table)?;
+        self.query_sql_with_row_filters(sql, row_filters, consistency)
     }
 
     pub fn begin_transaction(&mut self) -> Result<(), SchemaError> {
