@@ -774,7 +774,12 @@ cargo run -p axion-loadtest -- --addr 127.0.0.1:5432 --user postgres --password 
 ```
 
 `scripts/soak.sh` builds once and repeats runs, writing per-run JSON reports and failing on a
-non-zero exit, failed invariant, or (for non-contention workloads) any SQLSTATE error:
+non-zero exit, failed invariant, or (for non-contention workloads) any SQLSTATE error.
+`scripts/long_soak.py` is the long-duration orchestrator around `axion serve` + loadtest clients
+(timeline sampling of RSS/FD/threads/disk/SST/WAL, periodic online backup+verify+restore,
+verify+restart cycles, slope/stall/latency thresholds, JSON/Markdown); see
+[docs/durability-benchmarks.md](durability-benchmarks.md) section 4 for commands, the 180 s
+bounded release result, and the audit-log memory-growth anomaly it detected:
 
 ```sh
 # repeated embedded soak, default release profile; pass loadtest args after --
@@ -823,6 +828,7 @@ Actions artifacts; generated reports are not committed.
 ```sh
 cargo build -p axion-cli -p axion-loadtest
 python3 scripts/bench_compare.py --self-check
+python3 scripts/long_soak.py --self-check
 python3 scripts/sql_diff_sqlite.py --self-check
 python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
   --axion-bin target/debug/axion --json-out sql-diff-ci.json
@@ -832,11 +838,12 @@ python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
 
 Artifacts: `sql-diff-ci.json`, `loadtest-ci.json`. No latency thresholds are asserted.
 
-### `.github/workflows/soak.yml` (`qa-soak` job, nightly + `workflow_dispatch`)
+### `.github/workflows/soak.yml` (`qa-soak` job, nightly + `workflow_dispatch`; optional `long-soak` job)
 
 ```sh
 cargo build --release -p axion-cli -p axion-loadtest
 python3 scripts/bench_compare.py --self-check
+python3 scripts/long_soak.py --self-check
 python3 scripts/sql_diff_sqlite.py --self-check
 python3 scripts/sql_diff_sqlite.py --rows 64 --seed 42 \
   --axion-bin target/release/axion --json-out sql-diff-soak.json
@@ -847,12 +854,25 @@ scripts/soak.sh --runs 1 --profile release -- \
 python3 scripts/bench_compare.py --axion-bin target/release/axion \
   --rows 200 --repeat 50 --seed 42 \
   --json-out bench-soak.json --markdown-out bench-soak.md
+
+# manual workflow_dispatch input long_soak_secs (default "0" skips; <= 18000 on hosted runners)
+python3 scripts/long_soak.py \
+  --axion-bin target/release/axion --loadtest-bin target/release/axion-loadtest \
+  --duration-secs "$LONG_SOAK_SECS" --phase-secs 60 --clients 8 --sample-secs 30 \
+  --backup-every-secs 900 --restart-every-secs 3600 \
+  --workloads mixed,read-only,aggregate,transaction-contention \
+  --out-dir long-soak-out
 ```
 
 `scripts/soak.sh` writes `soak-reports/soak-run-1.json` (the script builds the release binary
 again from cache and fails on non-zero loadtest exit, `ok != true`, `invariants_ok != true`, or
 any SQLSTATE error for the non-contention workload). Artifacts: `sql-diff-soak.json`,
-`soak-reports/*.json`, `bench-soak.json`, `bench-soak.md`. The existing `soak-sim` matrix still
+`soak-reports/*.json`, `bench-soak.json`, `bench-soak.md`; the optional `long-soak` job uploads
+`long-soak-out/*.json` and `*.md`. It runs only on manual `workflow_dispatch` with non-zero
+`long_soak_secs` (default `0`, keeping the nightly job bounded; workflow validates a positive
+duration <= 18,000 s because GitHub-hosted jobs are ~6 h max, so 24 h runs belong on local or
+self-hosted hardware). `ci.yml` `qa-tools` also runs `python3 scripts/long_soak.py --self-check`.
+The existing `soak-sim` matrix still
 runs multi-seed release `axion sim` (500k cycles), `axion cluster-sim` (5 nodes, 20k ticks), and
 the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
 
@@ -876,7 +896,11 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
 
 - The CI and nightly QA jobs are bounded smoke/regression checks (simulation and short embedded
   loadtest/soak runs), not a long-duration production soak, multi-host load test, or
-  representative hardware benchmark.
+  representative hardware benchmark. The optional manual `long-soak` job adds an explicitly
+  requested serve soak; a local 180 s release run is recorded in
+  [docs/durability-benchmarks.md](durability-benchmarks.md) section 4 (12 phases, 2.14M ops, 5/5
+  backups, 2/2 verify/restarts, RSS slope threshold failed on unbounded in-process audit-log
+  memory; 24 h not run).
 - Loadtest and benchmark timings are wall-clock and host-dependent; workflows assert exit codes,
   invariant checks, and absence of unexpected SQLSTATE errors, never latency/throughput numbers.
   On this Linux host, per-statement latency was around 42–49 ms in the debug embedded loadtest
@@ -953,6 +977,19 @@ authoritative baselines.
   limits: SQL still serializes on the single engine mutex (no read-concurrency engine refactor),
   each accepted connection still uses one thread (pair with `max_connections`/timeouts), and the
   queue has no server-side retry; clients decide retries for `40001`/`53300`.
+- **`scripts/long_soak.py`** (release, 180 s bounded serve soak: 12 phases, 4 clients, all five
+  workloads, samples every 5 s, backups every 30 s, verify/restart every 60 s, keep-4 prune):
+  **2,144,964/2,144,964 ops, 0 failed/transport errors, all invariants ok, 5/5 online
+  backup+verify+restore cycles ok, 2/2 offline verify+restart cycles ok** (4 tables checked per
+  restart), 301.2 bytes disk growth per affected row, FD +5, threads +4. Overall **FAIL only on
+  RSS slope** (worst-generation 28,045.6 MiB/h vs 256 MiB/h threshold) due to a real anomaly:
+  `PgServer`'s `AuditLog.entries` stores every SQL statement in an unbounded in-memory `Vec` even
+  without `--audit-file` (2 s / 41,371-op check -> 41,375 `/audit` entries, ~5.98 MB JSON); not
+  fixed here. Secondary 45.9 s run with `--max-rss-slope-mb-per-hour 0` passed all functional
+  checks (465,642 ops, 2/2 backups, 2/2 restarts, exit 0); peak RSS ~731 MiB around backup 5
+  needs isolation. Multi-seed short matrix (seeds 1/42/1337, clients 1/4, 300 ops/client, all
+  workloads) passed 30/30 runs / 22,500 ops, 0 failed/transport; 4-client contention retried
+  464/664/724 `40001` conflicts. 24 h invocation documented but not run.
 - No kernel correctness bug was found; no kernel fixes were required. New crate tests:
   `cargo test -p axion-durability-bench` (self-check + tiny matrix/backup invariant test).
 

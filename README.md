@@ -35,7 +35,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-lakehouse` | Std-only local/HTTP object-store lakehouse: memory/`OsEnv`/`SimEnv` and HTTP object stores with CAS/range reads, append-only columnar segments, versioned manifests, branches/tags/time travel, schema evolution, filter/projection/aggregate scans, std-only AWS SigV4 signing, retrying/redirect-resigning HTTP object store with S3 multipart uploads, optional `http-transport` TCP and `http-tls` rustls HTTPS features. |
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
-| `axion-loadtest` | Std-only PGWire load/soak/benchmark edge crate: embedded (`TableEngine<OsEnv>` + `PgServer`) or remote client modes, deterministic per-client key ranges, mixed/insert/read/aggregate/contention workloads, bounded latency histograms, SQLSTATE counters, checksum invariants, JSON reports, and `scripts/soak.sh`. |
+| `axion-loadtest` | Std-only PGWire load/soak/benchmark edge crate: embedded (`TableEngine<OsEnv>` + `PgServer`) or remote client modes, deterministic per-client key ranges, mixed/insert/read/aggregate/contention workloads, bounded latency histograms, SQLSTATE counters, checksum invariants, JSON reports, and `scripts/soak.sh` / `scripts/soak_matrix.py` / `scripts/long_soak.py`. |
 | `axion-durability-bench` | Std-only LSM/TableEngine durability edge benchmark: `SyncPolicy::OnFlush`/`Always`/`EveryN`/periodic-checkpoint modes, plaintext vs `EncryptedEnv` data, single/batch/transaction/checkpoint/cold-reopen/verify-repair workloads, and online full/incremental backup+restore with checksum invariants, JSON/Markdown reports, and `--self-check`. |
 | `axion-search` | Optional deterministic search module: BM25 with phrase/prefix/trigram boosts, deterministic HNSW vector index with quantization/incremental persistence, bitset filter planner, exact/IVF vectors with residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
 | `axion-arrow` | Feature-gated external Apache Arrow / Parquet / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` adds Arrow `RecordBatch` and IPC stream helpers, `--features parquet` adds flat-scalar SNAPPY/uncompressed Parquet export/import, `--features datafusion` adds `LakehouseTableProvider` with projection/filter/limit pushdown. |
@@ -82,13 +82,14 @@ cargo test -p axion-schema --test sql_ecosystem_matrix
 
 GitHub Actions workflows live in `.github/workflows/`:
 
-- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), a `qa-tools` job (builds `axion-cli` and `axion-loadtest`, runs both Python harness self-checks, a 12-row SQL differential smoke, and a 2-client x 100-op embedded mixed loadtest smoke, uploading JSON reports as artifacts), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`/`http-tls`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
-- `soak.yml` (nightly schedule + manual `workflow_dispatch`): runs the workspace tests, a lightweight multi-seed simulation matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`, plus a `qa-soak` job that runs both harness self-checks, the 64-row SQL differential matrix, a bounded release embedded mixed soak via `scripts/soak.sh` (8 clients x 2000 ops), and a small `scripts/bench_compare.py` run (PostgreSQL is skipped unless `--postgres-url` is passed; there is no separate `--skip-postgres` flag), uploading JSON/Markdown reports as artifacts.
+- `ci.yml` (push/PR): `cargo test --workspace`, deterministic CLI WAL simulation (`axion sim --cycles 100000 --seed 42`), a `qa-tools` job (builds `axion-cli` and `axion-loadtest`, runs the Python harness self-checks including `long_soak.py --self-check`, a 12-row SQL differential smoke, and a 2-client x 100-op embedded mixed loadtest smoke, uploading JSON reports as artifacts), feature-gated tests (`axion-arrow` `arrow`/`parquet`/`datafusion`, `axion-lakehouse` `http-transport`/`http-tls`, and the lakehouse CLI with `lakehouse-parquet,lakehouse-datafusion`), and bounded Kani proofs (`cargo kani -p axion-hal`, `-p axion-schema`, `-p axion-sync`) using a pinned Kani 0.68.0 install. Rust dependencies/targets are cached with `Swatinem/rust-cache`.
+- `soak.yml` (nightly schedule + manual `workflow_dispatch` with optional `long_soak_secs` input, default `0` = skip): runs the workspace tests, a lightweight multi-seed simulation matrix over release `axion sim` (500k ops), `axion cluster-sim` (5 nodes, 20k ticks), and a seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`, plus a `qa-soak` job that runs the harness self-checks (including `scripts/long_soak.py --self-check`), the 64-row SQL differential matrix, a bounded release embedded mixed soak via `scripts/soak.sh` (8 clients x 2000 ops), and a small `scripts/bench_compare.py` run (PostgreSQL is skipped unless `--postgres-url` is passed; there is no separate `--skip-postgres` flag), uploading JSON/Markdown reports as artifacts. A manual-only `long-soak` job runs `scripts/long_soak.py` against release `axion serve` for the requested duration (validated `1..=18000` seconds; hosted runners have a ~6 h limit, so 24 h runs need local/self-hosted hardware; default nightly remains bounded).
 
 Local equivalents of the QA workflow commands:
 
 ```sh
 python3 scripts/bench_compare.py --self-check
+python3 scripts/long_soak.py --self-check
 python3 scripts/sql_diff_sqlite.py --self-check
 cargo build -p axion-cli -p axion-loadtest
 python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
@@ -100,9 +101,24 @@ python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 \
 scripts/soak.sh --runs 1 --profile release -- \
   --clients 8 --ops-per-client 2000 --workload mixed \
   --read-pct 70 --rows-prewarm 1000 --seed 42 --fail-fast
+
+# bounded long-soak smoke against release axion serve (default duration 300s; 180s example)
+python3 scripts/long_soak.py \
+  --axion-bin target/release/axion --loadtest-bin target/release/axion-loadtest \
+  --duration-secs 180 --phase-secs 15 --clients 4 --sample-secs 5 \
+  --backup-every-secs 30 --restart-every-secs 60 --backup-keep 4 \
+  --out-dir /tmp/opencode/long-soak-180
+
+# 24h invocation (not run in CI; local/self-hosted, size disk/cleanup for table growth)
+python3 scripts/long_soak.py \
+  --axion-bin target/release/axion --loadtest-bin target/release/axion-loadtest \
+  --duration-secs 86400 --phase-secs 60 --clients 8 --sample-secs 30 \
+  --backup-every-secs 900 --restart-every-secs 3600 \
+  --workloads mixed,read-only,aggregate,transaction-contention \
+  --out-dir /tmp/opencode/long-soak-24h
 ```
 
-Observed locally with a debug build: both self-checks print `self-check: OK`; the SQL differential run at rows=12 and rows=64, seed=42 reports **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**; the 2x100 mixed loadtest reports **200/200 successful ops, 0 errors, invariants `all_ok=true`**; and a debug `scripts/soak.sh --runs 1 -- --clients 2 --ops-per-client 20` reports 40/40 ops and `all_ok=true`. These CI/soak jobs are bounded smoke/regression checks with no latency-threshold assertions, not a long-duration production soak. The SQL matrix is non-exhaustive (six known dialect skips) and `bench_compare.py` is a small, non-authoritative comparison; see [docs/testing-dst.md](docs/testing-dst.md) and [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md).
+Observed locally with a debug build: the self-checks (including `long_soak.py --self-check`) print `self-check: OK`; the SQL differential run at rows=12 and rows=64, seed=42 reports **93 cases passed, 0 failed, 6 skipped; 146/146 checks passed**; the 2x100 mixed loadtest reports **200/200 successful ops, 0 errors, invariants `all_ok=true`**; and a debug `scripts/soak.sh --runs 1 -- --clients 2 --ops-per-client 20` reports 40/40 ops and `all_ok=true`. A local release 180 s `scripts/long_soak.py` run (12 phases, 2,144,964 ops, 5/5 online backup+verify+restore, 2/2 verify+restart) passed all functional/invariant checks but failed its RSS-slope threshold: `PgServer`'s in-memory audit log stores every SQL statement without a bound even when no audit file is configured (not fixed in this change); see [docs/durability-benchmarks.md](docs/durability-benchmarks.md) section 4 for exact results and the 24 h caveats. These CI/soak jobs are bounded smoke/regression checks, not a 24 h production soak. The SQL matrix is non-exhaustive (six known dialect skips) and `bench_compare.py` is a small, non-authoritative comparison; see [docs/testing-dst.md](docs/testing-dst.md) and [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md).
 
 ## Protocols, Arrow IPC & Clients
 

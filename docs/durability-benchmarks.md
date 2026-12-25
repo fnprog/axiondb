@@ -335,7 +335,156 @@ Both runs were `result: OK`: 800/800 ops each, 0 failed, 0 transport errors, inv
 5,640.0 and 6,769.2 ops/s under the same shared-host load (repeat runs at different load varied
 by ~5x; compare only same-session baselines).
 
-## 4. Verification, tests, and latent failures
+## 4. Long-duration multi-client soak harness (`scripts/long_soak.py`)
+
+`scripts/long_soak.py` is a stdlib-only soak orchestrator for release `axion serve` +
+`axion-loadtest` (and an `--mode embedded` variant that invokes fresh embedded loadtest runs).
+It repeats timed phases rotating through `mixed`, `read-only`, `aggregate`, `insert-only`, and
+`transaction-contention` workloads with fresh per-phase tables, while sampling server RSS/FD/
+threads/disk/SST/WAL/manifest/backup-repo state and admin `/metrics` into a full JSON timeline.
+At phase boundaries it can run online backup (`POST /backups`) + `axion backup verify` + restore
+sample + `axion verify` on the restored sample + optional `axion backup prune`, and graceful
+stop -> offline `axion verify` -> restart/reopen with deterministic `COUNT(*)/SUM(id)/SUM(val)`
+checks on the latest tables. It writes JSON and Markdown reports, computes per-generation RSS
+slopes (restarts reset process memory), FD/thread growth, data/repo disk slopes and bytes per
+affected row, per-workload first-vs-last throughput/p99 ratios, and exits non-zero on failed
+phases/invariants/backups/restarts or configured thresholds. `--duration-secs` defaults to
+`300` (bounded smoke); temporary data lives in a temp work dir and is removed at exit unless
+`--keep-work-dir` is passed. Optional `--table-retention N` drops older phase tables (its
+`DROP TABLE` deletes rows individually, so it is disabled by default and expensive for large
+tables). Checkpoint/compaction stats are file-level SST/WAL/manifest counts/bytes plus offline
+`axion verify` `active_ssts`/`checked_ssts`/`wal_records`; admin metrics do not expose engine
+compaction counters internally.
+
+Default fail thresholds: worst-generation RSS slope <= 256 MiB/h, FD growth <= 32, thread growth
+<= 32, disk bytes per affected row <= 8,192, min ops/s >= 1, p99 degradation ratio <= 5x,
+throughput last/first-window ratio >= 0.1x. `--max-disk-mb-per-hour` defaults to `0` (disabled;
+slope is still reported) because insert-only/write workloads legitimately grow the data dir;
+the per-row bound is active. All thresholds are CLI flags.
+
+Bounded release smoke command (actual run below; shared Linux host, 12 logical CPUs, tmpfs
+`/tmp`, load average ~11 with concurrent build/test load):
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/dev/shm/axion-t-longsoak \
+  cargo build --release -p axion-cli -p axion-loadtest
+python3 scripts/long_soak.py \
+  --axion-bin /dev/shm/axion-t-longsoak/release/axion \
+  --loadtest-bin /dev/shm/axion-t-longsoak/release/axion-loadtest \
+  --duration-secs 180 --phase-secs 15 --clients 4 --rows-prewarm 1000 \
+  --sample-secs 5 --backup-every-secs 30 --restart-every-secs 60 --backup-keep 4 \
+  --out-dir /tmp/opencode/long-soak-180
+```
+
+Result: **12 phases, 180.565 s actual elapsed, 2,144,964 total ops / 2,144,964 successful / 0
+failed / 0 transport errors**, all phase invariants ok, 1,050,825 rows affected (insert-only/mixed
+writes), 5/5 online backup+verify+restore cycles ok, 2/2 stop+offline-verify+restart cycles ok
+with all checked table row counts/sums matching, **overall FAIL only on the RSS slope threshold**
+(28,045.6 MiB/h worst generation; findings below). 129,943 `40001` retries occurred only in the two
+`transaction-contention` phases and all transactions eventually succeeded.
+
+| Phase | Workload | Ops/s | Total ops | Failed | Retried 40001 | p50 ms | p95 ms | p99 ms | p99.9 ms | Rows affected | Inv |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | mixed | 3,291.6 | 49,388 | 0 | 0 | 2.556 | 19.399 | 36.700 | 51.380 | 16,683 | ok |
+| 2 | read-only | 6,966.7 | 104,505 | 0 | 0 | 0.467 | 2.097 | 3.277 | 5.374 | 0 | ok |
+| 3 | aggregate | 4,717.2 | 70,773 | 0 | 0 | 0.492 | 2.884 | 4.588 | 7.078 | 0 | ok |
+| 4 | insert-only | 12,225.8 | 183,465 | 0 | 0 | 0.121 | 1.343 | 2.621 | 4.850 | 183,465 | ok |
+| 5 | transaction-contention | 5,627.5 | 84,416 | 0 | 50,680 | 0.303 | 2.032 | 4.850 | 20.972 | 84,416 | ok |
+| 6 | mixed | 3,246.2 | 49,428 | 0 | 0 | 3.867 | 13.631 | 17.826 | 335.544 | 16,704 | ok |
+| 7 | read-only | 32,446.9 | 486,709 | 0 | 0 | 0.135 | 0.279 | 0.369 | 0.541 | 0 | ok |
+| 8 | aggregate | 22,957.8 | 344,371 | 0 | 0 | 0.168 | 0.262 | 0.319 | 0.483 | 0 | ok |
+| 9 | insert-only | 41,037.3 | 615,866 | 0 | 0 | 0.039 | 0.063 | 0.092 | 0.197 | 615,866 | ok |
+| 10 | transaction-contention | 8,505.6 | 127,623 | 0 | 79,263 | 0.188 | 1.180 | 2.163 | 4.325 | 127,623 | ok |
+| 11 | mixed | 1,196.0 | 17,956 | 0 | 0 | 5.898 | 26.214 | 48.234 | 3,949.291 | 6,068 | ok |
+| 12 | read-only | 5,231.2 | 10,464 | 0 | 0 | 0.606 | 2.425 | 3.473 | 5.767 | 0 | ok |
+
+Resource/slope summary: worst-generation RSS slope **28,045.6 MiB/h** (per generation 4,214 /
+17,584 / 28,046 MiB/h; generation baselines 4.8 / 14.3 / 10.6 MiB), FD growth +5, thread growth
++4, data-dir disk slope 7,329.2 MiB/h with 316,558,131 bytes growth (301.2 bytes per affected
+row), backup-repo slope 8,068.0 MiB/h (0 -> ~447 MiB with incremental backups + keep-4 pruning),
+peak sampled RSS 731 MiB. Timeline checkpoints (downsampled from the JSON timeline):
+
+| t (s) | Phase | Gen | RSS MiB | FD | Threads | Data MiB | SSTs | WAL MiB | WAL gen | Repo MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.0 | 0 | 1 | 4.7 | 7 | 5 | 0.0 | 0 | 0.00 | 1 | 0.0 |
+| 10.0 | 1 | 1 | 23.9 | 12 | 9 | 4.4 | 1 | 0.36 | 10 | 0.0 |
+| 30.3 | 2 | 1 | 45.4 | 15 | 9 | 5.0 | 4 | 0.00 | 17 | 0.0 |
+| 60.9 | 4 | 1 | 98.0 | 12 | 9 | 58.8 | 1 | 1.52 | 34 | 5.0 |
+| 63.1 | 4 | 2 | 13.9 | 10 | 6 | 58.3 | 2 | 0.00 | 35 | 63.9 |
+| 94.2 | 6 | 2 | 156.8 | 8 | 5 | 86.6 | 1 | 0.00 | 62 | 150.5 |
+| 125.6 | 8 | 3 | 10.4 | 10 | 5 | 87.3 | 3 | 0.00 | 64 | 151.2 |
+| 150.8 | 10 | 3 | 353.7 | 13 | 9 | 290.3 | 2 | 5.00 | 119 | 151.2 |
+| 162.9 | 10 | 3 | 422.9 | 10 | 5 | 299.9 | 3 | 0.00 | 124 | 447.0 |
+| 178.2 | 11 | 3 | 421.9 | 10 | 5 | 301.9 | 3 | 0.08 | 132 | 447.0 |
+
+Online backup cycles all verified and restored (incremental after the first; keep-4 pruned
+backup 1 at cycle 5):
+
+| Cycle | Backup id | Kind | Files | Blobs written | Reused | Backup ms | Verify ms | Restore ms | Restored verify ms | Prune | Total ms | OK |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 1 | 1 | full | 6 | 6 | 0 | 73.6 | 47.9 | 55.4 | 34.2 | none | 220.2 | ok |
+| 2 | 2 | incremental | 3 | 3 | 0 | 425.6 | 281.4 | 343.0 | 189.5 | none | 1,258.0 | ok |
+| 3 | 3 | incremental | 3 | 3 | 0 | 179.9 | 148.7 | 167.2 | 79.2 | none | 581.8 | ok |
+| 4 | 4 | incremental | 5 | 3 | 2 | 212.9 | 148.4 | 203.8 | 69.9 | none | 640.7 | ok |
+| 5 | 5 | incremental | 4 | 4 | 0 | 1,840.0 | 1,680.9 | 2,562.9 | 873.7 | removed 5 blobs (backup 1) | 7,053.5 | ok |
+
+Restart/offline-verify cycles: cycle 1 stop 65.6 ms, `axion verify` 325.9 ms (`active_ssts=2`,
+`checked_ssts=2`, `wal_records=0`), restart 105.7 ms, 4 tables' count/SUM(id)/SUM(val) matched;
+cycle 2 stop 31.6 ms, verify 68.6 ms (`active_ssts=3`, `wal_records=0`), restart 101.3 ms, 4
+tables matched.
+
+### Anomaly found: unbounded in-process audit-log memory
+
+The RSS threshold failure is a real long-running server memory growth, not a harness artifact.
+`PgServer` records every SQL statement in `AuditLog.entries` (`crates/axion-pgwire/src/audit.rs`,
+an unbounded `Vec<StoredAuditRecord>`; no retention cap or disable switch) via
+`audit.record_ok`/`record` on every protocol path, even when no `--audit-file` is configured.
+A focused release check (2 s remote read-only, 1 client, 41,371 successful ops) returned
+**41,375 audit entries (~5.98 MB JSON)** from admin `GET /audit`; over time this grows with
+cumulative statements (and makes `/audit` responses unbounded too). RSS therefore rises with
+ops during each server generation and resets on restart; this was not fixed in this soak-harness
+change (out of scope; would need bounded retention/config control plus pgwire tests). The harness
+exits non-zero by default on this build; rerun with `--max-rss-slope-mb-per-hour 0` to observe
+all other thresholds/functional checks. Such a 45.9 s release run (4 phases, 10 s each, clients
+4, backups every 15 s, restarts every 20 s, keep-2 pruning) exited **OK**: 465,642/465,642 ops,
+0 failed, 2/2 backup+verify+restore cycles, 2/2 verify+restart cycles, 0 failures (RSS slope still
+reported as 16,481.8 MiB/h).
+
+Other observations: a transient peak RSS (731 MiB vs ~362 MiB previous sample) appears around
+backup cycle 5 on the growing table/audit state and needs targeted isolation (backup staging vs
+audit growth; the harness samples server RSS during phases, not inside the backup call).
+Same-workload throughput/latency varied widely on the shared host (e.g. read-only 6.97k vs 32.45k
+ops/s; mixed p99 17.8-48.2 ms, phase 11 p99.9 3.95 s at loadavg ~11), and no latency-degradation
+or throughput-collapse threshold failed (mixed throughput last/first 0.36x > 0.1x; p99 mixed
+1.31x < 5x). Transaction contention retried 50,680 / 79,263 `40001` conflicts for 84,416 / 127,623
+successful ops (all committed), consistent with the earlier contention watch item.
+
+Multi-seed shorter matrix (`scripts/soak_matrix.py`, release, clients `1,4`, all five workloads,
+300 ops/client, rows-prewarm 200, seeds `1,42,1337`) passed all **30/30 runs** with 0 failed/
+transport errors and ~5.4-8.3 MiB RSS (7,500 ops per seed / 22,500 total; 4-client contention
+retried 464 / 664 / 724 `40001` conflicts for 1,200 successful ops each). Throughput differed
+across seeds on the loaded host (e.g. insert-only 4-client 9.4k/20.0k/44.1k ops/s), so compare
+same-session baselines only; seed affects keys/values, not correctness checks.
+
+24h invocation (not run in this session; deliverable is the ready script + 180 s bounded evidence):
+
+```sh
+python3 scripts/long_soak.py \
+  --axion-bin target/release/axion --loadtest-bin target/release/axion-loadtest \
+  --duration-secs 86400 --phase-secs 60 --clients 8 --rows-prewarm 1000 \
+  --sample-secs 30 --backup-every-secs 900 --restart-every-secs 3600 \
+  --workloads mixed,read-only,aggregate,transaction-contention \
+  --out-dir /tmp/opencode/long-soak-24h
+```
+
+For 24h on a host with limited disk, omit/reduce `insert-only` phases, size the work dir for
+table + backup-repo growth, or use `--table-retention` deliberately (watch drop cost). The manual
+`.github/workflows/soak.yml` `long-soak` job takes `workflow_dispatch` input `long_soak_secs`
+(default `0` skips; validated <= 18,000 s because GitHub-hosted runners have a ~6 h job limit;
+24h runs need local/self-hosted hardware). Bounded results are not a 24h stability claim.
+
+## 5. Verification, tests, and latent failures
 
 - Added crate self-check/unit tests in `crates/axion-durability-bench`:
   `cargo test -p axion-durability-bench` (2 tests: deterministic helper checks and a tiny
@@ -351,7 +500,7 @@ by ~5x; compare only same-session baselines).
   and `cargo run -p axion-cli -- sim --cycles 100000 --seed 42` printed `AxionDB WAL DST PASSED`
   (seed 42, 100000 ops, 400 epochs, 13102 crashes).
 
-## 5. Limitations
+## 6. Limitations
 
 - **tmpfs storage:** `/tmp` and `/dev/shm` on this host are tmpfs; `fsync`/`sync_all` is not a
   physical disk flush. Absolute write latency/ops/s numbers (especially SQLite/PostgreSQL sync
@@ -369,7 +518,10 @@ by ~5x; compare only same-session baselines).
   unsynced WAL bytes across a process kill, so surviving rows prove process-crash recovery and
   offline verify behavior, not power-loss durability. Power-loss/new-kernel crash guarantees are
   covered by the deterministic `SimEnv` fault-injection tests, not by this OS kill loop.
-- **Soak matrix:** embedded single-node sequential runs are not a distributed/multi-host load
-  test; `transaction-contention` intentionally reports retried `40001` errors; `insert-only`
-  grows the table unboundedly within each fresh run. Generated reports are intentionally not
-  committed for reproducible local runs.
+- **Soak matrix / long soak:** embedded single-node sequential runs are not a distributed/
+  multi-host load test; `transaction-contention` intentionally reports retried `40001` errors;
+  `insert-only` grows the table unboundedly within each fresh run. Long soak results are
+  bounded smoke evidence (180 s), not a 24 h completion; backup/restart/verify cycles run at
+  phase boundaries while the server is up but idle, online backup cycle 5 peak RSS needs
+  isolation, and the unbounded in-process audit-log memory growth was observed rather than fixed.
+  Generated reports are intentionally not committed for reproducible local runs.

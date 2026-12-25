@@ -32,6 +32,8 @@ jobs:
         run: cargo build -p axion-cli -p axion-loadtest
       - name: Benchmark harness self-check
         run: python3 scripts/bench_compare.py --self-check
+      - name: Long soak harness self-check
+        run: python3 scripts/long_soak.py --self-check
       - name: SQL differential harness self-check
         run: python3 scripts/sql_diff_sqlite.py --self-check
       - name: Quick SQL differential smoke (Axion vs SQLite)
