@@ -296,15 +296,18 @@ Availability must be designed into the table/catalog/log contracts from day one,
   `cold_status`/`verify_cold`, branch/tag/time-travel snapshot reads, `ReadConsistency::Cold`,
   optional Parquet snapshot export), bounded deterministic cold segment cache with
   checksum/tamper verification, lazy projected segment decode, cold zone-map/key-range segment
-  pruning, global COUNT/SUM/MIN/MAX/AVG pushdown over cached columnar stats, cold
-  refresh/compact/stale/cache metrics, independent row oracle verification, and an extended
-  release benchmark (10k/100k/1M rows, warm row/columnar + SQL routing wins, incremental append
-  vs full compaction, cold export/read/cache; see [hybrid-table.md](hybrid-table.md) and
+  pruning, lakehouse v2 segments with persisted per-row-group min/max/null stats and chunk byte
+  ranges (CRC + fail-closed semantic validation, legacy v1 decode preserved), cold row-group
+  stats pruning and row-group-granular late materialization with row-group counters, global
+  COUNT/SUM/MIN/MAX/AVG pushdown over persisted/cached stats, cold refresh/compact/stale/cache
+  metrics, independent row oracle verification, and an extended release benchmark (10k/100k/1M
+  rows, warm row/columnar + SQL routing wins, incremental append vs full compaction, cold
+  export/read/cache/pruning; see [hybrid-table.md](hybrid-table.md) and
   [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-and-sql-routing-axion-hybrid)).
-  Remaining for this phase: broad SQL planner/DataFusion integration, row-group/page-level
-  pruning and late materialization, persisted manifest stats, background/async materializer,
-  cold retention/GC, hybrid planner wiring into normal SQL, and search/vector transactional
-  maintenance.
+  Remaining for this phase: broad SQL planner/DataFusion integration, warm `.axcol` row-group
+  stats, manifest-level persisted segment stats (currently stats live in v2 segment headers),
+  background/async materializer, cold retention/GC, hybrid planner wiring into normal SQL, and
+  search/vector transactional maintenance.
 - Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
   segments; row→columnar projections/materialization via commit LSN; SQL planner chooses
   columnar/DataFusion/row paths with projection/predicate pushdown, zone maps, late

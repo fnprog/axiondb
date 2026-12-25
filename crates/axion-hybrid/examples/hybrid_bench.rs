@@ -105,6 +105,7 @@ fn percentile(sorted: &[u64], pct: f64) -> f64 {
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)] as f64
 }
 
+#[derive(Clone)]
 struct Workload {
     name: &'static str,
     query: AnalyticalQuery,
@@ -462,7 +463,17 @@ fn main() {
         let cold_refresh_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
         let cold_verify_ok = hybrid.verify_cold().expect("verify cold").matches;
         let mut cold_workloads = Vec::new();
-        for workload in &workloads {
+        let mut cold_workload_defs = workloads.clone();
+        cold_workload_defs.push(Workload {
+            name: "row_group_prune",
+            query: AnalyticalQuery {
+                projection: Some(vec!["id".into(), "val".into()]),
+                filter: Some(FilterExpr::Pred(ColumnPredicate::Ge(0, Value::Int(rows as i64)))),
+                order_by: vec![SortKey::asc(0)],
+                ..AnalyticalQuery::default()
+            },
+        });
+        for workload in &cold_workload_defs {
             let row_check = hybrid
                 .analytical_scan(&workload.query, ReadConsistency::Row)
                 .expect("cold row check");
@@ -539,7 +550,7 @@ fn main() {
             let cold_p50 = percentile(&cold_samples, 50.0);
             let cache = hybrid.cold_cache_stats();
             println!(
-                "cold_workload | {} | rows={} | checksum={:016x} | row p50={:.1} us | col p50={:.1} us | cold p50={:.1} us | cold/row={:.2}x | cold/col={:.2}x | cache_hits={} misses={} pruned={} entries={} bytes={}",
+                "cold_workload | {} | rows={} | checksum={:016x} | row p50={:.1} us | col p50={:.1} us | cold p50={:.1} us | cold/row={:.2}x | cold/col={:.2}x | cache_hits={} misses={} seg_pruned={} rg_pruned={} rg_scanned={} cols_decoded={} entries={} bytes={}",
                 workload.name,
                 result_rows,
                 expected_checksum,
@@ -551,6 +562,9 @@ fn main() {
                 cache.hits,
                 cache.misses,
                 cache.segments_pruned,
+                cache.row_groups_pruned,
+                cache.row_groups_scanned,
+                cache.columns_decoded,
                 cache.entries,
                 cache.bytes
             );

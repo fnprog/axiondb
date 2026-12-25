@@ -20,7 +20,7 @@ Object payloads are wrapped with an 8-byte monotonic version header. Local/Env w
 ```
 tables/<table>/next_id              CAS-allocated id/epoch counter
 tables/<table>/manifests/<id>.mf    immutable versioned manifest (+ parent lineage)
-tables/<table>/data/<id>.seg        immutable CRC32C columnar append segment
+tables/<table>/data/<id>.seg        immutable CRC32C columnar append segment (v1 or v2)
 tables/<table>/indexes/<id>.idx     immutable index-epoch key bounds metadata
 tables/<table>/refs/heads/<branch>  mutable branch head (CAS updated)
 tables/<table>/refs/tags/<tag>      immutable tag -> snapshot id
@@ -30,6 +30,31 @@ Manifest includes schema (`ColumnSpec`), primary key name, ordered segment refs 
 Upsert / Delete, epoch, row count, min/max key), and index refs. Commit flow: load head manifest,
 validate rows, allocate epoch id, write immutable data + index + manifest objects, then CAS the
 branch ref to the new manifest id. CAS conflicts reload the head and retry (up to 64 attempts).
+
+## Segment format and persisted row-group statistics
+
+Segments are immutable CRC32C-framed objects (magic `AXLS`) decoded deterministically. Version 1
+(old format) stores a whole-segment columnar batch (`num_rows`, schema, per-column payloads).
+Version 2 is emitted by `encode_segment` / `encode_segment_with_row_group_rows` and splits rows
+into deterministic row groups (default `DEFAULT_SEGMENT_ROW_GROUP_ROWS = 1024` rows):
+
+- header: magic, version `2`, `num_rows`, schema, `num_row_groups`, per-group row counts;
+- directory: for every `(row group, column)`, relative chunk offset and byte length (contiguous,
+  validated against the object end);
+- persisted stats: for every `(row group, column)`, `null_count`, optional typed `min`/`max`
+  values, plus chunk byte length exposed as `ColumnStats::byte_len`;
+- chunk payloads: per row group, per column (`encode_column` payload), then trailing CRC32C.
+
+`SegmentReader::open(bytes)` verifies the CRC and parses header/directory/stats without decoding
+column data; `segment_stats(bytes)` returns `SegmentStats { version, num_rows, schema,
+row_groups: Option<Vec<RowGroupStats>> }` (`None` for legacy v1). `SegmentReader` exposes
+`row_group_count`/`row_group_row_count`, `decode_row_group_projected` (late materialization /
+page-level reads), and `decode_all`/`decode_all_projected`. Persisted stats are validated
+fail-closed at open: `null_count <= row_count`, non-null groups require typed non-null `min`/`max`
+with `min <= max`, all-null groups require absent bounds, and directory offsets must be
+contiguous/in-bounds with no trailing bytes. Full decoded columns are also cross-checked against
+persisted stats and return `Corrupt` on mismatch. Legacy v1 segments remain readable and return
+`row_groups: None`; no existing v1 bytes are rewritten unless the table is rebuilt/compacted.
 
 ## Query and evolution
 

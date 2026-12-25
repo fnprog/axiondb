@@ -20,7 +20,12 @@ pub(crate) fn arrow_datatype(ty: ColumnType) -> DataType {
         ColumnType::Text => DataType::Utf8,
         ColumnType::Blob => DataType::Binary,
         ColumnType::Date => DataType::Date32,
-        ColumnType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        }
+        ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
+            DataType::Utf8
+        }
     }
 }
 
@@ -305,6 +310,11 @@ pub(crate) fn record_batch_to_column_batch(
                     values: arr.values().to_vec(),
                     validity,
                 }
+            }
+            other => {
+                return Err(IoError::InvalidInput(format!(
+                    "unsupported Arrow import column type {other:?}"
+                )))
             }
         };
         schema.push((field.name().clone(), ty));

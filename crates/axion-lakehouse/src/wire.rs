@@ -60,6 +60,10 @@ impl<'a> Reader<'a> {
         Self { bytes, pos: 0 }
     }
 
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], LakehouseError> {
         let end = self
             .pos
@@ -97,12 +101,6 @@ impl<'a> Reader<'a> {
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, LakehouseError> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
-    }
-
-    pub(crate) fn skip_bytes(&mut self) -> Result<(), LakehouseError> {
-        let len = self.u32()? as usize;
-        let _ = self.take(len)?;
-        Ok(())
     }
 
     pub(crate) fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>, LakehouseError> {

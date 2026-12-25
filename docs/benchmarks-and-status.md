@@ -852,6 +852,56 @@ hit. Absolute timings are noisy on the shared host; treat ratios and cache/pruni
 the signal. Results match row SQL checksums; caveats/limits are in
 [docs/hybrid-table.md](hybrid-table.md).
 
+### 4.3.3 `feat/w5-lakehouse` persisted row-group stats, pruning, and late materialization run
+
+Lakehouse v2 segments now persist per-row-group (1,024-row default) column min/max/null counts and
+chunk byte lengths in the CRC32C-framed segment header (legacy v1 segments stay readable with no
+persisted stats). The cold scan uses persisted stats to prune row groups before decode, late-
+materializes projection-only columns at row-group granularity (skipping their decode when a
+matching group has zero filter matches), and cross-checks decoded groups against persisted stats;
+`hybrid_bench` now prints `rg_pruned`/`rg_scanned`/`cols_decoded` and includes a sorted-PK
+`row_group_prune` cold workload (`id >= original_row_count`). Release run on the same shared host
+(slower/noisier than earlier runs; compare ratios/counters, not absolute microseconds):
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-w5-lakehouse cargo run --release -p axion-hybrid \
+  --features lakehouse --example hybrid_bench -- --rows 100000 --repeat 5 --seed 42 \
+  --json-out /tmp/opencode/hybrid-w5-bench-100k.json
+```
+
+All cold workloads were asserted row/columnar/cold checksum-equal before timing and cold cache
+was warmed (2 warmup queries). 101,000-row single-segment cold snapshot (99 row groups):
+`refresh_cold` 281.29 ms, snapshot 2, `verify_cold()` true; cache after run: 1 entry / 6,875,197
+bytes, first query decoded 495 row-group columns (99 groups × 5 columns), warm hits reused them.
+
+| 100k cold workload | Result rows | Row p50 us | Col p50 us | Cold p50 us | Cold vs row | Cold vs col | Row groups pruned / scanned (cumulative) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| filter_projection | 793 | 81,779 | 14,258 | 19,632 | 4.17x | 0.73x | 0 / 891 |
+| group_by_aggregate | 64 | 121,958 | 30,688 | 39,053 | 3.12x | 0.79x | 0 / 1,683 |
+| global_filtered_aggregate | 1 | 100,552 | 18,654 | 25,323 | 3.97x | 0.74x | 0 / 2,475 |
+| top_k_100 | 100 | 275,252 | 36,236 | 60,266 | 4.57x | 0.60x | 0 / 3,267 |
+| row_group_prune (`id >= 100000`) | 1,001 | 153,192 | 17,775 | 14,279 | 10.73x | 1.24x | 776 / 3,283 |
+
+The new `row_group_prune` workload scans only 2 of 99 row groups per query (97 pruned by persisted
+`id` min/max stats; 776 pruned over 8 queries including the parity/warmup reads) and is 1.24x
+faster than warm columnar scan and 10.73x faster than row execution on this run. Cold HAVING SQL
+(`SELECT grp, COUNT(*), SUM(val) FROM events GROUP BY grp HAVING COUNT(*) > 100 ORDER BY grp`):
+row SQL p50 113,825 us vs cold p50 53,819 us (2.11x). Random-data cold workloads
+(`filter_projection`/aggregates/top-K) have per-group min/max spanning nearly the full value domain,
+so their row-group pruning counters stay at 0 (only the fast path's late-materialization check
+runs); their cold/col ratios (0.60–0.79x) remain decode/verification bound rather than a big win
+over warm `.axcol`. Honest limits: persisted stats live in v2 segment headers (not manifests), so
+cold scans still read/CRC-verify the segment object before pruning; only newly written/rebuilt cold
+segments have v2 stats; a matching row group decodes whole column chunks (no sub-page decode);
+aggregate `SUM`/`AVG` still decode their columns; valid-CRC forged stats are only detected when a
+group is decoded (or rejected when semantically invalid). A 10,000-row (`--repeat 5`) run showed
+the same shape: cold `row_group_prune` p50 6,401 us vs row 13,199 us / col 5,016 us (72 row groups
+pruned / 379 scanned cumulative, 2 of 11 groups scanned per query), cold HAVING SQL 13,084 us vs
+row SQL 17,935 us (1.37x), and small-data cold random scans still slower than warm `.axcol`
+(`filter_projection` 0.53x, `group_by_aggregate` 0.93x) because the whole segment object is still
+read and CRC-verified. See [hybrid-table.md](hybrid-table.md) and [lakehouse.md](lakehouse.md).
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

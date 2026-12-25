@@ -37,8 +37,10 @@ pub use object_store::{
     EnvObjectStore, LocalObjectStore, MemoryObjectStore, ObjectMeta, ObjectStore,
 };
 pub use segment::{
-    batch_from_rows, decode_segment, decode_segment_projected, encode_segment, rows_from_batch,
-    segment_info, segment_schema,
+    batch_from_rows, decode_segment, decode_segment_projected, encode_segment,
+    encode_segment_with_row_group_rows, rows_from_batch, segment_info, segment_schema,
+    segment_stats, ColumnStats, RowGroupStats, SegmentReader, SegmentStats,
+    DEFAULT_SEGMENT_ROW_GROUP_ROWS,
 };
 pub use sigv4::{
     format_amz_timestamp, hex_encode, hmac_sha256, sha256, sha256_hex, AwsCredentials,
