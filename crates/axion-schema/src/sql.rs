@@ -9,8 +9,8 @@ use axion_storage::IsolationLevel;
 
 use crate::catalog::TableEngine;
 use crate::optimizer::{
-    make_source_node, optimize_select_plan, simplify_filter_predicates, JoinNode, LogicalPlan,
-    OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
+    estimate_source_rows, make_source_node, optimize_select_plan, simplify_filter_predicates,
+    JoinNode, LogicalPlan, OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
 };
 use crate::stats::{like_shape, LikeShape};
 use crate::types::{
@@ -519,7 +519,7 @@ pub(crate) enum CmpOp {
     Ge,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Predicate {
     /// SQL boolean constant: `Some(true)` = TRUE, `Some(false)` = FALSE,
     /// `None` = UNKNOWN (three-valued logic).
@@ -577,7 +577,7 @@ pub(crate) enum Predicate {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HavingPred {
     AggCmp {
         func: WindowFunc,
@@ -605,7 +605,7 @@ pub(crate) enum HavingPred {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WindowFunc {
     RowNumber,
     Rank,
@@ -686,7 +686,7 @@ pub(crate) enum ArithOp {
     Div,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ScalarArg {
     Column(String),
     Literal(Value),
@@ -756,7 +756,7 @@ fn scalar_expr_default_name(expr: &ScalarArg) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeyExpr {
     Column(String),
     Ordinal(usize),
@@ -764,14 +764,14 @@ pub(crate) enum KeyExpr {
     Expr(ScalarArg),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WindowExpr {
     pub(crate) func: WindowFunc,
     pub(crate) partition_by: Vec<String>,
     pub(crate) order_by: Vec<(String, bool)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SelectItem {
     Column {
         name: String,
@@ -796,7 +796,7 @@ pub(crate) enum SelectItem {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Projection {
     All,
     Columns(Vec<String>),
@@ -816,13 +816,13 @@ pub(crate) enum SetOpKind {
     Except,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InsertSource {
     Values(Vec<Vec<Value>>),
     Select(Box<Stmt>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OnConflict {
     DoNothing,
     DoUpdate {
@@ -838,7 +838,7 @@ pub(crate) enum ValidTimeQuery {
     AsOf(Value),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct JoinClause {
     pub(crate) table: String,
     pub(crate) alias: Option<String>,
@@ -848,7 +848,7 @@ pub(crate) struct JoinClause {
     pub(crate) on: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Stmt {
     CreateTable {
         name: String,
@@ -4350,6 +4350,110 @@ fn table_filter_predicates(table: &str, filters: &[RowFilter]) -> Vec<Predicate>
         .collect()
 }
 
+fn valid_rls_predicates_for_table(
+    table: &str,
+    schema: &TableSchema,
+    filters: &[RowFilter],
+) -> Option<Vec<Predicate>> {
+    let mut predicates = Vec::new();
+    for filter in filters.iter().filter(|f| f.table == table) {
+        let idx = schema.column_index(&filter.column)?;
+        let coerced = filter
+            .value
+            .coerce_for_column(schema.columns[idx].col_type)
+            .ok()?;
+        predicates.push(Predicate::Cmp {
+            col: filter.column.clone(),
+            op: CmpOp::Eq,
+            val: coerced,
+        });
+    }
+    Some(predicates)
+}
+
+/// Rewrites a source-local predicate to unqualified schema column names.
+/// Returns None for predicate shapes not handled by the simple schema binder.
+fn predicate_for_source_schema(pred: &Predicate, qualifier: &str) -> Option<Predicate> {
+    fn rewrite_col(col: &str, qualifier: &str) -> Option<String> {
+        match col.split_once('.') {
+            Some((q, name)) if q == qualifier => Some(name.to_string()),
+            Some(_) => None,
+            None => Some(col.to_string()),
+        }
+    }
+    match pred {
+        Predicate::Const(value) => Some(Predicate::Const(*value)),
+        Predicate::Cmp { col, op, val } => Some(Predicate::Cmp {
+            col: rewrite_col(col, qualifier)?,
+            op: op.clone(),
+            val: val.clone(),
+        }),
+        Predicate::IsNull { col, negated } => Some(Predicate::IsNull {
+            col: rewrite_col(col, qualifier)?,
+            negated: *negated,
+        }),
+        Predicate::IsBool {
+            col,
+            value,
+            negated,
+        } => Some(Predicate::IsBool {
+            col: rewrite_col(col, qualifier)?,
+            value: *value,
+            negated: *negated,
+        }),
+        Predicate::Like {
+            col,
+            pattern,
+            case_insensitive,
+            negated,
+        } => Some(Predicate::Like {
+            col: rewrite_col(col, qualifier)?,
+            pattern: pattern.clone(),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+        Predicate::InList {
+            col,
+            negated,
+            values,
+        } => Some(Predicate::InList {
+            col: rewrite_col(col, qualifier)?,
+            negated: *negated,
+            values: values.clone(),
+        }),
+        Predicate::Between {
+            col,
+            negated,
+            low,
+            high,
+        } => Some(Predicate::Between {
+            col: rewrite_col(col, qualifier)?,
+            negated: *negated,
+            low: low.clone(),
+            high: high.clone(),
+        }),
+        Predicate::And(subs) => Some(Predicate::And(
+            subs.iter()
+                .map(|sub| predicate_for_source_schema(sub, qualifier))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Predicate::Or(subs) => Some(Predicate::Or(
+            subs.iter()
+                .map(|sub| predicate_for_source_schema(sub, qualifier))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Predicate::Not(sub) => Some(Predicate::Not(Box::new(
+            predicate_for_source_schema(sub, qualifier)?,
+        ))),
+        Predicate::ScalarCmp { .. }
+        | Predicate::ExprBool { .. }
+        | Predicate::CmpColumn { .. }
+        | Predicate::InSubquery { .. }
+        | Predicate::CmpSubquery { .. }
+        | Predicate::Exists { .. } => None,
+    }
+}
+
 fn mark_schema_column(
     schema: &TableSchema,
     name: &str,
@@ -4730,6 +4834,16 @@ struct CteTable {
 }
 
 #[derive(Debug, Clone)]
+struct ResolvedSource {
+    name: String,
+    schema: TableSchema,
+    preloaded_rows: Option<Vec<Vec<Value>>>,
+    as_of: Option<u64>,
+    valid_time: Option<ValidTimeQuery>,
+    is_base_table: bool,
+}
+
+#[derive(Debug, Clone)]
 struct JoinedColumn {
     name: String,
     col_type: ColumnType,
@@ -4920,7 +5034,7 @@ fn joined_columns_from_source(source: &SourceNode) -> Vec<JoinedColumn> {
         .map(|col| JoinedColumn {
             name: col.name.clone(),
             col_type: col.col_type,
-            qualifier: qualifier.clone(),
+            qualifier: qualifier.to_string(),
         })
         .collect()
 }
@@ -8248,14 +8362,14 @@ impl<E: Environment> TableEngine<E> {
         )
     }
 
-    fn load_source(
+    fn resolve_source_schema(
         &self,
         name: &str,
         as_of: Option<u64>,
         valid_time: Option<&ValidTimeQuery>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
-    ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
+    ) -> Result<ResolvedSource, SchemaError> {
         if let Some(cte) = ctes.get(name) {
             if as_of.is_some() || valid_time.is_some() {
                 return Err(SchemaError::ParseError(format!(
@@ -8286,7 +8400,14 @@ impl<E: Environment> TableEngine<E> {
                 foreign_keys: Vec::new(),
                 valid_time: None,
             };
-            return Ok((schema, cte.rows.clone()));
+            return Ok(ResolvedSource {
+                name: name.to_string(),
+                schema,
+                preloaded_rows: Some(cte.rows.clone()),
+                as_of: None,
+                valid_time: None,
+                is_base_table: false,
+            });
         }
         let resolved = self.resolve_select_source(name)?.ok_or_else(|| {
             SchemaError::TableNotFound(name.to_string())
@@ -8307,7 +8428,14 @@ impl<E: Environment> TableEngine<E> {
                             filtered.push(row);
                         }
                     }
-                    Ok((schema, filtered))
+                    Ok(ResolvedSource {
+                        name: name.to_string(),
+                        schema,
+                        preloaded_rows: Some(filtered),
+                        as_of: None,
+                        valid_time: None,
+                        is_base_table: false,
+                    })
                 })
             }
             ResolvedSelectSource::View(query_sql) => {
@@ -8342,24 +8470,174 @@ impl<E: Environment> TableEngine<E> {
                         foreign_keys: Vec::new(),
                         valid_time: None,
                     };
-                    Ok((schema, rows))
+                    Ok(ResolvedSource {
+                        name: name.to_string(),
+                        schema,
+                        preloaded_rows: Some(rows),
+                        as_of: None,
+                        valid_time: None,
+                        is_base_table: false,
+                    })
                 })
             }
-            ResolvedSelectSource::Table(schema) => {
-                let rows = match as_of {
-                    Some(seq) => self.scan_table_as_of_by_schema(&schema, seq)?,
-                    None => self.scan_table_by_schema(&schema)?,
-                };
-                let rows = filter_valid_time_rows(&schema, rows, valid_time)?;
-                let mut filtered = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if row_satisfies_filters(name, &schema, &row, filters)? {
-                        filtered.push(row);
-                    }
-                }
-                Ok((schema, filtered))
+            ResolvedSelectSource::Table(schema) => Ok(ResolvedSource {
+                name: name.to_string(),
+                schema,
+                preloaded_rows: None,
+                as_of,
+                valid_time: valid_time.cloned(),
+                is_base_table: true,
+            }),
+        }
+    }
+
+    fn load_table_source_full(
+        &self,
+        source: &ResolvedSource,
+        filters: &[RowFilter],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = &source.schema;
+        let rows = match source.as_of {
+            Some(seq) => self.scan_table_as_of_by_schema(schema, seq)?,
+            None => self.scan_table_by_schema(schema)?,
+        };
+        let rows = filter_valid_time_rows(schema, rows, source.valid_time.as_ref())?;
+        let mut filtered = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row_satisfies_filters(&source.name, schema, &row, filters)? {
+                filtered.push(row);
             }
         }
+        Ok(filtered)
+    }
+
+    fn filter_source_rows(
+        &self,
+        source: &SourceNode,
+        rows: Vec<Vec<Value>>,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+        funcs: &BTreeMap<String, FunctionDef>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        if source.pushed.is_empty() {
+            return Ok(rows);
+        }
+        let source_columns = joined_columns_from_source(source);
+        let refs: Vec<&Predicate> = source.pushed.iter().collect();
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            if self.row_matches_residual_preds(
+                &source_columns,
+                &row,
+                &refs,
+                None,
+                ctes,
+                filters,
+                funcs,
+            )? {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn materialize_source_rows(
+        &self,
+        resolved: &ResolvedSource,
+        source: &SourceNode,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+        funcs: &BTreeMap<String, FunctionDef>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        if let Some(rows) = &resolved.preloaded_rows {
+            return self.filter_source_rows(source, rows.clone(), ctes, filters, funcs);
+        }
+        let schema = &resolved.schema;
+        let temporal = resolved.as_of.is_some()
+            || resolved.valid_time.is_some()
+            || schema.valid_time.is_some();
+        if temporal {
+            let rows = self.load_table_source_full(resolved, filters)?;
+            return self.filter_source_rows(source, rows, ctes, filters, funcs);
+        }
+
+        let rls_valid = valid_rls_predicates_for_table(&resolved.name, schema, filters);
+        let rows = if let Some(rls_preds) = rls_valid {
+            let mut fetch_preds: Vec<Predicate> = source
+                .pushed
+                .iter()
+                .filter_map(|pred| predicate_for_source_schema(pred, source.qualifier()))
+                .collect();
+            fetch_preds.extend(rls_preds);
+            match bind_predicates(schema, &fetch_preds, funcs) {
+                Ok(bound) if !bound.is_empty() => {
+                    let (mut rows, plan) = self.fetch_candidates(schema, &bound, None)?;
+                        if !matches!(plan, ScanPlan::FullTableScan) {
+                        let pk_idx = schema.pk_idx;
+                        rows.sort_by_cached_key(|row| {
+                            crate::codec::encode_key_value(&row[pk_idx])
+                        });
+                    }
+                    rows
+                }
+                Ok(_) => self.scan_table_by_schema(schema)?,
+                Err(_) => self.scan_table_by_schema(schema)?,
+            }
+        } else {
+            self.scan_table_by_schema(schema)?
+        };
+        let mut rls_filtered = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row_satisfies_filters(&resolved.name, schema, &row, filters)? {
+                rls_filtered.push(row);
+            }
+        }
+        self.filter_source_rows(source, rls_filtered, ctes, filters, funcs)
+    }
+
+    fn prepare_lookup_filter(
+        &self,
+        resolved: &ResolvedSource,
+        source: &SourceNode,
+        filters: &[RowFilter],
+        funcs: &BTreeMap<String, FunctionDef>,
+    ) -> Option<Vec<BoundPred>> {
+        if resolved.preloaded_rows.is_some()
+            || !resolved.is_base_table
+            || resolved.schema.id == 0
+        {
+            return None;
+        }
+        let schema = &resolved.schema;
+        if resolved.as_of.is_some()
+            || resolved.valid_time.is_some()
+            || schema.valid_time.is_some()
+        {
+            return None;
+        }
+        valid_rls_predicates_for_table(&resolved.name, schema, filters)?;
+        let mut converted = Vec::with_capacity(source.pushed.len());
+        for pred in &source.pushed {
+            converted.push(predicate_for_source_schema(pred, source.qualifier())?);
+        }
+        bind_predicates(schema, &converted, funcs).ok()
+    }
+
+    fn load_source(
+        &self,
+        name: &str,
+        as_of: Option<u64>,
+        valid_time: Option<&ValidTimeQuery>,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+    ) -> Result<(TableSchema, Vec<Vec<Value>>), SchemaError> {
+        let resolved =
+            self.resolve_source_schema(name, as_of, valid_time, ctes, filters)?;
+        let rows = match &resolved.preloaded_rows {
+            Some(rows) => rows.clone(),
+            None => self.load_table_source_full(&resolved, filters)?,
+        };
+        Ok((resolved.schema, rows))
     }
 
     fn row_matches_residual_preds(
@@ -8999,12 +9277,22 @@ impl<E: Environment> TableEngine<E> {
         outer: Option<(&[JoinedColumn], &[Value])>,
     ) -> Result<QueryResult, SchemaError> {
         let funcs = self.all_functions_map()?;
-        // Load every source once, then let the rule optimizer plan pushdown,
-        // pruning, and join order over a uniform logical plan.
-        let (left_schema, base_rows) =
-            self.load_source(table, base_as_of, base_valid_time, ctes, filters)?;
+        // Resolve source schemas first so source-local predicates can narrow
+        // storage reads before any full table scan.
+        let base_resolved = self.resolve_source_schema(
+            table,
+            base_as_of,
+            base_valid_time,
+            ctes,
+            filters,
+        )?;
+        let left_schema = base_resolved.schema.clone();
+        let base_loaded_len = base_resolved
+            .preloaded_rows
+            .as_ref()
+            .map_or(0, Vec::len);
         let base_estimate =
-            self.source_row_estimate(table, &left_schema, base_rows.len(), ctes);
+            self.source_row_estimate(table, &left_schema, base_loaded_len, ctes);
         let base_source = make_source_node(
             0,
             table.to_string(),
@@ -9017,32 +9305,38 @@ impl<E: Environment> TableEngine<E> {
             Some(base_estimate),
         );
         let mut full_columns = joined_columns_from_source(&base_source);
-        let mut source_rows: Vec<Vec<Vec<Value>>> = vec![base_rows];
         let mut base_schemas_by_source: Vec<Option<TableSchema>> =
             vec![None; joins.len() + 1];
         if left_schema.id != 0 {
             base_schemas_by_source[0] = Some(left_schema);
         }
+        let mut resolved_sources = Vec::with_capacity(joins.len() + 1);
+        resolved_sources.push(base_resolved);
         let mut join_nodes = Vec::with_capacity(joins.len());
         for (idx, join) in joins.iter().enumerate() {
-            let (right_schema, right_rows) = self.load_source(
+            let resolved = self.resolve_source_schema(
                 &join.table,
                 join.as_of,
                 join.valid_time.as_ref(),
                 ctes,
                 filters,
             )?;
+            let loaded_len = resolved
+                .preloaded_rows
+                .as_ref()
+                .map_or(0, Vec::len);
             let estimate = self.source_row_estimate(
                 &join.table,
-                &right_schema,
-                right_rows.len(),
+                &resolved.schema,
+                loaded_len,
                 ctes,
             );
             let source = make_source_node(
                 idx + 1,
                 join.table.clone(),
                 join.alias.clone(),
-                right_schema
+                resolved
+                    .schema
                     .columns
                     .iter()
                     .map(|col| (col.name.clone(), col.col_type))
@@ -9051,17 +9345,17 @@ impl<E: Environment> TableEngine<E> {
             );
             let mut right_columns = joined_columns_from_source(&source);
             full_columns.append(&mut right_columns);
-            source_rows.push(right_rows);
-            if right_schema.id != 0 {
-                base_schemas_by_source[idx + 1] = Some(right_schema);
+            if resolved.schema.id != 0 {
+                base_schemas_by_source[idx + 1] = Some(resolved.schema.clone());
             }
             join_nodes.push(JoinNode {
                 source,
                 join_type: join.join_type,
                 on: join.on.clone(),
             });
+            resolved_sources.push(resolved);
         }
-        let source_count = source_rows.len();
+        let source_count = resolved_sources.len();
 
         // Validate the original predicate tree before rewrites can remove any
         // branch, preserving column/type errors.
@@ -9093,34 +9387,6 @@ impl<E: Environment> TableEngine<E> {
         };
         let optimized_always_false = optimization_report.always_false;
 
-        // Apply source-local predicates pushed below joins (after RLS filters
-        // were already enforced by load_source).
-        for source in std::iter::once(&optimized_node.base)
-            .chain(optimized_node.joins.iter().map(|join| &join.source))
-        {
-            if source.pushed.is_empty() {
-                continue;
-            }
-            let source_columns = joined_columns_from_source(source);
-            let refs: Vec<&Predicate> = source.pushed.iter().collect();
-            let rows = std::mem::take(&mut source_rows[source.source_id]);
-            let mut kept = Vec::with_capacity(rows.len());
-            for row in rows {
-                if self.row_matches_residual_preds(
-                    &source_columns,
-                    &row,
-                    &refs,
-                    None,
-                    ctes,
-                    filters,
-                    &funcs,
-                )? {
-                    kept.push(row);
-                }
-            }
-            source_rows[source.source_id] = kept;
-        }
-
         let original_order: Vec<usize> = (0..source_count).collect();
         let mut optimized_order = Vec::with_capacity(source_count);
         optimized_order.push(optimized_node.base.source_id);
@@ -9129,7 +9395,13 @@ impl<E: Environment> TableEngine<E> {
         }
         let reordered = optimized_order != original_order;
 
-        let mut rows = std::mem::take(&mut source_rows[optimized_node.base.source_id]);
+        let mut rows = self.materialize_source_rows(
+            &resolved_sources[optimized_node.base.source_id],
+            &optimized_node.base,
+            ctes,
+            filters,
+            &funcs,
+        )?;
         let mut execution_columns = joined_columns_from_source(&optimized_node.base);
         let mut offsets: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         offsets.insert(
@@ -9151,7 +9423,7 @@ impl<E: Environment> TableEngine<E> {
         };
 
         for join in &optimized_node.joins {
-            let right_rows = std::mem::take(&mut source_rows[join.source.source_id]);
+            let right_resolved = &resolved_sources[join.source.source_id];
             let right_start = execution_columns.len();
             let mut right_columns = joined_columns_from_source(&join.source);
             let right_col_count = right_columns.len();
@@ -9210,24 +9482,57 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
 
-            let outer_rows = rows.len() as f64;
-            let inner_estimate = right_rows.len() as f64;
-            // Deterministic planner cost model: hash build/probe vs nested-loop
-            // comparisons vs point lookups against the inner index.
-            let hash_cost = inner_estimate * 2.0 + outer_rows + 1.0;
-            let nested_cost = outer_rows * inner_estimate * 1.5;
-            let index_cost = index_candidate.map(|(_, _, cost)| outer_rows * cost + 1.0);
-            let strategy = match index_candidate {
-                Some((left_col, right_col_idx, _))
-                    if index_cost.is_some_and(|cost| cost <= hash_cost && cost <= nested_cost) =>
-                {
-                    JoinStrategy::IndexLookup {
-                        left_col,
-                        right_col_idx,
+            let choose_strategy = |inner_estimate: f64, outer_rows: f64| -> JoinStrategy {
+                // Deterministic planner cost model: hash build/probe vs nested-loop
+                // comparisons vs point lookups against the inner index.
+                let hash_cost = inner_estimate * 2.0 + outer_rows + 1.0;
+                let nested_cost = outer_rows * inner_estimate * 1.5;
+                let index_cost = index_candidate.map(|(_, _, cost)| outer_rows * cost + 1.0);
+                match index_candidate {
+                    Some((left_col, right_col_idx, _))
+                        if index_cost
+                            .is_some_and(|cost| cost <= hash_cost && cost <= nested_cost) =>
+                    {
+                        JoinStrategy::IndexLookup {
+                            left_col,
+                            right_col_idx,
+                        }
                     }
+                    _ if nested_cost < hash_cost => JoinStrategy::NestedLoop,
+                    _ => JoinStrategy::Hash,
                 }
-                _ if nested_cost < hash_cost => JoinStrategy::NestedLoop,
-                _ => JoinStrategy::Hash,
+            };
+
+            let provisional_strategy =
+                choose_strategy(estimate_source_rows(&join.source), rows.len() as f64);
+            let mut lookup_bound: Option<Vec<BoundPred>> = None;
+            let lazy_lookup = if !reordered
+                && matches!(provisional_strategy, JoinStrategy::IndexLookup { .. })
+            {
+                match self.prepare_lookup_filter(right_resolved, &join.source, filters, &funcs) {
+                    Some(bound) => {
+                        lookup_bound = Some(bound);
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            let mut right_rows: Option<Vec<Vec<Value>>> = None;
+            let strategy = if lazy_lookup {
+                provisional_strategy
+            } else {
+                let loaded = self.materialize_source_rows(
+                    right_resolved,
+                    &join.source,
+                    ctes,
+                    filters,
+                    &funcs,
+                )?;
+                let actual_inner = loaded.len() as f64;
+                right_rows = Some(loaded);
+                choose_strategy(actual_inner, rows.len() as f64)
             };
 
             let mut combined = Vec::new();
@@ -9239,56 +9544,138 @@ impl<E: Environment> TableEngine<E> {
                     right_col_idx,
                 } => {
                     used_index_join = true;
-                    let mut lookup: BTreeMap<Value, Vec<usize>> = BTreeMap::new();
-                    for (right_idx, right_row) in right_rows.iter().enumerate() {
-                        let key = &right_row[right_col_idx];
-                        if !key.is_null() {
-                            lookup.entry(key.clone()).or_default().push(right_idx);
-                        }
-                    }
-                    for (left_idx, left_row) in rows.iter().enumerate() {
-                        let mut matched = false;
-                        if !on_pairs.iter().any(|&(li, _)| left_row[li].is_null()) {
-                            if let Some(indices) = lookup.get(&left_row[left_col]) {
-                                for &right_idx in indices {
-                                    let right_row = &right_rows[right_idx];
-                                    let keys_match = on_pairs.iter().all(|&(li, ri)| {
-                                        let lv = &left_row[li];
-                                        let rv = &right_row[ri - right_start];
-                                        !lv.is_null()
-                                            && !rv.is_null()
-                                            && cmp_value(lv, rv) == Ordering::Equal
-                                    });
-                                    if keys_match {
-                                        let mut row = left_row.clone();
-                                        row.extend(right_row.iter().cloned());
-                                        combined.push(row);
-                                        if let (Some(left_prov), Some(prov_out)) =
-                                            (&provenance, &mut combined_provenance)
+                    if let Some(bound) = lookup_bound.take() {
+                        let schema = &right_resolved.schema;
+                        let mut lookup_cache: BTreeMap<Value, Vec<Vec<Value>>> = BTreeMap::new();
+                        for (left_idx, left_row) in rows.iter().enumerate() {
+                            let mut matched = false;
+                            if !on_pairs.iter().any(|&(li, _)| left_row[li].is_null()) {
+                                let key = left_row[left_col].clone();
+                                if !key.is_null() && !lookup_cache.contains_key(&key) {
+                                    let mut fetched: Vec<Vec<Value>> =
+                                        if right_col_idx == schema.pk_idx {
+                                            match self.get_by_pk_by_schema(schema, &key)? {
+                                                Some(row) => vec![row],
+                                                None => Vec::new(),
+                                            }
+                                        } else {
+                                            let idx_def = schema
+                                                .index_for_column(right_col_idx)
+                                                .ok_or_else(|| {
+                                                    SchemaError::CorruptCatalog(
+                                                        "index disappeared during planning"
+                                                            .to_string(),
+                                                    )
+                                                })?;
+                                            self.lookup_by_index_by_schema(
+                                                schema, idx_def.id, &key,
+                                            )?
+                                        };
+                                    let mut kept = Vec::with_capacity(fetched.len());
+                                    for right_row in fetched.drain(..) {
+                                        if row_satisfies_filters(
+                                            &right_resolved.name,
+                                            schema,
+                                            &right_row,
+                                            filters,
+                                        )? && row_matches(&right_row, &bound, &funcs)?
                                         {
-                                            let mut slots = left_prov[left_idx].clone();
-                                            slots[join.source.source_id] = right_idx;
-                                            prov_out.push(slots);
+                                            kept.push(right_row);
                                         }
-                                        matched = true;
+                                    }
+                                    lookup_cache.insert(key.clone(), kept);
+                                }
+                                if let Some(matched_rows) = lookup_cache.get(&key) {
+                                    for (right_idx, right_row) in matched_rows.iter().enumerate() {
+                                        let keys_match = on_pairs.iter().all(|&(li, ri)| {
+                                            let lv = &left_row[li];
+                                            let rv = &right_row[ri - right_start];
+                                            !lv.is_null()
+                                                && !rv.is_null()
+                                                && cmp_value(lv, rv) == Ordering::Equal
+                                        });
+                                        if keys_match {
+                                            let mut row = left_row.clone();
+                                            row.extend(right_row.iter().cloned());
+                                            combined.push(row);
+                                            if let (Some(left_prov), Some(prov_out)) =
+                                                (&provenance, &mut combined_provenance)
+                                            {
+                                                let mut slots = left_prov[left_idx].clone();
+                                                slots[join.source.source_id] = right_idx;
+                                                prov_out.push(slots);
+                                            }
+                                            matched = true;
+                                        }
                                     }
                                 }
                             }
+                            if !matched && join.join_type == JoinType::Left {
+                                let mut row = left_row.clone();
+                                row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                                combined.push(row);
+                                if let (Some(left_prov), Some(prov_out)) =
+                                    (&provenance, &mut combined_provenance)
+                                {
+                                    prov_out.push(left_prov[left_idx].clone());
+                                }
+                            }
                         }
-                        if !matched && join.join_type == JoinType::Left {
-                            let mut row = left_row.clone();
-                            row.extend(std::iter::repeat(Value::Null).take(right_col_count));
-                            combined.push(row);
-                            if let (Some(left_prov), Some(prov_out)) =
-                                (&provenance, &mut combined_provenance)
-                            {
-                                prov_out.push(left_prov[left_idx].clone());
+                    } else {
+                        let right_rows =
+                            right_rows.as_ref().expect("materialized right rows");
+                        let mut lookup: BTreeMap<Value, Vec<usize>> = BTreeMap::new();
+                        for (right_idx, right_row) in right_rows.iter().enumerate() {
+                            let key = &right_row[right_col_idx];
+                            if !key.is_null() {
+                                lookup.entry(key.clone()).or_default().push(right_idx);
+                            }
+                        }
+                        for (left_idx, left_row) in rows.iter().enumerate() {
+                            let mut matched = false;
+                            if !on_pairs.iter().any(|&(li, _)| left_row[li].is_null()) {
+                                if let Some(indices) = lookup.get(&left_row[left_col]) {
+                                    for &right_idx in indices {
+                                        let right_row = &right_rows[right_idx];
+                                        let keys_match = on_pairs.iter().all(|&(li, ri)| {
+                                            let lv = &left_row[li];
+                                            let rv = &right_row[ri - right_start];
+                                            !lv.is_null()
+                                                && !rv.is_null()
+                                                && cmp_value(lv, rv) == Ordering::Equal
+                                        });
+                                        if keys_match {
+                                            let mut row = left_row.clone();
+                                            row.extend(right_row.iter().cloned());
+                                            combined.push(row);
+                                            if let (Some(left_prov), Some(prov_out)) =
+                                                (&provenance, &mut combined_provenance)
+                                            {
+                                                let mut slots = left_prov[left_idx].clone();
+                                                slots[join.source.source_id] = right_idx;
+                                                prov_out.push(slots);
+                                            }
+                                            matched = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !matched && join.join_type == JoinType::Left {
+                                let mut row = left_row.clone();
+                                row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                                combined.push(row);
+                                if let (Some(left_prov), Some(prov_out)) =
+                                    (&provenance, &mut combined_provenance)
+                                {
+                                    prov_out.push(left_prov[left_idx].clone());
+                                }
                             }
                         }
                     }
                 }
                 JoinStrategy::NestedLoop => {
                     used_nested_loop_join = true;
+                    let right_rows = right_rows.as_ref().expect("materialized right rows");
                     for (left_idx, left_row) in rows.iter().enumerate() {
                         let mut matched = false;
                         for (right_idx, right_row) in right_rows.iter().enumerate() {
@@ -9326,6 +9713,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 JoinStrategy::Hash => {
+                    let right_rows = right_rows.as_ref().expect("materialized right rows");
                     let mut right_index: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
                     for (right_idx, right_row) in right_rows.iter().enumerate() {
                         let mut key = Vec::with_capacity(on_pairs.len());

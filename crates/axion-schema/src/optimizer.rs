@@ -91,13 +91,13 @@ impl OptimizationReport {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceColumn {
     pub(crate) name: String,
     pub(crate) col_type: ColumnType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceNode {
     pub(crate) source_id: usize,
     pub(crate) table: String,
@@ -109,8 +109,8 @@ pub(crate) struct SourceNode {
 }
 
 impl SourceNode {
-    pub(crate) fn qualifier(&self) -> String {
-        self.alias.clone().unwrap_or_else(|| self.table.clone())
+    pub(crate) fn qualifier(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.table)
     }
 
     pub(crate) fn has_column(&self, name: &str) -> bool {
@@ -118,14 +118,14 @@ impl SourceNode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct JoinNode {
     pub(crate) source: SourceNode,
     pub(crate) join_type: JoinType,
     pub(crate) on: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlanShape {
     pub(crate) projection: Projection,
     pub(crate) group_by: Vec<KeyExpr>,
@@ -133,7 +133,7 @@ pub(crate) struct PlanShape {
     pub(crate) order_by: Vec<(KeyExpr, bool)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SelectNode {
     pub(crate) base: SourceNode,
     pub(crate) joins: Vec<JoinNode>,
@@ -171,19 +171,13 @@ impl SelectNode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LogicalPlan {
     Select(Box<SelectNode>),
 }
 
 impl LogicalPlan {
     fn select(&self) -> &SelectNode {
-        match self {
-            LogicalPlan::Select(node) => node,
-        }
-    }
-
-    fn select_mut(&mut self) -> &mut SelectNode {
         match self {
             LogicalPlan::Select(node) => node,
         }
@@ -229,12 +223,7 @@ impl Memo {
         let Some(group) = self.groups.get_mut(&group) else {
             return false;
         };
-        let signature = plan_signature(&plan);
-        if group
-            .expressions
-            .iter()
-            .any(|existing| plan_signature(existing) == signature)
-        {
+        if group.expressions.iter().any(|existing| existing == &plan) {
             return false;
         }
         group.expressions.push(plan);
@@ -292,25 +281,25 @@ impl Optimizer {
             _config: self.config.clone(),
         };
         let rules = self.active_rules();
-        let original_signature = plan_signature(&initial);
         let original_predicate_terms = predicate_term_count(initial.select());
         let mut memo = Memo::new();
         let root = memo.insert_root(initial.clone());
         let mut applied_rules: Vec<&'static str> = Vec::new();
         let max_rounds = 8usize;
+        let mut processed: BTreeMap<(usize, GroupId), usize> = BTreeMap::new();
         for _ in 0..max_rounds {
             let mut changed = false;
-            for rule in &rules {
+            for (rule_idx, rule) in rules.iter().enumerate() {
                 let group_ids = memo.group_ids();
                 for group in group_ids {
                     let expressions = memo.expressions(group).to_vec();
-                    for expr in expressions {
-                        let expr_signature = plan_signature(&expr);
+                    let start = processed
+                        .get(&(rule_idx, group))
+                        .copied()
+                        .unwrap_or(0);
+                    processed.insert((rule_idx, group), expressions.len());
+                    for expr in expressions.into_iter().skip(start) {
                         for candidate in rule.apply(&expr, &ctx) {
-                            let candidate_signature = plan_signature(&candidate);
-                            if candidate_signature == expr_signature {
-                                continue;
-                            }
                             if memo.add_expression(group, candidate) {
                                 changed = true;
                                 let name = rule.name();
@@ -326,9 +315,10 @@ impl Optimizer {
                 break;
             }
         }
-        let optimized = memo.best(root).unwrap_or(initial);
-        let optimized_signature = plan_signature(&optimized);
-        if optimized_signature == original_signature {
+        let optimized_best = memo.best(root);
+        let same_as_initial = optimized_best.as_ref().map_or(true, |best| best == &initial);
+        let optimized = optimized_best.unwrap_or(initial);
+        if same_as_initial {
             applied_rules.clear();
         }
         let report = build_report(
@@ -357,6 +347,7 @@ impl Optimizer {
     }
 }
 
+#[cfg(test)]
 fn plan_signature(plan: &LogicalPlan) -> String {
     format!("{plan:?}")
 }
@@ -400,7 +391,7 @@ fn source_cost(source: &SourceNode, est: f64) -> u64 {
         .saturating_add(rows.saturating_mul(source.pushed.len() as u64))
 }
 
-fn estimate_source_rows(source: &SourceNode) -> f64 {
+pub(crate) fn estimate_source_rows(source: &SourceNode) -> f64 {
     let base = source.rows.unwrap_or(1000) as f64;
     let mut factor = 1.0f64;
     for predicate in &source.pushed {
@@ -478,10 +469,10 @@ fn build_report(
         pushed += source.pushed.len();
         if let Some(cols) = &source.required_columns {
             let qualifier = source.qualifier();
-            let key = if required_columns.contains_key(&qualifier) {
+            let key = if required_columns.contains_key(qualifier) {
                 format!("{qualifier}#{}", source.source_id)
             } else {
-                qualifier
+                qualifier.to_string()
             };
             required_columns.insert(
                 key,
@@ -525,6 +516,7 @@ fn value_key(value: &Value) -> String {
     format!("{value:?}")
 }
 
+#[cfg(test)]
 fn scalar_arg_key(arg: &ScalarArg) -> String {
     match arg {
         ScalarArg::Column(name) => format!("c:{name}"),
@@ -618,6 +610,7 @@ fn scalar_arg_key(arg: &ScalarArg) -> String {
     }
 }
 
+#[cfg(test)]
 fn cmp_op_key(op: &CmpOp) -> &'static str {
     match op {
         CmpOp::Eq => "=",
@@ -629,6 +622,7 @@ fn cmp_op_key(op: &CmpOp) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn predicate_key(predicate: &Predicate) -> String {
     match predicate {
         Predicate::Const(value) => format!("const:{value:?}"),
@@ -712,10 +706,9 @@ fn op_holds(op: &CmpOp, ord: Ordering) -> bool {
 }
 
 fn dedup_predicates(preds: Vec<Predicate>) -> Vec<Predicate> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(preds.len());
+    let mut out: Vec<Predicate> = Vec::with_capacity(preds.len());
     for pred in preds {
-        if seen.insert(predicate_key(&pred)) {
+        if !out.iter().any(|existing| existing == &pred) {
             out.push(pred);
         }
     }
@@ -859,6 +852,24 @@ fn fold_or(terms: Vec<Predicate>) -> Predicate {
 /// Simplifies a top-level WHERE conjunction (positive filter context, where
 /// UNKNOWN and FALSE both reject the row).
 pub(crate) fn normalize_filter_predicates(predicates: &[Predicate]) -> Vec<Predicate> {
+    if predicates.is_empty() {
+        return Vec::new();
+    }
+    if predicates.len() == 1 {
+        match &predicates[0] {
+            Predicate::Cmp { val, .. } if !val.is_null() => return predicates.to_vec(),
+            Predicate::CmpColumn { .. }
+            | Predicate::IsNull { .. }
+            | Predicate::IsBool { .. }
+            | Predicate::Like { .. }
+            | Predicate::ScalarCmp { .. }
+            | Predicate::ExprBool { .. }
+            | Predicate::InSubquery { .. }
+            | Predicate::CmpSubquery { .. }
+            | Predicate::Exists { .. } => return predicates.to_vec(),
+            _ => {}
+        }
+    }
     let mut terms: Vec<Predicate> = Vec::new();
     for predicate in predicates {
         let simplified = simplify_predicate(predicate);
@@ -916,7 +927,7 @@ pub(crate) fn normalize_filter_predicates(predicates: &[Predicate]) -> Vec<Predi
                         break 'outer;
                     }
                     PairAction::ReplaceFirst(new_pred) => {
-                        if predicate_key(&new_pred) == predicate_key(&terms[i]) {
+                        if new_pred == terms[i] {
                             continue;
                         }
                         terms[i] = new_pred;
@@ -924,7 +935,7 @@ pub(crate) fn normalize_filter_predicates(predicates: &[Predicate]) -> Vec<Predi
                         break 'outer;
                     }
                     PairAction::ReplaceSecond(new_pred) => {
-                        if predicate_key(&new_pred) == predicate_key(&terms[j]) {
+                        if new_pred == terms[j] {
                             continue;
                         }
                         terms[j] = new_pred;
@@ -1208,7 +1219,7 @@ fn combine_pair(first: &Predicate, second: &Predicate) -> PairAction {
                 op: if strong.1 { CmpOp::Ge } else { CmpOp::Gt },
                 val: strong.0,
             };
-            return if predicate_key(&strong_pred) == predicate_key(first) {
+            return if strong_pred == *first {
                 PairAction::DropSecond
             } else {
                 PairAction::DropFirst
@@ -1237,7 +1248,7 @@ fn combine_pair(first: &Predicate, second: &Predicate) -> PairAction {
                 op: if strong.1 { CmpOp::Le } else { CmpOp::Lt },
                 val: strong.0,
             };
-            return if predicate_key(&strong_pred) == predicate_key(first) {
+            return if strong_pred == *first {
                 PairAction::DropSecond
             } else {
                 PairAction::DropFirst
@@ -1389,16 +1400,38 @@ impl Rule for SimplifyPredicatesRule {
     }
 
     fn apply(&self, plan: &LogicalPlan, _ctx: &RuleContext) -> Vec<LogicalPlan> {
-        let mut candidate = plan.clone();
-        let node = candidate.select_mut();
-        node.filters = normalize_filter_predicates(&node.filters);
-        // Source-local predicates moved by pushdown are normalized too.
-        for source in std::iter::once(&mut node.base).chain(
-            node.joins.iter_mut().map(|join| &mut join.source),
-        ) {
-            source.pushed = normalize_filter_predicates(&source.pushed);
+        let original = plan.select();
+        if original.filters.is_empty()
+            && original.base.pushed.is_empty()
+            && original
+                .joins
+                .iter()
+                .all(|join| join.source.pushed.is_empty())
+        {
+            return Vec::new();
         }
-        vec![LogicalPlan::Select(Box::new(node.clone()))]
+        let filters = normalize_filter_predicates(&original.filters);
+        let base_pushed = normalize_filter_predicates(&original.base.pushed);
+        let join_pushed: Vec<Vec<Predicate>> = original
+            .joins
+            .iter()
+            .map(|join| normalize_filter_predicates(&join.source.pushed))
+            .collect();
+        let changed = filters != original.filters
+            || base_pushed != original.base.pushed
+            || original.joins.iter().zip(&join_pushed).any(|(join, pushed)| {
+                join.source.pushed != *pushed
+            });
+        if !changed {
+            return Vec::new();
+        }
+        let mut candidate = original.clone();
+        candidate.filters = filters;
+        candidate.base.pushed = base_pushed;
+        for (join, pushed) in candidate.joins.iter_mut().zip(join_pushed) {
+            join.source.pushed = pushed;
+        }
+        vec![LogicalPlan::Select(Box::new(candidate))]
     }
 }
 
@@ -1661,31 +1694,35 @@ impl Rule for PredicatePushdownRule {
 
     fn apply(&self, plan: &LogicalPlan, _ctx: &RuleContext) -> Vec<LogicalPlan> {
         let node = plan.select();
-        if node.joins.is_empty() {
-            return vec![plan.clone()];
+        if node.filters.is_empty() {
+            return Vec::new();
         }
-        let mut candidate = node.clone();
-        let sources = candidate.all_sources();
+        let sources = node.all_sources();
         let source_refs: Vec<&SourceNode> = sources;
-        let nullable = candidate.nullable_sources();
+        let nullable = node.nullable_sources();
         let mut assignments: Vec<(usize, Option<usize>)> = Vec::new();
-        for (idx, predicate) in candidate.filters.iter().enumerate() {
+        let mut any_push = false;
+        for (idx, predicate) in node.filters.iter().enumerate() {
             match predicate_single_source_id(predicate, &source_refs) {
-                Some(source_id) => assignments.push((idx, Some(source_id))),
+                Some(source_id) => {
+                    if !nullable.contains(&source_id) {
+                        any_push = true;
+                    }
+                    assignments.push((idx, Some(source_id)));
+                }
                 None => assignments.push((idx, None)),
             }
         }
+        if !any_push {
+            return Vec::new();
+        }
+        let mut candidate = node.clone();
         let mut residual = Vec::new();
         for (idx, assignment) in assignments {
-            let predicate = candidate.filters[idx].clone();
+            let predicate = node.filters[idx].clone();
             if let Some(source_id) = assignment.filter(|id| !nullable.contains(id)) {
                 if let Some(source) = candidate.find_source_mut(source_id) {
-                    let key = predicate_key(&predicate);
-                    if !source
-                        .pushed
-                        .iter()
-                        .any(|existing| predicate_key(existing) == key)
-                    {
+                    if !source.pushed.iter().any(|existing| existing == &predicate) {
                         source.pushed.push(predicate.clone());
                     }
                 }
@@ -1696,7 +1733,11 @@ impl Rule for PredicatePushdownRule {
             }
         }
         candidate.filters = residual;
-        vec![LogicalPlan::Select(Box::new(candidate))]
+        if candidate == *node {
+            Vec::new()
+        } else {
+            vec![LogicalPlan::Select(Box::new(candidate))]
+        }
     }
 }
 
@@ -1709,19 +1750,18 @@ impl Rule for ProjectionPruningRule {
 
     fn apply(&self, plan: &LogicalPlan, _ctx: &RuleContext) -> Vec<LogicalPlan> {
         let node = plan.select();
-        let mut candidate = node.clone();
-        let sources = candidate.all_sources();
+        let sources = node.all_sources();
         let mut all = false;
         let mut refs = Vec::new();
-        collect_shape_columns(&candidate.shape, &mut refs, &mut all);
-        for predicate in &candidate.filters {
+        collect_shape_columns(&node.shape, &mut refs, &mut all);
+        for predicate in &node.filters {
             if let Some(cols) = collect_predicate_columns(predicate) {
                 refs.extend(cols);
             } else {
                 all = true;
             }
         }
-        let join_on: Vec<(String, String)> = candidate
+        let join_on: Vec<(String, String)> = node
             .joins
             .iter()
             .flat_map(|join| join.on.iter().cloned())
@@ -1784,20 +1824,30 @@ impl Rule for ProjectionPruningRule {
                 }
             }
         }
-        let mut changed = false;
+        let mut changed_sources = Vec::new();
         for (source_id, cols) in required {
-            if let Some(source) = candidate.find_source_mut(source_id) {
-                if source.required_columns.as_ref() != Some(&cols) {
-                    source.required_columns = Some(cols);
-                    changed = true;
-                }
+            let existing = if node.base.source_id == source_id {
+                node.base.required_columns.as_ref()
+            } else {
+                node.joins
+                    .iter()
+                    .find(|join| join.source.source_id == source_id)
+                    .and_then(|join| join.source.required_columns.as_ref())
+            };
+            if existing != Some(&cols) {
+                changed_sources.push((source_id, cols));
             }
         }
-        if changed {
-            vec![LogicalPlan::Select(Box::new(candidate))]
-        } else {
-            vec![plan.clone()]
+        if changed_sources.is_empty() {
+            return Vec::new();
         }
+        let mut candidate = node.clone();
+        for (source_id, cols) in changed_sources {
+            if let Some(source) = candidate.find_source_mut(source_id) {
+                source.required_columns = Some(cols);
+            }
+        }
+        vec![LogicalPlan::Select(Box::new(candidate))]
     }
 }
 
@@ -2006,18 +2056,18 @@ impl Rule for JoinReorderingRule {
                 .iter()
                 .any(|join| join.join_type != JoinType::Inner)
         {
-            return vec![plan.clone()];
+            return Vec::new();
         }
         let edges = match collect_join_edges(node) {
             Some(edges) => edges,
-            None => return vec![plan.clone()],
+            None => return Vec::new(),
         };
         let Some(order) = choose_join_order(node, &edges) else {
-            return vec![plan.clone()];
+            return Vec::new();
         };
         match rebuild_join_order(node, &order, edges) {
             Some(rebuilt) => vec![LogicalPlan::Select(Box::new(rebuilt))],
-            None => vec![plan.clone()],
+            None => Vec::new(),
         }
     }
 }
