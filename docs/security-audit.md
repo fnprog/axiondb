@@ -39,7 +39,7 @@ certification (see "Explicit non-certification and residual risk" below).
 | PGWire RLS/tenant scopes | `auth.rs` row filter resolution, CTE/view/materialized-view/search/COPY/SHOW CHANGES coverage | Existing tests + bug-hunt2 regression tests pass; no new bypass found |
 | Admin HTTP | `admin.rs`, `admin_auth.rs` auth/scopes/body/header parsing/headers/TLS/audit/metrics | Fixed token length timing leak; hardened malformed/duplicate header rejection; added security headers; existing route scopes + audit/metrics verified |
 | SQL HTTP | `axion-sql-http` auth, body/statement/row/response limits, read-only gate, headers | Fixed token length timing leak (std-only SHA-256); hardened duplicate/control headers; added security headers; `WITH` parser currently supports only SELECT CTE bodies (checked); wildcard CORS remains residual |
-| Sync server | `axion-sync-server` static file serving, sync/search endpoints, auth/TLS/encrypted store/SQL mirror | Fixed symlink/outside-root static file escape via canonical-path containment; added optional constant-time bearer auth (public `GET /health` only), rustls TLS-only listener with fail-closed key parsing/permissions, `EncryptedEnv` authority/search store with fail-closed marker and no plaintext downgrade, non-loopback bind guard, and fail-closed SQL mirror reconciliation (declarative typed rows, no client mutator replay); token/key redaction in Debug |
+| Sync server | `axion-sync-server` static file serving, sync/search endpoints, auth/TLS/mTLS/encrypted store/SQL mirror | Fixed symlink/outside-root static file escape via canonical-path containment; added optional constant-time bearer auth (public `GET /health` only), bounded per-peer failed-auth rate limiting/lockout (429/Retry-After), rustls TLS-only listener with fail-closed key parsing/permissions plus optional client-certificate CA verification/mTLS and SIGHUP TLS hot reload, `EncryptedEnv` authority/search store with fail-closed marker and no plaintext downgrade, non-loopback bind guard, and fail-closed full SQL mirror reconciliation (declarative typed rows, CRC32C/versioned state+search snapshots, no client mutator replay, automatic retry/reconcile after mirror apply failure); token/key redaction in Debug; `axion rekey` migrates/verifies encrypted sync subtree |
 | Settings/config | `serve.rs` strict JSON/CLI validation, SIGHUP/reload, secret file loading | Added secret/key file permission checks and new auth rate-limit/LDAP SASL fields validation; config debug redaction added |
 | Backup/restore & DR | `axion-backup`, `axion-storage`, `axion-cli`, `axion-dr-agent` | Fixed path traversal via storage/backup/restore prefixes; manifest suffix/blob already validated; added key/token file permission checks; DR token compare hashes before compare |
 | COPY/CSV | `copy.rs` parser/controller/literal encoding | No file paths in COPY (STDIN/STDOUT only); deterministic fuzz regression added, malformed input errors without panic |
@@ -185,13 +185,20 @@ This audit does **not** constitute or imply independent certification. In partic
 - **SQL HTTP / sync server:** SQL HTTP auth is a single shared bearer token/API-key header
   (no multi-user roles/scopes); CORS headers remain `Access-Control-Allow-Origin: *` and
   plaintext HTTP is allowed when configured. `axion-sync-server` supports a single shared
-  bearer token, rustls TLS (no mTLS/client-cert option), and encrypted at-rest store/search
+  bearer token, rustls TLS with optional client-certificate verification/mTLS against a
+  configured CA, bounded per-peer failed-auth rate limiting/lockout (in-memory, per process,
+  not shared across nodes, resets on restart; can lock a shared peer IP), TLS hot reload for
+  new connections (existing connections keep old TLS), and encrypted at-rest store/search
   snapshots; it remains unauthenticated/plaintext when those options are not configured
   (loopback default, non-loopback fails closed without token/TLS, `--allow-insecure` is the
-  explicit escape hatch), has no multi-user roles/tenant isolation, no failed-auth lockout,
-  and no TLS reload. The sync SQL mirror covers current rows+seq only (not history, query
-  metadata, policies, schemas, or search snapshots) and HA standby mirrors are read-only;
-  it does not replay client mutators or SQL.
+  explicit escape hatch), has no multi-user roles/tenant isolation, and has no OCSP/CRL or
+  client-certificate identity-to-role mapping. The sync SQL mirror covers full durable
+  authority state (rows+seq, history, accepted commit dedupe, query/subscription metadata,
+  policies, schemas/lenses/strategies, views, parked/prepared commits) plus search snapshots
+  with CRC32C/versioning and fail-closed partial/tamper detection; apply failures leave a
+  durable pending marker and auto-reconcile on the next request/startup; HA standby mirrors
+  are read-only; it does not replay client mutators or SQL. `axion rekey` migrates the
+  encrypted sync subtree with key/marker preflight and verification.
 - **LDAP/OIDC limitations:** LDAP supports simple bind and SASL PLAIN only over
   StartTLS/LDAPS; SASL EXTERNAL (client-certificate identity mapping), other SASL
   mechanisms, password change, and recursive referrals are not implemented. OIDC supports

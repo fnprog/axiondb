@@ -81,6 +81,11 @@ pub struct ServeConfig {
     pub sync_token_env: Option<String>,
     pub sync_tls_cert: Option<PathBuf>,
     pub sync_tls_key: Option<PathBuf>,
+    pub sync_tls_ca: Option<PathBuf>,
+    pub sync_tls_require: bool,
+    pub sync_auth_max_failures: Option<u64>,
+    pub sync_auth_failure_window_secs: Option<u64>,
+    pub sync_auth_lockout_secs: Option<u64>,
     pub maintenance_interval_ms: u64,
     pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
@@ -231,6 +236,11 @@ impl Default for ServeConfig {
             sync_token_env: None,
             sync_tls_cert: None,
             sync_tls_key: None,
+            sync_tls_ca: None,
+            sync_tls_require: false,
+            sync_auth_max_failures: None,
+            sync_auth_failure_window_secs: None,
+            sync_auth_lockout_secs: None,
             maintenance_interval_ms: 1_000,
             state_flush_interval_ms: 5_000,
             admin_addr: None,
@@ -379,6 +389,14 @@ impl std::fmt::Debug for ServeConfig {
                     || self.sync_token_env.is_some()),
             )
             .field("sync_tls_configured", &self.sync_tls_cert.is_some())
+            .field("sync_tls_ca_configured", &self.sync_tls_ca.is_some())
+            .field("sync_tls_require", &self.sync_tls_require)
+            .field("sync_auth_max_failures", &self.sync_auth_max_failures)
+            .field(
+                "sync_auth_failure_window_secs",
+                &self.sync_auth_failure_window_secs,
+            )
+            .field("sync_auth_lockout_secs", &self.sync_auth_lockout_secs)
             .field("admin_addr", &self.admin_addr)
             .field("admin_auth_configured", &(self.admin_token.is_some() || self.admin_token_file.is_some() || self.admin_token_env.is_some() || !self.admin_tokens.is_empty() || self.admin_tokens_file.is_some()))
             .field("admin_tokens_inline", &self.admin_tokens.len())
@@ -940,6 +958,17 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "sync_tls_key" => {
                 cfg.sync_tls_key = Some(PathBuf::from(json_string(&value, &key)?))
             }
+            "sync_tls_ca" => cfg.sync_tls_ca = Some(PathBuf::from(json_string(&value, &key)?)),
+            "sync_tls_require" => cfg.sync_tls_require = json_bool(&value, &key)?,
+            "sync_auth_max_failures" => {
+                cfg.sync_auth_max_failures = Some(json_u64(&value, &key)?)
+            }
+            "sync_auth_failure_window_secs" => {
+                cfg.sync_auth_failure_window_secs = Some(json_u64(&value, &key)?)
+            }
+            "sync_auth_lockout_secs" => {
+                cfg.sync_auth_lockout_secs = Some(json_u64(&value, &key)?)
+            }
             "maintenance_interval_ms" => {
                 cfg.maintenance_interval_ms = json_u64(&value, &key)?;
             }
@@ -1350,6 +1379,37 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     &mut i,
                     "--sync-tls-key",
                 )?))
+            }
+            "--sync-tls-ca" => {
+                cfg.sync_tls_ca = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-tls-ca",
+                )?))
+            }
+            "--sync-tls-require" => cfg.sync_tls_require = true,
+            "--sync-auth-max-failures" => {
+                cfg.sync_auth_max_failures = Some(
+                    require_value(args, &mut i, "--sync-auth-max-failures")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --sync-auth-max-failures value".to_string())?,
+                )
+            }
+            "--sync-auth-failure-window-secs" => {
+                cfg.sync_auth_failure_window_secs = Some(
+                    require_value(args, &mut i, "--sync-auth-failure-window-secs")?
+                        .parse::<u64>()
+                        .map_err(|_| {
+                            "invalid --sync-auth-failure-window-secs value".to_string()
+                        })?,
+                )
+            }
+            "--sync-auth-lockout-secs" => {
+                cfg.sync_auth_lockout_secs = Some(
+                    require_value(args, &mut i, "--sync-auth-lockout-secs")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --sync-auth-lockout-secs value".to_string())?,
+                )
             }
             "--maintenance-interval-ms" => {
                 let val = require_value(args, &mut i, "--maintenance-interval-ms")?;
@@ -3565,7 +3625,12 @@ fn prepare_sync(
         || cfg.sync_token_file.is_some()
         || cfg.sync_token_env.is_some()
         || cfg.sync_tls_cert.is_some()
-        || cfg.sync_tls_key.is_some();
+        || cfg.sync_tls_key.is_some()
+        || cfg.sync_tls_ca.is_some()
+        || cfg.sync_tls_require
+        || cfg.sync_auth_max_failures.is_some()
+        || cfg.sync_auth_failure_window_secs.is_some()
+        || cfg.sync_auth_lockout_secs.is_some();
     let Some(addr) = &cfg.sync_addr else {
         if has_options {
             return Err(
@@ -3582,6 +3647,16 @@ fn prepare_sync(
         ));
     }
     let token = load_sync_token(cfg)?;
+    if (cfg.sync_tls_ca.is_some() || cfg.sync_tls_require)
+        && (cfg.sync_tls_cert.is_none() || cfg.sync_tls_key.is_none())
+    {
+        return Err(
+            "sync_tls_ca/sync_tls_require require sync_tls_cert and sync_tls_key".to_string(),
+        );
+    }
+    if cfg.sync_tls_require && cfg.sync_tls_ca.is_none() {
+        return Err("sync_tls_require requires sync_tls_ca".to_string());
+    }
     let tls = match (&cfg.sync_tls_cert, &cfg.sync_tls_key) {
         (None, None) => None,
         (Some(_), None) => {
@@ -3591,10 +3666,25 @@ fn prepare_sync(
             return Err("sync_tls_key is set without sync_tls_cert; both are required".to_string())
         }
         (Some(cert), Some(key)) => Some(
-            axion_sync_server::SyncTls::from_files(cert, key)
-                .map_err(|e| format!("invalid sync TLS cert/key configuration: {e}"))?,
+            axion_sync_server::SyncTls::from_files_with_client_auth(
+                cert,
+                key,
+                cfg.sync_tls_ca.as_deref(),
+                cfg.sync_tls_require,
+            )
+            .map_err(|e| format!("invalid sync TLS cert/key configuration: {e}"))?,
         ),
     };
+    let auth_max_failures = cfg.sync_auth_max_failures.unwrap_or(10);
+    let auth_failure_window_secs = cfg.sync_auth_failure_window_secs.unwrap_or(300);
+    let auth_lockout_secs = cfg.sync_auth_lockout_secs.unwrap_or(30);
+    let auth_max_failures = usize::try_from(auth_max_failures)
+        .map_err(|_| "sync_auth_max_failures is too large".to_string())?;
+    if auth_max_failures > 0 && (auth_failure_window_secs == 0 || auth_lockout_secs == 0) {
+        return Err(
+            "sync_auth_failure_window_secs and sync_auth_lockout_secs must be > 0".to_string(),
+        );
+    }
     let loopback = is_loopback_addr(addr, "sync_addr")?;
     if !loopback && token.is_none() && tls.is_none() && !cfg.allow_insecure {
         return Err(format!(
@@ -3621,6 +3711,9 @@ fn prepare_sync(
         data_key: data_key.copied(),
         data_algorithm,
         mirror: None,
+        auth_max_failures,
+        auth_failure_window_secs,
+        auth_lockout_secs,
     };
     Ok(Some(PreparedSync {
         addr: addr.clone(),
@@ -3816,8 +3909,9 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(sync_token);
     check_immutable!(sync_token_file);
     check_immutable!(sync_token_env);
-    check_immutable!(sync_tls_cert);
-    check_immutable!(sync_tls_key);
+    check_immutable!(sync_auth_max_failures);
+    check_immutable!(sync_auth_failure_window_secs);
+    check_immutable!(sync_auth_lockout_secs);
     check_immutable!(maintenance_interval_ms);
     check_immutable!(state_flush_interval_ms);
     check_immutable!(admin_addr);
@@ -4256,6 +4350,7 @@ where
     } else {
         None
     };
+    let sync_reloader = sync_server.as_ref().map(|sync| sync.reload_handle());
     let reload_server = Arc::clone(&server);
     let reload_cfg = cfg.clone();
     let reload_flag = Arc::clone(&reload_requested);
@@ -4271,14 +4366,31 @@ where
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "startup arguments".to_string());
             match reload_serve_config(&reload_cfg, expected_data_key) {
-                Ok(prepared) => match reload_server.reload_config(prepared.pg_config) {
-                    Ok(()) => {
-                        eprintln!("axion serve: reloaded configuration from {source}");
+                Ok(prepared) => {
+                    let new_sync_tls = prepared
+                        .sync
+                        .as_ref()
+                        .map(|prepared_sync| prepared_sync.config.tls.clone());
+                    match reload_server.reload_config(prepared.pg_config) {
+                        Ok(()) => {
+                            let mut sync_ok = true;
+                            if let (Some(reloader), Some(tls)) = (&sync_reloader, new_sync_tls) {
+                                if let Err(err) = reloader.reload_tls(tls) {
+                                    sync_ok = false;
+                                    eprintln!(
+                                        "axion serve: sync TLS reload failed: {err}; keeping previous sync TLS"
+                                    );
+                                }
+                            }
+                            if sync_ok {
+                                eprintln!("axion serve: reloaded configuration from {source}");
+                            }
+                        }
+                        Err(err) => eprintln!(
+                            "axion serve: configuration reload failed: {err}; keeping previous configuration"
+                        ),
                     }
-                    Err(err) => eprintln!(
-                        "axion serve: configuration reload failed: {err}; keeping previous configuration"
-                    ),
-                },
+                }
                 Err(err) => eprintln!(
                     "axion serve: configuration reload failed: {err}; keeping previous configuration"
                 ),
@@ -7007,6 +7119,147 @@ mod tests {
         }
         let spec_debug = format!("{:?}", cfg.admin_tokens[0]);
         assert!(!spec_debug.contains("inline-scoped-secret"), "{spec_debug}");
+    }
+
+    #[test]
+    fn sync_mtls_rate_limit_config_reload_and_redaction() {
+        let cfg = parse_config_json(
+            r#"{"sync_addr":"127.0.0.1:0","sync_tls_cert":"/tmp/c.pem","sync_tls_key":"/tmp/k.pem","sync_tls_ca":"/tmp/ca.pem","sync_tls_require":true,"sync_auth_max_failures":3,"sync_auth_failure_window_secs":120,"sync_auth_lockout_secs":45}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.sync_tls_ca, Some(PathBuf::from("/tmp/ca.pem")));
+        assert!(cfg.sync_tls_require);
+        assert_eq!(cfg.sync_auth_max_failures, Some(3));
+        assert_eq!(cfg.sync_auth_failure_window_secs, Some(120));
+        assert_eq!(cfg.sync_auth_lockout_secs, Some(45));
+
+        let args: Vec<String> = vec![
+            "--sync-addr".into(),
+            "127.0.0.1:0".into(),
+            "--sync-tls-cert".into(),
+            "/tmp/c.pem".into(),
+            "--sync-tls-key".into(),
+            "/tmp/k.pem".into(),
+            "--sync-tls-ca".into(),
+            "/tmp/ca.pem".into(),
+            "--sync-tls-require".into(),
+            "--sync-auth-max-failures".into(),
+            "4".into(),
+            "--sync-auth-failure-window-secs".into(),
+            "90".into(),
+            "--sync-auth-lockout-secs".into(),
+            "20".into(),
+        ];
+        let parsed = parse_serve_args(&args).unwrap();
+        assert_eq!(parsed.sync_tls_ca, Some(PathBuf::from("/tmp/ca.pem")));
+        assert!(parsed.sync_tls_require);
+        assert_eq!(parsed.sync_auth_max_failures, Some(4));
+
+        let dir = TempDir::new("sync_mtls_cfg");
+        let cert = write_file(
+            &dir,
+            "sync_cert.pem",
+            include_bytes!("../../axion-ha/tests/fixtures/server_cert.pem"),
+        );
+        let key = write_file(
+            &dir,
+            "sync_key.pem",
+            include_bytes!("../../axion-ha/tests/fixtures/server_key.pem"),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let ca = write_file(
+            &dir,
+            "sync_ca.pem",
+            include_bytes!("../../axion-ha/tests/fixtures/ca_cert.pem"),
+        );
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.profile = Some("server,sync".into());
+        cfg.sync_addr = Some("127.0.0.1:0".into());
+        cfg.sync_token = Some("sync-secret-token".into());
+        cfg.sync_tls_cert = Some(cert.clone());
+        cfg.sync_tls_key = Some(key.clone());
+        cfg.sync_tls_ca = Some(ca.clone());
+        cfg.sync_tls_require = true;
+        cfg.sync_auth_max_failures = Some(3);
+        cfg.sync_auth_failure_window_secs = Some(60);
+        cfg.sync_auth_lockout_secs = Some(30);
+        let prepared = prepare_serve(&cfg).expect("prepare sync mTLS");
+        let sync = prepared.sync.as_ref().expect("sync prepared");
+        assert!(sync.config.tls.is_some());
+        assert_eq!(sync.config.auth_max_failures, 3);
+        assert_eq!(sync.config.auth_failure_window_secs, 60);
+        assert_eq!(sync.config.auth_lockout_secs, 30);
+        assert_eq!(sync.config.auth_token.as_deref(), Some("sync-secret-token"));
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("sync-secret-token"), "{debug}");
+        assert!(!format!("{sync:?}").contains("sync-secret-token"));
+
+        let mut bad = cfg.clone();
+        bad.sync_tls_ca = None;
+        let err = prepare_serve(&bad).unwrap_err();
+        assert!(err.contains("sync_tls_require requires sync_tls_ca"), "{err}");
+        let mut bad = cfg.clone();
+        bad.sync_tls_require = false;
+        bad.sync_tls_cert = None;
+        let err = prepare_serve(&bad).unwrap_err();
+        assert!(err.contains("sync_tls_ca/sync_tls_require"), "{err}");
+        let mut bad = cfg.clone();
+        bad.sync_auth_failure_window_secs = Some(0);
+        let err = prepare_serve(&bad).unwrap_err();
+        assert!(err.contains("sync_auth_failure_window_secs"), "{err}");
+
+        // Reload accepts sync TLS path/config changes (SIGHUP hot reload) and rejects limiter changes.
+        let mut reload = cfg.clone();
+        reload.sync_tls_ca = Some(ca.clone());
+        reload.sync_tls_require = true;
+        reload.sync_tls_cert = Some(cert.clone());
+        assert!(validate_reload_immutable(&cfg, &reload).is_ok());
+        let mut reject = cfg.clone();
+        reject.sync_auth_max_failures = Some(9);
+        let err = validate_reload_immutable(&cfg, &reject).unwrap_err();
+        assert!(err.contains("sync_auth_max_failures"), "{err}");
+
+        let config_path = dir.path().join("serve.json");
+        fs::write(
+            &config_path,
+            format!(
+                r#"{{"addr":"127.0.0.1:0","data_dir":{},"profile":"server,sync","sync_addr":"127.0.0.1:0","sync_token":"sync-secret-token","sync_tls_cert":{},"sync_tls_key":{},"sync_tls_ca":{},"sync_tls_require":true,"sync_auth_max_failures":3,"maintenance_interval_ms":0}}"#,
+                serde_json_string_for_test(cfg.data_dir.to_str().unwrap()),
+                serde_json_string_for_test(cert.to_str().unwrap()),
+                serde_json_string_for_test(key.to_str().unwrap()),
+                serde_json_string_for_test(ca.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        let startup = parse_serve_args(&[
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let prepared = prepare_serve(&startup).unwrap();
+        let reloaded = reload_serve_config(&startup, prepared.data_key).unwrap();
+        assert!(reloaded.sync.as_ref().unwrap().config.tls.is_some());
+        // Invalid cert on reload fails closed (caller keeps previous TLS).
+        fs::write(&cert, b"not a pem").unwrap();
+        assert!(reload_serve_config(&startup, prepared.data_key).is_err());
+    }
+
+    fn serde_json_string_for_test(raw: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in raw.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
     }
 
 }

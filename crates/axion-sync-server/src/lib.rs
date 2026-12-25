@@ -18,10 +18,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod auth;
 mod env;
 mod json;
 mod tls;
@@ -31,9 +32,10 @@ pub mod bridge;
 #[cfg(test)]
 mod search_tests;
 
+use auth::SyncAuthLimiter;
 pub use axion_crypto::CryptoAlgorithm;
 use axion_crypto::CryptoKey;
-use axion_hal::Environment;
+use axion_hal::{Environment, StorageFile};
 use axion_schema::Value;
 use axion_search::sql::{parse_filter_expression, validate_index_name};
 use axion_search::{
@@ -48,6 +50,17 @@ use env::ServerEnv;
 use json::Json;
 pub use tls::SyncTls;
 
+/// Complete mirror snapshot: current rows/seq, the full durable authority
+/// RowStore state (history, commit dedupe, CVR/query metadata, policies,
+/// schemas, views, parked/prepared commits) and search snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStateSnapshot {
+    pub seq: u64,
+    pub rows: Vec<RowImage>,
+    pub state: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
+    pub search: Vec<(String, Vec<u8>)>,
+}
+
 /// Optional SQL mirror hook; implemented by [`bridge::SqlSyncMirror`].
 pub trait SyncMirror: Send + Sync {
     /// Loads an existing SQL mirror snapshot (for restore when authority is empty).
@@ -58,6 +71,25 @@ pub trait SyncMirror: Send + Sync {
     fn reconcile(&self, seq: u64, rows: &[RowImage]) -> Result<(), String>;
     /// Applies touched accepted post-images at authority `seq`.
     fn apply(&self, seq: u64, rows: &[RowImage]) -> Result<(), String>;
+    /// Loads the full mirror snapshot including durable state/search when supported.
+    fn load_state_snapshot(&self) -> Result<Option<SyncStateSnapshot>, String> {
+        self.load_snapshot().map(|snapshot| {
+            snapshot.map(|(seq, rows)| SyncStateSnapshot {
+                seq,
+                rows,
+                state: None,
+                search: Vec::new(),
+            })
+        })
+    }
+    /// Reconciles the full mirror snapshot.
+    fn reconcile_state(&self, snapshot: &SyncStateSnapshot) -> Result<(), String> {
+        self.reconcile(snapshot.seq, &snapshot.rows)
+    }
+    /// Applies a full authoritative snapshot after an accepted sync batch.
+    fn apply_state(&self, snapshot: &SyncStateSnapshot) -> Result<(), String> {
+        self.apply(snapshot.seq, &snapshot.rows)
+    }
     /// Returns Err if the mirror cannot accept writes (for example HA standby).
     fn ensure_writable(&self) -> Result<(), String> {
         Ok(())
@@ -83,6 +115,12 @@ pub struct SyncServerConfig {
     pub data_algorithm: CryptoAlgorithm,
     /// Optional SQL `TableEngine` mirror.
     pub mirror: Option<Arc<dyn SyncMirror>>,
+    /// Failed bearer-auth attempts before lockout (`0` disables limiting).
+    pub auth_max_failures: usize,
+    /// Sliding failure window in seconds.
+    pub auth_failure_window_secs: u64,
+    /// Lockout duration in seconds after hitting `auth_max_failures`.
+    pub auth_lockout_secs: u64,
 }
 
 impl std::fmt::Debug for SyncServerConfig {
@@ -96,6 +134,9 @@ impl std::fmt::Debug for SyncServerConfig {
             .field("data_key", &self.data_key.as_ref().map(|_| "<redacted>"))
             .field("data_algorithm", &self.data_algorithm)
             .field("mirror", &self.mirror.is_some())
+            .field("auth_max_failures", &self.auth_max_failures)
+            .field("auth_failure_window_secs", &self.auth_failure_window_secs)
+            .field("auth_lockout_secs", &self.auth_lockout_secs)
             .finish()
     }
 }
@@ -111,6 +152,9 @@ impl Default for SyncServerConfig {
             data_key: None,
             data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
             mirror: None,
+            auth_max_failures: 10,
+            auth_failure_window_secs: 300,
+            auth_lockout_secs: 30,
         }
     }
 }
@@ -121,6 +165,24 @@ pub struct SyncServer {
     flag: Arc<AtomicBool>,
     state: Arc<Server>,
     accept_thread: Option<JoinHandle<()>>,
+}
+
+/// Lightweight cloneable handle for live reloads (for example SIGHUP TLS reload).
+#[derive(Clone)]
+pub struct SyncReloadHandle {
+    state: Arc<Server>,
+}
+
+impl SyncReloadHandle {
+    pub fn reload_tls(&self, tls: Option<SyncTls>) -> io::Result<()> {
+        let mut guard = self
+            .state
+            .tls
+            .write()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "sync TLS lock poisoned"))?;
+        *guard = tls.map(|tls| tls.server_config());
+        Ok(())
+    }
 }
 
 impl SyncServer {
@@ -151,8 +213,20 @@ impl SyncServer {
                 return Err(other("sync auth_token must not be empty"));
             }
         }
+        if config.auth_max_failures > 0
+            && (config.auth_failure_window_secs == 0 || config.auth_lockout_secs == 0)
+        {
+            return Err(other(
+                "sync auth failure window and lockout seconds must be > 0 when limiting is enabled",
+            ));
+        }
         let tls = config.tls.as_ref().map(SyncTls::server_config);
         let auth_hash = config.auth_token.as_deref().map(hash_token);
+        let auth_limiter = Arc::new(SyncAuthLimiter::new(
+            config.auth_max_failures,
+            config.auth_failure_window_secs,
+            config.auth_lockout_secs,
+        ));
 
         let listener = TcpListener::bind(&config.addr)?;
         let local_addr = listener.local_addr()?;
@@ -170,46 +244,94 @@ impl SyncServer {
         )?;
         let mut authority = SyncAuthority::open(&mut env, "sync_auth")
             .map_err(|err| other(format!("failed to open authority store: {err}")))?;
-        authority
-            .set_merge_strategy("notes", "likes", MergeStrategy::Counter)
-            .map_err(|err| other(format!("failed to configure merge strategy: {err}")))?;
 
         if let Some(mirror) = &config.mirror {
-            let sql_snapshot = mirror
-                .load_snapshot()
+            let mirrored = mirror
+                .load_state_snapshot()
                 .map_err(|err| other(format!("failed to read SQL sync mirror: {err}")))?;
-            if authority.seq() == 0 {
-                if let Some((seq, rows)) = sql_snapshot.as_ref() {
-                    if *seq > 0 {
-                        authority
-                            .import_snapshot(*seq, rows.clone())
-                            .map_err(|err| other(format!("failed to restore authority from SQL mirror: {err}")))?;
+            if let Some(snap) = &mirrored {
+                if snap.state.is_some() && !snap.search.is_empty() {
+                    restore_missing_search_snapshots(
+                        &config.data_dir,
+                        config.data_key,
+                        config.data_algorithm,
+                        &snap.search,
+                    )?;
+                }
+            }
+            let authority_empty = authority.seq() == 0
+                && authority
+                    .export_state()
+                    .map_err(|err| other(format!("failed to inspect authority state: {err}")))?
+                    .is_empty();
+            if authority_empty {
+                if let Some(snap) = &mirrored {
+                    if let Some(state) = &snap.state {
+                        if !state.is_empty() {
+                            authority.import_state(state).map_err(|err| {
+                                other(format!(
+                                    "failed to restore authority state from SQL mirror: {err}"
+                                ))
+                            })?;
+                        }
+                    } else if snap.seq > 0 {
+                        authority.import_snapshot(snap.seq, snap.rows.clone()).map_err(|err| {
+                            other(format!(
+                                "failed to restore authority from SQL mirror: {err}"
+                            ))
+                        })?;
                     }
                 }
             }
+            authority
+                .set_merge_strategy("notes", "likes", MergeStrategy::Counter)
+                .map_err(|err| other(format!("failed to configure merge strategy: {err}")))?;
+            let state = authority
+                .export_state()
+                .map_err(|err| other(format!("failed to export authority state: {err}")))?;
             let rows = authority
                 .all_rows()
                 .map_err(|err| other(format!("failed to snapshot authority for SQL mirror: {err}")))?;
             let seq = authority.seq();
-            if let Some((sql_seq, sql_rows)) = sql_snapshot.as_ref() {
-                if *sql_seq > seq {
+            let search = list_local_search_snapshots(
+                &config.data_dir,
+                config.data_key,
+                config.data_algorithm,
+            )?;
+            if let Some(snap) = &mirrored {
+                if snap.seq > seq {
                     return Err(other(format!(
-                        "SQL sync mirror seq {sql_seq} is ahead of authority seq {seq}; refusing to reconcile"
+                        "SQL sync mirror seq {} is ahead of authority seq {seq}; refusing to reconcile",
+                        snap.seq
                     )));
                 }
-                if *sql_seq == seq {
-                    let mut normalized = sql_rows.clone();
+                if snap.seq == seq {
+                    let mut normalized = snap.rows.clone();
                     normalized.sort_by(|a, b| a.key.cmp(&b.key));
                     if normalized != rows {
                         return Err(other(format!(
                             "SQL sync mirror diverges from authority at seq {seq}"
                         )));
                     }
+                    if let Some(sql_state) = &snap.state {
+                        if sql_state != &state {
+                            return Err(other(format!(
+                                "SQL sync mirror durable state diverges from authority at seq {seq}"
+                            )));
+                        }
+                    }
                 }
             }
+            let local = SyncStateSnapshot {
+                seq,
+                rows,
+                state: Some(state),
+                search,
+            };
             mirror
-                .reconcile(seq, &rows)
+                .reconcile_state(&local)
                 .map_err(|err| other(format!("initial SQL sync mirror reconcile failed: {err}")))?;
+            clear_mirror_pending(&config.data_dir);
         }
 
         let state = Arc::new(Server {
@@ -222,12 +344,14 @@ impl SyncServer {
             shutdown: Arc::clone(&flag),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
-            tls,
+            tls: RwLock::new(tls),
             auth_hash,
+            auth_limiter,
             data_key: config.data_key,
             data_algorithm: config.data_algorithm,
             mirror: config.mirror,
             mirror_error: Mutex::new(None),
+            mirror_sync_lock: Mutex::new(()),
         });
         let accept_state = Arc::clone(&state);
         let accept_flag = Arc::clone(&flag);
@@ -263,6 +387,19 @@ impl SyncServer {
     /// True while the accept loop has not been asked to stop.
     pub fn is_ready(&self) -> bool {
         !self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Atomically swaps the TLS configurations used for new connections.
+    /// Existing connections keep their old TLS session. A `None` reload removes
+    /// TLS; callers should validate non-loopback auth/plaintext policy first.
+    pub fn reload_tls(&self, tls: Option<SyncTls>) -> io::Result<()> {
+        self.reload_handle().reload_tls(tls)
+    }
+
+    pub fn reload_handle(&self) -> SyncReloadHandle {
+        SyncReloadHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// Requests shutdown, joins the accept thread, and waits up to `timeout`
@@ -309,6 +446,97 @@ impl Drop for SyncServer {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+const MIRROR_PENDING_MARKER: &str = ".axion-sync-mirror.pending";
+
+fn write_mirror_pending(data_dir: &Path, seq: u64, err: &str) {
+    let body = format!(
+        "seq={seq}\nerror={}\n",
+        err.replace(['\r', '\n'], " ")
+    );
+    let tmp = data_dir.join(format!("{MIRROR_PENDING_MARKER}.tmp"));
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, data_dir.join(MIRROR_PENDING_MARKER));
+    }
+}
+
+fn clear_mirror_pending(data_dir: &Path) {
+    let _ = fs::remove_file(data_dir.join(MIRROR_PENDING_MARKER));
+}
+
+fn env_io_err(err: axion_hal::IoError) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, err.to_string())
+}
+
+fn read_env_file(env: &mut ServerEnv, path: &str) -> io::Result<Vec<u8>> {
+    let file = env.open_file(path).map_err(env_io_err)?;
+    let len = file.len().map_err(env_io_err)?;
+    let len = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sync file too large"))?;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        file.read_exact_at(0, &mut buf).map_err(env_io_err)?;
+    }
+    Ok(buf)
+}
+
+fn list_local_search_snapshots(
+    dir: &Path,
+    key: Option<CryptoKey>,
+    algorithm: CryptoAlgorithm,
+) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut env = ServerEnv::open(dir, key, algorithm)?;
+    let mut out = Vec::new();
+    for file in env.list_files() {
+        let Some(rest) = file.strip_prefix("search_") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(".snap") else {
+            continue;
+        };
+        validate_index_name(name).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid search snapshot name {file}: {e}"),
+            )
+        })?;
+        let bytes = read_env_file(&mut env, &file)?;
+        out.push((name.to_string(), bytes));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn restore_missing_search_snapshots(
+    dir: &Path,
+    key: Option<CryptoKey>,
+    algorithm: CryptoAlgorithm,
+    snapshots: &[(String, Vec<u8>)],
+) -> io::Result<()> {
+    let mut env = ServerEnv::open(dir, key, algorithm)?;
+    for (name, bytes) in snapshots {
+        validate_index_name(name).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid mirrored search index name {name}: {e}"),
+            )
+        })?;
+        let path = search_snapshot_path(name);
+        if env.file_exists(&path) {
+            continue;
+        }
+        let tmp = format!("{path}.restore.tmp");
+        let mut file = env.open_file(&tmp).map_err(env_io_err)?;
+        file.set_len(0).map_err(env_io_err)?;
+        if !bytes.is_empty() {
+            file.write_all_at(0, bytes).map_err(env_io_err)?;
+        }
+        file.sync_all().map_err(env_io_err)?;
+        drop(file);
+        env.rename_file(&tmp, &path).map_err(env_io_err)?;
+    }
+    Ok(())
 }
 
 fn accept_loop(listener: TcpListener, server: Arc<Server>, flag: Arc<AtomicBool>) {
@@ -377,12 +605,27 @@ struct Server {
     shutdown: Arc<AtomicBool>,
     active: Mutex<usize>,
     active_cv: Condvar,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: RwLock<Option<Arc<rustls::ServerConfig>>>,
     auth_hash: Option<[u8; 32]>,
+    auth_limiter: Arc<SyncAuthLimiter>,
     data_key: Option<CryptoKey>,
     data_algorithm: CryptoAlgorithm,
     mirror: Option<Arc<dyn SyncMirror>>,
     mirror_error: Mutex<Option<String>>,
+    mirror_sync_lock: Mutex<()>,
+}
+
+enum AuthDecision {
+    Allowed,
+    Unauthorized,
+    Locked(u64),
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn hash_token(token: &str) -> [u8; 32] {
@@ -402,23 +645,37 @@ fn token_matches(expected: &[u8; 32], candidate: &str) -> bool {
 }
 
 impl Server {
-    fn authorized(&self, headers: &BTreeMap<String, String>) -> bool {
+    fn authorize(&self, headers: &BTreeMap<String, String>, peer: &str) -> AuthDecision {
         let Some(expected) = &self.auth_hash else {
-            return true;
+            return AuthDecision::Allowed;
         };
-        let Some(value) = headers.get("authorization") else {
-            return false;
-        };
-        let mut parts = value.split_whitespace();
-        let scheme = parts.next().unwrap_or("");
-        let token = parts.next().unwrap_or("");
-        if !scheme.eq_ignore_ascii_case("bearer")
-            || token.is_empty()
-            || parts.next().is_some()
-        {
-            return false;
+        let now = now_secs();
+        if let Some(retry) = self.auth_limiter.retry_after(peer, now) {
+            return AuthDecision::Locked(retry);
         }
-        token_matches(expected, token)
+        let valid = headers
+            .get("authorization")
+            .and_then(|value| {
+                let mut parts = value.split_whitespace();
+                let scheme = parts.next().unwrap_or("");
+                let token = parts.next().unwrap_or("");
+                if !scheme.eq_ignore_ascii_case("bearer")
+                    || token.is_empty()
+                    || parts.next().is_some()
+                {
+                    None
+                } else {
+                    Some(token)
+                }
+            })
+            .is_some_and(|token| token_matches(expected, token));
+        if valid {
+            self.auth_limiter.record_success(peer);
+            AuthDecision::Allowed
+        } else {
+            self.auth_limiter.record_failure(peer, now);
+            AuthDecision::Unauthorized
+        }
     }
 
     fn mirror_degraded(&self) -> Option<String> {
@@ -427,6 +684,124 @@ impl Server {
             .ok()
             .and_then(|slot| slot.clone())
     }
+
+    fn set_mirror_degraded(&self, err: String) {
+        if let Ok(mut slot) = self.mirror_error.lock() {
+            *slot = Some(err);
+        }
+    }
+
+    fn clear_mirror_degraded(&self) {
+        if let Ok(mut slot) = self.mirror_error.lock() {
+            *slot = None;
+        }
+    }
+}
+
+fn current_full_snapshot(server: &Server) -> Result<SyncStateSnapshot, String> {
+    let (seq, rows, state) = {
+        let authority = server
+            .authority
+            .lock()
+            .map_err(|_| "authority mutex poisoned".to_string())?;
+        let state = authority
+            .export_state()
+            .map_err(|err| format!("failed to export authority state: {err}"))?;
+        let rows = authority
+            .all_rows()
+            .map_err(|err| format!("failed to snapshot authority rows: {err}"))?;
+        (authority.seq(), rows, state)
+    };
+    let search = list_local_search_snapshots(
+        &server.data_dir,
+        server.data_key,
+        server.data_algorithm,
+    )
+    .map_err(|err| format!("failed to snapshot search indexes: {err}"))?;
+    Ok(SyncStateSnapshot {
+        seq,
+        rows,
+        state: Some(state),
+        search,
+    })
+}
+
+fn recover_mirror_locked(server: &Server) -> Result<(), String> {
+    let Some(current) = server.mirror_degraded() else {
+        return Ok(());
+    };
+    let Some(mirror) = &server.mirror else {
+        server.clear_mirror_degraded();
+        return Ok(());
+    };
+    let snapshot = match current_full_snapshot(server) {
+        Ok(snapshot) => snapshot,
+        Err(new_err) => {
+            let combined = format!("{current}; retry snapshot failed: {new_err}");
+            server.set_mirror_degraded(combined.clone());
+            write_mirror_pending(&server.data_dir, 0, &combined);
+            return Err(combined);
+        }
+    };
+    if let Err(new_err) = mirror.reconcile_state(&snapshot) {
+        let combined = format!("{current}; retry reconcile failed: {new_err}");
+        server.set_mirror_degraded(combined.clone());
+        write_mirror_pending(&server.data_dir, snapshot.seq, &combined);
+        return Err(combined);
+    }
+    server.clear_mirror_degraded();
+    clear_mirror_pending(&server.data_dir);
+    Ok(())
+}
+
+/// Reconciles a degraded mirror from the durable authority/search state and
+/// clears the pending retry marker on success. Returns Err if still degraded.
+fn try_recover_mirror(server: &Server) -> Result<(), String> {
+    if server.mirror_degraded().is_none() {
+        return Ok(());
+    }
+    let _guard = server
+        .mirror_sync_lock
+        .lock()
+        .map_err(|_| "mirror sync lock poisoned".to_string())?;
+    recover_mirror_locked(server)
+}
+
+fn sync_mirror_locked(server: &Server, incremental: bool) -> Result<(), String> {
+    let Some(mirror) = &server.mirror else {
+        return Ok(());
+    };
+    if let Some(err) = server.mirror_degraded() {
+        recover_mirror_locked(server)?;
+        let _ = err;
+    }
+    let snapshot = current_full_snapshot(server)?;
+    let result = if incremental {
+        mirror.apply_state(&snapshot)
+    } else {
+        mirror.reconcile_state(&snapshot)
+    };
+    match result {
+        Ok(()) => {
+            clear_mirror_pending(&server.data_dir);
+            Ok(())
+        }
+        Err(err) => {
+            server.set_mirror_degraded(err.clone());
+            write_mirror_pending(&server.data_dir, snapshot.seq, &err);
+            Err(err)
+        }
+    }
+}
+
+/// Mirrors the full current authority/search snapshot through the configured
+/// mirror. On failure records durable pending retry state and degrades closed.
+fn sync_mirror_now(server: &Server, incremental: bool) -> Result<(), String> {
+    let _guard = server
+        .mirror_sync_lock
+        .lock()
+        .map_err(|_| "mirror sync lock poisoned".to_string())?;
+    sync_mirror_locked(server, incremental)
 }
 
 struct ActiveGuard<'a>(&'a Server);
@@ -452,18 +827,27 @@ impl Drop for ActiveGuard<'_> {
 fn handle_connection(stream: TcpStream, server: Arc<Server>) {
     let _active = ActiveGuard::new(&server);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    if let Some(tls) = server.tls.clone() {
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let tls = server
+        .tls
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(tls) = tls {
         let Ok(conn) = rustls::ServerConnection::new(tls) else {
             return;
         };
         let tls_stream = rustls::StreamOwned::new(conn, stream);
-        handle_http(tls_stream, &server);
+        handle_http(tls_stream, &server, &peer);
     } else {
-        handle_http(stream, &server);
+        handle_http(stream, &server, &peer);
     }
 }
 
-fn handle_http<S: Read + Write>(stream: S, server: &Server) {
+fn handle_http<S: Read + Write>(stream: S, server: &Server, peer: &str) {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -492,15 +876,31 @@ fn handle_http<S: Read + Write>(stream: S, server: &Server) {
     }
     let path = target.split('?').next().unwrap_or("/");
     let public = (method == "GET" && path == "/health") || method == "OPTIONS";
-    if !public && !server.authorized(&headers) {
-        respond(
-            &mut reader.get_mut(),
-            "401 Unauthorized",
-            "application/json",
-            b"{\"error\":\"unauthorized\"}",
-            &[("WWW-Authenticate", "Bearer")],
-        );
-        return;
+    if !public {
+        match server.authorize(&headers, peer) {
+            AuthDecision::Allowed => {}
+            AuthDecision::Unauthorized => {
+                respond(
+                    &mut reader.get_mut(),
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"error\":\"unauthorized\"}",
+                    &[("WWW-Authenticate", "Bearer")],
+                );
+                return;
+            }
+            AuthDecision::Locked(retry) => {
+                let body = format!("{{\"error\":\"too many authentication failures\",\"retry_after\":{retry}}}");
+                respond(
+                    &mut reader.get_mut(),
+                    "429 Too Many Requests",
+                    "application/json",
+                    body.as_bytes(),
+                    &[("Retry-After", &retry.to_string())],
+                );
+                return;
+            }
+        }
     }
     if method == "GET" && path == "/ws" {
         ws::handle_websocket(&mut reader, server, &headers);
@@ -569,8 +969,12 @@ fn process_sync_messages(
     server: &Server,
     messages: Vec<SyncMessage>,
 ) -> Result<Vec<Vec<u8>>, BatchError> {
-    if let Some(err) = server.mirror_degraded() {
-        return Err(BatchError::Degraded(err));
+    let _mirror_guard = server
+        .mirror_sync_lock
+        .lock()
+        .map_err(|_| BatchError::Degraded("mirror sync lock poisoned".to_string()))?;
+    if server.mirror_degraded().is_some() {
+        recover_mirror_locked(server).map_err(BatchError::Degraded)?;
     }
     if let Some(mirror) = &server.mirror {
         if messages
@@ -582,21 +986,17 @@ fn process_sync_messages(
             }
         }
     }
-    let (replies, mirror_rows, seq, sync_err) = {
+    let (replies, sync_err) = {
         let mut authority = server
             .authority
             .lock()
             .map_err(|_| BatchError::Mirror("authority mutex poisoned".to_string()))?;
         let mut replies = Vec::new();
-        let mut mirror_rows = Vec::new();
         let mut sync_err = None;
         for msg in messages {
             match authority.handle_message(msg) {
                 Ok(out) => {
                     for reply in out {
-                        if let SyncMessage::Rows { rows, through: None } = &reply {
-                            mirror_rows.extend(rows.iter().cloned());
-                        }
                         replies.push(encode_message(&reply));
                     }
                 }
@@ -606,17 +1006,10 @@ fn process_sync_messages(
                 }
             }
         }
-        (replies, mirror_rows, authority.seq(), sync_err)
+        (replies, sync_err)
     };
-    if let Some(mirror) = &server.mirror {
-        if !mirror_rows.is_empty() {
-            if let Err(err) = mirror.apply(seq, &mirror_rows) {
-                if let Ok(mut slot) = server.mirror_error.lock() {
-                    *slot = Some(err.clone());
-                }
-                return Err(BatchError::Mirror(err));
-            }
-        }
+    if let Err(err) = sync_mirror_locked(server, true) {
+        return Err(BatchError::Mirror(err));
     }
     if let Some(err) = sync_err {
         return Err(BatchError::Sync(err));
@@ -1048,6 +1441,9 @@ fn handle_search_index<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
             )));
         }
         save_search_index(&mut env, &name, &index)?;
+        if let Err(err) = sync_mirror_now(server, false) {
+            return Err(ApiError::Internal(format!("sync mirror error: {err}")));
+        }
         let mut response = BTreeMap::new();
         response.insert("ok".to_string(), Json::Bool(true));
         response.insert("index".to_string(), Json::Str(name));
@@ -1106,6 +1502,9 @@ fn handle_search_upsert<W: Write>(stream: &mut W, server: &Server, body: &[u8]) 
             })
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
         save_search_index(&mut env, &name, &index)?;
+        if let Err(err) = sync_mirror_now(server, false) {
+            return Err(ApiError::Internal(format!("sync mirror error: {err}")));
+        }
         let mut response = BTreeMap::new();
         response.insert("ok".to_string(), Json::Bool(true));
         response.insert("documents".to_string(), Json::Int(index.len() as i64));
@@ -1134,6 +1533,9 @@ fn handle_search_delete<W: Write>(stream: &mut W, server: &Server, body: &[u8]) 
             )));
         }
         save_search_index(&mut env, &name, &index)?;
+        if let Err(err) = sync_mirror_now(server, false) {
+            return Err(ApiError::Internal(format!("sync mirror error: {err}")));
+        }
         let mut response = BTreeMap::new();
         response.insert("ok".to_string(), Json::Bool(true));
         response.insert("documents".to_string(), Json::Int(index.len() as i64));
@@ -1341,6 +1743,7 @@ fn handle_search_indexes<W: Write>(stream: &mut W, server: &Server) {
 }
 
 fn handle_health<W: Write>(stream: &mut W, server: &Server) {
+    let _ = try_recover_mirror(server);
     let seq = server
         .authority
         .lock()
@@ -1503,7 +1906,9 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
-            tls: None,
+            tls: RwLock::new(None),
+            auth_limiter: Arc::new(SyncAuthLimiter::new(0, 60, 20)),
+            mirror_sync_lock: Mutex::new(()),
             auth_hash: None,
             data_key: None,
             data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
@@ -1579,7 +1984,9 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
-            tls: None,
+            tls: RwLock::new(None),
+            auth_limiter: Arc::new(SyncAuthLimiter::new(0, 60, 20)),
+            mirror_sync_lock: Mutex::new(()),
             auth_hash: None,
             data_key: None,
             data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
@@ -1660,7 +2067,9 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
-            tls: None,
+            tls: RwLock::new(None),
+            auth_limiter: Arc::new(SyncAuthLimiter::new(0, 60, 20)),
+            mirror_sync_lock: Mutex::new(()),
             auth_hash: None,
             data_key: None,
             data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
@@ -1761,7 +2170,9 @@ mod tests {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 active: Mutex::new(0),
                 active_cv: Condvar::new(),
-                tls: None,
+                tls: RwLock::new(None),
+            auth_limiter: Arc::new(SyncAuthLimiter::new(0, 60, 20)),
+            mirror_sync_lock: Mutex::new(()),
                 auth_hash: None,
                 data_key: None,
                 data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,

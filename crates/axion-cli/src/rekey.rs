@@ -12,12 +12,15 @@ use axion_crypto::{validate_encrypted_file_header, CryptoAlgorithm, CryptoKey, E
 use axion_ha::{state as ha_state, HaEncryption};
 use axion_hal::{Environment, OsEnv, StorageFile};
 use axion_schema::TableEngine;
+use axion_search::SearchIndex;
 use axion_storage::verify_store;
 
 use crate::lock::{DataDirLock, LOCK_FILE_NAME};
 
 const STATE_FILE: &str = ".axion-rekey.state";
 const TMP_SUFFIX: &str = ".rekey.tmp";
+const SYNC_SUBTREE: &str = "sync/";
+const SYNC_ENCRYPTED_MARKER: &str = "sync/.axion-sync-encrypted";
 
 struct RekeyArgs {
     data_dir: PathBuf,
@@ -500,6 +503,99 @@ fn copy_one_ha(
     Ok(bytes.len() as u64)
 }
 
+fn is_sync_marker(path: &str) -> bool {
+    path == SYNC_ENCRYPTED_MARKER
+}
+
+fn is_sync_subtree_file(path: &str) -> bool {
+    path.starts_with(SYNC_SUBTREE)
+}
+
+fn validate_sync_marker_bytes(bytes: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "sync encrypted marker is not valid UTF-8".to_string())?;
+    if !text.starts_with("axion-sync-encrypted v1") {
+        return Err(format!(
+            "unsupported or corrupt sync encrypted marker content: {text:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn copy_one_marker(src: &Path, out: &Path, path: &str) -> Result<u64, String> {
+    let bytes = fs::read(src.join(path))
+        .map_err(|e| format!("failed to read source sync marker {path}: {e}"))?;
+    validate_sync_marker_bytes(&bytes)?;
+    let target = out.join(path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp = out.join(format!("{path}{TMP_SUFFIX}"));
+    {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|e| format!("failed to create staging file {}: {e}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("failed to write staging file {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync staging file {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("failed to rename {} to {}: {e}", tmp.display(), target.display()))?;
+    Ok(bytes.len() as u64)
+}
+
+fn verify_sync_output(
+    out: &Path,
+    new_key: CryptoKey,
+    data_cipher: CryptoAlgorithm,
+) -> Result<(), String> {
+    let sync_dir = out.join("sync");
+    if !sync_dir.exists() {
+        return Ok(());
+    }
+    let marker = sync_dir.join(".axion-sync-encrypted");
+    let marker_bytes = fs::read(&marker).map_err(|e| {
+        format!(
+            "rekeyed sync subtree is missing its encrypted marker {}: {e}",
+            marker.display()
+        )
+    })?;
+    validate_sync_marker_bytes(&marker_bytes)?;
+    let raw = OsEnv::new(sync_dir.clone())
+        .map_err(|e| format!("failed to reopen rekeyed sync dir: {e}"))?;
+    let mut env = EncryptedEnv::new_with_algorithm(raw, new_key, data_cipher);
+    let names = env.list_files();
+    if names
+        .iter()
+        .any(|name| name.starts_with("sync_auth."))
+    {
+        let report = verify_store(&mut env, "sync_auth")
+            .map_err(|e| format!("sync authority verify failed with new data key: {e}"))?;
+        if !report.is_ok() {
+            let detail = report
+                .issues
+                .first()
+                .map(|issue| format!("[{}] {}: {}", issue.kind, issue.file, issue.detail))
+                .unwrap_or_else(|| "unknown structural issue".to_string());
+            return Err(format!(
+                "sync authority verify with new data key found {} issue(s) (first: {detail})",
+                report.issues.len()
+            ));
+        }
+    }
+    for name in names {
+        if let Some(rest) = name.strip_prefix("search_") {
+            if rest.ends_with(".snap") {
+                SearchIndex::load(&mut env, &name).map_err(|e| {
+                    format!("rekeyed search snapshot {name} failed verification with new data key: {e}")
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_output(
     out: &Path,
     new_key: CryptoKey,
@@ -524,9 +620,11 @@ fn verify_output(
     }
     let engine = TableEngine::open(&mut env, prefix)
         .map_err(|e| format!("failed to open TableEngine with new data key: {e}"))?;
-    engine
+    let tables = engine
         .list_tables()
-        .map_err(|e| format!("failed to list tables with new data key: {e}"))
+        .map_err(|e| format!("failed to list tables with new data key: {e}"))?;
+    verify_sync_output(out, new_key, data_cipher)?;
+    Ok(tables)
 }
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
@@ -618,6 +716,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             src.display()
         ));
     }
+    let sync_files: Vec<&String> = files
+        .iter()
+        .filter(|path| is_sync_subtree_file(path) && !is_sync_marker(path))
+        .collect();
+    let has_sync_marker = files.iter().any(|path| is_sync_marker(path));
+    if !sync_files.is_empty() && !has_sync_marker {
+        return Err(format!(
+            "source data directory {} has sync subtree files without {SYNC_ENCRYPTED_MARKER}; refusing to rekey an unmarked/plaintext sync subtree or perform an encryption downgrade",
+            src.display()
+        ));
+    }
     for path in &files {
         if path == STATE_FILE {
             return Err(format!(
@@ -630,7 +739,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if !meta.file_type().is_file() {
             return Err(format!("source entry {path} is not a regular file"));
         }
-        if ha_state::is_ha_file_name(path) {
+        if is_sync_marker(path) {
+            let bytes = fs::read(src.join(path))
+                .map_err(|e| format!("failed to read source sync marker {path}: {e}"))?;
+            validate_sync_marker_bytes(&bytes)?;
+        } else if ha_state::is_ha_file_name(path) {
             let raw = fs::read(src.join(path))
                 .map_err(|e| format!("failed to read source HA file {path}: {e}"))?;
             ha_state::reencrypt_ha_file_bytes(path, &raw, Some(&old_ha), None).map_err(|e| {
@@ -669,9 +782,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let copy_result = (|| -> Result<(), String> {
         write_state(&out, "in-progress", None, &files)?;
         for path in &files {
-            if ha_state::is_ha_file_name(path) {
+            if is_sync_marker(path) {
+                bytes += copy_one_marker(&src, &out, path)?;
+            } else if ha_state::is_ha_file_name(path) {
                 bytes += copy_one_ha(&src, &out, path, &old_ha, &new_ha)?;
             } else {
+                if let Some(parent) = Path::new(path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let dir = out.join(parent);
+                        fs::create_dir_all(&dir)
+                            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+                    }
+                }
                 bytes += copy_one_encrypted(&mut old_env, &mut new_env, path)?;
             }
             copied += 1;
