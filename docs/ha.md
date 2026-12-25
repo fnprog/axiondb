@@ -440,7 +440,7 @@ with the same fail-closed verification.
 2. Stop the standby process (same data directory/port).
 3. Start it as primary with `--ha-role primary --ha-promote` (same `--ha-peers`,
    `--ha-node-id`, `--ha-listen`). It requests votes at `epoch+1` from a majority of the
-   static voters (including itself). If the old primary is reachable and grants the
+   active voter members (including itself). If the old primary is reachable and grants the
    vote, it fences itself immediately; if the old primary is down, the remaining
    majority elects the new primary. It then serves writable SQL and remaining standbys
    auto-discover it.

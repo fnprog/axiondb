@@ -260,7 +260,7 @@ fenced externally. See `docs/backup.md` and `docs/deployment.md` for the protoco
 token, fencing/auto-promotion semantics, runbooks, and limits.
 
 Synchronous RPO-0 SQL replication (`axion-ha`, `axion serve --ha-*`): acknowledge a SQL
-write batch only after a majority of static voters (or `--ha-sync-replicas`) has durably
+write batch only after a majority of active voter members (or `--ha-sync-replicas`) has durably
 applied the exact WAL frames; standbys hold identical `TableEngine`/`LsmStore` state, serve
 read-only SQL, persist crash-safe pending-apply state, resume/reconnect from the primary's
 durable HA log, compact old log entries after checkpointing a durable snapshot, bootstrap

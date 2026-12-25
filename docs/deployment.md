@@ -2,8 +2,9 @@
 
 This runbook covers the supported production shapes: one `axion serve --config <json>`
 process writing to one local data directory, and the synchronous HA deployment
-(`axion serve --ha-*`, static voters, operator promotion or opt-in automatic majority
-election/leases; see [docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
+(`axion serve --ha-*`, dynamic quorum-approved voter/standby membership with static
+bootstrap fallback, operator promotion or opt-in automatic majority election/leases; see
+[docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
 Artifacts live in the repository root (`Dockerfile`, `.dockerignore`), `deploy/`, and this
 document.
 
