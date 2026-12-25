@@ -1,63 +1,77 @@
 //! Transparent encrypted `Environment` wrapper with fixed-size authenticated blocks.
 //!
-//! File layout:
-//! - Header: magic `AXEF` (4B), version 1 (4B), file nonce (24B), logical plaintext len (8B),
-//!   header tag (16B) = 56 bytes.
-//! - Data blocks: 4096-byte plaintext blocks sealed with XChaCha20-Poly1305; each ciphertext
-//!   block is plaintext_len + 16-byte tag. Block nonces and AAD bind file nonce, block index,
-//!   magic, and version.
+//! File layout (versioned/self-describing):
+//! - Header: magic `AXEF` (4B), version (4B), file nonce (24B for v1 XChaCha20-Poly1305,
+//!   12B for v2 AES-256-GCM), logical plaintext len (8B), header tag (16B),
+//!   with the header prefix (everything before the tag) authenticated as AAD.
+//! - Data blocks: 4096-byte plaintext blocks sealed with the algorithm selected by the
+//!   header version; each ciphertext block is plaintext_len + 16-byte tag. Block nonces
+//!   and AAD bind file nonce, block index, magic, and version.
 
 use axion_hal::{
     Environment, IoError, IoResult, Network, Scheduler, StorageFile, VirtualTimestamp,
 };
 
 use crate::kms::{CryptoAlgorithm, FipsPolicy};
-use crate::{generate_nonce, open_bytes, seal_bytes, CryptoKey, Nonce, NONCE_SIZE};
+use crate::{
+    generate_nonce_for, open_bytes_with_algorithm, seal_bytes_with_algorithm, CryptoKey,
+};
 
 pub const ENCRYPTED_FILE_MAGIC: u32 = 0x4158_4546; // "AXEF"
+/// Version 1 is the legacy/default XChaCha20-Poly1305 encrypted file header.
 pub const ENCRYPTED_FILE_VERSION: u32 = 1;
+/// Version 2 is the AES-256-GCM encrypted file header.
+pub const ENCRYPTED_FILE_VERSION_AES256_GCM: u32 = 2;
 pub const BLOCK_PLAINTEXT_SIZE: usize = 4096;
 const AEAD_TAG_SIZE: usize = 16;
-const BINDING_SIZE: usize = 32; // magic + version + nonce
-const PREFIX_SIZE: usize = 40; // binding + logical_len
-const HEADER_SIZE: usize = PREFIX_SIZE + AEAD_TAG_SIZE; // 56
-pub const ENCRYPTED_FILE_HEADER_SIZE: usize = HEADER_SIZE;
+const LOGICAL_LEN_SIZE: usize = 8;
+/// Legacy v1 XChaCha header size (32-byte binding + 8-byte length + 16-byte tag).
+pub const ENCRYPTED_FILE_HEADER_SIZE: usize = 56;
 
-fn block_nonce(base: &Nonce, block_index: u64) -> Nonce {
-    let mut nonce = *base;
-    let tail = u64::from_le_bytes(nonce[16..24].try_into().unwrap()) ^ block_index.wrapping_add(1);
-    nonce[16..24].copy_from_slice(&tail.to_le_bytes());
+fn header_parts(algorithm: CryptoAlgorithm) -> (usize, usize, usize) {
+    let binding = 8 + algorithm.nonce_len();
+    let prefix = binding + LOGICAL_LEN_SIZE;
+    (binding, prefix, prefix + AEAD_TAG_SIZE)
+}
+
+fn block_nonce(base: &[u8], block_index: u64) -> Vec<u8> {
+    let mut nonce = base.to_vec();
+    let len = nonce.len();
+    let tail = u64::from_le_bytes(nonce[len - 8..].try_into().unwrap())
+        ^ block_index.wrapping_add(1);
+    nonce[len - 8..].copy_from_slice(&tail.to_le_bytes());
     nonce
 }
 
-fn block_aad(binding: &[u8; BINDING_SIZE], block_index: u64) -> [u8; BINDING_SIZE + 8] {
-    let mut aad = [0u8; BINDING_SIZE + 8];
-    aad[..BINDING_SIZE].copy_from_slice(binding);
-    aad[BINDING_SIZE..].copy_from_slice(&block_index.to_le_bytes());
+fn block_aad(binding: &[u8], block_index: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(binding.len() + 8);
+    aad.extend_from_slice(binding);
+    aad.extend_from_slice(&block_index.to_le_bytes());
     aad
 }
 
-fn make_binding(nonce: &Nonce) -> [u8; BINDING_SIZE] {
-    let mut binding = [0u8; BINDING_SIZE];
-    binding[0..4].copy_from_slice(&ENCRYPTED_FILE_MAGIC.to_le_bytes());
-    binding[4..8].copy_from_slice(&ENCRYPTED_FILE_VERSION.to_le_bytes());
-    binding[8..BINDING_SIZE].copy_from_slice(nonce);
+fn make_binding(algorithm: CryptoAlgorithm, nonce: &[u8]) -> Vec<u8> {
+    let mut binding = Vec::with_capacity(8 + nonce.len());
+    binding.extend_from_slice(&ENCRYPTED_FILE_MAGIC.to_le_bytes());
+    binding.extend_from_slice(&algorithm.envelope_version().to_le_bytes());
+    binding.extend_from_slice(nonce);
     binding
 }
 
-fn make_prefix(binding: &[u8; BINDING_SIZE], logical_len: u64) -> [u8; PREFIX_SIZE] {
-    let mut prefix = [0u8; PREFIX_SIZE];
-    prefix[..BINDING_SIZE].copy_from_slice(binding);
-    prefix[BINDING_SIZE..].copy_from_slice(&logical_len.to_le_bytes());
+fn make_prefix(binding: &[u8], logical_len: u64) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(binding.len() + LOGICAL_LEN_SIZE);
+    prefix.extend_from_slice(binding);
+    prefix.extend_from_slice(&logical_len.to_le_bytes());
     prefix
 }
 
 fn header_tag(
     key: &CryptoKey,
-    nonce: &Nonce,
-    prefix: &[u8; PREFIX_SIZE],
+    algorithm: CryptoAlgorithm,
+    nonce: &[u8],
+    prefix: &[u8],
 ) -> IoResult<[u8; AEAD_TAG_SIZE]> {
-    let tag = seal_bytes(key, nonce, prefix, &[])?;
+    let tag = seal_bytes_with_algorithm(key, algorithm, nonce, prefix, &[])?;
     if tag.len() != AEAD_TAG_SIZE {
         return Err(IoError::InvalidInput(
             "unexpected header tag length".to_string(),
@@ -70,44 +84,66 @@ fn header_tag(
 
 fn encode_header(
     key: &CryptoKey,
-    binding: &[u8; BINDING_SIZE],
-    nonce: &Nonce,
+    algorithm: CryptoAlgorithm,
+    nonce: &[u8],
     logical_len: u64,
-) -> IoResult<[u8; HEADER_SIZE]> {
-    let prefix = make_prefix(binding, logical_len);
-    let tag = header_tag(key, nonce, &prefix)?;
-    let mut header = [0u8; HEADER_SIZE];
-    header[..PREFIX_SIZE].copy_from_slice(&prefix);
-    header[PREFIX_SIZE..].copy_from_slice(&tag);
+) -> IoResult<Vec<u8>> {
+    let binding = make_binding(algorithm, nonce);
+    let prefix = make_prefix(&binding, logical_len);
+    let tag = header_tag(key, algorithm, nonce, &prefix)?;
+    let mut header = Vec::with_capacity(prefix.len() + AEAD_TAG_SIZE);
+    header.extend_from_slice(&prefix);
+    header.extend_from_slice(&tag);
     Ok(header)
 }
 
-struct ParsedHeader {
-    binding: [u8; BINDING_SIZE],
-    nonce: Nonce,
-    logical_len: u64,
-}
-
-fn decode_header(key: &CryptoKey, header: &[u8; HEADER_SIZE]) -> IoResult<ParsedHeader> {
-    let prefix = &header[..PREFIX_SIZE];
-    let magic = u32::from_le_bytes(prefix[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(prefix[4..8].try_into().unwrap());
-    if magic != ENCRYPTED_FILE_MAGIC || version != ENCRYPTED_FILE_VERSION {
+fn decode_file_format(bytes: &[u8]) -> IoResult<(CryptoAlgorithm, usize)> {
+    if bytes.len() < 8 {
         return Err(IoError::InvalidInput(
             "invalid encrypted file header magic or version".to_string(),
         ));
     }
-    let mut nonce = [0u8; NONCE_SIZE];
-    nonce.copy_from_slice(&prefix[8..BINDING_SIZE]);
-    let mut binding = [0u8; BINDING_SIZE];
-    binding.copy_from_slice(&prefix[..BINDING_SIZE]);
-    let logical_len = u64::from_le_bytes(prefix[BINDING_SIZE..PREFIX_SIZE].try_into().unwrap());
-    let prefix_arr: &[u8; PREFIX_SIZE] = prefix.try_into().unwrap();
-    let tag = &header[PREFIX_SIZE..];
-    open_bytes(key, &nonce, prefix_arr, tag).map_err(|_| {
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if magic != ENCRYPTED_FILE_MAGIC {
+        return Err(IoError::InvalidInput(
+            "invalid encrypted file header magic or version".to_string(),
+        ));
+    }
+    let algorithm = CryptoAlgorithm::from_envelope_version(version).map_err(|_| {
+        IoError::InvalidInput("invalid encrypted file header magic or version".to_string())
+    })?;
+    let (_, _, header_len) = header_parts(algorithm);
+    Ok((algorithm, header_len))
+}
+
+struct ParsedHeader {
+    algorithm: CryptoAlgorithm,
+    binding: Vec<u8>,
+    nonce: Vec<u8>,
+    logical_len: u64,
+}
+
+fn decode_header(key: &CryptoKey, header: &[u8]) -> IoResult<ParsedHeader> {
+    let (algorithm, header_len) = decode_file_format(header)?;
+    if header.len() != header_len {
+        return Err(IoError::InvalidInput(
+            "encrypted file header authentication failed".to_string(),
+        ));
+    }
+    let (binding_len, prefix_len, _) = header_parts(algorithm);
+    let prefix = &header[..prefix_len];
+    let nonce_len = algorithm.nonce_len();
+    let nonce = prefix[8..8 + nonce_len].to_vec();
+    let binding = prefix[..binding_len].to_vec();
+    let logical_len =
+        u64::from_le_bytes(prefix[binding_len..prefix_len].try_into().unwrap());
+    let tag = &header[prefix_len..];
+    open_bytes_with_algorithm(key, algorithm, &nonce, prefix, tag).map_err(|_| {
         IoError::InvalidInput("encrypted file header authentication failed".to_string())
     })?;
     Ok(ParsedHeader {
+        algorithm,
         binding,
         nonce,
         logical_len,
@@ -123,11 +159,12 @@ fn block_plain_len(logical_len: u64, block_index: u64) -> usize {
     }
 }
 
-fn physical_len(logical_len: u64) -> u64 {
+fn physical_len(algorithm: CryptoAlgorithm, logical_len: u64) -> u64 {
     let block = BLOCK_PLAINTEXT_SIZE as u64;
     let full_blocks = logical_len / block;
     let remainder = logical_len % block;
-    HEADER_SIZE as u64
+    let (_, _, header_len) = header_parts(algorithm);
+    header_len as u64
         + full_blocks * (block + AEAD_TAG_SIZE as u64)
         + if remainder > 0 {
             remainder + AEAD_TAG_SIZE as u64
@@ -136,17 +173,19 @@ fn physical_len(logical_len: u64) -> u64 {
         }
 }
 
-fn block_physical_offset(block_index: u64) -> u64 {
-    HEADER_SIZE as u64 + block_index * (BLOCK_PLAINTEXT_SIZE as u64 + AEAD_TAG_SIZE as u64)
+fn block_physical_offset(algorithm: CryptoAlgorithm, block_index: u64) -> u64 {
+    let (_, _, header_len) = header_parts(algorithm);
+    header_len as u64 + block_index * (BLOCK_PLAINTEXT_SIZE as u64 + AEAD_TAG_SIZE as u64)
 }
 
 fn write_initial_header<F: StorageFile>(
     file: &mut F,
     key: &CryptoKey,
-    nonce: &Nonce,
-) -> IoResult<[u8; BINDING_SIZE]> {
-    let binding = make_binding(nonce);
-    let header = encode_header(key, &binding, nonce, 0)?;
+    algorithm: CryptoAlgorithm,
+    nonce: &[u8],
+) -> IoResult<Vec<u8>> {
+    let binding = make_binding(algorithm, nonce);
+    let header = encode_header(key, algorithm, nonce, 0)?;
     loop {
         match file.write_all_at(0, &header) {
             Ok(()) => break,
@@ -162,34 +201,47 @@ fn write_initial_header<F: StorageFile>(
 pub struct EncryptedFile<F: StorageFile> {
     inner: F,
     key: CryptoKey,
-    nonce: Nonce,
-    binding: [u8; BINDING_SIZE],
+    algorithm: CryptoAlgorithm,
+    nonce: Vec<u8>,
+    binding: Vec<u8>,
     logical_len: u64,
 }
 
 impl<F: StorageFile> EncryptedFile<F> {
+    pub fn algorithm(&self) -> CryptoAlgorithm {
+        self.algorithm
+    }
+
     fn read_block(&self, block_index: u64, plain_len: usize) -> IoResult<Vec<u8>> {
         let ct_len = plain_len + AEAD_TAG_SIZE;
         let mut ciphertext = vec![0u8; ct_len];
-        self.inner
-            .read_exact_at(block_physical_offset(block_index), &mut ciphertext)?;
+        self.inner.read_exact_at(
+            block_physical_offset(self.algorithm, block_index),
+            &mut ciphertext,
+        )?;
         let nonce = block_nonce(&self.nonce, block_index);
         let aad = block_aad(&self.binding, block_index);
-        open_bytes(&self.key, &nonce, &aad, &ciphertext).map_err(|_| {
-            IoError::InvalidInput(format!(
-                "encrypted block {block_index} authentication failed"
-            ))
-        })
+        open_bytes_with_algorithm(&self.key, self.algorithm, &nonce, &aad, &ciphertext)
+            .map_err(|_| {
+                IoError::InvalidInput(format!(
+                    "encrypted block {block_index} authentication failed"
+                ))
+            })
     }
 
     fn seal_block(&self, block_index: u64, plaintext: &[u8]) -> IoResult<Vec<u8>> {
         let nonce = block_nonce(&self.nonce, block_index);
         let aad = block_aad(&self.binding, block_index);
-        seal_bytes(&self.key, &nonce, &aad, plaintext)
+        seal_bytes_with_algorithm(&self.key, self.algorithm, &nonce, &aad, plaintext)
     }
 
     fn write_header_for(&mut self, logical_len: u64) -> IoResult<()> {
-        let header = encode_header(&self.key, &self.binding, &self.nonce, logical_len)?;
+        let header = encode_header(
+            &self.key,
+            self.algorithm,
+            &self.nonce,
+            logical_len,
+        )?;
         self.inner.write_all_at(0, &header)
     }
 }
@@ -264,8 +316,10 @@ impl<F: StorageFile> StorageFile for EncryptedFile<F> {
                     .copy_from_slice(&data[src_start..src_start + len]);
             }
             let ciphertext = self.seal_block(block_index, &plain)?;
-            self.inner
-                .write_all_at(block_physical_offset(block_index), &ciphertext)?;
+            self.inner.write_all_at(
+                block_physical_offset(self.algorithm, block_index),
+                &ciphertext,
+            )?;
         }
 
         self.write_header_for(new_len)?;
@@ -303,19 +357,22 @@ impl<F: StorageFile> StorageFile for EncryptedFile<F> {
             let old_plain = self.read_block(block_index, old_plain_len)?;
             let new_plain_len = (size % BLOCK_PLAINTEXT_SIZE as u64) as usize;
             let ciphertext = self.seal_block(block_index, &old_plain[..new_plain_len])?;
-            self.inner
-                .write_all_at(block_physical_offset(block_index), &ciphertext)?;
+            self.inner.write_all_at(
+                block_physical_offset(self.algorithm, block_index),
+                &ciphertext,
+            )?;
         }
         self.write_header_for(size)?;
-        self.inner.set_len(physical_len(size))?;
+        self.inner.set_len(physical_len(self.algorithm, size))?;
         self.logical_len = size;
         Ok(())
     }
 }
 
-/// Validates a raw file's AXEF header without creating, truncating, or modifying it.
-/// Used by offline key rotation to fail closed on plaintext, short, corrupt, or
-/// wrong-key files before any encrypted environment can lazily initialize them.
+/// Validates a raw file's AXEF header (v1 XChaCha or v2 AES-256-GCM) without creating,
+/// truncating, or modifying it. Used by offline key rotation to fail closed on plaintext,
+/// short, corrupt, or wrong-key files before any encrypted environment can lazily
+/// initialize them.
 pub fn validate_encrypted_file_header<E: Environment>(
     env: &mut E,
     path: &str,
@@ -326,14 +383,26 @@ pub fn validate_encrypted_file_header<E: Environment>(
     }
     let file = env.open_file(path)?;
     let len = file.len()?;
-    if len < HEADER_SIZE as u64 {
+    if len < 8 {
         return Err(IoError::InvalidInput(format!(
             "file {path} is too small to be an encrypted AXEF file"
         )));
     }
-    let mut header = [0u8; HEADER_SIZE];
-    file.read_exact_at(0, &mut header)?;
+    let mut prefix = [0u8; 8];
+    file.read_exact_at(0, &mut prefix)?;
+    let (algorithm, header_len) = decode_file_format(&prefix)?;
+    if len < header_len as u64 {
+        return Err(IoError::InvalidInput(format!(
+            "file {path} is too small to be an encrypted AXEF file"
+        )));
+    }
+    let mut header = vec![0u8; header_len];
+    header[..8].copy_from_slice(&prefix);
+    if header_len > 8 {
+        file.read_exact_at(8, &mut header[8..])?;
+    }
     let parsed = decode_header(key, &header)?;
+    debug_assert!(parsed.algorithm == algorithm);
     Ok(parsed.logical_len)
 }
 
@@ -343,25 +412,65 @@ pub struct EncryptedEnv<E: Environment> {
     inner: E,
     key: CryptoKey,
     policy: FipsPolicy,
+    algorithm: CryptoAlgorithm,
 }
 
 impl<E: Environment> EncryptedEnv<E> {
+    /// Legacy/default constructor: new files use XChaCha20-Poly1305, while existing
+    /// files remain readable according to their self-describing header version.
     pub fn new(inner: E, key: CryptoKey) -> Self {
         Self {
             inner,
             key,
             policy: FipsPolicy::standard(),
+            algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+        }
+    }
+
+    /// Selects the cipher for newly created files (existing files self-describe).
+    pub fn new_with_algorithm(inner: E, key: CryptoKey, algorithm: CryptoAlgorithm) -> Self {
+        Self {
+            inner,
+            key,
+            policy: FipsPolicy::standard(),
+            algorithm,
         }
     }
 
     /// Constructs an encrypted environment after enforcing the supplied FIPS policy.
+    /// Strict mode fails closed because a raw software key is not an attested provider.
     pub fn new_with_policy(inner: E, key: CryptoKey, policy: FipsPolicy) -> IoResult<Self> {
-        policy.ensure_allowed(CryptoAlgorithm::XChaCha20Poly1305)?;
-        Ok(Self { inner, key, policy })
+        Self::new_with_algorithm_and_policy(
+            inner,
+            key,
+            CryptoAlgorithm::XChaCha20Poly1305,
+            policy,
+        )
+    }
+
+    /// Explicit algorithm + policy constructor. FIPS strict mode cannot be satisfied by
+    /// a raw key; it requires an attested external key provider path.
+    pub fn new_with_algorithm_and_policy(
+        inner: E,
+        key: CryptoKey,
+        algorithm: CryptoAlgorithm,
+        policy: FipsPolicy,
+    ) -> IoResult<Self> {
+        policy.ensure_allowed_with_attestation(algorithm, None)?;
+        Ok(Self {
+            inner,
+            key,
+            policy,
+            algorithm,
+        })
     }
 
     pub fn policy(&self) -> FipsPolicy {
         self.policy
+    }
+
+    pub fn algorithm(&self) -> CryptoAlgorithm {
+        self.algorithm
     }
 
     pub fn inner(&self) -> &E {
@@ -395,26 +504,39 @@ impl<E: Environment> Environment for EncryptedEnv<E> {
     fn open_file(&mut self, path: &str) -> IoResult<Self::File> {
         let mut inner = self.inner.open_file(path)?;
         let len = inner.len()?;
-        if len < HEADER_SIZE as u64 {
-            if len > 0 {
-                inner.set_len(0)?;
-            }
-            let nonce = generate_nonce(&mut self.inner);
-            let binding = write_initial_header(&mut inner, &self.key, &nonce)?;
+        if len == 0 {
+            let nonce = generate_nonce_for(&mut self.inner, self.algorithm);
+            let binding = write_initial_header(&mut inner, &self.key, self.algorithm, &nonce)?;
             return Ok(EncryptedFile {
                 inner,
                 key: self.key,
+                algorithm: self.algorithm,
                 nonce,
                 binding,
                 logical_len: 0,
             });
         }
-        let mut header = [0u8; HEADER_SIZE];
-        inner.read_exact_at(0, &mut header)?;
+        if len < 8 {
+            return Err(IoError::InvalidInput(
+                "encrypted file header is truncated".to_string(),
+            ));
+        }
+        let mut prefix = [0u8; 8];
+        inner.read_exact_at(0, &mut prefix)?;
+        let (_algorithm, header_len) = decode_file_format(&prefix)?;
+        if len < header_len as u64 {
+            return Err(IoError::InvalidInput(
+                "encrypted file header authentication failed".to_string(),
+            ));
+        }
+        let mut header = vec![0u8; header_len];
+        header[..8].copy_from_slice(&prefix);
+        inner.read_exact_at(8, &mut header[8..])?;
         let parsed = decode_header(&self.key, &header)?;
         Ok(EncryptedFile {
             inner,
             key: self.key,
+            algorithm: parsed.algorithm,
             nonce: parsed.nonce,
             binding: parsed.binding,
             logical_len: parsed.logical_len,

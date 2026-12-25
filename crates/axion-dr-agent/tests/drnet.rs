@@ -689,6 +689,7 @@ fn encrypted_repository_with_key_file_replication_and_promotion() {
             incremental: false,
             key: None,
             key_provider: Some(provider),
+            algorithm: None,
         },
     );
     drop(engine);

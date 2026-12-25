@@ -1,8 +1,13 @@
-//! Key-provider abstraction (KMS) and envelope encryption hooks for at-rest data and backups.
+//! Key-provider abstraction (KMS/HSM hooks) and envelope encryption for data and backups.
 //!
-//! Key material is 32 bytes for XChaCha20-Poly1305. Providers keep a current (active)
-//! key id plus any retired keys needed to decrypt older envelopes. Provider implementations
-//! are deterministic and std-only; nonces/data keys are drawn from `Environment::random_u64()`.
+//! Key material is 32 bytes for XChaCha20-Poly1305 and AES-256-GCM. Software providers keep
+//! a current (active) key id plus retired keys needed to decrypt older envelopes and never
+//! claim FIPS validation. External KMS/HSM providers can override the wrap/unwrap hooks so
+//! long-term key material stays outside the process, and can supply an operator-declared
+//! `FipsAttestation` required by `FipsPolicy::fips_strict()`.
+//!
+//! Formats are versioned/self-describing: version 1 is the legacy XChaCha20-Poly1305 layout
+//! (byte-compatible with earlier releases), version 2 is AES-256-GCM via `ring`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,10 +15,16 @@ use std::sync::RwLock;
 
 use axion_hal::{Environment, IoError, IoResult, StorageFile};
 
-use crate::{generate_nonce, open_bytes, seal_bytes, CryptoKey, Nonce, KEY_SIZE, NONCE_SIZE};
+use crate::{
+    generate_nonce_for, open_bytes_with_algorithm, random_key_bytes, seal_bytes_with_algorithm,
+    CryptoKey, KEY_SIZE,
+};
 
 pub const ENVELOPE_KEY_MAGIC: u32 = 0x4158_4B45; // "AXKE"
+/// Version 1 is the legacy/default XChaCha20-Poly1305 key envelope.
 pub const ENVELOPE_KEY_VERSION: u32 = 1;
+/// Version 2 is the AES-256-GCM key envelope.
+pub const ENVELOPE_KEY_VERSION_AES256_GCM: u32 = 2;
 const WRAPPED_KEY_SIZE: usize = KEY_SIZE + 16;
 const HEADER_FIXED: usize = 4 + 4 + 2;
 
@@ -21,18 +32,119 @@ const HEADER_FIXED: usize = 4 + 4 + 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoAlgorithm {
     XChaCha20Poly1305,
+    Aes256Gcm,
 }
 
 impl CryptoAlgorithm {
+    pub const ALL: [CryptoAlgorithm; 2] = [
+        CryptoAlgorithm::XChaCha20Poly1305,
+        CryptoAlgorithm::Aes256Gcm,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             CryptoAlgorithm::XChaCha20Poly1305 => "XChaCha20-Poly1305",
+            CryptoAlgorithm::Aes256Gcm => "AES-256-GCM",
         }
+    }
+
+    /// Stable configuration spelling (`xchacha20-poly1305` / `aes-256-gcm`).
+    pub fn config_name(self) -> &'static str {
+        match self {
+            CryptoAlgorithm::XChaCha20Poly1305 => "xchacha20-poly1305",
+            CryptoAlgorithm::Aes256Gcm => "aes-256-gcm",
+        }
+    }
+
+    pub fn parse(value: &str) -> IoResult<Self> {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "xchacha20-poly1305" | "xchacha20poly1305" | "xchacha" => {
+                Ok(CryptoAlgorithm::XChaCha20Poly1305)
+            }
+            "aes-256-gcm" | "aes256gcm" | "aes-gcm" | "aes256" => {
+                Ok(CryptoAlgorithm::Aes256Gcm)
+            }
+            _ => Err(IoError::InvalidInput(format!(
+                "unsupported cipher {value:?} (expected xchacha20-poly1305 or aes-256-gcm)"
+            ))),
+        }
+    }
+
+    pub fn nonce_len(self) -> usize {
+        match self {
+            CryptoAlgorithm::XChaCha20Poly1305 => crate::NONCE_SIZE,
+            CryptoAlgorithm::Aes256Gcm => crate::AES_GCM_NONCE_SIZE,
+        }
+    }
+
+    pub fn tag_len(self) -> usize {
+        crate::AEAD_TAG_SIZE
+    }
+
+    /// Version tag used by AXCE/AXEF/AXKE self-describing headers.
+    pub fn envelope_version(self) -> u32 {
+        match self {
+            CryptoAlgorithm::XChaCha20Poly1305 => 1,
+            CryptoAlgorithm::Aes256Gcm => 2,
+        }
+    }
+
+    pub fn from_envelope_version(version: u32) -> IoResult<Self> {
+        match version {
+            1 => Ok(CryptoAlgorithm::XChaCha20Poly1305),
+            2 => Ok(CryptoAlgorithm::Aes256Gcm),
+            other => Err(IoError::InvalidInput(format!(
+                "unsupported cipher/envelope version {other}"
+            ))),
+        }
+    }
+
+    /// True for algorithms approved for FIPS use (AES-256-GCM). This says nothing about
+    /// module validation or certification; that requires an externally validated module/HSM.
+    pub fn is_fips_approved_algorithm(self) -> bool {
+        matches!(self, CryptoAlgorithm::Aes256Gcm)
     }
 }
 
-/// FIPS policy hook. `FipsStrict` fails closed because AxionDB's at-rest cipher
-/// (XChaCha20-Poly1305) and ring build are not FIPS 140-validated/approved.
+/// Operator-declared FIPS 140 validation attestation for an external KMS/HSM provider.
+///
+/// AxionDB cannot verify certificates or compliance; these fields are recorded from the
+/// operator's provider integration and are only meaningful when backed by a real validated
+/// module/HSM and external compliance audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FipsAttestation {
+    pub provider: String,
+    pub module: String,
+    pub certificate: String,
+}
+
+impl FipsAttestation {
+    pub fn new(
+        provider: impl Into<String>,
+        module: impl Into<String>,
+        certificate: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            module: module.into(),
+            certificate: certificate.into(),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.provider.trim().is_empty()
+            && !self.module.trim().is_empty()
+            && !self.certificate.trim().is_empty()
+    }
+}
+
+/// FIPS policy hook.
+///
+/// `FipsStrict` fails closed by default: it rejects XChaCha20-Poly1305 and requires
+/// AES-256-GCM plus an operator-attested external key provider path. Raw keys and built-in
+/// software providers carry no attestation and are therefore rejected. Passing this check
+/// is a configuration policy gate, not FIPS 140 certification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FipsPolicy {
     pub fips_mode: bool,
@@ -47,14 +159,45 @@ impl FipsPolicy {
         Self { fips_mode: true }
     }
 
+    pub fn is_strict(&self) -> bool {
+        self.fips_mode
+    }
+
+    /// Checks an algorithm without a provider attestation (raw-key paths).
     pub fn ensure_allowed(&self, algorithm: CryptoAlgorithm) -> IoResult<()> {
-        if self.fips_mode {
+        self.ensure_allowed_with_attestation(algorithm, None)
+    }
+
+    pub fn ensure_allowed_with_attestation(
+        &self,
+        algorithm: CryptoAlgorithm,
+        attestation: Option<&FipsAttestation>,
+    ) -> IoResult<()> {
+        if !self.fips_mode {
+            return Ok(());
+        }
+        if !algorithm.is_fips_approved_algorithm() {
             return Err(IoError::InvalidInput(format!(
-                "FIPS mode policy rejects {}: no FIPS 140-validated cipher is available in axion-crypto",
+                "FIPS mode policy rejects {}: only AES-256-GCM is permitted in fips_strict mode",
                 algorithm.as_str()
             )));
         }
-        Ok(())
+        match attestation {
+            Some(attestation) if attestation.is_complete() => Ok(()),
+            _ => Err(IoError::InvalidInput(
+                "FIPS mode strict policy requires an operator-attested external KMS/HSM key provider; built-in software providers and raw keys are not FIPS 140 validated".to_string(),
+            )),
+        }
+    }
+
+    /// Checks an algorithm together with the provider's operator-declared attestation.
+    pub fn ensure_allowed_with_provider(
+        &self,
+        algorithm: CryptoAlgorithm,
+        provider: &dyn KeyProvider,
+    ) -> IoResult<()> {
+        let attestation = provider.fips_attestation();
+        self.ensure_allowed_with_attestation(algorithm, attestation.as_ref())
     }
 
     pub fn is_allowed(&self, algorithm: CryptoAlgorithm) -> bool {
@@ -63,16 +206,64 @@ impl FipsPolicy {
 }
 
 /// Pluggable key provider used by envelope encryption and backup rotation hooks.
+///
+/// The default `wrap_key`/`unwrap_key` hooks implement local software wrapping using
+/// `resolve()`. External KMS/HSM providers should override them so long-term key material
+/// never leaves the module; `resolve()` may then fail closed if raw export is unsupported.
 pub trait KeyProvider: fmt::Debug + Send + Sync {
     /// Identifier of the key used for new encryptions.
     fn active_key_id(&self) -> IoResult<String>;
-    /// Resolves a key by id (active or retired).
+    /// Resolves a key by id (active or retired). Remote providers may return an error
+    /// instructing callers to use the wrap/unwrap hooks instead.
     fn resolve(&self, key_id: &str) -> IoResult<CryptoKey>;
     /// Sorted list of known key ids.
     fn key_ids(&self) -> Vec<String>;
     /// FIPS policy hook applied to envelope operations.
     fn policy(&self) -> FipsPolicy {
         FipsPolicy::standard()
+    }
+    /// Default cipher for new envelopes created through this provider. Built-in providers
+    /// preserve the legacy XChaCha20-Poly1305 default; operators opt in to AES-256-GCM.
+    fn algorithm(&self) -> CryptoAlgorithm {
+        CryptoAlgorithm::XChaCha20Poly1305
+    }
+    /// Operator-declared FIPS validation attestation. Built-in software providers return
+    /// `None`; only operator-supplied external providers may override this.
+    fn fips_attestation(&self) -> Option<FipsAttestation> {
+        None
+    }
+    /// Wraps a 32-byte data key under `key_id` with the requested AEAD algorithm/AAD.
+    fn wrap_key(
+        &self,
+        key_id: &str,
+        algorithm: CryptoAlgorithm,
+        nonce: &[u8],
+        aad: &[u8],
+        data_key: &CryptoKey,
+    ) -> IoResult<Vec<u8>> {
+        let master = self.resolve(key_id)?;
+        seal_bytes_with_algorithm(&master, algorithm, nonce, aad, data_key)
+    }
+    /// Unwraps a data key wrapped by `wrap_key`.
+    fn unwrap_key(
+        &self,
+        key_id: &str,
+        algorithm: CryptoAlgorithm,
+        nonce: &[u8],
+        aad: &[u8],
+        wrapped_key: &[u8],
+    ) -> IoResult<CryptoKey> {
+        let master = self.resolve(key_id)?;
+        let plain = open_bytes_with_algorithm(&master, algorithm, nonce, aad, wrapped_key)
+            .map_err(|_| IoError::InvalidInput("envelope key unwrap failed".to_string()))?;
+        if plain.len() != KEY_SIZE {
+            return Err(IoError::InvalidInput(
+                "envelope data key has invalid length".to_string(),
+            ));
+        }
+        let mut out = [0u8; KEY_SIZE];
+        out.copy_from_slice(&plain);
+        Ok(out)
     }
 }
 
@@ -135,7 +326,7 @@ impl KeyRing {
     }
 }
 
-fn valid_key_id(id: &str) -> bool {
+pub(crate) fn valid_key_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -175,6 +366,7 @@ fn hex_nibble(byte: u8) -> IoResult<u8> {
 pub struct InMemoryKeyProvider {
     ring: RwLock<KeyRing>,
     policy: FipsPolicy,
+    algorithm: CryptoAlgorithm,
 }
 
 impl fmt::Debug for InMemoryKeyProvider {
@@ -184,6 +376,7 @@ impl fmt::Debug for InMemoryKeyProvider {
             .field("active", &ring.active)
             .field("key_ids", &ring.keys.keys().collect::<Vec<_>>())
             .field("policy", &self.policy)
+            .field("algorithm", &self.algorithm)
             .finish()
     }
 }
@@ -196,11 +389,17 @@ impl InMemoryKeyProvider {
         Self {
             ring: RwLock::new(KeyRing { active, keys }),
             policy: FipsPolicy::standard(),
+            algorithm: CryptoAlgorithm::XChaCha20Poly1305,
         }
     }
 
     pub fn with_policy(mut self, policy: FipsPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_algorithm(mut self, algorithm: CryptoAlgorithm) -> Self {
+        self.algorithm = algorithm;
         self
     }
 
@@ -227,7 +426,7 @@ impl InMemoryKeyProvider {
 
     /// Drains a fresh key from the deterministic environment RNG and activates it.
     pub fn rotate_random<E: Environment>(&self, env: &mut E, key_id: &str) -> IoResult<()> {
-        let key = random_key(env);
+        let key = random_key_bytes(env);
         self.rotate(key_id, key)
     }
 
@@ -285,14 +484,10 @@ impl KeyProvider for InMemoryKeyProvider {
     fn policy(&self) -> FipsPolicy {
         self.policy
     }
-}
 
-fn random_key<E: Environment>(env: &mut E) -> CryptoKey {
-    let mut key = [0u8; KEY_SIZE];
-    for chunk in key.chunks_mut(8) {
-        chunk.copy_from_slice(&env.random_u64().to_le_bytes());
+    fn algorithm(&self) -> CryptoAlgorithm {
+        self.algorithm
     }
-    key
 }
 
 /// Key provider backed by an environment variable holding a key ring:
@@ -301,6 +496,7 @@ pub struct EnvKeyProvider {
     var: String,
     ring: RwLock<KeyRing>,
     policy: FipsPolicy,
+    algorithm: CryptoAlgorithm,
 }
 
 impl fmt::Debug for EnvKeyProvider {
@@ -311,6 +507,7 @@ impl fmt::Debug for EnvKeyProvider {
             .field("active", &ring.active)
             .field("key_ids", &ring.keys.keys().collect::<Vec<_>>())
             .field("policy", &self.policy)
+            .field("algorithm", &self.algorithm)
             .finish()
     }
 }
@@ -326,11 +523,17 @@ impl EnvKeyProvider {
             var,
             ring: RwLock::new(ring),
             policy: FipsPolicy::standard(),
+            algorithm: CryptoAlgorithm::XChaCha20Poly1305,
         })
     }
 
     pub fn with_policy(mut self, policy: FipsPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_algorithm(mut self, algorithm: CryptoAlgorithm) -> Self {
+        self.algorithm = algorithm;
         self
     }
 
@@ -378,6 +581,10 @@ impl KeyProvider for EnvKeyProvider {
     fn policy(&self) -> FipsPolicy {
         self.policy
     }
+
+    fn algorithm(&self) -> CryptoAlgorithm {
+        self.algorithm
+    }
 }
 
 /// Key provider backed by a file containing the same key-ring format as `EnvKeyProvider`.
@@ -385,6 +592,7 @@ pub struct FileKeyProvider {
     path: String,
     ring: RwLock<KeyRing>,
     policy: FipsPolicy,
+    algorithm: CryptoAlgorithm,
 }
 
 impl fmt::Debug for FileKeyProvider {
@@ -395,6 +603,7 @@ impl fmt::Debug for FileKeyProvider {
             .field("active", &ring.active)
             .field("key_ids", &ring.keys.keys().collect::<Vec<_>>())
             .field("policy", &self.policy)
+            .field("algorithm", &self.algorithm)
             .finish()
     }
 }
@@ -407,11 +616,17 @@ impl FileKeyProvider {
             path,
             ring: RwLock::new(ring),
             policy: FipsPolicy::standard(),
+            algorithm: CryptoAlgorithm::XChaCha20Poly1305,
         })
     }
 
     pub fn with_policy(mut self, policy: FipsPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_algorithm(mut self, algorithm: CryptoAlgorithm) -> Self {
+        self.algorithm = algorithm;
         self
     }
 
@@ -465,26 +680,31 @@ impl KeyProvider for FileKeyProvider {
     fn policy(&self) -> FipsPolicy {
         self.policy
     }
+
+    fn algorithm(&self) -> CryptoAlgorithm {
+        self.algorithm
+    }
 }
 
 fn encode_envelope(
+    algorithm: CryptoAlgorithm,
     key_id: &str,
-    wrap_nonce: &Nonce,
+    wrap_nonce: &[u8],
     wrapped_key: &[u8],
-    payload_nonce: &Nonce,
+    payload_nonce: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
     let key_id_bytes = key_id.as_bytes();
     let mut out = Vec::with_capacity(
         HEADER_FIXED
             + key_id_bytes.len()
-            + NONCE_SIZE
+            + wrap_nonce.len()
             + wrapped_key.len()
-            + NONCE_SIZE
+            + payload_nonce.len()
             + payload.len(),
     );
     out.extend_from_slice(&ENVELOPE_KEY_MAGIC.to_le_bytes());
-    out.extend_from_slice(&ENVELOPE_KEY_VERSION.to_le_bytes());
+    out.extend_from_slice(&algorithm.envelope_version().to_le_bytes());
     out.extend_from_slice(&(key_id_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(key_id_bytes);
     out.extend_from_slice(wrap_nonce);
@@ -495,29 +715,51 @@ fn encode_envelope(
 }
 
 struct ParsedEnvelope<'a> {
+    algorithm: CryptoAlgorithm,
     key_id: String,
     prefix_len: usize,
-    wrap_nonce: Nonce,
+    wrap_nonce: &'a [u8],
     wrapped_key: &'a [u8],
-    payload_nonce: Nonce,
+    payload_nonce: &'a [u8],
     payload: &'a [u8],
 }
 
-fn parse_envelope(bytes: &[u8]) -> IoResult<ParsedEnvelope<'_>> {
-    if bytes.len() < HEADER_FIXED + NONCE_SIZE + WRAPPED_KEY_SIZE + NONCE_SIZE {
+fn parse_envelope_version(bytes: &[u8]) -> IoResult<CryptoAlgorithm> {
+    if bytes.len() < 8 {
         return Err(IoError::InvalidInput("key envelope too small".to_string()));
     }
     let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     if magic != ENVELOPE_KEY_MAGIC {
         return Err(IoError::InvalidInput(
             "invalid key envelope magic".to_string(),
         ));
     }
-    if version != ENVELOPE_KEY_VERSION {
-        return Err(IoError::InvalidInput(format!(
-            "unsupported key envelope version {version}"
-        )));
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    CryptoAlgorithm::from_envelope_version(version).map_err(|_| {
+        IoError::InvalidInput(format!("unsupported key envelope version {version}"))
+    })
+}
+
+/// True when `bytes` starts with a supported AXKE key-envelope header.
+pub fn is_key_envelope(bytes: &[u8]) -> bool {
+    parse_envelope_version(bytes).is_ok()
+}
+
+/// Returns the cipher identified by an AXKE key-envelope header without decrypting.
+pub fn key_envelope_algorithm(bytes: &[u8]) -> IoResult<CryptoAlgorithm> {
+    parse_envelope_version(bytes)
+}
+
+/// Alias for [`key_envelope_algorithm`].
+pub fn envelope_key_algorithm(bytes: &[u8]) -> IoResult<CryptoAlgorithm> {
+    key_envelope_algorithm(bytes)
+}
+
+fn parse_envelope(bytes: &[u8]) -> IoResult<ParsedEnvelope<'_>> {
+    let algorithm = parse_envelope_version(bytes)?;
+    let nonce_len = algorithm.nonce_len();
+    if bytes.len() < HEADER_FIXED + nonce_len + WRAPPED_KEY_SIZE + nonce_len {
+        return Err(IoError::InvalidInput("key envelope too small".to_string()));
     }
     let key_id_len = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
     if key_id_len == 0 || key_id_len > 64 {
@@ -526,7 +768,7 @@ fn parse_envelope(bytes: &[u8]) -> IoResult<ParsedEnvelope<'_>> {
         ));
     }
     let prefix_len = HEADER_FIXED + key_id_len;
-    let min_len = prefix_len + NONCE_SIZE + WRAPPED_KEY_SIZE + NONCE_SIZE;
+    let min_len = prefix_len + nonce_len + WRAPPED_KEY_SIZE + nonce_len + 16;
     if bytes.len() < min_len {
         return Err(IoError::InvalidInput("truncated key envelope".to_string()));
     }
@@ -538,15 +780,15 @@ fn parse_envelope(bytes: &[u8]) -> IoResult<ParsedEnvelope<'_>> {
             "invalid key id in envelope".to_string(),
         ));
     }
-    let mut wrap_nonce = [0u8; NONCE_SIZE];
-    wrap_nonce.copy_from_slice(&bytes[prefix_len..prefix_len + NONCE_SIZE]);
-    let wrap_start = prefix_len + NONCE_SIZE;
-    let wrapped_key = &bytes[wrap_start..wrap_start + WRAPPED_KEY_SIZE];
-    let payload_nonce_start = wrap_start + WRAPPED_KEY_SIZE;
-    let mut payload_nonce = [0u8; NONCE_SIZE];
-    payload_nonce.copy_from_slice(&bytes[payload_nonce_start..payload_nonce_start + NONCE_SIZE]);
-    let payload = &bytes[payload_nonce_start + NONCE_SIZE..];
+    let wrap_start = prefix_len;
+    let wrap_nonce = &bytes[wrap_start..wrap_start + nonce_len];
+    let wrapped_start = wrap_start + nonce_len;
+    let wrapped_key = &bytes[wrapped_start..wrapped_start + WRAPPED_KEY_SIZE];
+    let payload_nonce_start = wrapped_start + WRAPPED_KEY_SIZE;
+    let payload_nonce = &bytes[payload_nonce_start..payload_nonce_start + nonce_len];
+    let payload = &bytes[payload_nonce_start + nonce_len..];
     Ok(ParsedEnvelope {
+        algorithm,
         key_id,
         prefix_len,
         wrap_nonce,
@@ -569,79 +811,123 @@ fn envelope_aad(prefix: &[u8], external_aad: &[u8]) -> Vec<u8> {
     aad
 }
 
-/// Encrypts `plaintext` with a fresh envelope data key wrapped by the provider's active key.
-/// Returns `(key_id, envelope_bytes)`.
+/// Encrypts `plaintext` with the provider's default algorithm and a fresh envelope data key
+/// wrapped by the provider's active key. Returns `(key_id, envelope_bytes)`.
 pub fn envelope_seal<E: Environment>(
     env: &mut E,
     provider: &dyn KeyProvider,
     aad: &[u8],
     plaintext: &[u8],
 ) -> IoResult<(String, Vec<u8>)> {
+    envelope_seal_with_algorithm(env, provider, provider.algorithm(), aad, plaintext)
+}
+
+/// Encrypts with an explicit algorithm (v1 XChaCha20-Poly1305 or v2 AES-256-GCM).
+pub fn envelope_seal_with_algorithm<E: Environment>(
+    env: &mut E,
+    provider: &dyn KeyProvider,
+    algorithm: CryptoAlgorithm,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> IoResult<(String, Vec<u8>)> {
     provider
         .policy()
-        .ensure_allowed(CryptoAlgorithm::XChaCha20Poly1305)?;
+        .ensure_allowed_with_provider(algorithm, provider)?;
     let key_id = provider.active_key_id()?;
-    let master = provider.resolve(&key_id)?;
+    if !valid_key_id(&key_id) {
+        return Err(IoError::InvalidInput(
+            "provider returned invalid key id".to_string(),
+        ));
+    }
     let mut prefix = Vec::with_capacity(HEADER_FIXED + key_id.len());
     prefix.extend_from_slice(&ENVELOPE_KEY_MAGIC.to_le_bytes());
-    prefix.extend_from_slice(&ENVELOPE_KEY_VERSION.to_le_bytes());
+    prefix.extend_from_slice(&algorithm.envelope_version().to_le_bytes());
     prefix.extend_from_slice(&(key_id.len() as u16).to_le_bytes());
     prefix.extend_from_slice(key_id.as_bytes());
 
-    let data_key = random_key(env);
-    let wrap_nonce = generate_nonce(env);
-    let wrapped_key = seal_bytes(&master, &wrap_nonce, &prefix, &data_key)?;
-    let payload_nonce = generate_nonce(env);
+    let data_key = random_key_bytes(env);
+    let wrap_nonce = generate_nonce_for(env, algorithm);
+    let wrapped_key = provider.wrap_key(&key_id, algorithm, &wrap_nonce, &prefix, &data_key)?;
+    if wrapped_key.len() != WRAPPED_KEY_SIZE {
+        return Err(IoError::InvalidInput(format!(
+            "provider returned invalid wrapped key length {} (expected {WRAPPED_KEY_SIZE})",
+            wrapped_key.len()
+        )));
+    }
+    let payload_nonce = generate_nonce_for(env, algorithm);
     let payload_aad = envelope_aad(&prefix, aad);
-    let payload = seal_bytes(&data_key, &payload_nonce, &payload_aad, plaintext)?;
-    let bytes = encode_envelope(&key_id, &wrap_nonce, &wrapped_key, &payload_nonce, &payload);
+    let payload = seal_bytes_with_algorithm(
+        &data_key,
+        algorithm,
+        &payload_nonce,
+        &payload_aad,
+        plaintext,
+    )?;
+    let bytes = encode_envelope(
+        algorithm,
+        &key_id,
+        &wrap_nonce,
+        &wrapped_key,
+        &payload_nonce,
+        &payload,
+    );
     Ok((key_id, bytes))
 }
 
-/// Decrypts an envelope by resolving its embedded key id through `provider`.
+/// Decrypts an envelope by resolving/wrapping through `provider`; the cipher comes from
+/// the authenticated envelope version and is checked against the provider's FIPS policy.
 pub fn envelope_open<E: Environment>(
     _env: &mut E,
     provider: &dyn KeyProvider,
     aad: &[u8],
     envelope: &[u8],
 ) -> IoResult<Vec<u8>> {
+    let parsed = parse_envelope(envelope)?;
     provider
         .policy()
-        .ensure_allowed(CryptoAlgorithm::XChaCha20Poly1305)?;
-    let parsed = parse_envelope(envelope)?;
+        .ensure_allowed_with_provider(parsed.algorithm, provider)?;
     let prefix = &envelope[..parsed.prefix_len];
-    let master = provider.resolve(&parsed.key_id)?;
-    let wrapped_plain = open_bytes(&master, &parsed.wrap_nonce, prefix, parsed.wrapped_key)
-        .map_err(|_| IoError::InvalidInput("envelope key unwrap failed".to_string()))?;
-    if wrapped_plain.len() != KEY_SIZE {
-        return Err(IoError::InvalidInput(
-            "envelope data key has invalid length".to_string(),
-        ));
-    }
-    let mut data_key = [0u8; KEY_SIZE];
-    data_key.copy_from_slice(&wrapped_plain);
+    let data_key = provider.unwrap_key(
+        &parsed.key_id,
+        parsed.algorithm,
+        parsed.wrap_nonce,
+        prefix,
+        parsed.wrapped_key,
+    )?;
     let payload_aad = envelope_aad(prefix, aad);
-    open_bytes(
+    open_bytes_with_algorithm(
         &data_key,
-        &parsed.payload_nonce,
+        parsed.algorithm,
+        parsed.payload_nonce,
         &payload_aad,
         parsed.payload,
     )
 }
 
-/// Decrypts with the envelope's original key id and re-encrypts under the provider's active key.
-/// Returns `(new_key_id, new_envelope_bytes)`.
+/// Decrypts with the envelope's original key id and re-encrypts under the provider's active
+/// key and default algorithm. Returns `(new_key_id, new_envelope_bytes)`.
 pub fn rewrap_envelope<E: Environment>(
     env: &mut E,
     provider: &dyn KeyProvider,
     aad: &[u8],
     envelope: &[u8],
 ) -> IoResult<(String, Vec<u8>)> {
-    let plain = envelope_open(env, provider, aad, envelope)?;
-    envelope_seal(env, provider, aad, &plain)
+    rewrap_envelope_with_algorithm(env, provider, provider.algorithm(), aad, envelope)
 }
 
-/// Atomically writes an envelope-encrypted file; returns the active key id.
+/// Rewraps an envelope to an explicit target algorithm under the active key.
+pub fn rewrap_envelope_with_algorithm<E: Environment>(
+    env: &mut E,
+    provider: &dyn KeyProvider,
+    algorithm: CryptoAlgorithm,
+    aad: &[u8],
+    envelope: &[u8],
+) -> IoResult<(String, Vec<u8>)> {
+    let plain = envelope_open(env, provider, aad, envelope)?;
+    envelope_seal_with_algorithm(env, provider, algorithm, aad, &plain)
+}
+
+/// Atomically writes an envelope-encrypted file using the provider's default algorithm.
 pub fn encrypt_file_envelope<E: Environment>(
     env: &mut E,
     path: &str,
@@ -649,7 +935,19 @@ pub fn encrypt_file_envelope<E: Environment>(
     aad: &[u8],
     plaintext: &[u8],
 ) -> IoResult<String> {
-    let (key_id, bytes) = envelope_seal(env, provider, aad, plaintext)?;
+    encrypt_file_envelope_with_algorithm(env, path, provider, provider.algorithm(), aad, plaintext)
+}
+
+/// Atomically writes an envelope-encrypted file using an explicit algorithm.
+pub fn encrypt_file_envelope_with_algorithm<E: Environment>(
+    env: &mut E,
+    path: &str,
+    provider: &dyn KeyProvider,
+    algorithm: CryptoAlgorithm,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> IoResult<String> {
+    let (key_id, bytes) = envelope_seal_with_algorithm(env, provider, algorithm, aad, plaintext)?;
     let tmp = format!("{path}.tmp");
     {
         let mut file = env.open_file(&tmp)?;
@@ -698,7 +996,6 @@ mod tests {
         assert!(envelope_open(&mut env, &provider, b"other", &sealed).is_err());
 
         provider.rotate("k2", [0x22; 32]).unwrap();
-        // Old ciphertext still opens with retired key.
         assert_eq!(
             envelope_open(&mut env, &provider, b"aad", &sealed).unwrap(),
             b"secret"

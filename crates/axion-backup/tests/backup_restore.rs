@@ -172,6 +172,7 @@ fn incremental_chain_reuses_blobs_and_prunes_retention() {
         incremental: true,
         key: None,
         key_provider: None,
+        algorithm: None,
     };
     let second = backup_table_engine(
         &mut source,
@@ -285,6 +286,7 @@ fn point_in_time_restore_and_chain_selection() {
             incremental: true,
             key: None,
             key_provider: None,
+            algorithm: None,
         },
     )
     .unwrap();
@@ -510,6 +512,7 @@ fn encrypted_backups_require_matching_key() {
         incremental: false,
         key: Some(key1),
         key_provider: None,
+        algorithm: None,
     };
     let first = backup_table_engine(&mut source, &mut engine, &mut repo, "repo", &opts).unwrap();
     assert!(first.manifest.files.iter().all(|f| f.encrypted));
@@ -561,6 +564,7 @@ fn encrypted_backups_require_matching_key() {
             incremental: true,
             key: Some(key1),
             key_provider: None,
+            algorithm: None,
         },
     )
     .unwrap();
@@ -723,6 +727,7 @@ fn row_store_snapshot_backup_restore_and_incremental() {
             incremental: true,
             key: None,
             key_provider: None,
+            algorithm: None,
         },
     )
     .unwrap();
@@ -782,6 +787,7 @@ fn deterministic_backup_bytes_with_fixed_seed_and_key() {
                 incremental: false,
                 key: Some(key),
                 key_provider: None,
+                algorithm: None,
             },
         )
         .unwrap();
@@ -841,6 +847,7 @@ fn schedule_runs_due_backups_and_retains_latest() {
             incremental: true,
             key: None,
             key_provider: None,
+            algorithm: None,
         },
         &mut schedule,
     )
@@ -859,6 +866,7 @@ fn schedule_runs_due_backups_and_retains_latest() {
             incremental: true,
             key: None,
             key_provider: None,
+            algorithm: None,
         },
         &mut schedule,
     )
@@ -930,6 +938,7 @@ fn os_env_full_and_incremental_restore_roundtrip() {
             incremental: true,
             key: None,
             key_provider: None,
+            algorithm: None,
         },
     )
     .unwrap();

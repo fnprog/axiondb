@@ -63,6 +63,7 @@ fn backup_envelope_encryption_key_rotation_and_fips_policy() {
         incremental: false,
         key: None,
         key_provider: Some(Arc::clone(&dyn_provider)),
+        algorithm: None,
     };
     let first = backup_table_engine(&mut source, &mut engine, &mut repo, "repo", &opts_k1).unwrap();
     assert_eq!(first.manifest.backup_id, 1);
@@ -83,6 +84,7 @@ fn backup_envelope_encryption_key_rotation_and_fips_policy() {
         incremental: true,
         key: None,
         key_provider: Some(Arc::clone(&dyn_provider)),
+        algorithm: None,
     };
     let second =
         backup_table_engine(&mut source, &mut engine, &mut repo, "repo", &opts_k2).unwrap();
@@ -173,6 +175,7 @@ fn backup_envelope_encryption_key_rotation_and_fips_policy() {
             incremental: false,
             key: None,
             key_provider: Some(strict_dyn),
+            algorithm: None,
         },
     )
     .unwrap_err();

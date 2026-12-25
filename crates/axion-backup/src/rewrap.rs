@@ -10,8 +10,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use axion_crypto::{
-    encrypt_file, envelope_key_id, envelope_open, envelope_seal, CryptoKey, KeyProvider,
-    ENVELOPE_KEY_MAGIC, ENVELOPE_KEY_VERSION, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    encrypt_file_with_algorithm, envelope_key_algorithm, envelope_key_id, envelope_open,
+    envelope_seal_with_algorithm, is_key_envelope, is_raw_envelope, raw_envelope_algorithm,
+    CryptoAlgorithm, CryptoKey, KeyProvider,
 };
 use axion_hal::{crc32c, Environment, IoError, IoResult};
 
@@ -28,6 +29,9 @@ pub struct RewrapOptions {
     pub new_provider: Option<Arc<dyn KeyProvider>>,
     pub old_key: Option<CryptoKey>,
     pub new_key: Option<CryptoKey>,
+    /// Cipher for rewritten objects. `None` uses the new provider's configured default
+    /// (or preserves the existing cipher for raw-key rotation).
+    pub new_algorithm: Option<CryptoAlgorithm>,
 }
 
 impl RewrapOptions {
@@ -49,6 +53,11 @@ impl RewrapOptions {
             ..Self::default()
         }
     }
+
+    pub fn with_new_algorithm(mut self, algorithm: CryptoAlgorithm) -> Self {
+        self.new_algorithm = Some(algorithm);
+        self
+    }
 }
 
 impl fmt::Debug for RewrapOptions {
@@ -64,6 +73,7 @@ impl fmt::Debug for RewrapOptions {
                 "new_provider",
                 &self.new_provider.as_ref().map(|p| p.active_key_id().ok()),
             )
+            .field("new_algorithm", &self.new_algorithm)
             .finish()
     }
 }
@@ -117,6 +127,7 @@ impl<'a> KeySource<'a> {
 struct RewrapKeys<'a> {
     old: KeySource<'a>,
     new: KeySource<'a>,
+    new_algorithm: Option<CryptoAlgorithm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,18 +138,35 @@ enum ObjectEncryption {
 }
 
 fn encryption_kind(bytes: &[u8]) -> ObjectEncryption {
-    if bytes.len() < 8 {
-        return ObjectEncryption::Plaintext;
-    }
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if magic == ENVELOPE_KEY_MAGIC && version == ENVELOPE_KEY_VERSION {
+    if is_key_envelope(bytes) {
         ObjectEncryption::KeyEnvelope
-    } else if magic == ENVELOPE_MAGIC && version == ENVELOPE_VERSION {
+    } else if is_raw_envelope(bytes) {
         ObjectEncryption::RawEnvelope
     } else {
         ObjectEncryption::Plaintext
     }
+}
+
+fn object_algorithm(kind: ObjectEncryption, raw: &[u8]) -> Option<CryptoAlgorithm> {
+    match kind {
+        ObjectEncryption::KeyEnvelope => envelope_key_algorithm(raw).ok(),
+        ObjectEncryption::RawEnvelope => raw_envelope_algorithm(raw).ok(),
+        ObjectEncryption::Plaintext => None,
+    }
+}
+
+fn desired_algorithm(
+    kind: ObjectEncryption,
+    raw: &[u8],
+    keys: &RewrapKeys<'_>,
+) -> CryptoAlgorithm {
+    if let Some(algorithm) = keys.new_algorithm {
+        return algorithm;
+    }
+    if let Some(provider) = keys.new.provider {
+        return provider.algorithm();
+    }
+    object_algorithm(kind, raw).unwrap_or(CryptoAlgorithm::XChaCha20Poly1305)
 }
 
 enum DecryptOutcome {
@@ -161,12 +189,16 @@ fn decrypt_object<E: Environment>(
             let key_id = envelope_key_id(raw).map_err(|err| {
                 BackupError::Encryption(format!("failed to parse envelope {path}: {err}"))
             })?;
+            let current_algorithm = envelope_key_algorithm(raw).map_err(|err| {
+                BackupError::Encryption(format!("failed to parse envelope {path}: {err}"))
+            })?;
+            let target_algorithm = desired_algorithm(kind, raw, keys);
             let mut last_err: Option<IoError> = None;
             if let Some(new_provider) = keys.new.provider {
                 match envelope_open(env, new_provider, BACKUP_ENVELOPE_AAD, raw) {
                     Ok(plain) => {
                         let active = new_provider.active_key_id()?;
-                        return Ok(if key_id == active {
+                        return Ok(if key_id == active && current_algorithm == target_algorithm {
                             DecryptOutcome::AlreadyActive(plain)
                         } else {
                             DecryptOutcome::NeedsRotation(plain)
@@ -189,10 +221,20 @@ fn decrypt_object<E: Environment>(
             )))
         }
         ObjectEncryption::RawEnvelope => {
+            let current_algorithm = raw_envelope_algorithm(raw).map_err(|err| {
+                BackupError::Encryption(format!("failed to parse envelope {path}: {err}"))
+            })?;
+            let target_algorithm = desired_algorithm(kind, raw, keys);
             let mut last_err: Option<IoError> = None;
             if let Some(new_key) = keys.new.raw {
                 match decrypt_file_raw(env, path, new_key) {
-                    Ok(plain) => return Ok(DecryptOutcome::AlreadyActive(plain)),
+                    Ok(plain) => {
+                        return Ok(if current_algorithm == target_algorithm {
+                            DecryptOutcome::AlreadyActive(plain)
+                        } else {
+                            DecryptOutcome::NeedsRotation(plain)
+                        })
+                    }
                     Err(err) => last_err = Some(err),
                 }
             }
@@ -225,14 +267,23 @@ fn write_encrypted_object<E: Environment>(
     path: &str,
     plaintext: &[u8],
     target: KeySource<'_>,
+    algorithm: CryptoAlgorithm,
 ) -> Result<(), BackupError> {
     if let Some(provider) = target.provider {
-        let (_, bytes) = envelope_seal(env, provider, BACKUP_ENVELOPE_AAD, plaintext)?;
+        let (_, bytes) = envelope_seal_with_algorithm(
+            env,
+            provider,
+            algorithm,
+            BACKUP_ENVELOPE_AAD,
+            plaintext,
+        )?;
         write_file_atomic(env, path, &bytes)?;
         Ok(())
     } else if let Some(key) = target.raw {
         let key = *key;
-        retry_interrupted(|| encrypt_file(env, path, &key, plaintext).map(|_| ()))?;
+        retry_interrupted(|| {
+            encrypt_file_with_algorithm(env, path, &key, algorithm, plaintext).map(|_| ())
+        })?;
         Ok(())
     } else {
         Err(BackupError::InvalidArgument(
@@ -414,11 +465,13 @@ fn scan_and_verify<E: Environment>(
             RewrapKeys {
                 old: KeySource::new(None, None),
                 new: keys.new,
+                new_algorithm: keys.new_algorithm,
             }
         } else {
             RewrapKeys {
                 old: keys.old,
                 new: keys.new,
+                new_algorithm: keys.new_algorithm,
             }
         };
         if new_only {
@@ -435,10 +488,30 @@ fn scan_and_verify<E: Environment>(
                         "blob {path} still references key id {key_id:?}, expected {active:?}"
                     )));
                 }
-            } else if keys.new.raw.is_some() && kind != ObjectEncryption::RawEnvelope {
-                return Err(BackupError::CorruptBackup(format!(
-                    "blob {path} is not a raw key envelope after rotation"
-                )));
+                let actual_algorithm = envelope_key_algorithm(&raw)?;
+                let target_algorithm = desired_algorithm(kind, &raw, keys);
+                if actual_algorithm != target_algorithm {
+                    return Err(BackupError::Encryption(format!(
+                        "blob {path} uses {}, expected {}",
+                        actual_algorithm.as_str(),
+                        target_algorithm.as_str()
+                    )));
+                }
+            } else if keys.new.raw.is_some() {
+                if kind != ObjectEncryption::RawEnvelope {
+                    return Err(BackupError::CorruptBackup(format!(
+                        "blob {path} is not a raw key envelope after rotation"
+                    )));
+                }
+                let actual_algorithm = raw_envelope_algorithm(&raw)?;
+                let target_algorithm = desired_algorithm(kind, &raw, keys);
+                if actual_algorithm != target_algorithm {
+                    return Err(BackupError::Encryption(format!(
+                        "blob {path} uses {}, expected {}",
+                        actual_algorithm.as_str(),
+                        target_algorithm.as_str()
+                    )));
+                }
             }
         }
         let (plain, already_active) =
@@ -478,11 +551,13 @@ fn scan_and_verify<E: Environment>(
                     RewrapKeys {
                         old: KeySource::new(None, None),
                         new: keys.new,
+                        new_algorithm: keys.new_algorithm,
                     }
                 } else {
                     RewrapKeys {
                         old: keys.old,
                         new: keys.new,
+                        new_algorithm: keys.new_algorithm,
                     }
                 };
                 if new_only {
@@ -499,12 +574,30 @@ fn scan_and_verify<E: Environment>(
                                 "manifest {path} still references key id {key_id:?}, expected {active:?}"
                             )));
                         }
-                    } else if keys.new.raw.is_some()
-                        && kind != ObjectEncryption::RawEnvelope
-                    {
-                        return Err(BackupError::CorruptBackup(format!(
-                            "manifest {path} is not a raw key envelope after rotation"
-                        )));
+                        let actual_algorithm = envelope_key_algorithm(&raw)?;
+                        let target_algorithm = desired_algorithm(kind, &raw, keys);
+                        if actual_algorithm != target_algorithm {
+                            return Err(BackupError::Encryption(format!(
+                                "manifest {path} uses {}, expected {}",
+                                actual_algorithm.as_str(),
+                                target_algorithm.as_str()
+                            )));
+                        }
+                    } else if keys.new.raw.is_some() {
+                        if kind != ObjectEncryption::RawEnvelope {
+                            return Err(BackupError::CorruptBackup(format!(
+                                "manifest {path} is not a raw key envelope after rotation"
+                            )));
+                        }
+                        let actual_algorithm = raw_envelope_algorithm(&raw)?;
+                        let target_algorithm = desired_algorithm(kind, &raw, keys);
+                        if actual_algorithm != target_algorithm {
+                            return Err(BackupError::Encryption(format!(
+                                "manifest {path} uses {}, expected {}",
+                                actual_algorithm.as_str(),
+                                target_algorithm.as_str()
+                            )));
+                        }
                     }
                 }
                 let (plain, already_active) =
@@ -576,7 +669,8 @@ fn rewrap_impl<R: Environment>(
             }
         };
         verify_plaintext_blob(path, *meta, &plain)?;
-        write_encrypted_object(repo_env, path, &plain, keys.new)?;
+        let algorithm = desired_algorithm(kind, &raw, &keys);
+        write_encrypted_object(repo_env, path, &plain, keys.new, algorithm)?;
         report.rotated_blobs += 1;
     }
     for path in &scan.pending_manifests {
@@ -593,7 +687,8 @@ fn rewrap_impl<R: Environment>(
         // Re-validate the decoded manifest before rewriting its envelope.
         let manifest = decode_manifest_bytes(&plain)?;
         validate_manifest_schemas(&manifest)?;
-        write_encrypted_object(repo_env, path, &plain, keys.new)?;
+        let algorithm = desired_algorithm(kind, &raw, &keys);
+        write_encrypted_object(repo_env, path, &plain, keys.new, algorithm)?;
         report.rotated_manifests += 1;
     }
     // Postflight: verify everything with only the new key, even for a no-op resume. This
@@ -615,6 +710,7 @@ pub fn rewrap_repository<R: Environment>(
     let keys = RewrapKeys {
         old: KeySource::new(None, Some(old_provider)),
         new: KeySource::new(None, Some(new_provider)),
+        new_algorithm: None,
     };
     rewrap_impl(repo_env, repo_prefix, keys)
 }
@@ -634,6 +730,7 @@ pub fn rewrap_repository_with_options<R: Environment>(
             options.new_key.as_ref(),
             options.new_provider.as_deref(),
         ),
+        new_algorithm: options.new_algorithm,
     };
     rewrap_impl(repo_env, repo_prefix, keys)
 }

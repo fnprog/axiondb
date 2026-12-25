@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use axion_crypto::EncryptedEnv;
+use axion_crypto::{CryptoAlgorithm, EncryptedEnv};
 use axion_hal::{Environment, OsEnv, StorageFile};
 use axion_schema::{QueryResult, TableEngine, Value};
 
@@ -729,4 +729,157 @@ fn cli_restore_refuses_non_empty_target_unless_force() {
 
     let mut env = OsEnv::new(target).unwrap();
     assert_eq!(query_items(&mut env), vec![(1, "alpha".to_string())]);
+}
+
+#[test]
+fn cli_aes_cipher_data_dir_backup_restore_and_fips_fail_closed() {
+    let base = std::env::temp_dir().join(format!(
+        "axion-backup-aes-cli-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let _guard = TempDirGuard(base.clone());
+    let data = base.join("data");
+    let repo = base.join("repo");
+    let restored = base.join("restored");
+    let data_key = [0x5Bu8; 32];
+    let data_hex = "5b".repeat(32);
+    let data_key_file = base.join("data.key");
+    std::fs::write(&data_key_file, format!("{data_hex}\n")).unwrap();
+
+    {
+        let env = OsEnv::new(data.clone()).unwrap();
+        let mut env = EncryptedEnv::new_with_algorithm(env, data_key, CryptoAlgorithm::Aes256Gcm);
+        let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+        engine
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        engine
+            .execute_sql("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+        engine.checkpoint(&mut env).unwrap();
+        drop(engine);
+    }
+    let key = "66".repeat(32);
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--key",
+        &key,
+        "--cipher",
+        "aes-256-gcm",
+        "--data-key-file",
+        data_key_file.to_str().unwrap(),
+        "--data-cipher",
+        "aes-256-gcm",
+    ]);
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest = std::fs::read(base.join("repo/manifests/0000000000000001.manifest")).unwrap();
+    assert_eq!(&manifest[0..4], b"ECXA");
+    assert_eq!(u32::from_le_bytes(manifest[4..8].try_into().unwrap()), 2);
+
+    let out = run_cli(&[
+        "backup",
+        "verify",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--key",
+        &key,
+    ]);
+    assert!(
+        out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_cli(&[
+        "restore",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--data-dir",
+        restored.to_str().unwrap(),
+        "--key",
+        &key,
+        "--data-key-file",
+        data_key_file.to_str().unwrap(),
+        "--data-cipher",
+        "aes-256-gcm",
+    ]);
+    assert!(
+        out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut env = EncryptedEnv::new_with_algorithm(
+        OsEnv::new(restored.clone()).unwrap(),
+        data_key,
+        CryptoAlgorithm::Aes256Gcm,
+    );
+    let mut engine = TableEngine::open(&mut env, "axion").unwrap();
+    let mut results = engine
+        .execute_sql("SELECT id FROM items ORDER BY id;")
+        .unwrap();
+    match results.remove(0) {
+        QueryResult::Rows { rows, .. } => {
+            assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        }
+        _ => panic!("expected rows"),
+    }
+    for entry in std::fs::read_dir(&restored).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() == ".axion.lock" {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"FEXA", "{}", path.display());
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+    }
+
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        base.join("fips-repo").to_str().unwrap(),
+        "--key",
+        &key,
+        "--cipher",
+        "aes-256-gcm",
+        "--fips-mode",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--kms-url"), "{stderr}");
+
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        base.join("fips-repo2").to_str().unwrap(),
+        "--key",
+        &key,
+        "--cipher",
+        "xchacha20-poly1305",
+        "--fips-mode",
+        "--kms-url",
+        "http://127.0.0.1:1",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("aes-256-gcm"));
 }

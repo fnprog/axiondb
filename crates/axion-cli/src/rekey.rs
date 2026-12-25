@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use axion_crypto::{validate_encrypted_file_header, CryptoKey, EncryptedEnv};
+use axion_crypto::{validate_encrypted_file_header, CryptoAlgorithm, CryptoKey, EncryptedEnv};
 use axion_hal::{Environment, OsEnv, StorageFile};
 use axion_schema::TableEngine;
 use axion_storage::verify_store;
@@ -26,6 +26,7 @@ struct RekeyArgs {
     new_data_key_file: Option<PathBuf>,
     new_data_key_env: Option<String>,
     prefix: String,
+    data_cipher: Option<CryptoAlgorithm>,
     force: bool,
 }
 
@@ -37,6 +38,7 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
     let mut new_data_key_file = None;
     let mut new_data_key_env = None;
     let mut prefix = "axion".to_string();
+    let mut data_cipher = None;
     let mut force = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -95,6 +97,19 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
                     return Err("--prefix must not be empty".to_string());
                 }
             }
+            "--data-cipher" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-cipher".to_string())?;
+                data_cipher = Some(CryptoAlgorithm::parse(val).map_err(|e| e.to_string())?);
+            }
+            "--fips-mode" => {
+                return Err(
+                    "--fips-mode is not supported by rekey: raw data keys are not FIPS-attested; use AES-256-GCM with --data-cipher and an attested provider-backed deployment"
+                        .to_string(),
+                );
+            }
             "--force" => force = true,
             "-h" | "--help" => {
                 crate::print_usage();
@@ -112,6 +127,7 @@ fn parse_rekey_args(args: &[String]) -> Result<RekeyArgs, String> {
         new_data_key_file,
         new_data_key_env,
         prefix,
+        data_cipher,
         force,
     })
 }
@@ -413,10 +429,15 @@ fn copy_one_encrypted<E: Environment>(
     Ok(plaintext.len() as u64)
 }
 
-fn verify_output(out: &Path, new_key: CryptoKey, prefix: &str) -> Result<Vec<String>, String> {
+fn verify_output(
+    out: &Path,
+    new_key: CryptoKey,
+    prefix: &str,
+    data_cipher: CryptoAlgorithm,
+) -> Result<Vec<String>, String> {
     let raw = OsEnv::new(out.to_path_buf())
         .map_err(|e| format!("failed to reopen output {}: {e}", out.display()))?;
-    let mut env = EncryptedEnv::new(raw, new_key);
+    let mut env = EncryptedEnv::new_with_algorithm(raw, new_key, data_cipher);
     let report = verify_store(&mut env, prefix)
         .map_err(|e| format!("structural verify failed with new data key: {e}"))?;
     if !report.is_ok() {
@@ -540,10 +561,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    let data_cipher = parsed
+        .data_cipher
+        .unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
     let mut old_env = EncryptedEnv::new(raw_src, old_key);
     let target_os = OsEnv::new(out.clone())
         .map_err(|e| format!("failed to open output directory {}: {e}", out.display()))?;
-    let mut new_env = EncryptedEnv::new(target_os, new_key);
+    let mut new_env = EncryptedEnv::new_with_algorithm(target_os, new_key, data_cipher);
 
     let mut copied = 0usize;
     let mut bytes = 0u64;
@@ -566,7 +590,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    match verify_output(&out, new_key, &parsed.prefix) {
+    match verify_output(&out, new_key, &parsed.prefix, data_cipher) {
         Ok(tables) => {
             fs::remove_file(out.join(STATE_FILE)).map_err(|e| {
                 format!(

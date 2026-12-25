@@ -15,7 +15,10 @@ use axion_backup::{
     prune_backups_with_provider, restore_backup, rewrap_repository_with_options, verify_backup,
     verify_backup_with_provider, BackupOptions, RestoreOptions, RewrapOptions,
 };
-use axion_crypto::{EncryptedEnv, EnvKeyProvider, FileKeyProvider, KeyProvider};
+use axion_crypto::{
+    CryptoAlgorithm, EncryptedEnv, EnvKeyProvider, FileKeyProvider, FipsAttestation, FipsPolicy,
+    HttpKmsProvider, KeyProvider,
+};
 use axion_codegen::{generate_rust, parse_schema};
 use axion_consensus::run_cluster_simulation;
 use axion_hal::{Environment, OsEnv};
@@ -51,15 +54,23 @@ pub(crate) fn print_usage() {
          \taxion rekey --data-dir <src> --out <new-dir>\n\
          \t              (--old-data-key-file <path> | --old-data-key-env <var>)\n\
          \t              (--new-data-key-file <path> | --new-data-key-env <var>)\n\
-         \t              [--prefix <name>] [--force]\n\
+         \t              [--prefix <name>] [--data-cipher <alg>] [--force]\n\
          \taxion search <init|upsert|delete|query|show|list> [options]\n\
          \taxion lakehouse export-parquet|import-parquet|import-table-parquet|query [options]\n\
          \n\
          \t--prefix <p>         TableEngine/LSM storage prefix (default: axion)\n\
-         \t--key <hex64>        32-byte XChaCha20-Poly1305 key as 64 hex characters for encrypted backups\n\
+         \t--key <hex64>        32-byte raw AEAD key as 64 hex characters for encrypted backups\n\
+         \t--cipher <alg>       Cipher for new backup objects: xchacha20-poly1305 (default) or aes-256-gcm\n\
+         \t--data-cipher <alg>  Cipher for new encrypted data-dir files: xchacha20-poly1305 (default) or aes-256-gcm\n\
+         \t--fips-mode          Strict FIPS mode (requires --cipher aes-256-gcm, --kms-url, and --kms-attestation-*)\n\
+         \t--kms-url <url>      External HTTP KMS provider (http://127.0.0.1:port; use local TLS proxy for remote)\n\
+         \t--kms-timeout-ms <ms> KMS socket timeout (default 5000)\n\
+         \t--kms-token-env <var> Environment variable holding a KMS bearer token\n\
+         \t--kms-attestation-provider <id> --kms-attestation-module <id> --kms-attestation-certificate <id>\n\
+         \t                     Operator-declared FIPS 140 attestation for the external KMS/HSM provider\n\
          \t--key-file <path>    Key-ring file (active=<id> plus <id>=<64-hex> lines) for envelope backups\n\
          \t--key-env <var>      Environment variable holding a key ring (semicolon or newline separated)\n\
-         \t--data-key-file <path>  64-hex XChaCha20-Poly1305 data key file for an encrypted data dir\n\
+         \t--data-key-file <path>  64-hex data key file for an encrypted data dir (cipher via --data-cipher)\n\
          \t--data-key-env <var>    Environment variable holding the 64-hex data key for an encrypted data dir\n\
          \t--old-data-key-file <path>  64-hex old data key file for offline rekey of an encrypted data dir\n\
          \t--old-data-key-env <var>    Environment variable holding the old 64-hex data key for offline rekey\n\
@@ -137,7 +148,9 @@ pub(crate) fn print_usage() {
          \t--ldap-max-search-entries <n>       Maximum LDAP search entries (> 0, default 1024)\n\
          \t--ldap-max-search-pages <n>         Maximum LDAP paged-search pages (> 0, default 64)\n\
          \t--ldap-follow-referrals             Follow ldap:// / ldaps:// referrals anonymously (default: ignore)\n\
-         \t--data-key-file <path>            64-hex XChaCha20-Poly1305 key file (encrypted data dir)\n\
+         \t--data-key-file <path>            64-hex data key file (encrypted data dir; default cipher xchacha20-poly1305)\n\
+         \t--data-cipher <alg>               Cipher for new data-dir files: xchacha20-poly1305 (default) or aes-256-gcm\n\
+         \t--fips-mode                       Fail closed: raw serve data keys are not FIPS-attested\n\
          \t--data-key-env <var>              Environment variable holding the 64-hex data key\n\
          \t--require-auth       Refuse startup unless SCRAM users, JWT/OIDC, or LDAP auth is configured\n\
          \t--api-keys-file <path>            Durable API-key state JSON file (loaded at bind, persisted atomically)\n\
@@ -157,6 +170,12 @@ pub(crate) fn print_usage() {
          \t--online-backup-jobs-file <path>  Durable online backup job history JSON file\n\
          \t--online-backup-key-file <path>   Backup key-ring file for online backup encryption (active=<id>;<id>=<64-hex>)\n\
          \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
+         \t--online-backup-cipher <alg>      Online backup cipher: xchacha20-poly1305 (default) or aes-256-gcm\n\
+         \t--online-backup-kms-url <url>     External HTTP KMS provider for online backup envelope keys\n\
+         \t--online-backup-kms-timeout-ms <ms> KMS socket timeout (default 5000)\n\
+         \t--online-backup-kms-token-env <var> Environment variable holding KMS bearer token\n\
+         \t--online-backup-fips-mode         Strict FIPS online backup mode (requires KMS URL, aes-256-gcm, attestation)\n\
+         \t--online-backup-kms-attestation-provider/module/certificate <id> Operator-declared FIPS attestation\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
          \tHA OPTIONS (serve, synchronous primary/standby replication; see docs/ha.md):\n\
          \t--ha-role <primary|standby>       Enable synchronous HA for SQL commits/reads\n\
@@ -427,7 +446,7 @@ fn run_bench(ops: usize, batch_size: usize) {
     );
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct BackupCliArgs {
     data_dir: Option<PathBuf>,
     repo: Option<PathBuf>,
@@ -447,6 +466,16 @@ struct BackupCliArgs {
     keep: Option<usize>,
     data_key_file: Option<PathBuf>,
     data_key_env: Option<String>,
+    cipher: Option<CryptoAlgorithm>,
+    data_cipher: Option<CryptoAlgorithm>,
+    fips_mode: bool,
+    kms_url: Option<String>,
+    kms_timeout_ms: Option<u64>,
+    kms_token_env: Option<String>,
+    kms_attestation_provider: Option<String>,
+    kms_attestation_module: Option<String>,
+    kms_attestation_certificate: Option<String>,
+    attestation: Option<FipsAttestation>,
     force: bool,
 }
 
@@ -529,6 +558,76 @@ fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
                 );
             }
             "--force" => parsed.force = true,
+            "--cipher" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --cipher".to_string())?;
+                parsed.cipher = Some(CryptoAlgorithm::parse(val).map_err(|e| e.to_string())?);
+            }
+            "--data-cipher" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-cipher".to_string())?;
+                parsed.data_cipher =
+                    Some(CryptoAlgorithm::parse(val).map_err(|e| e.to_string())?);
+            }
+            "--fips-mode" => parsed.fips_mode = true,
+            "--kms-url" => {
+                i += 1;
+                parsed.kms_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --kms-url".to_string())?
+                        .clone(),
+                );
+            }
+            "--kms-timeout-ms" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --kms-timeout-ms".to_string())?;
+                parsed.kms_timeout_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --kms-timeout-ms value: {val}"))?,
+                );
+            }
+            "--kms-token-env" => {
+                i += 1;
+                parsed.kms_token_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --kms-token-env".to_string())?
+                        .clone(),
+                );
+            }
+            "--kms-attestation-provider" => {
+                i += 1;
+                parsed.kms_attestation_provider = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            "missing value for --kms-attestation-provider".to_string()
+                        })?
+                        .clone(),
+                );
+            }
+            "--kms-attestation-module" => {
+                i += 1;
+                parsed.kms_attestation_module = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --kms-attestation-module".to_string())?
+                        .clone(),
+                );
+            }
+            "--kms-attestation-certificate" => {
+                i += 1;
+                parsed.kms_attestation_certificate = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            "missing value for --kms-attestation-certificate".to_string()
+                        })?
+                        .clone(),
+                );
+            }
             "--old-key" => {
                 i += 1;
                 let val = args
@@ -613,41 +712,183 @@ fn parse_backup_cli_args(args: &[String]) -> Result<BackupCliArgs, String> {
         }
         i += 1;
     }
+    parsed.attestation = match (
+        parsed.kms_attestation_provider.as_deref(),
+        parsed.kms_attestation_module.as_deref(),
+        parsed.kms_attestation_certificate.as_deref(),
+    ) {
+        (Some(provider), Some(module), Some(certificate)) => Some(FipsAttestation::new(
+            provider,
+            module,
+            certificate,
+        )),
+        (None, None, None) => None,
+        _ => {
+            return Err(
+                "--kms-attestation-provider, --kms-attestation-module, and --kms-attestation-certificate must be supplied together"
+                    .to_string(),
+            )
+        }
+    };
     Ok(parsed)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CliKeySpec {
     raw: Option<[u8; 32]>,
     file: Option<String>,
     env: Option<String>,
+    kms_url: Option<String>,
+    kms_timeout_ms: Option<u64>,
+    kms_token_env: Option<String>,
+    cipher: Option<CryptoAlgorithm>,
+    fips_mode: bool,
+    attestation: Option<FipsAttestation>,
 }
 
 impl CliKeySpec {
     fn is_empty(&self) -> bool {
-        self.raw.is_none() && self.file.is_none() && self.env.is_none()
+        self.raw.is_none()
+            && self.file.is_none()
+            && self.env.is_none()
+            && self.kms_url.is_none()
     }
 
     fn resolve(&self) -> Result<Option<CliKey>, String> {
         let count = usize::from(self.raw.is_some())
             + usize::from(self.file.is_some())
-            + usize::from(self.env.is_some());
+            + usize::from(self.env.is_some())
+            + usize::from(self.kms_url.is_some());
         if count > 1 {
-            return Err("specify only one of --key, --key-file, or --key-env".to_string());
+            return Err(
+                "specify only one of --key, --key-file, --key-env, or --kms-url".to_string(),
+            );
         }
         if let Some(key) = self.raw {
+            if self.fips_mode {
+                return Err(
+                    "--fips-mode requires --kms-url with an operator-attested external provider; raw keys are not FIPS-attested"
+                        .to_string(),
+                );
+            }
             return Ok(Some(CliKey::Raw(key)));
         }
         if let Some(path) = &self.file {
-            let provider = FileKeyProvider::from_path(path.clone()).map_err(|e| e.to_string())?;
+            if self.fips_mode {
+                return Err(
+                    "--fips-mode requires --kms-url with an operator-attested external provider; software key files are not FIPS-attested"
+                        .to_string(),
+                );
+            }
+            let provider = FileKeyProvider::from_path(path.clone())
+                .map_err(|e| e.to_string())?
+                .with_algorithm(self.cipher.unwrap_or(CryptoAlgorithm::XChaCha20Poly1305));
             return Ok(Some(CliKey::Provider(Arc::new(provider))));
         }
         if let Some(var) = &self.env {
-            let provider = EnvKeyProvider::from_env(var.clone()).map_err(|e| e.to_string())?;
+            if self.fips_mode {
+                return Err(
+                    "--fips-mode requires --kms-url with an operator-attested external provider; software env key rings are not FIPS-attested"
+                        .to_string(),
+                );
+            }
+            let provider = EnvKeyProvider::from_env(var.clone())
+                .map_err(|e| e.to_string())?
+                .with_algorithm(self.cipher.unwrap_or(CryptoAlgorithm::XChaCha20Poly1305));
+            return Ok(Some(CliKey::Provider(Arc::new(provider))));
+        }
+        if let Some(url) = &self.kms_url {
+            let algorithm = self.cipher.unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
+            let mut provider = HttpKmsProvider::new(url, algorithm, self.kms_timeout_ms)
+                .map_err(|e| e.to_string())?;
+            if let Some(var) = &self.kms_token_env {
+                if var.is_empty() {
+                    return Err("--kms-token-env must not be empty".to_string());
+                }
+                let token = std::env::var(var)
+                    .map_err(|_| format!("environment variable {var} for --kms-token-env is not set"))?;
+                if token.is_empty() {
+                    return Err(format!("environment variable {var} for --kms-token-env is empty"));
+                }
+                provider = provider.with_bearer_token(token);
+            }
+            if self.fips_mode {
+                if algorithm != CryptoAlgorithm::Aes256Gcm {
+                    return Err(
+                        "--fips-mode requires --cipher aes-256-gcm".to_string(),
+                    );
+                }
+                let attestation = self.attestation.clone().ok_or_else(|| {
+                    "--fips-mode requires --kms-attestation-provider, --kms-attestation-module, and --kms-attestation-certificate"
+                        .to_string()
+                })?;
+                if !attestation.is_complete() {
+                    return Err(
+                        "--fips-mode requires complete non-empty KMS attestation fields"
+                            .to_string(),
+                    );
+                }
+                provider = provider
+                    .with_fips_attestation(attestation)
+                    .with_policy(FipsPolicy::fips_strict());
+            }
             return Ok(Some(CliKey::Provider(Arc::new(provider))));
         }
         Ok(None)
     }
+}
+
+fn cli_key_spec(
+    parsed: &BackupCliArgs,
+    raw: Option<[u8; 32]>,
+    file: Option<String>,
+    env: Option<String>,
+) -> CliKeySpec {
+    CliKeySpec {
+        raw,
+        file,
+        env,
+        kms_url: parsed.kms_url.clone(),
+        kms_timeout_ms: parsed.kms_timeout_ms,
+        kms_token_env: parsed.kms_token_env.clone(),
+        cipher: parsed.cipher,
+        fips_mode: parsed.fips_mode,
+        attestation: parsed.attestation.clone(),
+    }
+}
+
+fn validate_backup_fips(parsed: &BackupCliArgs, has_data_key: bool) -> Result<(), String> {
+    if parsed.fips_mode {
+        if parsed.cipher != Some(CryptoAlgorithm::Aes256Gcm) {
+            return Err("--fips-mode requires --cipher aes-256-gcm".to_string());
+        }
+        if parsed.kms_url.is_none() {
+            return Err(
+                "--fips-mode requires --kms-url with an operator-attested external KMS/HSM provider; built-in software providers and raw keys are not FIPS-attested"
+                    .to_string(),
+            );
+        }
+        if has_data_key {
+            return Err(
+                "--fips-mode rejects raw --data-key-file/--data-key-env at-rest encryption because it is not provider-attested"
+                    .to_string(),
+            );
+        }
+        let Some(attestation) = &parsed.attestation else {
+            return Err(
+                "--fips-mode requires --kms-attestation-provider, --kms-attestation-module, and --kms-attestation-certificate"
+                    .to_string(),
+            );
+        };
+        if !attestation.is_complete() {
+            return Err(
+                "--fips-mode requires complete non-empty KMS attestation fields".to_string(),
+            );
+        }
+    } else if parsed.kms_url.is_none() && parsed.attestation.is_some() {
+        return Err("--kms-attestation-* options require --kms-url".to_string());
+    }
+    Ok(())
 }
 
 enum CliKey {
@@ -720,20 +961,24 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
         "create" => {
             let data_dir = parsed
                 .data_dir
+                .clone()
                 .ok_or_else(|| "backup create requires --data-dir".to_string())?;
             let repo_dir = parsed
                 .repo
+                .clone()
                 .ok_or_else(|| "backup create requires --repo".to_string())?;
-            let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
+            let prefix = parsed.prefix.clone().unwrap_or_else(|| "axion".to_string());
             let data_key = serve::load_data_key_sources(
                 parsed.data_key_file.as_deref(),
                 parsed.data_key_env.as_deref(),
             )?;
-            let key_spec = CliKeySpec {
-                raw: parsed.key,
-                file: parsed.key_file.clone(),
-                env: parsed.key_env.clone(),
-            };
+            validate_backup_fips(&parsed, data_key.is_some())?;
+            let key_spec = cli_key_spec(
+                &parsed,
+                parsed.key,
+                parsed.key_file.clone(),
+                parsed.key_env.clone(),
+            );
             let (key, key_provider) = match key_spec.resolve()? {
                 Some(CliKey::Raw(key)) => (Some(key), None),
                 Some(CliKey::Provider(provider)) => (None, Some(provider)),
@@ -743,15 +988,24 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
                 incremental: parsed.incremental,
                 key,
                 key_provider,
+                algorithm: parsed.cipher,
             };
+            let data_cipher = parsed
+                .data_cipher
+                .unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
             let _lock = DataDirLock::acquire(&data_dir)?;
             let result = match data_key {
                 Some(data_key) => {
                     let env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
-                    let mut data_env = EncryptedEnv::new(env, data_key);
+                    let mut data_env = EncryptedEnv::new_with_algorithm(env, data_key, data_cipher);
                     backup_create_with_env(&mut data_env, &prefix, repo_dir, &options)?
                 }
                 None => {
+                    if parsed.data_cipher.is_some() {
+                        return Err(
+                            "--data-cipher requires --data-key-file or --data-key-env".to_string(),
+                        );
+                    }
                     let mut data_env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
                     backup_create_with_env(&mut data_env, &prefix, repo_dir, &options)?
                 }
@@ -773,13 +1027,16 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
         "list" => {
             let repo_dir = parsed
                 .repo
+                .clone()
                 .ok_or_else(|| "backup list requires --repo".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let key_spec = CliKeySpec {
-                raw: parsed.key,
-                file: parsed.key_file.clone(),
-                env: parsed.key_env.clone(),
-            };
+            validate_backup_fips(&parsed, false)?;
+            let key_spec = cli_key_spec(
+                &parsed,
+                parsed.key,
+                parsed.key_file.clone(),
+                parsed.key_env.clone(),
+            );
             let backups = match key_spec.resolve()? {
                 Some(CliKey::Raw(key)) => {
                     list_backups(&mut repo_env, "", Some(&key)).map_err(|e| e.to_string())?
@@ -810,13 +1067,16 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
         "verify" => {
             let repo_dir = parsed
                 .repo
+                .clone()
                 .ok_or_else(|| "backup verify requires --repo".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let key_spec = CliKeySpec {
-                raw: parsed.key,
-                file: parsed.key_file.clone(),
-                env: parsed.key_env.clone(),
-            };
+            validate_backup_fips(&parsed, false)?;
+            let key_spec = cli_key_spec(
+                &parsed,
+                parsed.key,
+                parsed.key_file.clone(),
+                parsed.key_env.clone(),
+            );
             let report = match key_spec.resolve()? {
                 Some(CliKey::Raw(key)) => {
                     verify_backup(&mut repo_env, "", parsed.backup_id, Some(&key))
@@ -840,16 +1100,19 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
         "prune" => {
             let repo_dir = parsed
                 .repo
+                .clone()
                 .ok_or_else(|| "backup prune requires --repo".to_string())?;
             let keep = parsed
                 .keep
                 .ok_or_else(|| "backup prune requires --keep <n>".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
-            let key_spec = CliKeySpec {
-                raw: parsed.key,
-                file: parsed.key_file.clone(),
-                env: parsed.key_env.clone(),
-            };
+            validate_backup_fips(&parsed, false)?;
+            let key_spec = cli_key_spec(
+                &parsed,
+                parsed.key,
+                parsed.key_file.clone(),
+                parsed.key_env.clone(),
+            );
             let report = match key_spec.resolve()? {
                 Some(CliKey::Raw(key)) => {
                     prune_backups(&mut repo_env, "", keep, Some(&key)).map_err(|e| e.to_string())?
@@ -871,27 +1134,32 @@ fn run_backup_command(args: &[String]) -> Result<(), String> {
         "rewrap" => {
             let repo_dir = parsed
                 .repo
+                .clone()
                 .ok_or_else(|| "backup rewrap requires --repo".to_string())?;
             let mut repo_env = OsEnv::new(repo_dir).map_err(|e| e.to_string())?;
+            validate_backup_fips(&parsed, false)?;
             let old_spec = CliKeySpec {
                 raw: parsed.old_key,
                 file: parsed.old_key_file.clone(),
                 env: parsed.old_key_env.clone(),
+                ..CliKeySpec::default()
             };
-            let new_spec = CliKeySpec {
-                raw: parsed.new_key,
-                file: parsed.new_key_file.clone(),
-                env: parsed.new_key_env.clone(),
-            };
+            let new_spec = cli_key_spec(
+                &parsed,
+                parsed.new_key,
+                parsed.new_key_file.clone(),
+                parsed.new_key_env.clone(),
+            );
             if new_spec.is_empty() {
                 return Err(
-                    "backup rewrap requires --new-key, --new-key-file, or --new-key-env"
+                    "backup rewrap requires --new-key, --new-key-file, --new-key-env, or --kms-url"
                         .to_string(),
                 );
             }
             let old = old_spec.resolve()?;
             let new = new_spec.resolve()?;
             let mut options = RewrapOptions::default();
+            options.new_algorithm = parsed.cipher;
             match old {
                 Some(CliKey::Raw(key)) => options.old_key = Some(key),
                 Some(CliKey::Provider(provider)) => options.old_provider = Some(provider),
@@ -924,20 +1192,24 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
     let parsed = parse_backup_cli_args(args)?;
     let repo_dir = parsed
         .repo
+        .clone()
         .ok_or_else(|| "restore requires --repo".to_string())?;
     let data_dir = parsed
         .data_dir
+        .clone()
         .ok_or_else(|| "restore requires --data-dir".to_string())?;
-    let prefix = parsed.prefix.unwrap_or_else(|| "axion".to_string());
+    let prefix = parsed.prefix.clone().unwrap_or_else(|| "axion".to_string());
     let data_key = serve::load_data_key_sources(
         parsed.data_key_file.as_deref(),
         parsed.data_key_env.as_deref(),
     )?;
-    let key_spec = CliKeySpec {
-        raw: parsed.key,
-        file: parsed.key_file.clone(),
-        env: parsed.key_env.clone(),
-    };
+    validate_backup_fips(&parsed, data_key.is_some())?;
+    let key_spec = cli_key_spec(
+        &parsed,
+        parsed.key,
+        parsed.key_file.clone(),
+        parsed.key_env.clone(),
+    );
     let (key, key_provider) = match key_spec.resolve()? {
         Some(CliKey::Raw(key)) => (Some(key), None),
         Some(CliKey::Provider(provider)) => (None, Some(provider)),
@@ -949,15 +1221,23 @@ fn run_restore_command(args: &[String]) -> Result<(), String> {
         key,
         key_provider,
     };
+    let data_cipher = parsed
+        .data_cipher
+        .unwrap_or(CryptoAlgorithm::XChaCha20Poly1305);
     let _lock = DataDirLock::acquire(&data_dir)?;
     ensure_restore_target_safe(&data_dir, parsed.force)?;
     let (report, tables) = match data_key {
         Some(data_key) => {
             let env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
-            let mut data_env = EncryptedEnv::new(env, data_key);
+            let mut data_env = EncryptedEnv::new_with_algorithm(env, data_key, data_cipher);
             restore_with_env(&mut data_env, repo_dir, &prefix, &options)?
         }
         None => {
+            if parsed.data_cipher.is_some() {
+                return Err(
+                    "--data-cipher requires --data-key-file or --data-key-env".to_string(),
+                );
+            }
             let mut data_env = OsEnv::new(data_dir.clone()).map_err(|e| e.to_string())?;
             restore_with_env(&mut data_env, repo_dir, &prefix, &options)?
         }
