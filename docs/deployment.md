@@ -1,16 +1,23 @@
-# Production Deployment (Single-Node)
+# Production Deployment (Single-Node & Synchronous HA)
 
-This runbook covers the supported production shape: one `axion serve --config <json>`
-process writing to one local data directory. Artifacts live in the repository root
-(`Dockerfile`, `.dockerignore`), `deploy/`, and this document.
+This runbook covers the supported production shapes: one `axion serve --config <json>`
+process writing to one local data directory, and the synchronous HA deployment
+(`axion serve --ha-*`, static voters, operator-initiated promotion; see
+[docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
+Artifacts live in the repository root (`Dockerfile`, `.dockerignore`), `deploy/`, and this
+document.
 
-> **Support status:** `axion serve` is single-node only. Raft, `axion-db` replicas,
-> sharding, and sync authorities/relays are library/simulator components. Remote backup DR
-> is available as the `axion-dr-agent` service (asynchronous backup-repository replication
-> over optional TLS/mTLS to a standby host, epoch/fence metadata, optional lease-gated
-> auto-promotion, and offline promotion); there is no synchronous WAL/SQL replication,
-> quorum/consensus automatic failover, or multi-node write cluster today. Do not run two
-> `axion serve` processes against the same data directory.
+> **Support status:** the default deployment and all packaged Helm/Kubernetes/Compose/
+> systemd artifacts are single-node single-writer. Synchronous RPO-0 SQL replication is
+> available via `axion serve --ha-*` (see [docs/ha.md](ha.md)): static majority voter set,
+> read-only standbys, epoch-fenced operator-initiated promotion (no background auto-election
+> or lease), unbounded/uncompacted HA log, shared-token non-TLS HA RPC, backup-restore
+> bootstrap, and no encrypted data dirs with HA. Raft, `axion-db` replicas, sharding, and
+> sync authorities/relays are library/simulator components. Remote backup DR is also
+> available as `axion-dr-agent` (asynchronous backup-repository replication over optional
+> TLS/mTLS, epoch/fence metadata, optional advisory `flock` lease-gated auto-promotion, and
+> offline promotion; not quorum fencing). Do not run two writable `axion serve` processes
+> against the same data directory.
 
 Production configuration is the strict JSON `axion serve --config <path>` schema implemented
 in this tree: unknown/duplicate keys, wrong types or out-of-range values, bad TLS/credential/
@@ -100,18 +107,17 @@ flushed to the volume, restarts the same container/volume and reads the row
 back, then stops it again. It also verifies image USER is `10001:10001`, no
 secret env vars/known config/TLS files are baked into the image, and generated
 secrets are absent from image history. It needs a reachable Docker daemon plus
-`openssl`, `psql` (and `python3` only if the fallback below triggers); if Docker
-is unavailable it exits with a clear error, so use `--dry-run` in environments
-without Docker.
+`openssl` and `psql` (`python3` only if the stdlib fallback for older binaries
+triggers); if Docker is unavailable it exits with a clear error, so use
+`--dry-run` in environments without Docker.
 
-**Known psql/libpq SCRAM interop issue:** current `axion-pgwire` SCRAM rejects
-libpq/psql's client-first message because libpq sends an empty SCRAM username
-(`n=,r=...`) while the server requires it to match the startup user. `psql`
-therefore gets `password authentication failed`. The smoke script attempts
-`psql`, logs a warning, and falls back to the stdlib PGWire client
-`scripts/pgwire_smoke.py` (the same authenticated/TLS SQL/persistence checks).
-Fix the server SCRAM interop before advertising `psql` compatibility; the smoke
-script will use `psql` automatically once accepted.
+**libpq/psql SCRAM interop:** standard libpq/psql sends a SCRAM client-first
+message with an empty username (`n=,r=...`) and relies on the startup-message
+user. `axion-pgwire` now uses the startup user when `n=` is empty (still
+rejecting a different non-empty SCRAM username), with unit and wire-transcript
+regression tests; `psql` is the primary smoke client. `scripts/docker_smoke.sh`
+retains its stdlib fallback (`scripts/pgwire_smoke.py`) only for older binaries
+that reject empty-`n` client-first messages.
 
 ### Runtime validation record (2026-12-25)
 
@@ -123,8 +129,9 @@ axion-cli --bin axion`):
 docker build --check .                              # Check complete, no warnings found.
 scripts/docker_smoke.sh --dry-run
 scripts/docker_smoke.sh --prebuilt /tmp/opencode/axion-target/release/axion
-# PASS: admin HTTPS health/auth, TLS SQL (stdlib fallback with psql warning),
-#       SIGTERM exit 0 + state files, volume reopen row read, no baked secrets.
+# PASS: admin HTTPS health/auth, TLS SQL, SIGTERM exit 0 + state files,
+#       volume reopen row read, no baked secrets (prior validation; psql empty-n
+#       SCRAM interop fixed in this integration branch with regression tests).
 (cd deploy && AXION_DATA_KEY="$(printf 'a%.0s' {1..64})" docker compose config --quiet)
 # passes; compose stack itself was not launched from this host.
 ```
@@ -136,6 +143,18 @@ compressed, and the uncompressed builder + Cargo target tree needs several GB.
 Run the full build on a host/CI with ≥5 GB free Docker storage; `--prebuilt`
 uses the same runtime base/packages/user/entrypoint/healthcheck from the
 Dockerfile runtime stage and validated the runtime behavior end-to-end.
+
+**Integration re-validation after the libpq/psql SCRAM fixes** (`feat/integrate17`,
+2026-12-25; debug binary at `/dev/shm/axion-t-integrate17/debug/axion`):
+SCRAM now uses the startup user for empty `n=`, accepts libpq's `y,,`/`c=eSws`
+channel-binding declaration when `-PLUS` was not offered, and sends
+`AuthenticationOk` after `AuthenticationFinal`; unit + wire-transcript tests
+cover empty `n=` and `y,,`. `scripts/docker_smoke.sh --prebuilt` passed
+end-to-end using real `psql` over TLS (no stdlib fallback): admin HTTPS
+health/auth, TLS SQL `SELECT 42`, persisted row create/read, graceful SIGTERM
+exit 0 + state files, volume reopen, and no baked secrets. A local `psql`
+18.7 TLS `SELECT 42` against `axion serve --config` with `user_file` also
+returned `42`.
 
 Helm/Kubernetes/systemd checks run in the same validation pass:
 
@@ -150,6 +169,14 @@ kubeconform -strict -summary -kubernetes-version 1.25.0 \
   deploy/kubernetes/axion.yaml /tmp/helm-default.yaml /tmp/helm-feature.yaml
 # Summary: Valid, Invalid: 0, Errors: 0, Skipped: 0 (also validated at K8s 1.31.0)
 ```
+
+Integration chart re-validation additionally rendered default, feature, and a
+KMS/FIPS online-backup fixture (29 resources total; kubeconform strict valid),
+parsed all three rendered ConfigMap JSONs (`ldap_sasl`, `data_cipher`,
+`auth_*`, `online_backup_cipher`/KMS/FIPS keys), and re-ran `helm lint` for
+default + feature values, `scripts/docker_smoke.sh --dry-run`, shell `bash -n`,
+Python self-checks (`long_soak.py`, `sql_diff_sqlite.py`, `bench_compare.py`),
+and `docker compose config --quiet`.
 
 Rendered ConfigMap JSON from default/feature values parses as JSON and the
 feature config (admin TLS, scoped admin tokens, JWT/OIDC, LDAP, online backup
@@ -222,22 +249,26 @@ HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` is copied into t
 + `require_tls`, `user_file`, optional
 JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
 `oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), LDAP (`auth.ldap.*` mapping the
-`ldap_*` schema with Secret-file CA/client cert files and a Secret-substituted
-search-bind password), `data_key_env`, `require_auth`, the four durable operational
-state files under `/var/lib/axion/state/`, connection cap/timeouts,
-`shutdown_grace_ms`, and the `online_backup_*`
-repository/prefix/incremental/async/max-jobs/jobs-file/key fields. Values marked null/empty
+`ldap_*` schema with Secret-file CA/client cert files, a Secret-substituted
+search-bind password, and optional `ldap_sasl: plain` requiring TLS), `data_key_env`,
+`data_cipher` (default `xchacha20-poly1305` or `aes-256-gcm`; strict `fips_mode` is not
+exposed because serve raw-key paths fail closed), `require_auth`, failed-login lockout
+(`auth_max_failures`/`auth_failure_window_secs`/`auth_lockout_secs`), the four durable
+operational state files under `/var/lib/axion/state/`, connection cap/timeouts,
+`shutdown_grace_ms`, and the `online_backup_*` repository/prefix/incremental/async/
+max-jobs/cipher/jobs-file/key/KMS/FIPS/attestation fields. Values marked null/empty
 are omitted; `config.extra` merges additional keys only for binaries that actually
 support them (the strict parser still rejects unknown keys). `allow_insecure` is
 never rendered. Chart validation fails early for missing `existingSecret`/TLS,
 TLS-disabled with `require_tls` or `adminTls.enabled`, missing auth source with
-`require_auth`, invalid users-file path, JWT enabled without key/OIDC source or
-OIDC-only options without `oidcDiscoveryUrl`, LDAP URL/base DN/TLS/pairing/search-base
-and timeout errors, non-positive `onlineBackup.maxJobs`, and inconsistent online
-backup key settings (including mutually exclusive `keySecretKey` + `keyEnv`); the
-server performs the remaining
+`require_auth`, invalid users-file path or cipher, JWT enabled without key/OIDC source or
+OIDC-only options without `oidcDiscoveryUrl`, LDAP URL/base DN/TLS/pairing/search-base/
+SASL and timeout errors, non-positive `onlineBackup.maxJobs`/`kmsTimeoutMs`, invalid
+online backup cipher/attestation/KMS+key exclusivity/FIPS combinations, and auth
+rate-limit ranges; the server performs the remaining
 fail-closed startup validation (schema types, PEM parsing, credentials, state
-paths, online backup repo/key). Admin stays loopback-only; the chart publishes only
+paths, online backup repo/key). The chart remains single-node; synchronous HA uses
+per-node `axion serve --ha-*` configuration outside this single-replica chart. Admin stays loopback-only; the chart publishes only
 PGWire port 5432 through the Service, adds a NetworkPolicy allowing only that port
 ingress, a ServiceAccount with no token automount, and a PodDisruptionBudget
 (`minAvailable: 1`; disable for planned node drains). The PVC has
@@ -392,6 +423,7 @@ Example config shape:
   "require_tls": true,
   "user_file": "/etc/axion/users.txt",
   "data_key_env": "AXION_DATA_KEY",
+  "data_cipher": "xchacha20-poly1305",
   "api_keys_file": "/var/lib/axion/state/api_keys.json",
   "audit_file": "/var/lib/axion/state/audit.jsonl",
   "audit_max_entries": 10000,
@@ -399,6 +431,9 @@ Example config shape:
   "metrics_file": "/var/lib/axion/state/metrics.json",
   "max_connections": 128,
   "max_pending_queries": 1024,
+  "auth_max_failures": 10,
+  "auth_failure_window_secs": 300,
+  "auth_lockout_secs": 30,
   "read_timeout_ms": 30000,
   "write_timeout_ms": 30000,
   "idle_timeout_ms": 600000,
@@ -476,6 +511,9 @@ Example config shape:
   Auth precedence: API key/tenant token, JWT startup token, LDAP password (pluggable
   authenticator), then SCRAM password; LDAP shadows SCRAM for password logins when both are
   configured, while JWT/API keys still work. `require_auth` accepts LDAP alone or combined.
+  `ldap_sasl: "plain"` enables LDAP SASL PLAIN bind only over StartTLS/LDAPS (rejected over
+  plain LDAP; SASL EXTERNAL is unsupported). Direct `ldap_bind_dn_template` `{user}` values
+  are RFC 4514-escaped.
 - `data_key_file` / `data_key_env`: enables at-rest encryption through `EncryptedEnv`.
   Prefer `data_key_env` (for example `AXION_DATA_KEY`) for containers/systemd
   (systemd `EnvironmentFile` or a container secret env var) or `data_key_file` on VMs.
@@ -518,6 +556,12 @@ Example config shape:
   bounded FIFO batches with service-class priority inside each batch, and `GET /config`
   exposes `max_pending_queries`/`query_queue_depth`. Pair with `max_connections` and
   timeouts to bound connection thread memory; see `docs/operations.md`.
+- `auth_max_failures` / `auth_failure_window_secs` / `auth_lockout_secs`: per-username
+  failed-login lockout (defaults `10`/`300`/`30`; `auth_max_failures: 0` disables). The
+  limiter is in-memory per process, bounded, not shared across nodes or keyed by client IP;
+  lockout rejection returns SQLSTATE `28000` before credential verification and is audited/
+  metered (`pgwire_auth_rate_limited_total`/`pgwire_auth_lockouts_total`). These settings
+  are immutable across SIGHUP.
 - `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`: optional socket timeouts in
   milliseconds; must be `> 0` when set. Idle timeout is combined with read timeout using
   the smaller value. Set timeouts to bound slow clients and graceful-shutdown drain time.
@@ -542,12 +586,29 @@ Example config shape:
   Legacy fallback (no `source_data_dir` or staging unavailable) holds the engine lock for the
   whole copy, so SQL pauses for the entire backup. Cancellation is cooperative between
   files/blobs and staging boundaries.
-  `online_backup_key_file` or `online_backup_key_env` (mutually exclusive) supplies the
-  encrypted backup key ring; the server reuses `data_key_file` / `data_key_env` for an
-  encrypted data-directory source environment. Validate the repository path and key ring at
-  startup; if using `online_backup_key_env`, ensure the variable is present in the server
-  service environment (for example add `EnvironmentFile=/etc/axion/backup.env` to
-  `axion.service` or use `online_backup_key_file` with `0640 root:axion`).
+  `online_backup_key_file` or `online_backup_key_env` (mutually exclusive with each other
+  and with `online_backup_kms_url`) supplies the encrypted backup key ring; the server reuses
+  `data_key_file` / `data_key_env` for an encrypted data-directory source environment.
+  `online_backup_cipher` selects `xchacha20-poly1305` (default) or `aes-256-gcm`. For an
+  external provider set `online_backup_kms_url` (plain HTTP; terminate TLS via a local
+  proxy), optional `online_backup_kms_timeout_ms` (default `5000`) and
+  `online_backup_kms_token_env`; `online_backup_fips_mode: true` fails closed unless KMS
+  URL, `aes-256-gcm`, and all three operator-declared
+  `online_backup_kms_attestation_provider/module/certificate` fields are set (attestation
+  is metadata, not certification; see `docs/fips-kms.md`). Validate the repository path and
+  key source at startup; if using `online_backup_key_env` or KMS token env, ensure the
+  variables are present in the server service environment (for example add
+  `EnvironmentFile=/etc/axion/backup.env` to `axion.service` or use key files with
+  `0640 root:axion`).
+- `fips_mode`: strict fail-closed policy gate for serve; currently always rejects startup
+  because raw serve data-dir keys/plaintext are not provider-attested (the online-backup
+  KMS path above is configured separately with `online_backup_fips_mode`).
+- `ha_*`: synchronous HA keys (`ha_role`, `ha_node_id`, `ha_listen`, `ha_peers`,
+  `ha_primary_addr`, `ha_sync_replicas`, `ha_promote`, `ha_force_promote`,
+  `ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`/`ha_token_file`/`ha_token_env`)
+  mirror the `--ha-*` flags; see [docs/ha.md](ha.md) for cluster configuration, validation,
+  and limits (operator promotion, static voters, unbounded log, non-TLS shared token,
+  encrypted data dirs rejected, offline backup/restore bootstrap).
 - `allow_insecure`: CLI-only (`--allow-insecure`); never include in JSON.
 
 Generate secrets and permissions on a VM/systemd host (create the user first):
@@ -704,8 +765,9 @@ working `fsync` semantics, on a single writer.
 The manifest records parent/chain IDs, `checkpoint_lsn`, `backup_lsn`, WAL generation,
 catalog/schema versions/fingerprint, encoded schemas, and per-file CRC32C/FNV-64/blob
 references. Incremental backups reuse unchanged content-addressed blobs and remain
-self-contained manifests. Encrypted backups encrypt blobs and manifests with
-XChaCha20-Poly1305 (not FIPS-validated; `fips_strict` fails closed).
+self-contained manifests. Encrypted backups support XChaCha20-Poly1305 (default) and
+AES-256-GCM v2 envelopes plus optional KMS providers; FIPS strict is an operator-attested
+fail-closed policy gate, not certification (`docs/fips-kms.md`).
 
 **Online backups (no downtime):** `axion serve` can create backups while running when
 `online_backup_repo` is configured. The admin endpoint or background backup worker acquires
@@ -1190,8 +1252,9 @@ connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
 files/env sources). Existing connections keep their old TLS/auth snapshot. Invalid
 config/TLS/credential/LDAP files or changes to immutable keys (`addr`, `data_dir`,
 `admin_addr`, maintenance/timeout/shutdown settings, max_connections, max_pending_queries,
-audit_max_entries, state/backup paths,
-data key) log an error and keep the previous configuration active; `PgServer::reload_config`
+audit_max_entries, auth rate-limit settings, state/backup paths,
+online-backup cipher/KMS/FIPS/attestation settings, data key/cipher/FIPS mode, HA settings)
+log an error and keep the previous configuration active; `PgServer::reload_config`
 performs the same atomic swap (including the pluggable authenticator slot) for embedded
 callers. API keys, audit, quota, and metrics remain in
 memory unless the corresponding `*_file` config key is set; when configured, API-key/
@@ -1224,7 +1287,9 @@ and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_k
 bind/search credentials and TLS CA/client files), `admin_tls_cert`/`admin_tls_key`, and
 `admin_token`/`admin_tokens` (including token file/env sources); immutable fields (`addr`,
 `data_dir`, `admin_addr`, timeouts,
-`max_connections`, `max_pending_queries`, `audit_max_entries`, state/backup paths, data key, maintenance interval) fail the reload
+`max_connections`, `max_pending_queries`, `audit_max_entries`, auth rate-limit settings,
+state/backup paths, online-backup cipher/KMS/FIPS/attestation settings, data key/cipher/FIPS
+mode, HA settings, maintenance interval) fail the reload
 and require a restart. Online backups are available through the configured admin
 endpoint without restarting or stopping the server (the engine lock is held only for
 snapshot staging, copy/commit runs outside the lock with a lock-held fallback, and active
@@ -1293,13 +1358,17 @@ restart window, and test client retry/reconnect behavior.
 
 ## Explicit Known Production Limitations
 
-- **Single node only**: no supported HA/cluster/consensus replication for `axion serve`;
-  Raft, `axion-db`, sharding, and sync-server are library/simulator pieces. Network DR is
-  the separate `axion-dr-agent` supervisor/standby replicating backup repositories
-  asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env, epoch/time
-  fencing and opt-in lease-gated auto-promotion; no quorum/consensus/synchronous streaming,
-  advisory leases require shared storage/external fencing, and promotion restores offline
-  into an empty data dir). One writer per data dir.
+- **HA/cluster limits**: default deployment and packaged Helm/Kubernetes/Compose/systemd
+  artifacts are single-node single-writer. Synchronous SQL HA (`axion-ha`, `axion serve
+  --ha-*`) provides RPO-0 majority/sync-replica WAL replication, read-only standbys, and
+  epoch-fenced operator-initiated promotion, with honest limits: static voter membership,
+  no automatic election/lease, unbounded/uncompacted HA log, shared-token non-TLS HA RPC,
+  encrypted data dirs rejected, and offline backup+restore bootstrap (no snapshot streaming);
+  see [docs/ha.md](ha.md). Remote backup DR (`axion-dr-agent`) replicates backup
+  repositories asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env,
+  epoch/time fencing and opt-in advisory `flock` lease-gated auto-promotion; not quorum
+  fencing, no synchronous streaming, and critical failover still needs external fencing/
+  manual action). One writer per data dir.
 - **Operational state persistence**: API keys, audit, quotas, and metrics persist only
   when the corresponding `api_keys_file`/`audit_file`/`quota_file`/`metrics_file` config
   key is set; without paths they reset on restart. API-key create/revoke and per-record
@@ -1334,20 +1403,24 @@ restart window, and test client retry/reconnect behavior.
   listeners over-cap connections are closed rather than answered with plaintext `503`.
   Bind it to loopback/private networks even with TLS. `/metrics` serves JSON and Prometheus
   text; there is no admin UI.
-- **At-rest/backup crypto limits**: XChaCha20-Poly1305 only, not FIPS 140 validated
-  (`fips_strict` fails closed), no HSM/KMS network client, no bundled root CA store for
-  OIDC HTTPS (use `oidc_tls_ca_file` or `oidc_system_roots`; explicit config wins), key
-  providers reload only explicitly, no automated CLI data-directory key rewrap; backup
-  rewrap is manual/resumable. There is no PGWire client-certificate (mTLS) auth, OCSP/CRL
-  checking, or hardware-backed key storage (OIDC outbound mTLS client identity exists via
-  library config only).
+- **At-rest/backup crypto limits**: XChaCha20-Poly1305 (default) and AES-256-GCM v2
+  envelopes are supported, plus an optional plaintext-HTTP external KMS wrap/unwrap provider
+  with operator-declared attestation metadata and strict fail-closed FIPS policy; AxionDB is
+  not FIPS 140 certified/validated, has no HSM client library, and KMS is not an in-process
+  TLS client (use a local TLS proxy). No bundled root CA store for OIDC HTTPS (use
+  `oidc_tls_ca_file` or `oidc_system_roots`; explicit config wins), key providers reload only
+  explicitly, serve `fips_mode` fails closed on raw data keys, no automated CLI
+  data-directory key rewrap; backup rewrap is manual/resumable. There is no PGWire
+  client-certificate (mTLS) auth, OCSP/CRL checking, or hardware-backed key storage (OIDC
+  outbound mTLS client identity exists via library config only).
 - **JWT/LDAP limits** (see `docs/enterprise.md`): no EdDSA/PS256, no JWE/JTI replay cache;
   OIDC cache is per-process, background refresh uses wall clock and a failed refresh retries
   on the next interval, proxy support is plain HTTP only (`CONNECT` for HTTPS) with no HTTPS
   proxy endpoint, proxy auth, HTTP/2, or certificate revocation checking; LDAP supports simple
   bind, StartTLS/LDAPS, search/bind-or-search, compound filters, RFC 2696 paged search, and
-  opt-in anonymous non-recursive referrals, but no SASL, no recursive referral chasing, no
-  nested groups, and default role `read_only`. `axion serve` exposes LDAP in the `serve`
+  opt-in anonymous non-recursive referrals, and optional SASL PLAIN over StartTLS/LDAPS
+  (`ldap_sasl: "plain"`), but no SASL EXTERNAL/other mechanisms, no recursive referral
+  chasing, no nested groups, and default role `read_only`. `axion serve` exposes LDAP in the `serve`
   schema (strict fail-closed validation, CA/system-roots/mTLS, SIGHUP reload); library
   callers must still supply an explicit rustls `ClientConfig`. When LDAP and SCRAM are both
   configured, LDAP shadows SCRAM password authentication (JWT/API-key startup params are
@@ -1390,9 +1463,9 @@ restart window, and test client retry/reconnect behavior.
   and Compose `up` were also not exercised on this host. `scripts/docker_smoke.sh
   --dry-run` performs static checks only; a full Docker build/smoke needs a reachable
   Docker daemon plus `openssl`/`psql`. Helm chart lint/template/kubeconform validation
-  runs in CI and locally; live Helm install needs a cluster. Current `psql` SCRAM
-  authentication fails against the server (libpq empty SCRAM username); the smoke
-  script falls back to `scripts/pgwire_smoke.py` after a warning. No signed/published
+  runs in CI and locally; live Helm install needs a cluster. Standard `psql`/libpq
+  empty-username (`n=`) SCRAM now authenticates using the startup user; the smoke script
+  keeps the stdlib fallback only for older binaries. No signed/published
   image, keyless Sigstore/cosign, SLSA/in-toto attestation, or transparency log is
   produced;
   `scripts/package_release.sh` can generate a deterministic `Cargo.lock` CycloneDX SBOM

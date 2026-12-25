@@ -16,8 +16,8 @@
 # (matching the Dockerfile runtime stage) without building the Rust workspace.
 # --dry-run performs static repository checks only and needs no Docker daemon.
 # A full run needs docker (with reachable daemon), openssl, and psql on PATH.
-# If psql's SCRAM handshake is rejected by the server, the script warns and
-# falls back to the stdlib client scripts/pgwire_smoke.py for authenticated SQL.
+# Standard psql/libpq empty-n SCRAM is supported; the script retains a fallback
+# to the stdlib client scripts/pgwire_smoke.py for older binaries.
 
 set -euo pipefail
 
@@ -141,9 +141,11 @@ with open(sys.argv[1], encoding="utf-8") as fh:
     cfg = json.load(fh)
 required = [
     "addr", "data_dir", "admin_addr", "admin_token", "tls_cert", "tls_key",
-    "require_tls", "user_file", "data_key_env", "api_keys_file", "audit_file",
-    "audit_max_entries", "quota_file", "metrics_file", "max_connections",
-    "max_pending_queries", "shutdown_grace_ms",
+    "require_tls", "user_file", "data_key_env", "data_cipher", "api_keys_file",
+    "audit_file", "audit_max_entries", "quota_file", "metrics_file",
+    "max_connections", "max_pending_queries", "auth_max_failures",
+    "auth_failure_window_secs", "auth_lockout_secs", "shutdown_grace_ms",
+    "online_backup_cipher",
 ]
 missing = [key for key in required if key not in cfg]
 if missing:

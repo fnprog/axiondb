@@ -102,6 +102,8 @@ auth:
     maxSearchEntries: null
     maxSearchPages: null
     followReferrals: false
+    # Optional LDAP SASL PLAIN bind ("" or "plain"; plain requires TLS).
+    sasl: ""
 
 adminTls:
   # Optional HTTPS on the loopback admin listener. Reuses tls.existingSecret's
@@ -127,6 +129,10 @@ config:
   # Env var containing the single 64-hex at-rest data key, injected from
   # existingSecret/secretKeys.dataKey. Leave empty only for non-production.
   dataKeyEnv: "AXION_DATA_KEY"
+  # At-rest cipher for new data-dir files: xchacha20-poly1305 (default) or aes-256-gcm.
+  # fips_mode is intentionally not exposed here: serve data encryption with raw
+  # keys/plaintext fails closed in FIPS mode (use onlineBackup.fipsMode + KMS).
+  dataCipher: xchacha20-poly1305
   apiKeysFile: "/var/lib/axion/state/api_keys.json"
   auditFile: "/var/lib/axion/state/audit.jsonl"
   # In-memory audit ring cap (newest records retained); auditFile append keeps all.
@@ -136,6 +142,10 @@ config:
   maxConnections: 128
   # Bounded pending query queue; overflow fails fast with SQLSTATE 53300.
   maxPendingQueries: 1024
+  # Per-username failed-login lockout (authMaxFailures=0 disables). Immutable until restart.
+  authMaxFailures: 10
+  authFailureWindowSecs: 300
+  authLockoutSecs: 30
   readTimeoutMs: 30000
   writeTimeoutMs: 30000
   idleTimeoutMs: 600000
@@ -155,6 +165,21 @@ onlineBackup:
   async: false
   # Retained background backup job records (must be > 0).
   maxJobs: 100
+  # Online backup cipher: empty/xchacha20-poly1305 (default) or aes-256-gcm.
+  cipher: ""
+  # Optional external HTTP KMS provider for online backup keys (mutually exclusive
+  # with keySecretKey/keyEnv). Plain HTTP; terminate TLS via a proxy.
+  kmsUrl: ""
+  kmsTimeoutMs: null
+  # Env var name + existingSecret key for the KMS bearer token.
+  kmsTokenEnv: ""
+  kmsTokenSecretKey: ""
+  # Strict FIPS policy gate (requires kmsUrl, aes-256-gcm, and attestation fields).
+  # Attestation is operator-declared metadata; not a FIPS 140 certification.
+  fipsMode: false
+  kmsAttestationProvider: ""
+  kmsAttestationModule: ""
+  kmsAttestationCertificate: ""
   # Durable job history JSON path on the PVC (empty disables persistence).
   jobsFile: "/var/lib/axion/state/online_backup_jobs.json"
   # File-mode key ring from existingSecret (rendered as online_backup_key_file).

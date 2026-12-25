@@ -163,8 +163,11 @@ This audit does **not** constitute or imply independent certification. In partic
   measurement was performed; constant-time claims rest on source review and standard
   library primitives (`ring`/`subtle`) plus algorithmic fixed-length digest comparison.
 - **Cryptography/FIPS:** no independent cryptographic review of `ring`/`rustls` or
-  `chacha20poly1305`; at-rest/backup encryption is XChaCha20-Poly1305 only and is not
-  FIPS 140 validated (strict FIPS hooks fail closed; no HSM/KMS network client).
+  `chacha20poly1305`/`ring`; at-rest/backup encryption supports XChaCha20-Poly1305
+  (default) and AES-256-GCM v2 envelopes plus an optional plaintext-HTTP external KMS
+  wrap/unwrap provider with operator-declared attestation metadata. AxionDB is not FIPS 140
+  certified/validated; strict FIPS policy is a fail-closed configuration gate, KMS is not an
+  in-process TLS/HSM client, and `serve` `fips_mode` rejects raw data keys.
 - **PGWire availability/rate limiting:** failed-login lockout is per username, in-memory,
   per process, not shared across nodes, not keyed by client IP, and resets on restart.
   It can temporarily lock a targeted account (account-DoS tradeoff); username spraying

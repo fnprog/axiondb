@@ -15,6 +15,7 @@
   "require_tls": true,
   "user_file": "/etc/axion/users.txt",
   "data_key_env": "AXION_DATA_KEY",
+  "data_cipher": "xchacha20-poly1305",
   "api_keys_file": "/var/lib/axion/state/api_keys.json",
   "audit_file": "/var/lib/axion/state/audit.jsonl",
   "audit_max_entries": 10000,
@@ -22,6 +23,9 @@
   "metrics_file": "/var/lib/axion/state/metrics.json",
   "max_connections": 128,
   "max_pending_queries": 1024,
+  "auth_max_failures": 10,
+  "auth_failure_window_secs": 300,
+  "auth_lockout_secs": 30,
   "read_timeout_ms": 30000,
   "write_timeout_ms": 30000,
   "idle_timeout_ms": 600000,
@@ -31,5 +35,6 @@
   "online_backup_incremental": true,
   "online_backup_async": false,
   "online_backup_max_jobs": 100,
-  "online_backup_jobs_file": "/var/lib/axion/state/online_backup_jobs.json"
+  "online_backup_jobs_file": "/var/lib/axion/state/online_backup_jobs.json",
+  "online_backup_cipher": "xchacha20-poly1305"
 }

@@ -39,6 +39,8 @@ Inside `crates/axion-hal` (excluding `fs_env.rs`), `crates/axion-wal`, and `crat
   - `cargo test --workspace`
   - `cargo run -p axion-cli -- sim --cycles 100000 --seed 42`
 
+- **Production hardening/limits references (2026-12-25)**: Security hardening and residual risks are documented in `docs/security-audit.md` (internal audit only, not external certification), synchronous HA limits in `docs/ha.md` (operator-promoted static voters, unbounded log, non-TLS token RPC, encrypted data dirs rejected), crypto/FIPS limits in `docs/fips-kms.md` (AES-256-GCM/plain-HTTP KMS/operator attestation only, no FIPS 140 certification/HSM client), scaling/backpressure in `docs/operations.md` (`max_pending_queries`, bounded `audit_max_entries` ring), and physical-disk/power-cut behavior plus the open parent-directory fsync gap in `docs/durability-physical.md`.
+
 ## 4. Reference Repositories (`inspo/`)
 
 - Never clone external reference repositories into the workspace root or tracked paths.

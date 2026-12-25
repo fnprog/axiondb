@@ -446,7 +446,13 @@ cumulative statements (and makes `/audit` responses unbounded too). RSS therefor
 ops during each server generation and resets on restart; this was not fixed in this soak-harness
 change (out of scope; would need bounded retention/config control plus pgwire tests). The harness
 exits non-zero by default on this build; rerun with `--max-rss-slope-mb-per-hour 0` to observe
-all other thresholds/functional checks. Such a 45.9 s release run (4 phases, 10 s each, clients
+all other thresholds/functional checks. **Follow-up status:** the integrated `feat/scaling`
+change makes `axion serve`/`axion-loadtest` default to a bounded 10,000-entry in-memory audit
+ring (`audit_max_entries`; durable `audit_file` append preserved), which addresses this RSS
+leak; a targeted integration check (12,013 remote read-only queries) showed admin `/config`
+`audit_max_entries=10000`, `audit_entries=10000`, `audit_entries_evicted=2013` (bounded ring
+working), but this 180 s soak was not re-run after that change, so no post-fix RSS-slope
+measurement is claimed here. Such a 45.9 s release run (4 phases, 10 s each, clients
 4, backups every 15 s, restarts every 20 s, keep-2 pruning) exited **OK**: 465,642/465,642 ops,
 0 failed, 2/2 backup+verify+restore cycles, 2/2 verify+restart cycles, 0 failures (RSS slope still
 reported as 16,481.8 MiB/h).
@@ -523,5 +529,6 @@ table + backup-repo growth, or use `--table-retention` deliberately (watch drop 
   `insert-only` grows the table unboundedly within each fresh run. Long soak results are
   bounded smoke evidence (180 s), not a 24 h completion; backup/restart/verify cycles run at
   phase boundaries while the server is up but idle, online backup cycle 5 peak RSS needs
-  isolation, and the unbounded in-process audit-log memory growth was observed rather than fixed.
-  Generated reports are intentionally not committed for reproducible local runs.
+  isolation; the unbounded in-process audit-log memory growth observed here is addressed by the
+  integrated bounded audit ring (`audit_max_entries`, default 10,000 in `axion serve`), not by a
+  re-run of this soak. Generated reports are intentionally not committed for reproducible local runs.

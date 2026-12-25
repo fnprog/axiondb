@@ -89,6 +89,11 @@ postgres client -> axion serve (primary, PgServer committer)
 
 ## CLI
 
+Packaged Helm/Kubernetes/Compose/systemd artifacts remain single-node; deploy HA by
+generating per-node `axion serve --ha-*` configuration (or strict JSON `ha_*` keys) with
+each node's own data directory/listener/peers and shared token file/env. `axion serve
+--ha-*` requires explicit operator promotion (no automatic election); see Limitations.
+
 Cluster of 3 voters (`a`, `b`, `c`); use a shared token (file/env recommended):
 
 ```bash

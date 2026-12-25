@@ -114,6 +114,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.auth.usersFile.enabled (not (hasPrefix "/etc/axion/" .Values.auth.usersFile.path)) -}}
 {{- fail "auth.usersFile.path must be under /etc/axion/ (the memory-backed config volume)" -}}
 {{- end -}}
+{{- if and .Values.config.dataCipher (not (has .Values.config.dataCipher (list "xchacha20-poly1305" "aes-256-gcm"))) -}}
+{{- fail "config.dataCipher must be xchacha20-poly1305 or aes-256-gcm" -}}
+{{- end -}}
+{{- if lt (int64 .Values.config.authMaxFailures) 0 -}}
+{{- fail "config.authMaxFailures must be >= 0" -}}
+{{- end -}}
+{{- if lt (int64 .Values.config.authFailureWindowSecs) 1 -}}
+{{- fail "config.authFailureWindowSecs must be > 0" -}}
+{{- end -}}
+{{- if lt (int64 .Values.config.authLockoutSecs) 1 -}}
+{{- fail "config.authLockoutSecs must be > 0" -}}
+{{- end -}}
 {{- if and .Values.auth.requireAuth (not .Values.auth.usersFile.enabled) (not .Values.auth.jwt.enabled) (not .Values.auth.ldap.enabled) -}}
 {{- fail "auth.requireAuth needs auth.usersFile.enabled, auth.jwt.enabled, or auth.ldap.enabled" -}}
 {{- end -}}
@@ -187,6 +199,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (or $ldap.groupSearchFilter $ldap.groupAttribute) (not $ldap.groupSearchBase) -}}
 {{- fail "auth.ldap.groupSearchFilter/auth.ldap.groupAttribute require auth.ldap.groupSearchBase" -}}
 {{- end -}}
+{{- if and $ldap.sasl (ne $ldap.sasl "plain") -}}
+{{- fail "auth.ldap.sasl supports only plain (SASL PLAIN over StartTLS/LDAPS)" -}}
+{{- end -}}
+{{- if and (eq $ldap.sasl "plain") (eq $ldapTls "plain") -}}
+{{- fail "auth.ldap.sasl plain requires TLS (tlsMode start_tls or ldaps:// URL)" -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.auth.jwt.oidcSystemRoots (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
 {{- fail "auth.jwt.oidcSystemRoots requires auth.jwt.oidcDiscoveryUrl" -}}
@@ -206,6 +224,36 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if and .Values.onlineBackup.keySecretKey .Values.onlineBackup.keyEnv -}}
 {{- fail "onlineBackup.keySecretKey and onlineBackup.keyEnv are mutually exclusive" -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.kmsUrl (or .Values.onlineBackup.keySecretKey .Values.onlineBackup.keyEnv) -}}
+{{- fail "onlineBackup.kmsUrl is mutually exclusive with keySecretKey/keyEnv" -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.cipher (not (has .Values.onlineBackup.cipher (list "xchacha20-poly1305" "aes-256-gcm"))) -}}
+{{- fail "onlineBackup.cipher must be xchacha20-poly1305 or aes-256-gcm" -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.kmsTokenEnv (not .Values.onlineBackup.kmsTokenSecretKey) -}}
+{{- fail "onlineBackup.kmsTokenSecretKey is required when onlineBackup.kmsTokenEnv is set" -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.kmsTokenSecretKey (not .Values.onlineBackup.kmsTokenEnv) -}}
+{{- fail "onlineBackup.kmsTokenEnv is required when onlineBackup.kmsTokenSecretKey is set" -}}
+{{- end -}}
+{{- if and (or .Values.onlineBackup.kmsTokenEnv .Values.onlineBackup.kmsAttestationProvider .Values.onlineBackup.kmsAttestationModule .Values.onlineBackup.kmsAttestationCertificate) (not .Values.onlineBackup.kmsUrl) -}}
+{{- fail "onlineBackup KMS token/attestation options require onlineBackup.kmsUrl" -}}
+{{- end -}}
+{{- $attCount := len (list .Values.onlineBackup.kmsAttestationProvider .Values.onlineBackup.kmsAttestationModule .Values.onlineBackup.kmsAttestationCertificate | compact) -}}
+{{- if and $attCount (ne $attCount 3) -}}
+{{- fail "onlineBackup.kmsAttestationProvider/Module/Certificate must all be set together" -}}
+{{- end -}}
+{{- if .Values.onlineBackup.fipsMode -}}
+{{- if not .Values.onlineBackup.kmsUrl -}}
+{{- fail "onlineBackup.fipsMode requires onlineBackup.kmsUrl (operator-attested external KMS)" -}}
+{{- end -}}
+{{- if ne .Values.onlineBackup.cipher "aes-256-gcm" -}}
+{{- fail "onlineBackup.fipsMode requires onlineBackup.cipher aes-256-gcm" -}}
+{{- end -}}
+{{- if ne $attCount 3 -}}
+{{- fail "onlineBackup.fipsMode requires kmsAttestationProvider/Module/Certificate" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -371,9 +419,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if $ldap.followReferrals -}}
 {{- $_ := set $cfg "ldap_follow_referrals" true -}}
 {{- end -}}
+{{- if $ldap.sasl -}}
+{{- $_ := set $cfg "ldap_sasl" $ldap.sasl -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.config.dataKeyEnv -}}
 {{- $_ := set $cfg "data_key_env" .Values.config.dataKeyEnv -}}
+{{- end -}}
+{{- if .Values.config.dataCipher -}}
+{{- $_ := set $cfg "data_cipher" .Values.config.dataCipher -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.config.authMaxFailures) -}}
+{{- $_ := set $cfg "auth_max_failures" (int64 .Values.config.authMaxFailures) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.config.authFailureWindowSecs) -}}
+{{- $_ := set $cfg "auth_failure_window_secs" (int64 .Values.config.authFailureWindowSecs) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.config.authLockoutSecs) -}}
+{{- $_ := set $cfg "auth_lockout_secs" (int64 .Values.config.authLockoutSecs) -}}
 {{- end -}}
 {{- $_ := set $cfg "require_auth" .Values.auth.requireAuth -}}
 {{- if .Values.config.apiKeysFile -}}
@@ -434,6 +497,29 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if .Values.onlineBackup.keyEnv -}}
 {{- $_ := set $cfg "online_backup_key_env" .Values.onlineBackup.keyEnv -}}
+{{- end -}}
+{{- if .Values.onlineBackup.cipher -}}
+{{- $_ := set $cfg "online_backup_cipher" .Values.onlineBackup.cipher -}}
+{{- end -}}
+{{- if .Values.onlineBackup.kmsUrl -}}
+{{- $_ := set $cfg "online_backup_kms_url" .Values.onlineBackup.kmsUrl -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.onlineBackup.kmsTimeoutMs) -}}
+{{- if lt (int64 .Values.onlineBackup.kmsTimeoutMs) 1 -}}
+{{- fail "onlineBackup.kmsTimeoutMs must be > 0" -}}
+{{- end -}}
+{{- $_ := set $cfg "online_backup_kms_timeout_ms" (int64 .Values.onlineBackup.kmsTimeoutMs) -}}
+{{- end -}}
+{{- if .Values.onlineBackup.kmsTokenEnv -}}
+{{- $_ := set $cfg "online_backup_kms_token_env" .Values.onlineBackup.kmsTokenEnv -}}
+{{- end -}}
+{{- if .Values.onlineBackup.fipsMode -}}
+{{- $_ := set $cfg "online_backup_fips_mode" true -}}
+{{- end -}}
+{{- if .Values.onlineBackup.kmsAttestationProvider -}}
+{{- $_ := set $cfg "online_backup_kms_attestation_provider" .Values.onlineBackup.kmsAttestationProvider -}}
+{{- $_ := set $cfg "online_backup_kms_attestation_module" .Values.onlineBackup.kmsAttestationModule -}}
+{{- $_ := set $cfg "online_backup_kms_attestation_certificate" .Values.onlineBackup.kmsAttestationCertificate -}}
 {{- end -}}
 {{- end -}}
 {{- range $key, $value := .Values.config.extra -}}

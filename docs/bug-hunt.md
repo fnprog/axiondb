@@ -78,11 +78,11 @@ DISTINCT/ORDER/LIMIT/OFFSET, CTEs/subqueries/set operations, plus stateful DML
 with upserts, transactions, savepoints/rollback, and row checks after every
 step. `--self-check` validates generator determinism.
 
-Matrix run (all PASS, 6 documented dialect skips per run):
+Matrix run (all PASS, 5 documented dialect skips per run; fixed-matrix count updated after sqlgap integration):
 - seeds `1, 2, 3, 7, 42, 99, 2026, 12345`, `--fuzz 200`:
   2,520 executed cases / 6,057 checks, 0 failures.
 - seed `42`, `--fuzz 300`: 425 executed cases / 1,039 checks, 0 failures.
-- fixed matrix (no `--fuzz`): 95 passed, 0 failed (6 skipped).
+- fixed matrix (no `--fuzz`): 104 passed, 0 failed (5 skipped).
 
 ### Internal SQL properties
 

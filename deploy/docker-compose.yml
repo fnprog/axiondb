@@ -15,7 +15,8 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     environment:
-      # Single 64-hex-character (32-byte) XChaCha20-Poly1305 at-rest keys.
+      # Single 64-hex-character (32-byte) at-rest key (default cipher
+      # XChaCha20-Poly1305; config data_cipher can select AES-256-GCM).
       # This is not a backup key ring; generate with openssl rand -hex 32.
       # Prefer an external secret injection or a root-read env file over
       # committing AXION_DATA_KEY to a project .env file.

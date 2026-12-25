@@ -11,6 +11,11 @@ image:
   digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 imagePullSecrets:
   - name: regcred
+config:
+  dataCipher: aes-256-gcm
+  authMaxFailures: 8
+  authFailureWindowSecs: 120
+  authLockoutSecs: 15
 adminTokens:
   - label: monitoring
     secretKey: admin-read-token
@@ -65,6 +70,7 @@ auth:
     maxSearchEntries: 1000
     maxSearchPages: 10
     followReferrals: true
+    sasl: plain
 adminTls:
   enabled: true
   caSecretKey: admin-ca.pem
@@ -75,6 +81,7 @@ onlineBackup:
   incremental: true
   async: true
   maxJobs: 50
+  cipher: aes-256-gcm
   jobsFile: /var/lib/axion/state/online_backup_jobs.json
   keySecretKey: online-backup.key
 persistence:

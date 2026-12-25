@@ -880,8 +880,8 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
 
 - `python3 scripts/bench_compare.py --self-check` and
   `python3 scripts/sql_diff_sqlite.py --self-check`: both print `self-check: OK`.
-- `sql_diff_sqlite.py --rows 12 --seed 42` and `--rows 64 --seed 42`: **93 cases passed, 0
-  failed, 6 skipped; 146/146 checks passed** (`PASS`).
+- `sql_diff_sqlite.py --rows 12 --seed 42` and `--rows 64 --seed 42`: **104 cases passed, 0
+  failed, 5 skipped; 180/180 checks passed** (`PASS`).
 - `axion-loadtest --clients 2 --ops-per-client 100 --workload mixed --seed 42`: **200/200
   successful ops, 0 failed, 0 transport errors, invariants `all_ok=true` (rows=1033/1033,
   sum_id=48000500791/48000500791, sum_val=512213/512213), result `OK`**.
@@ -900,7 +900,7 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
   requested serve soak; a local 180 s release run is recorded in
   [docs/durability-benchmarks.md](durability-benchmarks.md) section 4 (12 phases, 2.14M ops, 5/5
   backups, 2/2 verify/restarts, RSS slope threshold failed on unbounded in-process audit-log
-  memory; 24 h not run).
+  memory; the integrated bounded audit ring addresses that leak, no 180 s/24 h re-run claimed).
 - Loadtest and benchmark timings are wall-clock and host-dependent; workflows assert exit codes,
   invariant checks, and absence of unexpected SQLSTATE errors, never latency/throughput numbers.
   On this Linux host, per-statement latency was around 42–49 ms in the debug embedded loadtest
@@ -986,8 +986,11 @@ authoritative baselines.
   restart), 301.2 bytes disk growth per affected row, FD +5, threads +4. Overall **FAIL only on
   RSS slope** (worst-generation 28,045.6 MiB/h vs 256 MiB/h threshold) due to a real anomaly:
   `PgServer`'s `AuditLog.entries` stores every SQL statement in an unbounded in-memory `Vec` even
-  without `--audit-file` (2 s / 41,371-op check -> 41,375 `/audit` entries, ~5.98 MB JSON); not
-  fixed here. Secondary 45.9 s run with `--max-rss-slope-mb-per-hour 0` passed all functional
+  without `--audit-file` (2 s / 41,371-op check -> 41,375 `/audit` entries, ~5.98 MB JSON). The
+  integrated `feat/scaling` follow-up adds a bounded default 10,000-entry audit ring
+  (`audit_max_entries`; durable append log preserved), addressing this RSS leak (targeted
+  integration check: 12,013 remote read-only queries -> `/config` `audit_entries=10000`,
+  `evicted=2013`); it was not re-run as a 180 s or 24 h soak here. Secondary 45.9 s run with `--max-rss-slope-mb-per-hour 0` passed all functional
   checks (465,642 ops, 2/2 backups, 2/2 restarts, exit 0); peak RSS ~731 MiB around backup 5
   needs isolation. Multi-seed short matrix (seeds 1/42/1337, clients 1/4, 300 ops/client, all
   workloads) passed 30/30 runs / 22,500 ops, 0 failed/transport; 4-client contention retried

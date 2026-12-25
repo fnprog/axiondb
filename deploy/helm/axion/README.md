@@ -5,9 +5,11 @@ one `axion serve --config /etc/axion/axion.json` process, one replica,
 `ReadWriteOnce` data PVC, `Recreate` strategy, non-root uid/gid `10001`,
 read-only root filesystem, dropped capabilities, and loopback-only admin HTTP.
 
-`axion serve` is single-writer; there is no supported HA, leader election, or
-rolling upgrade with mixed versions on one data directory. Do not scale this
-chart above one replica.
+`axion serve` is single-writer; there is no automatic leader election or rolling
+upgrade with mixed versions on one data directory. Synchronous RPO-0 HA
+(`axion serve --ha-*`, static voters, operator-initiated promotion; see
+`docs/ha.md`) is configured per node outside this single-node chart (the chart
+pins one replica and one RWO PVC). Do not scale this chart above one replica.
 
 ## Prerequisites
 
@@ -163,8 +165,11 @@ schema as follows:
 | `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
 | `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
 | `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`, `oidc_background_refresh_secs`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap; OIDC transport keys require `oidcDiscoveryUrl`. |
+| `auth.ldap.sasl` | `ldap_sasl` | Optional `plain` (SASL PLAIN over StartTLS/LDAPS only; rejected over plain LDAP). |
 | `auth.ldap.*` | `ldap_url`, `ldap_base_dn`, `ldap_tls_mode`, `ldap_tls_ca_file`, `ldap_tls_system_roots`, `ldap_tls_client_cert`/`ldap_tls_client_key`, `ldap_tls_server_name`, `ldap_connect_timeout_secs`, `ldap_io_timeout_secs`, `ldap_bind_dn_template`, `ldap_search_bind_dn`, `ldap_search_bind_password`, `ldap_user_search_base`, `ldap_user_search_filter`, `ldap_user_groups_attribute`, `ldap_group_search_base`, `ldap_group_search_filter`, `ldap_group_attribute`, `ldap_group_roles`, `ldap_group_tenants`, `ldap_tenant_attribute`, `ldap_page_size`, `ldap_max_search_entries`, `ldap_max_search_pages`, `ldap_follow_referrals` | Disabled by default. CA/client cert files come from `existingSecret` Secret keys copied into `/etc/axion/`; `searchBindPasswordSecretKey` is substituted at pod start into `ldap_search_bind_password` via `__AXION_LDAP_SEARCH_BIND_PASSWORD__` (never stored in ConfigMap). Chart validates URL scheme/base DN/TLS mode consistency, TLS trust requirement, paired client cert/key, paired search bind DN/password, and positive timeout/cap values. |
 | `config.dataKeyEnv` | `data_key_env` | Default `AXION_DATA_KEY`; env injected from `existingSecret/secretKeys.dataKey`. |
+| `config.dataCipher` | `data_cipher` | Default `xchacha20-poly1305`; `aes-256-gcm` opts new data-dir files into AES-256-GCM (existing v1/v2 headers auto-detect). `fips_mode` is intentionally not exposed: raw serve data keys/plaintext fail closed in strict FIPS mode. |
+| `config.authMaxFailures` / `authFailureWindowSecs` / `authLockoutSecs` | `auth_max_failures`, `auth_failure_window_secs`, `auth_lockout_secs` | Per-username failed-login lockout; defaults 10/300/30, `authMaxFailures=0` disables, window/lockout must be `> 0`; immutable across SIGHUP. |
 | `auth.requireAuth` | `require_auth` | Default true; requires users file, JWT, or LDAP auth (validated by chart). |
 | `config.apiKeysFile` | `api_keys_file` | Default `/var/lib/axion/state/api_keys.json`; empty omits. |
 | `config.auditFile` | `audit_file` | Default `/var/lib/axion/state/audit.jsonl`; empty omits. |
@@ -175,7 +180,7 @@ schema as follows:
 | `config.maxPendingQueries` | `max_pending_queries` | Default `1024`; queued pending query cap, overflow fails fast `53300`; must be `> 0` when set; null omits. |
 | `config.readTimeoutMs` / `writeTimeoutMs` / `idleTimeoutMs` | `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms` | Defaults 30000/30000/600000; must be `> 0` when set; null omits. |
 | `config.shutdownGraceMs` | `shutdown_grace_ms` | Default `5000`; `0` detaches immediately. Keep `terminationGracePeriodSeconds` above this. |
-| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_jobs_file`, `online_backup_key_file`/`online_backup_key_env` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; `jobsFile` defaults to `/var/lib/axion/state/online_backup_jobs.json` on the PVC (empty omits durable history; corrupt state fails startup closed, in-progress jobs restore failed with interruption note); async jobs expose progress/cancel; engine lock is held only for snapshot staging while blob copy/commit runs concurrently with SQL (legacy fallback pauses SQL for the whole copy). |
+| `onlineBackup.*` | `online_backup_repo`, `online_backup_prefix`, `online_backup_incremental`, `online_backup_async`, `online_backup_max_jobs`, `online_backup_cipher`, `online_backup_jobs_file`, `online_backup_key_file`/`online_backup_key_env`, `online_backup_kms_url`/`online_backup_kms_timeout_ms`/`online_backup_kms_token_env`, `online_backup_fips_mode`, `online_backup_kms_attestation_provider`/`module`/`certificate` | Disabled by default; repo must exist or be creatable as directory; key ring from `existingSecret` file or env; `maxJobs` must be `> 0`; `jobsFile` defaults to `/var/lib/axion/state/online_backup_jobs.json` on the PVC (empty omits durable history; corrupt state fails startup closed, in-progress jobs restore failed with interruption note); async jobs expose progress/cancel; engine lock is held only for snapshot staging while blob copy/commit runs concurrently with SQL (legacy fallback pauses SQL for the whole copy). |
 | `config.extra` | arbitrary keys | Merged into config JSON for forward compatibility; chart rejects overriding chart-managed keys, and the server strict parser still rejects unknown/invalid keys. `allow_insecure` is never rendered (CLI-only). |
 
 Deliberately not in values: `allow_insecure` (CLI-only escape hatch; never
@@ -198,7 +203,11 @@ supports them and understand the secret may land in the ConfigMap.
   paired search bind DN/password Secret key, search-base requirements for
   search-bind/user/group attributes and filters, and positive LDAP timeout/caps;
   online backup `repo`, key-env Secret key consistency, mutually exclusive
-  `keySecretKey` + `keyEnv`, and positive `maxJobs`. Values not passing fail
+  `keySecretKey` + `keyEnv` + `kmsUrl`, allowed `cipher` values, paired
+  `kmsTokenEnv`/`kmsTokenSecretKey`, complete KMS attestation fields, FIPS mode
+  requiring `kmsUrl` + `aes-256-gcm` + attestation, positive `maxJobs`/
+  `kmsTimeoutMs`, LDAP SASL `plain` requiring TLS, allowed `dataCipher`, and
+  auth rate-limit ranges. Values not passing fail
   `helm template`/`install` before resources are applied.
 - The server performs the remaining strict validation at startup and fails closed
   before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
