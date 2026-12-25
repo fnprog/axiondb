@@ -72,6 +72,16 @@ pub struct ServeConfig {
     pub sql_http_max_result_rows: Option<u64>,
     pub sql_http_max_response_bytes: Option<u64>,
     pub sql_http_max_statements: Option<u64>,
+    /// Optional sharded SQL HTTP listener (requires profile `cluster`; reuses
+    /// `sql_http_token*`, `sql_http_read_only`, and `sql_http_max_*` controls).
+    pub cluster_http_addr: Option<String>,
+    pub cluster_shard_count: Option<u64>,
+    /// Base directory for generated shard dirs (`shard-N`) and coordinator dir.
+    pub cluster_data_dir: Option<PathBuf>,
+    /// Explicit per-shard data directories (overrides generated `shard-N` dirs).
+    pub cluster_shard_dirs: Vec<PathBuf>,
+    /// Mirrored coordinator journal directories (majority quorum), default `<cluster_data_dir>/coordinator`.
+    pub cluster_coordinator_dirs: Vec<PathBuf>,
     /// Optional local-first sync HTTP/WS/SSE authority listener (requires profile `sync`).
     pub sync_addr: Option<String>,
     /// Sync authority RowStore data dir (default: `<data_dir>/sync`).
@@ -230,6 +240,11 @@ impl Default for ServeConfig {
             sql_http_max_result_rows: None,
             sql_http_max_response_bytes: None,
             sql_http_max_statements: None,
+            cluster_http_addr: None,
+            cluster_shard_count: None,
+            cluster_data_dir: None,
+            cluster_shard_dirs: Vec::new(),
+            cluster_coordinator_dirs: Vec::new(),
             sync_addr: None,
             sync_data_dir: None,
             sync_static_root: None,
@@ -381,6 +396,11 @@ impl std::fmt::Debug for ServeConfig {
                     || self.sql_http_token_env.is_some()),
             )
             .field("sql_http_read_only", &self.sql_http_read_only)
+            .field("cluster_http_addr", &self.cluster_http_addr)
+            .field("cluster_shard_count", &self.cluster_shard_count)
+            .field("cluster_data_dir", &self.cluster_data_dir)
+            .field("cluster_shard_dirs", &self.cluster_shard_dirs)
+            .field("cluster_coordinator_dirs", &self.cluster_coordinator_dirs)
             .field("sync_addr", &self.sync_addr)
             .field("sync_data_dir", &self.sync_data_dir)
             .field("sync_static_root", &self.sync_static_root)
@@ -477,6 +497,27 @@ impl GraphSidecar for CliGraphSidecar {
 }
 
 #[derive(Clone)]
+pub struct PreparedCluster {
+    pub http_addr: String,
+    pub shard_dirs: Vec<PathBuf>,
+    pub coordinator_dirs: Vec<PathBuf>,
+    pub sql_http: SqlHttpConfig,
+    pub shutdown_grace: Duration,
+}
+
+impl std::fmt::Debug for PreparedCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedCluster")
+            .field("http_addr", &self.http_addr)
+            .field("shard_dirs", &self.shard_dirs)
+            .field("coordinator_dirs", &self.coordinator_dirs)
+            .field("sql_http", &self.sql_http)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct PreparedSync {
     pub addr: String,
     pub config: SyncServerConfig,
@@ -500,6 +541,7 @@ pub struct PreparedServe {
     pub sql_http: Option<PreparedSqlHttp>,
     pub sync: Option<PreparedSync>,
     pub graph_enabled: bool,
+    pub cluster: Option<PreparedCluster>,
 }
 
 impl std::fmt::Debug for PreparedServe {
@@ -513,6 +555,7 @@ impl std::fmt::Debug for PreparedServe {
             .field("sql_http", &self.sql_http)
             .field("sync", &self.sync)
             .field("graph_enabled", &self.graph_enabled)
+            .field("cluster", &self.cluster)
             .finish()
     }
 }
@@ -883,6 +926,17 @@ fn json_string_map(value: &JsonValue, key: &str) -> Result<BTreeMap<String, Stri
     Ok(out)
 }
 
+fn json_string_array(value: &JsonValue, key: &str) -> Result<Vec<String>, String> {
+    let JsonValue::Array(items) = value else {
+        return Err(format!("config key {key:?} must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(json_string(item, &format!("{key}[]"))?);
+    }
+    Ok(out)
+}
+
 fn parse_admin_token_spec(
     value: &JsonValue,
     context: &str,
@@ -983,6 +1037,27 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "sql_http_max_statements" => {
                 cfg.sql_http_max_statements = Some(json_u64(&value, &key)?)
+            }
+            "cluster_http_addr" => {
+                cfg.cluster_http_addr = Some(json_string(&value, &key)?)
+            }
+            "cluster_shard_count" => {
+                cfg.cluster_shard_count = Some(json_u64(&value, &key)?)
+            }
+            "cluster_data_dir" => {
+                cfg.cluster_data_dir = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "cluster_shard_dirs" => {
+                cfg.cluster_shard_dirs = json_string_array(&value, &key)?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            "cluster_coordinator_dirs" => {
+                cfg.cluster_coordinator_dirs = json_string_array(&value, &key)?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
             }
             "sync_addr" => cfg.sync_addr = Some(json_string(&value, &key)?),
             "sync_data_dir" => {
@@ -1381,6 +1456,36 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.sql_http_max_statements = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --sql-http-max-statements value: {val}")
                 })?);
+            }
+            "--cluster-http-addr" => {
+                cfg.cluster_http_addr = Some(require_value(args, &mut i, "--cluster-http-addr")?)
+            }
+            "--cluster-shard-count" => {
+                let val = require_value(args, &mut i, "--cluster-shard-count")?;
+                cfg.cluster_shard_count = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --cluster-shard-count value: {val}")
+                })?);
+            }
+            "--cluster-data-dir" => {
+                cfg.cluster_data_dir = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-data-dir",
+                )?))
+            }
+            "--cluster-shard-dir" => {
+                cfg.cluster_shard_dirs.push(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-shard-dir",
+                )?))
+            }
+            "--cluster-coordinator-dir" => {
+                cfg.cluster_coordinator_dirs.push(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-coordinator-dir",
+                )?))
             }
             "--sync-addr" => cfg.sync_addr = Some(require_value(args, &mut i, "--sync-addr")?),
             "--sync-data-dir" => {
@@ -3546,6 +3651,29 @@ fn sql_http_limit(value: Option<u64>, key: &str) -> Result<Option<usize>, String
     }
 }
 
+fn load_sql_http_config(cfg: &ServeConfig) -> Result<SqlHttpConfig, String> {
+    let token = load_sql_http_token(cfg)?;
+    let mut config = SqlHttpConfig::default();
+    config.auth_token = token;
+    config.read_only = cfg.sql_http_read_only;
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_request_bytes, "sql_http_max_request_bytes")? {
+        config.max_request_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_sql_bytes, "sql_http_max_sql_bytes")? {
+        config.max_sql_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_result_rows, "sql_http_max_result_rows")? {
+        config.max_result_rows = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_response_bytes, "sql_http_max_response_bytes")? {
+        config.max_response_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_statements, "sql_http_max_statements")? {
+        config.max_statements = v;
+    }
+    Ok(config)
+}
+
 fn prepare_sql_http(
     cfg: &ServeConfig,
     profile: &axion::Profile,
@@ -3578,34 +3706,191 @@ fn prepare_sql_http(
         ));
     }
     let loopback = is_loopback_addr(addr, "sql_http_addr")?;
-    let token = load_sql_http_token(cfg)?;
-    if !loopback && token.is_none() {
+    let config = load_sql_http_config(cfg)?;
+    if !loopback && config.auth_token.is_none() {
         return Err(format!(
             "refusing to bind non-loopback sql_http_addr {addr} without sql_http_token (SQL HTTP has no TLS)"
         ));
-    }
-    let mut config = SqlHttpConfig::default();
-    config.auth_token = token;
-    config.read_only = cfg.sql_http_read_only;
-    if let Some(v) = sql_http_limit(cfg.sql_http_max_request_bytes, "sql_http_max_request_bytes")? {
-        config.max_request_bytes = v;
-    }
-    if let Some(v) = sql_http_limit(cfg.sql_http_max_sql_bytes, "sql_http_max_sql_bytes")? {
-        config.max_sql_bytes = v;
-    }
-    if let Some(v) = sql_http_limit(cfg.sql_http_max_result_rows, "sql_http_max_result_rows")? {
-        config.max_result_rows = v;
-    }
-    if let Some(v) = sql_http_limit(cfg.sql_http_max_response_bytes, "sql_http_max_response_bytes")? {
-        config.max_response_bytes = v;
-    }
-    if let Some(v) = sql_http_limit(cfg.sql_http_max_statements, "sql_http_max_statements")? {
-        config.max_statements = v;
     }
     Ok(Some(PreparedSqlHttp {
         addr: addr.clone(),
         config,
     }))
+}
+
+fn has_sharded_cluster_options(cfg: &ServeConfig) -> bool {
+    cfg.cluster_http_addr.is_some()
+        || cfg.cluster_shard_count.is_some()
+        || cfg.cluster_data_dir.is_some()
+        || !cfg.cluster_shard_dirs.is_empty()
+        || !cfg.cluster_coordinator_dirs.is_empty()
+}
+
+fn has_ha_options(cfg: &ServeConfig) -> bool {
+    cfg.ha_key_file.is_some()
+        || cfg.ha_key_env.is_some()
+        || cfg.ha_role.is_some()
+        || cfg.ha_node_id.is_some()
+        || cfg.ha_listen.is_some()
+        || !cfg.ha_peers.is_empty()
+        || cfg.ha_primary_addr.is_some()
+        || cfg.ha_sync_replicas.is_some()
+        || cfg.ha_promote
+        || cfg.ha_force_promote
+        || cfg.ha_quorum_timeout_ms.is_some()
+        || cfg.ha_io_timeout_ms.is_some()
+        || cfg.ha_token.is_some()
+        || cfg.ha_token_file.is_some()
+        || cfg.ha_token_env.is_some()
+        || cfg.ha_tls_cert.is_some()
+        || cfg.ha_tls_key.is_some()
+        || cfg.ha_tls_ca.is_some()
+        || cfg.ha_tls_require
+        || cfg.ha_tls_client_cert.is_some()
+        || cfg.ha_tls_client_key.is_some()
+        || cfg.ha_tls_server_name.is_some()
+        || cfg.ha_compact_after_entries.is_some()
+        || cfg.ha_compact_after_bytes.is_some()
+        || cfg.ha_auto_election
+        || cfg.ha_election_timeout_ms.is_some()
+        || cfg.ha_heartbeat_interval_ms.is_some()
+        || cfg.ha_leader_lease_ms.is_some()
+        || cfg.ha_read_max_staleness_ms.is_some()
+}
+
+fn prepare_sharded_cluster(
+    cfg: &ServeConfig,
+    profile: &axion::Profile,
+) -> Result<PreparedCluster, String> {
+    if !profile
+        .capabilities()
+        .contains(axion::CapabilityId::Cluster)
+    {
+        return Err(format!(
+            "sharded cluster options require the `cluster` capability/profile (profile `{}` does not enable it)",
+            profile.source()
+        ));
+    }
+    if has_ha_options(cfg) {
+        return Err(
+            "sharded cluster mode cannot be combined with HA configuration; omit --ha-*/ha_* options or remove cluster sharded options to use HA"
+                .to_string(),
+        );
+    }
+    if cfg.sql_http_addr.is_some() {
+        return Err(
+            "sharded cluster mode uses cluster_http_addr; sql_http_addr (single-engine SQL HTTP) is not supported in this mode"
+                .to_string(),
+        );
+    }
+    if cfg.admin_addr.is_some() || cfg.sync_addr.is_some() {
+        return Err(
+            "sharded cluster mode does not support admin_addr or sync_addr listeners".to_string(),
+        );
+    }
+    if cfg.data_key_file.is_some() || cfg.data_key_env.is_some() || cfg.data_cipher.is_some() {
+        return Err(
+            "sharded cluster mode does not support encrypted data directories/data_key_*"
+                .to_string(),
+        );
+    }
+    if cfg.online_backup_repo.is_some() {
+        return Err(
+            "sharded cluster mode does not support online_backup_repo (single-engine only)"
+                .to_string(),
+        );
+    }
+    if cfg.tls_cert.is_some()
+        || cfg.tls_key.is_some()
+        || cfg.require_tls.unwrap_or(false)
+        || cfg.require_auth
+        || !cfg.users.is_empty()
+        || cfg.user_file.is_some()
+        || cfg.jwt_hs256_secret.is_some()
+        || cfg.jwt_hs256_secret_file.is_some()
+        || cfg.jwks_file.is_some()
+        || cfg.oidc_discovery_url.is_some()
+        || cfg.ldap_url.is_some()
+        || cfg.admin_token.is_some()
+        || cfg.admin_token_file.is_some()
+        || cfg.admin_token_env.is_some()
+        || !cfg.admin_tokens.is_empty()
+        || cfg.admin_tokens_file.is_some()
+        || cfg.admin_tls_cert.is_some()
+        || cfg.admin_tls_key.is_some()
+    {
+        return Err(
+            "sharded cluster mode only supports the sharded SQL HTTP frontend; PGWire TLS/auth/admin options are not supported (use sql_http_token*/sql_http_read_only/sql_http_max_*)"
+                .to_string(),
+        );
+    }
+    let Some(http_addr) = cfg.cluster_http_addr.clone() else {
+        return Err("cluster_http_addr is required for sharded cluster mode".to_string());
+    };
+    let loopback = is_loopback_addr(&http_addr, "cluster_http_addr")?;
+    let sql_http = load_sql_http_config(cfg)?;
+    if !loopback && sql_http.auth_token.is_none() {
+        return Err(format!(
+            "refusing to bind non-loopback cluster_http_addr {http_addr} without sql_http_token (sharded SQL HTTP has no TLS)"
+        ));
+    }
+    let base_dir = cfg
+        .cluster_data_dir
+        .clone()
+        .unwrap_or_else(|| cfg.data_dir.join("cluster"));
+    if base_dir.as_os_str().is_empty() {
+        return Err("cluster_data_dir must not be empty".to_string());
+    }
+    let shard_dirs = if !cfg.cluster_shard_dirs.is_empty() {
+        if let Some(count) = cfg.cluster_shard_count {
+            if count == 0 {
+                return Err("cluster_shard_count must be > 0".to_string());
+            }
+            if count as usize != cfg.cluster_shard_dirs.len() {
+                return Err(format!(
+                    "cluster_shard_count ({count}) must match cluster_shard_dirs length ({})",
+                    cfg.cluster_shard_dirs.len()
+                ));
+            }
+        }
+        for dir in &cfg.cluster_shard_dirs {
+            if dir.as_os_str().is_empty() {
+                return Err("cluster_shard_dirs entries must not be empty".to_string());
+            }
+        }
+        cfg.cluster_shard_dirs.clone()
+    } else {
+        let count = cfg.cluster_shard_count.ok_or_else(|| {
+            "sharded cluster mode requires cluster_shard_count or cluster_shard_dirs".to_string()
+        })?;
+        if count == 0 {
+            return Err("cluster_shard_count must be > 0".to_string());
+        }
+        if count > 1024 {
+            return Err("cluster_shard_count must be <= 1024".to_string());
+        }
+        (0..count)
+            .map(|idx| base_dir.join(format!("shard-{idx}")))
+            .collect()
+    };
+    let coordinator_dirs = if cfg.cluster_coordinator_dirs.is_empty() {
+        vec![base_dir.join("coordinator")]
+    } else {
+        for dir in &cfg.cluster_coordinator_dirs {
+            if dir.as_os_str().is_empty() {
+                return Err("cluster_coordinator_dirs entries must not be empty".to_string());
+            }
+        }
+        cfg.cluster_coordinator_dirs.clone()
+    };
+    let shutdown_grace = Duration::from_millis(cfg.shutdown_grace_ms.unwrap_or(5_000));
+    Ok(PreparedCluster {
+        http_addr,
+        shard_dirs,
+        coordinator_dirs,
+        sql_http,
+        shutdown_grace,
+    })
 }
 
 fn load_sync_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
@@ -3790,6 +4075,20 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             profile.source()
         ));
     }
+    if has_sharded_cluster_options(cfg) {
+        let cluster = prepare_sharded_cluster(cfg, &profile)?;
+        return Ok(PreparedServe {
+            profile,
+            pg_config: PgServerConfig::default(),
+            data_key: None,
+            ha: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            sql_http: None,
+            sync: None,
+            graph_enabled: profile.capabilities().contains(axion::CapabilityId::Graph),
+            cluster: Some(cluster),
+        });
+    }
     let sql_http = prepare_sql_http(cfg, &profile)?;
     let graph_enabled = profile.capabilities().contains(axion::CapabilityId::Graph);
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
@@ -3920,6 +4219,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         sql_http,
         sync,
         graph_enabled,
+        cluster: None,
     })
 }
 
@@ -3949,6 +4249,11 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(sql_http_max_result_rows);
     check_immutable!(sql_http_max_response_bytes);
     check_immutable!(sql_http_max_statements);
+    check_immutable!(cluster_http_addr);
+    check_immutable!(cluster_shard_count);
+    check_immutable!(cluster_data_dir);
+    check_immutable!(cluster_shard_dirs);
+    check_immutable!(cluster_coordinator_dirs);
     check_immutable!(sync_addr);
     check_immutable!(sync_data_dir);
     check_immutable!(sync_static_root);
@@ -4060,22 +4365,31 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     }
     let _data_lock = crate::lock::DataDirLock::acquire(&cfg.data_dir)
         .map_err(|e| format!("cannot start server: {e}"))?;
-    let expected_data_key = prepared.data_key;
-    let sql_http = prepared.sql_http;
-    let sync = prepared.sync;
-    let graph_enabled = prepared.graph_enabled;
-    let data_algorithm = prepared.data_algorithm;
+    let PreparedServe {
+        profile: _,
+        pg_config,
+        data_key: expected_data_key,
+        ha,
+        data_algorithm,
+        sql_http,
+        sync,
+        cluster,
+        graph_enabled,
+    } = prepared;
+    if let Some(cluster) = cluster {
+        return run_sharded_cluster_serve(cfg, cluster);
+    }
     match expected_data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
             let encrypted =
-                EncryptedEnv::new_with_algorithm(env, key, prepared.data_algorithm);
+                EncryptedEnv::new_with_algorithm(env, key, data_algorithm);
             serve_with_env(
                 encrypted,
                 cfg,
-                prepared.pg_config,
-                prepared.ha,
+                pg_config,
+                ha,
                 sql_http,
                 sync,
                 graph_enabled,
@@ -4090,8 +4404,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
             serve_with_env(
                 env,
                 cfg,
-                prepared.pg_config,
-                prepared.ha,
+                pg_config,
+                ha,
                 sql_http,
                 sync,
                 graph_enabled,
@@ -4101,6 +4415,39 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
             )
         }
     }
+}
+
+fn run_sharded_cluster_serve(
+    cfg: &ServeConfig,
+    cluster: PreparedCluster,
+) -> Result<(), String> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reload_requested = Arc::new(AtomicBool::new(false));
+    shutdown_signal::install(Arc::clone(&shutdown), reload_requested);
+    let config = axion::ShardedClusterServeConfig {
+        http_addr: cluster.http_addr.clone(),
+        sql_http: cluster.sql_http,
+        shutdown_grace: cluster.shutdown_grace,
+    };
+    let mut server = axion::ShardedSqlServer::bind_disk(
+        &cluster.shard_dirs,
+        &cluster.coordinator_dirs,
+        config,
+        Arc::clone(&shutdown),
+    )
+    .map_err(|e| format!("failed to start sharded SQL HTTP server: {e}"))?;
+    println!(
+        "AxionDB sharded SQL HTTP listening on {} (profile: cluster, shards: {}, data-dir: {}, storage: plaintext)",
+        server.local_addr(),
+        server.shard_count(),
+        cfg.data_dir.display()
+    );
+    while !shutdown.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    server
+        .stop()
+        .map_err(|e| format!("sharded SQL server error: {e}"))
 }
 
 #[cfg(unix)]
@@ -4626,6 +4973,11 @@ mod tests {
             "sql_http_max_result_rows":200,
             "sql_http_max_response_bytes":1048576,
             "sql_http_max_statements":8,
+            "cluster_http_addr":"127.0.0.1:8089",
+            "cluster_shard_count":3,
+            "cluster_data_dir":"/tmp/cluster-data",
+            "cluster_shard_dirs":["/tmp/q0","/tmp/q1","/tmp/q2"],
+            "cluster_coordinator_dirs":["/tmp/coord0"],
             "sync_addr":"127.0.0.1:8788",
             "sync_data_dir":"/tmp/axion-sync",
             "sync_static_root":"/tmp/static",
@@ -4717,6 +5069,18 @@ mod tests {
         assert_eq!(cfg.sql_http_max_result_rows, Some(200));
         assert_eq!(cfg.sql_http_max_response_bytes, Some(1048576));
         assert_eq!(cfg.sql_http_max_statements, Some(8));
+        assert_eq!(cfg.cluster_http_addr.as_deref(), Some("127.0.0.1:8089"));
+        assert_eq!(cfg.cluster_shard_count, Some(3));
+        assert_eq!(cfg.cluster_data_dir, Some(PathBuf::from("/tmp/cluster-data")));
+        assert_eq!(
+            cfg.cluster_shard_dirs,
+            vec![
+                PathBuf::from("/tmp/q0"),
+                PathBuf::from("/tmp/q1"),
+                PathBuf::from("/tmp/q2")
+            ]
+        );
+        assert_eq!(cfg.cluster_coordinator_dirs, vec![PathBuf::from("/tmp/coord0")]);
         assert_eq!(cfg.sync_addr.as_deref(), Some("127.0.0.1:8788"));
         assert_eq!(cfg.sync_data_dir, Some(PathBuf::from("/tmp/axion-sync")));
         assert_eq!(cfg.sync_static_root, Some(PathBuf::from("/tmp/static")));
@@ -4873,6 +5237,12 @@ mod tests {
             (r#"{"sql_http_max_result_rows":1.5}"#, "unsigned integer"),
             (r#"{"sql_http_max_response_bytes":null}"#, "unsigned integer"),
             (r#"{"sql_http_max_statements":true}"#, "unsigned integer"),
+            (r#"{"cluster_http_addr":1}"#, "must be a string"),
+            (r#"{"cluster_shard_count":"2"}"#, "unsigned integer"),
+            (r#"{"cluster_data_dir":null}"#, "must be a string"),
+            (r#"{"cluster_shard_dirs":"x"}"#, "array of strings"),
+            (r#"{"cluster_shard_dirs":[1]}"#, "must be a string"),
+            (r#"{"cluster_coordinator_dirs":{}}"#, "array of strings"),
             (r#"{"sync_addr":1}"#, "must be a string"),
             (r#"{"sync_data_dir":null}"#, "must be a string"),
             (r#"{"sync_static_root":[]}"#, "must be a string"),
@@ -7336,6 +7706,114 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn sharded_cluster_config_prepare_flags_and_fail_closed_rules() {
+        let dir = TempDir::new("sharded_cfg");
+        let shard_a = dir.path().join("shard-a");
+        let shard_b = dir.path().join("shard-b");
+        let coord = dir.path().join("coord");
+        let args: Vec<String> = vec![
+            "--profile".into(),
+            "cluster".into(),
+            "--cluster-http-addr".into(),
+            "127.0.0.1:0".into(),
+            "--cluster-data-dir".into(),
+            dir.path().join("cluster-base").to_string_lossy().into_owned(),
+            "--cluster-shard-dir".into(),
+            shard_a.to_string_lossy().into_owned(),
+            "--cluster-shard-dir".into(),
+            shard_b.to_string_lossy().into_owned(),
+            "--cluster-coordinator-dir".into(),
+            coord.to_string_lossy().into_owned(),
+            "--sql-http-token".into(),
+            "cluster-secret".into(),
+            "--sql-http-read-only".into(),
+            "--sql-http-max-result-rows".into(),
+            "17".into(),
+        ];
+        let mut cfg = parse_serve_args(&args).unwrap();
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.data_dir = dir.path().join("data");
+        let prepared = prepare_serve(&cfg).expect("prepare sharded cluster profile");
+        assert!(prepared.ha.is_none(), "sharded mode must not require/start HA");
+        let cluster = prepared.cluster.as_ref().expect("cluster prepared");
+        assert_eq!(cluster.http_addr, "127.0.0.1:0");
+        assert_eq!(cluster.shard_dirs, vec![shard_a.clone(), shard_b.clone()]);
+        assert_eq!(cluster.coordinator_dirs, vec![coord.clone()]);
+        assert_eq!(cluster.sql_http.auth_token.as_deref(), Some("cluster-secret"));
+        assert!(cluster.sql_http.read_only);
+        assert_eq!(cluster.sql_http.max_result_rows, 17);
+        let debug = format!("{prepared:?}");
+        assert!(!debug.contains("cluster-secret"), "{debug}");
+
+        // Generated shard dirs + default coordinator dir + regular profile cluster
+        // (no HA config) is still a sharded deployment, not an HA one.
+        let mut generated = cfg_with_dir(&dir);
+        generated.addr = "127.0.0.1:0".into();
+        generated.profile = Some("cluster".into());
+        generated.cluster_http_addr = Some("127.0.0.1:0".into());
+        generated.cluster_shard_count = Some(3);
+        let prepared = prepare_serve(&generated).unwrap();
+        let cluster = prepared.cluster.unwrap();
+        assert_eq!(cluster.shard_dirs.len(), 3);
+        assert_eq!(cluster.shard_dirs[0], generated.data_dir.join("cluster/shard-0"));
+        assert_eq!(cluster.shard_dirs[2], generated.data_dir.join("cluster/shard-2"));
+        assert_eq!(
+            cluster.coordinator_dirs,
+            vec![generated.data_dir.join("cluster/coordinator")]
+        );
+
+        // Non-loopback requires token; token permits it.
+        let mut remote = generated.clone();
+        remote.cluster_http_addr = Some("0.0.0.0:8789".into());
+        let err = prepare_serve(&remote).unwrap_err();
+        assert!(err.contains("non-loopback cluster_http_addr"), "{err}");
+        remote.sql_http_token = Some("token".into());
+        assert!(prepare_serve(&remote).is_ok());
+
+        let cases: Vec<Box<dyn Fn(&mut ServeConfig)>> = vec![
+            Box::new(|c| c.profile = Some("server".into())),
+            Box::new(|c| c.cluster_shard_dirs = vec![shard_a.clone(), shard_b.clone()]),
+            Box::new(|c| c.cluster_shard_count = Some(0)),
+            Box::new(|c| c.cluster_shard_count = None),
+            Box::new(|c| c.cluster_http_addr = None),
+            Box::new(|c| c.ha_role = Some("primary".into())),
+            Box::new(|c| {
+                c.cluster_shard_dirs = vec![shard_a.clone(), shard_b.clone()];
+                c.cluster_shard_count = Some(1);
+            }),
+            Box::new(|c| c.sql_http_addr = Some("127.0.0.1:0".into())),
+            Box::new(|c| c.admin_addr = Some("127.0.0.1:9090".into())),
+            Box::new(|c| c.sync_addr = Some("127.0.0.1:8788".into())),
+            Box::new(|c| c.data_key_file = Some(dir.path().join("data.key"))),
+            Box::new(|c| c.online_backup_repo = Some(dir.path().join("backups"))),
+            Box::new(|c| c.users = vec!["alice:admin:pw".into()]),
+            Box::new(|c| c.tls_cert = Some(dir.path().join("cert.pem"))),
+        ];
+        let expected = [
+            "require the `cluster` capability",
+            "must match cluster_shard_dirs length",
+            "must be > 0",
+            "requires cluster_shard_count or cluster_shard_dirs",
+            "cluster_http_addr is required",
+            "cannot be combined with HA configuration",
+            "must match cluster_shard_dirs length",
+            "sql_http_addr (single-engine SQL HTTP) is not supported",
+            "does not support admin_addr or sync_addr",
+            "does not support admin_addr or sync_addr",
+            "does not support encrypted data directories",
+            "does not support online_backup_repo",
+            "only supports the sharded SQL HTTP frontend",
+            "only supports the sharded SQL HTTP frontend",
+        ];
+        for (mutate, needle) in cases.into_iter().zip(expected) {
+            let mut bad = generated.clone();
+            mutate(&mut bad);
+            let err = prepare_serve(&bad).unwrap_err();
+            assert!(err.contains(needle), "needle={needle} err={err}");
+        }
     }
 
 }

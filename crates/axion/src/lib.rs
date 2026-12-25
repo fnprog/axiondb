@@ -23,6 +23,8 @@ pub mod hybrid_worker;
 pub mod profile;
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
+#[cfg(feature = "cluster")]
+pub mod cluster;
 
 use std::path::{Path, PathBuf};
 
@@ -67,6 +69,8 @@ pub use profile::{
 };
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub use server::{AxionServer, ServeConfig};
+#[cfg(feature = "cluster")]
+pub use cluster::{ShardedClusterServeConfig, ShardedSqlServer};
 
 const ENGINE_PREFIX: &str = "axion";
 

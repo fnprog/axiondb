@@ -75,7 +75,7 @@ fn validation_tracks_compiled_features() {
             CapabilityId::Hybrid => cfg!(feature = "hybrid"),
             CapabilityId::Doc => cfg!(feature = "doc"),
             CapabilityId::Lakehouse => cfg!(feature = "analytics"),
-            CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
+            CapabilityId::Cluster => cfg!(feature = "cluster"),
         };
         assert_eq!(id.compiled(), expected_compiled);
         let result = caps.validate();

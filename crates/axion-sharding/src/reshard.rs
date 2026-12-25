@@ -290,7 +290,7 @@ fn decode_pending(reader: &mut Reader<'_>) -> Result<PendingReshard, String> {
     })
 }
 
-fn encode_state(
+pub(crate) fn encode_state(
     routing: Option<&RoutingTable>,
     pending: Option<&PendingReshard>,
     next_op_id: u64,
@@ -318,7 +318,7 @@ fn encode_state(
     Ok(out)
 }
 
-fn decode_state(bytes: &[u8]) -> Result<(Option<RoutingTable>, Option<PendingReshard>, u64), String> {
+pub(crate) fn decode_state(bytes: &[u8]) -> Result<(Option<RoutingTable>, Option<PendingReshard>, u64), String> {
     if bytes.len() < 8 + 4 {
         return Err("reshard state too small".to_string());
     }
@@ -354,7 +354,7 @@ fn decode_state(bytes: &[u8]) -> Result<(Option<RoutingTable>, Option<PendingRes
 const SCAN_START: &[u8] = &[];
 const SCAN_END: &[u8] = &[0xFFu8; 512];
 
-fn affected_span(table: &RoutingTable, op: &ReshardOp) -> Result<(u32, u64), String> {
+pub(crate) fn affected_span(table: &RoutingTable, op: &ReshardOp) -> Result<(u32, u64), String> {
     match op {
         ReshardOp::Split { at_token, new_owner } => {
             if *new_owner >= table.shard_count() {
@@ -402,7 +402,7 @@ fn affected_span(table: &RoutingTable, op: &ReshardOp) -> Result<(u32, u64), Str
     }
 }
 
-fn op_dest(op: &ReshardOp) -> usize {
+pub(crate) fn op_dest(op: &ReshardOp) -> usize {
     match op {
         ReshardOp::Split { new_owner, .. }
         | ReshardOp::Move { new_owner, .. }

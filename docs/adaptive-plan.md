@@ -394,15 +394,21 @@ Availability must be designed into the table/catalog/log contracts from day one,
   consistency/closed timestamps, rolling upgrades/drain, operator diagnostics/runbooks.
 - Multi-shard SQL placement/router + online reshard/rebalance + distributed transaction
   coordinator/intents/2PC recovery/parallel commit hooks.
-  - **Status (2026-12-25, prototype)**: `axion-sharding::SqlShardCluster` implements
-    deterministic PK routing over shard-local `TableEngine`s, scatter/gather SELECT with
-    deterministic merge/parity, mergeable aggregates/grouping, shard-local transactions,
-    and a durable coordinator (prepare/commit/abort intents, `__axion_sql_txn_applied`
-    markers for idempotent recovery, crash/fault-injection tests, active-txn conflict
-    rejection). Remaining: wire cluster serving/frontends, physical online reshard/rebalance
-    with dual-write/cutover for SQL rows (only routing-table metadata uses `ReshardOp`),
-    parallel commit/pipelining, replicated coordinator, and MVCC conflict detection beyond
-    shard-level prepared-txn exclusion.
+  - **Status (2026-12-25, wave 6)**: `axion-sharding::SqlShardCluster` implements
+    deterministic PK routing over shard-local `TableEngine<E>`s, scatter/gather SELECT
+    with deterministic merge/parity, mergeable aggregates/grouping, shard-local
+    transactions, a quorum-replicated coordinator journal (prepare/commit/abort intents,
+    commit decisions, txn-id high-water, reshard state; `__axion_sql_txn_applied` markers
+    for idempotent recovery, failover/crash/fault-injection/quorum-loss tests,
+    active-txn conflict rejection), physical online SQL row resharding
+    (`Split`/`Move`/`Merge` snapshot copy to shadow tables + dual writes + cutover/cleanup,
+    crash-resumable), and a dedicated cluster SQL HTTP frontend
+    (`axion::cluster::ShardedSqlServer`, `axion serve --profile cluster` with `cluster_*`
+    config and graceful drain/checkpoint; auth/read-only/limits). Remaining: PGWire
+    sharded routing, network Raft coordinator/election and cross-host coordinator
+    replication, shard replication in the SQL serve frontend, parallel commit/pipelining,
+    FK-aware resharding/rebalance planner, and MVCC conflict detection beyond shard-level
+    prepared-txn exclusion.
 - **Exit**: 3/5-node automatic failover under real TCP partitions/crashes with RPO=0 committed
   writes, no split-brain in tested fault matrix, verified state checksums, documented read
   consistency and operational failover/failback; physical/QEMU durability and multi-host tests.

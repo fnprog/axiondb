@@ -6,6 +6,7 @@ pub mod reshard;
 pub mod router;
 pub mod routing;
 pub mod sql_router;
+mod sql_reshard;
 
 pub use cluster::{ShardedCluster, TransactionOutcome};
 pub use read::{ReadConsistency, ReadReport};
