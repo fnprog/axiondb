@@ -216,6 +216,10 @@ pub(crate) fn print_usage() {
          \t--ha-tls-server-name <name>      TLS SNI/verification name override (default: peer address host)\n\
          \t--ha-compact-after-entries <n>   Auto checkpoint/compact HA log after n entries (0 disables, default 1024)\n\
          \t--ha-compact-after-bytes <bytes> Auto checkpoint/compact HA log after n bytes (0 disables, default 64MiB)\n\
+         \tDynamic membership/drain/transfer: use `axion-ha add-member|remove-member|drain|promote-other`\n\
+         \t                                 against the running primary's --ha-listen address (same token/TLS).\n\
+         \t                                 Add a standby first, let it catch up, then promote it to voter;\n\
+         \t                                 manual/auto promotion snapshots the base for online standby resnapshot.\n\
          \tAcknowledged SQL writes wait for the configured quorum (default majority). Standbys are read-only,\n\
          \tapply exact WAL frames under the engine lock, persist resume state, and discover promoted primaries.\n\
          \tHA TLS enables rustls server/client verification; configured TLS with missing/bad cert/key/CA fails closed.\n\
