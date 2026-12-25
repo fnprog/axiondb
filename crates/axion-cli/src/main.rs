@@ -48,9 +48,9 @@ pub(crate) fn print_usage() {
          \taxion compile <schema.axion> [--out <file.rs>] [--manifest-out <file>] [--manifest-stdout] [--profile <list>]\n\
          \taxion manifest validate <manifest> [--profile <list>]\n\
          \taxion schema apply --data-dir <dir> --manifest <file> [--profile <list>]\n\
-         \taxion manifest migrate <manifest> [--out <file>] [--json]\n\
-         \taxion advisor plan|apply|status|step|cancel [options]\n\
-         \taxion graph query --data-dir <dir> --sql <sql> [--profile <list>]\n\
+         	axion manifest migrate <manifest> [--out <file>] [--json]\n\
+         	axion advisor plan|apply|status|step|cancel [options]\n\
+         	axion graph query|exec --data-dir <dir> --sql <sql> [--profile <list>]\n\
          \taxion graph plan --sql <sql>\n\
          \taxion backup create --data-dir <dir> --repo <dir> [--prefix <p>] [--incremental]\n\
          \t              [--key <hex64> | --key-file <path> | --key-env <var>]\n\
@@ -123,11 +123,11 @@ pub(crate) fn print_usage() {
          \t--sync-token <token>      Bearer token for sync endpoints (or --sync-token-file / --sync-token-env; GET /health stays public)\n\
          \t--sync-tls-cert <pem>     Sync listener TLS certificate chain (with --sync-tls-key; TLS-only, no plaintext fallback)\n\
          \t--sync-tls-key <pem>      Sync listener TLS private key (0600 or stricter)\n\
-         \t--sync-tls-ca <pem>       Sync mTLS client CA certificate (with --sync-tls-require for mandatory client certs)\n\
-         \t--sync-tls-require        Require verified sync client certificates (mTLS; requires --sync-tls-ca)\n\
-         \t--sync-auth-max-failures <n> --sync-auth-failure-window-secs <n> --sync-auth-lockout-secs <n>  Sync bearer-auth failure lockout (defaults 10/300/30; max-failures 0 disables)\n\
-         \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`.\n\
-         \t\tProfiles validate compiled capabilities only: this binary includes server, search, sync, ha, analytics, graph, compiler, hybrid, and hybrid-lakehouse; cluster is the compiled server+ha composition gate (SQL shard router not wired into serve yet). Profiles containing ha/cluster require complete --ha-* configuration and start HA; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ is available through the embedded facade and `axion graph query|plan`, while PGWire/HTTP graph routing is not started.\n\
+         	--sync-tls-ca <pem>       Sync mTLS client CA certificate (with --sync-tls-require for mandatory client certs)\n\
+         	--sync-tls-require        Require verified sync client certificates (mTLS; requires --sync-tls-ca)\n\
+         	--sync-auth-max-failures <n> --sync-auth-failure-window-secs <n> --sync-auth-lockout-secs <n>  Sync bearer-auth failure lockout (defaults 10/300/30; max-failures 0 disables)\n\
+         		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`.\n\
+         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, analytics, graph, compiler, hybrid, and hybrid-lakehouse; cluster is the compiled server+ha composition gate (SQL shard router not wired into serve yet). Profiles containing ha/cluster require complete --ha-* configuration and start HA; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ (including mutations/transactions) is available through the embedded facade, `axion graph query|exec|plan`, and PGWire/SQL HTTP when the `graph` capability is enabled; graph SQL over servers enforces RBAC/read-only/RLS fail-closed checks.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\
@@ -275,7 +275,7 @@ pub(crate) fn print_usage() {
          \t--profile <list>     Capability profile for the facade handle (default: embedded)\n\
          OPTIONS (graph):\n\
          \t--data-dir <dir>     Data directory containing graph.snap (default: ./axion_data)\n\
-         \t--sql <sql>          Read-only MATCH ... RETURN ... or CALL GRAPH.<fn>(...) statement\n\
+         \t--sql <sql>          Graph SQL/PGQ script (MATCH/WITH/UNION/CALL GRAPH, mutations, transactions)\n\
          \t--profile <list>     Capability profile for graph query (default: graph)\n\
          \n\
          \t-h, --help           Print help"

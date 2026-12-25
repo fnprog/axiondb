@@ -767,6 +767,9 @@ pub struct PgServerConfig {
     /// Optional synchronous HA replication hook; when set, mutating SQL groups
     /// must be durably replicated before results are acknowledged.
     pub ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    /// Optional graph SQL hook; when set, graph SQL statements are dispatched to the
+    /// graph backend (and fail closed in the hook when the graph capability is disabled).
+    pub graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
     /// Reject every SQL statement that can mutate storage or schema (standby mode).
     pub read_only: bool,
 }
@@ -807,6 +810,7 @@ impl Default for PgServerConfig {
             online_backup: None,
             online_backup_jobs_file: None,
             ha_hook: None,
+            graph_hook: None,
             read_only: false,
         }
     }
@@ -1052,6 +1056,11 @@ impl PgServerConfig {
         self
     }
 
+    pub fn with_graph_hook(mut self, hook: Arc<dyn crate::GraphSqlHook>) -> Self {
+        self.graph_hook = Some(hook);
+        self
+    }
+
     pub fn with_online_backup(mut self, mut backup: crate::OnlineBackupConfig) -> Self {
         if backup.jobs_file.is_none() {
             backup.jobs_file = self.online_backup_jobs_file.clone();
@@ -1225,6 +1234,7 @@ impl std::fmt::Debug for PgServerConfig {
             .field("online_backup", &self.online_backup)
             .field("online_backup_jobs_file", &self.online_backup_jobs_file.is_some())
             .field("ha_hook", &self.ha_hook.is_some())
+            .field("graph_hook", &self.graph_hook.is_some())
             .field("read_only", &self.read_only)
             .finish()
     }

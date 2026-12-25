@@ -10,19 +10,22 @@ pub fn print_graph_usage() {
         "axion graph <command> [options]\n\
          \n\
          COMMANDS:\n\
-         \tquery   Execute one read-only MATCH or CALL GRAPH statement against graph.snap\n\
+         \tquery   Execute graph SQL/PGQ script (MATCH/OPTIONAL MATCH/WITH/UNION/CALL GRAPH,\n\
+         \t        CREATE/DELETE/SET NODE|EDGE, BEGIN/COMMIT/ROLLBACK/savepoints) against graph.snap\n\
+         \texec    Alias for query\n\
          \tplan    Print adaptive planner routing for a SQL statement without executing it\n\
          \n\
-         OPTIONS (query):\n\
+         OPTIONS (query/exec):\n\
          \t--data-dir <path>   Data directory containing graph.snap (default: ./axion_data)\n\
-         \t--sql <sql>         Read-only graph SQL/PGQ statement (MATCH ... RETURN ... or CALL GRAPH.<fn>(...))\n\
+         \t--sql <sql>         Graph SQL/PGQ script (multiple statements separated by `;`)\n\
          \t--profile <list>    Capability profile (default: graph)\n\
          \n\
          OPTIONS (plan):\n\
-         \t--sql <sql>         SQL statement to classify as Graph or RowFallback\n\
+         \t--sql <sql>         SQL statement/script to classify as Graph or RowFallback\n\
          \n\
          Query output is tab-separated: a column header line followed by one line per row;\n\
-         NULL prints as NULL and text values print as quoted debug strings."
+         NULL prints as NULL and text values print as quoted debug strings. Committed\n\
+         mutations auto-persist graph.snap for disk handles."
     );
 }
 
@@ -31,7 +34,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("usage: axion graph <query|plan> [options]".to_string());
     };
     match action.as_str() {
-        "query" => run_query(&args[1..]),
+        "query" | "exec" => run_query(&args[1..]),
         "plan" => run_plan(&args[1..]),
         "-h" | "--help" => {
             print_graph_usage();
@@ -68,11 +71,18 @@ fn run_query(args: &[String]) -> Result<(), String> {
     }
     let sql = sql.ok_or_else(|| "missing required option --sql".to_string())?;
     let mut db = Axion::open_with_profile(&data_dir, &profile).map_err(|err| err.to_string())?;
-    let result = db.execute_graph_sql(&sql).map_err(|err| err.to_string())?;
-    println!("{}", result.columns.join("\t"));
-    for row in &result.rows {
-        let rendered: Vec<String> = row.iter().map(render_value).collect();
-        println!("{}", rendered.join("\t"));
+    let results = db
+        .execute_graph_sql_script(&sql)
+        .map_err(|err| err.to_string())?;
+    for (idx, result) in results.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        println!("{}", result.columns.join("\t"));
+        for row in &result.rows {
+            let rendered: Vec<String> = row.iter().map(render_value).collect();
+            println!("{}", rendered.join("\t"));
+        }
     }
     Ok(())
 }

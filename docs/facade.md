@@ -52,14 +52,20 @@ Key APIs:
 - `profile()`, `capabilities()`, `manifest()`
 - With Cargo feature `graph` (optional path dep `axion-graph`): `graph()`, `graph_mut()`,
   `save_graph()`, `graph_snapshot_path()`, `execute_graph_query(&GraphQuery)` for the
-  shortest path (unweighted/weighted), PageRank, and triangles. `execute_graph_sql(&str)`
-  executes a read-only bounded SQL/PGQ subset (`MATCH ... RETURN ...` and
-  `CALL GRAPH.<algorithm>(...)`) returning `GraphSqlResult`, and `plan_graph_sql(&str)`
-  returns a `GraphSqlPlan` routing supported graph statements to `Graph` and non-graph/
-  unsupported forms to `RowFallback` with diagnostics. Disk `reopen()`/fresh opens
-  reload the sidecar; queries are read-only and `checkpoint()` does not save graph state
-  automatically (call `save_graph()` after typed mutations), and memory handles return
-  `MemoryBackendNotPersistent` from `save_graph()`. See [graph.md](graph.md).
+  shortest path (unweighted/weighted), PageRank, and triangles. `execute_graph_sql(&str)`/
+  `execute_graph_sql_script(&str)` execute bounded SQL/PGQ scripts (`MATCH`/`OPTIONAL
+  MATCH`/`WITH`/`UNION [ALL]`/`CALL GRAPH`, scalar expressions/functions, aggregates with
+  implicit grouping, variable-length simple paths, `CREATE`/`DELETE`/`SET` node/edge,
+  `BEGIN`/`COMMIT`/`ROLLBACK`/savepoints) returning `GraphSqlResult` (last) or all results;
+  `prepare_graph_sql`/`plan_prepared_graph_sql`/`execute_prepared_graph_sql(_script)` expose
+  prepared/normalized plans. `plan_graph_sql(&str)` returns a `GraphSqlPlan` routing
+  supported graph statements to `Graph` and non-graph/unsupported forms to `RowFallback`
+  with diagnostics. Disk `reopen()`/fresh opens reload the sidecar; committed graph SQL
+  mutations auto-save `graph.snap` (save failure restores in-memory state), while typed
+  `graph_mut()` mutations still require `save_graph()`; memory handles return
+  `MemoryBackendNotPersistent` from `save_graph()`. `GraphSqlService`/`GraphSidecar`/
+  `OsGraphSidecar` provide the shared graph backend used by PGWire/SQL HTTP hooks (and can
+  be passed to `ServeConfig::with_graph_service`). See [graph.md](graph.md).
 - With Cargo feature `analytics` (optional path deps `axion-columnar`, `axion-arrow`,
   `axion-lakehouse`): `analytics_query(&mut self, sql)` executes read-only
   `SELECT`/`WITH`/`SHOW`/`EXPLAIN` SQL via a lexical gate and returns
@@ -250,7 +256,7 @@ build.
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA |
-| `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + read-only bounded SQL/PGQ (`execute_graph_sql`/`plan_graph_sql`, `axion graph query|plan`); no PGWire/HTTP graph SQL routing |
+| `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ with mutations/transactions/prepared plans (`execute_graph_sql(_script)`, `plan_graph_sql`, `axion graph query|exec|plan`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no full Cypher/PGQ, no graph WAL/HA replication) |
 | `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections; server frontends still row-only |
 | `cluster` | `server`, `ha` | `server` + `ha` | Planned | Server+HA composition gate requiring complete HA config; standalone sharded SQL router prototype lives in `axion-sharding::SqlShardCluster` (not wired into serve) |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
@@ -276,8 +282,11 @@ and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
 binary enables `axion` features `server`, `search`, `sync`, `ha`, `analytics`, `graph`,
 `compiler`, `hybrid`, and `hybrid-lakehouse`; requesting uncompiled capabilities fails closed before bind.
 Sync starts only when `sync_addr` is set (plaintext by default; bearer token/TLS/encrypted store via `sync_token*`/`sync_tls_*`/`data_key_*`; SQL mirror enabled);
-graph SQL/PGQ is available through the embedded facade (`execute_graph_sql`/`plan_graph_sql`) and the CLI
-`axion graph` subcommand, but PGWire/HTTP graph SQL routing is not started by the profile yet.
+graph SQL/PGQ is available through the embedded facade (`execute_graph_sql(_script)`/`plan_graph_sql`/prepared plans), the CLI
+`axion graph query|exec|plan` subcommand, and PGWire/SQL HTTP (`POST /query` dispatch plus
+`POST /graph/query`) when the profile includes `graph` (e.g. `server,graph`); `AxionServer`
+and CLI `axion serve` install a shared `GraphSqlService` sidecar backend, enforce
+read-only/RBAC/RLS fail-closed policy decisions, and auto-persist committed graph mutations.
 `ha`/`cluster` profiles require complete `--ha-*` configuration and start HA; the
 `cluster` profile remains a server+HA composition gate (the sharded SQL router is
 not wired into serve). The `server` profile
@@ -375,9 +384,14 @@ Documented, not yet wired into `TableEngine`:
   `execute_graph_sql`/`plan_graph_sql` queries, planning, read-only rejection, and
   reopened-sidecar SQL queries; default feature build confirms `graph` fails closed and
   stays dependency-free.
-- `cargo test -p axion-cli --test graph_cli` — `axion graph query` against a saved
-  `graph.snap` (MATCH and CALL), `axion graph plan` Graph/RowFallback diagnostics, malformed
-  SQL failure, and embedded-profile capability gating.
+- `cargo test -p axion-cli --test graph_cli` — `axion graph query|exec` against a saved
+  `graph.snap` (MATCH/CALL/mutations/transactions/persistence), `axion graph plan`
+  Graph/RowFallback diagnostics, malformed SQL failure, and embedded-profile capability
+  gating; `serve_cli.rs` covers `axion serve --profile server,graph` PGWire routing and
+  sidecar persistence.
+- `cargo test -p axion --all-features --test graph_server` — real TCP PGWire/SQL HTTP graph
+  routing, `/graph/query`, sidecar reopen, auth/read-only `42501`, RBAC roles, RLS
+  fail-closed, and graph-disabled fail-closed checks.
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).

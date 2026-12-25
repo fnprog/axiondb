@@ -39,6 +39,16 @@ const MAX_HEADER_COUNT: usize = 100;
 const MAX_PARAMS: usize = 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Optional graph SQL routing hook for the HTTP SQL server.
+pub trait GraphSqlHook: Send + Sync {
+    /// True when `sql` is graph SQL and must be dispatched to the graph backend.
+    fn handles(&self, sql: &str) -> bool;
+    /// True when the graph script may mutate the graph (used for read-only mode).
+    fn is_write(&self, sql: &str) -> bool;
+    /// Executes graph SQL; `read_only` denies graph mutations.
+    fn execute(&self, sql: &str, read_only: bool) -> Result<Vec<QueryResult>, SchemaError>;
+}
+
 /// Limits and access controls enforced by the HTTP SQL server.
 #[derive(Clone)]
 pub struct SqlHttpConfig {
@@ -56,6 +66,9 @@ pub struct SqlHttpConfig {
     pub max_response_bytes: usize,
     /// Maximum number of semicolon-separated statements accepted in one request.
     pub max_statements: usize,
+    /// Optional graph SQL hook; when absent graph SQL is rejected by the row engine and
+    /// `/graph/query` fails closed with "graph capability not enabled".
+    pub graph_hook: Option<Arc<dyn GraphSqlHook>>,
 }
 
 impl std::fmt::Debug for SqlHttpConfig {
@@ -68,6 +81,7 @@ impl std::fmt::Debug for SqlHttpConfig {
             .field("max_result_rows", &self.max_result_rows)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_statements", &self.max_statements)
+            .field("graph_enabled", &self.graph_hook.is_some())
             .finish()
     }
 }
@@ -82,6 +96,7 @@ impl Default for SqlHttpConfig {
             max_result_rows: 1000,
             max_response_bytes: 1024 * 1024,
             max_statements: 16,
+            graph_hook: None,
         }
     }
 }
@@ -461,6 +476,7 @@ fn handle_connection<E: Environment + Send + 'static>(
         "/query"
             | "/query-arrow"
             | "/adbc"
+            | "/graph/query"
             | "/schema-arrow"
             | "/metadata"
             | "/health"
@@ -494,6 +510,7 @@ fn handle_connection<E: Environment + Send + 'static>(
 
     match (method.as_str(), path) {
         ("POST", "/query") => handle_query(&mut stream, &state, &body),
+        ("POST", "/graph/query") => handle_graph_query(&mut stream, &state, &body),
         ("POST", "/query-arrow") | ("POST", "/adbc") => {
             handle_query_arrow(&mut stream, &state, &body)
         }
@@ -876,17 +893,39 @@ fn prepare_request<E: Environment>(
         ));
     }
     if state.config.read_only {
-        for statement in &statements {
-            let keyword = leading_keyword(statement).unwrap_or_default();
-            if !matches!(
-                keyword.as_str(),
-                "select" | "with" | "show" | "explain" | "begin" | "commit" | "rollback" | "set"
-            ) {
+        if let Some(hook) = state
+            .config
+            .graph_hook
+            .as_ref()
+            .filter(|hook| hook.handles(&sql))
+        {
+            if hook.is_write(&sql) {
                 return Err(ApiError::new(
                     "403 Forbidden",
                     "42501",
-                    format!("read-only mode denies statement starting with '{keyword}'"),
+                    "read-only mode denies graph mutation statements",
                 ));
+            }
+        } else {
+            for statement in &statements {
+                let keyword = leading_keyword(statement).unwrap_or_default();
+                if !matches!(
+                    keyword.as_str(),
+                    "select"
+                        | "with"
+                        | "show"
+                        | "explain"
+                        | "begin"
+                        | "commit"
+                        | "rollback"
+                        | "set"
+                ) {
+                    return Err(ApiError::new(
+                        "403 Forbidden",
+                        "42501",
+                        format!("read-only mode denies statement starting with '{keyword}'"),
+                    ));
+                }
             }
         }
     }
@@ -909,6 +948,16 @@ fn execute_request<E: Environment>(
     state: &ServerState<E>,
     sql: &str,
 ) -> Result<Vec<QueryResult>, ApiError> {
+    if let Some(hook) = state
+        .config
+        .graph_hook
+        .as_ref()
+        .filter(|hook| hook.handles(sql))
+    {
+        return hook
+            .execute(sql, state.config.read_only)
+            .map_err(|err| api_error_from_schema(&err));
+    }
     let mut engine = state
         .engine
         .lock()
@@ -934,6 +983,72 @@ fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, 
     let results = match execute_request(state, &prepared.sql) {
         Ok(results) => results,
         Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    let body = match success_json(&results, prepared.max_rows) {
+        Ok(body) => body,
+        Err(err) => {
+            respond_error(stream, "400 Bad Request", "54000", err);
+            return;
+        }
+    };
+    if body.len() > state.config.max_response_bytes {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "54000",
+            format!(
+                "response exceeds maximum of {} bytes",
+                state.config.max_response_bytes
+            ),
+        );
+        return;
+    }
+    respond(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn handle_graph_query<E: Environment>(
+    stream: &mut TcpStream,
+    state: &ServerState<E>,
+    body: &[u8],
+) {
+    let Some(hook) = state.config.graph_hook.as_ref() else {
+        respond_error(
+            stream,
+            "403 Forbidden",
+            "42501",
+            "graph capability is not enabled on this server",
+        );
+        return;
+    };
+    let prepared = match prepare_request(state, body) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            respond_error(stream, err.status, err.sqlstate, err.message);
+            return;
+        }
+    };
+    if !hook.handles(&prepared.sql) {
+        respond_error(
+            stream,
+            "400 Bad Request",
+            "0A000",
+            "/graph/query requires a graph SQL statement",
+        );
+        return;
+    }
+    let results = match hook.execute(&prepared.sql, state.config.read_only) {
+        Ok(results) => results,
+        Err(err) => {
+            let err = api_error_from_schema(&err);
             respond_error(stream, err.status, err.sqlstate, err.message);
             return;
         }

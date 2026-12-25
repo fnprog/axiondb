@@ -26,6 +26,8 @@ use axion_pgwire::{
     OnlineBackupConfig, PasswordAuthenticator, PgAuthConfig, PgRole, PgServer, PgServerConfig,
     DEFAULT_AUDIT_MAX_ENTRIES,
 };
+use axion::{GraphSidecar, GraphSqlService};
+use axion::graph::Graph;
 use axion_schema::TableEngine;
 use axion_sql_http::SqlHttpConfig;
 use axion_sync_server::SyncServerConfig;
@@ -439,6 +441,41 @@ impl std::fmt::Debug for PreparedSqlHttp {
     }
 }
 
+struct CliGraphSidecar {
+    dir: PathBuf,
+    key: Option<CryptoKey>,
+    algorithm: CryptoAlgorithm,
+}
+
+impl GraphSidecar for CliGraphSidecar {
+    fn load_graph(&self) -> Result<Option<Graph>, axion::AxionError> {
+        if let Some(key) = self.key {
+            let env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
+            let mut env = EncryptedEnv::new_with_algorithm(env, key, self.algorithm);
+            if env.file_exists("graph.snap") {
+                Ok(Some(Graph::load(&mut env, "graph.snap")?))
+            } else {
+                Ok(None)
+            }
+        } else {
+            let sidecar = axion::OsGraphSidecar::new(self.dir.clone());
+            sidecar.load_graph()
+        }
+    }
+
+    fn save_graph(&self, graph: &Graph) -> Result<(), axion::AxionError> {
+        if let Some(key) = self.key {
+            let env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
+            let mut env = EncryptedEnv::new_with_algorithm(env, key, self.algorithm);
+            graph.save(&mut env, "graph.snap")?;
+            Ok(())
+        } else {
+            let sidecar = axion::OsGraphSidecar::new(self.dir.clone());
+            sidecar.save_graph(graph)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedSync {
     pub addr: String,
@@ -462,6 +499,7 @@ pub struct PreparedServe {
     pub data_algorithm: CryptoAlgorithm,
     pub sql_http: Option<PreparedSqlHttp>,
     pub sync: Option<PreparedSync>,
+    pub graph_enabled: bool,
 }
 
 impl std::fmt::Debug for PreparedServe {
@@ -474,6 +512,7 @@ impl std::fmt::Debug for PreparedServe {
             .field("data_algorithm", &self.data_algorithm)
             .field("sql_http", &self.sql_http)
             .field("sync", &self.sync)
+            .field("graph_enabled", &self.graph_enabled)
             .finish()
     }
 }
@@ -3752,6 +3791,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         ));
     }
     let sql_http = prepare_sql_http(cfg, &profile)?;
+    let graph_enabled = profile.capabilities().contains(axion::CapabilityId::Graph);
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
     let (admin_token, admin_tokens) = load_admin_tokens(cfg)?;
 
@@ -3879,6 +3919,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         data_algorithm,
         sql_http,
         sync,
+        graph_enabled,
     })
 }
 
@@ -4022,6 +4063,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     let expected_data_key = prepared.data_key;
     let sql_http = prepared.sql_http;
     let sync = prepared.sync;
+    let graph_enabled = prepared.graph_enabled;
+    let data_algorithm = prepared.data_algorithm;
     match expected_data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
@@ -4035,6 +4078,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 prepared.ha,
                 sql_http,
                 sync,
+                graph_enabled,
+                data_algorithm,
                 "encrypted",
                 expected_data_key,
             )
@@ -4049,6 +4094,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 prepared.ha,
                 sql_http,
                 sync,
+                graph_enabled,
+                data_algorithm,
                 "plaintext",
                 None,
             )
@@ -4180,6 +4227,8 @@ fn serve_with_env<E: Environment + Send + Sync + 'static>(
     ha: Option<HaConfig>,
     sql_http: Option<PreparedSqlHttp>,
     sync: Option<PreparedSync>,
+    graph_enabled: bool,
+    data_algorithm: CryptoAlgorithm,
     storage_mode: &str,
     expected_data_key: Option<CryptoKey>,
 ) -> Result<(), String>
@@ -4193,6 +4242,24 @@ where
         TableEngine::open_owned(env, "axion")
             .map_err(|e| format!("failed to open TableEngine: {e}"))?,
     ));
+    let graph_service: Option<Arc<GraphSqlService>> = if graph_enabled {
+        let sidecar = Arc::new(CliGraphSidecar {
+            dir: cfg.data_dir.clone(),
+            key: expected_data_key,
+            algorithm: data_algorithm,
+        });
+        Some(Arc::new(
+            GraphSqlService::from_sidecar(sidecar)
+                .map_err(|e| format!("failed to load graph sidecar: {e}"))?,
+        ))
+    } else {
+        None
+    };
+    if let Some(graph) = &graph_service {
+        pg_config = pg_config.with_graph_hook(
+            Arc::clone(graph) as Arc<dyn axion_pgwire::GraphSqlHook>,
+        );
+    }
     let mut ha_primary: Option<Arc<HaPrimary>> = None;
     let mut ha_standby: Option<Arc<HaStandby>> = None;
     let mut ha_description = String::new();
@@ -4308,7 +4375,11 @@ where
         })?;
         println!("AxionDB admin HTTP listening on {}", admin.local_addr());
     }
-    let sql_http_server = if let Some(prepared_http) = sql_http {
+    let sql_http_server = if let Some(mut prepared_http) = sql_http {
+        if let Some(graph) = &graph_service {
+            prepared_http.config.graph_hook =
+                Some(Arc::clone(graph) as Arc<dyn axion_sql_http::GraphSqlHook>);
+        }
         let http = axion_sql_http::SqlHttpServer::bind_shared_with_shutdown(
             &prepared_http.addr,
             Arc::clone(&engine),

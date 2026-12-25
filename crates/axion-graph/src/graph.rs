@@ -76,17 +76,34 @@ pub struct GraphStats {
     pub version: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct GraphData {
+    nodes: BTreeMap<GraphId, Node>,
+    edges: BTreeMap<GraphId, Edge>,
+    version: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GraphTxn {
+    base: GraphData,
+    savepoints: Vec<(String, GraphData)>,
+    pub(crate) aborted: bool,
+}
+
 /// Deterministic typed property graph.
 ///
 /// Nodes and edges live in `BTreeMap`s keyed by [`GraphId`]. Adjacency caches are built
 /// lazily on the first query after a mutation and discarded on every mutation, so deleted
-/// elements never survive in stale CSR entries.
+/// elements never survive in stale CSR entries. Explicit transaction state (`BEGIN`/
+/// `COMMIT`/`ROLLBACK`/savepoints via the SQL/PGQ layer or the methods below) keeps a
+/// base snapshot in memory; the snapshot codec/persistence paths never include txn state.
 #[derive(Debug, Clone)]
 pub struct Graph {
     pub(crate) nodes: BTreeMap<GraphId, Node>,
     pub(crate) edges: BTreeMap<GraphId, Edge>,
     pub(crate) indices: Option<Indices>,
     version: u64,
+    pub(crate) txn: Option<GraphTxn>,
 }
 
 impl Default for Graph {
@@ -108,6 +125,7 @@ impl Graph {
             edges: BTreeMap::new(),
             indices: None,
             version: 0,
+            txn: None,
         }
     }
 
@@ -187,6 +205,155 @@ impl Graph {
     fn touch(&mut self) {
         self.indices = None;
         self.version = self.version.wrapping_add(1);
+    }
+
+    pub(crate) fn data_snapshot(&self) -> GraphData {
+        GraphData {
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            version: self.version,
+        }
+    }
+
+    pub(crate) fn restore_data(&mut self, data: GraphData) {
+        self.nodes = data.nodes;
+        self.edges = data.edges;
+        self.version = data.version;
+        self.indices = None;
+    }
+
+    /// True while an explicit graph transaction is active.
+    pub fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
+
+    /// True when the active graph transaction was marked aborted by a failed statement.
+    pub fn transaction_aborted(&self) -> bool {
+        self.txn.as_ref().is_some_and(|txn| txn.aborted)
+    }
+
+    pub(crate) fn txn_has_data_changes(&self) -> bool {
+        self.txn
+            .as_ref()
+            .is_some_and(|txn| txn.base.nodes != self.nodes || txn.base.edges != self.edges)
+    }
+
+    pub(crate) fn mark_txn_aborted(&mut self) {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.aborted = true;
+        }
+    }
+
+    /// Begins an explicit deterministic graph transaction. Fails if one is already active.
+    pub fn begin_transaction(&mut self) -> GraphResult<()> {
+        if self.txn.is_some() {
+            return Err(crate::GraphError::Sql(
+                "graph transaction already active".to_string(),
+            ));
+        }
+        self.txn = Some(GraphTxn {
+            base: self.data_snapshot(),
+            savepoints: Vec::new(),
+            aborted: false,
+        });
+        Ok(())
+    }
+
+    /// Commits the active transaction (keeping mutations). Fails if none is active or the
+    /// transaction is aborted.
+    pub fn commit_transaction(&mut self) -> GraphResult<()> {
+        let Some(txn) = &self.txn else {
+            return Err(crate::GraphError::Sql(
+                "no active graph transaction to commit".to_string(),
+            ));
+        };
+        if txn.aborted {
+            return Err(crate::GraphError::Sql(
+                "graph transaction is aborted; ROLLBACK required".to_string(),
+            ));
+        }
+        self.txn = None;
+        Ok(())
+    }
+
+    /// Rolls back the active transaction to its base snapshot.
+    pub fn rollback_transaction(&mut self) -> GraphResult<()> {
+        let Some(txn) = self.txn.take() else {
+            return Err(crate::GraphError::Sql(
+                "no active graph transaction to roll back".to_string(),
+            ));
+        };
+        self.restore_data(txn.base);
+        Ok(())
+    }
+
+    /// Creates (or rejects duplicate) named savepoint in the active transaction.
+    pub fn savepoint(&mut self, name: &str) -> GraphResult<()> {
+        if name.is_empty() {
+            return Err(crate::GraphError::Sql(
+                "savepoint name must not be empty".to_string(),
+            ));
+        }
+        let Some(txn) = self.txn.as_mut() else {
+            return Err(crate::GraphError::Sql(
+                "SAVEPOINT requires an active graph transaction".to_string(),
+            ));
+        };
+        if txn.savepoints.iter().any(|(existing, _)| existing == name) {
+            return Err(crate::GraphError::Sql(format!(
+                "savepoint `{name}` already exists"
+            )));
+        }
+        let snapshot = GraphData {
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            version: self.version,
+        };
+        txn.savepoints.push((name.to_string(), snapshot));
+        Ok(())
+    }
+
+    /// Rolls back to a named savepoint, discarding savepoints created after it.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> GraphResult<()> {
+        let Some(txn) = self.txn.as_mut() else {
+            return Err(crate::GraphError::Sql(
+                "ROLLBACK TO SAVEPOINT requires an active graph transaction".to_string(),
+            ));
+        };
+        let Some(pos) = txn
+            .savepoints
+            .iter()
+            .rposition(|(existing, _)| existing == name)
+        else {
+            return Err(crate::GraphError::Sql(format!(
+                "savepoint `{name}` not found"
+            )));
+        };
+        let snapshot = txn.savepoints[pos].1.clone();
+        txn.savepoints.truncate(pos + 1);
+        txn.aborted = false;
+        self.restore_data(snapshot);
+        Ok(())
+    }
+
+    /// Releases a named savepoint and any savepoints created after it.
+    pub fn release_savepoint(&mut self, name: &str) -> GraphResult<()> {
+        let Some(txn) = self.txn.as_mut() else {
+            return Err(crate::GraphError::Sql(
+                "RELEASE SAVEPOINT requires an active graph transaction".to_string(),
+            ));
+        };
+        let Some(pos) = txn
+            .savepoints
+            .iter()
+            .rposition(|(existing, _)| existing == name)
+        else {
+            return Err(crate::GraphError::Sql(format!(
+                "savepoint `{name}` not found"
+            )));
+        };
+        txn.savepoints.truncate(pos);
+        Ok(())
     }
 
     pub fn add_node(

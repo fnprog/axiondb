@@ -341,3 +341,168 @@ fn graph_manifest_capability_and_descriptor_validate() {
         Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
     ));
 }
+
+#[test]
+fn graph_sql_mutations_transactions_persistence_and_prepared_plans() {
+    let dir = TempDir::new("sqlmut");
+    let mut db = Axion::open_with_profile(&dir.path, "graph").expect("open disk graph");
+    let script = db
+        .execute_graph_sql_script(
+            "CREATE NODE 1 :Person {name: 'Alice', age: 30}; CREATE NODE 2 :Person {name: 'Bob', age: 25}; CREATE EDGE 10 :KNOWS FROM 1 TO 2 {since: 2020};",
+        )
+        .unwrap();
+    assert_eq!(script.len(), 3);
+    assert_eq!(db.graph().unwrap().node_count(), 2);
+    assert!(dir.path.join(GRAPH_SNAPSHOT_FILE).exists());
+    // Mutations auto-persist; a fresh handle sees them.
+    let fresh = Axion::open_with_profile(&dir.path, "graph").unwrap();
+    assert_eq!(fresh.graph().unwrap().node_count(), 2);
+
+    // Explicit transactions span calls and only commit persists.
+    db.execute_graph_sql("BEGIN GRAPH").unwrap();
+    db.execute_graph_sql("CREATE NODE 3 :Person {name: 'Cara'}")
+        .unwrap();
+    db.execute_graph_sql("ROLLBACK").unwrap();
+    assert!(!db.graph().unwrap().contains_node(&GraphId::Int(3)));
+    db.execute_graph_sql("BEGIN GRAPH").unwrap();
+    db.execute_graph_sql("CREATE NODE 4 :Person {name: 'Dana'}")
+        .unwrap();
+    assert_eq!(db.graph().unwrap().node_count(), 3);
+    db.execute_graph_sql("SAVEPOINT sp").unwrap();
+    db.execute_graph_sql("CREATE NODE 5 :Person").unwrap();
+    db.execute_graph_sql("ROLLBACK TO SAVEPOINT sp").unwrap();
+    db.execute_graph_sql("COMMIT").unwrap();
+    let reopened = Axion::open_with_profile(&dir.path, "graph").unwrap();
+    assert!(reopened.graph().unwrap().contains_node(&GraphId::Int(4)));
+    assert!(!reopened.graph().unwrap().contains_node(&GraphId::Int(5)));
+
+    // Failed transaction leaves disk sidecar at the last committed state.
+    assert!(db
+        .execute_graph_sql("BEGIN GRAPH; CREATE NODE 6 :Person; CREATE NODE 6 :Person")
+        .is_err());
+    assert!(!db.graph().unwrap().in_transaction());
+    assert!(!db.graph().unwrap().contains_node(&GraphId::Int(6)));
+    let reopened = Axion::open_with_profile(&dir.path, "graph").unwrap();
+    assert!(!reopened.graph().unwrap().contains_node(&GraphId::Int(6)));
+
+    // Prepared/normalized SQL can be planned and executed repeatedly.
+    let prepared = db
+        .prepare_graph_sql("-- q\nMATCH (p:Person) WHERE p.age >= 30 RETURN p.name AS n ORDER BY n")
+        .unwrap();
+    assert!(prepared.normalized_sql().starts_with("MATCH"));
+    let plan = db.plan_prepared_graph_sql(&prepared).unwrap();
+    assert_eq!(plan.route, GraphSqlRoute::Graph);
+    assert_eq!(plan.hint.unwrap().algorithm, "pgq-pattern-match");
+    let first = db.execute_prepared_graph_sql(&prepared).unwrap();
+    assert_eq!(first.rows, vec![vec![Value::Text("Alice".into())]]);
+    let second = db.execute_prepared_graph_sql(&prepared).unwrap();
+    assert_eq!(first, second);
+
+    // Aggregate/UNION/OPTIONAL/expression queries work through the facade too.
+    let agg = db
+        .execute_graph_sql(
+            "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) RETURN count(*) AS n, count(f) AS friends",
+        )
+        .unwrap();
+    assert_eq!(agg.rows, vec![vec![Value::Int(3), Value::Int(1)]]);
+    let union = db
+        .execute_graph_sql("MATCH (p:Person) RETURN p.name AS n UNION MATCH (q:Person) RETURN q.name AS n ORDER BY n LIMIT 2")
+        .unwrap();
+    assert_eq!(union.rows.len(), 2);
+
+    // Invalid mutations fail closed without mutating graph or sidecar.
+    let before = Axion::open_with_profile(&dir.path, "graph").unwrap();
+    let before_bytes = before.graph().unwrap().encode_snapshot();
+    assert!(matches!(
+        db.execute_graph_sql("CREATE NODE 1 :Person"),
+        Err(AxionError::Graph(_))
+    ));
+    assert!(matches!(
+        db.execute_graph_sql("CREATE NODE 9"),
+        Err(AxionError::Graph(_))
+    ));
+    assert_eq!(db.graph().unwrap().encode_snapshot(), before_bytes);
+}
+
+#[test]
+fn graph_sql_service_read_only_sidecar_and_tamper() {
+    use axion::{GraphSqlService, OsGraphSidecar};
+
+    let dir = TempDir::new("service");
+    std::fs::create_dir_all(&dir.path).unwrap();
+    let sidecar = std::sync::Arc::new(OsGraphSidecar::new(&dir.path));
+    let service = GraphSqlService::from_sidecar(sidecar.clone()).unwrap();
+    let created = service
+        .execute(
+            "CREATE NODE 1 :Person {name: 'A'}; CREATE NODE 2 :Person {name: 'B'}; CREATE EDGE 10 :KNOWS FROM 1 TO 2",
+            false,
+        )
+        .unwrap();
+    assert!(created.mutated);
+    assert_eq!(service.graph_clone().unwrap().node_count(), 2);
+
+    let denied = service
+        .execute("CREATE NODE 3 :Person", true)
+        .unwrap_err();
+    assert!(matches!(denied, axion::schema::SchemaError::PermissionDenied(_)));
+    let read = service
+        .execute("MATCH (p:Person) RETURN count(*) AS c", true)
+        .unwrap();
+    assert_eq!(read.results[0].rows, vec![vec![Value::Int(2)]]);
+
+    // Transaction staged across service calls: uncommitted state is not saved.
+    service.execute("BEGIN GRAPH", false).unwrap();
+    service.execute("CREATE NODE 3 :Person", false).unwrap();
+    service.execute("COMMIT", false).unwrap();
+    let reloaded = GraphSqlService::from_sidecar(sidecar.clone()).unwrap();
+    assert_eq!(reloaded.graph_clone().unwrap().node_count(), 3);
+
+    // Tampered sidecar fails closed on load.
+    let path = dir.path.join(GRAPH_SNAPSHOT_FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(GraphSqlService::from_sidecar(sidecar).is_err());
+}
+
+#[test]
+fn graph_memory_sql_mutations_do_not_need_sidecar() {
+    let mut db = Axion::open_memory_with_profile(11, "graph").unwrap();
+    db.execute_graph_sql("CREATE NODE 1 :A; CREATE NODE 2 :A; CREATE EDGE 3 :E FROM 1 TO 2")
+        .unwrap();
+    assert_eq!(db.graph().unwrap().node_count(), 2);
+    assert!(matches!(
+        db.save_graph(),
+        Err(AxionError::MemoryBackendNotPersistent)
+    ));
+    let plan = db.plan_graph_sql("CREATE NODE 1 :A").unwrap();
+    assert_eq!(plan.route, GraphSqlRoute::Graph);
+    assert!(plan.mutating);
+    assert_eq!(plan.hint.unwrap().algorithm, "btreemap-store-csr-invalidation");
+}
+
+#[test]
+fn graph_sql_service_save_failure_rolls_back_in_memory_graph() {
+    use axion::{AxionError, GraphSidecar, GraphSqlService};
+    use std::sync::Arc;
+
+    struct FailingSidecar;
+    impl GraphSidecar for FailingSidecar {
+        fn load_graph(&self) -> Result<Option<axion::graph::Graph>, AxionError> {
+            Ok(None)
+        }
+        fn save_graph(&self, _graph: &axion::graph::Graph) -> Result<(), AxionError> {
+            Err(AxionError::Server("simulated disk full".into()))
+        }
+    }
+
+    let service = GraphSqlService::new(
+        axion::graph::Graph::new(),
+        Some(Arc::new(FailingSidecar)),
+    );
+    let err = service
+        .execute("CREATE NODE 1 :Person", false)
+        .unwrap_err();
+    assert!(matches!(err, axion::schema::SchemaError::Io(_)), "{err:?}");
+    assert_eq!(service.graph_clone().unwrap().node_count(), 0);
+}
