@@ -269,17 +269,23 @@ Availability must be designed into the table/catalog/log contracts from day one,
   stays dependency-free and within latency/memory budgets; no regressions in existing tests.
 
 ### Phase 2 — Unified HTAP table + analytics tier
-- **Status (2026-12-25)**: prototype `HybridTable` landed in `crates/axion-hybrid` (std-only,
-  deterministic): row `TableEngine` + checksummed `.axcol` projection sidecars and atomic
-  manifests, all seven column types/NULLs, history-sequence/schema/row-count staleness with
-  corrupt/stale row fallback, explicit/auto `after_changes`/`interval_ticks` refresh, projection
-  pushdown, vectorized filter/aggregate/top-K, `prepare_select` routing helper, independent row
-  oracle verification, and a release row-vs-columnar benchmark (10k/100k rows, 2.5x–6.9x p50 wins;
-  see [hybrid-table.md](hybrid-table.md) and [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-axion-hybrid)).
-  Remaining for this phase: SQL planner/executor routing of SQL `SELECT` plans (not just
-  `AnalyticalQuery`), incremental/segmented projections, zone maps/late materialization,
-  lakehouse/Parquet/DataFusion tier wiring, background materializer/compaction, hybrid
-  time-travel/snapshot semantics across tiers, and search/vector transactional maintenance.
+- **Status (2026-12-25)**: prototype `HybridTable` in `crates/axion-hybrid` (std-only,
+  deterministic): row `TableEngine` + checksummed `.axcol` segments/manifests (v2 multi-segment
+  with per-column zone maps, v1 read compatibility), all seven column types/NULLs,
+  history-sequence/schema/row-count staleness with corrupt/stale row fallback, explicit/auto
+  `after_changes`/`interval_ticks` refresh (`refresh_adaptive`), incremental ordered-append
+  delta segments via `TableEngine::history_after` + compaction, projection pushdown, zone-map
+  segment pruning, vectorized filter/aggregate/top-K, conservative SQL `SELECT` routing
+  (`plan_sql`/`query_sql` with explicit `Row`/`Columnar` path, reason, fallback reason,
+  row-filter/RLS and strict error semantics), `prepare_select` routing helper, independent row
+  oracle verification, and a release row-vs-columnar + row-SQL-vs-hybrid-SQL benchmark
+  (10k/100k rows, 2.5x–4.9x analytical p50 wins, 2.0x–6.7x SQL routed p50 wins, incremental
+  append refresh vs full compaction measured; see [hybrid-table.md](hybrid-table.md) and
+  [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-and-sql-routing-axion-hybrid)).
+  Remaining for this phase: broad SQL planner/DataFusion integration, row-group/late
+  materialization pruning, lakehouse/Parquet cold-tier wiring (exact hook in
+  `docs/hybrid-table.md`), background/async materializer, hybrid time-travel/snapshot semantics
+  across tiers, and search/vector transactional maintenance.
 - Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
   segments; row→columnar projections/materialization via commit LSN; SQL planner chooses
   columnar/DataFusion/row paths with projection/predicate pushdown, zone maps, late

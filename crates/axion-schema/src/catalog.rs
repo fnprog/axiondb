@@ -2057,6 +2057,45 @@ impl<E: Environment> TableEngine<E> {
         self.scan_table_as_of_by_schema(&schema, seq)
     }
 
+    /// Append-only history records for `table` with `seq > after_seq`, ordered by
+    /// `(seq, encoded primary key)`. Used by incremental materializers.
+    pub fn history_after(
+        &self,
+        table: &str,
+        after_seq: u64,
+    ) -> Result<Vec<HistoryRecord>, SchemaError> {
+        let schema = self.get_table(table)?;
+        let Some(next_seq) = after_seq.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let (table_start, _) = history_table_bounds(schema.id);
+        let mut start = Vec::with_capacity(13);
+        start.push(b'h');
+        start.extend_from_slice(&schema.id.to_be_bytes());
+        start.extend_from_slice(&next_seq.to_be_bytes());
+        let end = prefix_end(&table_start);
+        let pairs = self.store.scan(&start, &end)?;
+        let mut out = Vec::new();
+        for (key, value) in pairs {
+            let (seq, _encoded_pk) = decode_history_key(&key)?;
+            let op_byte = *value.first().ok_or_else(|| {
+                SchemaError::CorruptCatalog("empty history record value".to_string())
+            })?;
+            let (op, mut row) = decode_history_value(op_byte, &value[1..])?;
+            if row.len() > schema.columns.len() {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "history row has {} columns but table \"{}\" has {}",
+                    row.len(),
+                    schema.name,
+                    schema.columns.len()
+                )));
+            }
+            row.resize(schema.columns.len(), Value::Null);
+            out.push(HistoryRecord { seq, op, row });
+        }
+        Ok(out)
+    }
+
     /// Append-only history records for one primary key, oldest first.
     pub fn row_history(
         &self,

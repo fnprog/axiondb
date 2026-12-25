@@ -11,30 +11,40 @@ pub mod error;
 pub mod manifest;
 pub mod query;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet};
 
 use axion_columnar::{
     aggregate, filter_batch_expr, hash_group_by_aggregate, pivot_rows_to_batch,
-    read_segment_projected, sort_batch, take_batch, top_k_batch, write_segment, ColumnBatch,
+    read_segment_projected, sort_batch, take_batch, top_k_batch, write_segment, ColumnArray,
+    ColumnBatch, NullBitmap,
 };
 use axion_hal::{crc32c, Environment, StorageFile};
-use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine, TableSchema, Value};
+use axion_schema::{
+    cmp_value, codec, ColumnType, HistoryOp, QueryResult, RowFilter, SchemaError, TableEngine,
+    TableSchema, Value,
+};
+
+pub mod sql;
 
 pub use error::{HybridError, HybridResult};
-pub use manifest::ProjectionManifest;
+pub use manifest::{ColumnZoneMap, ProjectionManifest, SegmentMeta};
 pub use query::{
     AggFunc, AnalyticalQuery, AnalyticalResult, BatchScanResult, ColumnBatch as ColumnarBatch,
     ColumnPredicate, FilterExpr, ReadConsistency, ReadPath, RouteReason, SelectRoute, SortKey,
+    SqlQueryResult,
 };
+pub use sql::{plan_sql as plan_analytical_sql, SqlPlan};
 
 use manifest::{
-    fingerprint_rows, manifest_path, schema_crc, segment_path, segment_prefix,
-    validate_rows_materializable, validate_segment_path,
+    compute_zone_maps, extend_rows_hash_state, fingerprint_rows, fingerprint_rows_v1,
+    finish_row_fingerprint, manifest_path, rows_hash_state, schema_crc, segment_path,
+    segment_prefix, validate_rows_materializable, validate_segment_path,
 };
 use query::{
     apply_limit, batch_to_rows, remap_agg, remap_filter, row_eval_aggregate, row_eval_rows,
     row_matches_filter, sort_rows, validate_filter_indices, validate_query, QueryMeta,
 };
+use sql::plan_sql as build_sql_plan;
 
 /// Automatic refresh triggers evaluated on analytical reads / `refresh_if_due`.
 ///
@@ -96,6 +106,8 @@ pub struct ProjectionVerification {
     pub columns_match: bool,
     pub segment_crc: u32,
     pub segment_len: u64,
+    pub segment_count: usize,
+    pub total_segment_bytes: u64,
 }
 
 pub struct HybridTable<E: Environment> {
@@ -245,7 +257,9 @@ impl<E: Environment> HybridTable<E> {
                             "manifest table name mismatch".to_string(),
                         ));
                     }
-                    validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
+                    for seg in &manifest.segments {
+                        validate_segment_path(&seg.file, &self.prefix, &self.table)?;
+                    }
                     Ok(manifest)
                 });
                 match decoded {
@@ -275,7 +289,9 @@ impl<E: Environment> HybridTable<E> {
             return Ok(ProjectionStatus::Missing);
         }
         let manifest = self.manifest.clone().unwrap();
-        validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
+        for seg in &manifest.segments {
+            validate_segment_path(&seg.file, &self.prefix, &self.table)?;
+        }
         let schema = match self.engine.get_table(&self.table) {
             Ok(schema) => schema,
             Err(SchemaError::TableNotFound(_)) => {
@@ -308,37 +324,49 @@ impl<E: Environment> HybridTable<E> {
                 current: current_rows,
             }));
         }
-        let seg = manifest.segment_file.clone();
-        let expected_len = manifest.segment_len;
-        let check = self.with_env(move |env| -> HybridResult<Option<u64>> {
-            if !env.file_exists(&seg) {
-                return Ok(Some(u64::MAX));
+        let segments: Vec<(String, u64)> = manifest
+            .segments
+            .iter()
+            .map(|s| (s.file.clone(), s.len))
+            .collect();
+        let segments_for_env = segments.clone();
+        let checks = self.with_env(move |env| -> HybridResult<Vec<(bool, u64)>> {
+            let mut out = Vec::with_capacity(segments_for_env.len());
+            for (seg, expected_len) in &segments_for_env {
+                if !env.file_exists(seg) {
+                    out.push((false, *expected_len));
+                    continue;
+                }
+                let file = env.open_file(seg).map_err(|e| {
+                    HybridError::CorruptProjection(format!("segment open failed: {e}"))
+                })?;
+                let len = file.len().map_err(|e| {
+                    HybridError::CorruptProjection(format!("segment len failed: {e}"))
+                })?;
+                out.push((true, len));
             }
-            let file = env
-                .open_file(&seg)
-                .map_err(|e| HybridError::CorruptProjection(format!("segment open failed: {e}")))?;
-            let len = file
-                .len()
-                .map_err(|e| HybridError::CorruptProjection(format!("segment len failed: {e}")))?;
-            Ok(Some(len))
+            Ok(out)
         })?;
-        match check {
-            Some(u64::MAX) => Ok(ProjectionStatus::Stale(StaleReason::SegmentMissing)),
-            Some(actual) if actual != expected_len => {
-                Ok(ProjectionStatus::Stale(StaleReason::SegmentLength {
-                    manifest: expected_len,
-                    actual,
-                }))
+        for ((exists, actual), (_, expected)) in checks.into_iter().zip(&segments) {
+            if !exists {
+                return Ok(ProjectionStatus::Stale(StaleReason::SegmentMissing));
             }
-            _ => Ok(ProjectionStatus::Fresh {
-                history_seq: manifest.history_seq,
-                row_count: manifest.row_count,
-            }),
+            if actual != *expected {
+                return Ok(ProjectionStatus::Stale(StaleReason::SegmentLength {
+                    manifest: *expected,
+                    actual,
+                }));
+            }
         }
+        Ok(ProjectionStatus::Fresh {
+            history_seq: manifest.history_seq,
+            row_count: manifest.row_count,
+        })
     }
 
-    /// Materializes the current committed row state into a new `.axcol` segment and
-    /// atomically swaps the sidecar manifest.
+    /// Full materialization/compaction: scans the current committed row state, writes one new
+    /// `.axcol` segment (with zone maps), atomically swaps the sidecar manifest, then removes
+    /// unreferenced old segments and stale temp files.
     pub fn refresh(&mut self) -> HybridResult<ProjectionManifest> {
         if self.engine.any_transaction_active() {
             return Err(HybridError::TransactionActive);
@@ -350,7 +378,8 @@ impl<E: Environment> HybridTable<E> {
         let all_indices: Vec<usize> = (0..schema.columns.len()).collect();
         let batch = pivot_rows_to_batch(&schema, &rows, &all_indices);
         let row_count = rows.len() as u64;
-        let row_fingerprint = fingerprint_rows(&rows);
+        let state = rows_hash_state(&rows);
+        let row_fingerprint = finish_row_fingerprint(state, row_count);
         let schema_crc = schema_crc(&schema);
         let table_id = schema.id;
         let columns: Vec<(String, ColumnType)> = schema
@@ -359,39 +388,9 @@ impl<E: Environment> HybridTable<E> {
             .map(|c| (c.name.clone(), c.col_type))
             .collect();
         let seg_path = segment_path(&self.prefix, &self.table, history_seq, row_fingerprint);
-        let seg_path_for_write = seg_path.clone();
-
         let (segment_len, segment_crc, built_at_ticks) =
-            self.with_env(move |env| -> HybridResult<(u64, u32, u64)> {
-                write_segment(env, &seg_path_for_write, &batch).map_err(|e| {
-                    HybridError::Io(axion_hal::IoError::InvalidInput(format!(
-                        "segment write failed: {e}"
-                    )))
-                })?;
-                let file = env.open_file(&seg_path_for_write).map_err(|e| {
-                    HybridError::Io(axion_hal::IoError::InvalidInput(format!(
-                        "segment verify open failed: {e}"
-                    )))
-                })?;
-                let len = file.len().map_err(|e| {
-                    HybridError::Io(axion_hal::IoError::InvalidInput(format!(
-                        "segment verify len failed: {e}"
-                    )))
-                })?;
-                let len_usize = usize::try_from(len).map_err(|_| {
-                    HybridError::Io(axion_hal::IoError::InvalidInput(
-                        "segment too large".to_string(),
-                    ))
-                })?;
-                let mut bytes = vec![0u8; len_usize];
-                file.read_exact_at(0, &mut bytes).map_err(|e| {
-                    HybridError::Io(axion_hal::IoError::InvalidInput(format!(
-                        "segment verify read failed: {e}"
-                    )))
-                })?;
-                Ok((len, crc32c(&bytes), env.now().as_ticks()))
-            })?;
-
+            self.write_batch_segment(&seg_path, &batch)?;
+        let zone_maps = compute_zone_maps(&batch);
         let manifest = ProjectionManifest {
             format_version: manifest::MANIFEST_FORMAT_VERSION,
             table: self.table.clone(),
@@ -401,27 +400,197 @@ impl<E: Environment> HybridTable<E> {
             row_count,
             row_fingerprint,
             built_at_ticks,
-            segment_file: seg_path.clone(),
-            segment_len,
-            segment_crc,
+            row_hash_state: Some(state),
+            last_pk: rows.last().map(|row| row[schema.pk_idx].clone()),
+            segments: vec![SegmentMeta {
+                file: seg_path.clone(),
+                len: segment_len,
+                crc: segment_crc,
+                row_count,
+                history_seq,
+                row_fingerprint,
+                zone_maps,
+            }],
             columns,
         };
+        self.commit_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
+    /// Compaction: rewrite all segments as one full segment (same as `refresh` on the
+    /// authoritative row store).
+    pub fn compact(&mut self) -> HybridResult<ProjectionManifest> {
+        self.refresh()
+    }
+
+    /// Incremental append refresh: when the committed history since the manifest contains only
+    /// inserts whose primary keys extend the scan order, writes one delta `.axcol` segment and
+    /// appends it to the manifest. Returns `Ok(None)` when a full `refresh()`/`compact()` is
+    /// required (updates/deletes, insert interleaving keys, schema/table change, v1 manifest,
+    /// or a structurally invalid/absent projection).
+    pub fn refresh_incremental(&mut self) -> HybridResult<Option<ProjectionManifest>> {
+        if self.engine.any_transaction_active() {
+            return Err(HybridError::TransactionActive);
+        }
+        let Some(manifest) = self.manifest.clone() else {
+            return Ok(None);
+        };
+        match self.projection_status()? {
+            ProjectionStatus::Fresh { .. } => return Ok(Some(manifest)),
+            ProjectionStatus::Stale(StaleReason::HistorySeq { manifest: m_seq, current }) => {
+                if current < m_seq {
+                    return Ok(None);
+                }
+            }
+            ProjectionStatus::Stale(_) => return Ok(None),
+            ProjectionStatus::Missing => return Ok(None),
+        }
+        if manifest.format_version != manifest::MANIFEST_FORMAT_VERSION {
+            return Ok(None);
+        }
+        let Some(old_state) = manifest.row_hash_state else {
+            return Ok(None);
+        };
+        let schema = self.engine.get_table(&self.table)?;
+        let current_seq = self.engine.current_history_seq()?;
+        if current_seq <= manifest.history_seq {
+            return Ok(Some(manifest));
+        }
+        let current_row_count = self.engine.table_row_count(&self.table)?;
+        let records = self.engine.history_after(&self.table, manifest.history_seq)?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let mut delta_rows = Vec::with_capacity(records.len());
+        let mut prev_key: Option<Vec<u8>> = manifest
+            .last_pk
+            .as_ref()
+            .map(|pk| codec::encode_key_value(pk));
+        for record in records {
+            if record.op != HistoryOp::Insert {
+                return Ok(None);
+            }
+            let pk = &record.row[schema.pk_idx];
+            let key = codec::encode_key_value(pk);
+            if let Some(prev) = &prev_key {
+                if key <= *prev {
+                    // New key sorts before the existing tail; concatenation would not match
+                    // row scan order, so require a full refresh/compaction.
+                    return Ok(None);
+                }
+            }
+            prev_key = Some(key);
+            delta_rows.push(record.row);
+        }
+        if delta_rows.is_empty()
+            || manifest
+                .row_count
+                .checked_add(delta_rows.len() as u64)
+                != Some(current_row_count)
+        {
+            return Ok(None);
+        }
+        validate_rows_materializable(&schema, &delta_rows)?;
+        let all_indices: Vec<usize> = (0..schema.columns.len()).collect();
+        let delta_batch = pivot_rows_to_batch(&schema, &delta_rows, &all_indices);
+        let delta_fp = fingerprint_rows(&delta_rows);
+        let seg_path = segment_path(&self.prefix, &self.table, current_seq, delta_fp);
+        let (segment_len, segment_crc, built_at_ticks) =
+            self.write_batch_segment(&seg_path, &delta_batch)?;
+        let zone_maps = compute_zone_maps(&delta_batch);
+        let new_state = extend_rows_hash_state(old_state, &delta_rows);
+        let new_count = manifest.row_count + delta_rows.len() as u64;
+        let new_fp = finish_row_fingerprint(new_state, new_count);
+        let last_pk = delta_rows
+            .last()
+            .map(|row| row[schema.pk_idx].clone())
+            .or(manifest.last_pk.clone());
+        let mut new_manifest = manifest;
+        new_manifest.history_seq = current_seq;
+        new_manifest.row_count = new_count;
+        new_manifest.row_fingerprint = new_fp;
+        new_manifest.built_at_ticks = built_at_ticks;
+        new_manifest.row_hash_state = Some(new_state);
+        new_manifest.last_pk = last_pk;
+        new_manifest.segments.push(SegmentMeta {
+            file: seg_path,
+            len: segment_len,
+            crc: segment_crc,
+            row_count: delta_rows.len() as u64,
+            history_seq: current_seq,
+            row_fingerprint: delta_fp,
+            zone_maps,
+        });
+        self.commit_manifest(&new_manifest)?;
+        Ok(Some(new_manifest))
+    }
+
+    /// Tries incremental refresh and falls back to full refresh/compaction.
+    pub fn refresh_adaptive(&mut self) -> HybridResult<ProjectionManifest> {
+        if let Some(manifest) = self.refresh_incremental()? {
+            Ok(manifest)
+        } else {
+            self.refresh()
+        }
+    }
+
+    fn write_batch_segment(
+        &mut self,
+        seg_path: &str,
+        batch: &ColumnBatch,
+    ) -> HybridResult<(u64, u32, u64)> {
+        let seg_path = seg_path.to_string();
+        let batch = batch.clone();
+        self.with_env(move |env| -> HybridResult<(u64, u32, u64)> {
+            write_segment(env, &seg_path, &batch).map_err(|e| {
+                HybridError::Io(axion_hal::IoError::InvalidInput(format!(
+                    "segment write failed: {e}"
+                )))
+            })?;
+            let file = env.open_file(&seg_path).map_err(|e| {
+                HybridError::Io(axion_hal::IoError::InvalidInput(format!(
+                    "segment verify open failed: {e}"
+                )))
+            })?;
+            let len = file.len().map_err(|e| {
+                HybridError::Io(axion_hal::IoError::InvalidInput(format!(
+                    "segment verify len failed: {e}"
+                )))
+            })?;
+            let len_usize = usize::try_from(len).map_err(|_| {
+                HybridError::Io(axion_hal::IoError::InvalidInput(
+                    "segment too large".to_string(),
+                ))
+            })?;
+            let mut bytes = vec![0u8; len_usize];
+            file.read_exact_at(0, &mut bytes).map_err(|e| {
+                HybridError::Io(axion_hal::IoError::InvalidInput(format!(
+                    "segment verify read failed: {e}"
+                )))
+            })?;
+            Ok((len, crc32c(&bytes), env.now().as_ticks()))
+        })
+    }
+
+    fn commit_manifest(&mut self, manifest: &ProjectionManifest) -> HybridResult<()> {
         let encoded = manifest.encode();
         let m_path = manifest_path(&self.prefix, &self.table);
         let seg_prefix = segment_prefix(&self.prefix, &self.table);
-        let new_seg = seg_path.clone();
+        let keep: BTreeSet<String> = manifest
+            .segments
+            .iter()
+            .map(|s| s.file.clone())
+            .collect();
         self.with_env(move |env| -> HybridResult<()> {
             atomic_write_file(env, &m_path, &encoded)?;
-            // Post-commit cleanup only: unreferenced old segments and stale temps.
+            // Post-commit cleanup only: unreferenced segments and stale temps.
             let paths: Vec<String> = env.list_files();
             let manifest_tmp = format!("{m_path}.tmp");
             for path in paths {
-                if path == new_seg {
-                    continue;
-                }
                 if path == manifest_tmp
                     || (path.starts_with(&seg_prefix)
-                        && (path.ends_with(".axcol") || path.ends_with(".tmp")))
+                        && (path.ends_with(".axcol") || path.ends_with(".tmp"))
+                        && !keep.contains(&path))
                 {
                     let _ = env.remove_file(&path);
                 }
@@ -430,7 +599,7 @@ impl<E: Environment> HybridTable<E> {
         })?;
         self.manifest = Some(manifest.clone());
         self.manifest_error = None;
-        Ok(manifest)
+        Ok(())
     }
 
     /// Rebuilds an existing stale projection when the configured policy is due.
@@ -444,14 +613,14 @@ impl<E: Environment> HybridTable<E> {
         }
         let Some(manifest) = self.manifest.clone() else {
             if self.manifest_error.is_some() {
-                self.refresh()?;
+                self.refresh_adaptive()?;
                 return Ok(true);
             }
             return Ok(false);
         };
         let due = self.policy_due(&manifest, &status)?;
         if due {
-            self.refresh()?;
+            self.refresh_adaptive()?;
             Ok(true)
         } else {
             Ok(false)
@@ -580,6 +749,147 @@ impl<E: Environment> HybridTable<E> {
         self.choose_path(consistency, true)
     }
 
+    /// Plans SQL against this hybrid table without executing it.
+    pub fn plan_sql(&mut self, sql: &str) -> HybridResult<SqlPlan> {
+        let schema = self.engine.get_table(&self.table)?;
+        Ok(build_sql_plan(&schema, &self.table, sql))
+    }
+
+    /// Executes a SQL query with `Auto` consistency: simple analytical SELECTs run over fresh
+    /// columnar segments; ineligible shapes, stale/missing/corrupt projections, and active
+    /// transactions fall back to the authoritative row SQL engine. The result reports
+    /// `path`/`reason`/`snapshot_seq` plus the planner fallback reason when applicable.
+    pub fn query_sql(&mut self, sql: &str) -> HybridResult<SqlQueryResult> {
+        self.query_sql_with_row_filters(sql, &[], ReadConsistency::Auto)
+    }
+
+    /// Same as `query_sql` with an explicit consistency mode. `Columnar` returns
+    /// `HybridError::Unsupported` for SQL shapes outside the analytical subset or with row
+    /// filters, and projection errors instead of falling back.
+    pub fn query_sql_with_consistency(
+        &mut self,
+        sql: &str,
+        consistency: ReadConsistency,
+    ) -> HybridResult<SqlQueryResult> {
+        self.query_sql_with_row_filters(sql, &[], consistency)
+    }
+
+    /// Executes SQL with row-level security filters. Non-empty filters force row execution
+    /// (`RouteReason::RowFilters`); strict `Columnar` consistency rejects them explicitly.
+    pub fn query_sql_with_row_filters(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+        consistency: ReadConsistency,
+    ) -> HybridResult<SqlQueryResult> {
+        let schema = self.engine.get_table(&self.table)?;
+        if !row_filters.is_empty() {
+            if consistency == ReadConsistency::Columnar {
+                return Err(HybridError::Unsupported(
+                    "row filters require row SQL execution".to_string(),
+                ));
+            }
+            return self.row_query(
+                sql,
+                row_filters,
+                RouteReason::RowFilters,
+                None,
+                Some("row filters force row fallback".to_string()),
+            );
+        }
+        let plan = build_sql_plan(&schema, &self.table, sql);
+        match plan {
+            SqlPlan::RowFallback { reason } => {
+                if consistency == ReadConsistency::Columnar {
+                    return Err(HybridError::Unsupported(format!(
+                        "SQL shape is not eligible for columnar execution: {reason}"
+                    )));
+                }
+                let route_reason = if consistency == ReadConsistency::Row {
+                    RouteReason::ForcedRow
+                } else {
+                    RouteReason::SqlIneligible
+                };
+                self.row_query(sql, &[], route_reason, None, Some(reason))
+            }
+            SqlPlan::Analytical {
+                query,
+                output_columns,
+            } => {
+                if consistency == ReadConsistency::Row {
+                    return self.row_query(sql, &[], RouteReason::ForcedRow, None, None);
+                }
+                let meta = validate_query(&schema, &query)?;
+                let route = self.choose_path(consistency, true)?;
+                if route.path == ReadPath::Row {
+                    return self.row_query(sql, &[], route.reason, None, None);
+                }
+                match self.columnar_eval(&schema, &meta, &query) {
+                    Ok(rows) => Ok(SqlQueryResult {
+                        columns: output_columns,
+                        rows,
+                        path: ReadPath::Columnar,
+                        reason: route.reason,
+                        snapshot_seq: route.snapshot_seq,
+                        fallback_reason: None,
+                    }),
+                    Err(err)
+                        if consistency == ReadConsistency::Auto
+                            && err.is_projection_error() =>
+                    {
+                        self.row_query(
+                            sql,
+                            &[],
+                            RouteReason::ProjectionCorrupt,
+                            None,
+                            Some(err.to_string()),
+                        )
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    fn row_query(
+        &mut self,
+        sql: &str,
+        row_filters: &[RowFilter],
+        reason: RouteReason,
+        _snapshot_seq: Option<u64>,
+        fallback_reason: Option<String>,
+    ) -> HybridResult<SqlQueryResult> {
+        let results = if row_filters.is_empty() {
+            self.engine.execute_sql(sql)?
+        } else {
+            self.engine.execute_sql_with_row_filters(sql, row_filters)?
+        };
+        if results.len() != 1 {
+            return Err(HybridError::InvalidQuery(format!(
+                "query_sql expects exactly one SELECT statement, got {} results",
+                results.len()
+            )));
+        }
+        match results.into_iter().next().unwrap() {
+            QueryResult::Rows {
+                columns, rows, ..
+            } => {
+                let snapshot_seq = self.engine.current_history_seq()?;
+                Ok(SqlQueryResult {
+                    columns,
+                    rows,
+                    path: ReadPath::Row,
+                    reason,
+                    snapshot_seq,
+                    fallback_reason,
+                })
+            }
+            QueryResult::Command { tag } => Err(HybridError::InvalidQuery(format!(
+                "query_sql expected a SELECT result, got command {tag}"
+            ))),
+        }
+    }
+
     /// Row-store scan (authoritative path). Also works inside explicit transactions.
     pub fn scan_rows(&mut self) -> HybridResult<Vec<Vec<Value>>> {
         Ok(self.engine.scan_table(&self.table)?)
@@ -650,24 +960,14 @@ impl<E: Environment> HybridTable<E> {
             .manifest
             .clone()
             .ok_or(HybridError::MissingProjection)?;
-        validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
         let mut needed = BTreeSet::new();
         needed.extend(proj_idx.iter().copied());
         needed.extend(filter_cols.iter().copied());
         let load_cols: Vec<usize> = needed.into_iter().collect();
         let map = source_to_loaded(schema.columns.len(), &load_cols);
-        let batch = self.load_columnar_batch(&manifest, schema, &load_cols)?;
+        let batch = self.load_combined_filtered(&manifest, schema, &load_cols, filter)?;
         let proj_loaded: Vec<usize> = proj_idx.iter().map(|&c| map[c]).collect();
-        let projected = select_batch_columns(&batch, &proj_loaded);
-        let output = match filter {
-            Some(expr) => {
-                let remapped = remap_filter(expr, &map);
-                let selection = filter_batch_expr(&batch, &remapped);
-                take_batch(&projected, &selection)?
-            }
-            None => projected,
-        };
-        Ok(output)
+        Ok(select_batch_columns(&batch, &proj_loaded))
     }
 
     /// Analytical scan with projection/filter/aggregate/top-K. Row path is an independent
@@ -729,7 +1029,6 @@ impl<E: Environment> HybridTable<E> {
             .manifest
             .clone()
             .ok_or(HybridError::MissingProjection)?;
-        validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
         let mut needed = BTreeSet::new();
         if meta.aggregation {
             for &c in &query.group_by {
@@ -750,14 +1049,7 @@ impl<E: Environment> HybridTable<E> {
         }
         let load_cols: Vec<usize> = needed.into_iter().collect();
         let map = source_to_loaded(schema.columns.len(), &load_cols);
-        let batch = self.load_columnar_batch(&manifest, schema, &load_cols)?;
-        let selection = match &query.filter {
-            Some(expr) => {
-                let remapped = remap_filter(expr, &map);
-                Some(filter_batch_expr(&batch, &remapped))
-            }
-            None => None,
-        };
+        let batch = self.load_combined_filtered(&manifest, schema, &load_cols, query.filter.as_ref())?;
 
         if meta.aggregation {
             let mapped_aggs: Vec<AggFunc> = query
@@ -766,16 +1058,11 @@ impl<E: Environment> HybridTable<E> {
                 .map(|&agg| remap_agg(agg, &map))
                 .collect();
             let mut rows: Vec<Vec<Value>> = if query.group_by.is_empty() {
-                let values = aggregate(&batch, selection.as_deref(), &mapped_aggs);
+                let values = aggregate(&batch, None, &mapped_aggs);
                 vec![values]
             } else {
                 let group_loaded: Vec<usize> = query.group_by.iter().map(|&c| map[c]).collect();
-                let pairs = hash_group_by_aggregate(
-                    &batch,
-                    &group_loaded,
-                    selection.as_deref(),
-                    &mapped_aggs,
-                );
+                let pairs = hash_group_by_aggregate(&batch, &group_loaded, None, &mapped_aggs);
                 pairs
                     .into_iter()
                     .map(|(mut key, values)| {
@@ -791,34 +1078,33 @@ impl<E: Environment> HybridTable<E> {
 
         let proj_loaded: Vec<usize> = meta.projection.iter().map(|&c| map[c]).collect();
         let projected = select_batch_columns(&batch, &proj_loaded);
-        let filtered = match selection {
-            Some(sel) => take_batch(&projected, &sel)?,
-            None => projected,
-        };
         let final_batch = if !meta.order_by.is_empty() {
             if let Some(k) = query.limit {
-                top_k_batch(&filtered, &meta.order_by, k)?
+                top_k_batch(&projected, &meta.order_by, k)?
             } else {
-                sort_batch(&filtered, &meta.order_by)?
+                sort_batch(&projected, &meta.order_by)?
             }
         } else if let Some(k) = query.limit {
-            if k < filtered.num_rows {
+            if k < projected.num_rows {
                 let selection: Vec<usize> = (0..k).collect();
-                take_batch(&filtered, &selection)?
+                take_batch(&projected, &selection)?
             } else {
-                filtered
+                projected
             }
         } else {
-            filtered
+            projected
         };
         Ok(batch_to_rows(&final_batch))
     }
 
-    fn load_columnar_batch(
+    /// Loads and filters requested source columns across all manifest segments in order.
+    /// Segments whose zone maps prove no row can match `filter` are skipped without reading.
+    fn load_combined_filtered(
         &mut self,
         manifest: &ProjectionManifest,
         schema: &TableSchema,
         load_cols: &[usize],
+        filter: Option<&FilterExpr>,
     ) -> HybridResult<ColumnBatch> {
         let names: Vec<String> = load_cols
             .iter()
@@ -831,28 +1117,54 @@ impl<E: Environment> HybridTable<E> {
                 (col.name.clone(), col.col_type)
             })
             .collect();
-        self.load_segment_expected(manifest, &names, &expected)
+        let map = source_to_loaded(schema.columns.len(), load_cols);
+        let mut batches = Vec::new();
+        for seg in &manifest.segments {
+            validate_segment_path(&seg.file, &self.prefix, &self.table)?;
+            if let Some(expr) = filter {
+                if !segment_may_match(seg, expr, schema) {
+                    continue;
+                }
+            }
+            let batch = self.load_segment_batch(seg, schema, &names, &expected)?;
+            let filtered = match filter {
+                Some(expr) => {
+                    let remapped = remap_filter(expr, &map);
+                    let selection = filter_batch_expr(&batch, &remapped);
+                    take_batch(&batch, &selection)?
+                }
+                None => batch,
+            };
+            batches.push(filtered);
+        }
+        concat_batches(&batches, &names, &expected)
     }
 
-    fn load_segment_expected(
+    fn load_segment_batch(
         &mut self,
-        manifest: &ProjectionManifest,
+        seg: &SegmentMeta,
+        schema: &TableSchema,
         names: &[String],
         expected: &[(String, ColumnType)],
     ) -> HybridResult<ColumnBatch> {
-        validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
-        let seg = manifest.segment_file.clone();
-        let expected_len = manifest.segment_len;
-        let expected_crc = manifest.segment_crc;
+        validate_segment_path(&seg.file, &self.prefix, &self.table)?;
+        if seg.zone_maps.len() != 0 && seg.zone_maps.len() != schema.columns.len() {
+            return Err(HybridError::CorruptProjection(
+                "segment zone map count does not match schema".to_string(),
+            ));
+        }
+        let path = seg.file.clone();
+        let expected_len = seg.len;
+        let expected_crc = seg.crc;
         let name_refs: Vec<String> = names.to_vec();
         let batch = self.with_env(move |env| -> HybridResult<ColumnBatch> {
-            if !env.file_exists(&seg) {
+            if !env.file_exists(&path) {
                 return Err(HybridError::CorruptProjection(format!(
-                    "segment file {seg} is missing"
+                    "segment file {path} is missing"
                 )));
             }
             let file = env
-                .open_file(&seg)
+                .open_file(&path)
                 .map_err(|e| HybridError::CorruptProjection(format!("segment open failed: {e}")))?;
             let len = file
                 .len()
@@ -873,7 +1185,7 @@ impl<E: Environment> HybridTable<E> {
                 ));
             }
             let refs: Vec<&str> = name_refs.iter().map(|s| s.as_str()).collect();
-            read_segment_projected(env, &seg, &refs)
+            read_segment_projected(env, &path, &refs)
                 .map_err(|e| HybridError::CorruptProjection(format!("segment decode failed: {e}")))
         })?;
         if batch.schema != expected {
@@ -893,9 +1205,9 @@ impl<E: Environment> HybridTable<E> {
         Ok(columnar.columns == row.columns && columnar.rows == row.rows)
     }
 
-    /// Full row/columnar verification oracle: reloads the segment, checks its manifest
-    /// checksum and schema, and compares every row plus history sequence and fingerprints
-    /// against the live row store.
+    /// Full row/columnar verification oracle: reloads every segment, checks manifest checksums
+    /// and schema, and compares every row plus history sequence and fingerprints against the
+    /// live row store.
     pub fn verify_projection(&mut self) -> HybridResult<ProjectionVerification> {
         let manifest = match self.manifest.clone() {
             Some(manifest) => manifest,
@@ -906,17 +1218,27 @@ impl<E: Environment> HybridTable<E> {
                 return Err(HybridError::MissingProjection);
             }
         };
-        validate_segment_path(&manifest.segment_file, &self.prefix, &self.table)?;
+        for seg in &manifest.segments {
+            validate_segment_path(&seg.file, &self.prefix, &self.table)?;
+        }
         let schema = self.engine.get_table(&self.table)?;
         let current_history_seq = self.engine.current_history_seq()?;
         let rows = self.engine.scan_table(&self.table)?;
         let current_schema_crc = schema_crc(&schema);
-        let current_row_fingerprint = fingerprint_rows(&rows);
+        let current_row_fingerprint = if manifest.format_version == 1 {
+            fingerprint_rows_v1(&rows)
+        } else {
+            fingerprint_rows(&rows)
+        };
         let columns_match = schema_columns_match(&schema, &manifest.columns);
-        let names: Vec<String> = manifest.columns.iter().map(|(n, _)| n.clone()).collect();
-        let seg_batch = self.load_segment_expected(&manifest, &names, &manifest.columns)?;
+        let all_cols: Vec<usize> = (0..schema.columns.len()).collect();
+        let seg_batch = self.load_combined_filtered(&manifest, &schema, &all_cols, None)?;
         let seg_rows = batch_to_rows(&seg_batch);
-        let segment_row_fingerprint = fingerprint_rows(&seg_rows);
+        let segment_row_fingerprint = if manifest.format_version == 1 {
+            fingerprint_rows_v1(&seg_rows)
+        } else {
+            fingerprint_rows(&seg_rows)
+        };
         let rows_match = seg_rows == rows;
         let row_count = rows.len() as u64;
         let mut reasons = Vec::new();
@@ -942,6 +1264,7 @@ impl<E: Environment> HybridTable<E> {
             reasons.push("columnar rows differ from row store");
         }
         let matches = reasons.is_empty();
+        let first_crc = manifest.segments.first().map_or(0, |s| s.crc);
         Ok(ProjectionVerification {
             matches,
             reason: reasons.join("; "),
@@ -956,9 +1279,277 @@ impl<E: Environment> HybridTable<E> {
             segment_row_fingerprint,
             rows_match,
             columns_match,
-            segment_crc: manifest.segment_crc,
-            segment_len: manifest.segment_len,
+            segment_crc: first_crc,
+            segment_len: manifest.total_segment_bytes(),
+            segment_count: manifest.segments.len(),
+            total_segment_bytes: manifest.total_segment_bytes(),
         })
+    }
+}
+
+/// Conservative zone-map filter pruning: false only when no row in the segment can match.
+fn segment_may_match(seg: &SegmentMeta, expr: &FilterExpr, schema: &TableSchema) -> bool {
+    if seg.zone_maps.len() != schema.columns.len() {
+        return true;
+    }
+    if seg.row_count == 0 {
+        return false;
+    }
+    expr_may_match(expr, &seg.zone_maps, seg.row_count)
+}
+
+fn expr_may_match(expr: &FilterExpr, zones: &[ColumnZoneMap], row_count: u64) -> bool {
+    match expr {
+        FilterExpr::Pred(pred) => zone_pred_may_match(pred, zones, row_count),
+        FilterExpr::And(children) => children
+            .iter()
+            .all(|c| expr_may_match(c, zones, row_count)),
+        FilterExpr::Or(children) => children
+            .iter()
+            .any(|c| expr_may_match(c, zones, row_count)),
+        FilterExpr::Not(_) => true,
+    }
+}
+
+fn zone_pred_may_match(
+    pred: &ColumnPredicate,
+    zones: &[ColumnZoneMap],
+    row_count: u64,
+) -> bool {
+    let col = match pred {
+        ColumnPredicate::Eq(c, _)
+        | ColumnPredicate::Neq(c, _)
+        | ColumnPredicate::Lt(c, _)
+        | ColumnPredicate::Le(c, _)
+        | ColumnPredicate::Gt(c, _)
+        | ColumnPredicate::Ge(c, _)
+        | ColumnPredicate::IsNull(c)
+        | ColumnPredicate::IsNotNull(c) => *c,
+    };
+    let Some(zone) = zones.get(col) else {
+        return true;
+    };
+    match pred {
+        ColumnPredicate::IsNull(_) => zone.null_count > 0,
+        ColumnPredicate::IsNotNull(_) => zone.null_count < row_count,
+        ColumnPredicate::Eq(_, rhs)
+        | ColumnPredicate::Neq(_, rhs)
+        | ColumnPredicate::Lt(_, rhs)
+        | ColumnPredicate::Le(_, rhs)
+        | ColumnPredicate::Gt(_, rhs)
+        | ColumnPredicate::Ge(_, rhs) => {
+            if rhs.is_null() {
+                return false;
+            }
+            if zone.null_count == row_count {
+                return false;
+            }
+            let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+                return true;
+            };
+            match pred {
+                ColumnPredicate::Eq(_, _) => {
+                    cmp_value(rhs, min) != std::cmp::Ordering::Less
+                        && cmp_value(rhs, max) != std::cmp::Ordering::Greater
+                }
+                ColumnPredicate::Neq(_, _) => {
+                    !(zone.null_count == 0
+                        && cmp_value(min, max) == std::cmp::Ordering::Equal
+                        && cmp_value(min, rhs) == std::cmp::Ordering::Equal)
+                }
+                ColumnPredicate::Lt(_, _) => {
+                    cmp_value(min, rhs) == std::cmp::Ordering::Less
+                }
+                ColumnPredicate::Le(_, _) => {
+                    cmp_value(min, rhs) != std::cmp::Ordering::Greater
+                }
+                ColumnPredicate::Gt(_, _) => {
+                    cmp_value(max, rhs) == std::cmp::Ordering::Greater
+                }
+                ColumnPredicate::Ge(_, _) => {
+                    cmp_value(max, rhs) != std::cmp::Ordering::Less
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+fn concat_batches(
+    batches: &[ColumnBatch],
+    _names: &[String],
+    expected: &[(String, ColumnType)],
+) -> HybridResult<ColumnBatch> {
+    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+    let mut columns = Vec::with_capacity(expected.len());
+    for (col_idx, (_, col_type)) in expected.iter().enumerate() {
+        let arrays: Vec<&ColumnArray> = batches
+            .iter()
+            .map(|b| {
+                b.columns.get(col_idx).ok_or_else(|| {
+                    HybridError::CorruptProjection(
+                        "segment batch missing requested column".to_string(),
+                    )
+                })
+            })
+            .collect::<HybridResult<Vec<_>>>()?;
+        columns.push(concat_arrays(&arrays, *col_type)?);
+    }
+    Ok(ColumnBatch::new(expected.to_vec(), columns, total_rows))
+}
+
+fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<ColumnArray> {
+    let mismatch = || {
+        HybridError::CorruptProjection(
+            "segment column array type does not match schema".to_string(),
+        )
+    };
+    match col_type {
+        ColumnType::Int => {
+            let mut values = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let ColumnArray::Int64 {
+                    values: v,
+                    validity: val,
+                } = arr
+                else {
+                    return Err(mismatch());
+                };
+                for row in 0..v.len() {
+                    values.push(v[row]);
+                    validity.push(val.is_valid(row));
+                }
+            }
+            Ok(ColumnArray::Int64 { values, validity })
+        }
+        ColumnType::Float => {
+            let mut values = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let ColumnArray::Float64 {
+                    values: v,
+                    validity: val,
+                } = arr
+                else {
+                    return Err(mismatch());
+                };
+                for row in 0..v.len() {
+                    values.push(v[row]);
+                    validity.push(val.is_valid(row));
+                }
+            }
+            Ok(ColumnArray::Float64 { values, validity })
+        }
+        ColumnType::Bool => {
+            let mut values = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let ColumnArray::Bool {
+                    values: v,
+                    validity: val,
+                } = arr
+                else {
+                    return Err(mismatch());
+                };
+                for row in 0..v.len() {
+                    values.push(v[row]);
+                    validity.push(val.is_valid(row));
+                }
+            }
+            Ok(ColumnArray::Bool { values, validity })
+        }
+        ColumnType::Text | ColumnType::Blob => {
+            let mut offsets = vec![0u32];
+            let mut data = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let (is_utf8, offs, src_data, val) = match arr {
+                    ColumnArray::Utf8 {
+                        offsets,
+                        data,
+                        validity,
+                    } => (true, offsets, data, validity),
+                    ColumnArray::Binary {
+                        offsets,
+                        data,
+                        validity,
+                    } => (false, offsets, data, validity),
+                    _ => return Err(mismatch()),
+                };
+                if (col_type == ColumnType::Text) != is_utf8 {
+                    return Err(mismatch());
+                }
+                for row in 0..val.len() {
+                    let valid = val.is_valid(row);
+                    validity.push(valid);
+                    if valid {
+                        let start = offs[row] as usize;
+                        let end = offs[row + 1] as usize;
+                        if start > end || end > src_data.len() {
+                            return Err(HybridError::CorruptProjection(
+                                "invalid string/binary offsets in segment".to_string(),
+                            ));
+                        }
+                        data.extend_from_slice(&src_data[start..end]);
+                    }
+                    offsets.push(u32::try_from(data.len()).map_err(|_| {
+                        HybridError::CorruptProjection(
+                            "concatenated column buffer exceeds u32 offsets".to_string(),
+                        )
+                    })?);
+                }
+            }
+            if col_type == ColumnType::Text {
+                Ok(ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                })
+            } else {
+                Ok(ColumnArray::Binary {
+                    offsets,
+                    data,
+                    validity,
+                })
+            }
+        }
+        ColumnType::Date => {
+            let mut values = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let ColumnArray::Date32 {
+                    values: v,
+                    validity: val,
+                } = arr
+                else {
+                    return Err(mismatch());
+                };
+                for row in 0..v.len() {
+                    values.push(v[row]);
+                    validity.push(val.is_valid(row));
+                }
+            }
+            Ok(ColumnArray::Date32 { values, validity })
+        }
+        ColumnType::Timestamp => {
+            let mut values = Vec::new();
+            let mut validity = NullBitmap::new_empty();
+            for arr in arrays {
+                let ColumnArray::Timestamp64 {
+                    values: v,
+                    validity: val,
+                } = arr
+                else {
+                    return Err(mismatch());
+                };
+                for row in 0..v.len() {
+                    values.push(v[row]);
+                    validity.push(val.is_valid(row));
+                }
+            }
+            Ok(ColumnArray::Timestamp64 { values, validity })
+        }
     }
 }
 

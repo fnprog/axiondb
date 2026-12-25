@@ -8,9 +8,9 @@ use axion_hal::{
 };
 use axion_hybrid::{
     AggFunc, AnalyticalQuery, ColumnPredicate, FilterExpr, HybridError, HybridTable,
-    ReadConsistency, ReadPath, RefreshPolicy, SortKey, StaleReason,
+    ReadConsistency, ReadPath, RefreshPolicy, RouteReason, SortKey, SqlPlan, StaleReason,
 };
-use axion_schema::{ColumnType, QueryResult, Value};
+use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, Value};
 
 fn sim_env(seed: u64) -> SimEnv {
     SimEnv::new(seed, FaultConfig::lossless())
@@ -129,7 +129,7 @@ fn all_types_nulls_refresh_reopen_and_verify() {
     assert_eq!(manifest.table, "events");
     assert_eq!(manifest.row_count, 4);
     assert_eq!(manifest.columns.len(), 8);
-    assert_ne!(manifest.segment_crc, 0);
+    assert_ne!(manifest.segments[0].crc, 0);
     assert_ne!(manifest.row_fingerprint, 0);
     assert!(matches!(
         hybrid.projection_status().unwrap(),
@@ -431,7 +431,7 @@ fn corrupt_stale_missing_fallback_and_repair() {
         .execute_sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);")
         .unwrap();
     let manifest = hybrid.refresh().unwrap();
-    let segment_path = manifest.segment_file.clone();
+    let segment_path = manifest.segments[0].file.clone();
     let manifest_path = format!(
         "db.hybrid.{}.manifest",
         manifest
@@ -471,7 +471,7 @@ fn corrupt_stale_missing_fallback_and_repair() {
     // 2) Delete the segment file: status is stale, Auto falls back, refresh repairs.
     let manifest = hybrid.manifest().unwrap().clone();
     let mut env = extract_env(hybrid);
-    env.remove_file(&manifest.segment_file).unwrap();
+    env.remove_file(&manifest.segments[0].file).unwrap();
     let mut hybrid = HybridTable::open(env, "db", "t").unwrap();
     assert!(matches!(
         hybrid.projection_status().unwrap(),
@@ -581,7 +581,7 @@ fn atomic_refresh_preserves_old_manifest_on_rename_failure() {
         .execute_sql("INSERT INTO t VALUES (1, 10), (2, 20);")
         .unwrap();
     let initial = hybrid.refresh().unwrap();
-    let initial_segment = initial.segment_file.clone();
+    let initial_segment = initial.segments[0].file.clone();
 
     // Fail the manifest rename after the new segment was written.
     hybrid.execute_sql("INSERT INTO t VALUES (3, 30);").unwrap();
@@ -589,7 +589,7 @@ fn atomic_refresh_preserves_old_manifest_on_rename_failure() {
     assert!(hybrid.refresh().is_err());
     *fail_suffix.borrow_mut() = None;
     // Old manifest still points at old segment and is intact; projection is stale via seq.
-    assert_eq!(hybrid.manifest().unwrap().segment_file, initial_segment);
+    assert_eq!(hybrid.manifest().unwrap().segments[0].file, initial_segment);
     assert!(matches!(
         hybrid.projection_status().unwrap(),
         axion_hybrid::ProjectionStatus::Stale(StaleReason::HistorySeq { .. })
@@ -631,8 +631,8 @@ fn stale_tmp_and_orphan_cleanup_and_crash_reopen() {
     // Inject an incomplete manifest temp, stale segment temp, and an orphan segment.
     let mut f = env.open_file(&format!("{manifest_path}.tmp")).unwrap();
     f.write_all_at(0, b"partial").unwrap();
-    let orphan = manifest
-        .segment_file
+    let orphan = manifest.segments[0]
+        .file
         .rsplit_once('.')
         .map(|(prefix, _)| format!("{prefix}.deadbeef00000000.axcol"))
         .unwrap();
@@ -640,7 +640,7 @@ fn stale_tmp_and_orphan_cleanup_and_crash_reopen() {
     f.write_all_at(0, b"garbage").unwrap();
     env.crash();
     let files = env.list_files();
-    assert!(files.iter().any(|p| p == &manifest.segment_file));
+    assert!(files.iter().any(|p| p == &manifest.segments[0].file));
     // Reopen cleans stale .tmp files and keeps a valid projection.
     let mut hybrid = HybridTable::open(env, "db", "t").unwrap();
     assert!(matches!(
@@ -1202,4 +1202,477 @@ fn sql_workload_matches_row_oracle_across_mutations() {
         assert_eq!(col.rows, sql_rows);
         assert!(hybrid.verify_query_oracle(&q).unwrap());
     }
+}
+
+
+#[test]
+fn sql_routing_parity_across_types_nulls_filters_aggregates_and_limits() {
+    let env = sim_env(303);
+    let mut hybrid = HybridTable::open(env, "db", "mix").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE mix (
+                id INT PRIMARY KEY,
+                grp INT,
+                i INT,
+                f FLOAT,
+                b BOOL,
+                t TEXT,
+                bl BLOB,
+                d DATE,
+                ts TIMESTAMP
+            );",
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    for id in 1..=24i64 {
+        let grp = if id % 6 == 0 {
+            Value::Null
+        } else {
+            Value::Int(id % 4)
+        };
+        let i = if id % 7 == 0 {
+            Value::Null
+        } else {
+            Value::Int((id * 5) % 11 - 4)
+        };
+        let f = if id % 8 == 0 {
+            Value::Null
+        } else {
+            Value::Float((id as f64 * 0.75) - 3.0)
+        };
+        let b = if id % 5 == 0 {
+            Value::Null
+        } else {
+            Value::Bool(id % 2 == 0)
+        };
+        let t = if id % 9 == 0 {
+            Value::Null
+        } else if id % 4 == 0 {
+            Value::Text("alpha".into())
+        } else {
+            Value::Text(format!("row-{id:02}"))
+        };
+        let bl = if id % 10 == 0 {
+            Value::Null
+        } else {
+            Value::Blob(vec![(id % 250) as u8, 1, 2])
+        };
+        let d = if id % 11 == 0 {
+            Value::Null
+        } else {
+            Value::Date(19_723 + id as i32 * 2)
+        };
+        let ts = if id % 12 == 0 {
+            Value::Null
+        } else {
+            Value::Timestamp(1_704_067_200_000_000 + id * 1_000_000)
+        };
+        rows.push(vec![
+            Value::Int(id),
+            grp,
+            i,
+            f,
+            b,
+            t,
+            bl,
+            d,
+            ts,
+        ]);
+    }
+    hybrid.engine_mut().insert_rows("mix", rows).unwrap();
+    hybrid.refresh().unwrap();
+    assert!(hybrid.verify_projection().unwrap().matches);
+
+    let sqls = vec![
+        "SELECT * FROM mix;",
+        "SELECT id, i, f FROM mix WHERE i >= 0 ORDER BY i ASC, id ASC;",
+        "SELECT id, grp, t FROM mix WHERE grp = 1 AND id IS NULL;",
+        "SELECT id, grp, t FROM mix WHERE grp = 1 AND i IS NOT NULL ORDER BY id DESC LIMIT 5;",
+        "SELECT id, t FROM mix WHERE t = 'alpha' ORDER BY id;",
+        "SELECT id FROM mix WHERE t IS NULL ORDER BY id;",
+        "SELECT id, b FROM mix WHERE b = true ORDER BY id;",
+        "SELECT id, b FROM mix WHERE b = false AND id > 3 ORDER BY id DESC;",
+        "SELECT id, f FROM mix WHERE f < 2.0 ORDER BY f ASC, id ASC;",
+        "SELECT id, f FROM mix WHERE f >= 1 AND f <= 4.5 ORDER BY f DESC, id ASC;",
+        "SELECT id, d, ts FROM mix WHERE d >= DATE '1970-01-01' AND ts < TIMESTAMP '2024-01-01 00:00:00' ORDER BY id LIMIT 7;",
+        "SELECT id, d FROM mix WHERE d >= '1970-01-02' ORDER BY d ASC, id DESC;",
+        "SELECT id, i FROM mix ORDER BY i DESC, id ASC LIMIT 6;",
+        "SELECT id FROM mix ORDER BY 1 DESC LIMIT 3;",
+        "SELECT COUNT(*), SUM(i), MIN(i), MAX(i), AVG(i), MIN(t), MAX(t), MIN(bl), MAX(bl), MIN(d), MAX(d), MIN(ts), MAX(ts) FROM mix;",
+        "SELECT COUNT(*), SUM(i), AVG(f), MIN(f), MAX(f) FROM mix WHERE i IS NOT NULL;",
+        "SELECT COUNT(*), SUM(i), AVG(i) FROM mix WHERE id > 1000;",
+        "SELECT grp, COUNT(*), SUM(i), MIN(i), MAX(i), AVG(i), MIN(t), MAX(f) FROM mix WHERE i IS NOT NULL GROUP BY grp ORDER BY grp ASC;",
+        "SELECT grp, COUNT(*) FROM mix WHERE grp IS NOT NULL GROUP BY grp ORDER BY 2 DESC, grp ASC LIMIT 3;",
+        "SELECT grp, SUM(i) FROM mix GROUP BY grp ORDER BY 2 DESC LIMIT 2;",
+        "SELECT id, grp FROM mix LIMIT 0;",
+        "SELECT COUNT(*) FROM mix LIMIT 0;",
+        "SELECT grp FROM mix WHERE grp IS NOT NULL GROUP BY grp ORDER BY grp DESC;",
+        "SELECT COUNT(*) FROM mix WHERE b IS NOT NULL;",
+    ];
+    let mut columnar_count = 0;
+    for sql in &sqls {
+        let row = hybrid.execute_sql(sql).expect("row sql");
+        let row_cols = match &row[0] {
+            QueryResult::Rows { columns, .. } => columns.clone(),
+            _ => panic!("expected rows for {sql}"),
+        };
+        let row_rows = query_rows(&mut hybrid, sql);
+        let res = hybrid
+            .query_sql(sql)
+            .unwrap_or_else(|e| panic!("query_sql failed {sql}: {e}"));
+        assert_eq!(res.path, ReadPath::Columnar, "expected columnar for {sql}");
+        assert_eq!(res.reason, RouteReason::ProjectionFresh, "{sql}");
+        assert_eq!(res.columns, row_cols, "columns mismatch for {sql}");
+        assert_eq!(res.rows, row_rows, "rows mismatch for {sql}");
+        assert!(res.fallback_reason.is_none(), "{sql}");
+        columnar_count += 1;
+
+        let forced = hybrid
+            .query_sql_with_consistency(sql, ReadConsistency::Row)
+            .unwrap();
+        assert_eq!(forced.path, ReadPath::Row, "{sql}");
+        assert_eq!(forced.columns, row_cols, "{sql}");
+        assert_eq!(forced.rows, row_rows, "{sql}");
+    }
+    assert_eq!(columnar_count, sqls.len());
+
+    // Ineligible shapes fall back to the authoritative row SQL engine with explicit reasons.
+    let fallback_sqls = vec![
+        "SELECT DISTINCT grp FROM mix ORDER BY grp;",
+        "SELECT id FROM mix WHERE grp = 1 OR i = 2 ORDER BY id;",
+        "SELECT id FROM mix WHERE NOT (grp = 1) ORDER BY id;",
+        "SELECT COUNT(grp) FROM mix;",
+        "SELECT id FROM mix ORDER BY grp, id LIMIT 5;",
+        "SELECT id FROM mix LIMIT 4 OFFSET 2;",
+        "SELECT id + 1 FROM mix ORDER BY id LIMIT 3;",
+    ];
+    for sql in &fallback_sqls {
+        let plan = hybrid.plan_sql(sql).unwrap();
+        assert!(
+            matches!(plan, SqlPlan::RowFallback { .. }),
+            "expected fallback plan for {sql}: {plan:?}"
+        );
+        let row_rows = query_rows(&mut hybrid, sql);
+        let res = hybrid.query_sql(sql).unwrap();
+        assert_eq!(res.path, ReadPath::Row, "{sql}");
+        assert_eq!(res.reason, RouteReason::SqlIneligible, "{sql}");
+        assert!(res.fallback_reason.is_some(), "{sql}");
+        assert_eq!(res.rows, row_rows, "{sql}");
+        let err = hybrid
+            .query_sql_with_consistency(sql, ReadConsistency::Columnar)
+            .unwrap_err();
+        assert!(matches!(err, HybridError::Unsupported(_)), "{sql}: {err}");
+    }
+
+    // SQL syntax/name errors retain SchemaError semantics on Auto fallback.
+    let err = hybrid.query_sql("SELECT FROM mix").unwrap_err();
+    assert!(matches!(err, HybridError::Schema(SchemaError::ParseError(_))), "{err}");
+    let err = hybrid.query_sql("SELECT id FROM missing_table").unwrap_err();
+    assert!(
+        matches!(err, HybridError::Schema(SchemaError::TableNotFound(_))),
+        "{err}"
+    );
+    let err = hybrid.query_sql("SELECT missing_col FROM mix").unwrap_err();
+    assert!(
+        matches!(err, HybridError::Schema(SchemaError::ColumnNotFound(_))),
+        "{err}"
+    );
+
+    // RLS row filters force row execution and match the row-filtered SQL oracle.
+    let filter = vec![RowFilter {
+        table: "mix".into(),
+        column: "grp".into(),
+        value: Value::Int(2),
+    }];
+    let sql = "SELECT id, grp, i FROM mix ORDER BY id;";
+    let expected_rows = {
+        let results = hybrid
+            .engine_mut()
+            .execute_sql_with_row_filters(sql, &filter)
+            .unwrap();
+        match &results[0] {
+            QueryResult::Rows { columns, rows, .. } => (columns.clone(), rows.clone()),
+            _ => panic!("rows"),
+        }
+    };
+    let filtered = hybrid
+        .query_sql_with_row_filters(sql, &filter, ReadConsistency::Auto)
+        .unwrap();
+    assert_eq!(filtered.path, ReadPath::Row);
+    assert_eq!(filtered.reason, RouteReason::RowFilters);
+    assert_eq!(filtered.columns, expected_rows.0);
+    assert_eq!(filtered.rows, expected_rows.1);
+    assert!(matches!(
+        hybrid
+            .query_sql_with_row_filters(sql, &filter, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::Unsupported(_)
+    ));
+}
+
+#[test]
+fn sql_routing_transaction_stale_corrupt_and_error_fallbacks() {
+    let env = sim_env(404);
+    let mut hybrid = HybridTable::open(env, "db", "t").unwrap();
+    hybrid
+        .execute_sql("CREATE TABLE t (id INT PRIMARY KEY, grp INT, val INT, note TEXT);")
+        .unwrap();
+    hybrid
+        .execute_sql(
+            "INSERT INTO t VALUES (1, 0, 10, 'a'), (2, 1, 20, 'b'), (3, 1, 30, NULL);",
+        )
+        .unwrap();
+    let sql = "SELECT grp, COUNT(*), SUM(val) FROM t WHERE val >= 10 GROUP BY grp ORDER BY grp;";
+    // Missing projection: Auto row fallback, strict Columnar MissingProjection.
+    let res = hybrid.query_sql(sql).unwrap();
+    assert_eq!(res.path, ReadPath::Row);
+    assert_eq!(res.reason, RouteReason::ProjectionMissing);
+    assert_eq!(res.rows, query_rows(&mut hybrid, sql));
+    assert!(matches!(
+        hybrid
+            .query_sql_with_consistency(sql, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::MissingProjection
+    ));
+
+    hybrid.refresh().unwrap();
+    let fresh = hybrid.query_sql(sql).unwrap();
+    assert_eq!(fresh.path, ReadPath::Columnar);
+    assert_eq!(fresh.reason, RouteReason::ProjectionFresh);
+    assert_eq!(fresh.rows, query_rows(&mut hybrid, sql));
+
+    // Uncommitted transaction overlay: Auto uses row path and sees the uncommitted row.
+    hybrid.execute_sql("BEGIN").unwrap();
+    hybrid
+        .execute_sql("INSERT INTO t VALUES (4, 1, 40, 'c');")
+        .unwrap();
+    let txn_sql = "SELECT COUNT(*), SUM(val) FROM t;";
+    let in_txn = hybrid.query_sql(txn_sql).unwrap();
+    assert_eq!(in_txn.path, ReadPath::Row);
+    assert_eq!(in_txn.reason, RouteReason::TransactionActive);
+    assert_eq!(in_txn.rows, query_rows(&mut hybrid, txn_sql));
+    assert!(matches!(
+        hybrid
+            .query_sql_with_consistency(txn_sql, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::TransactionActive
+    ));
+    hybrid.execute_sql("ROLLBACK").unwrap();
+
+    // Committed mutation makes projection stale: Auto falls back; strict errors.
+    hybrid
+        .execute_sql("UPDATE t SET val = 25 WHERE id = 2;")
+        .unwrap();
+    let stale = hybrid.query_sql(sql).unwrap();
+    assert_eq!(stale.path, ReadPath::Row);
+    assert_eq!(stale.reason, RouteReason::ProjectionStale);
+    assert_eq!(stale.rows, query_rows(&mut hybrid, sql));
+    assert!(matches!(
+        hybrid
+            .query_sql_with_consistency(sql, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::StaleProjection(_)
+    ));
+
+    // Repair then corrupt a segment byte (same length): Auto falls back to row SQL.
+    let manifest = hybrid.refresh().unwrap();
+    let seg_path = manifest.segments[0].file.clone();
+    let mut env = extract_env(hybrid);
+    env.corrupt_byte(&seg_path, 10).unwrap();
+    let mut hybrid = HybridTable::open(env, "db", "t").unwrap();
+    let corrupt = hybrid.query_sql(sql).unwrap();
+    assert_eq!(corrupt.path, ReadPath::Row);
+    assert_eq!(corrupt.reason, RouteReason::ProjectionCorrupt);
+    assert!(corrupt.fallback_reason.is_some());
+    assert_eq!(corrupt.rows, query_rows(&mut hybrid, sql));
+    assert!(matches!(
+        hybrid
+            .query_sql_with_consistency(sql, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::CorruptProjection(_)
+    ));
+    hybrid.refresh().unwrap();
+    assert_eq!(hybrid.query_sql(sql).unwrap().path, ReadPath::Columnar);
+}
+
+#[test]
+fn incremental_append_segments_compaction_reopen_and_fallbacks() {
+    let env = sim_env(505);
+    let mut hybrid = HybridTable::open(env, "db", "seg").unwrap();
+    hybrid
+        .execute_sql("CREATE TABLE seg (id INT PRIMARY KEY, grp INT, val INT);")
+        .unwrap();
+    hybrid
+        .execute_sql("INSERT INTO seg VALUES (1, 0, 10), (2, 1, 20), (3, 1, 30);")
+        .unwrap();
+    let base = hybrid.refresh().unwrap();
+    assert_eq!(base.segments.len(), 1);
+    assert_eq!(base.segments[0].zone_maps.len(), 3);
+    assert_eq!(base.segments[0].zone_maps[0].min, Some(Value::Int(1)));
+    assert_eq!(base.segments[0].zone_maps[0].max, Some(Value::Int(3)));
+    assert_eq!(base.segments[0].zone_maps[2].min, Some(Value::Int(10)));
+
+    // Pure ordered append: incremental refresh adds one delta segment keyed by history seq.
+    hybrid
+        .execute_sql(
+            "INSERT INTO seg VALUES (4, 2, 40), (5, 2, 50), (6, 2, 60);",
+        )
+        .unwrap();
+    let inc1 = hybrid.refresh_incremental().unwrap().expect("append delta");
+    assert_eq!(inc1.segments.len(), 2);
+    assert_eq!(inc1.segments[1].row_count, 3);
+    assert!(inc1.segments[1].history_seq > base.history_seq);
+    assert_eq!(inc1.row_count, 6);
+    assert!(hybrid.verify_projection().unwrap().matches);
+    let sql = "SELECT grp, COUNT(*), SUM(val) FROM seg WHERE val >= 20 GROUP BY grp ORDER BY grp;";
+    let col = hybrid.query_sql(sql).unwrap();
+    assert_eq!(col.path, ReadPath::Columnar);
+    assert_eq!(col.rows, query_rows(&mut hybrid, sql));
+    assert!(hybrid.verify_query_oracle(&AnalyticalQuery::all()).unwrap());
+
+    // Fresh manifest: refresh_incremental is a no-op returning the current manifest.
+    let noop = hybrid.refresh_incremental().unwrap().expect("fresh manifest");
+    assert_eq!(noop.segments.len(), 2);
+
+    // Another append adds a third segment.
+    hybrid
+        .execute_sql("INSERT INTO seg VALUES (7, 3, 70), (8, 3, 80);")
+        .unwrap();
+    let inc2 = hybrid.refresh_incremental().unwrap().expect("second delta");
+    assert_eq!(inc2.segments.len(), 3);
+    assert_eq!(inc2.row_count, 8);
+    assert!(hybrid.verify_projection().unwrap().matches);
+    assert_eq!(hybrid.query_sql(sql).unwrap().rows, query_rows(&mut hybrid, sql));
+
+    // Reopen preserves all segments and freshness.
+    let env = extract_env(hybrid);
+    let mut hybrid = HybridTable::open(env, "db", "seg").unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Fresh { row_count: 8, .. }
+    ));
+    assert_eq!(hybrid.manifest().unwrap().segments.len(), 3);
+    assert!(hybrid.verify_projection().unwrap().matches);
+
+    // Updates/deletes are not representable as append-only deltas: return None, then compact.
+    hybrid.execute_sql("UPDATE seg SET val = 21 WHERE id = 2;").unwrap();
+    assert!(hybrid.refresh_incremental().unwrap().is_none());
+    let compacted = hybrid.compact().unwrap();
+    assert_eq!(compacted.segments.len(), 1);
+    assert!(hybrid.verify_projection().unwrap().matches);
+    assert_eq!(hybrid.query_sql(sql).unwrap().path, ReadPath::Columnar);
+
+    hybrid.execute_sql("DELETE FROM seg WHERE id = 1;").unwrap();
+    assert!(hybrid.refresh_incremental().unwrap().is_none());
+    hybrid.refresh().unwrap();
+    assert!(hybrid.verify_projection().unwrap().matches);
+    assert_eq!(compacted.row_count, 8);
+
+    // Interleaving key insert (smaller PK than current tail) also needs full refresh.
+    hybrid.execute_sql("DELETE FROM seg WHERE id > 5;").unwrap();
+    hybrid.refresh().unwrap();
+    hybrid.execute_sql("INSERT INTO seg VALUES (10, 9, 90);").unwrap();
+    hybrid.refresh_incremental().unwrap().expect("append 10");
+    hybrid.execute_sql("INSERT INTO seg VALUES (6, 9, 60);").unwrap();
+    assert!(hybrid.refresh_incremental().unwrap().is_none());
+    hybrid.refresh().unwrap();
+    assert!(hybrid.verify_projection().unwrap().matches);
+
+    // Active transaction rejects incremental refresh explicitly.
+    hybrid.execute_sql("BEGIN").unwrap();
+    assert!(matches!(
+        hybrid.refresh_incremental().unwrap_err(),
+        HybridError::TransactionActive
+    ));
+    hybrid.execute_sql("ROLLBACK").unwrap();
+
+    // Crash + reopen keeps incremental segments durable.
+    hybrid.execute_sql("INSERT INTO seg VALUES (11, 9, 110);").unwrap();
+    hybrid.refresh_incremental().unwrap().expect("append 11");
+    let mut env = extract_env(hybrid);
+    env.crash();
+    let mut hybrid = HybridTable::open(env, "db", "seg").unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Fresh { .. }
+    ));
+    assert!(hybrid.verify_projection().unwrap().matches);
+    assert!(hybrid.manifest().unwrap().segments.len() >= 2);
+}
+
+#[test]
+fn zone_map_pruning_skips_non_matching_corrupt_segment_and_tamper_repairs() {
+    let env = sim_env(606);
+    let mut hybrid = HybridTable::open(env, "db", "z").unwrap();
+    hybrid
+        .execute_sql("CREATE TABLE z (id INT PRIMARY KEY, grp INT, val INT);")
+        .unwrap();
+    let mut first = Vec::new();
+    for id in 1..=10i64 {
+        first.push(vec![Value::Int(id), Value::Int(id - 1), Value::Int(id * 10)]);
+    }
+    hybrid.engine_mut().insert_rows("z", first).unwrap();
+    hybrid.refresh().unwrap();
+    let mut second = Vec::new();
+    for id in 11..=20i64 {
+        second.push(vec![Value::Int(id), Value::Int(100 + id - 11), Value::Int(id * 10)]);
+    }
+    hybrid.engine_mut().insert_rows("z", second).unwrap();
+    let manifest = hybrid.refresh_incremental().unwrap().expect("delta");
+    assert_eq!(manifest.segments.len(), 2);
+    assert_eq!(manifest.segments[0].zone_maps[1].min, Some(Value::Int(0)));
+    assert_eq!(manifest.segments[0].zone_maps[1].max, Some(Value::Int(9)));
+    assert_eq!(manifest.segments[1].zone_maps[1].min, Some(Value::Int(100)));
+    assert_eq!(manifest.segments[1].zone_maps[1].max, Some(Value::Int(109)));
+    assert_eq!(manifest.segments[0].zone_maps[2].null_count, 0);
+
+    // Corrupt the second segment bytes (same length so status still looks fresh).
+    let second_seg = manifest.segments[1].file.clone();
+    let mut env = extract_env(hybrid);
+    env.corrupt_byte(&second_seg, 20).unwrap();
+    let mut hybrid = HybridTable::open(env, "db", "z").unwrap();
+
+    // Filter range excludes the corrupted segment via zone maps: columnar succeeds.
+    let pruned_sql = "SELECT COUNT(*), SUM(val) FROM z WHERE grp < 50;";
+    let pruned = hybrid.query_sql(pruned_sql).unwrap();
+    assert_eq!(pruned.path, ReadPath::Columnar);
+    assert_eq!(pruned.reason, RouteReason::ProjectionFresh);
+    assert_eq!(pruned.rows, query_rows(&mut hybrid, pruned_sql));
+    assert_eq!(pruned.rows, vec![vec![Value::Int(10), Value::Int(550)]]);
+
+    // Filter range overlaps the corrupted segment: Auto falls back to row SQL.
+    let overlap_sql = "SELECT COUNT(*) FROM z WHERE grp > 50;";
+    let fallback = hybrid.query_sql(overlap_sql).unwrap();
+    assert_eq!(fallback.path, ReadPath::Row);
+    assert_eq!(fallback.reason, RouteReason::ProjectionCorrupt);
+    assert_eq!(fallback.rows, query_rows(&mut hybrid, overlap_sql));
+    assert!(matches!(
+        hybrid
+            .query_sql_with_consistency(overlap_sql, ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::CorruptProjection(_)
+    ));
+    // verify_projection/refresh repairs/replaces the tampered delta.
+    hybrid.refresh().unwrap();
+    assert_eq!(hybrid.manifest().unwrap().segments.len(), 1);
+    assert!(hybrid.verify_projection().unwrap().matches);
+    assert_eq!(hybrid.query_sql(overlap_sql).unwrap().path, ReadPath::Columnar);
+
+    // Missing segment file is reported structurally stale and repaired by refresh.
+    let manifest = hybrid.refresh_incremental().unwrap().unwrap();
+    let seg = manifest.segments[0].file.clone();
+    let mut env = extract_env(hybrid);
+    env.remove_file(&seg).unwrap();
+    let mut hybrid = HybridTable::open(env, "db", "z").unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Stale(StaleReason::SegmentMissing)
+    ));
+    let auto = hybrid.query_sql(overlap_sql).unwrap();
+    assert_eq!(auto.path, ReadPath::Row);
+    assert_eq!(auto.reason, RouteReason::ProjectionStale);
+    assert_eq!(auto.rows, query_rows(&mut hybrid, overlap_sql));
+    hybrid.refresh().unwrap();
+    assert!(hybrid.verify_projection().unwrap().matches);
 }
