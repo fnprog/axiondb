@@ -153,7 +153,7 @@ fn encrypted_replication_compaction_snapshot_bootstrap_and_fail_closed() {
     wait_until(
         Duration::from_secs(8),
         "encrypted B snapshots and resumes",
-        || b2.latest_lsn() == a.latest_lsn(),
+        || b2.latest_lsn() == a.latest_lsn() && b2.status().snapshot_index == meta.index,
     );
     assert_eq!(b2.checksum(), a.checksum());
     assert_eq!(b2.checksum(), c.checksum());

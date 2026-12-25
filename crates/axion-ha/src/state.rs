@@ -18,9 +18,11 @@ pub const LOG_FILE_NAME: &str = ".axion-ha-log";
 pub const SNAPSHOT_FILE_NAME: &str = ".axion-ha-snapshot";
 
 const STATE_MAGIC: u32 = 0x4158_4841; // AXHA
-const STATE_VERSION: u32 = 4;
+const STATE_VERSION: u32 = 5;
 const LOG_MAGIC: u32 = 0x4158_484C; // AXHL
 const LOG_VERSION: u32 = 1;
+const MEMBERSHIP_LOG_MAGIC: &[u8; 4] = b"AXHM";
+const MEMBERSHIP_LOG_VERSION: u8 = 1;
 const SNAPSHOT_MAGIC: u32 = 0x4158_4853; // AXHS
 const SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_HEADER_LEN: usize = 56;
@@ -73,7 +75,11 @@ pub struct NodeState {
     /// Committed dynamic membership; empty when membership_version == 0.
     pub members: Vec<crate::HaMember>,
     /// Durable prepared (not yet committed) membership change version/config.
+    /// Legacy v4 preflight marker and standbys' pending final config.
     pub pending_membership: Option<(u64, Vec<crate::HaMember>)>,
+    /// Durable active joint-consensus configuration (state v5); while set,
+    /// quorum requires majorities of both old and new voter sets.
+    pub joint_membership: Option<crate::JointMembership>,
 }
 
 impl NodeState {
@@ -99,8 +105,62 @@ impl NodeState {
             membership_version: 0,
             members: Vec::new(),
             pending_membership: None,
+            joint_membership: None,
         }
     }
+}
+
+/// Encodes a membership transition payload for the HA replication log.
+pub fn encode_membership_log_payload(record: &crate::MembershipLogRecord) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MEMBERSHIP_LOG_MAGIC);
+    out.push(MEMBERSHIP_LOG_VERSION);
+    out.push(match record.phase {
+        crate::MembershipLogPhase::Joint => 1,
+        crate::MembershipLogPhase::Final => 2,
+    });
+    put_u64(&mut out, record.version);
+    put_members(&mut out, &record.old_members);
+    put_members(&mut out, &record.new_members);
+    out
+}
+
+/// Returns None for ordinary WAL frame payloads; errors on a corrupted record
+/// that starts with the membership magic.
+pub fn decode_membership_log_payload(
+    payload: &[u8],
+) -> Result<Option<crate::MembershipLogRecord>, HaError> {
+    if payload.len() < MEMBERSHIP_LOG_MAGIC.len()
+        || &payload[..MEMBERSHIP_LOG_MAGIC.len()] != MEMBERSHIP_LOG_MAGIC
+    {
+        return Ok(None);
+    }
+    let mut c = Cursor::new(payload);
+    let _magic = c.take(MEMBERSHIP_LOG_MAGIC.len())?;
+    if c.u8()? != MEMBERSHIP_LOG_VERSION {
+        return Err(HaError::Corrupt(
+            "unsupported HA membership log record version".to_string(),
+        ));
+    }
+    let phase = match c.u8()? {
+        1 => crate::MembershipLogPhase::Joint,
+        2 => crate::MembershipLogPhase::Final,
+        other => {
+            return Err(HaError::Corrupt(format!(
+                "unknown HA membership log phase {other}"
+            )))
+        }
+    };
+    let version = c.u64()?;
+    let old_members = c.members()?;
+    let new_members = c.members()?;
+    c.finish()?;
+    Ok(Some(crate::MembershipLogRecord {
+        phase,
+        version,
+        old_members,
+        new_members,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +305,15 @@ fn encode_state(state: &NodeState) -> Vec<u8> {
         }
         None => body.push(0),
     }
+    match &state.joint_membership {
+        Some(j) => {
+            body.push(1);
+            put_u64(&mut body, j.version);
+            put_members(&mut body, &j.old_members);
+            put_members(&mut body, &j.new_members);
+        }
+        None => body.push(0),
+    }
     let crc = crc32c(&body);
     put_u32(&mut body, crc);
     body
@@ -264,7 +333,7 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
         return Err(HaError::Corrupt("bad HA state magic".to_string()));
     }
     let version = c.u32()?;
-    if version != 1 && version != STATE_VERSION {
+    if version == 0 || version > STATE_VERSION {
         return Err(HaError::Corrupt("unsupported HA state version".to_string()));
     }
     let node_id = c.string()?;
@@ -327,6 +396,22 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
     } else {
         (0, Vec::new(), None)
     };
+    let joint_membership = if version >= 5 {
+        if c.u8()? == 1 {
+            let jv = c.u64()?;
+            let old_members = c.members()?;
+            let new_members = c.members()?;
+            Some(crate::JointMembership {
+                version: jv,
+                old_members,
+                new_members,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     c.finish()?;
     Ok(NodeState {
         node_id,
@@ -349,6 +434,7 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
         membership_version,
         members,
         pending_membership,
+        joint_membership,
     })
 }
 
@@ -830,6 +916,8 @@ fn decode_log_record_into(
             "HA log payload length mismatch in {context}"
         )));
     }
+    let payload = &body[28..];
+    let is_membership = decode_membership_log_payload(payload)?.is_some();
     if let Some(prev) = entries.last() {
         if index != prev.index + 1 {
             return Err(HaError::Corrupt(format!(
@@ -837,7 +925,14 @@ fn decode_log_record_into(
                 prev.index
             )));
         }
-        if primary_lsn != prev.primary_lsn + 1 {
+        if is_membership {
+            if primary_lsn != prev.primary_lsn {
+                return Err(HaError::Corrupt(format!(
+                    "HA membership log record advanced LSN: {} -> {primary_lsn}",
+                    prev.primary_lsn
+                )));
+            }
+        } else if primary_lsn != prev.primary_lsn + 1 {
             return Err(HaError::Corrupt(format!(
                 "HA log LSN gap: {} -> {primary_lsn}",
                 prev.primary_lsn
@@ -848,7 +943,7 @@ fn decode_log_record_into(
         index,
         epoch,
         primary_lsn,
-        payload: body[28..].to_vec(),
+        payload: payload.to_vec(),
     });
     Ok(())
 }
