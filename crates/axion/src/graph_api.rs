@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use axion_graph::{
     Direction, Graph, GraphId, GraphResult, NodeFilter, PageRankConfig, ShortestPath, WeightSpec,
 };
+pub use axion_graph::{GraphSqlPlan, GraphSqlResult, GraphSqlRoute};
 use axion_hal::{Environment, OsEnv};
 
 use crate::{Axion, AxionError, CapabilityId};
@@ -100,11 +101,7 @@ pub(crate) fn load_graph_sidecar(path: &Path) -> Result<Graph, AxionError> {
 
 impl Axion {
     fn ensure_graph_enabled(&self) -> Result<(), AxionError> {
-        if !self
-            .profile
-            .capabilities()
-            .contains(CapabilityId::Graph)
-        {
+        if !self.profile.capabilities().contains(CapabilityId::Graph) {
             return Err(AxionError::CapabilityNotEnabled("graph".to_string()));
         }
         Ok(())
@@ -129,7 +126,10 @@ impl Axion {
     pub fn save_graph(&self) -> Result<(), AxionError> {
         self.ensure_graph_enabled()?;
         self.engine.as_ref().ok_or(AxionError::Closed)?;
-        let path = self.path.as_ref().ok_or(AxionError::MemoryBackendNotPersistent)?;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or(AxionError::MemoryBackendNotPersistent)?;
         let mut env = OsEnv::new(path.clone())?;
         self.graph.save(&mut env, GRAPH_SNAPSHOT_FILE)?;
         Ok(())
@@ -137,7 +137,9 @@ impl Axion {
 
     /// Absolute sidecar path for disk handles, `None` for memory handles.
     pub fn graph_snapshot_path(&self) -> Option<PathBuf> {
-        self.path.as_ref().map(|path| path.join(GRAPH_SNAPSHOT_FILE))
+        self.path
+            .as_ref()
+            .map(|path| path.join(GRAPH_SNAPSHOT_FILE))
     }
 
     /// Executes one typed graph query against the handle's graph.
@@ -147,6 +149,26 @@ impl Axion {
     ) -> Result<GraphQueryResult, AxionError> {
         let graph = self.graph_mut()?;
         run_graph_query(graph, query).map_err(AxionError::from)
+    }
+
+    /// Parses and executes one read-only SQL/PGQ statement (`MATCH ... RETURN ...` or
+    /// `CALL GRAPH.<function>(...)`) against the handle's graph.
+    ///
+    /// Mutations are not supported by graph SQL; use `graph_mut()` and call `save_graph()`
+    /// to persist the `graph.snap` sidecar after changing the graph. This query API does not
+    /// write the sidecar automatically.
+    pub fn execute_graph_sql(&mut self, sql: &str) -> Result<GraphSqlResult, AxionError> {
+        let graph = self.graph_mut()?;
+        axion_graph::execute_graph_sql(graph, sql).map_err(AxionError::from)
+    }
+
+    /// Plans a SQL statement for the adaptive planner without executing it. Supported
+    /// graph statements route to the `Graph` backend; non-graph/unsupported forms return a
+    /// `RowFallback` plan with diagnostics. Requires the `graph` capability on the profile.
+    pub fn plan_graph_sql(&self, sql: &str) -> Result<GraphSqlPlan, AxionError> {
+        self.ensure_graph_enabled()?;
+        self.engine.as_ref().ok_or(AxionError::Closed)?;
+        Ok(axion_graph::plan_graph_sql(sql))
     }
 }
 
@@ -183,12 +205,9 @@ fn run_graph_query(graph: &mut Graph, query: &GraphQuery) -> GraphResult<GraphQu
                     node_filter.as_ref(),
                     weights,
                 )?,
-                None => graph.shortest_path(
-                    from,
-                    to,
-                    edge_label.as_deref(),
-                    node_filter.as_ref(),
-                )?,
+                None => {
+                    graph.shortest_path(from, to, edge_label.as_deref(), node_filter.as_ref())?
+                }
             };
             Ok(GraphQueryResult::Path(path))
         }
@@ -197,8 +216,7 @@ fn run_graph_query(graph: &mut Graph, query: &GraphQuery) -> GraphResult<GraphQu
             edge_label,
             node_filter,
         } => {
-            let ranked =
-                graph.page_rank(config, edge_label.as_deref(), node_filter.as_ref())?;
+            let ranked = graph.page_rank(config, edge_label.as_deref(), node_filter.as_ref())?;
             Ok(GraphQueryResult::PageRank(ranked))
         }
         GraphQuery::Triangles { node_filter } => {

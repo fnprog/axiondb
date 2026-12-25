@@ -13,6 +13,7 @@ pub mod algo;
 pub mod capability;
 pub mod error;
 pub mod graph;
+pub mod pgq;
 pub mod snapshot;
 pub mod types;
 
@@ -22,6 +23,10 @@ pub use capability::{
 };
 pub use error::{GraphError, GraphResult};
 pub use graph::{Graph, GraphStats};
+pub use pgq::{
+    execute_sql as execute_graph_sql, plan_graph_sql, GraphSqlPlan, GraphSqlResult,
+    GraphSqlRoute,
+};
 pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
 pub use types::{
     value_eq, Direction, Edge, GraphId, Node, NodeFilter, PageRankConfig, PropPredicate,

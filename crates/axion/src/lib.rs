@@ -24,7 +24,9 @@ pub use axion_compiler as compiler;
 #[cfg(feature = "graph")]
 pub use axion_graph as graph;
 #[cfg(feature = "graph")]
-pub use graph_api::{GraphQuery, GraphQueryResult, GRAPH_SNAPSHOT_FILE};
+pub use graph_api::{
+    GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlResult, GraphSqlRoute, GRAPH_SNAPSHOT_FILE,
+};
 pub use axion_manifest as manifest;
 pub use axion_schema as schema;
 pub use axion_schema::{QueryResult, TableSchema, Value};

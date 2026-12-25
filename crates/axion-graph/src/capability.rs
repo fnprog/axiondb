@@ -2,8 +2,8 @@
 //!
 //! `axion-graph` stays std-only; this module describes what the crate provides so the
 //! `axion` facade (`graph` feature), manifest `GraphDescriptor`, and adaptive multi-backend
-//! planner can register a `Graph` slot without changing kernel crates. SQL/PGQ parsing is
-//! still a separate next step.
+//! planner can register a `Graph` slot without changing kernel crates. The bounded SQL/PGQ
+//! parser/planner lives in [`crate::pgq`] and reports its routing through these hints.
 
 use crate::snapshot::SNAPSHOT_VERSION;
 
@@ -20,6 +20,7 @@ pub enum GraphOperation {
     AddEdge,
     UpdateEdge,
     DeleteEdge,
+    Match,
     Neighbors,
     Bfs,
     Dfs,
@@ -41,6 +42,7 @@ impl GraphOperation {
         GraphOperation::AddEdge,
         GraphOperation::UpdateEdge,
         GraphOperation::DeleteEdge,
+        GraphOperation::Match,
         GraphOperation::Neighbors,
         GraphOperation::Bfs,
         GraphOperation::Dfs,
@@ -62,6 +64,7 @@ impl GraphOperation {
             GraphOperation::AddEdge => "add_edge",
             GraphOperation::UpdateEdge => "update_edge",
             GraphOperation::DeleteEdge => "delete_edge",
+            GraphOperation::Match => "match",
             GraphOperation::Neighbors => "neighbors",
             GraphOperation::Bfs => "bfs",
             GraphOperation::Dfs => "dfs",
@@ -140,6 +143,7 @@ impl GraphCapability {
     /// non-graph relational shapes.
     pub fn plan(&self, request: &GraphPlanRequest) -> GraphPlanHint {
         let algorithm = match request.operation {
+            GraphOperation::Match => "pgq-pattern-match",
             GraphOperation::Neighbors => "csr-adjacency",
             GraphOperation::Bfs => "bfs",
             GraphOperation::Dfs => "dfs",

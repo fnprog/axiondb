@@ -20,6 +20,8 @@ pub enum GraphError {
     InvalidConfig(String),
     InvalidWeight(String),
     CorruptSnapshot(String),
+    /// Deterministic SQL/PGQ parsing, planning, or execution error.
+    Sql(String),
     Io(IoError),
 }
 
@@ -43,6 +45,7 @@ impl fmt::Display for GraphError {
             GraphError::InvalidConfig(msg) => write!(f, "invalid graph config: {msg}"),
             GraphError::InvalidWeight(msg) => write!(f, "invalid graph edge weight: {msg}"),
             GraphError::CorruptSnapshot(msg) => write!(f, "corrupt graph snapshot: {msg}"),
+            GraphError::Sql(msg) => write!(f, "graph sql error: {msg}"),
             GraphError::Io(err) => write!(f, "io error: {err}"),
         }
     }
