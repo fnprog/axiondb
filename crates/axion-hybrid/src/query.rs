@@ -67,6 +67,18 @@ pub struct BatchScanResult {
     pub snapshot_seq: u64,
 }
 
+/// Result of `HybridTable::query_sql`, including which physical path served it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlQueryResult {
+    pub columns: Vec<(String, ColumnType)>,
+    pub rows: Vec<Vec<Value>>,
+    pub path: ReadPath,
+    pub reason: RouteReason,
+    pub snapshot_seq: u64,
+    /// Present when the conservative SQL planner chose row execution.
+    pub fallback_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
     ProjectionFresh,
@@ -76,6 +88,10 @@ pub enum RouteReason {
     ProjectionMissing,
     ProjectionCorrupt,
     TransactionActive,
+    /// SQL shape is outside the conservative analytical eligibility subset.
+    SqlIneligible,
+    /// Row-level security / row filters require authoritative row execution.
+    RowFilters,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

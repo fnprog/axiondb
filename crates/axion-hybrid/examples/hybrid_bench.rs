@@ -14,7 +14,7 @@ use axion_hybrid::{
     AggFunc, AnalyticalQuery, ColumnPredicate, FilterExpr, HybridTable, ReadConsistency, ReadPath,
     SortKey,
 };
-use axion_schema::Value;
+use axion_schema::{ColumnType, QueryResult, Value};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -77,6 +77,22 @@ fn percentile(sorted: &[u64], pct: f64) -> f64 {
 struct Workload {
     name: &'static str,
     query: AnalyticalQuery,
+}
+
+struct SqlWorkload {
+    name: &'static str,
+    sql: &'static str,
+}
+
+fn sql_rows(
+    hybrid: &mut HybridTable<OsEnv>,
+    sql: &str,
+) -> (Vec<(String, ColumnType)>, Vec<Vec<Value>>) {
+    let results = hybrid.execute_sql(sql).expect("row sql");
+    match results.into_iter().next().expect("one result") {
+        QueryResult::Rows { columns, rows, .. } => (columns, rows),
+        QueryResult::Command { tag } => panic!("unexpected command {tag}"),
+    }
 }
 
 fn main() {
@@ -283,9 +299,121 @@ fn main() {
         ));
     }
 
+    let sql_workloads = vec![
+        SqlWorkload {
+            name: "sql_filter_projection",
+            sql: "SELECT id, val, score FROM events WHERE grp = 7 AND val >= 500000;",
+        },
+        SqlWorkload {
+            name: "sql_group_by_aggregate",
+            sql: "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val), AVG(val) FROM events GROUP BY grp ORDER BY grp;",
+        },
+        SqlWorkload {
+            name: "sql_global_filtered_aggregate",
+            sql: "SELECT COUNT(*), SUM(val), MIN(val), MAX(val), AVG(val) FROM events WHERE val >= 900000;",
+        },
+        SqlWorkload {
+            name: "sql_top_k_100",
+            sql: "SELECT id, val, name FROM events ORDER BY val DESC, id ASC LIMIT 100;",
+        },
+    ];
+    let mut sql_results = Vec::new();
+    for workload in &sql_workloads {
+        let (row_columns, row_rows) = sql_rows(&mut hybrid, workload.sql);
+        let col_check = hybrid
+            .query_sql(workload.sql)
+            .unwrap_or_else(|e| panic!("hybrid query {} failed: {e}", workload.name));
+        if col_check.path != ReadPath::Columnar {
+            eprintln!(
+                "ROUTING MISMATCH in {}: path={:?} reason={:?} fallback={:?}",
+                workload.name, col_check.path, col_check.reason, col_check.fallback_reason
+            );
+            ok = false;
+        }
+        if row_columns != col_check.columns || row_rows != col_check.rows {
+            eprintln!("SQL MISMATCH in {}", workload.name);
+            ok = false;
+        }
+        let expected_checksum = rows_checksum(&row_rows);
+        let result_rows = row_rows.len();
+        let mut row_samples = Vec::with_capacity(repeat);
+        let mut col_samples = Vec::with_capacity(repeat);
+        for _ in 0..2 {
+            black_box(sql_rows(&mut hybrid, workload.sql));
+            black_box(hybrid.query_sql(workload.sql).expect("sql warmup"));
+        }
+        for _ in 0..repeat {
+            let t = Instant::now();
+            let res = sql_rows(&mut hybrid, workload.sql);
+            let elapsed = t.elapsed().as_secs_f64() * 1e6;
+            black_box(res);
+            row_samples.push(elapsed as u64);
+        }
+        for _ in 0..repeat {
+            let t = Instant::now();
+            let res = hybrid.query_sql(workload.sql).expect("sql timed");
+            let elapsed = t.elapsed().as_secs_f64() * 1e6;
+            black_box(res);
+            col_samples.push(elapsed as u64);
+        }
+        row_samples.sort_unstable();
+        col_samples.sort_unstable();
+        let row_p50 = percentile(&row_samples, 50.0);
+        let col_p50 = percentile(&col_samples, 50.0);
+        sql_results.push((
+            workload.name,
+            result_rows,
+            expected_checksum,
+            row_p50,
+            percentile(&row_samples, 95.0),
+            percentile(&row_samples, 99.0),
+            col_p50,
+            percentile(&col_samples, 95.0),
+            percentile(&col_samples, 99.0),
+        ));
+    }
+
+    // Incremental append refresh vs full compaction on 1,000 appended rows.
+    let append_count: i64 = 1_000;
+    let append_start = Instant::now();
+    let mut appended = Vec::with_capacity(append_count as usize);
+    for offset in 1..=append_count {
+        let id = rows as i64 + offset;
+        let r1 = splitmix64(&mut rng);
+        let r2 = splitmix64(&mut rng);
+        appended.push(vec![
+            Value::Int(id),
+            Value::Int((r1 % 64) as i64),
+            Value::Int((r2 % 1_000_000) as i64),
+            Value::Float((r1 % 100_000) as f64 / 100.0),
+            Value::Text(format!("event-{id:08}-{:016x}", r2)),
+        ]);
+    }
+    hybrid
+        .engine_mut()
+        .insert_rows("events", appended)
+        .expect("insert append rows");
+    let append_insert_ms = append_start.elapsed().as_secs_f64() * 1000.0;
+    let inc_start = Instant::now();
+    let inc_manifest = hybrid
+        .refresh_incremental()
+        .expect("incremental refresh")
+        .unwrap_or_else(|| panic!("ordered append should be incrementally materializable"));
+    let incremental_refresh_ms = inc_start.elapsed().as_secs_f64() * 1000.0;
+    let incremental_ok = hybrid.verify_projection().expect("verify incremental").matches;
+    let incremental_segments = inc_manifest.segments.len();
+    let incremental_bytes = inc_manifest.segments.last().map_or(0, |s| s.len);
+    let full_start = Instant::now();
+    hybrid.compact().expect("full refresh");
+    let full_refresh_ms = full_start.elapsed().as_secs_f64() * 1000.0;
+    let full_ok = hybrid.verify_projection().expect("verify compacted").matches;
+    if !incremental_ok || !full_ok {
+        ok = false;
+    }
+
     println!(
         "rows={} repeat={} seed={} insert_ms={:.2} refresh_ms={:.2} segment_bytes={}",
-        rows, repeat, seed, insert_ms, refresh_ms, manifest.segment_len
+        rows, repeat, seed, insert_ms, refresh_ms, manifest.total_segment_bytes()
     );
     println!("workload | result_rows | checksum | row p50 (us) | row p95 | row p99 | col p50 (us) | col p95 | col p99 | speedup p50");
     for (name, result_rows, checksum, rp50, rp95, rp99, cp50, cp95, cp99) in &results {
@@ -294,11 +422,32 @@ fn main() {
             if *cp50 > 0.0 { *rp50 / *cp50 } else { 0.0 }
         );
     }
+    println!("sql_workload | result_rows | checksum | row_sql p50 (us) | row_sql p95 | row_sql p99 | hybrid_sql p50 (us) | hybrid_sql p95 | hybrid_sql p99 | speedup p50");
+    for (name, result_rows, checksum, rp50, rp95, rp99, cp50, cp95, cp99) in &sql_results {
+        println!(
+            "{name} | {result_rows} | {checksum:016x} | {rp50:.1} | {rp95:.1} | {rp99:.1} | {cp50:.1} | {cp95:.1} | {cp99:.1} | {:.2}x",
+            if *cp50 > 0.0 { *rp50 / *cp50 } else { 0.0 }
+        );
+    }
+    println!(
+        "incremental_append_rows={} append_insert_ms={:.2} incremental_refresh_ms={:.2} incremental_segments={} incremental_delta_bytes={} full_refresh_ms={:.2} full_speedup={:.2}x incremental_ok={} full_ok={}",
+        append_count,
+        append_insert_ms,
+        incremental_refresh_ms,
+        incremental_segments,
+        incremental_bytes,
+        full_refresh_ms,
+        if incremental_refresh_ms > 0.0 { full_refresh_ms / incremental_refresh_ms } else { 0.0 },
+        incremental_ok,
+        full_ok
+    );
     if let Some(path) = json_out {
         let mut json = String::new();
         json.push_str(&format!(
-            "{{\"rows\":{},\"repeat\":{},\"seed\":{},\"insert_ms\":{:.3},\"refresh_ms\":{:.3},\"segment_bytes\":{},\"ok\":{},\"workloads\":[",
-            rows, repeat, seed, insert_ms, refresh_ms, manifest.segment_len, ok
+            "{{\"rows\":{},\"repeat\":{},\"seed\":{},\"insert_ms\":{:.3},\"refresh_ms\":{:.3},\"segment_bytes\":{},\"ok\":{},\"incremental_append_rows\":{},\"incremental_refresh_ms\":{:.3},\"incremental_segments\":{},\"incremental_delta_bytes\":{},\"full_refresh_ms\":{:.3},\"workloads\":[",
+            rows, repeat, seed, insert_ms, refresh_ms, manifest.total_segment_bytes(), ok,
+            append_count, incremental_refresh_ms, incremental_segments, incremental_bytes,
+            full_refresh_ms
         ));
         for (idx, (name, result_rows, checksum, rp50, rp95, rp99, cp50, cp95, cp99)) in
             results.iter().enumerate()
@@ -308,6 +457,25 @@ fn main() {
             }
             json.push_str(&format!(
                 "{{\"name\":\"{name}\",\"result_rows\":{},\"checksum\":\"{checksum:016x}\",\"row_p50_us\":{:.1},\"row_p95_us\":{:.1},\"row_p99_us\":{:.1},\"col_p50_us\":{:.1},\"col_p95_us\":{:.1},\"col_p99_us\":{:.1},\"speedup_p50\":{:.3}}}",
+                result_rows,
+                rp50,
+                rp95,
+                rp99,
+                cp50,
+                cp95,
+                cp99,
+                if *cp50 > 0.0 { *rp50 / *cp50 } else { 0.0 }
+            ));
+        }
+        json.push_str("],\"sql_workloads\":[");
+        for (idx, (name, result_rows, checksum, rp50, rp95, rp99, cp50, cp95, cp99)) in
+            sql_results.iter().enumerate()
+        {
+            if idx > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"name\":\"{name}\",\"result_rows\":{},\"checksum\":\"{checksum:016x}\",\"row_sql_p50_us\":{:.1},\"row_sql_p95_us\":{:.1},\"row_sql_p99_us\":{:.1},\"hybrid_sql_p50_us\":{:.1},\"hybrid_sql_p95_us\":{:.1},\"hybrid_sql_p99_us\":{:.1},\"speedup_p50\":{:.3}}}",
                 result_rows,
                 rp50,
                 rp95,
