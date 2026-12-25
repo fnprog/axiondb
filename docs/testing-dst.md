@@ -110,6 +110,44 @@ Additional integration suites exercise the production/edge surfaces:
   self-check (`scripts/generate_sbom.py`), optional GPG/OpenSSL sign+verify smoke in CI,
   and `scripts/docker_smoke.sh --dry-run` static checks.
 
+### HA Joint Consensus, Multi-Process, and Kernel-Netem Validation
+
+- **`axion-ha` joint membership tests** (`crates/axion-ha/tests/joint_membership.rs`):
+  v1-v4 legacy state decode + v5 joint roundtrip, ordered membership log records
+  (`AXHM` payloads at the current WAL LSN) and corrupt LSN rejection, joint-phase quorum
+  requiring both old and new majorities under node loss/fencing (including healing with
+  the new voter), crash before final commit (joint preserved, uncommitted final log
+  record discarded) vs after final commit, concurrent membership-change rejection, stale
+  membership-version/non-next/uncoordinated-commit frame rejection, stale-primary
+  heartbeat version rejection without membership regression, and quorum-intersection
+  safety checks. Existing `membership_drain.rs` covers add standby/promote/remove and
+  drain/transfer behavior.
+- **Real multi-process test without root** (`crates/axion-cli/tests/ha_process.rs`,
+  Unix): launches three `axion serve --ha-*` processes with separate temp data dirs on
+  loopback and verifies base quorum replication, primary process kill + majority
+  auto-failover + follower convergence, SIGSTOP of a follower causing quorum loss and
+  write rejection/fencing, then SIGCONT + restart of the old primary data dir as
+  standby, re-election, and convergence. It uses OS process control (kill/SIGSTOP/
+  SIGCONT), not kernel packet drops; it requires no root/Docker.
+- **Optional kernel netem script** (`scripts/ha_netem_test.sh`): requires root, `tc`,
+  default loopback qdisc, and kernel netem; it builds first, installs temporary
+  `tc qdisc netem delay 5ms 2ms loss 1% reorder 1%` on `lo`, runs the multi-process
+  `ha_process` test, and restores the qdisc on exit. It skips cleanly (exit 0) when
+  unprivileged or unavailable. It validates single-host loopback netem only — not
+  multi-host networks, netns/veth topologies, asymmetric partitions, or packet
+  corruption, and no Docker/root is required for normal `cargo test`.
+- **Timing/flake note**: HA tests use real wall-clock timeouts and ephemeral loopback
+  ports; repeated runs should be expected to show occasional scheduler-dependent
+  timing races. During this change one existing `encrypted_ha` test wait predicate was
+  narrowed to wait for the durable `snapshot_index` (it could previously observe
+  `latest_lsn` immediately after engine snapshot install, before HA state save). Run
+  `cargo test -p axion-ha` repeatedly and investigate any timeout instead of assuming
+  it is benign. During repeated local runs under heavy host load, one run also hit the
+  existing timing-sensitive `five_node_auto_failover_keeps_majority_quorum` test
+  (`expect_ok` got a transient SQL error, `common/mod.rs:427`); isolated reruns passed
+  3/3 and adjacent full-suite runs passed, so it is documented as a timing flake rather
+  than masked or suppressed.
+
 These are deterministic/integration checks; they do not replace multi-host production
 soak, TLS/CA interoperability testing, or backup/restore drills. A full Docker build/run
 smoke requires a Docker daemon plus `openssl`/`psql`; Helm chart template validation

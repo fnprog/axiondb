@@ -83,10 +83,12 @@ fn parse_endpoint_arg(
             opts.token = Some(require(args, i, "--token").map_err(HaError::InvalidArgument)?)
         }
         "--token-file" => {
-            opts.token_file = Some(require(args, i, "--token-file").map_err(HaError::InvalidArgument)?)
+            opts.token_file =
+                Some(require(args, i, "--token-file").map_err(HaError::InvalidArgument)?)
         }
         "--token-env" => {
-            opts.token_env = Some(require(args, i, "--token-env").map_err(HaError::InvalidArgument)?)
+            opts.token_env =
+                Some(require(args, i, "--token-env").map_err(HaError::InvalidArgument)?)
         }
         "--tls-cert" => {
             opts.tls_cert = Some(PathBuf::from(
@@ -154,12 +156,10 @@ fn finish_endpoint(
     tls.key = opts.tls_key;
     let tls = match tls.build() {
         Ok(Some(t)) => Some(t),
-        Err(_err) if tls.cert.is_none() && tls.key.is_none() && tls.ca.is_some() => {
-            tls.build_client_only()?.ok_or_else(|| {
-                HaError::InvalidArgument("invalid HA TLS configuration".to_string())
-            })?
-            .into()
-        }
+        Err(_err) if tls.cert.is_none() && tls.key.is_none() && tls.ca.is_some() => tls
+            .build_client_only()?
+            .ok_or_else(|| HaError::InvalidArgument("invalid HA TLS configuration".to_string()))?
+            .into(),
         Ok(None) => None,
         Err(err) => return Err(err),
     };
@@ -191,8 +191,9 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         i += 1;
     }
     let (addr, token, timeout, tls) = finish_endpoint(opts)?;
-    let status = query_status_tls(&addr, &token, timeout, tls.as_ref())?;    println!(
-        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} applied_index={} applied_lsn={} log_entries={} log_bytes={} compactions={} snapshot_index={} snapshot_lsn={} read_only={} auto_election={} lease_valid={} lease_epoch={} lease_expires_in_ms={} primary_last_index={} primary_last_lsn={} primary_contact_age_ms={:?} lag_entries={} elections_started={} failovers={} membership_version={} members={} last_error={:?}",
+    let status = query_status_tls(&addr, &token, timeout, tls.as_ref())?;
+    println!(
+        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} applied_index={} applied_lsn={} log_entries={} log_bytes={} compactions={} snapshot_index={} snapshot_lsn={} read_only={} auto_election={} lease_valid={} lease_epoch={} lease_expires_in_ms={} primary_last_index={} primary_last_lsn={} primary_contact_age_ms={:?} lag_entries={} elections_started={} failovers={} membership_version={} members={} joint={} last_error={:?}",
         status.node_id,
         status.role_str(),
         status.epoch,
@@ -224,15 +225,35 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         status.failovers,
         status.membership_version,
         format_members(&status.members),
+        format_joint(&status.joint_membership),
         status.last_error
     );
     Ok(())
 }
 
+fn format_joint(joint: &Option<axion_ha::JointMembership>) -> String {
+    match joint {
+        Some(j) => format!(
+            "v{}({} -> {})",
+            j.version,
+            format_members(&j.old_members),
+            format_members(&j.new_members)
+        ),
+        None => "none".to_string(),
+    }
+}
+
 fn format_members(members: &[axion_ha::HaMember]) -> String {
     members
         .iter()
-        .map(|m| format!("{0}={1}:{2}", m.id, m.addr, if m.voter { "voter" } else { "standby" }))
+        .map(|m| {
+            format!(
+                "{0}={1}:{2}",
+                m.id,
+                m.addr,
+                if m.voter { "voter" } else { "standby" }
+            )
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -286,9 +307,8 @@ fn run_reconfig(args: &[String], kind: &str) -> Result<(), HaError> {
     let status = match kind {
         "add-member" => {
             let id = id.ok_or_else(|| HaError::InvalidArgument("--id is required".to_string()))?;
-            let member_addr = member_addr.ok_or_else(|| {
-                HaError::InvalidArgument("--member-addr is required".to_string())
-            })?;
+            let member_addr = member_addr
+                .ok_or_else(|| HaError::InvalidArgument("--member-addr is required".to_string()))?;
             reconfig_add_member(
                 &addr,
                 &token,
@@ -362,8 +382,9 @@ fn load_key(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::metadata(path)
-                    .map_err(|e| HaError::Io(format!("stat {file_flag} {}: {e}", path.display())))?;
+                let meta = std::fs::metadata(path).map_err(|e| {
+                    HaError::Io(format!("stat {file_flag} {}: {e}", path.display()))
+                })?;
                 if !meta.is_file() {
                     return Err(HaError::InvalidArgument(format!(
                         "{file_flag} {} is not a regular file",
@@ -412,14 +433,12 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
             }
             "--data-key-file" => {
                 data_key_file = Some(PathBuf::from(
-                    require(args, &mut i, "--data-key-file")
-                        .map_err(HaError::InvalidArgument)?,
+                    require(args, &mut i, "--data-key-file").map_err(HaError::InvalidArgument)?,
                 ));
             }
             "--data-key-env" => {
                 data_key_env = Some(
-                    require(args, &mut i, "--data-key-env")
-                        .map_err(HaError::InvalidArgument)?,
+                    require(args, &mut i, "--data-key-env").map_err(HaError::InvalidArgument)?,
                 );
             }
             "--ha-key-file" => {
@@ -428,9 +447,8 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
                 ));
             }
             "--ha-key-env" => {
-                ha_key_env = Some(
-                    require(args, &mut i, "--ha-key-env").map_err(HaError::InvalidArgument)?,
-                );
+                ha_key_env =
+                    Some(require(args, &mut i, "--ha-key-env").map_err(HaError::InvalidArgument)?);
             }
             "-h" | "--help" => {
                 usage();
@@ -464,7 +482,7 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
     let st = state::load_state_with_encryption(&data_dir, encryption.as_ref())?
         .ok_or_else(|| HaError::Corrupt(format!("no HA state in {}", data_dir.display())))?;
     println!(
-        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} lease_epoch={} lease_expires_at_ms={} snapshot={:?} pending={:?}",
+        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} lease_epoch={} lease_expires_at_ms={} membership_version={} members={} pending_membership={:?} joint_membership={:?} snapshot={:?} pending={:?}",
         st.node_id,
         if st.role == state::ROLE_PRIMARY { "primary" } else if st.role == state::ROLE_STANDBY { "standby" } else { "unknown" },
         st.epoch,
@@ -480,6 +498,10 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
         st.compactions,
         st.lease_epoch,
         st.lease_expires_at_ms,
+        st.membership_version,
+        format_members(&st.members),
+        st.pending_membership,
+        st.joint_membership,
         st.snapshot,
         st.pending
     );

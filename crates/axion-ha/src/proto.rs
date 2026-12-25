@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::HaMember;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
 
 pub const MSG_JOIN: u8 = 0x01;
@@ -184,6 +184,29 @@ pub fn decode_members(d: &mut Dec) -> Result<Vec<HaMember>, String> {
         });
     }
     Ok(out)
+}
+
+pub fn encode_joint(e: &mut Enc, joint: &Option<crate::JointMembership>) {
+    match joint {
+        Some(j) => {
+            e.u8(1);
+            e.u64(j.version);
+            encode_members(e, &j.old_members);
+            encode_members(e, &j.new_members);
+        }
+        None => e.u8(0),
+    }
+}
+
+pub fn decode_joint(d: &mut Dec) -> Result<Option<crate::JointMembership>, String> {
+    if d.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(crate::JointMembership {
+        version: d.u64()?,
+        old_members: decode_members(d)?,
+        new_members: decode_members(d)?,
+    }))
 }
 
 pub fn encode_error(code: u16, msg: &str) -> Vec<u8> {
@@ -425,6 +448,7 @@ pub struct HeartbeatFrame {
     pub local_lsn: u64,
     pub membership_version: u64,
     pub members: Vec<HaMember>,
+    pub joint_membership: Option<crate::JointMembership>,
 }
 
 pub fn encode_heartbeat(h: &HeartbeatFrame) -> Vec<u8> {
@@ -438,6 +462,7 @@ pub fn encode_heartbeat(h: &HeartbeatFrame) -> Vec<u8> {
     e.u64(h.local_lsn);
     e.u64(h.membership_version);
     encode_members(&mut e, &h.members);
+    encode_joint(&mut e, &h.joint_membership);
     b
 }
 
@@ -455,6 +480,7 @@ pub fn decode_heartbeat(body: &[u8]) -> Result<HeartbeatFrame, String> {
         local_lsn: d.u64()?,
         membership_version: d.u64()?,
         members: decode_members(&mut d)?,
+        joint_membership: decode_joint(&mut d)?,
     };
     d.finish()?;
     Ok(h)
@@ -494,6 +520,7 @@ pub struct NodeStatus {
     pub failovers: u64,
     pub membership_version: u64,
     pub members: Vec<HaMember>,
+    pub joint_membership: Option<crate::JointMembership>,
 }
 
 impl NodeStatus {
@@ -549,6 +576,7 @@ pub fn encode_status_reply(s: &NodeStatus) -> Vec<u8> {
     e.u64(s.failovers);
     e.u64(s.membership_version);
     encode_members(&mut e, &s.members);
+    encode_joint(&mut e, &s.joint_membership);
     b
 }
 
@@ -578,11 +606,7 @@ pub fn decode_status_reply(body: &[u8]) -> Result<NodeStatus, String> {
         applied_lsn: d.u64()?,
         primary_last_index: d.u64()?,
         primary_last_lsn: d.u64()?,
-        primary_contact_age_ms: if d.u8()? == 1 {
-            Some(d.u64()?)
-        } else {
-            None
-        },
+        primary_contact_age_ms: if d.u8()? == 1 { Some(d.u64()?) } else { None },
         lag_entries: d.u64()?,
         lease_valid: d.u8()? != 0,
         lease_epoch: d.u64()?,
@@ -591,6 +615,7 @@ pub fn decode_status_reply(body: &[u8]) -> Result<NodeStatus, String> {
         failovers: d.u64()?,
         membership_version: d.u64()?,
         members: decode_members(&mut d)?,
+        joint_membership: decode_joint(&mut d)?,
     };
     d.finish()?;
     Ok(s)

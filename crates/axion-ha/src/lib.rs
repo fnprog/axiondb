@@ -25,7 +25,7 @@ pub use primary::HaPrimary;
 pub use proto::{NodeStatus, VoteReply};
 pub use standby::HaStandby;
 pub use state::{LogEntry, NodeState, SnapshotMeta};
-pub use tls::{load_client_config, load_server_config, HaTls, HaTlsConfig, HaStream};
+pub use tls::{load_client_config, load_server_config, HaStream, HaTls, HaTlsConfig};
 
 use axion_hal::crc32c;
 
@@ -87,6 +87,33 @@ pub struct HaMembership {
     pub members: Vec<HaMember>,
 }
 
+/// Active joint-consensus configuration: both `old_members` and `new_members`
+/// must reach a majority (including during the joint phase) before the final
+/// `new_members` configuration is committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointMembership {
+    pub version: u64,
+    pub old_members: Vec<HaMember>,
+    pub new_members: Vec<HaMember>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipLogPhase {
+    Joint,
+    Final,
+}
+
+/// Durable log record payload for a membership transition. Stored in the
+/// normal HA log payload with a dedicated magic so it preserves exact ordering
+/// with WAL frames without changing the framed log/wire layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipLogRecord {
+    pub phase: MembershipLogPhase,
+    pub version: u64,
+    pub old_members: Vec<HaMember>,
+    pub new_members: Vec<HaMember>,
+}
+
 /// Returns the committed membership from state, falling back to the static
 /// `ha_peers` config for legacy state files (membership_version == 0).
 pub fn effective_members(peers: &[HaPeer], state: &crate::state::NodeState) -> Vec<HaMember> {
@@ -102,6 +129,38 @@ pub fn effective_members(peers: &[HaPeer], state: &crate::state::NodeState) -> V
     } else {
         state.members.clone()
     }
+}
+
+fn merge_members(a: &[HaMember], b: &[HaMember]) -> Vec<HaMember> {
+    let mut out = Vec::new();
+    for m in a.iter().chain(b.iter()) {
+        if !out.iter().any(|x: &HaMember| x.id == m.id) {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
+/// All members a node should accept/track in the active configuration
+/// (committed config, or the union of old+new during a joint phase).
+pub fn active_members(peers: &[HaPeer], state: &crate::state::NodeState) -> Vec<HaMember> {
+    let committed = effective_members(peers, state);
+    match &state.joint_membership {
+        Some(j) => merge_members(&j.old_members, &j.new_members),
+        None => committed,
+    }
+}
+
+pub fn candidate_is_voter(peers: &[HaPeer], state: &crate::state::NodeState, id: &str) -> bool {
+    if let Some(j) = &state.joint_membership {
+        member_is_voter(&j.old_members, id) && member_is_voter(&j.new_members, id)
+    } else {
+        member_is_voter(&effective_members(peers, state), id)
+    }
+}
+
+pub fn node_is_any_voter(peers: &[HaPeer], state: &crate::state::NodeState, id: &str) -> bool {
+    member_is_voter(&active_members(peers, state), id)
 }
 
 /// Computes quorum requirements from a membership list and optional explicit
@@ -258,7 +317,10 @@ impl std::fmt::Debug for HaConfig {
             .field("encrypted", &self.encryption.is_some())
             .field(
                 "encryption_algorithm",
-                &self.encryption.as_ref().map(|e| e.algorithm().config_name()),
+                &self
+                    .encryption
+                    .as_ref()
+                    .map(|e| e.algorithm().config_name()),
             )
             .finish()
     }
@@ -620,6 +682,40 @@ pub(crate) fn validate_membership_config(
     Ok(q)
 }
 
+/// Returns the committed quorum and, during a joint phase, the new-config
+/// quorum that must also be satisfied. Both old and new quorums are validated.
+pub(crate) fn state_quorums(
+    peers: &[HaPeer],
+    state: &crate::state::NodeState,
+    auto_election: bool,
+    sync_replicas: Option<usize>,
+) -> Result<(QuorumConfig, Option<QuorumConfig>), HaError> {
+    let committed = validate_membership_config(
+        &effective_members(peers, state),
+        auto_election,
+        sync_replicas,
+    )?;
+    match &state.joint_membership {
+        Some(joint) => {
+            if joint.version <= state.membership_version {
+                return Err(HaError::Corrupt(format!(
+                    "joint membership version {} <= committed {}",
+                    joint.version, state.membership_version
+                )));
+            }
+            if joint.old_members != effective_members(peers, state) {
+                return Err(HaError::Corrupt(
+                    "joint membership old configuration does not match committed membership"
+                        .to_string(),
+                ));
+            }
+            let new = validate_membership_config(&joint.new_members, auto_election, sync_replicas)?;
+            Ok((committed, Some(new)))
+        }
+        None => Ok((committed, None)),
+    }
+}
+
 pub(crate) fn member_is_voter(members: &[HaMember], id: &str) -> bool {
     members.iter().any(|m| m.id == id && m.voter)
 }
@@ -687,8 +783,12 @@ pub(crate) fn send_transfer(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|e| HaError::Io(e.to_string()))?;
-    proto::write_frame(&mut stream, proto::MSG_TRANSFER, &proto::encode_transfer(req))
-        .map_err(|e| HaError::Io(format!("send transfer to {addr}: {e}")))?;
+    proto::write_frame(
+        &mut stream,
+        proto::MSG_TRANSFER,
+        &proto::encode_transfer(req),
+    )
+    .map_err(|e| HaError::Io(format!("send transfer to {addr}: {e}")))?;
     let (tag, reply) = proto::read_frame(&mut stream)
         .map_err(|e| HaError::Io(format!("read transfer from {addr}: {e}")))?;
     match tag {
@@ -716,8 +816,12 @@ fn send_reconfig(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|e| HaError::Io(e.to_string()))?;
-    proto::write_frame(&mut stream, proto::MSG_RECONFIG, &proto::encode_reconfig(req))
-        .map_err(|e| HaError::Io(format!("send reconfig to {addr}: {e}")))?;
+    proto::write_frame(
+        &mut stream,
+        proto::MSG_RECONFIG,
+        &proto::encode_reconfig(req),
+    )
+    .map_err(|e| HaError::Io(format!("send reconfig to {addr}: {e}")))?;
     let (tag, reply) = proto::read_frame(&mut stream)
         .map_err(|e| HaError::Io(format!("read reconfig from {addr}: {e}")))?;
     match tag {
@@ -912,8 +1016,8 @@ pub(crate) fn scan_wal_frames(
     max_lsn: u64,
 ) -> Result<Vec<(u64, Vec<u8>)>, HaError> {
     let mut files = Vec::new();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| HaError::Io(format!("read_dir {}: {e}", dir.display())))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| HaError::Io(format!("read_dir {}: {e}", dir.display())))?;
     let file_prefix = format!("{prefix}.wal.");
     for entry in entries {
         let entry = entry.map_err(|e| HaError::Io(e.to_string()))?;
@@ -957,14 +1061,14 @@ pub(crate) fn scan_wal_frames_env<E: axion_hal::Environment>(
     files.sort();
     let mut out = Vec::new();
     for (name, path) in files {
-        let file = env.open_file(&path).map_err(|e| {
-            HaError::Corrupt(format!("open WAL {path} through environment: {e}"))
-        })?;
+        let file = env
+            .open_file(&path)
+            .map_err(|e| HaError::Corrupt(format!("open WAL {path} through environment: {e}")))?;
         let len = file
             .len()
             .map_err(|e| HaError::Corrupt(format!("stat WAL {path}: {e}")))?;
-        let len_usize = usize::try_from(len)
-            .map_err(|_| HaError::Corrupt(format!("WAL {path} too large")))?;
+        let len_usize =
+            usize::try_from(len).map_err(|_| HaError::Corrupt(format!("WAL {path} too large")))?;
         let mut bytes = vec![0u8; len_usize];
         if len_usize > 0 {
             file.read_exact_at(0, &mut bytes)
