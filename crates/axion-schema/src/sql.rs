@@ -573,6 +573,12 @@ pub(crate) enum CmpOp {
     Ge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextCollation {
+    Binary,
+    NoCase,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Predicate {
     /// SQL boolean constant: `Some(true)` = TRUE, `Some(false)` = FALSE,
@@ -666,6 +672,7 @@ pub(crate) enum HavingPred {
 pub(crate) enum AggKind {
     CountStar,
     Count,
+    CountDistinct,
     Sum,
     Min,
     Max,
@@ -675,7 +682,7 @@ pub(crate) enum AggKind {
 impl AggKind {
     fn name(self) -> &'static str {
         match self {
-            AggKind::CountStar | AggKind::Count => "count",
+            AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => "count",
             AggKind::Sum => "sum",
             AggKind::Min => "min",
             AggKind::Max => "max",
@@ -823,40 +830,32 @@ pub(crate) enum ScalarArg {
         high: Box<ScalarArg>,
         negated: bool,
     },
+    Collate {
+        expr: Box<ScalarArg>,
+        collation: TextCollation,
+    },
     Aggregate {
         func: AggKind,
-        arg: Option<Box<ScalarArg>>,
+        args: Vec<ScalarArg>,
     },
     Subquery(Box<Stmt>),
 }
 
-fn legacy_aggregate_window_func(func: AggKind, arg: Option<&ScalarArg>) -> Option<WindowFunc> {
-    match (func, arg) {
-        (AggKind::CountStar, None) => Some(WindowFunc::CountStar),
-        (AggKind::CountStar, Some(_))
-        | (AggKind::Count, None)
-        | (AggKind::Sum, None)
-        | (AggKind::Min, None)
-        | (AggKind::Max, None)
-        | (AggKind::Avg, None) => None,
-        (kind, Some(ScalarArg::Column(name))) => {
-            let name = name.clone();
-            Some(match kind {
-                AggKind::Count => WindowFunc::Count(name),
-                AggKind::Sum => WindowFunc::Sum(name),
-                AggKind::Min => WindowFunc::Min(name),
-                AggKind::Max => WindowFunc::Max(name),
-                AggKind::Avg => WindowFunc::Avg(name),
-                AggKind::CountStar => return None,
-            })
-        }
-        (_, Some(_)) => None,
+fn legacy_aggregate_window_func(func: AggKind, args: &[ScalarArg]) -> Option<WindowFunc> {
+    match (func, args) {
+        (AggKind::CountStar, []) => Some(WindowFunc::CountStar),
+        (AggKind::Count, [ScalarArg::Column(name)]) => Some(WindowFunc::Count(name.clone())),
+        (AggKind::Sum, [ScalarArg::Column(name)]) => Some(WindowFunc::Sum(name.clone())),
+        (AggKind::Min, [ScalarArg::Column(name)]) => Some(WindowFunc::Min(name.clone())),
+        (AggKind::Max, [ScalarArg::Column(name)]) => Some(WindowFunc::Max(name.clone())),
+        (AggKind::Avg, [ScalarArg::Column(name)]) => Some(WindowFunc::Avg(name.clone())),
+        _ => None,
     }
 }
 
 fn having_pred_from_expr(expr: ScalarArg) -> HavingPred {
-    fn simple_agg(func: &AggKind, arg: Option<&ScalarArg>) -> Option<WindowFunc> {
-        legacy_aggregate_window_func(*func, arg)
+    fn simple_agg(func: &AggKind, args: &[ScalarArg]) -> Option<WindowFunc> {
+        legacy_aggregate_window_func(*func, args)
     }
     match expr {
         ScalarArg::LogicalAnd(..) => HavingPred::ExprBool { expr },
@@ -864,7 +863,7 @@ fn having_pred_from_expr(expr: ScalarArg) -> HavingPred {
             if let ScalarArg::Literal(val) = *right {
                 match *left {
                     ScalarArg::Column(col) => HavingPred::Cmp { col, op, val },
-                    ScalarArg::Aggregate { func, arg } => match simple_agg(&func, arg.as_deref()) {
+                    ScalarArg::Aggregate { func, args } => match simple_agg(&func, &args) {
                         Some(window_func) => HavingPred::AggCmp {
                             func: window_func,
                             op,
@@ -872,7 +871,7 @@ fn having_pred_from_expr(expr: ScalarArg) -> HavingPred {
                         },
                         None => HavingPred::ExprBool {
                             expr: ScalarArg::Compare {
-                                left: Box::new(ScalarArg::Aggregate { func, arg }),
+                                left: Box::new(ScalarArg::Aggregate { func, args }),
                                 op,
                                 right: Box::new(ScalarArg::Literal(val)),
                             },
@@ -894,14 +893,14 @@ fn having_pred_from_expr(expr: ScalarArg) -> HavingPred {
         }
         ScalarArg::IsNull { expr, negated } => match *expr {
             ScalarArg::Column(col) => HavingPred::IsNull { col, negated },
-            ScalarArg::Aggregate { func, arg } => match simple_agg(&func, arg.as_deref()) {
+            ScalarArg::Aggregate { func, args } => match simple_agg(&func, &args) {
                 Some(window_func) => HavingPred::AggIsNull {
                     func: window_func,
                     negated,
                 },
                 None => HavingPred::ExprBool {
                     expr: ScalarArg::IsNull {
-                        expr: Box::new(ScalarArg::Aggregate { func, arg }),
+                        expr: Box::new(ScalarArg::Aggregate { func, args }),
                         negated,
                     },
                 },
@@ -996,20 +995,20 @@ fn select_item_as_scalar_expr(item: &SelectItem) -> Result<ScalarArg, SchemaErro
     match item {
         SelectItem::Column { name, .. } => Ok(ScalarArg::Column(name.clone())),
         SelectItem::Aggregate { func, .. } => {
-            let (kind, arg) = match func {
-                WindowFunc::CountStar => (AggKind::CountStar, None),
-                WindowFunc::Count(name) => (AggKind::Count, Some(Box::new(ScalarArg::Column(name.clone())))),
-                WindowFunc::Sum(name) => (AggKind::Sum, Some(Box::new(ScalarArg::Column(name.clone())))),
-                WindowFunc::Min(name) => (AggKind::Min, Some(Box::new(ScalarArg::Column(name.clone())))),
-                WindowFunc::Max(name) => (AggKind::Max, Some(Box::new(ScalarArg::Column(name.clone())))),
-                WindowFunc::Avg(name) => (AggKind::Avg, Some(Box::new(ScalarArg::Column(name.clone())))),
+            let (kind, args) = match func {
+                WindowFunc::CountStar => (AggKind::CountStar, Vec::new()),
+                WindowFunc::Count(name) => (AggKind::Count, vec![ScalarArg::Column(name.clone())]),
+                WindowFunc::Sum(name) => (AggKind::Sum, vec![ScalarArg::Column(name.clone())]),
+                WindowFunc::Min(name) => (AggKind::Min, vec![ScalarArg::Column(name.clone())]),
+                WindowFunc::Max(name) => (AggKind::Max, vec![ScalarArg::Column(name.clone())]),
+                WindowFunc::Avg(name) => (AggKind::Avg, vec![ScalarArg::Column(name.clone())]),
                 WindowFunc::RowNumber | WindowFunc::Rank => {
                     return Err(SchemaError::ParseError(
                         "row_number/rank are not aggregate functions".to_string(),
                     ))
                 }
             };
-            Ok(ScalarArg::Aggregate { func: kind, arg })
+            Ok(ScalarArg::Aggregate { func: kind, args })
         }
         SelectItem::Scalar { func, args, .. } => Ok(ScalarArg::Scalar {
             func: func.clone(),
@@ -1058,6 +1057,10 @@ fn expand_having_aliases(
         ScalarArg::Cast { expr, target } => Ok(ScalarArg::Cast {
             expr: Box::new(expand_having_aliases(expr, columns, items)?),
             target: *target,
+        }),
+        ScalarArg::Collate { expr, collation } => Ok(ScalarArg::Collate {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            collation: *collation,
         }),
         ScalarArg::Case {
             operand,
@@ -1145,12 +1148,12 @@ fn expand_having_aliases(
             high: Box::new(expand_having_aliases(high, columns, items)?),
             negated: *negated,
         }),
-        ScalarArg::Aggregate { func, arg } => Ok(ScalarArg::Aggregate {
+        ScalarArg::Aggregate { func, args } => Ok(ScalarArg::Aggregate {
             func: *func,
-            arg: match arg {
-                Some(arg) => Some(Box::new(expand_having_aliases(arg, columns, items)?)),
-                None => None,
-            },
+            args: args
+                .iter()
+                .map(|arg| expand_having_aliases(arg, columns, items))
+                .collect::<Result<Vec<_>, _>>()?,
         }),
         ScalarArg::Subquery(stmt) => Ok(ScalarArg::Subquery(stmt.clone())),
     }
@@ -1163,6 +1166,7 @@ fn scalar_expr_default_name(expr: &ScalarArg) -> String {
         ScalarArg::Aggregate { func, .. } => func.name().to_string(),
         ScalarArg::Case { .. } => "case".to_string(),
         ScalarArg::Cast { .. } => "cast".to_string(),
+        ScalarArg::Collate { expr, .. } => scalar_expr_default_name(expr),
         _ => "?column?".to_string(),
     }
 }
@@ -1238,7 +1242,7 @@ pub(crate) enum OnConflict {
     DoNothing,
     DoUpdate {
         target: Option<String>,
-        assignments: Vec<(String, Value)>,
+        assignments: Vec<(String, ScalarArg)>,
     },
 }
 
@@ -2074,6 +2078,12 @@ impl<'a> Parser<'a> {
             let table = self.expect_ident()?;
             self.expect(&Token::LParen)?;
             let column = self.expect_ident()?;
+            if self.eat_ident("collate") {
+                let collation = self.expect_ident()?;
+                return Err(SchemaError::ParseError(format!(
+                    "COLLATE {collation} index specifications are not supported; use expression COLLATE NOCASE"
+                )));
+            }
             self.expect(&Token::RParen)?;
             return Ok(Stmt::CreateIndex {
                 name,
@@ -2321,6 +2331,11 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RParen)?;
                 self.expect_kw("stored")?;
                 generated = Some(expr_sql);
+            } else if self.eat_ident("collate") {
+                let collation = self.expect_ident()?;
+                return Err(SchemaError::ParseError(format!(
+                    "COLLATE {collation} in column definitions is not supported; use expression COLLATE NOCASE"
+                )));
             } else {
                 break;
             }
@@ -2458,7 +2473,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let col = self.expect_ident()?;
                     self.expect(&Token::Eq)?;
-                    let val = self.parse_value()?;
+                    let val = self.parse_scalar_arg()?;
                     assignments.push((col, val));
                     if self.eat(&Token::Comma) {
                         continue;
@@ -2511,6 +2526,11 @@ impl<'a> Parser<'a> {
 
     fn parse_function_call(&mut self, name: &str) -> Result<WindowFunc, SchemaError> {
         self.expect(&Token::LParen)?;
+        if self.eat_ident("distinct") {
+            return Err(SchemaError::ParseError(
+                "DISTINCT is not supported in window aggregate functions".to_string(),
+            ));
+        }
         let func = match name {
             "row_number" => {
                 self.expect(&Token::RParen)?;
@@ -2784,12 +2804,33 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix_expr(&mut self) -> Result<ScalarArg, SchemaError> {
         let mut expr = self.parse_primary_expr()?;
-        while self.eat(&Token::ColonColon) {
-            let target = self.parse_type_name()?;
-            expr = ScalarArg::Cast {
-                expr: Box::new(expr),
-                target,
-            };
+        loop {
+            if self.eat(&Token::ColonColon) {
+                let target = self.parse_type_name()?;
+                expr = ScalarArg::Cast {
+                    expr: Box::new(expr),
+                    target,
+                };
+                continue;
+            }
+            if self.eat_ident("collate") {
+                let name = self.expect_ident()?;
+                let collation = match name.as_str() {
+                    "binary" => TextCollation::Binary,
+                    "nocase" => TextCollation::NoCase,
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "unsupported collation '{other}'"
+                        )))
+                    }
+                };
+                expr = ScalarArg::Collate {
+                    expr: Box::new(expr),
+                    collation,
+                };
+                continue;
+            }
+            break;
         }
         Ok(expr)
     }
@@ -2888,27 +2929,45 @@ impl<'a> Parser<'a> {
                         "avg" => Some(AggKind::Avg),
                         _ => None,
                     };
-                    if let Some(kind) = kind {
+                    if let Some(mut kind) = kind {
                         self.expect(&Token::LParen)?;
                         if kind == AggKind::Count && self.eat(&Token::Star) {
                             self.expect(&Token::RParen)?;
                             return Ok(ScalarArg::Aggregate {
                                 func: AggKind::CountStar,
-                                arg: None,
+                                args: Vec::new(),
                             });
                         }
-                        let arg = self.parse_scalar_arg()?;
+                        let distinct = if self.eat_ident("distinct") {
+                            if kind != AggKind::Count {
+                                return Err(SchemaError::ParseError(
+                                    "DISTINCT is only supported in COUNT(...)".to_string(),
+                                ));
+                            }
+                            if matches!(self.peek(), Some(Token::Star)) {
+                                return Err(SchemaError::ParseError(
+                                    "COUNT(DISTINCT *) is not supported".to_string(),
+                                ));
+                            }
+                            kind = AggKind::CountDistinct;
+                            true
+                        } else {
+                            false
+                        };
+                        let mut args = vec![self.parse_scalar_arg()?];
+                        if distinct {
+                            while self.eat(&Token::Comma) {
+                                args.push(self.parse_scalar_arg()?);
+                            }
+                        }
                         self.expect(&Token::RParen)?;
-                        if scalar_arg_contains_subquery(&arg) {
+                        if args.iter().any(scalar_arg_contains_subquery) {
                             return Err(SchemaError::ParseError(
                                 "scalar subqueries are not supported inside aggregate arguments"
                                     .to_string(),
                             ));
                         }
-                        return Ok(ScalarArg::Aggregate {
-                            func: kind,
-                            arg: Some(Box::new(arg)),
-                        });
+                        return Ok(ScalarArg::Aggregate { func: kind, args });
                     }
                     let (func, args) = self.parse_scalar_call(&name)?;
                     Ok(ScalarArg::Scalar { func, args })
@@ -3067,15 +3126,15 @@ impl<'a> Parser<'a> {
         match expr {
             ScalarArg::Column(name) => Ok(SelectItem::Column { name, alias }),
             ScalarArg::Scalar { func, args } => Ok(SelectItem::Scalar { func, args, alias }),
-            ScalarArg::Aggregate { func, arg } => {
-                if let Some(window_func) = legacy_aggregate_window_func(func, arg.as_deref()) {
+            ScalarArg::Aggregate { func, args } => {
+                if let Some(window_func) = legacy_aggregate_window_func(func, &args) {
                     Ok(SelectItem::Aggregate {
                         func: window_func,
                         alias,
                     })
                 } else {
                     Ok(SelectItem::Expr {
-                        expr: ScalarArg::Aggregate { func, arg },
+                        expr: ScalarArg::Aggregate { func, args },
                         alias,
                     })
                 }
@@ -4759,6 +4818,34 @@ fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
         .collect()
 }
 
+fn collated_row_key(row: &[Value], collations: &[TextCollation]) -> Vec<Value> {
+    row.iter()
+        .enumerate()
+        .map(|(idx, value)| {
+            collation_key_value(
+                value.clone(),
+                collations.get(idx).copied().unwrap_or(TextCollation::Binary),
+            )
+        })
+        .collect()
+}
+
+fn dedup_rows_collated(
+    rows: Vec<Vec<Value>>,
+    collations: &[TextCollation],
+) -> Vec<Vec<Value>> {
+    if collations
+        .iter()
+        .all(|collation| *collation == TextCollation::Binary)
+    {
+        return dedup_rows(rows);
+    }
+    let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
+    rows.into_iter()
+        .filter(|row| seen.insert(collated_row_key(row, collations)))
+        .collect()
+}
+
 fn apply_offset_limit(
     mut rows: Vec<Vec<Value>>,
     offset: Option<usize>,
@@ -4959,6 +5046,7 @@ fn collect_scalar_columns(
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => collect_scalar_columns(schema, expr, needed),
@@ -4997,9 +5085,9 @@ fn collect_scalar_columns(
                 && collect_scalar_columns(schema, low, needed)
                 && collect_scalar_columns(schema, high, needed)
         }
-        ScalarArg::Aggregate { arg, .. } => arg
-            .as_deref()
-            .is_none_or(|arg| collect_scalar_columns(schema, arg, needed)),
+        ScalarArg::Aggregate { args, .. } => args
+            .iter()
+            .all(|arg| collect_scalar_columns(schema, arg, needed)),
         ScalarArg::Subquery(_) => true,
     }
 }
@@ -5722,11 +5810,41 @@ enum BoundScalarArg {
         high: Box<BoundScalarArg>,
         negated: bool,
     },
+    Collate {
+        expr: Box<BoundScalarArg>,
+        collation: TextCollation,
+    },
     Aggregate {
         func: AggKind,
-        arg: Option<Box<BoundScalarArg>>,
+        args: Vec<BoundScalarArg>,
     },
     Subquery(Box<Stmt>),
+}
+
+fn explicit_collation(arg: &BoundScalarArg) -> Option<TextCollation> {
+    match arg {
+        BoundScalarArg::Collate { collation, .. } => Some(*collation),
+        BoundScalarArg::Cast { expr, .. } => explicit_collation(expr),
+        _ => None,
+    }
+}
+
+fn cmp_values_collated(a: &Value, b: &Value, collation: TextCollation) -> Ordering {
+    if collation == TextCollation::NoCase {
+        if let (Value::Text(x), Value::Text(y)) = (a, b) {
+            return x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        }
+    }
+    cmp_value(a, b)
+}
+
+fn collation_key_value(value: Value, collation: TextCollation) -> Value {
+    if collation == TextCollation::NoCase {
+        if let Value::Text(text) = value {
+            return Value::Text(text.to_ascii_lowercase());
+        }
+    }
+    value
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5748,15 +5866,26 @@ impl BoundGroupKey {
         match self {
             BoundGroupKey::Column(idx) => Ok(row[*idx].clone()),
             BoundGroupKey::Scalar { func, args } => eval_scalar(func, args, row, funcs, 0),
-            BoundGroupKey::Expr(expr) => eval_scalar_expr(expr, row, funcs, 0),
+            BoundGroupKey::Expr(expr) => {
+                let value = eval_scalar_expr(expr, row, funcs, 0)?;
+                match explicit_collation(expr) {
+                    Some(collation) => Ok(collation_key_value(value, collation)),
+                    None => Ok(value),
+                }
+            }
         }
     }
 }
 
 fn is_grouped_column(group_keys: &[BoundGroupKey], idx: usize) -> bool {
-    group_keys
-        .iter()
-        .any(|key| matches!(key, BoundGroupKey::Column(i) if *i == idx))
+    group_keys.iter().any(|key| match key {
+        BoundGroupKey::Column(i) => *i == idx,
+        BoundGroupKey::Expr(BoundScalarArg::Collate {
+            expr: inner,
+            ..
+        }) => matches!(inner.as_ref(), BoundScalarArg::Column(i) if *i == idx),
+        _ => false,
+    })
 }
 
 fn bound_arg_matches_group(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool {
@@ -5787,7 +5916,9 @@ fn bound_arg_grouped(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool
         BoundScalarArg::Binary { left, right, .. } => {
             bound_arg_grouped(left, group_keys) && bound_arg_grouped(right, group_keys)
         }
-        BoundScalarArg::Neg(expr) | BoundScalarArg::Cast { expr, .. } => {
+        BoundScalarArg::Neg(expr)
+        | BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::Collate { expr, .. } => {
             bound_arg_grouped(expr, group_keys)
         }
         BoundScalarArg::Case {
@@ -5847,6 +5978,7 @@ fn bound_arg_contains_aggregate(arg: &BoundScalarArg) -> bool {
         }
         BoundScalarArg::Neg(expr)
         | BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::Collate { expr, .. }
         | BoundScalarArg::LogicalNot(expr)
         | BoundScalarArg::IsNull { expr, .. }
         | BoundScalarArg::IsBool { expr, .. } => bound_arg_contains_aggregate(expr),
@@ -5886,13 +6018,13 @@ fn push_agg_spec(out: &mut Vec<AggSpec>, spec: AggSpec) {
 
 fn collect_bound_aggregates(arg: &BoundScalarArg, out: &mut Vec<AggSpec>) {
     match arg {
-        BoundScalarArg::Aggregate { func, arg } => {
+        BoundScalarArg::Aggregate { func, args } => {
             let spec = AggSpec {
                 kind: *func,
-                arg: arg.clone(),
+                args: args.clone(),
             };
             push_agg_spec(out, spec);
-            if let Some(inner) = arg {
+            for inner in args {
                 collect_bound_aggregates(inner, out);
             }
         }
@@ -5911,6 +6043,7 @@ fn collect_bound_aggregates(arg: &BoundScalarArg, out: &mut Vec<AggSpec>) {
         }
         BoundScalarArg::Neg(expr)
         | BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::Collate { expr, .. }
         | BoundScalarArg::LogicalNot(expr)
         | BoundScalarArg::IsNull { expr, .. }
         | BoundScalarArg::IsBool { expr, .. } => collect_bound_aggregates(expr, out),
@@ -5954,7 +6087,7 @@ fn collect_bound_aggregates(arg: &BoundScalarArg, out: &mut Vec<AggSpec>) {
 #[derive(Debug, Clone, PartialEq)]
 struct AggSpec {
     kind: AggKind,
-    arg: Option<Box<BoundScalarArg>>,
+    args: Vec<BoundScalarArg>,
 }
 
 fn resolve_agg_spec(
@@ -5974,19 +6107,20 @@ fn resolve_agg_spec(
             ))
         }
     };
-    let arg = match func.arg() {
-        Some(arg) => Some(Box::new(BoundScalarArg::Column(resolve_joined_column(
+    let args = match func.arg() {
+        Some(arg) => vec![BoundScalarArg::Column(resolve_joined_column(
             columns, arg,
-        )?))),
-        None => None,
+        )?)],
+        None => Vec::new(),
     };
-    Ok(AggSpec { kind, arg })
+    Ok(AggSpec { kind, args })
 }
 
 #[derive(Debug, Clone)]
 enum AggAcc {
     CountStar(i64),
     Count(i64),
+    CountDistinct(BTreeSet<Vec<Value>>),
     Sum {
         count: usize,
         all_int: bool,
@@ -6006,6 +6140,7 @@ impl AggAcc {
         match spec.kind {
             AggKind::CountStar => AggAcc::CountStar(0),
             AggKind::Count => AggAcc::Count(0),
+            AggKind::CountDistinct => AggAcc::CountDistinct(BTreeSet::new()),
             AggKind::Sum => AggAcc::Sum {
                 count: 0,
                 all_int: true,
@@ -6021,14 +6156,17 @@ impl AggAcc {
         }
     }
 
-    fn update_value(&mut self, value: Option<&Value>) {
+    fn update_values(&mut self, values: &[Value]) {
         match self {
             AggAcc::CountStar(count) => *count += 1,
             AggAcc::Count(count) => {
-                if let Some(value) = value {
-                    if !value.is_null() {
-                        *count += 1;
-                    }
+                if values.first().is_some_and(|value| !value.is_null()) {
+                    *count += 1;
+                }
+            }
+            AggAcc::CountDistinct(seen) => {
+                if !values.is_empty() && values.iter().all(|value| !value.is_null()) {
+                    seen.insert(values.to_vec());
                 }
             }
             AggAcc::Sum {
@@ -6037,7 +6175,7 @@ impl AggAcc {
                 int_sum,
                 float_sum,
             } => {
-                if let Some(value) = value {
+                if let Some(value) = values.first() {
                     match value {
                         Value::Null => {}
                         Value::Int(x) => {
@@ -6058,7 +6196,7 @@ impl AggAcc {
                 }
             }
             AggAcc::Min(best) => {
-                if let Some(value) = value {
+                if let Some(value) = values.first() {
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -6072,7 +6210,7 @@ impl AggAcc {
                 }
             }
             AggAcc::Max(best) => {
-                if let Some(value) = value {
+                if let Some(value) = values.first() {
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -6086,7 +6224,7 @@ impl AggAcc {
                 }
             }
             AggAcc::Avg { count, sum } => {
-                if let Some(value) = value {
+                if let Some(value) = values.first() {
                     match value {
                         Value::Int(x) => {
                             *count += 1;
@@ -6106,6 +6244,7 @@ impl AggAcc {
     fn finish(&self) -> Value {
         match self {
             AggAcc::CountStar(count) | AggAcc::Count(count) => Value::Int(*count),
+            AggAcc::CountDistinct(seen) => Value::Int(seen.len() as i64),
             AggAcc::Sum {
                 count,
                 all_int,
@@ -6154,11 +6293,17 @@ impl GroupData {
         funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<(), SchemaError> {
         for (acc, spec) in self.accs.iter_mut().zip(specs) {
-            let value = match &spec.arg {
-                Some(arg) => Some(eval_scalar_expr(arg, row, funcs, 0)?),
-                None => None,
-            };
-            acc.update_value(value.as_ref());
+            let mut values = Vec::with_capacity(spec.args.len());
+            for arg in &spec.args {
+                let value = eval_scalar_expr(arg, row, funcs, 0)?;
+                if spec.kind == AggKind::CountDistinct {
+                    let collation = explicit_collation(arg).unwrap_or(TextCollation::Binary);
+                    values.push(collation_key_value(value, collation));
+                } else {
+                    values.push(value);
+                }
+            }
+            acc.update_values(&values);
         }
         Ok(())
     }
@@ -6363,6 +6508,7 @@ fn scalar_arg_type(
         }
         BoundScalarArg::Neg(expr) => scalar_arg_type(expr, columns, funcs),
         BoundScalarArg::Cast { target, .. } => Some(*target),
+        BoundScalarArg::Collate { expr, .. } => scalar_arg_type(expr, columns, funcs),
         BoundScalarArg::Case {
             whens, else_expr, ..
         } => {
@@ -6389,11 +6535,11 @@ fn scalar_arg_type(
             combined
         }
         BoundScalarArg::Subquery(_) => None,
-        BoundScalarArg::Aggregate { func, arg } => match func {
-            AggKind::CountStar | AggKind::Count => Some(ColumnType::Int),
+        BoundScalarArg::Aggregate { func, args } => match func {
+            AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => Some(ColumnType::Int),
             AggKind::Avg => Some(ColumnType::Float),
-            AggKind::Sum | AggKind::Min | AggKind::Max => arg
-                .as_deref()
+            AggKind::Sum | AggKind::Min | AggKind::Max => args
+                .first()
                 .and_then(|arg| scalar_arg_type(arg, columns, funcs)),
         },
         BoundScalarArg::Compare { .. }
@@ -6422,6 +6568,7 @@ fn scalar_arg_contains_aggregate(arg: &ScalarArg) -> bool {
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => scalar_arg_contains_aggregate(expr),
@@ -6462,9 +6609,9 @@ fn scalar_arg_contains_subquery(arg: &ScalarArg) -> bool {
         ScalarArg::Subquery(_) => true,
         ScalarArg::Column(_) | ScalarArg::Literal(_) | ScalarArg::Param(_) => false,
         ScalarArg::Scalar { args, .. } => args.iter().any(scalar_arg_contains_subquery),
-        ScalarArg::Aggregate { arg, .. } => arg
-            .as_deref()
-            .is_some_and(scalar_arg_contains_subquery),
+        ScalarArg::Aggregate { args, .. } => {
+            args.iter().any(scalar_arg_contains_subquery)
+        }
         ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
             scalar_arg_contains_subquery(left) || scalar_arg_contains_subquery(right)
         }
@@ -6473,6 +6620,7 @@ fn scalar_arg_contains_subquery(arg: &ScalarArg) -> bool {
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => scalar_arg_contains_subquery(expr),
@@ -6549,9 +6697,9 @@ fn scalar_arg_resolvable(arg: &ScalarArg, columns: &[JoinedColumn]) -> bool {
         ScalarArg::Binary { left, right, .. } => {
             scalar_arg_resolvable(left, columns) && scalar_arg_resolvable(right, columns)
         }
-        ScalarArg::Neg(expr) | ScalarArg::Cast { expr, .. } => {
-            scalar_arg_resolvable(expr, columns)
-        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. } => scalar_arg_resolvable(expr, columns),
         ScalarArg::Case {
             operand,
             whens,
@@ -6591,9 +6739,9 @@ fn scalar_arg_resolvable(arg: &ScalarArg, columns: &[JoinedColumn]) -> bool {
                 && scalar_arg_resolvable(low, columns)
                 && scalar_arg_resolvable(high, columns)
         }
-        ScalarArg::Aggregate { arg, .. } => arg
-            .as_deref()
-            .is_none_or(|arg| scalar_arg_resolvable(arg, columns)),
+        ScalarArg::Aggregate { args, .. } => {
+            args.iter().all(|arg| scalar_arg_resolvable(arg, columns))
+        }
         ScalarArg::Subquery(_) => false,
     }
 }
@@ -6643,6 +6791,14 @@ fn bind_scalar_arg_with(
                 &mut *bind_param,
             )?),
             target: *target,
+        }),
+        ScalarArg::Collate { expr, collation } => Ok(BoundScalarArg::Collate {
+            expr: Box::new(bind_scalar_arg_with(
+                expr,
+                &mut *bind_column,
+                &mut *bind_param,
+            )?),
+            collation: *collation,
         }),
         ScalarArg::Case {
             operand,
@@ -6797,16 +6953,12 @@ fn bind_scalar_arg_with(
             )?),
             negated: *negated,
         }),
-        ScalarArg::Aggregate { func, arg } => Ok(BoundScalarArg::Aggregate {
+        ScalarArg::Aggregate { func, args } => Ok(BoundScalarArg::Aggregate {
             func: *func,
-            arg: match arg {
-                Some(arg) => Some(Box::new(bind_scalar_arg_with(
-                    arg,
-                    &mut *bind_column,
-                    &mut *bind_param,
-                )?)),
-                None => None,
-            },
+            args: args
+                .iter()
+                .map(|arg| bind_scalar_arg_with(arg, &mut *bind_column, &mut *bind_param))
+                .collect::<Result<Vec<_>, _>>()?,
         }),
         ScalarArg::Subquery(stmt) => Ok(BoundScalarArg::Subquery(stmt.clone())),
     }
@@ -6881,7 +7033,8 @@ fn validate_scalar_arg_node(
             validate_scalar_arg_node(expr, columns, funcs)?;
             ensure_numeric_type("unary '-' operand", scalar_arg_type(expr, columns, funcs))
         }
-        BoundScalarArg::Cast { expr, .. } => validate_scalar_arg_node(expr, columns, funcs),
+        BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::Collate { expr, .. } => validate_scalar_arg_node(expr, columns, funcs),
         BoundScalarArg::Case {
             operand,
             whens,
@@ -6988,43 +7141,58 @@ fn validate_scalar_arg_node(
             ensure_comparable_types(expr_ty, scalar_arg_type(high, columns, funcs))
         }
         BoundScalarArg::Subquery(_) => Ok(()),
-        BoundScalarArg::Aggregate { func, arg } => {
-            match func {
-                AggKind::CountStar => {
-                    if arg.is_some() {
-                        return Err(SchemaError::ParseError(
-                            "COUNT(*) does not take an argument".to_string(),
-                        ));
-                    }
-                    return Ok(());
+        BoundScalarArg::Aggregate { func, args } => match func {
+            AggKind::CountStar => {
+                if !args.is_empty() {
+                    return Err(SchemaError::ParseError(
+                        "COUNT(*) does not take an argument".to_string(),
+                    ));
                 }
-                AggKind::Count | AggKind::Sum | AggKind::Min | AggKind::Max | AggKind::Avg => {
-                    let Some(arg) = arg else {
-                        return Err(SchemaError::ParseError(format!(
-                            "{}() requires an argument",
-                            func.name()
-                        )));
-                    };
+                Ok(())
+            }
+            AggKind::CountDistinct => {
+                if args.is_empty() {
+                    return Err(SchemaError::ParseError(
+                        "COUNT(DISTINCT ...) requires at least one argument".to_string(),
+                    ));
+                }
+                for arg in args {
                     if bound_arg_contains_aggregate(arg) {
                         return Err(SchemaError::ParseError(
                             "aggregate function calls cannot be nested".to_string(),
                         ));
                     }
                     validate_scalar_arg_node(arg, columns, funcs)?;
-                    if matches!(func, AggKind::Sum | AggKind::Avg) {
-                        if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
-                            if !matches!(ty, ColumnType::Int | ColumnType::Float) {
-                                return Err(SchemaError::TypeMismatch {
-                                    expected: ColumnType::Float,
-                                    got: format!("{ty:?}"),
-                                });
-                            }
+                }
+                Ok(())
+            }
+            AggKind::Count | AggKind::Sum | AggKind::Min | AggKind::Max | AggKind::Avg => {
+                if args.len() != 1 {
+                    return Err(SchemaError::ParseError(format!(
+                        "{}() requires exactly one argument",
+                        func.name()
+                    )));
+                }
+                let arg = &args[0];
+                if bound_arg_contains_aggregate(arg) {
+                    return Err(SchemaError::ParseError(
+                        "aggregate function calls cannot be nested".to_string(),
+                    ));
+                }
+                validate_scalar_arg_node(arg, columns, funcs)?;
+                if matches!(func, AggKind::Sum | AggKind::Avg) {
+                    if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
+                        if !matches!(ty, ColumnType::Int | ColumnType::Float) {
+                            return Err(SchemaError::TypeMismatch {
+                                expected: ColumnType::Float,
+                                got: format!("{ty:?}"),
+                            });
                         }
                     }
-                    Ok(())
                 }
+                Ok(())
             }
-        }
+        },
     }
 }
 
@@ -7323,6 +7491,7 @@ fn validate_body_params(arg: &ScalarArg, def: &FunctionDef) -> Result<(), Schema
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => validate_body_params(expr, def),
@@ -7527,6 +7696,9 @@ fn eval_scalar_expr_inner(
             let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             cast_value(&value, *target)
         }
+        BoundScalarArg::Collate { expr, .. } => {
+            eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)
+        }
         BoundScalarArg::Case {
             operand,
             whens,
@@ -7539,9 +7711,15 @@ fn eval_scalar_expr_inner(
             for (cond, result) in whens {
                 let matched = if let Some(operand_value) = &operand_value {
                     let cond_value = eval_scalar_expr_inner(cond, row, funcs, depth, aggs, subq)?;
+                    let collation = operand
+                        .as_deref()
+                        .and_then(explicit_collation)
+                        .or_else(|| explicit_collation(cond))
+                        .unwrap_or(TextCollation::Binary);
                     !operand_value.is_null()
                         && !cond_value.is_null()
-                        && cmp_value(operand_value, &cond_value) == Ordering::Equal
+                        && cmp_values_collated(operand_value, &cond_value, collation)
+                            == Ordering::Equal
                 } else {
                     let cond_value = eval_scalar_expr_inner(cond, row, funcs, depth, aggs, subq)?;
                     match cond_value {
@@ -7566,12 +7744,18 @@ fn eval_scalar_expr_inner(
             }
         }
         BoundScalarArg::Compare { left, op, right } => {
+            let collation = explicit_collation(left)
+                .or_else(|| explicit_collation(right))
+                .unwrap_or(TextCollation::Binary);
             let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
             let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             if left.is_null() || right.is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Bool(op_matches(op, cmp_value(&left, &right))))
+                Ok(Value::Bool(op_matches(
+                    op,
+                    cmp_values_collated(&left, &right, collation),
+                )))
             }
         }
         BoundScalarArg::LogicalAnd(left, right) => {
@@ -7646,6 +7830,7 @@ fn eval_scalar_expr_inner(
             values,
             negated,
         } => {
+            let collation = explicit_collation(expr).unwrap_or(TextCollation::Binary);
             let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             if value.is_null() {
                 return Ok(Value::Null);
@@ -7656,7 +7841,7 @@ fn eval_scalar_expr_inner(
                 let item = eval_scalar_expr_inner(item, row, funcs, depth, aggs, subq)?;
                 if item.is_null() {
                     has_null = true;
-                } else if cmp_value(&value, &item) == Ordering::Equal {
+                } else if cmp_values_collated(&value, &item, collation) == Ordering::Equal {
                     found = true;
                     break;
                 }
@@ -7675,18 +7860,23 @@ fn eval_scalar_expr_inner(
             high,
             negated,
         } => {
+            let collation = explicit_collation(expr).unwrap_or(TextCollation::Binary);
             let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             let low = eval_scalar_expr_inner(low, row, funcs, depth, aggs, subq)?;
             let high = eval_scalar_expr_inner(high, row, funcs, depth, aggs, subq)?;
             let ge = if value.is_null() || low.is_null() {
                 TriBool::Unknown
             } else {
-                TriBool::from_bool(cmp_value(&value, &low) != Ordering::Less)
+                TriBool::from_bool(
+                    cmp_values_collated(&value, &low, collation) != Ordering::Less,
+                )
             };
             let le = if value.is_null() || high.is_null() {
                 TriBool::Unknown
             } else {
-                TriBool::from_bool(cmp_value(&value, &high) != Ordering::Greater)
+                TriBool::from_bool(
+                    cmp_values_collated(&value, &high, collation) != Ordering::Greater,
+                )
             };
             let in_range = ge.and(le);
             Ok(tribool_to_value(if *negated {
@@ -7703,7 +7893,7 @@ fn eval_scalar_expr_inner(
             };
             evaluator.eval_scalar_subquery(stmt, row)
         }
-        BoundScalarArg::Aggregate { func, arg } => {
+        BoundScalarArg::Aggregate { func, args } => {
             let Some((specs, results)) = aggs else {
                 return Err(SchemaError::ParseError(format!(
                     "aggregate function {}() is not allowed in this context",
@@ -7712,7 +7902,7 @@ fn eval_scalar_expr_inner(
             };
             let spec = AggSpec {
                 kind: *func,
-                arg: arg.clone(),
+                args: args.clone(),
             };
             let idx = specs.iter().position(|s| s == &spec).ok_or_else(|| {
                 SchemaError::ParseError(format!(
@@ -8204,6 +8394,7 @@ fn validate_generated_expr_refs(
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => validate_generated_expr_refs(expr, schema, self_idx),
@@ -8268,6 +8459,7 @@ pub(crate) fn generated_columns_reference(
             }
             ScalarArg::Neg(expr)
             | ScalarArg::Cast { expr, .. }
+            | ScalarArg::Collate { expr, .. }
             | ScalarArg::LogicalNot(expr)
             | ScalarArg::IsNull { expr, .. }
             | ScalarArg::IsBool { expr, .. } => expr_references(expr, name),
@@ -8295,8 +8487,8 @@ pub(crate) fn generated_columns_reference(
                     })
                     || else_expr.as_ref().is_some_and(|e| expr_references(e, name))
             }
-            ScalarArg::Aggregate { arg, .. } => {
-                arg.as_deref().is_some_and(|e| expr_references(e, name))
+            ScalarArg::Aggregate { args, .. } => {
+                args.iter().any(|e| expr_references(e, name))
             }
             ScalarArg::Subquery(_) => false,
         }
@@ -10367,13 +10559,19 @@ impl<E: Environment> TableEngine<E> {
                                 SetOrderTarget::Expr(bound)
                             }
                         };
-                        order_spec.push((target, *asc));
+                        let collation = match &target {
+                            SetOrderTarget::Expr(expr) => {
+                                explicit_collation(expr).unwrap_or(TextCollation::Binary)
+                            }
+                            _ => TextCollation::Binary,
+                        };
+                        order_spec.push((target, *asc, collation));
                     }
                     let keyed = rows
                         .into_iter()
                         .map(|row| {
                             let mut keys = Vec::with_capacity(order_spec.len());
-                            for (target, _) in &order_spec {
+                            for (target, _, _) in &order_spec {
                                 let value = match target {
                                     SetOrderTarget::Column(idx) => row[*idx].clone(),
                                     SetOrderTarget::Scalar(func, args) => {
@@ -10390,8 +10588,8 @@ impl<E: Environment> TableEngine<E> {
                         .collect::<Result<Vec<_>, _>>()?;
                     let mut keyed = keyed;
                     keyed.sort_by(|(_, a), (_, b)| {
-                        for (term, (_, asc)) in order_spec.iter().enumerate() {
-                            let ord = cmp_value(&a[term], &b[term]);
+                        for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
+                            let ord = cmp_values_collated(&a[term], &b[term], *collation);
                             if ord != Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
                             }
@@ -11472,13 +11670,19 @@ impl<E: Environment> TableEngine<E> {
                         SortSource::Expr(bound)
                     }
                 };
-                order_spec.push((source, *asc));
+                let collation = match &source {
+                    SortSource::Expr(expr) => {
+                        explicit_collation(expr).unwrap_or(TextCollation::Binary)
+                    }
+                    _ => TextCollation::Binary,
+                };
+                order_spec.push((source, *asc, collation));
             }
             let keyed = matched
                 .into_iter()
                 .map(|row| {
                     let mut keys = Vec::with_capacity(order_spec.len());
-                    for (source, _) in &order_spec {
+                    for (source, _, _) in &order_spec {
                         let value = match source {
                             SortSource::Column(idx) => row[*idx].clone(),
                             SortSource::Scalar(func, args) => {
@@ -11495,8 +11699,8 @@ impl<E: Environment> TableEngine<E> {
                 .collect::<Result<Vec<_>, _>>()?;
             let mut keyed = keyed;
             keyed.sort_by(|(_, a), (_, b)| {
-                for (term, (_, asc)) in order_spec.iter().enumerate() {
-                    let ord = cmp_value(&a[term], &b[term]);
+                for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
+                    let ord = cmp_values_collated(&a[term], &b[term], *collation);
                     if ord != Ordering::Equal {
                         return if *asc { ord } else { ord.reverse() };
                     }
@@ -11510,6 +11714,7 @@ impl<E: Environment> TableEngine<E> {
             let mut out_columns = Vec::with_capacity(items.len());
             let mut bound_scalars: Vec<Option<BoundScalarArg>> =
                 Vec::with_capacity(items.len());
+            let mut item_collations: Vec<TextCollation> = Vec::with_capacity(items.len());
             for item in &items {
                 match item {
                     SelectItem::Column { name, alias } => {
@@ -11519,6 +11724,7 @@ impl<E: Environment> TableEngine<E> {
                             .unwrap_or_else(|| columns[idx].name.clone());
                         out_columns.push((out_name, columns[idx].col_type));
                         bound_scalars.push(None);
+                        item_collations.push(TextCollation::Binary);
                     }
                     SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                     SelectItem::Scalar { func, args, alias } => {
@@ -11528,10 +11734,15 @@ impl<E: Environment> TableEngine<E> {
                             alias.clone().unwrap_or_else(|| func.name().to_string()),
                             col_type,
                         ));
+                        let collation = bound
+                            .iter()
+                            .find_map(explicit_collation)
+                            .unwrap_or(TextCollation::Binary);
                         bound_scalars.push(Some(BoundScalarArg::Scalar {
                             func: func.clone(),
                             args: bound,
                         }));
+                        item_collations.push(collation);
                     }
                     SelectItem::Expr { expr, alias } => {
                         let bound = bind_scalar_args(std::slice::from_ref(expr), &columns)?
@@ -11548,7 +11759,9 @@ impl<E: Environment> TableEngine<E> {
                                 .unwrap_or_else(|| scalar_expr_default_name(expr)),
                             col_type,
                         ));
+                        let collation = explicit_collation(&bound).unwrap_or(TextCollation::Binary);
                         bound_scalars.push(Some(bound));
+                        item_collations.push(collation);
                     }
                     SelectItem::Window { expr: window, alias } => {
                         let col_type = match &window.func {
@@ -11569,6 +11782,7 @@ impl<E: Environment> TableEngine<E> {
                             .unwrap_or_else(|| window.func.name().to_string());
                         out_columns.push((out_name, col_type));
                         bound_scalars.push(None);
+                        item_collations.push(TextCollation::Binary);
                     }
                 }
             }
@@ -11642,11 +11856,18 @@ impl<E: Environment> TableEngine<E> {
                             SortTarget::Expr(bound)
                         }
                     };
-                    order_spec.push((target, *asc));
+                    let collation = match &target {
+                        SortTarget::Item(item_idx) => item_collations[*item_idx],
+                        SortTarget::Expr(expr) => {
+                            explicit_collation(expr).unwrap_or(TextCollation::Binary)
+                        }
+                        _ => TextCollation::Binary,
+                    };
+                    order_spec.push((target, *asc, collation));
                 }
                 let mut order_values: Vec<Vec<Value>> =
                     Vec::with_capacity(order_spec.len());
-                for (target, _) in &order_spec {
+                for (target, _, _) in &order_spec {
                     let values = match target {
                         SortTarget::Source(idx) => {
                             matched.iter().map(|row| row[*idx].clone()).collect()
@@ -11664,8 +11885,12 @@ impl<E: Environment> TableEngine<E> {
                     order_values.push(values);
                 }
                 order_indices.sort_by(|&a, &b| {
-                    for (term, (_, asc)) in order_spec.iter().enumerate() {
-                        let ord = cmp_value(&order_values[term][a], &order_values[term][b]);
+                    for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
+                        let ord = cmp_values_collated(
+                            &order_values[term][a],
+                            &order_values[term][b],
+                            *collation,
+                        );
                         if ord != Ordering::Equal {
                             return if *asc { ord } else { ord.reverse() };
                         }
@@ -11682,7 +11907,7 @@ impl<E: Environment> TableEngine<E> {
                 projected_rows.push(out_row);
             }
             if distinct {
-                projected_rows = dedup_rows(projected_rows);
+                projected_rows = dedup_rows_collated(projected_rows, &item_collations);
             }
             let projected_rows = apply_offset_limit(projected_rows, offset, limit);
             return Ok(QueryResult::Rows {
@@ -12131,6 +12356,7 @@ impl<E: Environment> TableEngine<E> {
         let mut out_columns = Vec::with_capacity(items.len());
         let mut item_scalar_bounds: Vec<Option<BoundScalarArg>> =
             Vec::with_capacity(items.len());
+        let mut item_collations: Vec<TextCollation> = Vec::with_capacity(items.len());
         for item in &items {
             match item {
                 SelectItem::Column { name, alias } => {
@@ -12145,6 +12371,7 @@ impl<E: Environment> TableEngine<E> {
                         columns[idx].col_type,
                     ));
                     item_scalar_bounds.push(None);
+                    item_collations.push(TextCollation::Binary);
                 }
                 SelectItem::Aggregate { func, alias } => {
                     let col_type = match func {
@@ -12167,6 +12394,7 @@ impl<E: Environment> TableEngine<E> {
                         col_type,
                     ));
                     item_scalar_bounds.push(None);
+                    item_collations.push(TextCollation::Binary);
                 }
                 SelectItem::Scalar { func, args, alias } => {
                     let bound = bind_scalar_args(args, columns)?;
@@ -12180,11 +12408,19 @@ impl<E: Environment> TableEngine<E> {
                             "scalar function arguments must appear in GROUP BY".to_string(),
                         ));
                     }
+                    let collation = match &wrapped {
+                        BoundScalarArg::Scalar { args, .. } => args
+                            .iter()
+                            .find_map(explicit_collation)
+                            .unwrap_or(TextCollation::Binary),
+                        _ => TextCollation::Binary,
+                    };
                     out_columns.push((
                         alias.clone().unwrap_or_else(|| func.name().to_string()),
                         col_type,
                     ));
                     item_scalar_bounds.push(Some(wrapped));
+                    item_collations.push(collation);
                 }
                 SelectItem::Expr { expr, alias } => {
                     let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
@@ -12201,6 +12437,7 @@ impl<E: Environment> TableEngine<E> {
                                 .to_string(),
                         ));
                     }
+                    let collation = explicit_collation(&bound).unwrap_or(TextCollation::Binary);
                     out_columns.push((
                         alias
                             .clone()
@@ -12208,6 +12445,7 @@ impl<E: Environment> TableEngine<E> {
                         col_type,
                     ));
                     item_scalar_bounds.push(Some(bound));
+                    item_collations.push(collation);
                 }
                 SelectItem::Window { .. } => unreachable!("rejected above"),
             }
@@ -12286,7 +12524,14 @@ impl<E: Environment> TableEngine<E> {
                     GroupOrderTarget::Expr(bound)
                 }
             };
-            order_spec.push((target, *asc));
+            let collation = match &target {
+                GroupOrderTarget::Item(idx) => item_collations[*idx],
+                GroupOrderTarget::Expr(expr) => {
+                    explicit_collation(expr).unwrap_or(TextCollation::Binary)
+                }
+                _ => TextCollation::Binary,
+            };
+            order_spec.push((target, *asc, collation));
         }
 
         let mut having_bounds: Vec<Option<BoundScalarArg>> = vec![None; having.len()];
@@ -12322,7 +12567,7 @@ impl<E: Environment> TableEngine<E> {
         for bound in item_scalar_bounds.iter().flatten() {
             collect_bound_aggregates(bound, &mut agg_specs);
         }
-        for (target, _) in &order_spec {
+        for (target, _, _) in &order_spec {
             match target {
                 GroupOrderTarget::Scalar(func, args) => {
                     let wrapped = BoundScalarArg::Scalar {
@@ -12415,7 +12660,7 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
             let mut order_values = Vec::with_capacity(order_spec.len());
-            for (target, _) in &order_spec {
+            for (target, _, _) in &order_spec {
                 let value = match target {
                     GroupOrderTarget::Item(idx) => out_row[*idx].clone(),
                     GroupOrderTarget::Source(idx) => rep[*idx].clone(),
@@ -12445,12 +12690,14 @@ impl<E: Environment> TableEngine<E> {
 
         if distinct {
             let mut seen = BTreeSet::new();
-            keyed_rows.retain(|(row, _)| seen.insert(row.clone()));
+            keyed_rows.retain(|(row, _)| {
+                seen.insert(collated_row_key(row, &item_collations))
+            });
         }
         if !order_spec.is_empty() {
             keyed_rows.sort_by(|(_, a), (_, b)| {
-                for (term, (_, asc)) in order_spec.iter().enumerate() {
-                    let ord = cmp_value(&a[term], &b[term]);
+                for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
+                    let ord = cmp_values_collated(&a[term], &b[term], *collation);
                     if ord != Ordering::Equal {
                         return if *asc { ord } else { ord.reverse() };
                     }
@@ -12778,6 +13025,23 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 if let Some(conflict) = on_conflict {
+                    let funcs = self.all_functions_map()?;
+                    let mut conflict_columns: Vec<JoinedColumn> =
+                        Vec::with_capacity(schema.columns.len() * 2);
+                    for col in &schema.columns {
+                        conflict_columns.push(JoinedColumn {
+                            name: col.name.clone(),
+                            col_type: col.col_type,
+                            qualifier: table.clone(),
+                        });
+                    }
+                    for col in &schema.columns {
+                        conflict_columns.push(JoinedColumn {
+                            name: col.name.clone(),
+                            col_type: col.col_type,
+                            qualifier: "excluded".to_string(),
+                        });
+                    }
                     let mut affected = 0usize;
                     for row in mapped_rows {
                         match self.insert_rows_with_schema(&schema, vec![row.clone()]) {
@@ -12811,12 +13075,15 @@ impl<E: Environment> TableEngine<E> {
                                             .into_iter()
                                             .next()
                                     };
+                                    let excluded_row = row.clone();
                                     let Some(mut new_row) = existing else {
                                         return Err(SchemaError::PrimaryKeyViolation {
                                             table: table.clone(),
                                         });
                                     };
-                                    for (col, val) in assignments {
+                                    let old_pk = new_row[schema.pk_idx].clone();
+                                    let target_row_snapshot = new_row.clone();
+                                    for (col, expr) in assignments {
                                         let idx = schema
                                             .column_index(col)
                                             .ok_or_else(|| {
@@ -12827,8 +13094,67 @@ impl<E: Environment> TableEngine<E> {
                                                 "cannot update generated column \"{col}\""
                                             )));
                                         }
-                                        new_row[idx] =
-                                            val.coerce_for_column(schema.columns[idx].col_type)?;
+                                        if scalar_arg_contains_aggregate(expr) {
+                                            return Err(SchemaError::ParseError(
+                                                "aggregate functions are not allowed in ON CONFLICT DO UPDATE SET"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        let mut bind_column =
+                                            |name: &str| -> Result<BoundScalarArg, SchemaError> {
+                                                if let Some(i) = schema.column_index(name) {
+                                                    return Ok(BoundScalarArg::Column(i));
+                                                }
+                                                if let Some((qualifier, column)) =
+                                                    name.split_once('.')
+                                                {
+                                                    if qualifier == "excluded" {
+                                                        if let Some(i) =
+                                                            schema.column_index(column)
+                                                        {
+                                                            return Ok(BoundScalarArg::Column(
+                                                                schema.columns.len() + i,
+                                                            ));
+                                                        }
+                                                    } else if qualifier == table
+                                                        || qualifier == schema.name
+                                                    {
+                                                        if let Some(i) =
+                                                            schema.column_index(column)
+                                                        {
+                                                            return Ok(BoundScalarArg::Column(i));
+                                                        }
+                                                    }
+                                                }
+                                                Err(SchemaError::ColumnNotFound(name.to_string()))
+                                            };
+                                        let mut bind_param = |n: usize| {
+                                            Err(SchemaError::ParseError(format!(
+                                                "parameter placeholder ${n} is only allowed in function bodies"
+                                            )))
+                                        };
+                                        let bound = bind_scalar_arg_with(
+                                            expr,
+                                            &mut bind_column,
+                                            &mut bind_param,
+                                        )?;
+                                        validate_scalar_arg_node(
+                                            &bound,
+                                            &conflict_columns,
+                                            &funcs,
+                                        )?;
+                                        bound_scalar_output_type(
+                                            &bound,
+                                            &conflict_columns,
+                                            &funcs,
+                                        )?;
+                                        let mut eval_row = target_row_snapshot.clone();
+                                        eval_row.extend(excluded_row.iter().cloned());
+                                        let value =
+                                            eval_scalar_expr(&bound, &eval_row, &funcs, 0)?;
+                                        new_row[idx] = value.coerce_for_column(
+                                            schema.columns[idx].col_type,
+                                        )?;
                                     }
                                     if !row_satisfies_filters(&table, &schema, &new_row, filters)? {
                                         return Err(SchemaError::PermissionDenied(format!(
@@ -12836,7 +13162,7 @@ impl<E: Environment> TableEngine<E> {
                                         )));
                                     }
                                     let old_row = self
-                                        .get_by_pk(&table, &new_row[schema.pk_idx])?
+                                        .get_by_pk(&table, &old_pk)?
                                         .ok_or_else(|| SchemaError::PrimaryKeyViolation {
                                             table: table.clone(),
                                         })?;
@@ -13114,13 +13440,19 @@ impl<E: Environment> TableEngine<E> {
                                 FastOrderTarget::Expr(bound)
                             }
                         };
-                        order_spec.push((target, *asc));
+                        let collation = match &target {
+                            FastOrderTarget::Expr(expr) => {
+                                explicit_collation(expr).unwrap_or(TextCollation::Binary)
+                            }
+                            _ => TextCollation::Binary,
+                        };
+                        order_spec.push((target, *asc, collation));
                     }
                     let keyed = matched
                         .into_iter()
                         .map(|row| {
                             let mut keys = Vec::with_capacity(order_spec.len());
-                            for (target, _) in &order_spec {
+                            for (target, _, _) in &order_spec {
                                 let value = match target {
                                     FastOrderTarget::Column(idx) => row[*idx].clone(),
                                     FastOrderTarget::Scalar(func, args) => {
@@ -13137,8 +13469,8 @@ impl<E: Environment> TableEngine<E> {
                         .collect::<Result<Vec<_>, _>>()?;
                     let mut keyed = keyed;
                     keyed.sort_by(|(_, a), (_, b)| {
-                        for (term, (_, asc)) in order_spec.iter().enumerate() {
-                            let ord = cmp_value(&a[term], &b[term]);
+                        for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
+                            let ord = cmp_values_collated(&a[term], &b[term], *collation);
                             if ord != Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
                             }

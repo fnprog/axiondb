@@ -729,3 +729,93 @@ fn randomized_dml_matches_oracle_and_reopen_preserves_rows() {
         }
     }
 }
+#[test]
+fn distinct_count_collate_and_upsert_expressions_match_optimizer_modes() {
+    let mut env = SimEnv::new(2026_1228, FaultConfig::lossless());
+    let mut engine = setup_readonly(&mut env, "sql_property_sqlgap2");
+    let mut rng = Lcg::new(0x5A11_0002);
+    for i in 0..120 {
+        let p = pred(&mut rng, 0, "", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+        let q = match i % 10 {
+            0 => format!(
+                "SELECT COUNT(*) AS n, COUNT(DISTINCT c) AS dc, \
+                 COUNT(DISTINCT c COLLATE NOCASE) AS dcn, COUNT(DISTINCT a, c) AS dac \
+                 FROM t WHERE {p}"
+            ),
+            1 => format!(
+                "SELECT c, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db, \
+                 COUNT(DISTINCT CASE WHEN a IS NULL THEN c ELSE CAST(a AS TEXT) END) AS dx \
+                 FROM t WHERE {p} GROUP BY c COLLATE NOCASE \
+                 HAVING COUNT(DISTINCT a) >= 0 ORDER BY c COLLATE NOCASE"
+            ),
+            2 => format!(
+                "SELECT DISTINCT c COLLATE NOCASE AS c FROM t WHERE {p} \
+                 ORDER BY c COLLATE NOCASE"
+            ),
+            3 => format!(
+                "SELECT id, c FROM t WHERE {p} AND c COLLATE NOCASE = 'a' \
+                 ORDER BY c COLLATE NOCASE, id"
+            ),
+            4 => format!(
+                "SELECT id FROM t WHERE c COLLATE NOCASE IN ('A', 'b', 'x') \
+                 AND {p} ORDER BY id"
+            ),
+            5 => format!(
+                "SELECT c COLLATE NOCASE AS c, COUNT(*) AS n FROM t WHERE {p} \
+                 GROUP BY c COLLATE NOCASE ORDER BY COUNT(*) DESC, c COLLATE NOCASE"
+            ),
+            6 => format!(
+                "SELECT c COLLATE NOCASE AS c FROM t WHERE {p} \
+                 ORDER BY c COLLATE NOCASE DESC, id DESC LIMIT 12 OFFSET 2"
+            ),
+            7 => {
+                let l = pred(&mut rng, 0, "", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+                format!(
+                    "WITH f AS (SELECT id, a, b, c, flag FROM t WHERE {p}) \
+                     SELECT COUNT(DISTINCT c COLLATE NOCASE) AS dc, \
+                     COUNT(DISTINCT c, a) AS dca FROM f WHERE {l}"
+                )
+            }
+            8 => {
+                let p8 = pred(&mut rng, 0, "t.", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+                let l = pred(&mut rng, 0, "t.", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+                format!(
+                    "SELECT t.c COLLATE NOCASE AS c, COUNT(DISTINCT u.amount) AS da \
+                     FROM t LEFT JOIN u ON t.id = u.tid WHERE {p8} AND {l} \
+                     GROUP BY t.c COLLATE NOCASE ORDER BY t.c COLLATE NOCASE"
+                )
+            }
+            _ => format!(
+                "SELECT id FROM t WHERE {p} ORDER BY c COLLATE NOCASE, id"
+            ),
+        };
+        assert_same(&mut engine, &q, &[]);
+        if i % 9 == 8 {
+            let filter = vec![RowFilter {
+                table: "t".to_string(),
+                column: "c".to_string(),
+                value: Value::Text("A".to_string()),
+            }];
+            assert_same(&mut engine, &q, &filter);
+        }
+    }
+    for sql in [
+        "INSERT INTO t VALUES (100, 1, 2, 'A', TRUE) ON CONFLICT (id) DO UPDATE SET a = excluded.a + t.a, c = LOWER(excluded.c)",
+        "INSERT INTO t VALUES (1, 5, 6, 'b', FALSE) ON CONFLICT (id) DO UPDATE SET a = CASE WHEN excluded.a > a THEN excluded.a ELSE a + 1 END, c = COALESCE(excluded.c, c)",
+    ] {
+        let opt = engine
+            .execute_sql_with_optimizer_config(sql, OptimizerConfig::all())
+            .unwrap();
+        let raw = engine
+            .execute_sql_with_optimizer_config(sql, OptimizerConfig::disabled())
+            .unwrap();
+        assert_eq!(opt, raw, "optimizer mismatch: {sql}");
+    }
+    for sql in [
+        "SELECT id, a, b, c, flag FROM t ORDER BY id",
+        "SELECT COUNT(DISTINCT c COLLATE NOCASE) AS n FROM t",
+    ] {
+        assert_same(&mut engine, sql, &[]);
+    }
+}
+
