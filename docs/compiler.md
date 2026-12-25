@@ -168,25 +168,69 @@ metadata, projections, policies, replication/tiering/retention) are not
 materialized into `TableEngine`; composite physical indexes return
 `CompileError::Unsupported`.
 
-## Workload advisor prototype
+## Workload advisor, query history, and durable jobs
 
-`WorkloadStats` holds caller-supplied deterministic counters:
-`table_scans`, `writes`, `column_reads`, `filters` (all `BTreeMap`s keyed by
-table, then column). `suggest` returns sorted, deterministic `Recommendation
-{ table, change, reason }` values:
+`WorkloadStats` holds deterministic counters: `table_scans`, `writes`,
+`deletes`, `cold_reads` (per-table `BTreeMap`s), plus `column_reads` and
+`filters` (per-table, per-column `BTreeMap`s). `merge` adds counters
+saturating; `record_sql`/`analyze_sql` extract table scans, writes/deletes,
+projection/filter columns, and filter predicates from SQL heuristically.
+
+`QueryHistory` is a bounded deterministic FIFO ring (`capacity` in
+`1..=1_000_000`, default 256) of `QueryRecord { seq, sql }` (SQL truncated to
+4096 chars). `WorkloadTracker { stats, history }` records SQL into both.
+`suggest` returns sorted deterministic `Recommendation { table, change, reason }`
+values:
 
 - `SetLayout`: `reads >= 1000` and `writes * 4 <= reads` on a row table →
   `Hybrid`, or `Columnar` when `writes == 0 && reads >= 10_000` (lakehouse and
   existing columnar layouts are left alone).
+- `SetTiering`: `cold_reads >= 1000` requests hot/warm/cold tiering metadata
+  when not already set to that descriptor.
 - `AddIndex`: filter count `>= 100` on a column with no covering index/PK.
+  B-tree/zone-map single-column recommendations also add a physical
+  `TableSchema` index so `apply_manifest` materializes them; composite/fulltext/
+  vector descriptors remain metadata-only.
 - `AddProjection`: read-heavy table (`>= 1000` scans) with at least two columns
   having `>= 100` reads each (up to four, schema column order) and no matching
   columnar projection.
+- `Compact`: `deletes >= 1000` on a table (runtime-only; does not mutate the
+  manifest).
 
 `apply_recommendations` clones and mutates the manifest then validates it;
 callers can encode/decode for round-trip checks. This is a conservative
-heuristic prototype, not a cost-model optimizer; online build/backfill/cancel
-and stats-collection plumbing remain future work.
+heuristic, not a cost-model optimizer.
+
+### Durable job model (`axion_compiler::AdvisorState`)
+
+`AdvisorState` (pure, std-only, canonical checksummed `AXAD` v1 envelope,
+`AdvisorState::encode/decode`) stores the active manifest, workload stats,
+bounded query history, jobs, logical tick, and bounded audit ring. Job states:
+`Pending -> Building -> (chunked progress) -> Validating -> Activating -> Active`,
+with `Cancelled` (pre-activation cleanup), `RolledBack` (active change rolled
+back), and `Failed` (validation/activation failure with cleanup). Each job
+records `total_units`, `completed_units`, `chunk_units`, `steps`, timestamps
+(logical ticks), error/fingerprint, rollback manifest, and bounded per-job
+audit. Jobs validate recommendations against the active manifest and reject
+duplicate in-flight/active identical changes.
+
+The facade (`axion` feature `compiler`) persists state atomically to
+`<data_dir>/advisor.state` via `OsEnv` (memory handles keep it in-memory) and
+drives jobs only through explicit deterministic steps, with no background
+thread:
+`advisor_plan`, `advisor_apply`, `advisor_create_job`, `advisor_step`,
+`advisor_run`, `advisor_status`, `advisor_job`, `advisor_cancel`,
+`advisor_audit`, `advisor_stats`, `advisor_history`, `advisor_record_sql`,
+`advisor_record_stats`, and `advisor_manifest`. Successful facade `execute_sql`
+calls automatically feed the bounded history/stats (best-effort sidecar write;
+never fails committed SQL). Validation runs preflight without mutation before
+activation; activation re-runs idempotently after crash/restart (persisted
+state resumes from `Building`/`Validating`/`Activating`). Cancel before
+activation cleans up job state; cancel of an active/activating manifest change
+drops newly created physical indexes, clears a newly materialized hybrid
+projection sidecar when rollback no longer requests one, and restores the
+previous active manifest; active compaction is not reversible. A job cannot
+roll back if a newer active manifest change has superseded it.
 
 ## Facade integration (`axion` feature `compiler`)
 
@@ -224,6 +268,14 @@ db.execute_sql("INSERT INTO widget ...")?;       // compiled schema is live
 - `apply_manifest` errors map to existing `AxionError::Manifest` or
   feature-gated `AxionError::Compiler`; no dependency cycle is introduced
   (`axion-compiler` does not depend on `axion`).
+- Successful `apply_manifest` stores the active manifest in the durable advisor
+  state used by `advisor_manifest`/`advisor_plan` across reopens. Manifest
+  application now preflights (`preflight_manifest_application`) and applies
+  additive single-column B-tree/zone-map indexes (schema indexes plus manifest
+  descriptors) to existing compatible tables via `create_index`/
+  `create_zone_map_index`; dropping/altering an existing index or table column
+  mismatch fails closed. Hybrid layout/projection hints still materialize
+  `.axcol` projections only when the `hybrid` capability/profile is active.
 
 ## CLI
 
@@ -235,7 +287,14 @@ axion compile app.axion --out app_gen.rs
 axion compile app.axion --out app_gen.rs --manifest-out app.mf --profile embedded
 axion compile app.axion --manifest-stdout > app.mf
 axion manifest validate app.mf [--profile embedded]
+axion manifest migrate app.mf --out app.v1.mf [--json]
 axion schema apply --data-dir ./app --manifest app.mf [--profile embedded]
+axion advisor plan --data-dir ./app [--stats stats.json] [--json]
+axion advisor apply --data-dir ./app [--stats stats.json] [--table t] [--kind index]
+                    [--chunk 256] [--steps N | --run] [--json]
+axion advisor status --data-dir ./app [--job 1] [--json]
+axion advisor step --data-dir ./app --job 1 [--steps N] [--json]
+axion advisor cancel --data-dir ./app --job 1 [--json]
 ```
 
 - `axion compile` keeps emitting generated Rust to stdout (or `--out`).
@@ -253,19 +312,62 @@ axion schema apply --data-dir ./app --manifest app.mf [--profile embedded]
   (creating missing tables/indexes, rejecting incompatible existing tables and
   composite physical indexes), checkpoints, and exits non-zero on any failure.
   Applying the same manifest again is idempotent; existing data is preserved.
+  Additive manifest B-tree/zone-map indexes are created on compatible existing
+  tables; removed/altered engine indexes fail closed.
+- `axion manifest migrate <path> [--out <file>] [--json]` runs the explicit
+  manifest envelope migration pipeline (`AxionManifest::decode_with_migration`/
+  `migrate`; v1 is current so it is canonical/no-op), writes canonical bytes
+  when `--out` is set, and fails closed on unknown/future/zero versions.
+- `axion advisor plan|apply|status|step|cancel` drives the durable facade
+  advisor state; `--stats <file.json>` accepts strict JSON with only
+  `table_scans`, `writes`, `deletes`, `cold_reads`, `column_reads`, `filters`
+  (`{table: u64}` / `{table: {column: u64}}`; unknown keys/wrong types fail
+  closed) and merges counters into the persisted state. `apply` creates jobs
+  for current recommendations (optionally filtered by `--table`/`--kind`),
+  `--chunk` sets progress units, `--steps N`/`--run` execute steps after
+  creation; `--json` emits deterministic JSON.
+
+## Manifest migration framework
+
+`axion-manifest` keeps the v1 wire layout unchanged (`"AXMF" | version u16=1 |
+payload_len | payload | crc32c`). `AxionManifest::SUPPORTED` versions are
+listed in `SUPPORTED_MANIFEST_FORMAT_VERSIONS = &[1]`; decoding runs through
+`decode_with_migration`, which inspects the envelope version, fails closed
+(`UnsupportedVersion`) for version 0, unknown, or newer versions, verifies the
+checksum, and applies the ordered `MIGRATIONS` chain for older supported
+versions before canonical payload decode/validation. The chain is intentionally
+empty at v1; future breaking payload changes append a `from -> to` migration
+step and bump `MANIFEST_FORMAT_VERSION`, while old v1 manifests remain
+readable/migratable. Materialized projections with `TableLayout::Row` are
+rejected by manifest validation.
 
 ## Limits / not yet wired
 
-- Generated Rust covers table CRUD/typed lookups; annotation-driven
-  layouts/projections/policies/replication/tiering/retention are manifest
-  metadata only and are not yet consumed by the SQL planner/executor.
+- Generated Rust covers table CRUD/typed lookups; policies/replication/
+  retention metadata remain manifest metadata (not enforced by the SQL
+  planner/executor). Hybrid layout/projection hints materialize warm `.axcol`
+  projections only when the `hybrid` profile/capability is active; layout and
+  projection metadata alone are not read by the non-hybrid SQL planner.
 - SQL DDL annotations/policies/layouts beyond engine DDL are not expressible
   in SQL yet.
-- No manifest migration tooling beyond v1 format versioning (future format
-  changes bump the version and fail closed).
-- Advisor rules are heuristic, offline, and do not build/drop indexes online.
-- `apply_manifest` does not reconstruct physical composite indexes or
-  manifest-only descriptors in the row engine.
+- Manifest migration has no historical format to transform yet (v1 is the
+  oldest/current format); the pipeline/registry is ready for the next format
+  bump and fails closed on unknown versions.
+- Advisor rules are heuristic, not cost-model driven. Physical `TableEngine`
+  `create_index` builds an index atomically during activation; job progress
+  models deterministic row-unit backfill planning/validation in `chunk_units`
+  chunks and is crash-resumable/idempotent at activation, but it is not a
+  truly incremental concurrent index writer. There is no background thread;
+  callers drive `advisor_step`/`advisor_run`.
+- Query stats/history auto-collection is in-memory plus best-effort atomic
+  sidecar persistence after SQL (non-compiler default builds do not collect);
+  failed sidecar writes do not fail committed SQL. Active manifest metadata may
+  lag SQL DDL until `apply_manifest` is called again.
+- `apply_manifest` does not reconstruct composite physical indexes,
+  full-text/vector indexes, or policies/replication/retention in the row engine.
+- Active compaction jobs cannot be rolled back; layout/projection rollback on
+  hybrid clears newly materialized projections but does not undo derived cold
+  lakehouse artifacts (none are created by manifest apply).
 
 ## Verification
 
@@ -274,15 +376,22 @@ PK/unique/index mapping, all descriptors, deterministic canonical output and
 fingerprints, manifest encode/decode/validate round-trip, generated Rust
 fixture compatibility, malformed/duplicate/invalid schema rejection, SQL DDL,
 capability fail-closed checks, engine application (including idempotent
-re-apply and conflict/composite rejection), and advisor suggestions/apply.
-`cargo test -p axion-codegen` retains existing generated-code snapshots and
-adds extended-syntax/default emission coverage. `cargo test -p axion
---features compiler` covers manifest open/apply/reopen, SQL DDL round-trip,
-capability/profile mismatch fail-closed, malformed/incompatible manifests.
-`cargo test -p axion-cli --test compiler_cli` covers compile→manifest file/
-stdout→validate→schema apply→reopen, profile mismatch, malformed manifests,
-incompatible re-apply, and help text; existing compile/codegen tests remain
-unchanged.
+re-apply, additive manifest indexes, dropped-index/conflict/composite
+rejection), advisor suggestions (layout/tiering/index/projection/compaction),
+bounded query history/SQL analysis, and durable advisor-state round-trip/
+tamper/version rejection. `cargo test -p axion-manifest` adds migration
+pipeline/no-op canonical v1, fail-closed future/zero versions, and materialized
+row-projection validation. `cargo test -p axion --features compiler` (and
+`--all-features` including hybrid) covers manifest open/apply/reopen, SQL DDL
+round-trip, capability/profile mismatch fail-closed, malformed/incompatible
+manifests, facade SQL stats/history collection, bounded ring, job
+lifecycle/restart/activation-crash resumption, pre-activation cancel,
+active-index rollback, validation-failure cleanup, and hybrid layout
+projection rollback. `cargo test -p axion-cli --test compiler_cli` covers
+compile→manifest file/stdout→validate→schema apply→reopen, profile mismatch,
+malformed manifests, incompatible re-apply, manifest migrate, advisor
+plan/apply/status/step/cancel JSON lifecycle and strict stats rejection, and
+help text; existing compile/codegen tests remain unchanged.
 
 
 ## Hybrid layout/projection hints

@@ -81,7 +81,12 @@ Key APIs:
 - With Cargo feature `compiler` (optional path dep `axion-compiler`):
   `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
   &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
-  `validate_manifest(&AxionManifest)`, and re-export `axion::compiler`. See
+  `validate_manifest(&AxionManifest)`, `advisor_manifest`, `advisor_stats`,
+  `advisor_history`, `advisor_audit`, `advisor_plan`, `advisor_apply`,
+  `advisor_create_job`, `advisor_step`, `advisor_run`, `advisor_status`,
+  `advisor_job`, `advisor_cancel`, `advisor_record_sql`,
+  `advisor_record_stats` (state persists atomically to `<data_dir>/advisor.state`),
+  and re-export `axion::compiler`. See
   [compiler.md](compiler.md#facade-integration-axion-feature-compiler).
 - `into_engine()` (consumes the handle, returns the owned disk
   `TableEngine<OsEnv>`; in-memory handles return `MemoryBackendNotShareable`)
@@ -300,15 +305,20 @@ missing referenced columns) plus:
   required, v1 wire format unchanged)
 
 API: `AxionManifest::new/default`, `validate`, `encode`, `decode`,
-`fingerprint` (CRC32C of canonical bytes), `missing_capabilities`. Encoding
-sorts descriptor collections by name and rejects duplicate names/validation
-errors, so insertion order never changes bytes or fingerprint. Decoding rejects
-bad magic, unsupported format versions (fail closed rather than guessing),
-checksum mismatches, truncation, trailing bytes, non-canonical/duplicate keys,
-invalid UTF-8/tags/booleans, and invalid embedded schemas. Unknown extension keys
-are preserved round-trip. Structural format changes require a format version
-bump with an explicit migration chain; v1 manifests remain readable by future
-versions.
+`decode_with_migration`, `migrate`, `fingerprint` (CRC32C of canonical bytes),
+`missing_capabilities`; `SUPPORTED_MANIFEST_FORMAT_VERSIONS = &[1]`.
+Encoding sorts descriptor collections by name and rejects duplicate
+names/validation errors (including materialized projections using `Row`
+layout), so insertion order never changes bytes or fingerprint. Decoding runs
+the explicit envelope migration pipeline: version 0/unknown/newer versions fail
+closed (`UnsupportedVersion`), checksums/truncation/trailing bytes/non-canonical
+or duplicate keys/invalid UTF-8/tags/booleans/embedded schemas are rejected,
+and older supported versions would be migrated through the ordered `MIGRATIONS`
+chain before canonical decode/validation (`ManifestMigrationReport`). v1 is
+current so the chain is empty and `migrate` is a canonical no-op. Unknown
+extension keys are preserved round-trip. `axion manifest migrate` exposes the
+pipeline (see [compiler.md](compiler.md)); structural format changes bump the
+version and add an explicit migration step while keeping v1 readable.
 
 ## Contract prototypes (`axion::contracts`)
 
@@ -325,7 +335,9 @@ Documented, not yet wired into `TableEngine`:
 ## Verification
 
 - `cargo test -p axion-manifest` — roundtrip, tamper/checksum, version,
-  canonical-order determinism, duplicate/malformed decode rejection.
+  canonical-order determinism, duplicate/malformed decode rejection, v1
+  migration pipeline/no-op canonicalization, unknown/future version fail-closed,
+  and materialized row-projection rejection.
 - `cargo test -p axion` — embedded CRUD/tx/savepoints/checkpoint/reopen/memory,
   profile parsing/dependency closure/compiled validation, manifest validation,
   config precedence, contract stubs.

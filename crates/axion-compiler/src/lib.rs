@@ -8,6 +8,7 @@ mod advisor;
 mod apply;
 mod attrs;
 mod compile;
+mod job;
 mod sql;
 
 use std::collections::BTreeSet;
@@ -17,10 +18,38 @@ use axion_codegen::CodegenError;
 use axion_manifest::{AxionManifest, ManifestError};
 
 pub use advisor::{
-    apply_recommendations, suggest, ManifestChange, Recommendation, WorkloadStats,
+    analyze_sql, apply_recommendations, suggest, ManifestChange, QueryHistory, QueryRecord,
+    Recommendation, WorkloadStats, WorkloadTracker, DEFAULT_QUERY_HISTORY_CAPACITY,
+    MAX_QUERY_HISTORY_CAPACITY,
 };
-pub use apply::apply_manifest;
+pub use apply::{
+    apply_manifest, preflight_manifest_application, ManifestApplicationPlan,
+};
+pub use job::{
+    AdvisorAuditEvent, AdvisorJob, AdvisorJobState, AdvisorState, AdvisorStatus,
+    ADVISOR_STATE_FORMAT_VERSION, ADVISOR_STATE_MAGIC,
+};
 pub use sql::compile_sql_ddl;
+
+/// Human-readable one-line summary of a manifest change (used by job/CLI output).
+pub fn change_summary(change: &ManifestChange) -> String {
+    match change {
+        ManifestChange::SetLayout(layout) => format!("layout {}", layout.as_str()),
+        ManifestChange::AddIndex(index) => {
+            format!("index {} on [{}]", index.name, index.columns.join(", "))
+        }
+        ManifestChange::AddProjection(projection) => format!(
+            "projection {} on [{}]",
+            projection.name,
+            projection.columns.join(", ")
+        ),
+        ManifestChange::SetTiering(tiering) => format!(
+            "tiering hot={:?} warm={:?} cold={:?}",
+            tiering.hot, tiering.warm, tiering.cold
+        ),
+        ManifestChange::Compact => "compaction".to_string(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {

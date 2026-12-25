@@ -728,3 +728,185 @@ fn graph_directive_emits_descriptor_and_capability() {
         Err(CompileError::Validation(_))
     ));
 }
+
+#[test]
+fn query_history_is_bounded_and_stats_feed_advisor() {
+    use axion_compiler::{
+        analyze_sql, AdvisorJobState, AdvisorState, QueryHistory, WorkloadTracker,
+    };
+
+    let mut history = QueryHistory::new(3).unwrap();
+    for sql in [
+        "SELECT id FROM events WHERE name = 'a'",
+        "SELECT id FROM events WHERE name = 'b'",
+        "SELECT id FROM events WHERE name = 'c'",
+        "SELECT id FROM events WHERE name = 'd'",
+        "SELECT id FROM events WHERE name = 'e'",
+    ] {
+        assert!(history.record(sql));
+    }
+    assert!(!history.record("   "));
+    assert_eq!(history.len(), 3);
+    assert_eq!(history.capacity(), 3);
+    let seqs: Vec<u64> = history.records().iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, vec![3, 4, 5]);
+    assert!(history.records()[0].sql.ends_with("'c'"));
+    assert!(QueryHistory::new(0).is_err());
+
+    let stats = analyze_sql(
+        "SELECT id, name FROM events WHERE name = 'x' AND value > 3 ORDER BY id",
+    );
+    assert_eq!(stats.table_scans["events"], 1);
+    assert_eq!(stats.column_reads["events"]["id"], 1);
+    assert_eq!(stats.column_reads["events"]["name"], 1);
+    assert_eq!(stats.column_reads["events"]["value"], 1);
+    assert_eq!(stats.filters["events"]["name"], 1);
+    assert_eq!(stats.filters["events"]["value"], 1);
+
+    let insert = analyze_sql("INSERT INTO events (id, name) VALUES (1, 'a')");
+    assert_eq!(insert.writes["events"], 1);
+    let update = analyze_sql("UPDATE events SET value = 1 WHERE id = 2");
+    assert_eq!(update.writes["events"], 1);
+    let delete = analyze_sql("DELETE FROM events WHERE id = 2");
+    assert_eq!(delete.writes["events"], 1);
+    assert_eq!(delete.deletes["events"], 1);
+
+    let manifest = compile_manifest("model Events {\n id: int @pk\n name: text\n value: int\n}")
+        .unwrap();
+    let mut tracker = WorkloadTracker::with_history_capacity(4).unwrap();
+    for _ in 0..105 {
+        assert!(tracker.record_sql("SELECT id FROM events WHERE name = 'needle'"));
+    }
+    assert_eq!(tracker.history.len(), 4);
+    assert_eq!(tracker.stats.table_scans["events"], 105);
+    let recs = suggest(&manifest, &tracker.stats);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].change_kind(), "index");
+    match &recs[0].change {
+        ManifestChange::AddIndex(index) => assert_eq!(index.name, "adv_idx_events_name"),
+        other => panic!("expected index recommendation, got {other:?}"),
+    }
+
+    // Pure job state round-trips canonically and rejects tampering/versions.
+    let mut state = AdvisorState::new_with_history_capacity(4).unwrap();
+    state.active_manifest = Some(manifest.clone());
+    assert!(state.record_query("SELECT id FROM events WHERE name = 'x'"));
+    state.merge_stats(&tracker.stats);
+    let reference = axion_compiler::Recommendation {
+        table: "events".into(),
+        change: ManifestChange::AddIndex(axion_manifest::IndexDescriptor {
+            name: "adv_idx_events_name".into(),
+            kind: IndexKind::Btree,
+            columns: vec!["name".into()],
+            unique: false,
+            parameters: BTreeMap::new(),
+        }),
+        reason: "test".into(),
+    };
+    let target = apply_recommendations(&manifest, std::slice::from_ref(&reference)).unwrap();
+    let job = state
+        .create_job(&manifest, reference.clone(), 5, 2)
+        .unwrap();
+    assert_eq!(job.state, AdvisorJobState::Pending);
+    assert!(state.create_job(&manifest, reference, 5, 2).is_err());
+    state.start_building(job.id).unwrap();
+    state.record_progress(job.id, 2).unwrap();
+    state.record_progress(job.id, 2).unwrap();
+    let validating = state.record_progress(job.id, 2).unwrap();
+    assert_eq!(validating.state, AdvisorJobState::Validating);
+    assert_eq!(validating.completed_units, 5);
+    state.mark_activating(job.id, manifest.clone()).unwrap();
+    let fp = target.fingerprint().unwrap();
+    let active = state.mark_active(job.id, &target, fp).unwrap();
+    assert_eq!(active.state, AdvisorJobState::Active);
+    assert_eq!(active.applied_fingerprint, Some(fp));
+
+    let bytes = state.encode().unwrap();
+    let decoded = AdvisorState::decode(&bytes).unwrap();
+    assert_eq!(decoded, state);
+    assert_eq!(decoded.encode().unwrap(), bytes);
+
+    let mut tampered = bytes.clone();
+    let idx = tampered.len() / 2;
+    tampered[idx] ^= 0x80;
+    assert!(AdvisorState::decode(&tampered).is_err());
+    let mut bad_version = bytes.clone();
+    bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(AdvisorState::decode(&bad_version).is_err());
+    assert!(AdvisorState::decode(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn advisor_recommends_tiering_and_compaction_and_materializes_indexes() {
+    let manifest = compile_manifest(
+        "model Events {\n id: int @pk\n name: text\n value: int\n ts: timestamp\n}",
+    )
+    .unwrap();
+    let mut stats = WorkloadStats::default();
+    stats
+        .cold_reads
+        .insert("events".into(), 2_000);
+    stats.deletes.insert("events".into(), 1_500);
+    let recs = suggest(&manifest, &stats);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].change_kind(), "tiering");
+    assert_eq!(recs[1].change_kind(), "compaction");
+    let upgraded = apply_recommendations(&manifest, &recs).unwrap();
+    let entry = upgraded.tables.get("events").unwrap();
+    assert_eq!(entry.tiering.as_ref().unwrap().cold, Some(TierKind::Cold));
+    assert!(suggest(&upgraded, &stats)
+        .iter()
+        .all(|rec| rec.change_kind() != "tiering"));
+
+    // AddIndex becomes a physical schema index and applies additively.
+    let mut index_stats = WorkloadStats::default();
+    index_stats.insert_filters("events", "name", 500);
+    let recs = suggest(&manifest, &index_stats);
+    assert_eq!(recs.len(), 1);
+    let index_manifest = apply_recommendations(&manifest, &recs).unwrap();
+    let index_entry = index_manifest.tables.get("events").unwrap();
+    assert!(index_entry
+        .schema
+        .indexes
+        .iter()
+        .any(|index| index.name == "adv_idx_events_name"));
+    assert!(index_entry
+        .indexes
+        .iter()
+        .any(|index| index.name == "adv_idx_events_name"));
+
+    let mut engine = TableEngine::open_owned(
+        SimEnv::new(11, FaultConfig::lossless()),
+        "compiler_advisor_index",
+    )
+    .unwrap();
+    apply_manifest(&mut engine, &manifest).unwrap();
+    let plan = axion_compiler::preflight_manifest_application(&engine, &index_manifest).unwrap();
+    assert_eq!(
+        plan.indexes_to_create,
+        vec![("events".to_string(), "adv_idx_events_name".to_string())]
+    );
+    apply_manifest(&mut engine, &index_manifest).unwrap();
+    apply_manifest(&mut engine, &index_manifest).unwrap();
+    assert!(engine
+        .get_table("events")
+        .unwrap()
+        .indexes
+        .iter()
+        .any(|index| index.name == "adv_idx_events_name"));
+    // Reapplying a manifest that drops an existing engine index fails closed.
+    assert!(apply_manifest(&mut engine, &manifest).is_err());
+}
+
+trait StatsInsertExt {
+    fn insert_filters(&mut self, table: &str, column: &str, count: u64);
+}
+
+impl StatsInsertExt for WorkloadStats {
+    fn insert_filters(&mut self, table: &str, column: &str, count: u64) {
+        self.filters
+            .entry(table.to_string())
+            .or_default()
+            .insert(column.to_string(), count);
+    }
+}

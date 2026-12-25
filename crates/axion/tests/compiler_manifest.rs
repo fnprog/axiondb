@@ -265,3 +265,325 @@ fn hybrid_manifest_layout_hint_materializes_projection() {
         ]
     );
 }
+
+#[cfg(feature = "compiler")]
+#[test]
+fn facade_sql_collects_workload_stats_and_plan() {
+    use axion::compiler::{ManifestChange, Recommendation};
+
+    let manifest = compile_schema(
+        "@capability(embedded)\nmodel Events {\n id: int @pk\n name: text\n value: int\n}\n",
+    )
+    .unwrap()
+    .manifest;
+    let mut db = Axion::open_memory_with_manifest(42, &manifest).unwrap();
+    db.execute_sql("INSERT INTO events (id, name, value) VALUES (1, 'a', 5), (2, 'b', 6)")
+        .unwrap();
+    db.execute_sql("SELECT id, name FROM events WHERE name = 'a'")
+        .unwrap();
+    let stats = db.advisor_stats();
+    assert_eq!(stats.writes["events"], 1);
+    assert_eq!(stats.table_scans["events"], 1);
+    assert_eq!(stats.filters["events"]["name"], 1);
+    assert_eq!(stats.column_reads["events"]["id"], 1);
+    assert_eq!(stats.column_reads["events"]["name"], 1);
+    assert_eq!(db.advisor_history().len(), 2);
+    assert!(db.advisor_history()[0].sql.contains("INSERT INTO events"));
+    assert_eq!(db.advisor_history_capacity(), 256);
+
+    // Failed SQL is not added to workload history/stats.
+    assert!(db.execute_sql("SELECT * FROM missing_table").is_err());
+    assert_eq!(db.advisor_history().len(), 2);
+
+    let mut extra = axion::compiler::WorkloadStats::default();
+    extra
+        .filters
+        .entry("events".into())
+        .or_default()
+        .insert("name".into(), 500);
+    db.advisor_record_stats(&extra).unwrap();
+    let plan = db.advisor_plan().unwrap();
+    assert_eq!(plan.len(), 1);
+    assert!(matches!(plan[0].change, ManifestChange::AddIndex(_)));
+    assert_eq!(db.advisor_status().stats.filters["events"]["name"], 501);
+
+    // Explicit SQL analysis is persisted without executing the statement.
+    db.advisor_record_sql("DELETE FROM events WHERE id = 99")
+        .unwrap();
+    assert_eq!(db.advisor_stats().deletes["events"], 1);
+    assert_eq!(db.advisor_history().len(), 3);
+
+    // Manual recommendation validation fails closed.
+    let bad = Recommendation {
+        table: "missing".into(),
+        change: ManifestChange::SetLayout(axion::manifest::TableLayout::Columnar),
+        reason: "test".into(),
+    };
+    assert!(db.advisor_create_job(bad, 1).is_err());
+
+    // Facade query history is a bounded deterministic ring.
+    for _ in 0..300 {
+        db.advisor_record_sql("SELECT 1").unwrap();
+    }
+    assert_eq!(db.advisor_history().len(), 256);
+    assert_eq!(db.advisor_history_capacity(), 256);
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn advisor_job_lifecycle_persists_and_resumes_after_restart() {
+    use axion::compiler::{AdvisorJobState, ManifestChange};
+
+    let manifest = compile_schema(
+        "@capability(embedded)\nmodel Events {\n id: int @pk\n name: text\n value: int\n}\n",
+    )
+    .unwrap()
+    .manifest;
+    let dir = TempDir::new("advisor-lifecycle");
+    let mut db = Axion::open_with_manifest(&dir.path, &manifest).unwrap();
+    db.execute_sql(
+        "INSERT INTO events (id, name, value) VALUES \
+         (1, 'a', 1), (2, 'b', 2), (3, 'c', 3), (4, 'd', 4), (5, 'e', 5)",
+    )
+    .unwrap();
+    let mut stats = axion::compiler::WorkloadStats::default();
+    stats
+        .filters
+        .entry("events".into())
+        .or_default()
+        .insert("name".into(), 500);
+    db.advisor_record_stats(&stats).unwrap();
+    let jobs = db.advisor_apply(2).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!(job.state, AdvisorJobState::Pending);
+    assert_eq!(job.total_units, 5);
+    assert_eq!(job.chunk_units, 2);
+
+    let started = db.advisor_step(job.id).unwrap();
+    assert_eq!(started.state, AdvisorJobState::Building);
+    let progress = db.advisor_step(job.id).unwrap();
+    assert_eq!(progress.completed_units, 2);
+    assert_eq!(progress.state, AdvisorJobState::Building);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Reopen: persisted query stats, active manifest, and in-progress job survive.
+    let mut db = Axion::open(&dir.path).unwrap();
+    let status = db.advisor_status();
+    assert_eq!(status.stats.filters["events"]["name"], 500);
+    assert_eq!(status.jobs.len(), 1);
+    let resumed = db.advisor_job(job.id).unwrap();
+    assert_eq!(resumed.state, AdvisorJobState::Building);
+    assert_eq!(resumed.completed_units, 2);
+    assert_eq!(db.advisor_manifest().unwrap(), manifest);
+
+    // Finish validation and activation, then simulate a crash while activating.
+    let activating = db.advisor_run(job.id, 3).unwrap();
+    assert_eq!(activating.state, AdvisorJobState::Activating);
+    drop(db);
+    let mut db = Axion::open(&dir.path).unwrap();
+    let active = db.advisor_run(job.id, 10).unwrap();
+    assert_eq!(active.state, AdvisorJobState::Active);
+    assert!(active.applied_fingerprint.is_some());
+    assert!(db
+        .schema("events")
+        .unwrap()
+        .indexes
+        .iter()
+        .any(|idx| idx.name == "adv_idx_events_name"));
+    let active_manifest = db.advisor_manifest().unwrap();
+    let entry = active_manifest.tables.get("events").unwrap();
+    assert!(matches!(
+        entry.indexes.as_slice(),
+        [idx] if idx.name == "adv_idx_events_name"
+    ));
+    assert!(entry
+        .schema
+        .indexes
+        .iter()
+        .any(|idx| idx.name == "adv_idx_events_name"));
+    // Stepping a finished job is idempotent; duplicate active recommendations fail.
+    assert_eq!(db.advisor_step(job.id).unwrap().state, AdvisorJobState::Active);
+    let duplicate = axion::compiler::Recommendation {
+        table: "events".into(),
+        change: ManifestChange::AddIndex(axion::manifest::IndexDescriptor {
+            name: "adv_idx_events_name".into(),
+            kind: axion::manifest::IndexKind::Btree,
+            columns: vec!["name".into()],
+            unique: false,
+            parameters: Default::default(),
+        }),
+        reason: "duplicate".into(),
+    };
+    assert!(db.advisor_create_job(duplicate, 2).is_err());
+    assert!(db
+        .advisor_audit()
+        .iter()
+        .any(|event| event.event == "activated"));
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn advisor_cancel_cleans_up_and_rolls_back_active_changes() {
+    use axion::compiler::{AdvisorJobState, ManifestChange, Recommendation};
+    use axion::manifest::{IndexDescriptor, IndexKind, TableLayout};
+
+    let manifest = compile_schema(
+        "@capability(embedded)\nmodel Events {\n id: int @pk\n name: text\n value: int\n}\n",
+    )
+    .unwrap()
+    .manifest;
+    let mut db = Axion::open_memory_with_manifest(7, &manifest).unwrap();
+    db.execute_sql("INSERT INTO events (id, name, value) VALUES (1, 'keep', 9)")
+        .unwrap();
+
+    // Pre-activation cancel.
+    let layout_job = db
+        .advisor_create_job(
+            Recommendation {
+                table: "events".into(),
+                change: ManifestChange::SetLayout(TableLayout::Columnar),
+                reason: "test layout".into(),
+            },
+            2,
+        )
+        .unwrap();
+    let building = db.advisor_step(layout_job.id).unwrap();
+    assert_eq!(building.state, AdvisorJobState::Building);
+    let cancelled = db.advisor_cancel(layout_job.id).unwrap();
+    assert_eq!(cancelled.state, AdvisorJobState::Cancelled);
+    assert!(cancelled
+        .audit
+        .iter()
+        .any(|event| event.event == "cleanup"));
+    assert_eq!(db.advisor_manifest().unwrap(), manifest);
+    assert!(db.advisor_cancel(layout_job.id).is_err());
+
+    // Active index activation then rollback.
+    let index_job = db
+        .advisor_create_job(
+            Recommendation {
+                table: "events".into(),
+                change: ManifestChange::AddIndex(IndexDescriptor {
+                    name: "idx_events_name".into(),
+                    kind: IndexKind::Btree,
+                    columns: vec!["name".into()],
+                    unique: false,
+                    parameters: Default::default(),
+                }),
+                reason: "test index".into(),
+            },
+            2,
+        )
+        .unwrap();
+    let active = db.advisor_run(index_job.id, 100).unwrap();
+    assert_eq!(active.state, AdvisorJobState::Active);
+    assert!(db
+        .schema("events")
+        .unwrap()
+        .indexes
+        .iter()
+        .any(|idx| idx.name == "idx_events_name"));
+    let rolled_back = db.advisor_cancel(index_job.id).unwrap();
+    assert_eq!(rolled_back.state, AdvisorJobState::RolledBack);
+    assert!(!db
+        .schema("events")
+        .unwrap()
+        .indexes
+        .iter()
+        .any(|idx| idx.name == "idx_events_name"));
+    assert!(db
+        .advisor_manifest()
+        .unwrap()
+        .tables
+        .get("events")
+        .unwrap()
+        .indexes
+        .is_empty());
+    assert_eq!(
+        db.query("SELECT name FROM events WHERE id = 1").unwrap(),
+        vec![vec![Value::Text("keep".into())]]
+    );
+    assert!(db.advisor_cancel(index_job.id).is_err());
+
+    // Validation failure happens before activation and cleans up.
+    let failing = db
+        .advisor_create_job(
+            Recommendation {
+                table: "events".into(),
+                change: ManifestChange::AddProjection(
+                    axion::manifest::ProjectionDescriptor {
+                        name: "adv_proj_events".into(),
+                        columns: vec!["id".into(), "name".into()],
+                        layout: TableLayout::Columnar,
+                        materialized: true,
+                        filter: None,
+                    },
+                ),
+                reason: "test projection".into(),
+            },
+            1,
+        )
+        .unwrap();
+    db.execute_sql("ALTER TABLE events DROP COLUMN name").unwrap();
+    let failed = db.advisor_run(failing.id, 100).unwrap();
+    assert_eq!(failed.state, AdvisorJobState::Failed);
+    assert!(failed.error.is_some());
+    assert!(failed
+        .audit
+        .iter()
+        .any(|event| event.event == "cleanup"));
+    // Rolled-back/failed manifest is unchanged by the failed activation.
+    assert_eq!(db.advisor_manifest().unwrap(), manifest);
+}
+
+#[cfg(all(feature = "hybrid", feature = "compiler"))]
+#[test]
+fn advisor_layout_job_materializes_and_cancel_clears_hybrid_projection() {
+    use axion::compiler::{AdvisorJobState, ManifestChange, Recommendation};
+    use axion::hybrid::ProjectionStatus;
+
+    let manifest = compile_schema(
+        "@capability(embedded)\n@capability(hybrid)\n\
+         model Events {\n id: int @pk\n name: text\n value: int\n}\n",
+    )
+    .unwrap()
+    .manifest;
+    let dir = TempDir::new("advisor-hybrid-layout");
+    let mut db = Axion::open_with_profile(&dir.path, "hybrid").unwrap();
+    db.apply_manifest(&manifest).unwrap();
+    db.execute_sql("INSERT INTO events (id, name, value) VALUES (1, 'a', 1), (2, 'b', 2)")
+        .unwrap();
+    let job = db
+        .advisor_create_job(
+            Recommendation {
+                table: "events".into(),
+                change: ManifestChange::SetLayout(axion::manifest::TableLayout::Hybrid),
+                reason: "read-heavy test".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let active = db.advisor_run(job.id, 100).unwrap();
+    assert_eq!(active.state, AdvisorJobState::Active);
+    assert!(matches!(
+        db.hybrid_stats("events").unwrap().projection,
+        ProjectionStatus::Fresh { row_count: 2, .. }
+    ));
+    let rolled_back = db.advisor_cancel(job.id).unwrap();
+    assert_eq!(rolled_back.state, AdvisorJobState::RolledBack);
+    assert!(matches!(
+        db.hybrid_stats("events").unwrap().projection,
+        ProjectionStatus::Missing
+    ));
+    assert_eq!(
+        db.advisor_manifest()
+            .unwrap()
+            .tables
+            .get("events")
+            .unwrap()
+            .layout,
+        axion::manifest::TableLayout::Row
+    );
+}
