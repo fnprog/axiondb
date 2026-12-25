@@ -2,6 +2,10 @@
 
 A modular, deterministically tested Rust database engine built from the simulator outward.
 
+> **Next mission / architecture plan:** [docs/adaptive-plan.md](docs/adaptive-plan.md) — one
+> adaptive, compiled database layer from SQLite-like embedded use to server, local-first sync,
+> analytics/lakehouse, search/vector/AI, and synchronous HA/cluster deployments.
+
 ## Core Principles
 
 - **Deterministic Simulation Testing (DST) first**: All disk, network, clock, and scheduling interactions flow through `axion-hal`. Kernel logic can be fuzzed across hundreds of thousands of simulated crashes, torn writes, I/O errors, and bit-flips with 100% seed reproducibility.

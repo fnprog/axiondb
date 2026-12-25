@@ -47,6 +47,28 @@ Build **AxionDB**: a modular, deterministically verified Rust database framework
 - **Edge bindings/transports**: HTTP/WebSocket/SSE servers, HTTP relay, C/WASM FFI, Node-API feature, TypeScript client, and browser example have landed.
 - **Client-side mutator APIs, query manager UX, TTL/cached-got distinctions, multi-client groups, and client-group GC**: sync foundation first, then SDK ergonomics.
 
+### Phase 6: Adaptive / Compiled Database Mission (Next)
+
+See [`docs/adaptive-plan.md`](docs/adaptive-plan.md) for the full architecture and phased
+delivery plan. The goal is one database that compiles/adapts from SQLite-like embedded use to a
+server, local-first sync, analytics/lakehouse, search/vector/AI, and synchronous HA/cluster
+deployments:
+
+- One `axion` facade/runtime with `Capability` registry and compile-time profiles
+  (`embedded`, `server`, `analytics`, `search-ai`, `sync`, `cluster`) plus a unified config.
+- One logical `HybridTable`/`TableProvider` spanning hot row LSM, warm columnar `.axcol`, and
+  cold lakehouse/object storage, with a SQL planner that selects row/vectorized/DataFusion
+  execution paths transparently.
+- A schema/workload compiler extending `axion-codegen` into an `AxionManifest` compiler:
+  codecs/layouts/indexes/projections/RLS/replication/retention policy + generated Rust/TS/WASM
+  SDKs + validated online migrations/workload advisor.
+- An availability spine from day one: replicated log + snapshots, quorum commit, Raft/lease-based
+  automatic failover, fencing/epochs, follower reads/closed timestamps, multi-shard SQL and
+  distributed transactions, DR/rolling upgrades.
+- TOGET capabilities (search/vector, lakehouse, bitemporal, CDC/streams, time-series, graph,
+  specialized indexes, enterprise ops, protocols/bindings) as compile-time `Capability` modules
+  with shared planner/catalog/storage hooks and per-profile performance/verification budgets.
+
 ## Explicit Non-Goals (Before Phase 1/2 Kernel Hardening)
 - No distributed transactions, Raft/VSR consensus, or sharding in Phase 0.
 - No Apache Arrow, Parquet, DataFusion, vector indexes, or SQL parsers in the core kernel crates.

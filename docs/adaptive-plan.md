@@ -1,0 +1,399 @@
+# AxionDB Adaptive / Compiled Database Plan
+
+Status: proposed architecture and delivery plan (2026-12-25)
+Inputs: `GOAL.md`, `TOGET.md`, `docs/architecture.md`, benchmark and durability reports in `docs/`.
+
+## 1. North Star
+
+**AxionDB should feel like one database that adapts to the user:**
+
+- As simple as SQLite/DuckDB for an embedded app: one file/directory, zero config, no network,
+  tiny dependency surface, fast open, SQL.
+- As capable as PostgreSQL for a local/server app when needed: PGWire/SQL HTTP, ACID,
+  transactions/savepoints, RLS/auth, backups/DR, CDC, search/vector, observability.
+- As analytical as a lakehouse/DuckDB/ClickHouse tier when needed: columnar scans, Parquet/Arrow,
+  DataFusion/own vectorized execution, versioned manifests, object-store cold tier.
+- As local-first as Replicache/Zero when needed: offline replicas, query subscriptions,
+  optimistic local commits, conflict policies, E2EE, sync server/relay/FFI/TS client.
+- As available as a real production DB when needed: synchronous quorum replication,
+  fencing/leases, automatic failover, read consistency levels, online resharding, DR,
+  rolling upgrades, durable backup/PITR.
+
+**Compiled-to-your-data** is the mechanism that ties these together:
+
+1. **Compile-time profile** — capabilities are selected with Cargo features and a generated
+   manifest. Embedded builds do not link consensus/HTTP/search/vector code; full builds include
+   only requested modules.
+2. **Schema/workload compile** — `.axion` schemas or SQL DDL compile into a versioned
+   `AxionManifest`: layouts, codecs, indexes, projections, RLS policies, conflict policies,
+   replication/tiering policy, typed SDKs, and specialized fast paths.
+3. **Runtime adaptation** — stats/cost model choose row vs columnar vs lakehouse plans,
+   index/projection candidates, materialized views, cache/tiering and compaction; users can
+   review (`EXPLAIN`, compile reports) and opt in/out.
+
+Non-negotiable guardrails:
+
+- Kernel (`axion-hal/wal/storage/consensus/db/schema` core) stays deterministic and
+  dependency-free; optional capabilities live in edge crates and never leak into `StorageEngine`.
+- A profile must be able to strip unused capabilities and still pass the same correctness/durability
+  suites.
+- No silent consistency downgrade: every read/write exposes its consistency mode.
+- No fake certification: FIPS/KMS/security are fail-closed and externally validated where required.
+- Backward/forward-compatible on-disk schemas and manifests with explicit upgrade paths.
+
+## 2. User-Facing Modes and Growth Path
+
+The same schema and application API should support progressively stronger deployments:
+
+| Mode | Experience | Capabilities compiled in | Data path |
+| --- | --- | --- | --- |
+| **Embedded** (default) | `axion::open("./app.db")`; SQLite-like | row SQL, WAL/LSM, optional local search/analytics feature flags | local file/memory |
+| **Local server** | `axion serve --profile server` | PGWire/SQL HTTP, auth/RLS, backups, admin, optional sync/search | local disk + online backup |
+| **Sync / local-first** | `axion serve --profile server,sync` or sync-server | sync authority/replicas, query subscriptions, E2EE/RLS, local clients | row store + sync log |
+| **Analytics / lakehouse** | `profile=analytics` or manifest-declared projections | columnar segments, Parquet/Arrow/DataFusion, lakehouse/object store | hot row + cold columnar/object tier |
+| **HA** | `--profile server,ha --ha-role=primary|standby` | synchronous quorum WAL replication, leases/fencing, follower reads | replicated WAL/state machine |
+| **Cluster / scale-out** | `profile=cluster` | sharded SQL router, distributed transactions, resharding, placement | replicated shards + lakehouse |
+
+Durability/consistency defaults are explicit:
+
+- Embedded/local: local durability policy (`OnFlush`/`Always`/`EveryN`), no network.
+- Server HA: `sync` quorum commit; `async` DR optional; `read` consistency
+  (`Strong`, `Snapshot`, `FollowerRead { max_staleness }`, `Local`).
+- A 2-node pair requires an external arbiter/operator fence for promotion; automatic election
+  requires quorum membership (3/5 voters).
+
+Example target experience (not implemented yet):
+
+```rust
+let db = axion::open("./app")?;            // embedded profile
+let db = db.profile("analytics,search");   // compile/runtime capability selection
+let db = db.serve("0.0.0.0:5432")?;        // unified server: PGWire + HTTP + sync + admin
+```
+
+## 3. Layered Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Facade & Runtime (`axion` crate / `axion` binary)                           │
+│  open()/embedded API • profile resolver • lifecycle • capability registry    │
+│  config/JSON/env merge • health/readiness • shutdown/drain • migrations      │
+└───────────────┬───────────────────────────────────────────────┬──────────────┘
+                │                                               │
+┌───────────────▼──────────────────────┐        ┌───────────────▼──────────────┐
+│ Frontends / Adapters                 │        │ Ops / AI / Tooling           │
+│ PGWire • SQL HTTP • Arrow IPC/ADBC   │        │ admin HTTP • metrics/OTel    │
+│ sync WS/SSE/chunked • CLI • SDKs     │        │ OpenAPI/schema introspection │
+│ OpenAI/agent/MCP-style tool API      │        │ diagnostics • benchmark CLI  │
+└───────────────┬──────────────────────┘        └───────────────┬──────────────┘
+                │                                               │
+┌───────────────▼───────────────────────────────────────────────▼──────────────┐
+│ Catalog, Schema Compiler & Query Layer                                      │
+│  AxionManifest (schema, layout, indexes, RLS, policies, replication, tiers) │
+│  SQL parser/planner/optimizer/stats • plan/statement cache                  │
+│  logical plan → physical providers (row, columnar, lakehouse, vector, text, │
+│  graph, time-series) • transactions/MVCC/snapshots • time travel            │
+└───────────────┬───────────────────────────────────────────────┬──────────────┘
+                │                                               │
+┌───────────────▼──────────────────────┐        ┌───────────────▼──────────────┐
+│ Unified HTAP Table Layer             │        │ Availability / Replication   │
+│ HybridTable / TableProvider          │        │ Fabric                       │
+│ hot row ↔ warm columnar ↔ cold lake  │        │ WAL log entries + snapshots  │
+│ index registry: PK/secondary, FTS,   │        │ quorum commit / Raft control │
+│ vector, geo, bitmap, zone-map, graph │        │ leases/epochs/fencing        │
+│ background compactor/materializer    │        │ follower reads/closed ts     │
+└───────────────┬──────────────────────┘        │ sharding/2PC/reshard/DR      │
+                │                               └───────────────┬──────────────┘
+┌───────────────▼───────────────────────────────────────────────▼──────────────┐
+│ Storage & Capability Modules (compiled in/out)                               │
+│ row/LSM/WAL • .axcol/columnar • lakehouse/object store • search/vector       │
+│ sync/E2EE • CDC/streams • crypto/KMS • backup/DR • consensus/sharding        │
+└───────────────┬──────────────────────────────────────────────────────────────┘
+                │
+┌───────────────▼──────────────────────────────────────────────────────────────┐
+│ Deterministic Kernel (`axion-hal`/WAL/storage/consensus/schema codecs/crypto)│
+│ SimEnv/SimNetwork • OsEnv/io_uring/direct • DST/property/Kani verification   │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 Core contracts to introduce
+
+- **`Capability`**: stable name, version, required/optional dependencies, Cargo feature gate,
+  config schema, health/metrics hooks, manifest contribution. Example: `analytics.columnar`,
+  `search.vector`, `sync.local_first`, `availability.sync_ha`, `storage.lakehouse`.
+- **`AxionManifest`**: compiled, versioned, checksummed description of a database:
+  active capabilities, table schemas/layouts, index definitions, projections/materialized views,
+  RLS/auth policy refs, conflict/merge strategies, replication/tiering/retention settings.
+  Persisted with schema version + migration chain; regenerable from `.axion`/SQL DDL.
+- **`TableProvider` / `HybridTable`**: one logical table API across row, columnar, lakehouse,
+  and specialized index access paths:
+  - point/range writes with transaction/snapshot context,
+  - `scan_rows` and `scan_batches(projection, filter, snapshot, limit)` returning Arrow/columnar
+    batches or row batches,
+  - `search_text/search_vector/search_hybrid`, `time_travel(as_of)`, `schema_evolution`.
+- **`StorageTier`**: hot WAL/LSM row tier, warm local columnar tier, cold object-store lakehouse
+  tier, plus optional cache tiers; async materialization/compaction with crash-safe manifests,
+  never blocking the hot write path except when policy explicitly requires sync.
+- **`ReplicationLog` / `AvailabilityFabric`**: log entries, snapshots, membership/epoch/lease
+  metadata, commit decisions; shared by sync/HA/DR/sharding/CDC.
+- **`QueryBackend`**: row interpreter for transactional point/range, vectorized batch engine for
+  pushes into columnar scans/aggregates; optional DataFusion/Arrow execution backend behind feature
+  flag. Planner chooses backend per plan fragment, not per database.
+
+### 3.2 Compile/codegen loop
+
+```text
+app.axion / DDL + workload manifest
+        │
+        ▼
+axion-compiler ──► AxionManifest (layout, indexes, projections, policies, replication)
+        │          ├─ generated Rust typed APIs/codecs/fast paths
+        │          ├─ generated TS/WASM/FFI SDK types
+        │          └─ compile report / EXPLAIN of generated access paths
+        ▼
+axion runtime ──► open + validate manifest vs compiled capabilities
+        │          └─ fail closed if requested capability not compiled
+        ▼
+runtime advisor (stats/workload) ──► proposed manifest upgrades (index/projection/tiering)
+        │                              online build/cancel + migration/backfill
+        ▼
+planner/executor uses compiled hints + cost model
+```
+
+Start from existing `axion-codegen`/`parse_schema`/`generate_rust` and schema-DDL parser; extend
+it into a real manifest compiler rather than creating a second schema language.
+
+## 4. Availability Architecture (a first-class spine)
+
+Availability must be designed into the table/catalog/log contracts from day one, not bolted on.
+
+### 4.1 Availability tiers and failure model
+
+- **Local-durable**: process crash and power-cut safety via WAL/fsync/dir-fsync/repair; no
+  HA availability.
+- **Synchronous standby / quorum (RPO=0)**: committed write is acknowledged only after a
+  configurable quorum of replicas has durably appended and fsynced it.
+- **Read-only followers**: replicas serve reads at a declared consistency:
+  `Strong` (leader/lease), `Snapshot` (MVCC at LSN), `FollowerRead { max_staleness }`
+  (lease/closed timestamp bound), `Local` (may be stale; explicit).
+- **DR**: asynchronous cross-region/backup replication with epoch fencing, promotion runbook,
+  restore verification; RPO bounded by configured cadence.
+- **Scale-out**: range/shard placement with per-shard quorum; cross-shard transactions use 2PC
+  (with intent/resolution recovery), routing-table versions, online reshard dual-write/cutover.
+
+### 4.2 Data plane
+
+- One append-only replicated log abstraction for every table/shard mutation:
+  `LogEntry { term, index, lsn, format_version, metadata, payload, crc }`.
+- Primary/leader serializes commits (group commit batch), writes locally, sends to voters;
+  a write is visible/acknowledged only after quorum durable append; followers apply
+  deterministically under the same engine state machine (reuse `axion-ha`
+  WAL-frame capture/replay and `LsmStore::apply_replicated_wal_frame`).
+- Log compaction via snapshots: checkpoint/online backup produces a snapshot manifest;
+  snapshot streaming + log-tail catch-up (planned beyond current offline backup bootstrap).
+- Replay/idempotence: cumulative ack, exact `(term,index,lsn)` matching, duplicate rejection,
+  gap/reorder handling, crash-safe pending-apply intent, byte/checksum state verification.
+- Multi-tier writes: hot row log is authoritative; columnar/lakehouse projections are derived
+  asynchronously from committed LSNs with their own snapshots/crash recovery.
+
+### 4.3 Control plane
+
+- Use Raft (`axion-consensus`) or equivalent quorum membership/election service for:
+  cluster membership, shard assignment, epochs/terms, leader leases, routing tables, and
+  configuration/manifest versioning.
+- **Fencing**: persistent epoch/term on replicated metadata; grants only to a quorum-elected
+  leader; old leaders reject writes after lease/epoch loss; split-brain prevention tests.
+- **Lease/closed timestamps**: lease-based serving and closed-timestamp watermark for
+  bounded-staleness follower reads; explicit degradation when quorum/lease expires.
+- **2PC/distributed transactions**: coordinator with parallel commit/pipelining (future),
+  durable intents, conflict detection, recovery/resolution, savepoint semantics; range
+  tombstones/protected timestamps for MVCC GC.
+- **Resharding**: versioned token/range routing, snapshot/dual-write/cutover, idempotent
+  resume after crash, stale-copy cleanup (already prototyped in `axion-sharding`).
+
+### 4.4 Operations and testing
+
+- Operator + admin visibility: `axion-ha status`, cluster topology, replication lag, lease/epoch,
+  quorum health, follower-read staleness, snapshot/log disk usage, per-node metrics.
+- Failure drills in CI/nightly: multi-node seed matrix (partitions, asymmetric network,
+  crash/restart, disk corruption, stalled node), rolling upgrade tests, QEMU/power-cut,
+  long soak with failover/failback, backup/restore while serving, DR promotion with fencing.
+- Start from existing `axion-ha` (synchronous quorum primary/standby, fencing/promotion) and
+  `axion-dr-agent`; close current limits first:
+  1. TLS/mTLS + encrypted data-dir HA,
+  2. automatic election/leases + dynamic membership,
+  3. log compaction + snapshot/stream bootstrap,
+  4. multi-shard SQL routing + distributed transactions,
+  5. follower reads/closed timestamps/rolling upgrades,
+  6. operational runbooks and failure-drill automation.
+
+## 5. How `TOGET.md` Features Slot In
+
+| TOGET area | Slot in adaptive architecture | Existing foundation | Phase |
+| --- | --- | --- | --- |
+| 1. SQL depth/correctness | Core SQL parser/planner + manifest-declared types/collations/constraints; differential/fuzz gates | `axion-schema`, sqlite differential/oracle suites, SQL gaps closed | M1–M2, continuous |
+| 2. Planner/execution performance | Multi-backend planner (`Row`, `Columnar`, `DataFusion`, `Vector`, `Graph`, `TS`); stats/rules/Cascades; compiled fast paths | optimizer, stats, `axion-columnar`, Arrow/DataFusion | M2–M3 |
+| 3. Search/vector/full-text SQL | Capability `search.*` registers indexes/planner/executor; transactional index maintenance; embedder/reranker hooks; facets/geo/regex/trigram | `axion-search`, SQL `SEARCH`, HNSW/IVF/BM25, CDC auto-refresh | M2/M6 |
+| 4. Bitemporal/time travel | Versioned MVCC/log layer + valid-time columns; retention/ERASE as table policy; time-travel pushdown across row/columnar/lakehouse/sync | `AS OF`, valid time, history, lakehouse branches | M2–M3 |
+| 5. Object-store columnar/lakehouse | `StorageTier::Lakehouse`; immutable manifests/CAS, branches/tags, Parquet/Iceberg/Delta, range reads, tiered cache; SQL scans over lakehouse | `axion-lakehouse`, Parquet/DataFusion, SigV4/HTTP store | M2/M5 |
+| 6. Specialized indexes/analytics | Index-registry capability (fulltext/json/bitmap/zone-map/covering/vector/geo); time-series table mode/partitions/O3; graph module/CSR/PGQ | search engines, columnar, sharding; new capability crates | M5–M6 |
+| 7. CDC/external streaming | Unified committed-log outbox/changefeed API shared by sync/HA/CDC; schema feed; PG logical replication/Kafka/connectors | CDC log, changefeeds, connectors | M2/M6 |
+| 8. Backup/DR/cluster lifecycle | Snapshot/backup managers over all tiers; follower reads/leases/closed ts; reshard/rebalance; DR orchestration | `axion-backup`, DR agent, HA, sharding prototypes | M4–M5 |
+| 9. Storage polish/durability | Compaction registry per tier; repair/scrub/verify all tiers; QEMU/power-cut/ENOSPC battery; encryption/KMS | WAL/LSM, compaction, verify/repair, physical/QEMU tests | M0–M5, continuous |
+| 10. Enterprise security/ops | Capability-scoped auth/RLS/quotas/QoS; OIDC/LDAP/KMS/FIPS; admin/OpenAPI/console/OTel/diagnostics | pgwire security, admin, metrics, audit, KMS/FIPS hooks | M1/M5–M6 |
+| 11. Transactions/consistency | MVCC/transaction context shared by row/columnar; distributed coordinator/2PC/intents/parallel commit/uncertainty intervals/range tombstones | SQL txs/savepoints, sharding 2PC, MVCC hooks | M4–M5 |
+| 12. Protocols/bindings/verification | Facade adapters + generated SDKs; PGWire/SQL HTTP/Arrow IPC/ADBC/OpenAPI/gRPC/JDBC; SQLancer/soak/kvnemesis/TLA | PGWire, SQL HTTP, Arrow IPC, FFI/TS, benchmarks/DST | M1/M6–M7 |
+
+## 6. Phased Delivery Plan
+
+### Phase 0 — Contracts and facade skeleton (start here)
+- Add `axion` facade crate + `Capability` registry + feature profile config; keep existing crates
+  as internal adapters (no rewrite).
+- Define `AxionManifest`, `TableProvider`, `StorageTier`, `ReplicationLog`/`AvailabilityFabric`
+  contracts in docs + trait prototypes; add feature-matrix CI (`embedded`/`server`/`analytics`/
+  `search`/`sync`/`cluster`) and config-schema unification.
+- Write ADR/decision log for consistency levels, manifest versioning, and HA membership.
+- **Exit**: embedded/server skeleton compiles without optional deps; contracts/tests exist;
+  no existing behavior changes.
+
+### Phase 1 — One simple binary, one embedded API
+- `axion` embedded API (`open`, transactions, SQL) with row profile; unified server binary
+  exposing PGWire + SQL HTTP + sync + search/admin under profile flags and one config schema.
+- Zero-config embedded defaults; deployment smoke and feature-matrix packaging; embedded
+  performance gates vs SQLite on core CRUD/range/aggregate/insert workloads.
+- **Exit**: single binary can start simple server with only server profile; embedded profile
+  stays dependency-free and within latency/memory budgets; no regressions in existing tests.
+
+### Phase 2 — Unified HTAP table + analytics tier
+- Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
+  segments; row→columnar projections/materialization via commit LSN; SQL planner chooses
+  columnar/DataFusion/row paths with projection/predicate pushdown, zone maps, late
+  materialization, top-K/aggregates; Parquet export/import and DataFusion `TableProvider`.
+- Integrate search/vector index maintenance transactionally or via durable CDC/materializer;
+  add hybrid read consistency/snapshot semantics across tiers.
+- **Exit**: same SQL works over hybrid table with checksums matched across row/columnar;
+  analytics benchmarks within agreed DuckDB/DataFusion envelope; crash consistency and
+  time-travel across tiers pass DST.
+
+### Phase 3 — Compiled schema/workload layer
+- Extend `axion-codegen` into `axion-compiler`: `.axion`/DDL → `AxionManifest` + generated
+  typed APIs/codecs/fast paths/SDKs; manifest checksum/version/migration; failure if requested
+  capabilities are not compiled.
+- Workload advisor from stats/query history: propose/recommend/create/drop indexes, columnar
+  projections, rollups/materialized views, vector/text indexes, tiering/compaction; online
+  build/cancel with backfill/validation.
+- Add plan/statement cache and prepared fast paths; compile report/EXPLAIN diagnostics.
+- **Exit**: one schema file generates runtime manifest + client types; generated fast path beats
+  interpreted baseline on benchmark suite; migrations preserve data/checksums.
+
+### Phase 4 — Availability fabric v2 (HA/cluster foundation)
+- Evolve `axion-ha` into full availability fabric: automatic election/leases via Raft/control
+  plane (or lease+quorum), static/dynamic membership, TLS/mTLS, encrypted data dirs,
+  log compaction/snapshot streaming, online backup bootstrap, read-only followers with explicit
+  consistency/closed timestamps, rolling upgrades/drain, operator diagnostics/runbooks.
+- Multi-shard SQL placement/router + online reshard/rebalance + distributed transaction
+  coordinator/intents/2PC recovery/parallel commit hooks.
+- **Exit**: 3/5-node automatic failover under real TCP partitions/crashes with RPO=0 committed
+  writes, no split-brain in tested fault matrix, verified state checksums, documented read
+  consistency and operational failover/failback; physical/QEMU durability and multi-host tests.
+
+### Phase 5 — Scale-out storage/lakehouse/DR tier
+- Object-store-backed lakehouse as first-class cold/columnar table tier with metadata CAS,
+  Parquet/Arrow/DataFusion execution, cache/DRAM/NVMe/object tiers, compaction, retention,
+  Iceberg/Delta export connectors; cross-region async followers/DR/promotion; resource
+  budgets and tenant placement.
+- **Exit**: hot→warm→cold lifecycle verified; SQL query plans across tiers; multi-node reshard,
+  follower reads and DR promotion tested with crash/partition DST; performance/cost budgets.
+
+### Phase 6 — Capability ecosystem (from TOGET)
+- Transactional search/vector/embedder hooks; bitemporal retention/ERASE; time-series mode
+  (`SAMPLE BY`, `LATEST ON`, `ASOF`, arrays, row expiry, partitioning/O3); graph module
+  (property graph/CSR/algorithms); CDC/logical replication/streaming connectors; specialized
+  indexes/zone maps/online build; protocols/bindings/OpenAPI/console/OTel; AI-facing schema/
+  query tool APIs.
+- Each capability ships as a `Capability` crate with planner/executor/storage hooks, tests,
+  benchmark, and compile-time feature gate.
+
+### Phase 7 — Continuous verification and release gates
+- Per-profile performance/memory regression budgets; SQLancer/differential/property fuzzing;
+  multi-seed crash/network/partition/power-cut DST; long-duration soak; HA failover drills;
+  TLA+/Allium-style safety specs where valuable; external security/FIPS review where required.
+- **Exit**: release checklist prevents profile bloat, format breaks, unbounded memory/queues,
+  unverified durability, or untested cross-capability interactions.
+
+## 7. Performance, Memory, and Verification Budgets
+
+Budgets must be explicit per profile and checked in CI (not just microbench snaps):
+
+- **Embedded build**: no external deps in default; binary/dependency gate; cold open latency;
+  SQL CRUD/range/aggregate/insert p50 vs SQLite (regression budget).
+- **Server**: PGWire p50/p95/p99 at 1/4/16 clients, throughput, RSS slope/FD/thread bounds,
+  overload rejection behavior; streaming/backpressure limits.
+- **Analytics**: scan/aggregate/sort/join and Parquet export/import vs DuckDB/DataFusion;
+  spill/memory cap; cache hit behavior.
+- **Search/vector**: recall@k, query p50/p95, build time, persistence/reopen, filter+vector
+  correctness vs brute force.
+- **Availability**: quorum commit p50/p99, failover time/RPO, standby lag, snapshot bootstrap
+  time, reshard duration, read consistency checks; no ack before quorum durability.
+- **Durability**: physical-disk fsync/power-cut (QEMU + real disk), encrypted overhead,
+  backup/restore/PITR verification.
+- **Correctness gates**: differential SQL, optimizer on/off equivalence, SIMD/CRC reference checks,
+  property fuzz for search/vector/columnar/lakehouse, crash/partition/power-cut DST, auth/RLS
+  fuzzing, independent security review where possible.
+
+Memory rules: centralized budget manager per server/query/session (`max_pending_queries`,
+`max_connections`, audit ring, cache bytes, columnar batch/spill limits, vector index memory);
+all queues/caches/retention bounded and observable; large sorts/joins spill or stream.
+
+## 8. Risks and Anti-Goals
+
+- **Complexity explosion**: every capability adds surfaces; require `Capability` metadata,
+  feature-gate, cross-feature test matrix, and removal of dead paths.
+- **Accidental kernel coupling**: enforce crate dependency rules; no Arrow/HTTP/consensus/vector
+  types in kernel storage traits.
+- **Semantics drift**: don't silently change consistency/durability during tiering; every plan
+  reports row/columnar/lakehouse source and snapshot LSN.
+- **Format/upgrade risk**: manifest and schema versioning + backward decode tests; never
+  rewrite all data for a profile change; offline/online migration with rollback.
+- **Benchmark theater**: keep reproducible fair harnesses and honest cross-stack caveats
+  (`docs/benchmarks-and-status.md`, `docs/durability-physical.md`, `docs/inspiration-benchmarks.md`);
+  optimize real bottlenecks, not one machine.
+- **AI hype over correctness**: AI/user-friendly APIs must still validate SQL, enforce RLS/auth,
+  expose EXPLAIN/consistency, and fail closed.
+- **Out of scope until later**: arbitrary client mutator replay on authority, order-preserving
+  encryption, fake FIPS certification, distributed consensus on embedded single-node builds.
+
+## 9. First Sprint Backlog (concrete)
+
+1. Create `crates/axion` facade skeleton with `Axion::open`, profiles, capability registry,
+   error/config types; add workspace dependency/feature-matrix tests.
+2. Define trait stubs + docs for `AxionManifest`, `TableProvider`, `StorageTier`,
+   `ReplicationLog`, `Capability`; add manifest encode/decode/versioning skeleton.
+3. Add `profile` resolution in `axion serve`/library (compile-time feature check + runtime config
+   JSON) and unify config schema with docs/generated help.
+4. Prototype `HybridTable` read path: row snapshot scan + columnar/lakehouse batch scan behind
+   one query path; benchmark and correctness oracle.
+5. Extend `axion-compiler` from `axion-codegen` to emit a minimal `AxionManifest` (schema,
+   PK/unique/secondary indexes, RLS policy, generated SDK types) and validate on reopen.
+6. Availability contract PR: wrap `axion-ha` behind `ReplicationLog`/`AvailabilityFabric`,
+   list concrete gap issues (TLS, snapshot streaming/log compaction, auto election, encrypted
+   dir HA, read consistency) with tests-first plan.
+7. Add feature-matrix/perf smoke CI entries and budget baselines; document how each TOGET
+   capability registers and gets benchmarked.
+
+## 10. Definition of Mission Success
+
+The mission is achieved when a new app can:
+
+1. Start with `axion::open` in one line and get SQLite-like simplicity and performance with no
+   external deps, then enable analytics/search/vector/sync/HA by changing a profile/manifest
+   without changing application schema or rewriting data.
+2. Put one `.axion` schema (or SQL DDL) through the compiler and receive typed SDKs, chosen
+   layouts/indexes/projections, RLS/auth/replication/retention policy, and inspectable plans.
+3. Query row + columnar + lakehouse data through one SQL/API plane with transparent snapshots,
+   time travel, search/vector/graph/time-series capabilities, and predictable performance
+   budgets on each profile.
+4. Grow from embedded → server → synchronous HA → multi-node/lakehouse/DR with the same
+   conceptual model, documented consistency choices, tested failover/backup/upgrade paths, and
+   no silent data loss or consistency surprises.
+5. Rely on reproducible benchmarks, fuzzing, power-cut/partition DST, and security/durability
+   evidence to justify every claim—without building a monolith or faking certifications.
