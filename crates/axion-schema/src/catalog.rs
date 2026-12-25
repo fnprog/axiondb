@@ -17,7 +17,8 @@ use crate::codec::{
     catalog_mv_row_bounds, catalog_mv_row_key, catalog_mv_row_prefix, catalog_next_id_key,
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
-    column_stats_key, decode_row, decode_row_projected, encode_key_value, encode_key_value_into,
+    column_stats_key, decode_row, decode_row_projected_into,
+    decode_row_projected_into_reuse, encode_key_value, encode_key_value_into,
     encode_row, encode_row_into, encoded_value_len, history_key, history_scan_bounds,
     history_seq_key, history_table_bounds, index_scan_bounds, non_unique_index_prefix_bounds,
     prefix_end, row_key, row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
@@ -390,6 +391,15 @@ fn decode_row_for_schema_projected(
     bytes: &[u8],
     selected: &[usize],
 ) -> Result<Vec<Value>, SchemaError> {
+    let mut values = Vec::new();
+    decode_row_for_schema_projected_into(schema, bytes, selected, &mut values)?;
+    Ok(values)
+}
+
+fn check_schema_row_column_count(
+    schema: &TableSchema,
+    bytes: &[u8],
+) -> Result<(), SchemaError> {
     if bytes.len() >= 4 {
         let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         if count > schema.columns.len() {
@@ -401,7 +411,27 @@ fn decode_row_for_schema_projected(
             )));
         }
     }
-    decode_row_projected(bytes, selected, schema.columns.len())
+    Ok(())
+}
+
+fn decode_row_for_schema_projected_into(
+    schema: &TableSchema,
+    bytes: &[u8],
+    selected: &[usize],
+    values: &mut Vec<Value>,
+) -> Result<(), SchemaError> {
+    check_schema_row_column_count(schema, bytes)?;
+    decode_row_projected_into(bytes, selected, schema.columns.len(), values)
+}
+
+fn decode_row_for_schema_projected_into_reuse(
+    schema: &TableSchema,
+    bytes: &[u8],
+    selected: &[usize],
+    values: &mut Vec<Value>,
+) -> Result<(), SchemaError> {
+    check_schema_row_column_count(schema, bytes)?;
+    decode_row_projected_into_reuse(bytes, selected, schema.columns.len(), values)
 }
 
 fn decode_row_for_schema_selected(
@@ -4688,6 +4718,27 @@ impl<E: Environment> TableEngine<E> {
         selected: &[usize],
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         self.scan_schema_rows_projected(schema, selected)
+    }
+
+    /// Streams projected rows through `visit` using one reused decode buffer.
+    pub(crate) fn scan_table_by_schema_projected_visit<F>(
+        &self,
+        schema: &TableSchema,
+        selected: &[usize],
+        mut visit: F,
+    ) -> Result<(), SchemaError>
+    where
+        F: FnMut(&[Value]) -> Result<(), SchemaError>,
+    {
+        let (start, end) = row_scan_bounds(schema.id);
+        let mut values = vec![Value::Null; schema.columns.len()];
+        self.store
+            .scan_visit::<SchemaError, _>(&start, &end, |_key, raw| {
+                decode_row_for_schema_projected_into_reuse(
+                    schema, raw, selected, &mut values,
+                )?;
+                visit(&values)
+            })
     }
 
     fn scan_schema_rows_projected(

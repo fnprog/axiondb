@@ -5355,15 +5355,15 @@ impl AggAcc {
 }
 
 struct GroupData {
-    rep_idx: Option<usize>,
+    rep: Vec<Value>,
     accs: Vec<AggAcc>,
     args: Vec<Option<usize>>,
 }
 
 impl GroupData {
-    fn new(rep_idx: Option<usize>, specs: &[AggSpec]) -> Self {
+    fn new(rep: &[Value], specs: &[AggSpec]) -> Self {
         Self {
-            rep_idx,
+            rep: rep.to_vec(),
             accs: specs.iter().map(|spec| AggAcc::new(*spec)).collect(),
             args: specs.iter().map(|spec| spec.arg_idx).collect(),
         }
@@ -5377,6 +5377,166 @@ impl GroupData {
 
     fn finish(&self) -> Vec<Value> {
         self.accs.iter().map(AggAcc::finish).collect()
+    }
+}
+
+enum GroupedRowInput<'a> {
+    Rows(&'a [Vec<Value>]),
+    ProjectedScan {
+        schema: &'a TableSchema,
+        selected: &'a [usize],
+    },
+}
+
+enum GroupTable {
+    Global {
+        group: GroupData,
+        seen: bool,
+    },
+    Int {
+        col_idx: usize,
+        map: BTreeMap<Option<i64>, GroupData>,
+        fallback: Option<BTreeMap<Value, GroupData>>,
+    },
+    Single {
+        col_idx: usize,
+        map: BTreeMap<Value, GroupData>,
+    },
+    Multi {
+        map: BTreeMap<Vec<Value>, GroupData>,
+    },
+}
+
+impl GroupTable {
+    fn new(
+        group_keys: &[BoundGroupKey],
+        columns: &[JoinedColumn],
+        specs: &[AggSpec],
+    ) -> Self {
+        if group_keys.is_empty() {
+            return GroupTable::Global {
+                group: GroupData::new(&[], specs),
+                seen: false,
+            };
+        }
+        if let [BoundGroupKey::Column(col_idx)] = group_keys {
+            let col_idx = *col_idx;
+            if columns[col_idx].col_type == ColumnType::Int {
+                return GroupTable::Int {
+                    col_idx,
+                    map: BTreeMap::new(),
+                    fallback: None,
+                };
+            }
+            return GroupTable::Single {
+                col_idx,
+                map: BTreeMap::new(),
+            };
+        }
+        GroupTable::Multi {
+            map: BTreeMap::new(),
+        }
+    }
+
+    fn update(
+        &mut self,
+        row: &[Value],
+        group_keys: &[BoundGroupKey],
+        funcs: &BTreeMap<String, FunctionDef>,
+        specs: &[AggSpec],
+    ) -> Result<(), SchemaError> {
+        match self {
+            GroupTable::Global { group, seen } => {
+                if !*seen {
+                    group.rep = row.to_vec();
+                    *seen = true;
+                }
+                group.update(row);
+            }
+            GroupTable::Int {
+                col_idx,
+                map,
+                fallback,
+            } => {
+                if let Some(map) = fallback.as_mut() {
+                    let key = &row[*col_idx];
+                    if let Some(group) = map.get_mut(key) {
+                        group.update(row);
+                    } else {
+                        let mut group = GroupData::new(row, specs);
+                        group.update(row);
+                        map.insert(key.clone(), group);
+                    }
+                    return Ok(());
+                }
+                let key = match &row[*col_idx] {
+                    Value::Null => None,
+                    Value::Int(v) => Some(*v),
+                    other => {
+                        let mut migrated: BTreeMap<Value, GroupData> =
+                            std::mem::take(map)
+                                .into_iter()
+                                .map(|(key, group)| {
+                                    let key = match key {
+                                        None => Value::Null,
+                                        Some(v) => Value::Int(v),
+                                    };
+                                    (key, group)
+                                })
+                                .collect();
+                        if let Some(group) = migrated.get_mut(other) {
+                            group.update(row);
+                        } else {
+                            let mut group = GroupData::new(row, specs);
+                            group.update(row);
+                            migrated.insert(other.clone(), group);
+                        }
+                        *fallback = Some(migrated);
+                        return Ok(());
+                    }
+                };
+                if let Some(group) = map.get_mut(&key) {
+                    group.update(row);
+                } else {
+                    let mut group = GroupData::new(row, specs);
+                    group.update(row);
+                    map.insert(key, group);
+                }
+            }
+            GroupTable::Single { col_idx, map } => {
+                let key = &row[*col_idx];
+                if let Some(group) = map.get_mut(key) {
+                    group.update(row);
+                } else {
+                    let mut group = GroupData::new(row, specs);
+                    group.update(row);
+                    map.insert(key.clone(), group);
+                }
+            }
+            GroupTable::Multi { map } => {
+                let mut key = Vec::with_capacity(group_keys.len());
+                for group_key in group_keys {
+                    key.push(group_key.eval(row, funcs)?);
+                }
+                let group = map
+                    .entry(key)
+                    .or_insert_with(|| GroupData::new(row, specs));
+                group.update(row);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<GroupData> {
+        match self {
+            GroupTable::Global { group, .. } => vec![group],
+            GroupTable::Int { map, fallback, .. } => match fallback {
+                Some(map) => map.into_values().collect(),
+                None => map.into_values().collect(),
+            },
+            GroupTable::Single { map, .. } => map.into_values().collect(),
+            GroupTable::Multi { map } => map.into_values().collect(),
+        }
     }
 }
 
@@ -8199,6 +8359,31 @@ impl<E: Environment> TableEngine<E> {
             having,
             order_by,
         );
+        let plan = if always_false {
+            ScanPlan::EmptyResult
+        } else {
+            ScanPlan::FullTableScan
+        };
+        if !always_false && bound.is_empty() && residual_preds.is_empty() {
+            if let Some(selected_cols) = selected.as_deref() {
+                return self.exec_grouped_select(
+                    projection,
+                    &columns,
+                    GroupedRowInput::ProjectedScan {
+                        schema,
+                        selected: selected_cols,
+                    },
+                    group_by,
+                    having,
+                    distinct,
+                    order_by,
+                    limit,
+                    offset,
+                    plan,
+                    &funcs,
+                );
+            }
+        }
         let candidates = if always_false {
             Vec::new()
         } else {
@@ -8228,15 +8413,10 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
         }
-        let plan = if always_false {
-            ScanPlan::EmptyResult
-        } else {
-            ScanPlan::FullTableScan
-        };
         self.exec_grouped_select(
             projection,
             &columns,
-            &matched,
+            GroupedRowInput::Rows(&matched),
             group_by,
             having,
             distinct,
@@ -9466,7 +9646,7 @@ impl<E: Environment> TableEngine<E> {
             return self.exec_grouped_select(
                 projection,
                 &columns,
-                &matched,
+                GroupedRowInput::Rows(&matched),
                 group_by,
                 having,
                 distinct,
@@ -9989,7 +10169,7 @@ impl<E: Environment> TableEngine<E> {
         &self,
         projection: Projection,
         columns: &[JoinedColumn],
-        matched: &[Vec<Value>],
+        input: GroupedRowInput<'_>,
         group_by: &[KeyExpr],
         having: &[HavingPred],
         distinct: bool,
@@ -10331,105 +10511,25 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
-        let groups: Vec<GroupData> = if group_keys.is_empty() {
-            let rep_idx = if matched.is_empty() { None } else { Some(0) };
-            let mut group = GroupData::new(rep_idx, &agg_specs);
-            for row in matched {
-                group.update(row);
+        let mut builder = GroupTable::new(&group_keys, columns, &agg_specs);
+        match input {
+            GroupedRowInput::Rows(matched) => {
+                for row in matched {
+                    builder.update(row, &group_keys, funcs, &agg_specs)?;
+                }
             }
-            vec![group]
-        } else if let [BoundGroupKey::Column(col_idx)] = group_keys.as_slice() {
-            let col_idx = *col_idx;
-            let mut by_key: BTreeMap<Value, GroupData> = BTreeMap::new();
-            if columns[col_idx].col_type == ColumnType::Int {
-                // Common single-INT group key: avoid per-row Value comparisons/clones.
-                let mut int_groups: BTreeMap<Option<i64>, GroupData> = BTreeMap::new();
-                let mut fallback: Option<BTreeMap<Value, GroupData>> = None;
-                for (row_idx, row) in matched.iter().enumerate() {
-                    if let Some(map) = fallback.as_mut() {
-                        let key = &row[col_idx];
-                        if let Some(group) = map.get_mut(key) {
-                            group.update(row);
-                        } else {
-                            let mut group = GroupData::new(Some(row_idx), &agg_specs);
-                            group.update(row);
-                            map.insert(key.clone(), group);
-                        }
-                        continue;
-                    }
-                    let key = match &row[col_idx] {
-                        Value::Null => None,
-                        Value::Int(v) => Some(*v),
-                        other => {
-                            let mut map: BTreeMap<Value, GroupData> =
-                                std::mem::take(&mut int_groups)
-                                    .into_iter()
-                                    .map(|(key, group)| {
-                                        let key = match key {
-                                            None => Value::Null,
-                                            Some(v) => Value::Int(v),
-                                        };
-                                        (key, group)
-                                    })
-                                    .collect();
-                            if let Some(group) = map.get_mut(other) {
-                                group.update(row);
-                            } else {
-                                let mut group = GroupData::new(Some(row_idx), &agg_specs);
-                                group.update(row);
-                                map.insert(other.clone(), group);
-                            }
-                            fallback = Some(map);
-                            continue;
-                        }
-                    };
-                    if let Some(group) = int_groups.get_mut(&key) {
-                        group.update(row);
-                    } else {
-                        let mut group = GroupData::new(Some(row_idx), &agg_specs);
-                        group.update(row);
-                        int_groups.insert(key, group);
-                    }
-                }
-                match fallback {
-                    Some(map) => map.into_values().collect(),
-                    None => int_groups.into_values().collect(),
-                }
-            } else {
-                for (row_idx, row) in matched.iter().enumerate() {
-                    let key = &row[col_idx];
-                    if let Some(group) = by_key.get_mut(key) {
-                        group.update(row);
-                    } else {
-                        let mut group = GroupData::new(Some(row_idx), &agg_specs);
-                        group.update(row);
-                        by_key.insert(key.clone(), group);
-                    }
-                }
-                by_key.into_values().collect()
+            GroupedRowInput::ProjectedScan { schema, selected } => {
+                self.scan_table_by_schema_projected_visit(schema, selected, |row| {
+                    builder.update(row, &group_keys, funcs, &agg_specs)
+                })?;
             }
-        } else {
-            let mut by_key: BTreeMap<Vec<Value>, GroupData> = BTreeMap::new();
-            for (row_idx, row) in matched.iter().enumerate() {
-                let mut key = Vec::with_capacity(group_keys.len());
-                for group_key in &group_keys {
-                    key.push(group_key.eval(row, funcs)?);
-                }
-                let group = by_key
-                    .entry(key)
-                    .or_insert_with(|| GroupData::new(Some(row_idx), &agg_specs));
-                group.update(row);
-            }
-            by_key.into_values().collect()
-        };
+        }
+        let groups = builder.finish();
 
         let mut keyed_rows: Vec<(Vec<Value>, Vec<Value>)> =
             Vec::with_capacity(groups.len());
         for group in groups {
-            let rep: &[Value] = group
-                .rep_idx
-                .map(|idx| matched[idx].as_slice())
-                .unwrap_or(&[]);
+            let rep = group.rep.as_slice();
             let agg_results = group.finish();
             if !self.having_matches(
                 having,
