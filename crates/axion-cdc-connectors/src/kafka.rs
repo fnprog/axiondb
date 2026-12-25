@@ -1019,6 +1019,7 @@ impl KafkaProducer {
                 log_append_time_ms: -1,
             });
         }
+        let outcome = (|| -> Result<ProduceResult, ConnectorError> {
         let max_record = self.client.config().max_record_bytes;
         for record in records {
             let mut total = 0usize;
@@ -1113,7 +1114,12 @@ impl KafkaProducer {
             })?;
             *seq = seq.saturating_add(count);
         }
-        Ok(result)
+            Ok(result)
+        })();
+        if outcome.is_err() && self.transaction_active {
+            let _ = self.abort_transaction();
+        }
+        outcome
     }
 }
 

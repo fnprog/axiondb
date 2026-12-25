@@ -154,6 +154,11 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ConnectorE
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             header_end = pos + 4;
+            if header_end > MAX_HTTP_HEADER_BYTES {
+                return Err(ConnectorError::Protocol(
+                    "HTTP response headers too large".to_string(),
+                ));
+            }
             break;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {
@@ -193,13 +198,19 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ConnectorE
             headers.insert(key, val);
         }
     }
-    let mut body = buf[header_end..].to_vec();
-    if let Some(len) = content_length {
+    let initial_body = buf[header_end..].to_vec();
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let body = if chunked {
+        read_chunked_body(stream, initial_body)?
+    } else if let Some(len) = content_length {
         if len > MAX_HTTP_BODY_BYTES {
             return Err(ConnectorError::Protocol(
                 "HTTP response body too large".to_string(),
             ));
         }
+        let mut body = initial_body;
         while body.len() < len {
             let n = stream.read(&mut chunk)?;
             if n == 0 {
@@ -216,7 +227,9 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ConnectorE
             }
         }
         body.truncate(len);
+        body
     } else {
+        let mut body = initial_body;
         loop {
             let n = stream.read(&mut chunk)?;
             if n == 0 {
@@ -229,12 +242,107 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ConnectorE
                 ));
             }
         }
-    }
+        body
+    };
     Ok(HttpResponse {
         status,
         headers,
         body,
     })
+}
+
+struct PrefixReader<'a> {
+    stream: &'a mut TcpStream,
+    prefix: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> Read for PrefixReader<'a> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < self.prefix.len() {
+            let n = out.len().min(self.prefix.len() - self.pos);
+            out[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.stream.read(out)
+    }
+}
+
+fn read_http_line_limited<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ConnectorError> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            return Err(ConnectorError::Protocol(
+                "truncated HTTP chunked response".to_string(),
+            ));
+        }
+        line.push(byte[0]);
+        if line.len() > max_bytes {
+            return Err(ConnectorError::Protocol(
+                "HTTP chunk line too long".to_string(),
+            ));
+        }
+        if byte[0] == b'\n' {
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            return Ok(line);
+        }
+    }
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    prefix: Vec<u8>,
+) -> Result<Vec<u8>, ConnectorError> {
+    let mut reader = PrefixReader {
+        stream,
+        prefix,
+        pos: 0,
+    };
+    let mut body = Vec::new();
+    loop {
+        let line = read_http_line_limited(&mut reader, 256)?;
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| ConnectorError::Protocol("invalid HTTP chunk size line".to_string()))?;
+        let size_text = text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| ConnectorError::Protocol("invalid HTTP chunk size".to_string()))?;
+        if size == 0 {
+            loop {
+                let trailer = read_http_line_limited(&mut reader, MAX_HTTP_HEADER_BYTES)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+            return Err(ConnectorError::Protocol(
+                "HTTP response body too large".to_string(),
+            ));
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(ConnectorError::Protocol(
+                "malformed HTTP chunk terminator".to_string(),
+            ));
+        }
+    }
+    Ok(body)
 }
 
 /// Runs a request with deterministic retry/backoff. Retries connection errors, 408/429/5xx.

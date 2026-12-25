@@ -621,6 +621,10 @@ pub(crate) struct EngineOnlineBackup<E: Environment + Send + 'static> {
     next_job_id: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
+    /// Serializes backup executions so staged commits cannot race on backup ids,
+    /// manifests, or repository temp files (engine queries remain unblocked during
+    /// the long commit phase when a source data directory is configured).
+    run_lock: Arc<Mutex<()>>,
 }
 
 fn now_millis() -> u64 {
@@ -708,6 +712,7 @@ where
             next_job_id: Arc::new(AtomicU64::new(next_job_id.max(1))),
             metrics,
             audit,
+            run_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -902,6 +907,26 @@ where
     }
 }
 
+fn lock_run_cancellable<'a>(
+    run_lock: &'a Mutex<()>,
+    cancel: &AtomicBool,
+) -> Result<std::sync::MutexGuard<'a, ()>, OnlineBackupError> {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(OnlineBackupError::Backup(BackupError::Cancelled));
+        }
+        match run_lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(OnlineBackupError::Engine(
+                    "online backup serialization lock poisoned".to_string(),
+                ))
+            }
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_backup_job<E: Environment + Send + 'static>(
     engine: Arc<Mutex<TableEngine<E>>>,
@@ -910,6 +935,7 @@ fn run_backup_job<E: Environment + Send + 'static>(
     next_job_id: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
     audit: Arc<AuditLog>,
+    run_lock: Arc<Mutex<()>>,
     job_id: u64,
     incremental: bool,
     cancel: Arc<AtomicBool>,
@@ -938,48 +964,51 @@ fn run_backup_job<E: Environment + Send + 'static>(
     let result = if cancelled_early {
         Err(OnlineBackupError::Backup(BackupError::Cancelled))
     } else {
-        match lock_engine_cancellable(&engine, &cancel) {
-            Ok(guard) => {
-                if cancel.load(Ordering::SeqCst) {
-                    Err(OnlineBackupError::Backup(BackupError::Cancelled))
-                } else {
-                    let mut last_persisted_phase: Option<String> = None;
-                    let mut on_progress = |progress: &BackupProgress| {
-                        let phase_name = progress.phase.as_str();
-                        let phase_changed =
-                            last_persisted_phase.as_deref() != Some(phase_name);
-                        if phase_changed {
-                            last_persisted_phase = Some(phase_name.to_string());
-                        }
-                        if let Ok(mut map) = jobs.lock() {
-                            if let Some(record) = map.get_mut(&job_id) {
-                                record.progress = OnlineBackupJobProgress {
-                                    phase: phase_name.to_string(),
-                                    files: progress.files,
-                                    bytes: progress.bytes,
-                                    blobs_written: progress.blobs_written,
-                                    blobs_reused: progress.blobs_reused,
-                                };
-                            }
+        match lock_run_cancellable(&run_lock, &cancel) {
+            Ok(_run_guard) => match lock_engine_cancellable(&engine, &cancel) {
+                Ok(guard) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err(OnlineBackupError::Backup(BackupError::Cancelled))
+                    } else {
+                        let mut last_persisted_phase: Option<String> = None;
+                        let mut on_progress = |progress: &BackupProgress| {
+                            let phase_name = progress.phase.as_str();
+                            let phase_changed =
+                                last_persisted_phase.as_deref() != Some(phase_name);
                             if phase_changed {
-                                if let Some(path) = &config.jobs_file {
-                                    let _ = persist_jobs_file(
-                                        path,
-                                        &map,
-                                        &config.location(),
-                                        next_job_id.load(Ordering::SeqCst),
-                                    );
+                                last_persisted_phase = Some(phase_name.to_string());
+                            }
+                            if let Ok(mut map) = jobs.lock() {
+                                if let Some(record) = map.get_mut(&job_id) {
+                                    record.progress = OnlineBackupJobProgress {
+                                        phase: phase_name.to_string(),
+                                        files: progress.files,
+                                        bytes: progress.bytes,
+                                        blobs_written: progress.blobs_written,
+                                        blobs_reused: progress.blobs_reused,
+                                    };
+                                }
+                                if phase_changed {
+                                    if let Some(path) = &config.jobs_file {
+                                        let _ = persist_jobs_file(
+                                            path,
+                                            &map,
+                                            &config.location(),
+                                            next_job_id.load(Ordering::SeqCst),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        if let Some(hook) = &config.progress_hook {
-                            hook(progress);
-                        }
-                        !cancel.load(Ordering::SeqCst)
-                    };
-                    execute_backup_with_guard(guard, &config, incremental, &mut on_progress)
+                            if let Some(hook) = &config.progress_hook {
+                                hook(progress);
+                            }
+                            !cancel.load(Ordering::SeqCst)
+                        };
+                        execute_backup_with_guard(guard, &config, incremental, &mut on_progress)
+                    }
                 }
-            }
+                Err(err) => Err(err),
+            },
             Err(err) => Err(err),
         }
     };
@@ -1094,6 +1123,9 @@ where
         incremental: Option<bool>,
     ) -> Result<OnlineBackupSummary, OnlineBackupError> {
         let incremental = incremental.unwrap_or(self.config.incremental);
+        let _run_guard = self.run_lock.lock().map_err(|_| {
+            OnlineBackupError::Engine("online backup serialization lock poisoned".to_string())
+        })?;
         let guard = self.lock_engine()?;
         let mut on_progress = |progress: &BackupProgress| {
             if let Some(hook) = &self.config.progress_hook {
@@ -1185,6 +1217,7 @@ where
         let next_job_id = Arc::clone(&self.next_job_id);
         let metrics = Arc::clone(&self.metrics);
         let audit = Arc::clone(&self.audit);
+        let run_lock = Arc::clone(&self.run_lock);
         let job_actor = actor.to_string();
         let spawned = thread::Builder::new()
             .name(format!("axion-backup-job-{job_id}"))
@@ -1196,6 +1229,7 @@ where
                     next_job_id,
                     metrics,
                     audit,
+                    run_lock,
                     job_id,
                     incremental,
                     cancel,

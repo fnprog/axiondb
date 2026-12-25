@@ -31,13 +31,15 @@ impl JsonValue {
     }
 }
 
+pub const MAX_JSON_DEPTH: usize = 64;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, ConnectorError> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
         pos: 0,
     };
     parser.skip_ws();
-    let value = parser.parse_value()?;
+    let value = parser.parse_value(0)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(ConnectorError::Json(format!(
@@ -72,15 +74,18 @@ impl<'a> Parser<'a> {
         Some(b)
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, ConnectorError> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, ConnectorError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(ConnectorError::Json("JSON nesting too deep".to_string()));
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'n') => self.parse_literal("null", JsonValue::Null),
             Some(b't') => self.parse_literal("true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_literal("false", JsonValue::Bool(false)),
             Some(b'"') => Ok(JsonValue::Str(self.parse_string()?)),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             Some(other) => Err(ConnectorError::Json(format!(
                 "unexpected byte '{}' at {}",
@@ -239,12 +244,18 @@ impl<'a> Parser<'a> {
                 return Ok(JsonValue::Int(v));
             }
         }
-        text.parse::<f64>()
-            .map(JsonValue::Float)
-            .map_err(|_| ConnectorError::Json(format!("invalid number {text}")))
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| ConnectorError::Json(format!("invalid number {text}")))?;
+        if !value.is_finite() {
+            return Err(ConnectorError::Json(format!(
+                "non-finite JSON number {text}"
+            )));
+        }
+        Ok(JsonValue::Float(value))
     }
 
-    fn parse_array(&mut self) -> Result<JsonValue, ConnectorError> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, ConnectorError> {
         self.pos += 1; // '['
         let mut values = Vec::new();
         self.skip_ws();
@@ -253,7 +264,7 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Array(values));
         }
         loop {
-            values.push(self.parse_value()?);
+            values.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
@@ -263,7 +274,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, ConnectorError> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, ConnectorError> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -278,8 +289,12 @@ impl<'a> Parser<'a> {
             if self.next() != Some(b':') {
                 return Err(ConnectorError::Json("expected ':'".to_string()));
             }
-            let value = self.parse_value()?;
-            map.insert(key, value);
+            let value = self.parse_value(depth)?;
+            if map.insert(key, value).is_some() {
+                return Err(ConnectorError::Json(
+                    "duplicate JSON object key".to_string(),
+                ));
+            }
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,

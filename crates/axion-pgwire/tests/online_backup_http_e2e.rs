@@ -1209,3 +1209,71 @@ fn online_backup_jobs_persist_survive_restart_and_corrupt_fails_closed() {
     assert_eq!(std::fs::read(&corrupt_file).unwrap(), b"{corrupt");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn online_backup_concurrent_jobs_do_not_overlap_commits_or_collide_ids() {
+    let base = temp_dir("concurrent_jobs");
+    let data_dir = base.join("data");
+    let repo_dir = base.join("repo");
+    let env = OsEnv::new(data_dir.clone()).unwrap();
+    let engine = Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").unwrap()));
+    {
+        let mut guard = engine.lock().unwrap();
+        guard
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .unwrap();
+        guard
+            .execute_sql("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');")
+            .unwrap();
+    }
+    let active_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_active = Arc::clone(&active_commits);
+    let hook_max = Arc::clone(&max_active_commits);
+    let hook = Arc::new(move |progress: &BackupProgress| {
+        if progress.phase == BackupPhase::Committing {
+            let now = hook_active.fetch_add(1, Ordering::SeqCst) + 1;
+            hook_max.fetch_max(now, Ordering::SeqCst);
+            // Widen the overlap window if two jobs are allowed to commit concurrently.
+            thread::sleep(Duration::from_millis(150));
+        } else if progress.phase == BackupPhase::Complete {
+            hook_active.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    let config = PgServerConfig::default()
+        .with_admin_token("admin-secret")
+        .with_online_backup(
+            OnlineBackupConfig::new(&repo_dir)
+                .with_source_data_dir(&data_dir)
+                .with_progress_hook(hook),
+        );
+    let (server, _pg, admin_addr, shutdown, worker) = start_server(Arc::clone(&engine), config);
+
+    let mut job_ids = Vec::new();
+    for _ in 0..2 {
+        let submitted = http_request(
+            admin_addr,
+            "POST",
+            "/backups",
+            Some("admin-secret"),
+            r#"{"async":true}"#,
+        );
+        assert!(submitted.starts_with("HTTP/1.1 202 Accepted"), "{submitted}");
+        job_ids.push(json_u64_field(response_body(&submitted), "job_id"));
+    }
+    for id in &job_ids {
+        wait_job_state(admin_addr, "admin-secret", *id, "succeeded");
+    }
+    assert_eq!(
+        max_active_commits.load(Ordering::SeqCst),
+        1,
+        "two online backup jobs overlapped their commit stages"
+    );
+    let listed = http_request(admin_addr, "GET", "/backups", Some("admin-secret"), "");
+    let body = response_body(&listed);
+    assert!(body.contains("\"backup_id\":1"), "{body}");
+    assert!(body.contains("\"backup_id\":2"), "{body}");
+    assert_eq!(server.metrics().get("pgwire_online_backups_total", &[]), 2);
+    stop_server(shutdown, worker);
+    let _ = std::fs::remove_dir_all(&base);
+}

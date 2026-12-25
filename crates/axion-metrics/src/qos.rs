@@ -391,10 +391,12 @@ impl QosRegistry {
         class: ServiceClass,
     ) -> Result<(QosLease, QosLimits), QosError> {
         let mut state = self.lock();
-        let mut effective = QosLimits::default();
-        if let Some(entry) = state.class_limits.get(&class) {
-            effective = effective.tighten(*entry);
-        }
+        let class_limits = state
+            .class_limits
+            .get(&class)
+            .copied()
+            .unwrap_or_default();
+        let mut effective = class_limits;
         if let Some(entry) = state.subject_limits.get(subject) {
             effective = effective.tighten(*entry);
         }
@@ -415,7 +417,8 @@ impl QosRegistry {
         }
         if let Some(tenant_name) = tenant {
             if let Some(entry) = state.tenant_limits.get(tenant_name) {
-                if let Some(limit) = entry.max_concurrent {
+                // A class-level concurrency cap also bounds the tenant scope.
+                if let Some(limit) = class_limits.tighten(*entry).max_concurrent {
                     let active_tenant = state
                         .active_tenants
                         .get(tenant_name)
@@ -817,4 +820,27 @@ mod tests {
         assert!(ServiceClass::parse("unknown").is_none());
         assert!(ServiceClass::High.priority() > ServiceClass::Normal.priority());
     }
+    #[test]
+    fn class_max_concurrent_tightens_tenant_scope() {
+        let qos = QosRegistry::new();
+        qos.set_class_limits(
+            ServiceClass::High,
+            QosLimits::new().with_max_concurrent(1),
+        );
+        qos.set_tenant_limits(
+            "acme",
+            QosLimits::new().with_max_concurrent(5),
+        );
+        let _lease = qos
+            .try_acquire("alice", Some("acme"), ServiceClass::High)
+            .unwrap();
+        let err = qos
+            .try_acquire("bob", Some("acme"), ServiceClass::High)
+            .unwrap_err();
+        assert!(
+            matches!(err, QosError::ConcurrencyExceeded { limit: 1, scope: "tenant", .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
 }
