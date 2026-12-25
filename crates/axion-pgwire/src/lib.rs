@@ -30,7 +30,7 @@ pub use admin_auth::{
     match_admin_token, validate_admin_auth, AdminIdentity, AdminScopes, AdminTokenEntry,
 };
 pub use audit::{AuditLog, AuditRecord};
-use axion_schema::TableEngine;
+use axion_schema::{QueryResult, RowFilter, SchemaError, TableEngine};
 
 pub use auth::{
     check_session_sql_permission, check_sql_permission, check_sql_read_only,
@@ -56,6 +56,27 @@ pub use online_backup::{
     OnlineBackupJobState, OnlineBackupSummary, DEFAULT_MAX_JOB_HISTORY,
 };
 use online_backup::{EngineOnlineBackup, OnlineBackupHook};
+
+
+/// Optional hook that lets a frontend route eligible read-only SQL through a
+/// shared hybrid engine while the shared engine mutex is held. Returning
+/// `Ok(None)` falls back to the normal row engine execution path; `Ok(Some)`
+/// supplies the complete statement result. Mutations/writes must return
+/// `Ok(None)` so group commit, WAL capture, and HA replication stay intact.
+pub trait SqlRoutingHook<E: Environment>: Send + Sync {
+    fn route_sql(
+        &self,
+        engine: &mut TableEngine<E>,
+        sql: &str,
+        filters: &[RowFilter],
+    ) -> Result<Option<Vec<QueryResult>>, SchemaError>;
+
+    /// Cheap eligibility check used to decide whether a batch of jobs can use
+    /// the routed read path without splitting group-commit write batches.
+    fn can_route(&self, _sql: &str, _filters: &[RowFilter]) -> bool {
+        false
+    }
+}
 
 /// Synchronous HA replication hook invoked by the SQL committer after a mutating
 /// group batch is flushed locally and before any client result is acknowledged.
@@ -245,7 +266,22 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     pub fn bind_with_config<A: ToSocketAddrs>(
         addr: A,
         engine: Arc<Mutex<TableEngine<E>>>,
+        config: PgServerConfig,
+    ) -> io::Result<Self>
+    where
+        E::File: Send,
+    {
+        Self::bind_with_config_and_router(addr, engine, config, None)
+    }
+
+    /// Like [`Self::bind_with_config`], with an optional SQL routing hook used by
+    /// the facade server to route eligible single-table SELECTs through
+    /// `HybridTable` while keeping writes/transactions/HA on the row engine.
+    pub fn bind_with_config_and_router<A: ToSocketAddrs>(
+        addr: A,
+        engine: Arc<Mutex<TableEngine<E>>>,
         mut config: PgServerConfig,
+        router: Option<Arc<dyn SqlRoutingHook<E>>>,
     ) -> io::Result<Self>
     where
         E::File: Send,
@@ -335,6 +371,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             config.ha_hook.clone(),
             config.read_only,
             max_pending_queries,
+            router,
         );
         let online_backup: Option<Arc<dyn OnlineBackupHook>> =
             match config.online_backup.as_ref() {

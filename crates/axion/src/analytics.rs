@@ -1,11 +1,10 @@
 //! Analytics serving surface behind the optional `analytics` feature.
 //!
-//! This module exposes a small verified bridge from the facade's row engine to
-//! the compiled columnar/Arrow crates: read-only SQL result export as a
-//! deterministic Arrow IPC stream (`analytics_query`) and projected row-table
-//! scans as a contiguous `ColumnBatch` (`analytics_table_batch`). It does not
-//! claim a separate analytics listener or hybrid planner integration; those
-//! remain separate phases (see `docs/facade.md`).
+//! This module exposes a verified bridge from the facade's row/hybrid engine to
+//! the compiled columnar/Arrow crates: strictly validated read-only SQL result
+//! export as deterministic rows and an Arrow IPC stream (`analytics_query`,
+//! `analytics_table_batch`), plus an opt-in loopback/token-gated HTTP analytics
+//! listener (`AnalyticsHttpServer`, wired into `AxionServer`/`ServeConfig`).
 
 use axion_columnar::{ColumnBatch, TableColumnarExport};
 use axion_schema::{ColumnType, QueryResult, Value};
@@ -46,18 +45,7 @@ impl Axion {
     /// accepts `SELECT`/`WITH`/`SHOW`/`EXPLAIN`-prefixed statements only.
     pub fn analytics_query(&mut self, sql: &str) -> Result<AnalyticsQueryResult, AxionError> {
         self.require_analytics_capability()?;
-        let trimmed = sql.trim_start();
-        let first: String = trimmed
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if !matches!(first.as_str(), "SELECT" | "WITH" | "SHOW" | "EXPLAIN") {
-            return Err(AxionError::Analytics(
-                "analytics_query only accepts read-only SELECT/WITH/SHOW/EXPLAIN statements"
-                    .to_string(),
-            ));
-        }
+        validate_read_only_sql(sql)?;
         let results = self.execute_sql(sql)?;
         let mut columns = Vec::new();
         let mut rows = Vec::new();
@@ -124,4 +112,1066 @@ fn batch_rows(batch: &ColumnBatch) -> Vec<Vec<Value>> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+
+/// Strict read-only SQL gate for analytics serving. Tokenizes comments/strings
+/// safely, accepts exactly one `SELECT`/`WITH`/`SHOW`/`EXPLAIN` statement, and
+/// rejects mutating/transaction/DDL keywords anywhere outside strings,
+/// quoted identifiers, and comments (including CTE-smuggled writes).
+pub fn validate_read_only_sql(sql: &str) -> Result<(), AxionError> {
+    let tokens = scan_sql_tokens(sql).map_err(AxionError::Analytics)?;
+    let mut words: Vec<String> = Vec::new();
+    let mut saw_semicolon = false;
+    for token in tokens {
+        match token {
+            SqlToken::Semi => {
+                if saw_semicolon {
+                    return Err(AxionError::Analytics(
+                        "analytics SQL accepts exactly one statement".to_string(),
+                    ));
+                }
+                saw_semicolon = true;
+            }
+            SqlToken::Word(word) => {
+                if saw_semicolon {
+                    return Err(AxionError::Analytics(
+                        "analytics SQL accepts exactly one statement".to_string(),
+                    ));
+                }
+                words.push(word);
+            }
+        }
+    }
+    let Some(first) = words.first() else {
+        return Err(AxionError::Analytics(
+            "analytics SQL must be a non-empty read-only statement".to_string(),
+        ));
+    };
+    if !matches!(first.as_str(), "select" | "with" | "show" | "explain") {
+        return Err(AxionError::Analytics(
+            "analytics_query only accepts read-only SELECT/WITH/SHOW/EXPLAIN statements"
+                .to_string(),
+        ));
+    }
+    const FORBIDDEN: &[&str] = &[
+        "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate",
+        "replace", "upsert", "call", "do", "copy", "grant", "revoke", "attach", "detach",
+        "pragma", "vacuum", "analyze", "reindex", "comment", "lock", "unlock", "set",
+        "reset", "begin", "commit", "rollback", "savepoint", "release", "start", "end",
+        "exec", "execute", "prepare", "deallocate", "load", "import", "export", "into",
+        "returning", "outfile", "dumpfile", "checkpoint",
+    ];
+    for word in &words {
+        if FORBIDDEN.contains(&word.as_str()) {
+            return Err(AxionError::Analytics(format!(
+                "analytics serving is read-only: statement contains forbidden keyword '{word}'"
+            )));
+        }
+    }
+    if first == "with" && !words.iter().any(|word| word == "select") {
+        return Err(AxionError::Analytics(
+            "analytics WITH statements must end in a read-only SELECT".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+enum SqlToken {
+    Word(String),
+    Semi,
+}
+
+fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, String> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment in analytics SQL".to_string());
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(if quote == b'\'' {
+                    "unterminated string literal in analytics SQL".to_string()
+                } else {
+                    "unterminated quoted identifier in analytics SQL".to_string()
+                });
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(SqlToken::Word(sql[start..i].to_ascii_lowercase()));
+            continue;
+        }
+        if b == b';' {
+            tokens.push(SqlToken::Semi);
+        }
+        i += 1;
+    }
+    Ok(tokens)
+}
+
+/// Optional shared-router hook used by the analytics HTTP listener for hybrid
+/// warm/cold execution while the shared engine mutex is held.
+pub trait AnalyticsSqlRouter<E: axion_hal::Environment>: Send + Sync {
+    fn route_sql(
+        &self,
+        engine: &mut axion_schema::TableEngine<E>,
+        sql: &str,
+    ) -> Result<Option<Vec<axion_schema::QueryResult>>, axion_schema::SchemaError>;
+}
+
+#[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
+pub use http_server::{AnalyticsHttpConfig, AnalyticsHttpServer};
+
+#[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
+mod http_server {
+    use std::collections::BTreeMap;
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use axion_hal::Environment;
+    use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine, Value};
+
+    use super::{validate_read_only_sql, AnalyticsSqlRouter};
+
+    /// Limits/auth configuration for the opt-in analytics HTTP listener.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct AnalyticsHttpConfig {
+        pub auth_token: Option<String>,
+        pub max_request_bytes: usize,
+        pub max_sql_bytes: usize,
+        pub max_result_rows: usize,
+        pub max_response_bytes: usize,
+    }
+
+    impl Default for AnalyticsHttpConfig {
+        fn default() -> Self {
+            Self {
+                auth_token: None,
+                max_request_bytes: 1024 * 1024,
+                max_sql_bytes: 64 * 1024,
+                max_result_rows: 1000,
+                max_response_bytes: 1024 * 1024,
+            }
+        }
+    }
+
+    impl std::fmt::Debug for AnalyticsHttpConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AnalyticsHttpConfig")
+                .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+                .field("max_request_bytes", &self.max_request_bytes)
+                .field("max_sql_bytes", &self.max_sql_bytes)
+                .field("max_result_rows", &self.max_result_rows)
+                .field("max_response_bytes", &self.max_response_bytes)
+                .finish()
+        }
+    }
+
+    struct ServerState<E: Environment> {
+        engine: Arc<Mutex<TableEngine<E>>>,
+        router: Option<Arc<dyn AnalyticsSqlRouter<E>>>,
+        config: AnalyticsHttpConfig,
+    }
+
+    /// Opt-in read-only analytics HTTP listener (`POST /query` JSON and
+    /// `POST /query-arrow` / `POST /adbc` Arrow IPC). If the profile also
+    /// includes `hybrid`, eligible SELECTs route through the shared
+    /// `HybridTable` warm/cold paths under the same engine mutex.
+    pub struct AnalyticsHttpServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl AnalyticsHttpServer {
+        pub fn bind_shared_with_shutdown<E: Environment + Send + 'static>(
+            addr: &str,
+            engine: Arc<Mutex<TableEngine<E>>>,
+            router: Option<Arc<dyn AnalyticsSqlRouter<E>>>,
+            config: AnalyticsHttpConfig,
+            shutdown: Arc<AtomicBool>,
+        ) -> io::Result<Self>
+        where
+            E::File: Send,
+        {
+            let listener = TcpListener::bind(addr)?;
+            let local_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+            let state = Arc::new(ServerState {
+                engine,
+                router,
+                config,
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let accept_thread = thread::Builder::new()
+                .name("axion-analytics-http".to_string())
+                .spawn(move || accept_loop(listener, state, thread_stop, shutdown))?;
+            Ok(Self {
+                addr: local_addr,
+                stop,
+                accept_thread: Some(accept_thread),
+            })
+        }
+
+        pub fn local_addr(&self) -> SocketAddr {
+            self.addr
+        }
+
+        pub fn shutdown(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        }
+    }
+
+    impl Drop for AnalyticsHttpServer {
+        fn drop(&mut self) {
+            self.shutdown();
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn accept_loop<E: Environment + Send + 'static>(
+        listener: TcpListener,
+        state: Arc<ServerState<E>>,
+        stop: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+    ) where
+        E::File: Send,
+    {
+        while !stop.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let state = Arc::clone(&state);
+                    let _ = thread::Builder::new()
+                        .name("axion-analytics-conn".to_string())
+                        .spawn(move || handle_connection(stream, state));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    if stop.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Request {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn read_request(stream: &mut TcpStream, config: &AnalyticsHttpConfig) -> Result<Request, ApiError> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_limit = config.max_request_bytes.min(64 * 1024).max(8192);
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .map_err(|_| ApiError::new("400 Bad Request", "08P01", "failed to read request"))?;
+            if n == 0 {
+                return Err(ApiError::new("400 Bad Request", "08P01", "incomplete HTTP request"));
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            if raw.len() > header_limit {
+                return Err(ApiError::new(
+                    "431 Request Header Fields Too Large",
+                    "54000",
+                    "request headers exceed maximum size",
+                ));
+            }
+        }
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| ApiError::new("400 Bad Request", "08P01", "malformed HTTP request"))?
+            + 4;
+        let head = std::str::from_utf8(&raw[..split])
+            .map_err(|_| ApiError::new("400 Bad Request", "08P01", "invalid UTF-8 request head"))?;
+        let mut lines = head.split("\r\n");
+        let request_line = lines
+            .next()
+            .ok_or_else(|| ApiError::new("400 Bad Request", "08P01", "missing request line"))?;
+        let mut parts = request_line.split_whitespace();
+        let (Some(method), Some(target), Some(version)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ApiError::new("400 Bad Request", "08P01", "malformed request line"));
+        };
+        if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+            return Err(ApiError::new("400 Bad Request", "08P01", "unsupported HTTP request"));
+        }
+        let path = target.split('?').next().unwrap_or(target).to_string();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(ApiError::new("400 Bad Request", "08P01", "malformed HTTP header"));
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name.is_empty() || headers.contains_key(&name) {
+                return Err(ApiError::new("400 Bad Request", "08P01", "invalid HTTP header"));
+            }
+            headers.insert(name, value);
+        }
+        let request_forbid = |msg: &str| ApiError::new("400 Bad Request", "08P01", msg);
+        if let Some(enc) = headers.get("transfer-encoding") {
+            if !enc.eq_ignore_ascii_case("identity") {
+                return Err(request_forbid(
+                    "Transfer-Encoding is not supported; send Content-Length",
+                ));
+            }
+        }
+        let content_length = match headers.get("content-length") {
+            Some(raw) => raw
+                .parse::<usize>()
+                .map_err(|_| request_forbid("invalid Content-Length header"))?,
+            None => 0,
+        };
+        if content_length > config.max_request_bytes {
+            return Err(ApiError::new(
+                "413 Payload Too Large",
+                "54000",
+                format!(
+                    "request body exceeds maximum of {} bytes",
+                    config.max_request_bytes
+                ),
+            ));
+        }
+        let mut body = Vec::with_capacity(content_length);
+        body.extend_from_slice(&raw[split..]);
+        if body.len() > content_length {
+            body.truncate(content_length);
+        }
+        while body.len() < content_length {
+            let need = content_length - body.len();
+            let take = need.min(buf.len());
+            let n = stream
+                .read(&mut buf[..take])
+                .map_err(|_| ApiError::new("400 Bad Request", "08P01", "incomplete HTTP body"))?;
+            if n == 0 {
+                return Err(ApiError::new("400 Bad Request", "08P01", "incomplete HTTP body"));
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        Ok(Request {
+            method: method.to_string(),
+            path,
+            headers,
+            body,
+        })
+    }
+
+    struct ApiError {
+        status: &'static str,
+        sqlstate: &'static str,
+        message: String,
+    }
+
+    impl ApiError {
+        fn new(status: &'static str, sqlstate: &'static str, message: impl Into<String>) -> Self {
+            Self {
+                status,
+                sqlstate,
+                message: message.into(),
+            }
+        }
+    }
+
+    fn token_matches(expected: &str, provided: &str) -> bool {
+        let a = expected.as_bytes();
+        let b = provided.as_bytes();
+        let max = a.len().max(b.len());
+        let mut diff = (a.len() ^ b.len()) as u8;
+        for idx in 0..max {
+            let x = a.get(idx).copied().unwrap_or(0);
+            let y = b.get(idx).copied().unwrap_or(0);
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn authorized(headers: &BTreeMap<String, String>, expected: &str) -> bool {
+        if let Some(api_key) = headers.get("x-api-key") {
+            if token_matches(expected, api_key.trim()) {
+                return true;
+            }
+        }
+        if let Some(auth) = headers.get("authorization") {
+            if let Some((scheme, token)) = auth.trim().split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer")
+                    && token_matches(expected, token.trim())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn json_escape_into(out: &mut String, text: &str) {
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    fn json_value_into(out: &mut String, value: &Value) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Int(v) => out.push_str(&v.to_string()),
+            Value::Float(v) => {
+                if !v.is_finite() {
+                    json_escape_into(out, &format!("{v}"));
+                } else {
+                    let normalized = if *v == 0.0 { 0.0 } else { *v };
+                    let mut rendered = format!("{normalized}");
+                    if !rendered.contains('.')
+                        && !rendered.contains('e')
+                        && !rendered.contains('E')
+                    {
+                        rendered.push_str(".0");
+                    }
+                    out.push_str(&rendered);
+                }
+            }
+            Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            Value::Text(v) => json_escape_into(out, v),
+            Value::Jsonb(v) => out.push_str(&v.to_json_string()),
+            Value::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    json_value_into(out, item);
+                }
+                out.push(']');
+            }
+            Value::Blob(_)
+            | Value::Date(_)
+            | Value::Timestamp(_)
+            | Value::TimestampTz(_)
+            | Value::Uuid(_)
+            | Value::Inet(_) => {
+                json_escape_into(out, &value.format_pg_text().unwrap_or_default())
+            }
+        }
+    }
+
+    fn column_type_name(col_type: ColumnType) -> &'static str {
+        match col_type {
+            ColumnType::Int => "int",
+            ColumnType::Float => "float",
+            ColumnType::Bool => "bool",
+            ColumnType::Text => "text",
+            ColumnType::Blob => "blob",
+            ColumnType::Date => "date",
+            ColumnType::Timestamp => "timestamp",
+            ColumnType::TimestampTz => "timestamptz",
+            ColumnType::Uuid => "uuid",
+            ColumnType::Jsonb => "jsonb",
+            ColumnType::Array => "array",
+            ColumnType::Inet => "inet",
+        }
+    }
+
+    fn parse_json_request(body: &[u8]) -> Result<(String, Option<usize>), ApiError> {
+        let text = std::str::from_utf8(body)
+            .map_err(|_| ApiError::new("400 Bad Request", "22P02", "request body is not valid UTF-8"))?;
+        let mut parser = JsonParser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        parser.skip_ws();
+        parser.expect(b'{')?;
+        let mut sql: Option<String> = None;
+        let mut max_rows: Option<usize> = None;
+        parser.skip_ws();
+        if parser.peek() == Some(b'}') {
+            parser.pos += 1;
+        } else {
+            loop {
+                parser.skip_ws();
+                let key = parser.parse_string()?;
+                parser.skip_ws();
+                parser.expect(b':')?;
+                parser.skip_ws();
+                match key.as_str() {
+                    "sql" => {
+                        if sql.is_some() {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "duplicate 'sql' field",
+                            ));
+                        }
+                        sql = Some(parser.parse_string()?);
+                    }
+                    "max_rows" => {
+                        if max_rows.is_some() {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "duplicate 'max_rows' field",
+                            ));
+                        }
+                        let n = parser.parse_number()?;
+                        if n < 0 {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "'max_rows' must be non-negative",
+                            ));
+                        }
+                        max_rows = Some(n as usize);
+                    }
+                    other => {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            format!("unknown request field '{other}'"),
+                        ));
+                    }
+                }
+                parser.skip_ws();
+                match parser.peek() {
+                    Some(b',') => parser.pos += 1,
+                    Some(b'}') => {
+                        parser.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            "malformed JSON object",
+                        ));
+                    }
+                }
+            }
+        }
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(ApiError::new(
+                "400 Bad Request",
+                "22P02",
+                "trailing data after JSON request body",
+            ));
+        }
+        let sql = sql.ok_or_else(|| {
+            ApiError::new("400 Bad Request", "22P02", "missing required 'sql' field")
+        })?;
+        Ok((sql, max_rows))
+    }
+
+    struct JsonParser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> JsonParser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+                self.pos += 1;
+            }
+        }
+
+        fn expect(&mut self, byte: u8) -> Result<(), ApiError> {
+            if self.peek() == Some(byte) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(ApiError::new(
+                    "400 Bad Request",
+                    "22P02",
+                    "malformed JSON request body",
+                ))
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, ApiError> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while let Some(b) = self.peek() {
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let esc = self.peek().ok_or_else(|| {
+                            ApiError::new("400 Bad Request", "22P02", "truncated JSON escape")
+                        })?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                if self.pos + 4 > self.bytes.len() {
+                                    return Err(ApiError::new(
+                                        "400 Bad Request",
+                                        "22P02",
+                                        "truncated unicode escape",
+                                    ));
+                                }
+                                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                    .map_err(|_| {
+                                        ApiError::new("400 Bad Request", "22P02", "bad unicode escape")
+                                    })?;
+                                let code = u32::from_str_radix(hex, 16).map_err(|_| {
+                                    ApiError::new("400 Bad Request", "22P02", "bad unicode escape")
+                                })?;
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    ApiError::new("400 Bad Request", "22P02", "bad unicode code point")
+                                })?;
+                                out.push(ch);
+                                self.pos += 4;
+                            }
+                            _ => {
+                                return Err(ApiError::new(
+                                    "400 Bad Request",
+                                    "22P02",
+                                    "invalid JSON escape",
+                                ));
+                            }
+                        }
+                    }
+                    b if b < 0x20 => {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            "control character in JSON string",
+                        ));
+                    }
+                    _ => {
+                        let start = self.pos - 1;
+                        let width = utf8_width(b);
+                        if width == 0 || start + width > self.bytes.len() {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "invalid UTF-8 in JSON string",
+                            ));
+                        }
+                        let text = std::str::from_utf8(&self.bytes[start..start + width])
+                            .map_err(|_| {
+                                ApiError::new("400 Bad Request", "22P02", "invalid UTF-8 in JSON")
+                            })?;
+                        out.push_str(text);
+                        self.pos = start + width;
+                    }
+                }
+            }
+            Err(ApiError::new(
+                "400 Bad Request",
+                "22P02",
+                "unterminated JSON string",
+            ))
+        }
+
+        fn parse_number(&mut self) -> Result<i64, ApiError> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            let digits = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == digits {
+                return Err(ApiError::new(
+                    "400 Bad Request",
+                    "22P02",
+                    "expected integer JSON number",
+                ));
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+                ApiError::new("400 Bad Request", "22P02", "invalid number")
+            })?;
+            text.parse::<i64>()
+                .map_err(|_| ApiError::new("400 Bad Request", "22P02", "invalid integer number"))
+        }
+    }
+
+    fn utf8_width(first: u8) -> usize {
+        if first < 0x80 {
+            1
+        } else if first >> 5 == 0b110 {
+            2
+        } else if first >> 4 == 0b1110 {
+            3
+        } else if first >> 3 == 0b11110 {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn respond(
+        stream: &mut TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+    ) {
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+            body.len()
+        );
+        for (name, value) in extra {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        if !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
+    fn respond_error(stream: &mut TcpStream, status: &'static str, sqlstate: &str, msg: &str) {
+        let mut body = String::from("{\"ok\":false,\"error\":");
+        json_escape_into(&mut body, msg);
+        body.push_str(",\"sqlstate\":");
+        json_escape_into(&mut body, sqlstate);
+        body.push('}');
+        respond(
+            stream,
+            status,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+            &[],
+        );
+    }
+
+    fn execute_analytics<E: Environment>(
+        state: &ServerState<E>,
+        sql: &str,
+    ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), ApiError> {
+        validate_read_only_sql(sql).map_err(|err| {
+            ApiError::new("403 Forbidden", "42501", err.to_string())
+        })?;
+        let mut engine = state.engine.lock().map_err(|_| {
+            ApiError::new("500 Internal Server Error", "XX000", "engine lock poisoned")
+        })?;
+        let results = if let Some(router) = &state.router {
+            match router.route_sql(&mut engine, sql) {
+                Ok(Some(results)) => results,
+                Ok(None) => engine.execute_sql(sql).map_err(map_schema_error)?,
+                Err(err) => return Err(map_schema_error(err)),
+            }
+        } else {
+            engine.execute_sql(sql).map_err(map_schema_error)?
+        };
+        drop(engine);
+        let mut found_rows = None;
+        for result in results {
+            if let QueryResult::Rows {
+                columns, rows, ..
+            } = result
+            {
+                found_rows = Some((columns, rows));
+            }
+        }
+        found_rows.ok_or_else(|| {
+            ApiError::new(
+                "400 Bad Request",
+                "0A000",
+                "analytics query did not produce a row set",
+            )
+        })
+    }
+
+    fn map_schema_error(err: SchemaError) -> ApiError {
+        let status = match err {
+            SchemaError::PermissionDenied(_) => "403 Forbidden",
+            _ => "400 Bad Request",
+        };
+        ApiError::new(status, err.sqlstate(), err.to_string())
+    }
+
+    fn handle_connection<E: Environment>(mut stream: TcpStream, state: Arc<ServerState<E>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let request = match read_request(&mut stream, &state.config) {
+            Ok(request) => request,
+            Err(err) => {
+                respond_error(&mut stream, err.status, err.sqlstate, &err.message);
+                return;
+            }
+        };
+        if request.method == "OPTIONS" {
+            respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
+            return;
+        }
+        let known = matches!(
+            request.path.as_str(),
+            "/query" | "/query-arrow" | "/adbc" | "/health" | "/metadata"
+        );
+        if !known {
+            respond_error(
+                &mut stream,
+                "404 Not Found",
+                "0A000",
+                &format!("unknown endpoint '{}'", request.path),
+            );
+            return;
+        }
+        if request.path != "/health" {
+            if let Some(expected) = &state.config.auth_token {
+                if !authorized(&request.headers, expected) {
+                    respond(&mut stream, "401 Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"missing or invalid authentication token\",\"sqlstate\":\"28000\"}", &[("WWW-Authenticate", "Bearer")]);
+                    return;
+                }
+            }
+        }
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/health") => {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    b"{\"ok\":true,\"service\":\"axion-analytics\"}",
+                    &[],
+                );
+            }
+            ("GET", "/metadata") => {
+                let cfg = &state.config;
+                let body = format!(
+                    "{{\"ok\":true,\"service\":\"axion-analytics\",\"endpoints\":[\"/query\",\"/query-arrow\",\"/adbc\",\"/health\",\"/metadata\"],\"modes\":[\"http-json\",\"arrow-ipc-stream\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{}}},\"auth_required\":{},\"read_only\":true}}",
+                    cfg.max_request_bytes,
+                    cfg.max_sql_bytes,
+                    cfg.max_result_rows,
+                    cfg.max_response_bytes,
+                    cfg.auth_token.is_some()
+                );
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    &[],
+                );
+            }
+            ("POST", "/query") | ("POST", "/query-arrow") | ("POST", "/adbc") => {
+                let (sql, max_rows) = match parse_json_request(&request.body) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        respond_error(&mut stream, err.status, err.sqlstate, &err.message);
+                        return;
+                    }
+                };
+                if sql.len() > state.config.max_sql_bytes {
+                    respond_error(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "54000",
+                        &format!(
+                            "SQL text exceeds maximum of {} bytes",
+                            state.config.max_sql_bytes
+                        ),
+                    );
+                    return;
+                }
+                let (columns, rows) = match execute_analytics(&state, &sql) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        respond_error(&mut stream, err.status, err.sqlstate, &err.message);
+                        return;
+                    }
+                };
+                let limit = max_rows
+                    .unwrap_or(state.config.max_result_rows)
+                    .min(state.config.max_result_rows);
+                let returned = rows.len().min(limit);
+                let truncated = rows.len() > returned;
+                if request.path == "/query" {
+                    let mut body = String::from("{\"ok\":true,\"columns\":[");
+                    for (idx, (name, ty)) in columns.iter().enumerate() {
+                        if idx > 0 {
+                            body.push(',');
+                        }
+                        body.push_str("{\"name\":");
+                        json_escape_into(&mut body, name);
+                        body.push_str(",\"type\":");
+                        json_escape_into(&mut body, column_type_name(*ty));
+                        body.push('}');
+                    }
+                    body.push_str("],\"rows\":[");
+                    for (r_idx, row) in rows[..returned].iter().enumerate() {
+                        if r_idx > 0 {
+                            body.push(',');
+                        }
+                        body.push('[');
+                        for (v_idx, value) in row.iter().enumerate() {
+                            if v_idx > 0 {
+                                body.push(',');
+                            }
+                            json_value_into(&mut body, value);
+                        }
+                        body.push(']');
+                    }
+                    body.push_str("],\"row_count\":");
+                    body.push_str(&returned.to_string());
+                    body.push_str(",\"truncated\":");
+                    body.push_str(if truncated { "true" } else { "false" });
+                    body.push('}');
+                    if body.len() > state.config.max_response_bytes {
+                        respond_error(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            "54000",
+                            "response exceeds maximum size",
+                        );
+                        return;
+                    }
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &[],
+                    );
+                } else {
+                    let payload = match axion_arrow::rows_to_ipc_stream(
+                        &columns,
+                        &rows[..returned],
+                    ) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            respond_error(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "XX000",
+                                &format!("failed to encode Arrow IPC stream: {err}"),
+                            );
+                            return;
+                        }
+                    };
+                    if payload.len() > state.config.max_response_bytes {
+                        respond_error(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            "54000",
+                            "response exceeds maximum size",
+                        );
+                        return;
+                    }
+                    let count = returned.to_string();
+                    let trunc = if truncated { "true" } else { "false" };
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.apache.arrow.stream",
+                        &payload,
+                        &[
+                            ("X-Axion-IPC-Format", "stream"),
+                            ("X-Axion-Row-Count", &count),
+                            ("X-Axion-Truncated", trunc),
+                            ("X-Axion-Analytics", "read-only"),
+                        ],
+                    );
+                }
+            }
+            _ => respond(
+                &mut stream,
+                "405 Method Not Allowed",
+                "application/json; charset=utf-8",
+                b"{\"ok\":false,\"error\":\"method not allowed for endpoint\",\"sqlstate\":\"0A000\"}",
+                &[("Allow", "GET, POST, OPTIONS")],
+            ),
+        }
+    }
 }
