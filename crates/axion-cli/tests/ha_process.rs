@@ -148,6 +148,10 @@ impl Proc {
             if let Some(primary) = primary_addr {
                 cmd.arg("--ha-primary-addr").arg(primary);
             }
+            if netns.is_some() {
+                // Isolated netns test binds each node's private 0.0.0.0 address.
+                cmd.arg("--allow-insecure");
+            }
             let mut child = cmd
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
