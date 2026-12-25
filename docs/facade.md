@@ -4,10 +4,13 @@ Status: embedded facade + manifest core implemented (2026-12-25); optional
 capability crates are feature-gated adapters. Normal-SQL hybrid routing is wired
 in the facade behind optional `hybrid`/`hybrid-lakehouse` features; profile-driven
 HA (`ha`/`cluster` require complete HA config), compiled `analytics` serving APIs,
-and a standalone sharded SQL router prototype (`axion-sharding::SqlShardCluster`)
-are in place; server-frontend hybrid routing and wiring the sharded SQL router
-into `axion serve` remain planned. See [adaptive-plan.md](adaptive-plan.md) for
-the full roadmap.
+and a sharded SQL router (`axion-sharding::SqlShardCluster`, including physical
+online SQL row resharding and a quorum-replicated coordinator journal) is in
+place. Sharded SQL is exposed as a dedicated SQL HTTP frontend through `axion`
+feature `cluster` (`ShardedSqlServer`) and `axion serve --profile cluster` with
+`cluster_*` options; server-frontend hybrid routing and PGWire sharded SQL
+routing remain planned. See [adaptive-plan.md](adaptive-plan.md) for the full
+roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -199,9 +202,10 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   WAL-replicated when CLI `--ha-*` attaches the primary replicator); `analytics`
   is compiled and profile-validated but this surface does not start an analytics
   listener (use the facade analytics APIs above); `ha`/`cluster` profiles require
-  complete HA configuration and start HA through `axion serve` (legacy `server` +
-  explicit `--ha-*` flags still start HA; the sharded SQL router is not yet wired
-  into `axion serve`, so `cluster` remains a server+HA composition gate); `search`
+  complete HA configuration and start HA through `axion serve` when no sharded
+  cluster options are configured (legacy `server` + explicit `--ha-*` flags still
+  start HA; `--profile cluster` with `cluster_*` options starts the dedicated
+  sharded SQL HTTP frontend instead); `search`
   is validated as a compiled/profile capability and works through PGWire's
   existing `SEARCH` SQL routing (and sync `/search/*` uses its own snapshot dir);
   SQL HTTP has no TLS (use loopback or a token, and the CLI enforces a token for
@@ -209,6 +213,53 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   so `stop()` joins the accept loop but does not drain in-flight HTTP requests;
   admin accepts stop via the shared flag without a join handle; sync `stop()`
   drains active connections up to 2 s then detaches long-lived handlers.
+
+## Sharded SQL frontend (`cluster` feature + `serve` profile)
+
+Enabling optional Cargo feature `cluster` (implies `server` + `ha` and adds the
+optional path dependency `axion-sharding`; default embedded builds stay
+dependency-free) exposes `axion::ShardedSqlServer` / `ShardedClusterServeConfig`
+and `axion serve --profile cluster` sharded mode. Sharded mode is selected
+unambiguously when any `cluster_*` option is present (`cluster_http_addr`,
+`cluster_shard_count`, `cluster_data_dir`, `cluster_shard_dirs`,
+`cluster_coordinator_dirs`); without those options, `profile=cluster` /
+`server,ha` keeps the existing complete-HA-config requirement and HA startup.
+
+- Config: `cluster_http_addr`, `cluster_shard_count` (`> 0`, `<= 1024`; default
+  shard dirs `<cluster_data_dir>/shard-0..N-1`), `cluster_data_dir` (default
+  `<data_dir>/cluster`), optional explicit `cluster_shard_dirs` (count must match
+  if both set), optional `cluster_coordinator_dirs` (mirrored coordinator journal
+  dirs, majority quorum; default `<cluster_data_dir>/coordinator`). The frontend
+  reuses `sql_http_token*`, `sql_http_read_only`, and `sql_http_max_*` for
+  bearer/X-API-Key auth, read-only enforcement, and request/SQL/row/response/
+  statement limits.
+- Frontend: dedicated SQL HTTP listener (not PGWire, not the single-engine SQL
+  HTTP listener): `POST /query` accepts `{"sql":"...","max_rows":N}` (no
+  positional `params`; inline literals), `GET /health` is public, and
+  `GET /metadata` / `GET /tables` describe the sharded instance/limits/tables
+  (internal `__axion_sql_*` tables hidden). It serves the documented
+  `SqlShardCluster` subset: PK-keyed INSERT/UPDATE/DELETE, broadcast CREATE/DROP
+  TABLE, scatter SELECT with ORDER/LIMIT/OFFSET/DISTINCT, mergeable
+  COUNT/SUM/MIN/MAX/AVG/GROUP BY; joins/CTEs/subqueries/set ops/HAVING/
+  non-PK DML/expression aggregates fail closed.
+- Safety/lifecycle: sharded mode requires profile `cluster` (compiled
+  capability), fails closed if combined with HA options, `sql_http_addr`,
+  admin/sync listeners, `data_key_*` encryption, `online_backup_repo`, or PGWire
+  TLS/auth/admin options; non-loopback `cluster_http_addr` requires
+  `sql_http_token` (no TLS). SIGINT/SIGTERM stops accepting, drains in-flight
+  requests up to `shutdown_grace_ms` (detaching beyond), and checkpoints shard
+  engines; SIGHUP reload is not implemented in sharded mode.
+- Durability limits: shards are independent local `TableEngine<OsEnv>`
+  directories (no per-shard replication in this frontend); coordinator intents,
+  commit decisions, txn-id high-water, and reshard state are written atomically
+  to every live coordinator dir and acknowledged only after majority quorum, fail
+  closed without quorum, and support in-process failover/recovery APIs. This is a
+  mirrored journal, not network Raft/election, and all coordinator dirs live in
+  one `axion serve` process. Online SQL resharding is exposed through the
+  `SqlShardCluster` library APIs (`begin_reshard`/`reshard_copy_snapshot`/
+  `reshard_cutover`/`reshard_cleanup`/`run_reshard`), not an HTTP admin endpoint;
+  it requires single-PK user tables, allows one reshard operation in flight, and
+  fails closed on staging/constraint errors.
 
 ## Capability profiles and Cargo features
 
@@ -225,10 +276,10 @@ build.
 | `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Compiled crates plus facade `analytics_query`/`analytics_table_batch` Arrow IPC serving APIs; no separate listener or hybrid planner integration |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
-| `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA |
+| `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + read-only bounded SQL/PGQ (`execute_graph_sql`/`plan_graph_sql`, `axion graph query|plan`); no PGWire/HTTP graph SQL routing |
 | `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections; server frontends still row-only |
-| `cluster` | `server`, `ha` | `server` + `ha` | Planned | Server+HA composition gate requiring complete HA config; standalone sharded SQL router prototype lives in `axion-sharding::SqlShardCluster` (not wired into serve) |
+| `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP frontend over `SqlShardCluster` with disk shards/mirrored coordinator dirs (`cluster_http_addr`/`cluster_*` options); without sharded options, `cluster` remains the server+HA composition gate requiring complete HA config |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
 Parsing accepts comma- or whitespace-separated tokens (case-insensitive),
@@ -254,9 +305,9 @@ binary enables `axion` features `server`, `search`, `sync`, `ha`, `analytics`, `
 Sync starts only when `sync_addr` is set (plaintext by default; bearer token/TLS/encrypted store via `sync_token*`/`sync_tls_*`/`data_key_*`; SQL mirror enabled);
 graph SQL/PGQ is available through the embedded facade (`execute_graph_sql`/`plan_graph_sql`) and the CLI
 `axion graph` subcommand, but PGWire/HTTP graph SQL routing is not started by the profile yet.
-`ha`/`cluster` profiles require complete `--ha-*` configuration and start HA; the
-`cluster` profile remains a server+HA composition gate (the sharded SQL router is
-not wired into serve). The `server` profile
+`ha`/`cluster` profiles require complete `--ha-*` configuration and start HA when
+no `cluster_*` sharded options are configured; with `cluster_*` options, profile
+`cluster` starts the sharded SQL HTTP frontend (see previous section). The `server` profile
 remains required because `axion serve` always starts PGWire; `--profile
 embedded`/`sql-http` are rejected. SQL HTTP starts only when `sql_http_addr`
 is configured (profile `server` resolves `sql-http` automatically). Sync
@@ -265,8 +316,10 @@ additionally rejects non-loopback `sync_addr` unless a sync bearer token or
 sync TLS is configured (or `--allow-insecure`), encrypts the sync store/search
 snapshots when `data_key_file`/`data_key_env` is set (same key/cipher as the
 engine; fails closed without the key on an encrypted store), and mirrors sync
-rows into SQL tables for backup/HA. `ha`/`cluster` profiles require and start HA
-when configured; legacy `server` with explicit `--ha-*` flags remains supported.
+rows into SQL tables for backup/HA. `ha`/`cluster` profiles require and start HA when configured and no sharded
+cluster options are present; legacy `server` with explicit `--ha-*` flags remains
+supported; `cluster` + sharded `cluster_*` options starts the dedicated sharded
+SQL HTTP frontend.
 Analytics is compiled and profile-validated but serve has no separate analytics
 listener (use the facade analytics APIs); lakehouse remain separate
 features/services until later phases.
@@ -347,6 +400,15 @@ Documented, not yet wired into `TableEngine`:
 - `cargo test -p axion-cli --test graph_cli` — `axion graph query` against a saved
   `graph.snap` (MATCH and CALL), `axion graph plan` Graph/RowFallback diagnostics, malformed
   SQL failure, and embedded-profile capability gating.
+- `cargo test -p axion-sharding` — deterministic SQL sharded routing/2PC,
+  online SQL row resharding (split/move, dual-write shadow copy, crash/resume at
+  every phase, cutover/cleanup parity vs single engine), and replicated
+  coordinator journal quorum/failover/idempotent recovery tests
+  (`tests/sql_reshard_ha.rs`).
+- `cargo test -p axion --features cluster --test ...` / `cargo test -p axion-cli --test sharded_serve`
+  — sharded SQL HTTP config validation (fail-closed combinations, generated/explicit
+  shard dirs, token loopback rules), real loopback server auth/limits/unsupported-SQL
+  rejection/SIGTERM drain/restart persistence/read-only enforcement.
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).

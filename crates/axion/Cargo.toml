@@ -18,6 +18,7 @@ doc = ["dep:axion-doc"]
 compiler = ["dep:axion-compiler"]
 hybrid = ["dep:axion-hybrid"]
 hybrid-lakehouse = ["hybrid", "axion-hybrid/lakehouse"]
+cluster = ["server", "ha", "dep:axion-sharding"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
@@ -37,5 +38,6 @@ axion-graph = { path = "../axion-graph", optional = true }
 axion-doc = { path = "../axion-doc", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
 axion-hybrid = { path = "../axion-hybrid", optional = true }
+axion-sharding = { path = "../axion-sharding", optional = true }
 
 [dev-dependencies]

@@ -336,6 +336,7 @@ dependencies = [
  "axion-pgwire",
  "axion-schema",
  "axion-search",
+ "axion-sharding",
  "axion-sql-http",
  "axion-storage",
  "axion-sync",

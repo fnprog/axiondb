@@ -103,9 +103,7 @@ impl CapabilityId {
             CapabilityId::Hybrid => cfg!(feature = "hybrid"),
             CapabilityId::Doc => cfg!(feature = "doc"),
             CapabilityId::Lakehouse => cfg!(feature = "analytics"),
-            // Cluster composes the server frontends with HA replication; there
-            // is no separate enable-all feature.
-            CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
+            CapabilityId::Cluster => cfg!(feature = "cluster"),
         }
     }
 
@@ -127,7 +125,7 @@ impl CapabilityId {
                 CapabilityId::Hybrid => "Hybrid row/columnar/lakehouse SQL routing and projection maintenance",
                 CapabilityId::Doc => "Embedded JSONB document store with path indexes and auto IDs",
                 CapabilityId::Lakehouse => "Local/HTTP lakehouse branch/tag/time-travel capability",
-                CapabilityId::Cluster => "Scale-out cluster composition (server + HA gate; sharded SQL router prototype in axion-sharding)",
+                CapabilityId::Cluster => "Scale-out cluster composition (server + HA gate plus local sharded SQL router frontend)",
             },
             dependencies: self.dependencies(),
             feature_gate: match self {
@@ -142,7 +140,7 @@ impl CapabilityId {
                 CapabilityId::Hybrid => Some("hybrid"),
                 CapabilityId::Doc => Some("doc"),
                 CapabilityId::Lakehouse => Some("analytics"),
-                CapabilityId::Cluster => Some("server+ha"),
+                CapabilityId::Cluster => Some("cluster"),
             },
             status: match self {
                 CapabilityId::Embedded
@@ -156,7 +154,7 @@ impl CapabilityId {
                 | CapabilityId::Hybrid
                 | CapabilityId::Doc
                 | CapabilityId::Lakehouse => CapabilityStatus::Experimental,
-                CapabilityId::Cluster => CapabilityStatus::Planned,
+                CapabilityId::Cluster => CapabilityStatus::Experimental,
             },
             compiled: self.compiled(),
         }

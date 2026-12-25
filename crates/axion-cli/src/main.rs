@@ -105,14 +105,19 @@ pub(crate) fn print_usage() {
          \n\
          OPTIONS (serve):\n\
          \t--config <path>      Strict JSON config file (unknown keys/wrong types rejected); CLI flags override it\n\
-         \t--profile <list>     Capability profile, comma/space separated (default: server; e.g. server,search,ha,analytics); uncompiled capabilities fail closed; ha/cluster profiles require complete HA config\n\
+         \t--profile <list>     Capability profile, comma/space separated (default: server; e.g. server,search,ha,cluster,analytics); uncompiled capabilities fail closed; ha/cluster profiles require complete HA config unless sharded cluster options are configured\n\
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
          \t--sql-http-addr <host:port>  Optional SQL HTTP listener over the same engine (requires the compiled server/sql-http profile)\n\
          \t--sql-http-token <token> | --sql-http-token-file <path> | --sql-http-token-env <var>  SQL HTTP bearer/X-API-Key auth (required for non-loopback sql_http_addr)\n\
          \t--sql-http-read-only  Restrict SQL HTTP to read-only statements\n\
          \t--sql-http-max-request-bytes <n> --sql-http-max-sql-bytes <n> --sql-http-max-result-rows <n>\n\
-         \t--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0)\n\
+         \t--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0; also apply to sharded cluster HTTP)\n\
+         \t--cluster-http-addr <host:port>  Sharded SQL HTTP listener (requires profile cluster; reuses sql_http_token*/sql_http_read_only/sql_http_max_*)\n\
+         \t--cluster-shard-count <n>        Number of disk shards under cluster_data_dir (dirs shard-0..; > 0)\n\
+         \t--cluster-data-dir <path>        Base dir for cluster shards and coordinator (default: <data-dir>/cluster)\n\
+         \t--cluster-shard-dir <path>       Explicit shard data dir (repeatable; overrides generated shard dirs)\n\
+         \t--cluster-coordinator-dir <path> Mirrored coordinator journal dir (repeatable; majority quorum; default <cluster-data-dir>/coordinator)\n\
          \t--sync-addr <host:port>  Optional local-first sync HTTP/WS/SSE authority listener (requires profile sync; non-loopback requires sync token or sync TLS unless --allow-insecure)\n\
          \t--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; encrypted when data_key_* is set; mirrored into SQL tables for backup/HA)\n\
          \t--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)\n\
@@ -120,7 +125,7 @@ pub(crate) fn print_usage() {
          \t--sync-tls-cert <pem>     Sync listener TLS certificate chain (with --sync-tls-key; TLS-only, no plaintext fallback)\n\
          \t--sync-tls-key <pem>      Sync listener TLS private key (0600 or stricter)\n\
          \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`.\n\
-         \t\tProfiles validate compiled capabilities only: this binary includes server, search, sync, ha, analytics, graph, compiler, hybrid, and hybrid-lakehouse; cluster is the compiled server+ha composition gate (SQL shard router not wired into serve yet). Profiles containing ha/cluster require complete --ha-* configuration and start HA; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ is available through the embedded facade and `axion graph query|plan`, while PGWire/HTTP graph routing is not started.\n\
+         \t\tProfiles validate compiled capabilities only: this binary includes server, search, sync, ha, cluster, analytics, graph, compiler, hybrid, and hybrid-lakehouse. Profiles containing ha/cluster require complete --ha-* configuration and start HA when no sharded cluster options are configured; sharded cluster mode (cluster_http_addr/cluster_shard_count/cluster_shard_dirs) requires profile cluster and starts a dedicated SQL HTTP listener over SqlShardCluster without HA/PGWire; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ is available through the embedded facade and `axion graph query|plan`, while PGWire/HTTP graph routing is not started.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\

@@ -336,14 +336,17 @@ each node's own data directory/listener/peers and shared token file/env. Without
 loss (>=3 voters). See Limitations.
 
 Profile-driven HA: `--profile server,ha` or `--profile cluster` (the resolved profile
-contains the `ha`/`cluster` capability) **requires complete HA configuration** — at
-minimum `ha_role`, `ha_node_id`, `ha_listen`, and `ha_peers` (plus the same token/TLS,
+contains the `ha`/`cluster` capability) **requires complete HA configuration** —
+at minimum `ha_role`, `ha_node_id`, `ha_listen`, and `ha_peers` (plus the same token/TLS,
 quorum, and validation rules as `--ha-*`) — and starts the same HA primary/standby path
 as explicit flags; omitted or partial HA config fails closed before binding with no
 implicit single-node fallback. The legacy default `server` profile with explicit
-`--ha-*` flags remains supported unchanged. `cluster` is still only the compiled
-`server`+`ha` composition gate in `axion serve`; the standalone sharded SQL router
-prototype in `axion-sharding` is not wired into the serve binary yet.
+`--ha-*` flags remains supported unchanged. `--profile cluster` with sharded cluster
+options (`cluster_http_addr`, `cluster_shard_count`/`cluster_shard_dirs`,
+`cluster_data_dir`, `cluster_coordinator_dirs`) is the separate sharded SQL HTTP mode
+documented in `docs/facade.md`: it requires the compiled `cluster` capability, does not
+require or start HA/PGWire, and fails closed if HA options are also present. Without
+sharded options, `cluster` remains the complete-HA-config gate.
 
 Cluster of 3 voters (`a`, `b`, `c`); use a shared token (file/env recommended) and
 optional TLS/mTLS (shown with one shared cert/key/CA/identity set; use node-specific
@@ -666,6 +669,9 @@ active joint phase persist in `.axion-ha-state` v5 and ordered membership log re
   beyond the existing SQL group committer.
 - `COPY FROM STDIN` on a standby is rejected by the read-only SQL classifier; use a
   writable primary for bulk load.
-- Profile-driven HA (`server,ha`/`cluster`) enforces presence of complete HA config but
-  does not yet add sharded SQL routing or a cluster control plane; `cluster` starts a
-  single HA primary/standby node as configured.
+- Profile-driven HA (`server,ha`/`cluster`) enforces presence of complete HA config for
+  HA mode; `--profile cluster` with `cluster_*` sharded options instead starts the
+  dedicated local sharded SQL HTTP frontend (see `docs/facade.md`) with mirrored local
+  coordinator journal directories, not HA shard replication or a network cluster control
+  plane. `cluster` without sharded options starts a single HA primary/standby node as
+  configured.
