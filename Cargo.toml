@@ -27,6 +27,7 @@ members = [
     "crates/axion-cdc-connectors",
     "crates/axion-columnar",
     "crates/axion-hybrid",
+    "crates/axion-graph",
     "crates/axion-lakehouse",
     "crates/axion-parallel",
     "crates/axion-arrow",
