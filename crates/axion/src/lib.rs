@@ -1,0 +1,281 @@
+//! `axion`: embedded-first facade for AxionDB.
+//!
+//! The default build is std-only and dependency-free beyond workspace kernel
+//! crates. Optional capabilities are enabled with Cargo features (`server`,
+//! `sql-http`, `search`, `analytics`, `sync`, `ha`), and a runtime profile
+//! fails closed if it requests a capability that was not compiled in.
+
+pub mod contracts;
+pub mod error;
+pub mod profile;
+
+use std::path::{Path, PathBuf};
+
+use axion_hal::{FaultConfig, OsEnv, SimEnv};
+use axion_manifest::{AxionManifest, TableEntry};
+use axion_schema::TableEngine;
+
+pub use axion_manifest as manifest;
+pub use axion_schema as schema;
+pub use axion_schema::{QueryResult, TableSchema, Value};
+pub use axion_storage::{CheckpointStats, IsolationLevel};
+pub use error::AxionError;
+pub use profile::{
+    capability, capability_registry, resolve_capabilities, resolve_profile, Capabilities,
+    CapabilityDescriptor, CapabilityId, CapabilityStatus, Profile,
+};
+
+const ENGINE_PREFIX: &str = "axion";
+
+enum Engine {
+    Disk(TableEngine<OsEnv>),
+    Memory(TableEngine<SimEnv>),
+}
+
+/// Embedded database handle with a resolved capability profile.
+pub struct Axion {
+    engine: Option<Engine>,
+    profile: Profile,
+    path: Option<PathBuf>,
+}
+
+impl Axion {
+    /// Opens (or creates) an embedded database directory with the default
+    /// `embedded` profile.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, AxionError> {
+        Self::open_with_profile(path, "embedded")
+    }
+
+    /// Opens a database directory with a parsed and compiled profile check.
+    pub fn open_with_profile(path: impl AsRef<Path>, profile: &str) -> Result<Self, AxionError> {
+        let profile = Profile::parse_validated(profile)?;
+        let path = path.as_ref().to_path_buf();
+        let env = OsEnv::new(path.clone())?;
+        let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        Ok(Self {
+            engine: Some(Engine::Disk(engine)),
+            profile,
+            path: Some(path),
+        })
+    }
+
+    /// Opens a deterministic in-memory simulation database with the default
+    /// `embedded` profile.
+    pub fn open_memory(seed: u64) -> Result<Self, AxionError> {
+        Self::open_memory_with_profile(seed, "embedded")
+    }
+
+    /// Opens an in-memory deterministic database with a profile check.
+    pub fn open_memory_with_profile(seed: u64, profile: &str) -> Result<Self, AxionError> {
+        let profile = Profile::parse_validated(profile)?;
+        let env = SimEnv::new(seed, FaultConfig::lossless());
+        let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        Ok(Self {
+            engine: Some(Engine::Memory(engine)),
+            profile,
+            path: None,
+        })
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub fn capabilities(&self) -> &Capabilities {
+        self.profile.capabilities()
+    }
+
+    /// Builds a v1 manifest reflecting active capabilities and current catalog
+    /// tables (default `Row` layout).
+    pub fn manifest(&self) -> Result<AxionManifest, AxionError> {
+        let engine = self.engine.as_ref().ok_or(AxionError::Closed)?;
+        let mut manifest = AxionManifest::new();
+        manifest.capabilities = self.capabilities().manifest_capability_names();
+        for name in engine_list_tables(engine)? {
+            let schema = engine_get_table(engine, &name)?;
+            manifest.tables.insert(name, TableEntry::new(schema));
+        }
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Executes one or more semicolon-separated SQL statements.
+    pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_execute(engine, sql).map_err(AxionError::from)
+    }
+
+    /// Convenience row query: runs SQL and returns the last row-producing
+    /// result's rows; errors if the SQL produced no rows.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, AxionError> {
+        let results = self.execute_sql(sql)?;
+        for result in results.into_iter().rev() {
+            if let QueryResult::Rows { rows, .. } = result {
+                return Ok(rows);
+            }
+        }
+        Err(AxionError::ExpectedRows)
+    }
+
+    pub fn list_tables(&self) -> Result<Vec<String>, AxionError> {
+        let engine = self.engine.as_ref().ok_or(AxionError::Closed)?;
+        engine_list_tables(engine).map_err(AxionError::from)
+    }
+
+    pub fn schema(&self, table: &str) -> Result<TableSchema, AxionError> {
+        let engine = self.engine.as_ref().ok_or(AxionError::Closed)?;
+        engine_get_table(engine, table).map_err(AxionError::from)
+    }
+
+    pub fn begin_transaction(&mut self) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_begin(engine, None).map_err(AxionError::from)
+    }
+
+    pub fn begin_transaction_with_isolation(
+        &mut self,
+        isolation: IsolationLevel,
+    ) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_begin(engine, Some(isolation)).map_err(AxionError::from)
+    }
+
+    pub fn commit_transaction(&mut self) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_commit(engine).map_err(AxionError::from)
+    }
+
+    pub fn rollback_transaction(&mut self) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_rollback(engine).map_err(AxionError::from)
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_savepoint(engine, name).map_err(AxionError::from)
+    }
+
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_rollback_to_savepoint(engine, name).map_err(AxionError::from)
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        engine_release_savepoint(engine, name).map_err(AxionError::from)
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        match self.engine.as_ref() {
+            Some(Engine::Disk(engine)) => engine.in_transaction(),
+            Some(Engine::Memory(engine)) => engine.in_transaction(),
+            None => false,
+        }
+    }
+
+    /// Flushes the active engine (owned env checkpoint).
+    pub fn checkpoint(&mut self) -> Result<CheckpointStats, AxionError> {
+        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+        match engine {
+            Engine::Disk(e) => e.checkpoint_owned().map_err(AxionError::from),
+            Engine::Memory(e) => e.checkpoint_owned().map_err(AxionError::from),
+        }
+    }
+
+    /// Drops and reopens the on-disk engine, verifying that committed data
+    /// survives a close/open cycle. In-memory handles cannot be reopened.
+    pub fn reopen(&mut self) -> Result<(), AxionError> {
+        let Some(path) = self.path.clone() else {
+            return Err(AxionError::MemoryBackendNotReopenable);
+        };
+        let old = self.engine.take();
+        drop(old);
+        let env = OsEnv::new(path)?;
+        let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        self.engine = Some(Engine::Disk(engine));
+        Ok(())
+    }
+
+    pub fn is_memory(&self) -> bool {
+        matches!(self.engine.as_ref(), Some(Engine::Memory(_)))
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+macro_rules! engine_method {
+    ($engine:expr, $method:ident($($arg:expr),*)) => {
+        match $engine {
+            Engine::Disk(e) => e.$method($($arg),*),
+            Engine::Memory(e) => e.$method($($arg),*),
+        }
+    };
+}
+
+fn engine_execute(
+    engine: &mut Engine,
+    sql: &str,
+) -> Result<Vec<QueryResult>, axion_schema::SchemaError> {
+    engine_method!(engine, execute_sql(sql))
+}
+
+fn engine_list_tables(engine: &Engine) -> Result<Vec<String>, axion_schema::SchemaError> {
+    match engine {
+        Engine::Disk(e) => e.list_tables(),
+        Engine::Memory(e) => e.list_tables(),
+    }
+}
+
+fn engine_get_table(
+    engine: &Engine,
+    table: &str,
+) -> Result<TableSchema, axion_schema::SchemaError> {
+    match engine {
+        Engine::Disk(e) => e.get_table(table),
+        Engine::Memory(e) => e.get_table(table),
+    }
+}
+
+fn engine_begin(
+    engine: &mut Engine,
+    isolation: Option<IsolationLevel>,
+) -> Result<(), axion_schema::SchemaError> {
+    match isolation {
+        Some(level) => match engine {
+            Engine::Disk(e) => e.begin_transaction_with_isolation(level),
+            Engine::Memory(e) => e.begin_transaction_with_isolation(level),
+        },
+        None => match engine {
+            Engine::Disk(e) => e.begin_transaction(),
+            Engine::Memory(e) => e.begin_transaction(),
+        },
+    }
+}
+
+fn engine_commit(engine: &mut Engine) -> Result<(), axion_schema::SchemaError> {
+    engine_method!(engine, commit_transaction())
+}
+
+fn engine_rollback(engine: &mut Engine) -> Result<(), axion_schema::SchemaError> {
+    engine_method!(engine, rollback_transaction())
+}
+
+fn engine_savepoint(engine: &mut Engine, name: &str) -> Result<(), axion_schema::SchemaError> {
+    engine_method!(engine, savepoint(name))
+}
+
+fn engine_rollback_to_savepoint(
+    engine: &mut Engine,
+    name: &str,
+) -> Result<(), axion_schema::SchemaError> {
+    engine_method!(engine, rollback_to_savepoint(name))
+}
+
+fn engine_release_savepoint(
+    engine: &mut Engine,
+    name: &str,
+) -> Result<(), axion_schema::SchemaError> {
+    engine_method!(engine, release_savepoint(name))
+}

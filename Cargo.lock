@@ -320,6 +320,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "axion"
+version = "0.1.0"
+dependencies = [
+ "axion-arrow",
+ "axion-columnar",
+ "axion-ha",
+ "axion-hal",
+ "axion-lakehouse",
+ "axion-manifest",
+ "axion-pgwire",
+ "axion-schema",
+ "axion-search",
+ "axion-sql-http",
+ "axion-storage",
+ "axion-sync",
+]
+
+[[package]]
 name = "axion-arrow"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +502,14 @@ version = "0.1.0"
 dependencies = [
  "axion-hal",
  "axion-pgwire",
+ "axion-schema",
+]
+
+[[package]]
+name = "axion-manifest"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
  "axion-schema",
 ]
 

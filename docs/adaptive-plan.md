@@ -1,6 +1,9 @@
 # AxionDB Adaptive / Compiled Database Plan
 
-Status: proposed architecture and delivery plan (2026-12-25)
+Status: Phase 0/1 embedded facade + manifest core implemented (2026-12-25; see
+`docs/facade.md`); optional server/analytics/search/sync/HA crates are
+feature-gated adapters and the hybrid table/compiler/cluster phases remain
+planned. See `docs/facade.md` for implemented APIs and limits.
 Inputs: `GOAL.md`, `TOGET.md`, `docs/architecture.md`, benchmark and durability reports in `docs/`.
 
 ## 1. North Star

@@ -1,0 +1,30 @@
+[package]
+name = "axion"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded-first facade for AxionDB with compiled capability profiles"
+
+[features]
+default = []
+server = ["sql-http", "dep:axion-pgwire", "dep:axion-sql-http"]
+sql-http = ["dep:axion-sql-http"]
+search = ["dep:axion-search"]
+analytics = ["dep:axion-columnar", "dep:axion-arrow", "dep:axion-lakehouse"]
+sync = ["dep:axion-sync"]
+ha = ["dep:axion-ha"]
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-manifest = { path = "../axion-manifest" }
+axion-schema = { path = "../axion-schema" }
+axion-storage = { path = "../axion-storage" }
+axion-pgwire = { path = "../axion-pgwire", optional = true }
+axion-sql-http = { path = "../axion-sql-http", optional = true }
+axion-search = { path = "../axion-search", optional = true }
+axion-columnar = { path = "../axion-columnar", optional = true }
+axion-arrow = { path = "../axion-arrow", optional = true, default-features = false }
+axion-lakehouse = { path = "../axion-lakehouse", optional = true }
+axion-sync = { path = "../axion-sync", optional = true }
+axion-ha = { path = "../axion-ha", optional = true }
+
+[dev-dependencies]

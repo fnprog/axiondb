@@ -31,6 +31,8 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-sync-sharded` | Deterministic table-sharded multi-authority routing wrapper around `axion-sync` with fan-in reads and metadata fan-out. |
 | `axion-sync-relay` | Std-only HTTP relay tier proxying sync batches to an upstream authority. |
 | `axion-sharding` | Deterministic CRC32C shard router, multi-Raft shard-group simulator, fault injection, cross-shard two-phase-commit transactions, versioned token routing with split/move/merge resharding, and bounded-staleness follower reads. |
+| `axion-manifest` | Std-only deterministic, versioned `AxionManifest` v1: capability list, tables with existing `TableSchema` encode/decode compatibility, layout/index/projection/policy/replication/tiering/retention descriptors, canonical ordering, CRC32C checksum/fingerprint, strict decode/validation, and forward-compatible extension maps. |
+| `axion` | Embedded-first facade (`Axion::open`/`open_memory`) over `TableEngine` with SQL/query/transactions/savepoints/checkpoint/reopen, compiled capability `Profile`/`Capabilities` registry (fails closed on uncompiled features), manifest generation, and `TableProvider`/`StorageTier`/`ReplicationLog` contract prototypes. Default build is std-only; optional capabilities are feature-gated. See [docs/facade.md](docs/facade.md). |
 | `axion-schema` | Durable table catalog, typed rows, order-preserving key codec, atomic secondary indexes, and SQL engine with materialized views, `CASE`/`CAST`/arithmetic expressions in projections and `UPDATE ... SET`, aggregate expressions, scalar subqueries in projection/UPDATE, self-referential foreign keys, valid/system-time bitemporal queries, per-session interactive transactions/isolation levels, triggers, UDFs, generated columns and CDC/history. |
 | `axion-pgwire` | PostgreSQL Wire Protocol v3 frontend (`PgServer`, `serve_stream`, `PgClient`) with SCRAM-SHA-256/TLS, `COPY TO/FROM` text/CSV, extended-protocol binary result formats, scoped salted-hash API keys and tenant tokens, JWT HS256/RS256/ES256 (static JWKS or OIDC discovery) and LDAP/password authenticators (StartTLS/LDAPS/search), RBAC/table/index scopes, claim and tenant-isolation RLS, per-session transactions, deterministic quotas and QoS classes/timeouts/cancellation, audit log, `SHOW API_KEYS`/`SHOW QUOTAS`/`SHOW QOS`, std-only HTTP/JSON admin endpoints, and `CREATE SEARCH INDEX` / `SEARCH` SQL routing with RBAC and RLS-aware result filtering. |
 | `axion-sql-http` | Std-only JSON-over-HTTP SQL API over `TableEngine`: `POST /query` with positional params/max rows, `POST /query-arrow` (alias `/adbc`) deterministic Arrow IPC stream responses, `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `/tables`, `/schema`, optional token/API-key auth, read-only mode, request/result limits, SQLSTATE errors, and a minimal `axion-sql-client` CLI. |
@@ -50,10 +52,29 @@ A modular, deterministically tested Rust database engine built from the simulato
 
 ## Quickstart
 
+Embedded usage (default build is std-only, no network/server dependencies):
+
+```rust
+let mut db = axion::Axion::open("./app")?;
+db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")?;
+db.execute_sql("INSERT INTO items VALUES (1, 'widget')")?;
+let rows = db.query("SELECT name FROM items WHERE id = 1")?;
+println!("{rows:?}");
+```
+
 Run all unit tests and deterministic simulation tests (including the 100,000-op crash-recovery run):
 
 ```powershell
 cargo test --workspace
+```
+
+Capability profiles and optional feature gates (a profile that requests an uncompiled capability fails closed):
+
+```sh
+cargo test -p axion
+cargo test -p axion --features search
+cargo test -p axion --features search,sync,ha,analytics
+cargo test -p axion --features server
 ```
 
 Run the CLI simulator directly with a specific seed and operation count:
