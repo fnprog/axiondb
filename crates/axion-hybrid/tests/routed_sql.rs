@@ -308,3 +308,70 @@ fn execute_sql_routed_covers_cold_tier_and_cross_tier_parity() {
         HybridError::Unsupported(_)
     ));
 }
+
+#[test]
+fn collated_tables_route_to_row_sql_with_correct_semantics_and_materialize() {
+    let env = sim_env(99);
+    let mut hybrid = HybridTable::open(env, "db", "items").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                name TEXT COLLATE NOCASE
+            );",
+        )
+        .unwrap();
+    hybrid
+        .execute_sql(
+            "INSERT INTO items VALUES
+                (1, 'Beta'), (2, 'alpha'), (3, 'ALPHA'), (4, 'Gamma');",
+        )
+        .unwrap();
+    hybrid.refresh().unwrap();
+
+    let sql = "SELECT id FROM items WHERE name = 'ALPHA' ORDER BY id;";
+    match hybrid.plan_sql(sql).unwrap() {
+        SqlPlan::RowFallback { reason } => {
+            assert!(reason.contains("collation"), "{reason}");
+        }
+        other => panic!("expected row fallback, got {other:?}"),
+    }
+    assert!(matches!(
+        hybrid
+            .execute_sql_routed(sql, &[], ReadConsistency::Columnar)
+            .unwrap_err(),
+        HybridError::Unsupported(_)
+    ));
+    let row_oracle = {
+        let result = hybrid
+            .execute_sql_routed(sql, &[], ReadConsistency::Row)
+            .unwrap();
+        assert_eq!(result.path, ReadPath::Row);
+        rows(&result.results[0]).1
+    };
+    assert_eq!(row_oracle, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+    let routed = hybrid
+        .execute_sql_routed(sql, &[], ReadConsistency::Auto)
+        .unwrap();
+    assert_eq!(routed.path, ReadPath::Row);
+    assert_eq!(routed.reason, RouteReason::SqlIneligible);
+    assert_eq!(rows(&routed.results[0]).1, row_oracle);
+    let ordered = hybrid
+        .execute_sql_routed(
+            "SELECT id, name FROM items ORDER BY name, id;",
+            &[],
+            ReadConsistency::Auto,
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&ordered.results[0]).1,
+        vec![
+            vec![Value::Int(2), Value::Text("alpha".into())],
+            vec![Value::Int(3), Value::Text("ALPHA".into())],
+            vec![Value::Int(1), Value::Text("Beta".into())],
+            vec![Value::Int(4), Value::Text("Gamma".into())],
+        ]
+    );
+    hybrid.refresh().unwrap();
+    assert!(hybrid.verify_projection().unwrap().matches);
+}

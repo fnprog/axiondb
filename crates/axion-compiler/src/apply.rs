@@ -12,18 +12,21 @@ fn schema_error(err: SchemaError) -> CompileError {
     CompileError::Schema(err.to_string())
 }
 
-fn index_signature(schema: &TableSchema) -> Vec<(String, Vec<String>, bool)> {
-    let mut rows: Vec<(String, Vec<String>, bool)> = schema
-        .indexes
-        .iter()
-        .map(|index| {
-            let columns = index
-                .all_column_indices()
-                .map(|idx| schema.columns[idx].name.clone())
-                .collect();
-            (index.name.clone(), columns, index.unique)
-        })
-        .collect();
+fn index_signature(
+    schema: &TableSchema,
+) -> Vec<(String, Vec<String>, bool, Option<axion_schema::TextCollation>)> {
+    let mut rows: Vec<(String, Vec<String>, bool, Option<axion_schema::TextCollation>)> =
+        schema
+            .indexes
+            .iter()
+            .map(|index| {
+                let columns = index
+                    .all_column_indices()
+                    .map(|idx| schema.columns[idx].name.clone())
+                    .collect();
+                (index.name.clone(), columns, index.unique, index.collation)
+            })
+            .collect();
     rows.sort();
     rows
 }
@@ -114,15 +117,28 @@ pub fn apply_manifest<E: Environment>(
                 continue;
             }
             let column_name = &schema.columns[index.column_idx].name;
-            engine
-                .create_index(
-                    table_name,
-                    &index.name,
-                    column_name,
-                    index.unique,
-                    false,
-                )
-                .map_err(schema_error)?;
+            if index.collation.is_some() {
+                engine
+                    .create_index_with_collation(
+                        table_name,
+                        &index.name,
+                        column_name,
+                        index.collation,
+                        index.unique,
+                        false,
+                    )
+                    .map_err(schema_error)?;
+            } else {
+                engine
+                    .create_index(
+                        table_name,
+                        &index.name,
+                        column_name,
+                        index.unique,
+                        false,
+                    )
+                    .map_err(schema_error)?;
+            }
         }
     }
     Ok(())

@@ -139,7 +139,9 @@ Deliberately ineligible shapes fall back to the row SQL engine (planner returns
 functions in SELECT/WHERE/ORDER BY/HAVING, subqueries/IN/BETWEEN/LIKE, `HAVING` aggregates not
 selected, `COUNT(col)`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), `ORDER BY` source columns
 not in output, `NULL` comparison literals, multi-statement text, INSERT/UPDATE/DDL, unknown
-tables/columns, incompatible literals, and syntax errors. Ineligible SQL always falls back to
+tables/columns, incompatible literals, syntax errors, and tables with non-binary column
+collations (row SQL remains authoritative; direct analytical queries reject non-binary
+collations fail-closed while materialization still stores rows/schema CRC). Ineligible SQL always falls back to
 the authoritative row engine with `RouteReason::SqlIneligible` + `fallback_reason` (including row
 SQL errors/semantics); strict `Columnar`/`Cold` return `Unsupported`.
 

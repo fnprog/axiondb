@@ -1279,7 +1279,7 @@ fn put_bool(out: &mut Vec<u8>, value: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axion_schema::{ColumnDef, ColumnType, IndexDef};
+    use axion_schema::{TextCollation, ColumnDef, ColumnType, IndexDef};
 
     fn sample_schema(name: &str) -> TableSchema {
         TableSchema {
@@ -1294,7 +1294,9 @@ mod tests {
                     unique: true,
                     default: None,
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
                 ColumnDef {
                     name: "body".to_string(),
                     col_type: ColumnType::Text,
@@ -1303,7 +1305,9 @@ mod tests {
                     unique: false,
                     default: None,
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
             ],
             pk_idx: 0,
             indexes: vec![IndexDef {
@@ -1315,7 +1319,9 @@ mod tests {
                 jsonb_path: None,
                 expr_func: None,
                 zone_map: false,
-            }],
+
+                collation: None,
+}],
             next_index_id: 2,
             checks: Vec::new(),
             foreign_keys: Vec::new(),

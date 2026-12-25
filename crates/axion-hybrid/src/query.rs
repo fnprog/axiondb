@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_schema::{cmp_value, ColumnDef, ColumnType, TableSchema, Value};
+use axion_schema::{TextCollation, cmp_value, ColumnDef, ColumnType, TableSchema, Value};
 
 pub use axion_columnar::{AggFunc, ColumnBatch, ColumnPredicate, FilterExpr, SortKey};
 
@@ -247,6 +247,15 @@ pub(crate) fn validate_query(
     schema: &TableSchema,
     query: &AnalyticalQuery,
 ) -> HybridResult<QueryMeta> {
+    if schema
+        .columns
+        .iter()
+        .any(|col| col.collation != TextCollation::Binary)
+    {
+        return Err(HybridError::Unsupported(
+            "tables with non-binary column collations require row SQL execution".to_string(),
+        ));
+    }
     let filter_cols = match &query.filter {
         Some(expr) => validate_filter_indices(expr, schema)?,
         None => Vec::new(),
@@ -565,7 +574,9 @@ pub(crate) fn output_table_schema(columns: &[(String, ColumnType)]) -> TableSche
                 unique: false,
                 default: None,
                 generated: None,
-            })
+
+                collation: TextCollation::Binary,
+})
             .collect(),
         pk_idx: 0,
         indexes: Vec::new(),

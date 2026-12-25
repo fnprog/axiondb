@@ -880,6 +880,101 @@ impl Ord for Value {
     }
 }
 
+/// Text comparison collation.
+///
+/// `Binary` compares exact UTF-8 bytes, `NoCase` preserves SQLite-compatible
+/// ASCII-only case folding, and `UnicodeNoCase` uses a deterministic std-only
+/// Unicode simple case fold (`to_lowercase().to_uppercase()`). Locale-specific
+/// collations are intentionally unsupported and fail closed at parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum TextCollation {
+    #[default]
+    Binary,
+    NoCase,
+    UnicodeNoCase,
+}
+
+impl TextCollation {
+    pub fn parse(name: &str) -> Result<Self, SchemaError> {
+        let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "binary" | "bin" | "bytewise" => Ok(TextCollation::Binary),
+            "nocase" | "no_case" | "ascii_nocase" => Ok(TextCollation::NoCase),
+            "unicode_nocase" | "unicodenocase" | "unicode_case_insensitive" => {
+                Ok(TextCollation::UnicodeNoCase)
+            }
+            _ => Err(SchemaError::ParseError(format!(
+                "unsupported collation '{name}'; locale-specific collations are not supported (supported: BINARY, NOCASE, UNICODE_NOCASE)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextCollation::Binary => "BINARY",
+            TextCollation::NoCase => "NOCASE",
+            TextCollation::UnicodeNoCase => "UNICODE_NOCASE",
+        }
+    }
+
+    pub fn to_tag(self) -> u8 {
+        match self {
+            TextCollation::Binary => 0,
+            TextCollation::NoCase => 1,
+            TextCollation::UnicodeNoCase => 2,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self, SchemaError> {
+        match tag {
+            0 => Ok(TextCollation::Binary),
+            1 => Ok(TextCollation::NoCase),
+            2 => Ok(TextCollation::UnicodeNoCase),
+            _ => Err(SchemaError::CorruptCatalog(format!(
+                "unknown collation tag: {tag}"
+            ))),
+        }
+    }
+
+    pub fn fold_text(self, text: &str) -> String {
+        match self {
+            TextCollation::Binary => text.to_string(),
+            TextCollation::NoCase => text.to_ascii_lowercase(),
+            TextCollation::UnicodeNoCase => text.to_lowercase().to_uppercase(),
+        }
+    }
+
+    pub fn compare_text(self, a: &str, b: &str) -> Ordering {
+        match self {
+            TextCollation::Binary => a.cmp(b),
+            TextCollation::NoCase => a
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+                .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase())),
+            TextCollation::UnicodeNoCase => {
+                self.fold_text(a).cmp(&self.fold_text(b))
+            }
+        }
+    }
+}
+
+/// Compares two values using a text collation when both are TEXT.
+pub fn cmp_values_collated(a: &Value, b: &Value, collation: TextCollation) -> Ordering {
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => collation.compare_text(x, y),
+        _ => cmp_value(a, b),
+    }
+}
+
+/// Returns the grouping/ordering key representation of a value under `collation`.
+pub fn collation_key_value(value: Value, collation: TextCollation) -> Value {
+    match (value, collation) {
+        (Value::Text(text), TextCollation::Binary) => Value::Text(text),
+        (Value::Text(text), collation) => Value::Text(collation.fold_text(&text)),
+        (value, _) => value,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
     pub name: String,
@@ -890,6 +985,8 @@ pub struct ColumnDef {
     pub default: Option<Value>,
     /// SQL scalar expression for a `GENERATED ALWAYS AS (...) STORED` column.
     pub generated: Option<String>,
+    /// Default text collation for this column.
+    pub collation: TextCollation,
 }
 
 /// Catalog definition of a materialized SQL query and its column schema.
@@ -980,6 +1077,8 @@ pub struct IndexDef {
     pub expr_func: Option<String>,
     /// True for BRIN-like min/max skip indexes (no key entries; uses persisted stats).
     pub zone_map: bool,
+    /// Optional explicit index collation overriding the leading column default.
+    pub collation: Option<TextCollation>,
 }
 
 impl IndexDef {
@@ -1137,7 +1236,7 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 11;
+const SCHEMA_VERSION: u8 = 12;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
@@ -1149,6 +1248,7 @@ const SCHEMA_VERSION_V8: u8 = 8;
 const SCHEMA_VERSION_V9: u8 = 9;
 const SCHEMA_VERSION_V10: u8 = 10;
 const SCHEMA_VERSION_V11: u8 = 11;
+const SCHEMA_VERSION_V12: u8 = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyV5Layout {
@@ -1186,9 +1286,13 @@ impl TableSchema {
 
     /// Finds a single-column index on `column_idx` usable for point/range lookups.
     pub fn index_for_column(&self, column_idx: usize) -> Option<&IndexDef> {
-        self.indexes
-            .iter()
-            .find(|idx| idx.extra_column_indices.is_empty() && idx.column_idx == column_idx)
+        self.indexes.iter().find(|idx| {
+            idx.extra_column_indices.is_empty()
+                && idx.column_idx == column_idx
+                && !idx.zone_map
+                && idx.jsonb_path.is_none()
+                && idx.expr_func.is_none()
+        })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1275,6 +1379,9 @@ impl TableSchema {
                     }
                 }
             }
+            if version >= SCHEMA_VERSION_V12 {
+                buf.push(col.collation.to_tag());
+            }
         }
 
         buf.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
@@ -1310,6 +1417,15 @@ impl TableSchema {
             }
             if version >= SCHEMA_VERSION_V11 {
                 buf.push(u8::from(idx.zone_map));
+            }
+            if version >= SCHEMA_VERSION_V12 {
+                match idx.collation {
+                    None => buf.push(0),
+                    Some(collation) => {
+                        buf.push(1);
+                        buf.push(collation.to_tag());
+                    }
+                }
             }
         }
 
@@ -1425,9 +1541,12 @@ impl TableSchema {
                 }))
             }
             SCHEMA_VERSION_V6 => Self::decode_with_layout(bytes, V6_LAYOUT),
-            SCHEMA_VERSION_V7 | SCHEMA_VERSION_V8 | SCHEMA_VERSION_V9 | SCHEMA_VERSION_V10 | SCHEMA_VERSION_V11 => {
-                Self::decode_with_layout(bytes, CURRENT_LAYOUT)
-            }
+            SCHEMA_VERSION_V7
+            | SCHEMA_VERSION_V8
+            | SCHEMA_VERSION_V9
+            | SCHEMA_VERSION_V10
+            | SCHEMA_VERSION_V11
+            | SCHEMA_VERSION_V12 => Self::decode_with_layout(bytes, CURRENT_LAYOUT),
             _ => Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             )),
@@ -1492,6 +1611,11 @@ impl TableSchema {
             } else {
                 None
             };
+            let collation = if version >= SCHEMA_VERSION_V12 {
+                TextCollation::from_tag(r.read_u8()?)?
+            } else {
+                TextCollation::Binary
+            };
             columns.push(ColumnDef {
                 name: col_name,
                 col_type,
@@ -1500,6 +1624,7 @@ impl TableSchema {
                 unique,
                 default,
                 generated,
+                collation,
             });
         }
 
@@ -1555,6 +1680,19 @@ impl TableSchema {
             } else {
                 false
             };
+            let collation = if version >= SCHEMA_VERSION_V12 {
+                match r.read_u8()? {
+                    0 => None,
+                    1 => Some(TextCollation::from_tag(r.read_u8()?)?),
+                    tag => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "invalid index collation tag {tag}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
             indexes.push(IndexDef {
                 id: idx_id,
                 name: idx_name,
@@ -1564,6 +1702,7 @@ impl TableSchema {
                 jsonb_path,
                 expr_func,
                 zone_map,
+                collation,
             });
         }
 
@@ -1949,7 +2088,9 @@ mod tests {
                     unique: true,
                     default: None,
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
                 ColumnDef {
                     name: "name".to_string(),
                     col_type: ColumnType::Text,
@@ -1958,7 +2099,9 @@ mod tests {
                     unique: false,
                     default: Some(Value::Text("x".to_string())),
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
             ],
             pk_idx: 0,
             indexes: vec![IndexDef {
@@ -1970,7 +2113,9 @@ mod tests {
                 jsonb_path: None,
                 expr_func: None,
                 zone_map: false,
-            }],
+
+                collation: None,
+}],
             next_index_id: 2,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
@@ -2031,5 +2176,33 @@ mod tests {
         composite_v5.indexes[0].extra_column_indices = vec![1];
         let decoded = TableSchema::decode(&composite_v5.encode_version(5)).unwrap();
         assert_eq!(decoded, composite_v5);
+    }
+
+    #[test]
+    fn collations_roundtrip_and_decode_from_v11_defaults_to_binary() {
+        assert_eq!(TextCollation::parse("BINARY").unwrap(), TextCollation::Binary);
+        assert_eq!(TextCollation::parse("bin").unwrap(), TextCollation::Binary);
+        assert_eq!(TextCollation::parse("NOCASE").unwrap(), TextCollation::NoCase);
+        assert_eq!(
+            TextCollation::parse("unicode-nocase").unwrap(),
+            TextCollation::UnicodeNoCase
+        );
+        assert!(TextCollation::parse("en_US").is_err());
+
+        let mut schema = sample_schema();
+        schema.columns[1].collation = TextCollation::NoCase;
+        schema.indexes[0].collation = Some(TextCollation::UnicodeNoCase);
+        let decoded = TableSchema::decode(&schema.encode()).unwrap();
+        assert_eq!(decoded, schema);
+        assert_eq!(decoded.columns[1].collation, TextCollation::NoCase);
+        assert_eq!(
+            decoded.indexes[0].collation,
+            Some(TextCollation::UnicodeNoCase)
+        );
+
+        let legacy = TableSchema::decode(&schema.encode_version(11)).unwrap();
+        assert_eq!(legacy.columns[1].collation, TextCollation::Binary);
+        assert_eq!(legacy.indexes[0].collation, None);
+        assert_eq!(legacy.columns[0], schema.columns[0]);
     }
 }

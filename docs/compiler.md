@@ -152,8 +152,8 @@ generated Rust); two models mapping to the same table name are rejected.
 `TableEngine` and captures the resulting catalog schemas. This reuses the
 engine SQL parser, so supported DDL matches the engine subset: `CREATE TABLE`
 with primary key, `NOT NULL`/`NULL`, `DEFAULT`, `UNIQUE`, `CHECK`,
-`FOREIGN KEY`, `GENERATED ... STORED`, plus `CREATE [UNIQUE] INDEX` on a
-single column. All tables default to `TableLayout::Row`; `generated_rust` is
+`FOREIGN KEY`, `GENERATED ... STORED`, column `COLLATE`, plus
+`CREATE [UNIQUE] INDEX` on a single column including index `COLLATE`. All tables default to `TableLayout::Row`; `generated_rust` is
 empty for SQL input. Non-DDL statements do not contribute tables; sources
 that create no tables or are malformed are rejected.
 
@@ -161,8 +161,9 @@ that create no tables or are malformed are rejected.
 
 `apply_manifest(&mut engine, &manifest)` validates the manifest, preflights
 compatibility, creates missing tables (columns, checks, foreign keys, valid
-time), and creates non-auto single-column indexes. Existing tables must be
-structurally compatible (ids ignored); applying twice is idempotent.
+time), and creates non-auto single-column indexes (preserving explicit
+collations). Existing tables must be structurally compatible including column
+and index collations (ids ignored); applying twice is idempotent.
 Composite indexes and manifest-only descriptors (fulltext/vector/zonemap
 metadata, projections, policies, replication/tiering/retention) are not
 materialized into `TableEngine`; composite physical indexes return

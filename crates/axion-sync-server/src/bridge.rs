@@ -68,6 +68,7 @@ fn col(name: &str, col_type: ColumnType, primary_key: bool, nullable: bool) -> C
         unique: false,
         default: None,
         generated: None,
+        collation: axion_schema::TextCollation::Binary,
     }
 }
 

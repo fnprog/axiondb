@@ -28,14 +28,16 @@ Methodology:
 - SQLite is configured with ``PRAGMA foreign_keys = ON`` and
   ``PRAGMA case_sensitive_like = ON`` so FK enforcement and ASCII LIKE case
   sensitivity match AxionDB. Data is ASCII-only; locale/Unicode collation
-  differences are not asserted.
+  differences are not asserted (column/index DDL and expression ASCII COLLATE
+  NOCASE/BINARY are covered).
 - Known dialect differences are skipped with an explicit reason and reported:
   ILIKE (SQLite lacks it), typed DATE/TIMESTAMP literals (SQLite rejects
   ``DATE '...'`` syntax), raw boolean literal output (PG ``t``/``f`` vs
   SQLite ``1``/``0``), and INTERSECT ALL/EXCEPT ALL. Scalar subqueries in the
   SELECT projection list, COUNT(DISTINCT ...), ON CONFLICT expression updates
-  with ``excluded`` references, and ASCII ``COLLATE NOCASE`` expression
-  comparisons/ordering/grouping/distinct are covered in the main matrix.
+  with ``excluded`` references, ASCII ``COLLATE NOCASE`` expressions, and
+  column/index DDL ``COLLATE NOCASE``/``BINARY`` (including unique/PK/index
+  storage) are covered in the main matrix.
 
 This is a focused, non-exhaustive differential matrix, not a complete SQL
 conformance suite.
@@ -1332,6 +1334,75 @@ def build_cases() -> list[Case]:
         ordered=True,
     ))
     cases.append(Case(
+        name="collation_column_and_index_ddl",
+        category="collation",
+        notes="Column/index DDL COLLATE NOCASE/BINARY: PK/UNIQUE/index storage, "
+              "lookups, ORDER/GROUP/DISTINCT/MIN/MAX, CHECK, joins and DML.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cs_colcoll ("
+                "id TEXT PRIMARY KEY COLLATE NOCASE, "
+                "name TEXT COLLATE NOCASE UNIQUE, "
+                "tag TEXT COLLATE NOCASE, "
+                "code TEXT COLLATE BINARY)"
+            ),
+            exec_step(
+                "CREATE INDEX idx_cs_colcoll_tag ON cs_colcoll (tag COLLATE NOCASE)"
+            ),
+            exec_step(
+                "CREATE UNIQUE INDEX ux_cs_colcoll_code_ci ON cs_colcoll (code COLLATE NOCASE)"
+            ),
+            exec_step(
+                "INSERT INTO cs_colcoll VALUES "
+                "('A1', 'Alice', 'Red', 'X1'), "
+                "('b2', 'Bob', 'blue', 'x2'), "
+                "('C3', 'Carol', 'RED', 'Z3'), "
+                "('d4', 'Dave', NULL, 'w4')"
+            ),
+            expect_error_step("INSERT INTO cs_colcoll VALUES ('a1', 'Other', 'r', 'q1')"),
+            expect_error_step("INSERT INTO cs_colcoll VALUES ('E5', 'alice', 'r', 'q2')"),
+            expect_error_step("INSERT INTO cs_colcoll VALUES ('E6', 'Eve', 'r', 'x1')"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE id = 'a1'"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE name = 'ALICE'"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE code COLLATE NOCASE = 'x1'"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE code = 'x1'"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE name IN ('alice', 'bob') ORDER BY id"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE tag BETWEEN 'a' AND 's' ORDER BY id"),
+            Step(sql="SELECT id FROM cs_colcoll ORDER BY name"),
+            Step(sql="SELECT id, tag FROM cs_colcoll ORDER BY tag, id"),
+            Step(sql="SELECT DISTINCT tag FROM cs_colcoll ORDER BY tag"),
+            Step(sql="SELECT COUNT(*) AS n, MIN(name) AS mn, MAX(name) AS mx "
+                      "FROM cs_colcoll GROUP BY tag ORDER BY n DESC, mn"),
+            Step(sql="SELECT COUNT(DISTINCT tag) AS n FROM cs_colcoll"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE tag = 'red' ORDER BY id"),
+            exec_step("UPDATE cs_colcoll SET tag = 'Green' WHERE name = 'bob'"),
+            Step(sql="SELECT id, tag FROM cs_colcoll ORDER BY id"),
+            exec_step("UPDATE cs_colcoll SET name = 'BOB' WHERE id = 'b2'"),
+            expect_error_step("UPDATE cs_colcoll SET name = 'ALICE' WHERE id = 'c3'"),
+            Step(sql="SELECT id, name, tag FROM cs_colcoll ORDER BY id"),
+            exec_step("DELETE FROM cs_colcoll WHERE name = 'carol'"),
+            Step(sql="SELECT id FROM cs_colcoll ORDER BY id"),
+            exec_step(
+                "CREATE TABLE cs_col_join (id INT PRIMARY KEY, code TEXT COLLATE NOCASE)"
+            ),
+            exec_step("INSERT INTO cs_col_join VALUES (10, 'x1'), (20, 'z3')"),
+            Step(sql="SELECT j.id, c.id FROM cs_col_join j "
+                      "JOIN cs_colcoll c ON j.code = c.code ORDER BY j.id"),
+            exec_step(
+                "CREATE TABLE cs_col_check (id INT PRIMARY KEY, "
+                "name TEXT COLLATE NOCASE CHECK (name = 'ok'))"
+            ),
+            exec_step("INSERT INTO cs_col_check VALUES (1, 'OK')"),
+            expect_error_step("INSERT INTO cs_col_check VALUES (2, 'bad')"),
+            exec_step("ALTER TABLE cs_colcoll ADD COLUMN alias TEXT COLLATE NOCASE"),
+            exec_step("INSERT INTO cs_colcoll (id, name, tag, code, alias) "
+                      "VALUES ('E7', 'Eve', 'red', 'Y7', 'MiXeD')"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE alias = 'mixed'"),
+            Step(sql="SELECT id FROM cs_colcoll WHERE tag = 'RED' ORDER BY id"),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
         name="self_referential_foreign_key_actions",
         category=cat,
         notes="Self-referential FKs: batch insert cycles, ON DELETE CASCADE, ON UPDATE CASCADE.",
@@ -2382,7 +2453,8 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
             "unordered result rows sorted canonically.",
             "Materialized views: Axion CREATE/REFRESH MATERIALIZED VIEW compared against a "
             "plain SQLite VIEW queried after each Axion refresh.",
-            "Not asserted: non-ASCII/locale collation (ASCII NOCASE is asserted), typed "
+            "Not asserted: non-ASCII/locale collation (ASCII NOCASE and column/index DDL "
+            "COLLATE NOCASE/BINARY are asserted; UNICODE_NOCASE is Axion-only), typed "
             "DATE/TIMESTAMP literal syntax, ILIKE, INTERSECT ALL/EXCEPT ALL, raw boolean "
             "literal output, multi-argument COUNT(DISTINCT ...).",
             "With --fuzz the same normalization/dialect rules apply to deterministic generated "
