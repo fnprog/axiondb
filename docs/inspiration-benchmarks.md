@@ -1,4 +1,4 @@
-# Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero)
+# Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero, DuckDB Columnar)
 
 This document records reproducible local benchmarks of AxionDB features inspired by external
 systems, run sequentially on the same Linux host:
@@ -15,6 +15,9 @@ systems, run sequentially on the same Linux host:
 5. **Zero/Mono/Replicache-style local-first sync**:
    A real `@rocicorp/zero` 1.13.0 stack (Postgres logical replication + `zero-cache` + Node
    API/client) vs Axion `axion-sync` `SyncAuthority`/`Replica` wire roundtrips.
+6. **DuckDB-style columnar/analytics and Parquet**:
+   DuckDB embedded Python and PyArrow Parquet vs Axion `axion-columnar` vectorized operators
+   and feature-gated `axion-arrow` Parquet export/import on a deterministic 100k/1M-row dataset.
 
 All generated JSON/Markdown reports stayed outside the repository; the tables below are the
 observed run summaries. These are small local engineering baselines, not hardware-independent
@@ -571,6 +574,198 @@ query endpoint must match the request pathname because zero-cache appends query 
   tests, no byte accounting for Zero, and no browser IndexedDB client** (Zero used its supported
   `kvStore:'mem'` Node mode). Both use loopback and temporary local storage on this host;
   observed latencies are local engineering baselines, not production claims.
+
+## 6. DuckDB Columnar/Analytical & Parquet vs Axion Columnar
+
+### Commands
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-columnar \
+cargo build --release -p axion-columnar --bin columnar_bench
+
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/tmp/opencode/axion-t-columnar \
+cargo build --release -p axion-arrow --features parquet --bin parquet_bench
+
+/tmp/opencode/axion-t-columnar/release/columnar_bench --self-check
+/tmp/opencode/axion-t-columnar/release/parquet_bench --self-check
+
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_columnar.py --self-check
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_columnar.py \
+  --columnar-bench-bin /tmp/opencode/axion-t-columnar/release/columnar_bench \
+  --parquet-bench-bin /tmp/opencode/axion-t-columnar/release/parquet_bench \
+  --rows-list 100000,1000000 --repeat 10 --k 100 \
+  --json-out /tmp/opencode/insp-columnar.json \
+  --markdown-out /tmp/opencode/insp-columnar.md
+```
+
+The observed run below used release Rust binaries built with the same
+`CARGO_TARGET_DIR` and Python 3.13.3 from
+`/home/eva/.local/share/uv/tools/harlequin/bin/python` with DuckDB 1.5.5,
+PyArrow 21.0.0, and NumPy 2.2.6 (the requested `/tmp/opencode/insp-venv` path
+was absent in this environment; its imports were available in this Python).
+The harness accepts `--columnar-bench-bin`/`--parquet-bench-bin` paths and
+leaves generated JSON/Markdown reports outside the repository.
+
+### Methodology
+
+- **Shared deterministic dataset** (`columnar-v1`, no RNG state): `N` rows with
+  `id=i` (`0..N-1`), `grp=i%64`, `val=(((i*37)%1000)-500)/8` (exact dyadic
+  multiples of `1/8`, so float sums/min/max are order-independent within this
+  range), `qty=((i*17)%29)-14`, `category="Cat-%02d"%(i%16)`, and
+  `payload="payload-%08d-%04x"%(i,(i*2654435761)&0xffff)`. The Python generator,
+  Rust `columnar_bench`/`parquet_bench`, and DuckDB table were cross-checked by
+  dataset CRC32 (`9c3f3ee5` at 100k, `053622b7` at 1M) and by full result
+  checksums; all timed operation checksums matched across engines.
+- **Axion columnar** (`axion-columnar` release bin `columnar_bench`, std-only
+  in-process Rust): builds an in-memory `ColumnBatch` with Arrow-layout columns
+  (`id/grp/qty` `Int64`, `val` `Float64`, `category/payload` `Utf8` offsets+bytes,
+  packed validity bitmap; no nulls in this dataset). Timed operations:
+  `filter_batch_expr` with `grp < 32 AND val >= 0 AND category <> 'Cat-03'`;
+  `hash_group_by_aggregate` by `grp` (`COUNT, SUM(val), SUM(qty), MIN(val),
+  MAX(val)`); `sort_indices` by `val DESC, id ASC`; `top_k(100)` with the same
+  keys; `hash_join_indices` inner-joining left `id` to a deterministic right
+  table (`rid=i*4`, `tag="tag-%02d"%(i%16)`, `N/4` rows); `project_batch` with
+  `val*qty+id`, `lower(category)`, `qty+1`, `COALESCE(qty,0)`. `.axcol` storage
+  times `write_segment` (atomic temp+rename+fsync with CRC32C, via `OsEnv` in a
+  temporary directory), full `read_segment`, and projected
+  `read_segment_projected(["id","val"])`; roundtrip equality was checked.
+- **Axion Parquet** (`axion-arrow` release bin `parquet_bench`, compiled with the
+  off-by-default `parquet` feature: existing `arrow`/`parquet`/`bytes`/`snap`
+  feature dependencies, no new crates): `export_column_batch_parquet` with SNAPPY
+  compression, 65,536-row row groups, statistics enabled, and `axion.format_version`
+  metadata; separate timing for in-memory export bytes and export+file write;
+  `parquet_to_column_batch` import, whole-batch equality and dataset CRC32
+  verification. `parquet_file_summary` reported row groups/stats.
+- **DuckDB** (embedded Python in-process, `duckdb.connect()`, `SET threads=1`,
+  autocommit): in-memory `t` table created from the PyArrow table and `dim` built
+  in SQL. Timed SQL: filter aggregate (`COUNT/SUM` after `WHERE`); `GROUP BY grp
+  ORDER BY grp` aggregate; full `ORDER BY val DESC, id ASC` fetched with Arrow
+  (`fetch_arrow_table`/`to_arrow_table`, so Arrow materialization is included);
+  `ORDER BY ... LIMIT 100`; hash join `t JOIN dim` aggregate; projection
+  expression query with scalar verification aggregation (no 1M-row Python
+  transfer); Parquet `COPY ... (FORMAT PARQUET, COMPRESSION SNAPPY,
+  ROW_GROUP_SIZE 65536)`, and read verification via `read_parquet` aggregates.
+- **PyArrow** (21.0.0 in-process): Parquet `pq.write_table(..., compression=
+  "snappy", row_group_size=65536)` and `pq.read_table` on the same Arrow table,
+  verified by table equality.
+- **Timing/checksums**: sequential single process, `repeat=10` operations per
+  point, nearest-rank p50/p95/p99 from per-operation wall-clock ms; checksums
+  are FNV-1a-64 over canonical integer/float/text encodings or dataset CRC32
+  (zlib/IEEE CRC32 over column-major buffers), verified against independently
+  computed Python expectations and cross-checked between Axion and DuckDB. The
+  operation order is fixed and all verification is untimed.
+
+### Observed core results (Linux x86_64, release, 2026-12-25)
+
+| N | Engine | Operation | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Checksum | Verify |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| 100,000 | axion-columnar | filter | 634.63 | 1.5558 | 1.6577 | 1.6577 | `c7170881d03d30b0` | OK |
+| 100,000 | axion-columnar | group_by | 268.06 | 3.5200 | 5.3465 | 5.3465 | `01b8691efd3bfe15` | OK |
+| 100,000 | axion-columnar | sort_full | 31.05 | 30.7388 | 41.6168 | 41.6168 | `2281ab0aa23b6a7a` | OK |
+| 100,000 | axion-columnar | top_k | 494.39 | 1.9885 | 2.3110 | 2.3110 | `34cfd7bf7f3491e2` | OK |
+| 100,000 | axion-columnar | hash_join | 508.36 | 1.8234 | 2.4291 | 2.4291 | `9441e7d606bc75b5` | OK |
+| 100,000 | axion-columnar | projection | 122.98 | 7.7505 | 10.2650 | 10.2650 | `c404af6d1a211a9e` | OK |
+| 100,000 | duckdb | filter | 350.34 | 2.3434 | 4.2849 | 4.2849 | `c7170881d03d30b0` | OK |
+| 100,000 | duckdb | group_by | 267.32 | 3.5597 | 5.0851 | 5.0851 | `01b8691efd3bfe15` | OK |
+| 100,000 | duckdb | sort_full | 77.96 | 12.2790 | 16.2708 | 16.2708 | `2281ab0aa23b6a7a` | OK |
+| 100,000 | duckdb | top_k | 346.29 | 3.2190 | 3.9610 | 3.9610 | `34cfd7bf7f3491e2` | OK |
+| 100,000 | duckdb | hash_join | 237.98 | 3.2617 | 6.3603 | 6.3603 | `9441e7d606bc75b5` | OK |
+| 100,000 | duckdb | projection | 99.54 | 10.2461 | 11.6481 | 11.6481 | `c404af6d1a211a9e` | OK |
+| 1,000,000 | axion-columnar | filter | 64.58 | 14.4228 | 18.7439 | 18.7439 | `683954e71097fe15` | OK |
+| 1,000,000 | axion-columnar | group_by | 33.39 | 25.4841 | 53.4882 | 53.4882 | `841d2e28f92e701e` | OK |
+| 1,000,000 | axion-columnar | sort_full | 2.89 | 332.7753 | 400.9234 | 400.9234 | `19894f1918644284` | OK |
+| 1,000,000 | axion-columnar | top_k | 69.67 | 14.1179 | 15.9577 | 15.9577 | `34cfd7bf7f3491e2` | OK |
+| 1,000,000 | axion-columnar | hash_join | 78.93 | 12.5078 | 13.8054 | 13.8054 | `b40de37365ce7b7d` | OK |
+| 1,000,000 | axion-columnar | projection | 25.71 | 37.8742 | 44.1516 | 44.1516 | `920d5974d0cf8ec0` | OK |
+| 1,000,000 | duckdb | filter | 91.10 | 10.3712 | 14.8401 | 14.8401 | `683954e71097fe15` | OK |
+| 1,000,000 | duckdb | group_by | 105.56 | 9.4733 | 9.8630 | 9.8630 | `841d2e28f92e701e` | OK |
+| 1,000,000 | duckdb | sort_full | 13.10 | 74.3884 | 86.1111 | 86.1111 | `19894f1918644284` | OK |
+| 1,000,000 | duckdb | top_k | 109.11 | 9.2408 | 9.6408 | 9.6408 | `34cfd7bf7f3491e2` | OK |
+| 1,000,000 | duckdb | hash_join | 30.20 | 34.5407 | 46.2384 | 46.2384 | `b40de37365ce7b7d` | OK |
+| 1,000,000 | duckdb | projection | 9.74 | 100.2292 | 120.3964 | 120.3964 | `920d5974d0cf8ec0` | OK |
+
+Axion `.axcol` storage (same dataset; temporary `OsEnv` directory on tmpfs-backed `/tmp`):
+
+| N | Operation | Size (bytes) | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Checksum | Verify |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 100,000 | axcol_write | 6,775,216 | 152.37 | 6.4368 | 7.7452 | 7.7452 | `7f867a89b489bad8` | OK |
+| 100,000 | axcol_read | 6,775,216 | 197.25 | 4.8701 | 6.5433 | 6.5433 | `7f867a89b489bad8` | OK |
+| 100,000 | axcol_read_projected | 6,775,216 | 295.96 | 3.3960 | 3.6720 | 3.6720 | `7f867a89b489bad8` | OK |
+| 1,000,000 | axcol_write | 67,750,216 | 16.58 | 59.2914 | 64.0376 | 64.0376 | `3eca4e2bdd1bcc10` | OK |
+| 1,000,000 | axcol_read | 67,750,216 | 20.18 | 43.4210 | 62.9929 | 62.9929 | `3eca4e2bdd1bcc10` | OK |
+| 1,000,000 | axcol_read_projected | 67,750,216 | 28.23 | 34.2113 | 41.5835 | 41.5835 | `3eca4e2bdd1bcc10` | OK |
+
+Parquet export/import (SNAPPY, row group 65,536, statistics on; sizes are per-engine file sizes):
+
+| N | Engine | Operation | Size (bytes) | Ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Verify |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 100,000 | duckdb | parquet_export_snappy | 1,450,233 | 32.04 | 32.1644 | 34.2954 | 34.2954 | OK |
+| 100,000 | duckdb | parquet_import_snappy | 1,450,233 | 71.59 | 13.3941 | 16.9431 | 16.9431 | OK |
+| 100,000 | pyarrow | parquet_export_snappy | 1,796,890 | 34.51 | 27.5426 | 37.3139 | 37.3139 | OK |
+| 100,000 | pyarrow | parquet_import_snappy | 1,796,890 | 41.20 | 17.0780 | 56.9664 | 56.9664 | OK |
+| 100,000 | axion-arrow | parquet_export_snappy | 1,792,718 | 35.39 | 24.2025 | 46.1112 | 46.1112 | OK |
+| 100,000 | axion-arrow | parquet_export_file_snappy | 1,792,718 | 42.61 | 22.2649 | 32.7022 | 32.7022 | OK |
+| 100,000 | axion-arrow | parquet_import_snappy | 1,792,718 | 18.09 | 48.8738 | 70.6212 | 70.6212 | OK |
+| 1,000,000 | duckdb | parquet_export_snappy | 14,458,878 | 6.17 | 150.3870 | 207.4729 | 207.4729 | OK |
+| 1,000,000 | duckdb | parquet_import_snappy | 14,458,878 | 15.03 | 66.4925 | 70.0013 | 70.0013 | OK |
+| 1,000,000 | pyarrow | parquet_export_snappy | 17,699,134 | 6.16 | 162.7429 | 164.3169 | 164.3169 | OK |
+| 1,000,000 | pyarrow | parquet_import_snappy | 17,699,134 | 12.28 | 53.6298 | 180.1394 | 180.1394 | OK |
+| 1,000,000 | axion-arrow | parquet_export_snappy | 17,685,164 | 4.86 | 201.2052 | 241.3744 | 241.3744 | OK |
+| 1,000,000 | axion-arrow | parquet_export_file_snappy | 17,685,164 | 5.52 | 173.3397 | 214.6273 | 214.6273 | OK |
+| 1,000,000 | axion-arrow | parquet_import_snappy | 17,685,164 | 2.64 | 371.2682 | 432.5698 | 432.5698 | OK |
+
+Axion Parquet row groups at N=100,000: 2 (`[65536, 34464]`); at N=1,000,000:
+16 (`15 × 65536 + 16960`), all with column statistics. DuckDB was faster on
+full sort at both sizes and on group-by/top-K/filter at 1M; Axion was faster
+on filter/projection/hash join and top-K at 100k (and join at both sizes).
+DuckDB Parquet files were ~19% smaller at 100k/1M (its writer uses its own
+dictionary/encoding choices), while Axion Parquet import was slower than
+DuckDB/PyArrow import (pure-Rust decode path); these are measurements of the
+current implementations, not a prediction of tuned behavior.
+
+### Comparison context and caveats
+
+- **Stack and feature flags**: Axion `columnar_bench` is a std-only release Rust
+  binary calling columnar operators in-process on a RAM `ColumnBatch`; its
+  `.axcol` paths use `OsEnv` file I/O (fsync+rename) under a temporary directory.
+  `parquet_bench` is also a release Rust in-process binary but requires the
+  off-by-default `axion-arrow` `parquet` feature (Arrow/Parquet crates and
+  SNAPPY); it is not part of default workspace builds/tests. DuckDB/PyArrow are
+  embedded in CPython and reach the dataset through Arrow/Python; DuckDB SQL
+  planning/execution and result conversion are included in its wall-clock
+  latencies, while Axion measures direct operator calls without SQL parsing or
+  Python conversion.
+- **Async/asymmetry in operations**: Axion filter/sort/top-K return row-index
+  selections or batches, while DuckDB returns SQL aggregates, materialized
+  Arrow arrays, or rows; DuckDB projection uses a scalar verification aggregate
+  over projected expressions instead of transferring 1M rows to Python, while
+  Axion materializes all four projected columns. Parquet Axion export measures
+  in-memory output bytes (and a separate export+file-write row); DuckDB/PyArrow
+  writes return only after writing a temporary file. Axion `.axcol` is an
+  internal CRC32C-framed format, not Parquet; no lakehouse append/branching was
+  included here (existing lakehouse benchmarks cover object-store manifests).
+- **Data types and verification**: Axion uses Arrow-layout `Int64`/`Float64`/
+  `Utf8` columns with validity bitmaps; DuckDB uses `BIGINT`/`DOUBLE`/`VARCHAR`;
+  PyArrow uses `int64`/`float64`/`string`. The dataset has no nulls and uses
+  exact dyadic float values (`1/8` grid), so aggregate checksums are exact and
+  engine-independent; this is intentionally easier than arbitrary float
+  workloads. Dataset CRC32 and every operation checksum matched across Axion,
+  DuckDB, and independently computed Python expectations; row-group/statistics
+  metadata and Parquet tables were verified on read.
+- **Durability and storage**: All temporary files live under `/tmp` (tmpfs on
+  this host), so `.axcol` fsync/rename and Parquet file write costs are tmpfs
+  costs, not physical disk or crash-consistent storage measurements. DuckDB's
+  benchmark table is in-memory; Axion `.axcol` and Parquet files are temporary
+  and deleted by the harness; no recovery, compaction, concurrent writers,
+  remote object store, encryption, or crash fault injection was tested. No
+  compression sweep (uncompressed/zstd/etc.), no TPC-H SF dataset/queries
+  (Q1/Q3/Q5/Q6/Q14/Q19), and no multi-threaded/parallel benchmark was run here;
+  those would be separate, more SQL/planner-dependent comparisons.
+- **Host variance**: Shared-host sequential runs with 10 repeats; p95/p99 are
+  nearest-rank and coarse at 10 samples. Results are local engineering baselines
+  and should be re-run pinned to hardware/builds before drawing broader claims.
 
 ## Summary
 

@@ -613,12 +613,12 @@ Inserted-row throughput (`rows/s`) from the 10k run:
   repository; `python3 scripts/bench_inspirations_sql.py --self-check` validates plan determinism
   and normalization/percentile helpers with stdlib only.
 
-## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero, Meilisearch, Qdrant)
+## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero, DuckDB Columnar, Meilisearch, Qdrant)
 
-Seven additional reproducible sequential harnesses benchmark features borrowed from other
-databases/search systems on this Linux host; full methodology, commands, observed results, and
-limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md) (Meilisearch and
-Qdrant additions are in Appendix A).
+Eight additional reproducible sequential harnesses benchmark features borrowed from other
+databases/search/analytics systems on this Linux host; full methodology, commands, observed
+results, and limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md)
+(Meilisearch and Qdrant additions are in Appendix A).
 
 - **`scripts/bench_inspirations_ledger.py`** — TigerBeetle native ledger (`tigerbeetle format`/
   `start --development` single node on a temporary `/dev/shm` file, driven through the
@@ -694,6 +694,25 @@ Qdrant additions are in Appendix A).
   states verified. Caveat: in-process Rust state machine vs full Node/WebSocket/HTTP/
   zero-cache/Postgres stack; no standalone Replicache/Mono benchmark, no multi-client/concurrency/
   offline testing; Zero query hydration is one sample per N after untimed seed/replication warmup.
+- **`scripts/bench_inspirations_columnar.py` + `crates/axion-columnar/src/bin/columnar_bench.rs`
+  + `crates/axion-arrow/src/bin/parquet_bench.rs`** — deterministic `columnar-v1` dataset
+  (N=100k/1M; `id,grp,val,qty,category,payload`) comparing DuckDB 1.5.5 embedded Python
+  (`SET threads=1`) and optional PyArrow 21.0.0 Parquet against in-process Rust
+  `axion-columnar` release bin (vectorized filter, grouped aggregate, full sort/top-K, hash
+  join, expression projection, `.axcol` write/read/projected read over temporary `OsEnv`) and
+  feature-gated `axion-arrow` `parquet` bin (SNAPPY export/import, 65,536-row groups,
+  statistics). Dataset CRC32 (`9c3f3ee5`/`053622b7`) and all operation checksums verified
+  across engines and independent Python expectations. Observed 100k/1M p50: Axion `.axcol`
+  write `6.44`/`59.29 ms` (6.78/67.75 MB) and read `4.87`/`43.42 ms`; filter Axion
+  `1.56`/`14.42 ms` vs DuckDB `2.34`/`10.37 ms`; group-by `3.52`/`25.48 ms` vs `3.56`/`9.47 ms`;
+  full sort `30.74`/`332.78 ms` vs `12.28`/`74.39 ms`; top-K `1.99`/`14.12 ms` vs
+  `3.22`/`9.24 ms`; hash join `1.82`/`12.51 ms` vs `3.26`/`34.54 ms`; projection
+  `7.75`/`37.87 ms` vs `10.25`/`100.23 ms`. Parquet SNAPPY sizes at 1M: DuckDB `14.46 MB`,
+  PyArrow `17.70 MB`, Axion `17.69 MB`; export file p50 `150.39`/`162.74`/`173.34 ms` and
+  import `66.49`/`53.63`/`371.27 ms` (DuckDB/PyArrow/Axion). Caveats: cross-stack
+  Python/SQL/Arrow conversion vs direct Rust calls, projection/SQL aggregate asymmetry,
+  tmpfs-only temporary files, no TPC-H/concurrency/durability tests; full methodology and
+  tables in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
 
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
