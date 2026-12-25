@@ -55,8 +55,12 @@ pub use online_backup::{
 use online_backup::{EngineOnlineBackup, OnlineBackupHook};
 pub use protocol::{
     serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
+    DEFAULT_MAX_PENDING_QUERIES,
 };
 use protocol::{serve_stream_with_committer_config, GroupCommitter};
+
+/// Production CLI default for the in-memory audit ring (newest records kept).
+pub const DEFAULT_AUDIT_MAX_ENTRIES: usize = 10_000;
 
 pub struct PgServer<E: Environment + Send + 'static> {
     listener: TcpListener,
@@ -172,6 +176,8 @@ fn validate_reload_config(
     check_immutable!(quota_file);
     check_immutable!(metrics_file);
     check_immutable!(max_connections);
+    check_immutable!(audit_max_entries);
+    check_immutable!(max_pending_queries);
     check_immutable!(read_timeout);
     check_immutable!(write_timeout);
     check_immutable!(idle_timeout);
@@ -212,6 +218,21 @@ impl<E: Environment + Send + 'static> PgServer<E> {
     {
         crate::admin_auth::validate_admin_auth(&config.admin_token, &config.admin_tokens)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        if config.audit_max_entries == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit_max_entries must be > 0",
+            ));
+        }
+        if config.max_pending_queries == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_pending_queries must be > 0",
+            ));
+        }
+        let max_pending_queries = config
+            .max_pending_queries
+            .unwrap_or(DEFAULT_MAX_PENDING_QUERIES);
         let listener = TcpListener::bind(addr)?;
         let metrics = Arc::new(Metrics::new());
 
@@ -225,13 +246,16 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
         let audit = if let Some(path) = config.audit_file.clone() {
             let mut log = AuditLog::new();
+            log.set_max_entries(config.audit_max_entries);
             if path.exists() {
                 log.load_jsonl_file(&path)?;
             }
             log.set_file_path(&path);
             Arc::new(log)
         } else {
-            Arc::new(AuditLog::new())
+            let log = AuditLog::new();
+            log.set_max_entries(config.audit_max_entries);
+            Arc::new(log)
         };
 
         if let Some(path) = config.api_keys_file.clone() {
@@ -269,6 +293,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             Arc::clone(&engine),
             Arc::clone(&metrics),
             Arc::clone(&active_connections),
+            max_pending_queries,
         );
         let online_backup: Option<Arc<dyn OnlineBackupHook>> =
             match config.online_backup.as_ref() {

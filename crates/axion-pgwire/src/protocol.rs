@@ -656,6 +656,10 @@ fn resolve_result_formats(codes: &[i16], columns: usize) -> Result<Vec<i16>, Str
 
 type ExecOutcome = (Result<Vec<QueryResult>, SchemaError>, u8);
 
+pub const DEFAULT_MAX_PENDING_QUERIES: usize = 1024;
+/// Cap the engine-lock hold of one group-commit batch while keeping FIFO batching fair.
+const MAX_GROUP_BATCH_JOBS: usize = 64;
+
 struct CommitJob {
     session: u64,
     sql: String,
@@ -668,6 +672,8 @@ struct CommitQueue {
     jobs: VecDeque<CommitJob>,
     closed: bool,
     in_flight: bool,
+    /// Jobs currently held by the committer/direct path but not yet completed.
+    in_flight_jobs: usize,
 }
 
 struct CommitterShared {
@@ -693,6 +699,7 @@ impl Drop for CommitterControl {
 
 struct InFlightGuard {
     shared: Arc<CommitterShared>,
+    metrics: Arc<Metrics>,
 }
 
 impl Drop for InFlightGuard {
@@ -703,6 +710,12 @@ impl Drop for InFlightGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.in_flight = false;
+        queue.in_flight_jobs = 0;
+        self.metrics.set(
+            "pgwire_query_queue_depth",
+            &[],
+            queue.jobs.len() as u64,
+        );
         self.shared.cv.notify_all();
     }
 }
@@ -716,6 +729,7 @@ pub(crate) struct GroupCommitter<E: Environment> {
     metrics: Arc<Metrics>,
     engine: Arc<Mutex<TableEngine<E>>>,
     active_connections: Arc<AtomicUsize>,
+    max_pending_queries: usize,
 }
 
 impl<E: Environment> Clone for GroupCommitter<E> {
@@ -725,6 +739,7 @@ impl<E: Environment> Clone for GroupCommitter<E> {
             metrics: Arc::clone(&self.metrics),
             engine: Arc::clone(&self.engine),
             active_connections: Arc::clone(&self.active_connections),
+            max_pending_queries: self.max_pending_queries,
         }
     }
 }
@@ -738,12 +753,24 @@ where
         engine: Arc<Mutex<TableEngine<E>>>,
         metrics: Arc<Metrics>,
         active_connections: Arc<AtomicUsize>,
+        max_pending_queries: usize,
     ) -> Self {
+        metrics.set(
+            "pgwire_query_queue_depth",
+            &[],
+            0,
+        );
+        metrics.set(
+            "pgwire_query_queue_limit",
+            &[],
+            max_pending_queries as u64,
+        );
         let shared = Arc::new(CommitterShared {
             queue: Mutex::new(CommitQueue {
                 jobs: VecDeque::new(),
                 closed: false,
                 in_flight: false,
+                in_flight_jobs: 0,
             }),
             cv: Condvar::new(),
         });
@@ -759,6 +786,7 @@ where
             metrics,
             engine,
             active_connections,
+            max_pending_queries,
         }
     }
 
@@ -795,6 +823,7 @@ where
         enum Route {
             Direct,
             Queued(mpsc::Receiver<ExecOutcome>),
+            Rejected,
         }
         let route = {
             let mut queue = self
@@ -820,7 +849,11 @@ where
                 && !queue.in_flight
             {
                 queue.in_flight = true;
+                queue.in_flight_jobs = 1;
+                self.metrics.set("pgwire_query_queue_depth", &[], 1);
                 Route::Direct
+            } else if queue.jobs.len() + queue.in_flight_jobs >= self.max_pending_queries {
+                Route::Rejected
             } else {
                 let (tx, rx) = mpsc::sync_channel(1);
                 queue.jobs.push_back(CommitJob {
@@ -830,6 +863,9 @@ where
                     class,
                     reply: tx,
                 });
+                let depth = queue.jobs.len() + queue.in_flight_jobs;
+                self.metrics
+                    .set("pgwire_query_queue_depth", &[], depth as u64);
                 self.control.shared.cv.notify_one();
                 Route::Queued(rx)
             }
@@ -844,6 +880,7 @@ where
                 ]);
                 let _flight = InFlightGuard {
                     shared: Arc::clone(&self.control.shared),
+                    metrics: Arc::clone(&self.metrics),
                 };
                 let outcome = match self.engine.lock() {
                     Ok(mut guard) => Self::execute_single_locked(&mut guard, session, sql, filters),
@@ -881,6 +918,25 @@ where
                     )
                 })
             }
+            Route::Rejected => {
+                self.metrics.inc_many(&[
+                    ("pgwire_queries_total", &[], 1),
+                    ("pgwire_queries_by_class_total", &[("class", class.as_str())], 1),
+                    ("pgwire_query_errors_total", &[], 1),
+                    (
+                        "pgwire_query_queue_rejections_total",
+                        &[("reason", "queue_full"), ("class", class.as_str())],
+                        1,
+                    ),
+                ]);
+                (
+                    Err(SchemaError::Overloaded(format!(
+                        "too many pending queries; query queue full (max_pending_queries={})",
+                        self.max_pending_queries
+                    ))),
+                    b'I',
+                )
+            }
         }
     }
 }
@@ -910,7 +966,14 @@ fn committer_loop<E>(
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     continue;
                 }
-                let mut jobs: Vec<CommitJob> = queue.jobs.drain(..).collect();
+                let take = queue.jobs.len().min(MAX_GROUP_BATCH_JOBS);
+                let mut jobs: Vec<CommitJob> = queue.jobs.drain(..take).collect();
+                queue.in_flight_jobs = jobs.len();
+                metrics.set(
+                    "pgwire_query_queue_depth",
+                    &[],
+                    (queue.jobs.len() + queue.in_flight_jobs) as u64,
+                );
                 // Higher service classes are executed first within each group-commit batch.
                 jobs.sort_by(|a, b| b.class.priority().cmp(&a.class.priority()));
                 queue.in_flight = true;
@@ -919,6 +982,7 @@ fn committer_loop<E>(
         };
         let _flight = InFlightGuard {
             shared: Arc::clone(&shared),
+            metrics: Arc::clone(&metrics),
         };
         metrics.inc_many(&[
             ("group_commit_batches_total", &[], 1),

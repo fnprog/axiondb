@@ -142,9 +142,11 @@ pub(crate) fn print_usage() {
          \t--require-auth       Refuse startup unless SCRAM users, JWT/OIDC, or LDAP auth is configured\n\
          \t--api-keys-file <path>            Durable API-key state JSON file (loaded at bind, persisted atomically)\n\
          \t--audit-file <path>               Durable audit JSONL file (appended durably per record)\n\
+         \t--audit-max-entries <n>           Max in-memory audit ring entries (> 0, default 10000; file append keeps all)\n\
          \t--quota-file <path>               Durable quota state JSON file (loaded/flushed on resets/shutdown)\n\
          \t--metrics-file <path>             Durable metrics snapshot JSON file (loaded/flushed on shutdown)\n\
          \t--max-connections <n>             Maximum concurrent PGWire connections (> 0)\n\
+         \t--max-pending-queries <n>         Max queued pending queries (> 0, default 1024; overflow fails 53300)\n\
          \t--read-timeout-ms <ms>            Socket read timeout (> 0, default none)\n\
          \t--write-timeout-ms <ms>           Socket write timeout (> 0, default none)\n\
          \t--idle-timeout-ms <ms>            Idle socket timeout combined with read timeout (> 0)\n\

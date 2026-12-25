@@ -32,6 +32,7 @@ Persistence: `QuotaRegistry::persist_json(env, path)` / `load_json(env, path)` a
 ## Durable Audit & Metrics State
 
 - `AuditLog`: `load_jsonl`/`load_jsonl_file`/`load_jsonl_str`, `append_jsonl`/`append_jsonl_file`, and `persist_jsonl`/`persist_jsonl_file`; `PgServerConfig::with_audit_file(path)` appends each audit record durably (append + fsync) and rewrites atomically on shutdown/flush. Corrupt JSONL fails startup closed.
+- Bounded audit memory: `AuditLog::with_max_entries(n)` / `set_max_entries(Some(n))` and `PgServerConfig::with_audit_max_entries(n)` (`audit_max_entries`) keep only the newest `n` records in memory (a ring with `seq` continuing monotonically; `evicted` counts dropped in-memory records). With an `audit_file`, every record is still appended durably and a bounded flush never truncates historical lines (it only appends any missing retained tail records). The library default is unlimited (existing semantics/tests); `axion serve` defaults `audit_max_entries` to `10000`, and `axion-loadtest` embedded servers use the same production default. Values must be `> 0`.
 - `Metrics`: existing `persist_json`/`load_json` over HAL plus `persist_json_file`/`load_json_file` and `PgServerConfig::with_metrics_file(path)`. Metrics track a dirty bit on counter/gauge changes and are flushed periodically when dirty, on `PgServer::flush_ops_state_if_dirty()`, on explicit flush, and on graceful shutdown, not on every counter update.
 - `PgServer::flush_ops_state()` persists every configured component (API keys, audit, quota, metrics) atomically; it is also called at the end of `serve_with_shutdown`. `flush_ops_state_if_dirty()` writes only configured dirty components and returns whether any write was attempted; explicit flush/reset semantics are unchanged.
 - `PgServerConfig::with_state_flush_interval(Duration)` (or field `state_flush_interval`) enables a polled periodic dirty flush in `serve_loop` while serving; `None` or zero disables it (library default `None`; `axion serve` CLI default `5000` ms, max `86400000`). Periodic flush errors are logged to stderr and counted in `pgwire_ops_state_flush_errors_total` without stopping the server; a dirty component stays dirty so the next interval retries.
@@ -40,9 +41,11 @@ Persistence: `QuotaRegistry::persist_json(env, path)` / `load_json(env, path)` a
 
 ## Server Lifecycle, Limits & Admin Hardening
 
-`PgServerConfig` builders: `with_max_connections(n)` (excess connections receive a PostgreSQL `53300 too many connections` error and close, incrementing `pgwire_connections_rejected_total{reason="max_connections"}`), `with_read_timeout(d)`, `with_write_timeout(d)`, `with_idle_timeout(d)` (idle timeout is applied as a read timeout combined with `read_timeout` using the smaller value), `with_shutdown_grace(d)`, `with_state_flush_interval(d)` (periodic dirty-state flush; `0` disables), and state path builders `with_api_keys_file`, `with_audit_file`, `with_quota_file`, `with_metrics_file`.
+`PgServerConfig` builders: `with_max_connections(n)` (excess connections receive a PostgreSQL `53300 too many connections` error and close, incrementing `pgwire_connections_rejected_total{reason="max_connections"}`), `with_max_pending_queries(n)` (bound queued/pending queries waiting for the group committer; default `1024`, must be `> 0`), `with_audit_max_entries(n)`, `with_read_timeout(d)`, `with_write_timeout(d)`, `with_idle_timeout(d)` (idle timeout is applied as a read timeout combined with `read_timeout` using the smaller value), `with_shutdown_grace(d)`, `with_state_flush_interval(d)` (periodic dirty-state flush; `0` disables), and state path builders `with_api_keys_file`, `with_audit_file`, `with_quota_file`, `with_metrics_file`.
 
-Connection metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit` gauge (`0` means unlimited), `pgwire_connections_total` counter, and `pgwire_connections_rejected_total{reason="max_connections"}`.
+Backpressure/overload protection: each connection has at most one outstanding query, and the group committer queue plus the in-flight batch is capped by `max_pending_queries` (default `1024`). Excess queries fail fast with SQLSTATE `53300` (`too many pending queries; query queue full ...`), write an audit failure, and increment `pgwire_query_queue_rejections_total{reason="queue_full",class="low|normal|high"}` plus `pgwire_query_errors_total`. Jobs drain in bounded FIFO batches (max 64 per engine lock hold), then execute high service class first within the batch, so every queued connection/session makes progress and no single connection can queue multiple jobs. Slow queries/backups holding the engine lock fill the queue, then reject excess without spawning extra work; once the lock releases the queue drains and recovers. Caps are immutable across SIGHUP (`max_pending_queries`, `audit_max_entries`).
+
+Connection/queue metrics: `pgwire_connections_active` gauge, `pgwire_connections_limit` gauge (`0` means unlimited), `pgwire_connections_total` counter, `pgwire_connections_rejected_total{reason="max_connections"}`, `pgwire_query_queue_depth` gauge (queued + accepted in-flight pending queries), `pgwire_query_queue_limit` gauge, and `pgwire_query_queue_rejections_total{reason,class}`. `GET /config` also exposes `max_pending_queries`, `query_queue_depth`, `audit_max_entries`, `audit_entries`, and `audit_entries_evicted`.
 
 `PgServer::serve_with_shutdown(Arc<AtomicBool>)` polls a nonblocking listener (5 ms sleep when idle), stops accepting when the flag is set, drains active handlers up to `shutdown_grace` (default 5 s; handlers still blocked beyond the grace are detached), flushes operational state, and returns. `serve_forever()` keeps the legacy blocking behavior. The admin HTTP server sets 5 s read/write timeouts, bounds request headers and `Content-Length` bodies to 8 KiB each, and caps concurrent admin connections at 64 (excess return `503`).
 
@@ -103,17 +106,19 @@ CLI: `axion serve --admin-addr 127.0.0.1:9090 --admin-token secret`.
 
 `axion serve --config <json>` exposes the builders above plus `admin_token`/
 `admin_token_file`/`admin_token_env`/`admin_tokens`/`admin_tokens_file`, `admin_tls_cert`,
-`admin_tls_key`, `api_keys_file`, `audit_file`, `quota_file`, `metrics_file`,
-`state_flush_interval_ms`, `max_connections`, `read_timeout_ms`, `write_timeout_ms`,
+`admin_tls_key`, `api_keys_file`, `audit_file`, `audit_max_entries`, `quota_file`,
+`metrics_file`, `state_flush_interval_ms`, `max_connections`, `max_pending_queries`,
+`read_timeout_ms`, `write_timeout_ms`,
 `idle_timeout_ms`, `shutdown_grace_ms`, OIDC transport keys (`oidc_tls_ca_file`,
 `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`,
 `oidc_background_refresh_secs`), LDAP (`ldap_*` fields listed above), and `online_backup_*`
 keys (including `online_backup_async`/`online_backup_max_jobs`/`online_backup_jobs_file`) as strict JSON keys and
 mirroring CLI flags (`--admin-token`, `--admin-token-file`, `--admin-token-env`,
 `--admin-tokens-file`, repeatable `--admin-readonly-token`, `--admin-tls-cert`,
-`--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--quota-file`, `--metrics-file`,
-`--state-flush-interval-ms`, `--max-connections`, `--read-timeout-ms`,
-`--write-timeout-ms`, `--idle-timeout-ms`, `--shutdown-grace-ms`,
+`--admin-tls-key`, `--api-keys-file`, `--audit-file`, `--audit-max-entries`,
+`--quota-file`, `--metrics-file`, `--state-flush-interval-ms`, `--max-connections`,
+`--max-pending-queries`, `--read-timeout-ms`, `--write-timeout-ms`,
+`--idle-timeout-ms`, `--shutdown-grace-ms`,
 `--online-backup-async`, `--online-backup-max-jobs`, `--online-backup-jobs-file`, the
 `--oidc-*` flags, and the `--ldap-*` flags). Types/ranges
 are validated before bind; state paths are unique/non-empty/regular and their existing
@@ -127,15 +132,16 @@ settings/credentials/TLS files, and `admin_token`/`admin_tokens` (including re-r
 for new connections/admin requests (`PgServer::reload_config` now swaps the authenticator
 slot); existing connections keep their old snapshot. Invalid reloads or changes to
 immutable keys (`addr`, `data_dir`, `admin_addr`, maintenance/state-flush/timeout settings,
-`max_connections`, state/backup paths, online-backup async/max-jobs/jobs-file/key settings,
-data key) log an error and keep the previous configuration active. See `README.md` and
+`max_connections`, `max_pending_queries`, `audit_max_entries`, state/backup paths,
+online-backup async/max-jobs/jobs-file/key settings, data key) log an error and keep the previous configuration active. See `README.md` and
 `docs/deployment.md` for the full schema and production runbook.
 
 ## Known Limitations
 
-- Persistence is configured per component/path; without a configured path keys/quota/audit/metrics remain in memory. API-key/audit writes are synchronous per mutation (latency/throughput tradeoff); quota/metrics require periodic (`state_flush_interval_ms`)/explicit/shutdown flush for crash durability and can lose up to roughly one interval on a hard crash. `flush_ops_state()` on shutdown rewrites the full audit JSONL atomically rather than relying only on prior appends. QoS policy/session runtime state remains in memory; it is not covered by these state files.
+- Persistence is configured per component/path; without a configured path keys/quota/audit/metrics remain in memory. API-key/audit writes are synchronous per mutation (latency/throughput tradeoff); quota/metrics require periodic (`state_flush_interval_ms`)/explicit/shutdown flush for crash durability and can lose up to roughly one interval on a hard crash. `flush_ops_state()` on shutdown rewrites the full audit JSONL atomically when no records were evicted from the ring; with `audit_max_entries` eviction, historical `audit_file` lines are preserved and only missing retained tail records are appended. QoS policy/session runtime state remains in memory; it is not covered by these state files. Unbounded `audit_max_entries` (library default) or a huge value can grow memory with query volume; keep the CLI default `10000` or lower in production.
 - Revoking a key blocks new logins but does not terminate existing authenticated sessions.
 - Shutdown drain is bounded; an active handler still blocked in a long query beyond `shutdown_grace` is detached and may finish after `serve_with_shutdown` returns (configure socket timeouts to bound this).
+- Backpressure bounds queued/in-flight pending queries and in-memory audit entries, but each accepted client connection still uses one thread; pair `max_pending_queries` with `max_connections`, socket timeouts, and QoS limits to bound connection/thread memory. There is no server-side retry queue: clients decide whether to retry transient conflicts (`40001`) or overload (`53300`). SQL execution remains serialized under the single engine mutex; group commit batches WAL syncs and reduces per-query metric/audit overhead, but read parallelism requires an engine-level concurrency refactor (not included).
 - OS-file persistence APIs use temp+fsync+rename; HAL `Environment` persistence relies on the environment's rename semantics and does not enforce POSIX file modes. File permissions (`0600`) apply to OS files on Unix.
 - SQL table/index scope extraction is lexical and conservative (CTE names are skipped); unusual SQL or schema-qualified/index cases should use `*`/wildcards or be reviewed.
 - Rows/bytes quota charges happen after statement execution; a rejected response may follow an already-executed write. Query quota is charged before execution.

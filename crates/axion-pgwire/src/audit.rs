@@ -1,6 +1,7 @@
 //! Deterministic structured audit trail for SQL executions.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -73,9 +74,11 @@ impl From<AuditRecord> for StoredAuditRecord {
 
 #[derive(Debug, Default)]
 struct AuditState {
-    entries: Vec<StoredAuditRecord>,
+    entries: VecDeque<StoredAuditRecord>,
     file_path: Option<PathBuf>,
     dirty: bool,
+    max_entries: Option<usize>,
+    evicted: u64,
 }
 
 #[derive(Debug, Default)]
@@ -174,6 +177,58 @@ impl AuditLog {
         Self::default()
     }
 
+    /// Bounds the in-memory audit ring to the newest `max_entries` records.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        let log = Self::new();
+        log.set_max_entries(Some(max_entries));
+        log
+    }
+
+    pub fn set_max_entries(&self, max_entries: Option<usize>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.max_entries = max_entries.filter(|max| *max > 0);
+        Self::trim_locked(&mut state);
+    }
+
+    pub fn max_entries(&self) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn evicted(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .evicted
+    }
+
+    fn trim_locked(state: &mut AuditState) {
+        let Some(max) = state.max_entries else {
+            return;
+        };
+        while state.entries.len() > max {
+            state.entries.pop_front();
+            state.evicted = state.evicted.saturating_add(1);
+        }
+    }
+
     pub fn set_file_path(&self, path: impl Into<PathBuf>) {
         self.state
             .lock()
@@ -225,21 +280,41 @@ impl AuditLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = state
             .entries
-            .last()
+            .back()
             .map_or(1, |record| record.seq.saturating_add(1));
-        let record = StoredAuditRecord {
-            seq,
-            user: user.to_string(),
-            role: Cow::Borrowed(role.as_str()),
-            sql: sql.to_string(),
-            success,
-            detail,
+        let reuse = match state.max_entries {
+            Some(max) if state.entries.len() >= max => {
+                state.evicted = state.evicted.saturating_add(1);
+                state.entries.pop_front()
+            }
+            _ => None,
+        };
+        let record = match reuse {
+            Some(mut old) => {
+                old.seq = seq;
+                old.user.clear();
+                old.user.push_str(user);
+                old.role = Cow::Borrowed(role.as_str());
+                old.sql.clear();
+                old.sql.push_str(sql);
+                old.success = success;
+                old.detail = detail;
+                old
+            }
+            None => StoredAuditRecord {
+                seq,
+                user: user.to_string(),
+                role: Cow::Borrowed(role.as_str()),
+                sql: sql.to_string(),
+                success,
+                detail,
+            },
         };
         let persisted = state
             .file_path
             .as_ref()
             .map(|path| (path.clone(), format!("{}\n", record.json_line())));
-        state.entries.push(record);
+        state.entries.push_back(record);
         if let Some((path, line)) = persisted {
             if persist::append_line_atomic(&path, &line).is_err() {
                 state.dirty = true;
@@ -308,6 +383,8 @@ impl AuditLog {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.entries = records.into_iter().map(StoredAuditRecord::from).collect();
+        state.evicted = 0;
+        Self::trim_locked(&mut state);
         state.dirty = false;
         Ok(count)
     }
@@ -341,6 +418,8 @@ impl AuditLog {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.entries = records.into_iter().map(StoredAuditRecord::from).collect();
+        state.evicted = 0;
+        Self::trim_locked(&mut state);
         state.file_path = Some(path.to_path_buf());
         state.dirty = false;
         Ok(count)
@@ -395,6 +474,28 @@ impl AuditLog {
         let Some(path) = state.file_path.clone() else {
             return Ok(());
         };
+        // Evicted records live only in the append-only file; never truncate them with
+        // the bounded in-memory ring. Only append any missing retained tail records.
+        if state.evicted > 0 && path.exists() {
+            if state.dirty {
+                let existing = fs::read_to_string(&path).unwrap_or_default();
+                let last_seq = parse_jsonl(&existing)
+                    .ok()
+                    .and_then(|records| records.last().map(|record| record.seq))
+                    .unwrap_or(0);
+                let missing: Vec<String> = state
+                    .entries
+                    .iter()
+                    .filter(|record| record.seq > last_seq)
+                    .map(|record| format!("{}\n", record.json_line()))
+                    .collect();
+                for line in missing {
+                    persist::append_line_atomic(&path, &line)?;
+                }
+            }
+            state.dirty = false;
+            return Ok(());
+        }
         let mut bytes = String::new();
         for record in &state.entries {
             bytes.push_str(&record.json_line());
@@ -436,6 +537,47 @@ mod tests {
         assert!(bad.load_jsonl_str("{\"seq\":1}\n").is_err());
         assert!(bad.load_jsonl_str("not json").is_err());
         assert!(bad.load_jsonl_str(&jsonl.replace("\"seq\":2", "\"seq\":1")).is_err());
+    }
+
+
+    #[test]
+    fn audit_ring_bounds_memory_keeps_newest_and_never_truncates_append_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiondb_audit_ring_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let log = AuditLog::with_max_entries(3);
+        log.set_file_path(&path);
+        for i in 1..=5 {
+            log.record("alice", PgRole::Admin, &format!("SELECT {i};"), true, "ok");
+        }
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.evicted(), 2);
+        let entries = log.entries();
+        assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4, 5]);
+        assert_eq!(log.to_jsonl().lines().count(), 3);
+
+        // The append-only file keeps all 5 durable records; ring flush does not truncate.
+        log.flush_file().unwrap();
+        let durable = fs::read_to_string(&path).unwrap();
+        assert_eq!(durable.lines().count(), 5);
+        assert!(durable.lines().last().unwrap().contains("SELECT 5;"));
+
+        let mut reloaded = AuditLog::with_max_entries(3);
+        assert_eq!(reloaded.load_jsonl_file(&path).unwrap(), 5);
+        assert_eq!(reloaded.len(), 3);
+        assert_eq!(reloaded.evicted(), 2);
+        assert_eq!(
+            reloaded.entries().iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        reloaded.set_file_path(&path);
+        reloaded.flush_file().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 5);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

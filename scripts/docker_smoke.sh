@@ -115,7 +115,8 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 required = [
     "addr", "data_dir", "admin_addr", "admin_token", "tls_cert", "tls_key",
     "require_tls", "user_file", "data_key_env", "api_keys_file", "audit_file",
-    "quota_file", "metrics_file", "max_connections", "shutdown_grace_ms",
+    "audit_max_entries", "quota_file", "metrics_file", "max_connections",
+    "max_pending_queries", "shutdown_grace_ms",
 ]
 missing = [key for key in required if key not in cfg]
 if missing:
@@ -189,9 +190,11 @@ cat > "$TMP_DIR/axion.json" <<EOF
   "require_auth": true,
   "api_keys_file": "/var/lib/axion/state/api_keys.json",
   "audit_file": "/var/lib/axion/state/audit.jsonl",
+  "audit_max_entries": 10000,
   "quota_file": "/var/lib/axion/state/quotas.json",
   "metrics_file": "/var/lib/axion/state/metrics.json",
   "max_connections": 16,
+  "max_pending_queries": 1024,
   "read_timeout_ms": 30000,
   "write_timeout_ms": 30000,
   "idle_timeout_ms": 600000,

@@ -1258,6 +1258,7 @@ pub enum SchemaError {
     PermissionDenied(String),
     ParseError(String),
     CorruptCatalog(String),
+    Overloaded(String),
     Io(IoError),
 }
 
@@ -1294,6 +1295,7 @@ impl SchemaError {
             SchemaError::SerializationFailure(_) => "40001",
             SchemaError::SavepointNotFound(_) => "3B001",
             SchemaError::PermissionDenied(_) => "42501",
+            SchemaError::Overloaded(_) => "53300",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
     }
@@ -1383,6 +1385,7 @@ impl fmt::Display for SchemaError {
             SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             SchemaError::ParseError(msg) => write!(f, "syntax error: {msg}"),
             SchemaError::CorruptCatalog(msg) => write!(f, "corrupt catalog/row: {msg}"),
+            SchemaError::Overloaded(msg) => write!(f, "{msg}"),
             SchemaError::Io(err) => write!(f, "storage error: {err}"),
         }
     }

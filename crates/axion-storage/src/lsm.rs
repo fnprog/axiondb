@@ -2461,6 +2461,13 @@ impl<E: Environment> LsmStore<E> {
         Ok(merged)
     }
 
+    /// Commit history is only observable to snapshot-isolation transactions.
+    fn tracks_commit_history(&self) -> bool {
+        self.txns
+            .values()
+            .any(|txn| txn.snapshot_version.is_some())
+    }
+
     fn prune_commit_history(&mut self) {
         let oldest_snapshot = self
             .txns
@@ -2825,7 +2832,7 @@ impl<E: Environment> LsmStore<E> {
         if !self.txns.is_empty() {
             self.resolve_deferred_bases()?;
         }
-        let track_history = !self.txns.is_empty();
+        let track_history = self.tracks_commit_history();
         let old_values = if track_history {
             Some(self.capture_old_values(batch)?)
         } else {
@@ -2882,7 +2889,7 @@ impl<E: Environment> LsmStore<E> {
         if !self.txns.is_empty() {
             self.resolve_deferred_bases()?;
         }
-        let track_history = !self.txns.is_empty();
+        let track_history = self.tracks_commit_history();
         let old_values = if track_history {
             Some(self.capture_old_values(&batch)?)
         } else {
@@ -3399,7 +3406,7 @@ impl<E: Environment> LsmStore<E> {
                 return Err(err);
             }
         }
-        let track_history = !self.txns.is_empty();
+        let track_history = self.tracks_commit_history();
         let old_values = if track_history {
             let mut old = BTreeMap::new();
             let mut failed = None;
@@ -3838,7 +3845,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         if !self.txns.is_empty() {
             self.resolve_deferred_bases()?;
         }
-        let track_history = !self.txns.is_empty();
+        let track_history = self.tracks_commit_history();
         let old = if track_history {
             Some(self.base_get_current(key)?)
         } else {
@@ -3878,7 +3885,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         if !self.txns.is_empty() {
             self.resolve_deferred_bases()?;
         }
-        let track_history = !self.txns.is_empty();
+        let track_history = self.tracks_commit_history();
         let old = if track_history {
             Some(self.base_get_current(key)?)
         } else {

@@ -464,7 +464,9 @@ impl EmbeddedServer {
         let engine = TableEngine::open_owned(env, "loadtest")
             .map_err(|e| format!("failed to open embedded TableEngine: {e}"))?;
         let engine = Arc::new(Mutex::new(engine));
-        let mut server_config = PgServerConfig::default();
+        let mut server_config = PgServerConfig::default()
+            .with_audit_max_entries(axion_pgwire::DEFAULT_AUDIT_MAX_ENTRIES)
+            .with_max_pending_queries(axion_pgwire::DEFAULT_MAX_PENDING_QUERIES);
         if let Some(password) = &config.password {
             server_config.auth =
                 Some(PgAuthConfig::new().with_user_role(&config.user, password, PgRole::Admin));

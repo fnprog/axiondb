@@ -343,6 +343,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if .Values.config.auditFile -}}
 {{- $_ := set $cfg "audit_file" .Values.config.auditFile -}}
 {{- end -}}
+{{- if not (kindIs "invalid" .Values.config.auditMaxEntries) -}}
+{{- $_ := set $cfg "audit_max_entries" (int64 .Values.config.auditMaxEntries) -}}
+{{- end -}}
 {{- if .Values.config.quotaFile -}}
 {{- $_ := set $cfg "quota_file" .Values.config.quotaFile -}}
 {{- end -}}
@@ -351,6 +354,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if not (kindIs "invalid" .Values.config.maxConnections) -}}
 {{- $_ := set $cfg "max_connections" (int64 .Values.config.maxConnections) -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.config.maxPendingQueries) -}}
+{{- $_ := set $cfg "max_pending_queries" (int64 .Values.config.maxPendingQueries) -}}
 {{- end -}}
 {{- if not (kindIs "invalid" .Values.config.readTimeoutMs) -}}
 {{- $_ := set $cfg "read_timeout_ms" (int64 .Values.config.readTimeoutMs) -}}

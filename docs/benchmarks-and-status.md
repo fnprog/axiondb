@@ -928,6 +928,31 @@ authoritative baselines.
   0.385→14.942 ms, and RSS 8.5→87.3 MiB (all txns succeeded; retry-storm memory growth is a
   watch item). Two short `scripts/soak.sh` mixed runs were also OK (800/800 ops each, invariants
   rows=1147/1147, sum_id/sum_val match; 5,640/6,769 ops/s under shared-host load).
+- **Scaling/backpressure follow-up (`feat/scaling`)**: the retry-storm RSS growth above was
+  identified as unbounded in-memory audit records (durable `audit_file` append is separate);
+  `axion serve`/`axion-loadtest` now default to a bounded 10,000-entry audit ring (CLI/config
+  `audit_max_entries`, library default remains unlimited for compatibility), the pending query
+  queue/in-flight batch is bounded by `max_pending_queries` (default 1024, excess fails fast
+  SQLSTATE `53300` with audit/metrics), group-commit batches cap engine-lock hold at 64 FIFO jobs
+  with high-service-class priority inside each batch, hot metrics use allocation-free label
+  matching, bounded audit records are reused in place, and ReadCommitted-only transactions no
+  longer build snapshot commit-history entries. Re-running `scripts/soak_matrix.py`
+  (`axion-loadtest` release, clients 1/4/8/16, mixed/insert-only/transaction-contention, all
+  invariants OK, 0 failed/transport errors) against the same repo under comparable high shared-host
+  load: before was 1000 ops/client at loadavg 22.26; after was 2000 ops/client at loadavg 22.83
+  (concurrent host activity; absolute numbers are noisy and not a controlled capacity benchmark).
+  Before→after ops/s: mixed c1 2.4k→9.4k, c4 4.1k→9.3k, c8 3.3k→13.4k, c16 3.8k→10.5k (c16
+  worst p99.9 57.1→16.3 ms, RSS 17.8→21.9 MiB at 2x ops); insert-only c16 48.1k→129.7k ops/s
+  (p99.9 3.0→1.8 ms, RSS 21.1→26.6 MiB); transaction-contention c16 1.8k→5.4k ops/s (worst p99.9
+  167.8→60.8 ms, retried 40001 conflicts 22,453→47,588 while successful ops doubled 16k→32k,
+  RSS 56.4→21.9 MiB bounded instead of growing with retries; earlier docs run peaked at 87.3 MiB).
+  New tests cover SQLSTATE 53300 rejection/audit/metrics/recovery under an engine-hold, burst
+  clients, service-class ordering, multi-client transactions/savepoints/search/audit ring, admin
+  `/config` limits, bounded audit append-file preservation, metrics labels, and CLI config
+  validation; `cargo test --workspace` and `axion sim --cycles 100000 --seed 42` pass. Remaining
+  limits: SQL still serializes on the single engine mutex (no read-concurrency engine refactor),
+  each accepted connection still uses one thread (pair with `max_connections`/timeouts), and the
+  queue has no server-side retry; clients decide retries for `40001`/`53300`.
 - No kernel correctness bug was found; no kernel fixes were required. New crate tests:
   `cargo test -p axion-durability-bench` (self-check + tiny matrix/backup invariant test).
 
