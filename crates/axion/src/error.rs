@@ -37,6 +37,9 @@ pub enum AxionError {
     /// Property-graph operation failure.
     #[cfg(feature = "graph")]
     Graph(axion_graph::GraphError),
+    /// Analytics serving/query failure (feature `analytics`).
+    #[cfg(feature = "analytics")]
+    Analytics(String),
 }
 
 impl fmt::Display for AxionError {
@@ -81,6 +84,8 @@ impl fmt::Display for AxionError {
             AxionError::Compiler(msg) => write!(f, "compiler error: {msg}"),
             #[cfg(feature = "graph")]
             AxionError::Graph(err) => write!(f, "graph error: {err}"),
+            #[cfg(feature = "analytics")]
+            AxionError::Analytics(msg) => write!(f, "analytics error: {msg}"),
         }
     }
 }

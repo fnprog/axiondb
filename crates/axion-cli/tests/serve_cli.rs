@@ -201,7 +201,8 @@ fn invalid_config_exits_nonzero_before_binding_or_creating_data_dir() {
 fn profile_and_sql_http_validation_fail_closed_before_bind() {
     let dir = TempDir::new("profile_invalid");
     for (extra, needle) in [
-        (r#""profile":"server,analytics""#, "not compiled"),
+        (r#""profile":"server,ha""#, "requires complete HA configuration"),
+        (r#""profile":"cluster""#, "requires complete HA configuration"),
         (r#""profile":"embedded""#, "requires the `server` capability"),
         (r#""profile":"server,nope""#, "invalid serve profile"),
         (r#""sql_http_addr":"0.0.0.0:0""#, "non-loopback sql_http_addr"),

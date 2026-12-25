@@ -102,7 +102,7 @@ pub(crate) fn print_usage() {
          \n\
          OPTIONS (serve):\n\
          \t--config <path>      Strict JSON config file (unknown keys/wrong types rejected); CLI flags override it\n\
-         \t--profile <list>     Capability profile, comma/space separated (default: server; e.g. server,search,ha); uncompiled capabilities fail closed\n\
+         \t--profile <list>     Capability profile, comma/space separated (default: server; e.g. server,search,ha,analytics); uncompiled capabilities fail closed; ha/cluster profiles require complete HA config\n\
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
          \t--sql-http-addr <host:port>  Optional SQL HTTP listener over the same engine (requires the compiled server/sql-http profile)\n\
@@ -114,7 +114,7 @@ pub(crate) fn print_usage() {
          	--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; separate prefix/dir from TableEngine tables)
          	--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)
          		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`.
-         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, and graph; analytics/cluster fail closed. HA remains configured by --ha-* flags; sync starts only when sync_addr is set (and fails closed with encrypted data dirs); graph SQL/PGQ serving is not started.
+         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, analytics, graph, and compiler; cluster is the compiled server+ha composition gate (SQL shard router not wired into serve yet). Profiles containing ha/cluster require complete --ha-* configuration and start HA; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts only when sync_addr is set (and fails closed with encrypted data dirs); graph SQL/PGQ serving is not started.
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\

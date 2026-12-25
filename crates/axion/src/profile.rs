@@ -104,12 +104,12 @@ impl CapabilityId {
                 }
                 CapabilityId::SqlHttp => "JSON-over-HTTP SQL frontend",
                 CapabilityId::Server => "Local server profile: PGWire plus SQL HTTP frontends",
-                CapabilityId::Analytics => "Columnar/Arrow/lakehouse analytical planning hooks",
+                CapabilityId::Analytics => "Compiled columnar/Arrow/lakehouse hooks plus read-only analytics IPC serving API",
                 CapabilityId::Search => "Full-text and vector search capability",
                 CapabilityId::Sync => "Local-first sync authority/replica state machines",
                 CapabilityId::Ha => "Synchronous HA replication and fencing adapter",
                 CapabilityId::Graph => "Deterministic property graph, CSR adjacency, and graph algorithms",
-                CapabilityId::Cluster => "Scale-out cluster composition (server + HA, planned)",
+                CapabilityId::Cluster => "Scale-out cluster composition (server + HA gate; sharded SQL router prototype in axion-sharding)",
             },
             dependencies: self.dependencies(),
             feature_gate: match self {

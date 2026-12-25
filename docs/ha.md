@@ -314,6 +314,16 @@ each node's own data directory/listener/peers and shared token file/env. Without
 `ha_auto_election` (or `ha_role=auto`) standbys automatically elect a leader on primary
 loss (>=3 voters). See Limitations.
 
+Profile-driven HA: `--profile server,ha` or `--profile cluster` (the resolved profile
+contains the `ha`/`cluster` capability) **requires complete HA configuration** — at
+minimum `ha_role`, `ha_node_id`, `ha_listen`, and `ha_peers` (plus the same token/TLS,
+quorum, and validation rules as `--ha-*`) — and starts the same HA primary/standby path
+as explicit flags; omitted or partial HA config fails closed before binding with no
+implicit single-node fallback. The legacy default `server` profile with explicit
+`--ha-*` flags remains supported unchanged. `cluster` is still only the compiled
+`server`+`ha` composition gate in `axion serve`; the standalone sharded SQL router
+prototype in `axion-sharding` is not wired into the serve binary yet.
+
 Cluster of 3 voters (`a`, `b`, `c`); use a shared token (file/env recommended) and
 optional TLS/mTLS (shown with one shared cert/key/CA/identity set; use node-specific
 certs in production with SANs matching peer addresses):
@@ -619,3 +629,6 @@ bootstrap/legacy fallback, while committed membership persists in `.axion-ha-sta
   beyond the existing SQL group committer.
 - `COPY FROM STDIN` on a standby is rejected by the read-only SQL classifier; use a
   writable primary for bulk load.
+- Profile-driven HA (`server,ha`/`cluster`) enforces presence of complete HA config but
+  does not yet add sharded SQL routing or a cluster control plane; `cluster` starts a
+  single HA primary/standby node as configured.
