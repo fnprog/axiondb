@@ -159,6 +159,15 @@ pub struct ServeConfig {
     pub ha_token: Option<String>,
     pub ha_token_file: Option<PathBuf>,
     pub ha_token_env: Option<String>,
+    pub ha_tls_cert: Option<PathBuf>,
+    pub ha_tls_key: Option<PathBuf>,
+    pub ha_tls_ca: Option<PathBuf>,
+    pub ha_tls_require: bool,
+    pub ha_tls_client_cert: Option<PathBuf>,
+    pub ha_tls_client_key: Option<PathBuf>,
+    pub ha_tls_server_name: Option<String>,
+    pub ha_compact_after_entries: Option<u64>,
+    pub ha_compact_after_bytes: Option<u64>,
     /// CLI-only path of the startup config file, if any (never read from JSON).
     pub config_path: Option<PathBuf>,
     /// CLI-only original `serve` args used to re-read the same config on SIGHUP.
@@ -272,6 +281,15 @@ impl Default for ServeConfig {
             ha_token: None,
             ha_token_file: None,
             ha_token_env: None,
+            ha_tls_cert: None,
+            ha_tls_key: None,
+            ha_tls_ca: None,
+            ha_tls_require: false,
+            ha_tls_client_cert: None,
+            ha_tls_client_key: None,
+            ha_tls_server_name: None,
+            ha_compact_after_entries: None,
+            ha_compact_after_bytes: None,
             config_path: None,
             reload_args: None,
         }
@@ -298,6 +316,10 @@ impl std::fmt::Debug for ServeConfig {
             .field("ldap_search_bind_password_configured", &self.ldap_search_bind_password.is_some())
             .field("data_key_configured", &(self.data_key_file.is_some() || self.data_key_env.is_some()))
             .field("require_auth", &self.require_auth)
+            .field("ha_enabled", &self.ha_role.is_some())
+            .field("ha_token_configured", &(self.ha_token.is_some() || self.ha_token_file.is_some() || self.ha_token_env.is_some()))
+            .field("ha_tls_configured", &self.ha_tls_cert.is_some())
+            .field("ha_tls_require", &self.ha_tls_require)
             .field("auth_max_failures", &self.auth_max_failures)
             .field("auth_failure_window_secs", &self.auth_failure_window_secs)
             .field("auth_lockout_secs", &self.auth_lockout_secs)
@@ -964,6 +986,25 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                 cfg.ha_token_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
             "ha_token_env" => cfg.ha_token_env = Some(json_string(&value, &key)?),
+            "ha_tls_cert" => cfg.ha_tls_cert = Some(PathBuf::from(json_string(&value, &key)?)),
+            "ha_tls_key" => cfg.ha_tls_key = Some(PathBuf::from(json_string(&value, &key)?)),
+            "ha_tls_ca" => cfg.ha_tls_ca = Some(PathBuf::from(json_string(&value, &key)?)),
+            "ha_tls_require" => cfg.ha_tls_require = json_bool(&value, &key)?,
+            "ha_tls_client_cert" => {
+                cfg.ha_tls_client_cert = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ha_tls_client_key" => {
+                cfg.ha_tls_client_key = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ha_tls_server_name" => {
+                cfg.ha_tls_server_name = Some(json_string(&value, &key)?)
+            }
+            "ha_compact_after_entries" => {
+                cfg.ha_compact_after_entries = Some(json_u64(&value, &key)?)
+            }
+            "ha_compact_after_bytes" => {
+                cfg.ha_compact_after_bytes = Some(json_u64(&value, &key)?)
+            }
             "online_backup_cipher" => {
                 cfg.online_backup_cipher = Some(json_string(&value, &key)?)
             }
@@ -1471,6 +1512,46 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             }
             "--ha-token-env" => {
                 cfg.ha_token_env = Some(require_value(args, &mut i, "--ha-token-env")?)
+            }
+            "--ha-tls-cert" => {
+                cfg.ha_tls_cert = Some(PathBuf::from(require_value(args, &mut i, "--ha-tls-cert")?))
+            }
+            "--ha-tls-key" => {
+                cfg.ha_tls_key = Some(PathBuf::from(require_value(args, &mut i, "--ha-tls-key")?))
+            }
+            "--ha-tls-ca" => {
+                cfg.ha_tls_ca = Some(PathBuf::from(require_value(args, &mut i, "--ha-tls-ca")?))
+            }
+            "--ha-tls-require" => cfg.ha_tls_require = true,
+            "--ha-tls-client-cert" => {
+                cfg.ha_tls_client_cert = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ha-tls-client-cert",
+                )?))
+            }
+            "--ha-tls-client-key" => {
+                cfg.ha_tls_client_key = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ha-tls-client-key",
+                )?))
+            }
+            "--ha-tls-server-name" => {
+                cfg.ha_tls_server_name =
+                    Some(require_value(args, &mut i, "--ha-tls-server-name")?)
+            }
+            "--ha-compact-after-entries" => {
+                let val = require_value(args, &mut i, "--ha-compact-after-entries")?;
+                cfg.ha_compact_after_entries = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-compact-after-entries value: {val}")
+                })?);
+            }
+            "--ha-compact-after-bytes" => {
+                let val = require_value(args, &mut i, "--ha-compact-after-bytes")?;
+                cfg.ha_compact_after_bytes = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-compact-after-bytes value: {val}")
+                })?);
             }
             "--online-backup-cipher" => {
                 cfg.online_backup_cipher =
@@ -2858,13 +2939,22 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
         || cfg.ha_io_timeout_ms.is_some()
         || cfg.ha_token.is_some()
         || cfg.ha_token_file.is_some()
-        || cfg.ha_token_env.is_some();
+        || cfg.ha_token_env.is_some()
+        || cfg.ha_tls_cert.is_some()
+        || cfg.ha_tls_key.is_some()
+        || cfg.ha_tls_ca.is_some()
+        || cfg.ha_tls_require
+        || cfg.ha_tls_client_cert.is_some()
+        || cfg.ha_tls_client_key.is_some()
+        || cfg.ha_tls_server_name.is_some()
+        || cfg.ha_compact_after_entries.is_some()
+        || cfg.ha_compact_after_bytes.is_some();
     if !requested {
         return Ok(None);
     }
     if data_key.is_some() {
         return Err(
-            "HA replication does not support an encrypted data_dir (data_key_file/data_key_env) yet"
+            "HA replication does not support an encrypted data_dir (data_key_file/data_key_env): HA state/log/snapshot files are written directly with std::fs and contain plaintext raw WAL payloads and snapshots, bypassing EncryptedEnv; raw WAL tail recovery also cannot read AXEF-encrypted WAL files"
                 .to_string(),
         );
     }
@@ -2937,7 +3027,23 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     ha.io_timeout = io_timeout;
     ha.quorum_timeout = quorum_timeout;
     ha.primary_addr = cfg.ha_primary_addr.clone();
+    ha.tls_cert = cfg.ha_tls_cert.clone();
+    ha.tls_key = cfg.ha_tls_key.clone();
+    ha.tls_ca = cfg.ha_tls_ca.clone();
+    ha.tls_require = cfg.ha_tls_require;
+    ha.tls_client_cert = cfg.ha_tls_client_cert.clone();
+    ha.tls_client_key = cfg.ha_tls_client_key.clone();
+    ha.tls_server_name = cfg.ha_tls_server_name.clone();
+    if let Some(v) = cfg.ha_compact_after_entries {
+        ha.compact_after_entries = v.min(usize::MAX as u64) as usize;
+    }
+    if let Some(v) = cfg.ha_compact_after_bytes {
+        ha.compact_after_bytes = v;
+    }
     axion_ha::validate_quorum(&ha).map_err(|e| e.to_string())?;
+    ha.tls_settings()
+        .build()
+        .map_err(|e| format!("invalid HA TLS configuration: {e}"))?;
     Ok(Some(ha))
 }
 
@@ -3132,6 +3238,15 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(ha_token);
     check_immutable!(ha_token_file);
     check_immutable!(ha_token_env);
+    check_immutable!(ha_tls_cert);
+    check_immutable!(ha_tls_key);
+    check_immutable!(ha_tls_ca);
+    check_immutable!(ha_tls_require);
+    check_immutable!(ha_tls_client_cert);
+    check_immutable!(ha_tls_client_key);
+    check_immutable!(ha_tls_server_name);
+    check_immutable!(ha_compact_after_entries);
+    check_immutable!(ha_compact_after_bytes);
     if changed.is_empty() {
         Ok(())
     } else {
@@ -3303,10 +3418,11 @@ where
                         .map_err(|e| format!("failed to start HA primary: {e}"))?,
                 );
                 ha_description = format!(
-                    "ha=primary node={} ha_listen={} epoch={}",
+                    "ha=primary node={} ha_listen={} epoch={} tls={}",
                     ha_cfg.node_id,
                     primary.local_addr(),
-                    primary.status().epoch
+                    primary.status().epoch,
+                    ha_cfg.tls_settings().enabled()
                 );
                 pg_config = pg_config.with_ha_hook(Arc::new(HaPrimaryHook {
                     primary: Arc::clone(&primary),
@@ -3317,10 +3433,11 @@ where
                 let standby = HaStandby::start(Arc::clone(&engine), ha_cfg.clone())
                     .map_err(|e| format!("failed to start HA standby: {e}"))?;
                 ha_description = format!(
-                    "ha=standby node={} ha_listen={} epoch={} read_only=true",
+                    "ha=standby node={} ha_listen={} epoch={} read_only=true tls={}",
                     ha_cfg.node_id,
                     standby.local_addr(),
-                    standby.status().epoch
+                    standby.status().epoch,
+                    ha_cfg.tls_settings().enabled()
                 );
                 pg_config = pg_config.with_read_only(true);
                 ha_standby = Some(standby);
@@ -5224,10 +5341,10 @@ mod tests {
             .unwrap_err()
             .contains("below majority"));
 
-        // Encrypted data dirs are rejected with HA.
-        assert!(prepare_ha_config(&parsed, Some(&[0u8; 32]))
-            .unwrap_err()
-            .contains("encrypted data_dir"));
+        // Encrypted data dirs are rejected with HA (plaintext HA log/snapshot blocker).
+        let err = prepare_ha_config(&parsed, Some(&[0u8; 32])).unwrap_err();
+        assert!(err.contains("encrypted data_dir"), "{err}");
+        assert!(err.contains("plaintext"), "{err}");
 
         // Non-loopback HA listener requires a token.
         let mut no_token = parsed.clone();
@@ -5245,7 +5362,7 @@ mod tests {
             .unwrap_err()
             .contains("require ha_role=primary"));
 
-        let json = r#"{"ha_role":"primary","ha_node_id":"a","ha_listen":"127.0.0.1:7000","ha_peers":["a=127.0.0.1:7000","b=127.0.0.1:7001"],"ha_promote":true,"ha_force_promote":true}"#;
+        let json = r#"{"ha_role":"primary","ha_node_id":"a","ha_listen":"127.0.0.1:7000","ha_peers":["a=127.0.0.1:7000","b=127.0.0.1:7001"],"ha_promote":true,"ha_force_promote":true,"ha_compact_after_entries":7,"ha_compact_after_bytes":4096}"#;
         let parsed_json = parse_config_json(json).unwrap();
         assert_eq!(parsed_json.ha_role.as_deref(), Some("primary"));
         assert!(parsed_json.ha_force_promote);
@@ -5254,6 +5371,43 @@ mod tests {
             ha_json.role,
             HaRole::Primary { promote: true, force_promote: true }
         ));
+        assert_eq!(ha_json.compact_after_entries, 7);
+        assert_eq!(ha_json.compact_after_bytes, 4096);
+
+        // HA TLS flags parse and build with valid PEM; partial/bad config fails closed.
+        let dir = TempDir::new("ha-tls");
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture = manifest.join("../axion-ha/tests/fixtures");
+        let cert_bytes = fs::read(fixture.join("server_cert.pem")).unwrap();
+        let key_bytes = fs::read(fixture.join("server_key.pem")).unwrap();
+        let ca_bytes = fs::read(fixture.join("ca_cert.pem")).unwrap();
+        let cert = write_file(&dir, "server_cert.pem", &cert_bytes);
+        let key = write_file(&dir, "server_key.pem", &key_bytes);
+        let ca = write_file(&dir, "ca_cert.pem", &ca_bytes);
+        let mut tls_cfg = parsed_json.clone();
+        tls_cfg.ha_tls_cert = Some(cert.clone());
+        tls_cfg.ha_tls_key = Some(key.clone());
+        tls_cfg.ha_tls_ca = Some(ca.clone());
+        tls_cfg.ha_tls_require = false;
+        let ha_tls = prepare_ha_config(&tls_cfg, None).unwrap().unwrap();
+        assert!(ha_tls.tls_settings().enabled());
+        assert!(ha_tls.tls_settings().build().unwrap().is_some());
+        let mut missing_ca = tls_cfg.clone();
+        missing_ca.ha_tls_ca = None;
+        assert!(prepare_ha_config(&missing_ca, None)
+            .unwrap_err()
+            .contains("tls_ca"));
+        let bad_pem = write_file(&dir, "bad.pem", b"not a pem");
+        let mut bad_cfg = tls_cfg.clone();
+        bad_cfg.ha_tls_cert = Some(bad_pem);
+        assert!(prepare_ha_config(&bad_cfg, None)
+            .unwrap_err()
+            .contains("TLS"));
+        let mut require_no_identity = tls_cfg;
+        require_no_identity.ha_tls_require = true;
+        assert!(prepare_ha_config(&require_no_identity, None)
+            .unwrap_err()
+            .contains("mTLS"));
     }
 
     #[test]

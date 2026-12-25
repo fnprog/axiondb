@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby, NodeStatus};
+use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby, HaTlsConfig, NodeStatus};
 use axion_hal::OsEnv;
 use axion_pgwire::{PgClient, PgServer, PgServerConfig};
 use axion_schema::TableEngine;
@@ -91,6 +91,9 @@ pub struct StartOpts {
     pub sync_replicas: Option<usize>,
     pub quorum_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<HaTlsConfig>,
+    pub compact_after_entries: Option<usize>,
+    pub compact_after_bytes: Option<u64>,
 }
 
 impl StartOpts {
@@ -105,6 +108,9 @@ impl StartOpts {
             sync_replicas: None,
             quorum_timeout: Duration::from_millis(900),
             io_timeout: Duration::from_millis(450),
+            tls: None,
+            compact_after_entries: None,
+            compact_after_bytes: None,
         }
     }
 }
@@ -125,6 +131,21 @@ impl Node {
         ha.reconnect_delay = Duration::from_millis(25);
         ha.probe_interval = Duration::from_millis(80);
         ha.primary_addr = opts.primary_addr.clone();
+        if let Some(tls) = &opts.tls {
+            ha.tls_cert = tls.cert.clone();
+            ha.tls_key = tls.key.clone();
+            ha.tls_ca = tls.ca.clone();
+            ha.tls_require = tls.require;
+            ha.tls_client_cert = tls.client_cert.clone();
+            ha.tls_client_key = tls.client_key.clone();
+            ha.tls_server_name = tls.server_name.clone();
+        }
+        if let Some(v) = opts.compact_after_entries {
+            ha.compact_after_entries = v;
+        }
+        if let Some(v) = opts.compact_after_bytes {
+            ha.compact_after_bytes = v;
+        }
         ha
     }
 
@@ -280,4 +301,41 @@ pub fn row_text(out: &axion_pgwire::PgQueryOutput, row: usize, col: usize) -> St
         .and_then(|r| r.get(col))
         .and_then(|v| v.clone())
         .unwrap_or_default()
+}
+
+pub fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+/// Copies a fixture PEM into a fresh temp directory with mode 0600.
+pub fn private_fixture(name: &str) -> PathBuf {
+    let dir = temp_dir("tlsfix");
+    let dst = dir.join(name);
+    std::fs::copy(fixture(name), &dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    dst
+}
+
+pub fn tls_config(
+    require: bool,
+    client_identity: bool,
+    server_name: Option<&str>,
+    ca_name: &str,
+) -> HaTlsConfig {
+    HaTlsConfig {
+        cert: Some(fixture("server_cert.pem")),
+        key: Some(private_fixture("server_key.pem")),
+        ca: Some(fixture(ca_name)),
+        require,
+        client_cert: client_identity.then(|| fixture("client_cert.pem")),
+        client_key: client_identity.then(|| private_fixture("client_key.pem")),
+        server_name: server_name.map(str::to_string),
+    }
 }

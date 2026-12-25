@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axion_hal::Environment;
+use axion_hal::{crc32c, Crc32c, Environment};
 use axion_schema::TableEngine;
 use axion_storage::StorageEngine;
 
 use crate::proto::*;
 use crate::state::*;
+use crate::tls::{HaStream, HaTls};
 use crate::{constant_time_eq, HaConfig, HaError, HaRole};
 
 struct StandbyCore {
@@ -28,6 +29,7 @@ pub(crate) struct StandbyShared {
     token: String,
     state_dir: PathBuf,
     io_timeout: Duration,
+    tls: Option<HaTls>,
     core: Mutex<StandbyCore>,
 }
 
@@ -62,6 +64,11 @@ impl StandbyShared {
             last_log_epoch: core.state.last_log_epoch,
             local_lsn: core.state.local_lsn,
             last_error: core.last_error.clone(),
+            log_entries: 0,
+            log_bytes: 0,
+            compactions: core.state.compactions,
+            snapshot_index: core.state.snapshot.map(|s| s.index).unwrap_or(0),
+            snapshot_lsn: core.state.snapshot.map(|s| s.lsn).unwrap_or(0),
         }
     }
 
@@ -165,14 +172,21 @@ impl StandbyShared {
     }
 }
 
-fn send_error(stream: &mut TcpStream, code: u16, msg: &str) {
+fn send_error(stream: &mut HaStream, code: u16, msg: &str) {
     let _ = write_frame(stream, MSG_ERROR, &encode_error(code, msg));
 }
 
-fn handle_connection(shared: Arc<StandbyShared>, mut stream: TcpStream, shutdown: Arc<AtomicBool>) {
+fn handle_connection(shared: Arc<StandbyShared>, stream: TcpStream, shutdown: Arc<AtomicBool>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(shared.io_timeout));
     let _ = stream.set_write_timeout(Some(shared.io_timeout));
+    let mut stream = match &shared.tls {
+        Some(tls) => match tls.accept(stream) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+        None => crate::tls::plain_stream(stream),
+    };
     let (tag, body) = match read_frame(&mut stream) {
         Ok(v) => v,
         Err(_) => return,
@@ -239,21 +253,160 @@ fn handle_connection(shared: Arc<StandbyShared>, mut stream: TcpStream, shutdown
 }
 
 enum JoinAttempt {
-    Joined(TcpStream, u64),
+    Joined(HaStream, u64),
     Error(String),
 }
 
-fn try_join_addr(
+fn receive_snapshot<E>(
+    engine: &Arc<Mutex<TableEngine<E>>>,
+    shared: &Arc<StandbyShared>,
+    mut stream: HaStream,
+    start: &SnapshotStart,
+) -> Result<(), String>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    if start.total_len > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot length {} exceeds limit {MAX_SNAPSHOT_BYTES}",
+            start.total_len
+        ));
+    }
+    shared
+        .adopt_primary_epoch(start.epoch, &start.primary_id)
+        .map_err(|e| e.to_string())?;
+    let total = start.total_len as usize;
+    let mut payload = Vec::with_capacity(total);
+    let mut expected_offset = 0u64;
+    let mut hasher = Crc32c::new();
+    loop {
+        let (tag, body) = read_frame(&mut stream)
+            .map_err(|e| format!("read snapshot chunk: {e}"))?;
+        match tag {
+            MSG_SNAPSHOT_CHUNK => {
+                let chunk = decode_snapshot_chunk(&body)
+                    .map_err(|e| format!("decode snapshot chunk: {e}"))?;
+                if chunk.offset != expected_offset {
+                    return Err(format!(
+                        "snapshot chunk offset {} != expected {}",
+                        chunk.offset, expected_offset
+                    ));
+                }
+                if crc32c(&chunk.data) != chunk.crc32c {
+                    return Err("snapshot chunk CRC mismatch".to_string());
+                }
+                let next = expected_offset
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or_else(|| "snapshot offset overflow".to_string())?;
+                if next > start.total_len {
+                    return Err("snapshot chunk exceeds advertised length".to_string());
+                }
+                hasher.update(&chunk.data);
+                payload.extend_from_slice(&chunk.data);
+                expected_offset = next;
+            }
+            MSG_SNAPSHOT_END => {
+                let end = decode_snapshot_end(&body)
+                    .map_err(|e| format!("decode snapshot end: {e}"))?;
+                if end.base_index != start.base_index
+                    || end.total_len != start.total_len
+                    || end.crc32c != start.crc32c
+                {
+                    return Err("snapshot end metadata mismatch".to_string());
+                }
+                if payload.len() as u64 != start.total_len {
+                    return Err(format!(
+                        "snapshot length {} != advertised {}",
+                        payload.len(),
+                        start.total_len
+                    ));
+                }
+                if hasher.finalize() != start.crc32c || crc32c(&payload) != start.crc32c {
+                    return Err("snapshot payload CRC mismatch".to_string());
+                }
+                break;
+            }
+            MSG_ERROR => {
+                let (code, msg) = decode_error(&body)
+                    .map_err(|e| format!("primary error frame decode: {e}"))?;
+                return Err(format!("primary error {code}: {msg}"));
+            }
+            other => return Err(format!("unexpected snapshot frame tag {other:#x}")),
+        }
+    }
+    axion_storage::decode_snapshot_bytes(&payload, Some(start.base_lsn))
+        .map_err(|e| format!("snapshot payload invalid for LSN {}: {e}", start.base_lsn))?;
+    let meta = SnapshotMeta {
+        index: start.base_index,
+        lsn: start.base_lsn,
+        log_epoch: start.base_log_epoch,
+        bytes: start.total_len,
+        crc32c: start.crc32c,
+        state_checksum: start.state_checksum,
+    };
+    write_snapshot_file(&shared.state_dir, &meta, &payload)
+        .map_err(|e| format!("persist HA snapshot: {e}"))?;
+    {
+        let mut guard = engine
+            .lock()
+            .map_err(|_| "engine mutex poisoned".to_string())?;
+        guard
+            .install_snapshot_owned(start.base_lsn, &payload)
+            .map_err(|e| format!("install LSM snapshot: {e}"))?;
+        let lsn = guard.store().latest_lsn();
+        if lsn != start.base_lsn {
+            return Err(format!(
+                "installed snapshot LSN {lsn} != advertised {}",
+                start.base_lsn
+            ));
+        }
+        let checksum = guard
+            .store()
+            .committed_state_checksum()
+            .map_err(|e| format!("post-snapshot checksum: {e}"))?;
+        if checksum != start.state_checksum {
+            return Err(format!(
+                "installed snapshot checksum {checksum:#x} != advertised {:#x}",
+                start.state_checksum
+            ));
+        }
+    }
+    let mut core = shared.lock();
+    if core.state.epoch > start.epoch {
+        return Err(format!(
+            "standby epoch {} advanced past snapshot epoch {}",
+            core.state.epoch, start.epoch
+        ));
+    }
+    core.state.base_index = start.base_index;
+    core.state.base_lsn = start.base_lsn;
+    core.state.base_log_epoch = start.base_log_epoch;
+    core.state.last_index = start.base_index;
+    core.state.last_log_epoch = start.base_log_epoch;
+    core.state.local_lsn = start.base_lsn;
+    core.state.pending = None;
+    core.state.snapshot = Some(meta);
+    save_state(&shared.state_dir, &core.state).map_err(|e| e.to_string())?;
+    core.last_error.clear();
+    Ok(())
+}
+
+fn try_join_addr<E>(
+    engine: &Arc<Mutex<TableEngine<E>>>,
     shared: &Arc<StandbyShared>,
     cfg: &HaConfig,
     addr: &str,
     token: &str,
-) -> JoinAttempt {
-    let mut stream = match connect_with_timeout(addr, cfg.io_timeout) {
+) -> JoinAttempt
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    let mut stream = match crate::connect_stream(addr, cfg.io_timeout, shared.tls.as_ref()) {
         Ok(s) => s,
         Err(err) => return JoinAttempt::Error(format!("connect {addr}: {err}")),
     };
-    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(cfg.io_timeout));
     let _ = stream.set_write_timeout(Some(cfg.io_timeout));
     let req = {
@@ -290,28 +443,46 @@ fn try_join_addr(
             if let Err(err) = shared.adopt_primary_epoch(reply.epoch, &reply.primary_id) {
                 return JoinAttempt::Error(err.to_string());
             }
-            let mut core = shared.lock();
-            if core.state.local_lsn != reply.baseline_lsn {
-                return JoinAttempt::Error(format!(
-                    "resnapshot required: standby lsn {} != primary baseline lsn {}",
-                    core.state.local_lsn, reply.baseline_lsn
-                ));
-            }
-            if core.state.last_index == reply.baseline_index {
-                // exact resume
-            } else if core.state.last_index == 0 && reply.baseline_index > 0 {
-                core.state.last_index = reply.baseline_index;
-                core.state.last_log_epoch = reply.baseline_log_epoch;
-                if let Err(err) = save_state(&shared.state_dir, &core.state) {
-                    return JoinAttempt::Error(format!("persist baseline: {err}"));
+            {
+                let mut core = shared.lock();
+                if core.state.local_lsn != reply.baseline_lsn {
+                    return JoinAttempt::Error(format!(
+                        "resnapshot required: standby lsn {} != primary baseline lsn {}",
+                        core.state.local_lsn, reply.baseline_lsn
+                    ));
                 }
-            } else {
-                return JoinAttempt::Error(format!(
-                    "resnapshot required: standby index {} cannot resume from primary baseline index {}",
-                    core.state.last_index, reply.baseline_index
-                ));
+                if core.state.last_index == reply.baseline_index {
+                    // exact resume
+                } else if core.state.last_index == 0 && reply.baseline_index > 0 {
+                    core.state.last_index = reply.baseline_index;
+                    core.state.last_log_epoch = reply.baseline_log_epoch;
+                    if let Err(err) = save_state(&shared.state_dir, &core.state) {
+                        return JoinAttempt::Error(format!("persist baseline: {err}"));
+                    }
+                } else {
+                    return JoinAttempt::Error(format!(
+                        "resnapshot required: standby index {} cannot resume from primary baseline index {}",
+                        core.state.last_index, reply.baseline_index
+                    ));
+                }
+                core.last_error.clear();
             }
             JoinAttempt::Joined(stream, reply.epoch)
+        }
+        MSG_SNAPSHOT_START => {
+            let start = match decode_snapshot_start(&reply_body) {
+                Ok(s) => s,
+                Err(msg) => return JoinAttempt::Error(format!("decode snapshot start: {msg}")),
+            };
+            match receive_snapshot(engine, shared, stream, &start) {
+                Ok(()) => JoinAttempt::Error(format!(
+                    "snapshot applied at index {} lsn {}; rejoining primary",
+                    start.base_index, start.base_lsn
+                )),
+                Err(err) => JoinAttempt::Error(format!(
+                    "snapshot bootstrap failed: {err}"
+                )),
+            }
         }
         MSG_ERROR => match decode_error(&reply_body) {
             Ok((code, msg)) => JoinAttempt::Error(format!("primary error {code}: {msg}")),
@@ -325,7 +496,9 @@ fn discover_primary(shared: &Arc<StandbyShared>, cfg: &HaConfig, token: &str) ->
     let timeout = cfg.io_timeout.min(Duration::from_millis(300));
     let mut best: Option<(u64, String, String)> = None;
     for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
-        if let Ok(status) = crate::query_status(&peer.addr, token, timeout) {
+        if let Ok(status) =
+            crate::query_status_tls(&peer.addr, token, timeout, shared.tls.as_ref())
+        {
             if status.role == ROLE_PRIMARY && !status.fenced {
                 let candidate = (status.epoch, peer.id.clone(), peer.addr.clone());
                 if best
@@ -344,22 +517,27 @@ fn discover_primary(shared: &Arc<StandbyShared>, cfg: &HaConfig, token: &str) ->
     best.map(|(_, _, addr)| addr)
 }
 
-fn connect_primary(
+fn connect_primary<E>(
+    engine: &Arc<Mutex<TableEngine<E>>>,
     shared: &Arc<StandbyShared>,
     cfg: &HaConfig,
     token: &str,
-) -> Result<(TcpStream, u64), String> {
+) -> Result<(HaStream, u64), String>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
     let mut tried = Vec::new();
     if let Some(preferred) = &cfg.primary_addr {
         tried.push(preferred.clone());
-        match try_join_addr(shared, cfg, preferred, token) {
+        match try_join_addr(engine, shared, cfg, preferred, token) {
             JoinAttempt::Joined(stream, epoch) => return Ok((stream, epoch)),
             JoinAttempt::Error(err) => shared.set_error(err),
         }
     }
     if let Some(addr) = discover_primary(shared, cfg, token) {
         if !tried.contains(&addr) {
-            match try_join_addr(shared, cfg, &addr, token) {
+            match try_join_addr(engine, shared, cfg, &addr, token) {
                 JoinAttempt::Joined(stream, epoch) => return Ok((stream, epoch)),
                 JoinAttempt::Error(err) => shared.set_error(err),
             }
@@ -367,7 +545,7 @@ fn connect_primary(
     }
     if tried.is_empty() {
         for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
-            match try_join_addr(shared, cfg, &peer.addr, token) {
+            match try_join_addr(engine, shared, cfg, &peer.addr, token) {
                 JoinAttempt::Joined(stream, epoch) => return Ok((stream, epoch)),
                 JoinAttempt::Error(err) => shared.set_error(err),
             }
@@ -472,7 +650,7 @@ fn run_session<E: Environment + Send + 'static>(
     shared: &Arc<StandbyShared>,
     shutdown: &Arc<AtomicBool>,
     cfg: &HaConfig,
-    mut stream: TcpStream,
+    mut stream: HaStream,
     session_epoch: u64,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -564,11 +742,13 @@ fn replication_loop<E: Environment + Send + 'static>(
     cfg: HaConfig,
     token: String,
     shutdown: Arc<AtomicBool>,
-) {
+) where
+    E::File: Send,
+{
     let mut backoff = cfg.reconnect_delay.max(Duration::from_millis(20));
     let max_backoff = Duration::from_secs(2).max(backoff);
     while !shutdown.load(Ordering::SeqCst) {
-        match connect_primary(&shared, &cfg, &token) {
+        match connect_primary(&engine, &shared, &cfg, &token) {
             Ok((stream, session_epoch)) => {
                 backoff = cfg.reconnect_delay.max(Duration::from_millis(20));
                 run_session(&engine, &shared, &shutdown, &cfg, stream, session_epoch);
@@ -598,6 +778,7 @@ impl HaStandby {
         E::File: Send,
     {
         crate::validate_quorum(&cfg)?;
+        let tls = cfg.tls_settings().build()?;
         if !matches!(cfg.role, HaRole::Standby) {
             return Err(HaError::InvalidArgument(
                 "HaStandby requires standby role".to_string(),
@@ -653,10 +834,64 @@ impl HaStandby {
             }
         }
         if state.local_lsn != store_lsn {
-            return Err(HaError::Corrupt(format!(
-                "standby HA state LSN {} differs from engine LSN {store_lsn}; restore a fresh backup from the primary",
-                state.local_lsn
-            )));
+            // Crash after engine snapshot install but before HA state was persisted:
+            // reconcile against the durable snapshot file when it matches the engine.
+            let reconciled = match read_snapshot_file(&cfg.state_dir)? {
+                Some((meta, payload))
+                    if meta.lsn == store_lsn && meta.index >= state.base_index =>
+                {
+                    axion_storage::decode_snapshot_bytes(&payload, Some(meta.lsn))
+                        .map_err(|e| HaError::Corrupt(format!("snapshot payload invalid: {e}")))?;
+                    let checksum = {
+                        let guard = engine
+                            .lock()
+                            .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
+                        guard
+                            .store()
+                            .committed_state_checksum()
+                            .map_err(|e| HaError::Io(format!("snapshot checksum: {e}")))?
+                    };
+                    if checksum != meta.state_checksum {
+                        return Err(HaError::Corrupt(format!(
+                            "snapshot checksum {checksum:#x} does not match engine state checksum {:#x}",
+                            meta.state_checksum
+                        )));
+                    }
+                    state.base_index = meta.index;
+                    state.base_lsn = meta.lsn;
+                    state.base_log_epoch = meta.log_epoch;
+                    state.last_index = meta.index;
+                    state.last_log_epoch = meta.log_epoch;
+                    state.local_lsn = meta.lsn;
+                    state.snapshot = Some(meta);
+                    true
+                }
+                _ => false,
+            };
+            if !reconciled {
+                return Err(HaError::Corrupt(format!(
+                    "standby HA state LSN {} differs from engine LSN {store_lsn}; restore a fresh backup or snapshot from the primary",
+                    state.local_lsn
+                )));
+            }
+        }
+        if let Some(snap) = &state.snapshot {
+            let Some((meta, _)) = read_snapshot_file(&cfg.state_dir)? else {
+                return Err(HaError::Corrupt(format!(
+                    "standby HA state references snapshot at index {} but snapshot file is missing",
+                    snap.index
+                )));
+            };
+            if meta != *snap
+                || meta.index != state.base_index
+                || meta.lsn != state.base_lsn
+                || meta.log_epoch != state.base_log_epoch
+            {
+                return Err(HaError::Corrupt(format!(
+                    "standby snapshot metadata mismatch for base index {} lsn {}",
+                    state.base_index, state.base_lsn
+                )));
+            }
         }
         state.pending = None;
         save_state(&cfg.state_dir, &state)?;
@@ -665,6 +900,7 @@ impl HaStandby {
             token: token.clone(),
             state_dir: cfg.state_dir.clone(),
             io_timeout: cfg.io_timeout,
+            tls,
             core: Mutex::new(StandbyCore {
                 state,
                 last_error: String::new(),

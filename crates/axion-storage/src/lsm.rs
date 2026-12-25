@@ -3803,6 +3803,86 @@ impl<E: Environment> LsmStore<E> {
             .is_some_and(|limit| self.memtable_bytes >= limit)
     }
 
+    /// Exports all committed live key/value pairs as a CRC32C-verified snapshot
+    /// stamped at `latest_lsn()`. Used for online HA snapshot bootstrap.
+    pub fn export_snapshot_bytes(&self) -> IoResult<(u64, Vec<u8>)> {
+        let lsn = self.latest_lsn();
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = self.scan_all_committed()?.into_iter().collect();
+        let bytes = crate::encode_snapshot_bytes(lsn, &data)?;
+        Ok((lsn, bytes))
+    }
+
+    /// Replaces the committed LSM state with a verified snapshot at `snapshot_lsn`,
+    /// atomically rotating the manifest and starting a fresh WAL at `snapshot_lsn + 1`.
+    pub fn install_snapshot_bytes(
+        &mut self,
+        env: &mut E,
+        snapshot_lsn: u64,
+        bytes: &[u8],
+    ) -> IoResult<()> {
+        let (_lsn, data) = crate::decode_snapshot_bytes(bytes, Some(snapshot_lsn))?;
+        if !self.txns.is_empty() {
+            return Err(IoError::InvalidInput(
+                "cannot install snapshot while transactions are active".to_string(),
+            ));
+        }
+        let wal_start = snapshot_lsn
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("snapshot LSN overflow".to_string()))?;
+        let new_gen = self
+            .wal_generation
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("LSM wal_generation overflow".to_string()))?;
+        let mut next_sst_id = self.next_sst_id.max(1);
+        let mut new_tables = Vec::new();
+        if !data.is_empty() {
+            let id = next_sst_id;
+            next_sst_id = next_sst_id
+                .checked_add(1)
+                .ok_or_else(|| IoError::InvalidInput("LSM sst id overflow".to_string()))?;
+            let mut memtable: BTreeMap<MemKey, Option<Vec<u8>>> = BTreeMap::new();
+            for (key, value) in data {
+                memtable.insert(MemKey::from_vec(key), Some(value));
+            }
+            let (table, _) = write_flush_sst(env, &self.prefix, id, &memtable)?;
+            new_tables.push(table);
+        }
+        let active_ids: Vec<u64> = new_tables.iter().map(|t| t.id).collect();
+        let new_wal_path = wal_segment_path(&self.prefix, new_gen);
+        let (new_wal, existing, _) = Wal::open_from(env, &new_wal_path, wal_start)?;
+        debug_assert!(existing.is_empty());
+        let manifest = Manifest {
+            wal_generation: new_gen,
+            checkpoint_lsn: snapshot_lsn,
+            active_ssts: active_ids,
+            next_sst_id,
+        };
+        let old_table_paths: Vec<String> = self.tables.iter().map(|t| t.path.clone()).collect();
+        let old_gen = self.wal_generation;
+        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
+
+        self.wal = Some(new_wal);
+        self.wal_generation = new_gen;
+        self.checkpoint_lsn = snapshot_lsn;
+        self.next_sst_id = next_sst_id;
+        self.tables = new_tables;
+        self.memtable.clear();
+        self.memtable_bytes = 0;
+        self.memtable_bloom.fill(0);
+        self.block_cache.clear();
+        self.unsynced_frames = 0;
+        self.commit_history.clear();
+        self.mark_mutated();
+
+        if !self.config.manifest_backup {
+            for path in old_table_paths {
+                let _ = env.remove_file(&path);
+            }
+            let _ = env.remove_file(&wal_segment_path(&self.prefix, old_gen));
+        }
+        Ok(())
+    }
+
     /// Flushes the memtable into a new SSTable, rotates the WAL, and compacts all active
     /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {

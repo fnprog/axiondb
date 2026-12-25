@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axion_ha::{query_status, state, HaError};
+use axion_ha::{query_status_tls, state, HaError, HaTlsConfig};
 
 fn usage() {
     eprintln!(
@@ -11,10 +11,12 @@ fn usage() {
          \n\
          USAGE:\n\
          \taxion-ha status --addr <host:port> [--token <t> | --token-file <path> | --token-env <var>] [--timeout-ms <ms>]\n\
+         \t                 [--tls-ca <pem> [--tls-client-cert <pem> --tls-client-key <pem>] [--tls-server-name <name>]]\n\
          \taxion-ha state --data-dir <path>\n\
          \n\
-         `status` queries a running node's HA listener and prints role/epoch/fencing/index/LSN fields.\n\
+         `status` queries a running node's HA listener and prints role/epoch/fencing/index/LSN/log/compaction fields.\n\
          `state` decodes the durable .axion-ha-state file in a data directory offline.\n\
+         TLS is enabled when --tls-* flags are supplied (certificate verification, no plaintext fallback);\n\
          Primary/standby serving is configured through `axion serve --ha-*` flags (see `axion --help` and docs/ha.md)."
     );
 }
@@ -26,51 +28,15 @@ fn require(args: &[String], i: &mut usize, flag: &str) -> Result<String, String>
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn token_from_args(args: &[String]) -> Result<String, String> {
-    let mut token = None;
-    let mut token_file = None;
-    let mut token_env = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--token" => token = Some(require(args, &mut i, "--token")?),
-            "--token-file" => token_file = Some(require(args, &mut i, "--token-file")?),
-            "--token-env" => token_env = Some(require(args, &mut i, "--token-env")?),
-            "--addr" | "--timeout-ms" | "--data-dir" => {
-                let flag = args[i].clone();
-                let _ = require(args, &mut i, &flag)?;
-            }
-            "-h" | "--help" => {
-                usage();
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-        i += 1;
-    }
-    let sources = usize::from(token.is_some())
-        + usize::from(token_file.is_some())
-        + usize::from(token_env.is_some());
-    if sources > 1 {
-        return Err("specify at most one token source".to_string());
-    }
-    if let Some(t) = token {
-        return Ok(t);
-    }
-    if let Some(path) = token_file {
-        return std::fs::read_to_string(&path)
-            .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
-            .map_err(|e| format!("read token file {path}: {e}"));
-    }
-    if let Some(var) = token_env {
-        return std::env::var(&var).map_err(|_| format!("environment variable {var} is not set"));
-    }
-    Ok(String::new())
-}
-
 fn run_status(args: &[String]) -> Result<(), HaError> {
     let mut addr = None;
     let mut timeout_ms = 2_000u64;
+    let mut token = None;
+    let mut token_file = None;
+    let mut token_env = None;
+    let mut tls = HaTlsConfig::default();
+    let mut tls_cert = None;
+    let mut tls_key = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -78,15 +44,49 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
                 addr = Some(require(args, &mut i, "--addr").map_err(HaError::InvalidArgument)?)
             }
             "--timeout-ms" => {
-                let raw = require(args, &mut i, "--timeout-ms")
-                    .map_err(HaError::InvalidArgument)?;
+                let raw =
+                    require(args, &mut i, "--timeout-ms").map_err(HaError::InvalidArgument)?;
                 timeout_ms = raw
                     .parse::<u64>()
                     .map_err(|_| HaError::InvalidArgument(format!("bad timeout {raw}")))?;
             }
-            "--token" | "--token-file" | "--token-env" => {
-                let flag = args[i].clone();
-                let _ = require(args, &mut i, &flag).map_err(HaError::InvalidArgument)?;
+            "--token" => token = Some(require(args, &mut i, "--token").map_err(HaError::InvalidArgument)?),
+            "--token-file" => {
+                token_file = Some(require(args, &mut i, "--token-file").map_err(HaError::InvalidArgument)?)
+            }
+            "--token-env" => {
+                token_env = Some(require(args, &mut i, "--token-env").map_err(HaError::InvalidArgument)?)
+            }
+            "--tls-cert" => {
+                tls_cert = Some(PathBuf::from(
+                    require(args, &mut i, "--tls-cert").map_err(HaError::InvalidArgument)?,
+                ))
+            }
+            "--tls-key" => {
+                tls_key = Some(PathBuf::from(
+                    require(args, &mut i, "--tls-key").map_err(HaError::InvalidArgument)?,
+                ))
+            }
+            "--tls-ca" => {
+                tls.ca = Some(PathBuf::from(
+                    require(args, &mut i, "--tls-ca").map_err(HaError::InvalidArgument)?,
+                ))
+            }
+            "--tls-require" => tls.require = true,
+            "--tls-client-cert" => {
+                tls.client_cert = Some(PathBuf::from(
+                    require(args, &mut i, "--tls-client-cert").map_err(HaError::InvalidArgument)?,
+                ))
+            }
+            "--tls-client-key" => {
+                tls.client_key = Some(PathBuf::from(
+                    require(args, &mut i, "--tls-client-key").map_err(HaError::InvalidArgument)?,
+                ))
+            }
+            "--tls-server-name" => {
+                tls.server_name = Some(
+                    require(args, &mut i, "--tls-server-name").map_err(HaError::InvalidArgument)?,
+                )
             }
             "-h" | "--help" => {
                 usage();
@@ -101,10 +101,47 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         i += 1;
     }
     let addr = addr.ok_or_else(|| HaError::InvalidArgument("--addr is required".to_string()))?;
-    let token = token_from_args(args).map_err(HaError::InvalidArgument)?;
-    let status = query_status(&addr, &token, Duration::from_millis(timeout_ms.max(1)))?;
+    let sources = usize::from(token.is_some())
+        + usize::from(token_file.is_some())
+        + usize::from(token_env.is_some());
+    if sources > 1 {
+        return Err(HaError::InvalidArgument(
+            "specify at most one token source".to_string(),
+        ));
+    }
+    let token = if let Some(t) = token {
+        t
+    } else if let Some(path) = token_file {
+        std::fs::read_to_string(&path)
+            .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+            .map_err(|e| HaError::Io(format!("read token file {path}: {e}")))?
+    } else if let Some(var) = token_env {
+        std::env::var(&var)
+            .map_err(|_| HaError::Io(format!("environment variable {var} is not set")))?
+    } else {
+        String::new()
+    };
+    tls.cert = tls_cert;
+    tls.key = tls_key;
+    let tls = match tls.build() {
+        Ok(Some(t)) => Some(t),
+        Err(_err) if tls.cert.is_none() && tls.key.is_none() && tls.ca.is_some() => {
+            tls.build_client_only()?.ok_or_else(|| {
+                HaError::InvalidArgument("invalid HA TLS configuration".to_string())
+            })?
+            .into()
+        }
+        Ok(None) => None,
+        Err(err) => return Err(err),
+    };
+    let status = query_status_tls(
+        &addr,
+        &token,
+        Duration::from_millis(timeout_ms.max(1)),
+        tls.as_ref(),
+    )?;
     println!(
-        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} last_error={:?}",
+        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} log_entries={} log_bytes={} compactions={} snapshot_index={} snapshot_lsn={} last_error={:?}",
         status.node_id,
         status.role_str(),
         status.epoch,
@@ -116,6 +153,11 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         status.last_index,
         status.last_log_epoch,
         status.local_lsn,
+        status.log_entries,
+        status.log_bytes,
+        status.compactions,
+        status.snapshot_index,
+        status.snapshot_lsn,
         status.last_error
     );
     Ok(())
@@ -148,7 +190,7 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
     let st = state::load_state(&data_dir)?
         .ok_or_else(|| HaError::Corrupt(format!("no HA state in {}", data_dir.display())))?;
     println!(
-        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} pending={:?}",
+        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} snapshot={:?} pending={:?}",
         st.node_id,
         if st.role == state::ROLE_PRIMARY { "primary" } else if st.role == state::ROLE_STANDBY { "standby" } else { "unknown" },
         st.epoch,
@@ -161,6 +203,8 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
         st.last_index,
         st.last_log_epoch,
         st.local_lsn,
+        st.compactions,
+        st.snapshot,
         st.pending
     );
     Ok(())

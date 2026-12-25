@@ -17,11 +17,13 @@ pub mod primary;
 pub mod proto;
 pub mod standby;
 pub mod state;
+pub mod tls;
 
 pub use primary::HaPrimary;
 pub use proto::{NodeStatus, VoteReply};
 pub use standby::HaStandby;
-pub use state::{LogEntry, NodeState};
+pub use state::{LogEntry, NodeState, SnapshotMeta};
+pub use tls::{load_client_config, load_server_config, HaTls, HaTlsConfig, HaStream};
 
 use axion_hal::crc32c;
 
@@ -86,6 +88,24 @@ pub struct HaConfig {
     /// Optional preferred primary HA address for a standby. If omitted or
     /// unreachable, standbys discover the highest-epoch primary from `peers`.
     pub primary_addr: Option<String>,
+    /// Server certificate chain PEM for the HA listener (enables TLS when set).
+    pub tls_cert: Option<std::path::PathBuf>,
+    /// Server private key PEM for the HA listener.
+    pub tls_key: Option<std::path::PathBuf>,
+    /// CA PEM used to verify peer certificates.
+    pub tls_ca: Option<std::path::PathBuf>,
+    /// Require mTLS client authentication (requires tls_ca and client identity).
+    pub tls_require: bool,
+    /// Client certificate chain PEM presented on outbound HA connections.
+    pub tls_client_cert: Option<std::path::PathBuf>,
+    /// Client private key PEM presented on outbound HA connections.
+    pub tls_client_key: Option<std::path::PathBuf>,
+    /// Optional TLS server name/SNI override for outbound verification.
+    pub tls_server_name: Option<String>,
+    /// Automatic HA log compaction trigger by retained entry count (0 disables).
+    pub compact_after_entries: usize,
+    /// Automatic HA log compaction trigger by log bytes (0 disables).
+    pub compact_after_bytes: u64,
 }
 
 impl std::fmt::Debug for HaConfig {
@@ -103,6 +123,16 @@ impl std::fmt::Debug for HaConfig {
             .field("probe_interval", &self.probe_interval)
             .field("state_dir", &self.state_dir)
             .field("primary_addr", &self.primary_addr)
+            .field("tls_enabled", &self.tls_settings().enabled())
+            .field("tls_require", &self.tls_require)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key_configured", &self.tls_key.is_some())
+            .field("tls_ca", &self.tls_ca)
+            .field("tls_client_cert", &self.tls_client_cert)
+            .field("tls_client_key_configured", &self.tls_client_key.is_some())
+            .field("tls_server_name", &self.tls_server_name)
+            .field("compact_after_entries", &self.compact_after_entries)
+            .field("compact_after_bytes", &self.compact_after_bytes)
             .finish()
     }
 }
@@ -128,6 +158,66 @@ impl HaConfig {
             probe_interval: Duration::from_millis(250),
             state_dir: state_dir.into(),
             primary_addr: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            tls_require: false,
+            tls_client_cert: None,
+            tls_client_key: None,
+            tls_server_name: None,
+            compact_after_entries: 1024,
+            compact_after_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Sets the server certificate/key and CA PEM paths for HA TLS.
+    pub fn with_tls(
+        mut self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+        ca: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.tls_cert = Some(cert.into());
+        self.tls_key = Some(key.into());
+        self.tls_ca = Some(ca.into());
+        self
+    }
+
+    pub fn with_tls_require_client_auth(mut self, require: bool) -> Self {
+        self.tls_require = require;
+        self
+    }
+
+    pub fn with_tls_client_identity(
+        mut self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.tls_client_cert = Some(cert.into());
+        self.tls_client_key = Some(key.into());
+        self
+    }
+
+    pub fn with_tls_server_name(mut self, name: impl Into<String>) -> Self {
+        self.tls_server_name = Some(name.into());
+        self
+    }
+
+    pub fn with_compaction(mut self, after_entries: usize, after_bytes: u64) -> Self {
+        self.compact_after_entries = after_entries;
+        self.compact_after_bytes = after_bytes;
+        self
+    }
+
+    pub fn tls_settings(&self) -> HaTlsConfig {
+        HaTlsConfig {
+            cert: self.tls_cert.clone(),
+            key: self.tls_key.clone(),
+            ca: self.tls_ca.clone(),
+            require: self.tls_require,
+            client_cert: self.tls_client_cert.clone(),
+            client_key: self.tls_client_key.clone(),
+            server_name: self.tls_server_name.clone(),
         }
     }
 }
@@ -224,10 +314,34 @@ pub fn validate_quorum(cfg: &HaConfig) -> Result<QuorumConfig, HaError> {
     })
 }
 
-/// Sends a status RPC to an HA listener and returns the decoded status.
-pub fn query_status(addr: &str, token: &str, timeout: Duration) -> Result<NodeStatus, HaError> {
-    let mut stream = proto::connect_with_timeout(addr, timeout)
+pub(crate) fn connect_stream(
+    addr: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<HaStream, HaError> {
+    let stream = proto::connect_with_timeout(addr, timeout)
         .map_err(|e| HaError::Io(format!("connect to {addr}: {e}")))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    match tls {
+        Some(tls) => tls.connect(stream, addr),
+        None => Ok(tls::plain_stream(stream)),
+    }
+}
+
+/// Sends a plaintext status RPC to an HA listener and returns the decoded status.
+pub fn query_status(addr: &str, token: &str, timeout: Duration) -> Result<NodeStatus, HaError> {
+    query_status_tls(addr, token, timeout, None)
+}
+
+/// Sends a status RPC over TLS when `tls` is configured (no plaintext fallback).
+pub fn query_status_tls(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<NodeStatus, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| HaError::Io(e.to_string()))?;
@@ -252,9 +366,13 @@ pub fn query_status(addr: &str, token: &str, timeout: Duration) -> Result<NodeSt
     }
 }
 
-pub(crate) fn send_vote(addr: &str, req: &proto::VoteRequest, timeout: Duration) -> Result<VoteReply, HaError> {
-    let mut stream = proto::connect_with_timeout(addr, timeout)
-        .map_err(|e| HaError::Io(format!("connect to {addr}: {e}")))?;
+pub(crate) fn send_vote(
+    addr: &str,
+    req: &proto::VoteRequest,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<VoteReply, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| HaError::Io(e.to_string()))?;

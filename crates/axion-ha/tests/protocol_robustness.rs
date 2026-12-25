@@ -218,3 +218,59 @@ fn protocol_frames_roundtrip_and_reject_corruption() {
     bad.push(0);
     assert!(decode_entry(&bad).is_err());
 }
+
+#[test]
+fn snapshot_frames_and_durable_snapshot_file_reject_corruption() {
+    let start = SnapshotStart {
+        epoch: 3,
+        base_index: 10,
+        base_lsn: 20,
+        base_log_epoch: 3,
+        total_len: 4,
+        crc32c: axion_hal::crc32c(b"data"),
+        state_checksum: 99,
+        primary_id: "a".into(),
+    };
+    let enc = encode_snapshot_start(&start);
+    assert_eq!(decode_snapshot_start(&enc).unwrap(), start);
+    let mut bad = enc.clone();
+    bad.push(0);
+    assert!(decode_snapshot_start(&bad).is_err());
+
+    let chunk = SnapshotChunk {
+        offset: 0,
+        crc32c: axion_hal::crc32c(b"data"),
+        data: b"data".to_vec(),
+    };
+    let enc = encode_snapshot_chunk(&chunk);
+    assert_eq!(decode_snapshot_chunk(&enc).unwrap(), chunk);
+    let mut bad = enc.clone();
+    bad.pop();
+    assert!(decode_snapshot_chunk(&bad).is_err());
+
+    let end = SnapshotEnd {
+        base_index: 10,
+        total_len: 4,
+        crc32c: axion_hal::crc32c(b"data"),
+    };
+    assert_eq!(decode_snapshot_end(&encode_snapshot_end(&end)).unwrap(), end);
+
+    let meta = state::SnapshotMeta {
+        index: 10,
+        lsn: 20,
+        log_epoch: 3,
+        bytes: 4,
+        crc32c: axion_hal::crc32c(b"data"),
+        state_checksum: 99,
+    };
+    let file = state::encode_snapshot_file(&meta, b"data").unwrap();
+    let (dec_meta, payload) = state::decode_snapshot_file(&file).unwrap();
+    assert_eq!(dec_meta, meta);
+    assert_eq!(payload, b"data");
+    let mut corrupt_payload = file.clone();
+    corrupt_payload[57] ^= 1;
+    assert!(state::decode_snapshot_file(&corrupt_payload).is_err());
+    let mut corrupt_header = file;
+    corrupt_header[10] ^= 1;
+    assert!(state::decode_snapshot_file(&corrupt_header).is_err());
+}
