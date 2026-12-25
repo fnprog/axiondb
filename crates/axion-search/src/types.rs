@@ -657,10 +657,18 @@ pub struct QueryPlan {
 }
 
 impl QueryPlan {
-    pub(crate) fn for_query(total_docs: usize, filter_matches: usize, has_filter: bool) -> Self {
+    pub(crate) fn for_query(
+        total_docs: usize,
+        filter_matches: usize,
+        has_filter: bool,
+        hybrid: bool,
+    ) -> Self {
+        // Hybrid fusion folds candidate ranks (and the score range for weighted
+        // fusion), so filtering after fusion is not equivalent to fusing only
+        // the filtered candidates. Always restrict the candidate set first.
         let (strategy, oversample) = if !has_filter {
             (QueryStrategy::SearchFirst, 1)
-        } else if filter_matches.saturating_mul(2) <= total_docs {
+        } else if hybrid || filter_matches.saturating_mul(2) <= total_docs {
             (QueryStrategy::FilterFirst, 1)
         } else {
             (QueryStrategy::SearchFirst, 4)

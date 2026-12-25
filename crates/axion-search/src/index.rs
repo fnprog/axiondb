@@ -201,6 +201,7 @@ impl SearchIndex {
             self.docs.len(),
             filter_matches,
             query.filter.is_some(),
+            query.vector.is_some() && query.text.is_some(),
         ))
     }
 
@@ -220,7 +221,12 @@ impl SearchIndex {
             .as_ref()
             .map(|bits| bits.count())
             .unwrap_or(self.docs.len());
-        let mut plan = QueryPlan::for_query(self.docs.len(), filter_matches, has_filter);
+        let mut plan = QueryPlan::for_query(
+            self.docs.len(),
+            filter_matches,
+            has_filter,
+            query.vector.is_some() && query.text.is_some(),
+        );
         if query.limit == 0 || self.docs.is_empty() || filter_matches == 0 {
             return Ok((Vec::new(), plan));
         }

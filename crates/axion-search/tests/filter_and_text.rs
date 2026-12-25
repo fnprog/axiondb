@@ -502,3 +502,107 @@ fn hybrid_with_hnsw_and_filters_only_returns_matching_docs() {
         }));
     }
 }
+
+
+#[test]
+fn hybrid_with_broad_filter_fuses_filtered_candidates() {
+    // Regression: broad filters previously chose SearchFirst for hybrid queries,
+    // fusing unfiltered component ranks and then filtering hits. Fused ranks and
+    // weighted normalization must only see candidates that pass the filter.
+    let mut index = planner_index();
+    let filter = Filter::eq("eligible", Value::Bool(true));
+    for method in [
+        HybridMethod::Rrf { k: 60.0 },
+        HybridMethod::Weighted {
+            vector_weight: 0.6,
+            text_weight: 0.4,
+        },
+    ] {
+        let query = SearchQuery::new()
+            .by_vector(vec![0.0, 1.0])
+            .by_text("vector text")
+            .hybrid(method.clone())
+            .filter(filter.clone())
+            .limit(5);
+        let plan = index.explain_query(&query).unwrap();
+        assert!(
+            matches!(plan.strategy, axion_search::QueryStrategy::FilterFirst),
+            "hybrid filtered plan must restrict candidates first: {plan:?}"
+        );
+        let (hits, executed) = index.search_with_plan(&query).unwrap();
+        assert!(matches!(executed.strategy, axion_search::QueryStrategy::FilterFirst));
+        assert!(!executed.fallback);
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|hit| {
+            index.document(&hit.id).unwrap().attributes.get("eligible")
+                == Some(&Value::Bool(true))
+        }));
+
+        // Compare against fusing component rankings computed on the filtered subset.
+        let filtered_docs: BTreeMap<String, Document> = planner_docs()
+            .into_iter()
+            .filter(|(_, doc)| filter.matches(doc))
+            .collect();
+        let bm25 = Bm25Index::build(&filtered_docs, Bm25Params::default());
+        let mut text_results = bm25.search("vector text", None);
+        text_results.truncate(5);
+        let exact = VectorIndex::build(
+            &filtered_docs,
+            DistanceMetric::Dot,
+            &Default::default(),
+        )
+        .unwrap();
+        let vec_results = exact.search(&[0.0, 1.0], 5, None).unwrap();
+        let mut expected_scores: BTreeMap<String, f64> = BTreeMap::new();
+        {
+            match &method {
+                HybridMethod::Rrf { k } => {
+                    for (i, (id, _)) in vec_results.iter().enumerate() {
+                        *expected_scores.entry(id.clone()).or_insert(0.0) +=
+                            1.0 / (k + (i + 1) as f64);
+                    }
+                    for (i, (id, _)) in text_results.iter().enumerate() {
+                        *expected_scores.entry(id.clone()).or_insert(0.0) +=
+                            1.0 / (k + (i + 1) as f64);
+                    }
+                }
+                HybridMethod::Weighted {
+                    vector_weight,
+                    text_weight,
+                } => {
+                    let normalize = |rows: &[(String, f64)]| -> BTreeMap<String, f64> {
+                        let min = rows.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+                        let max = rows.iter().map(|(_, s)| *s).fold(f64::NEG_INFINITY, f64::max);
+                        let span = max - min;
+                        rows.iter()
+                            .map(|(id, s)| {
+                                (
+                                    id.clone(),
+                                    if span.abs() <= f64::EPSILON {
+                                        1.0
+                                    } else {
+                                        (s - min) / span
+                                    },
+                                )
+                            })
+                            .collect()
+                    };
+                    let vn = normalize(&vec_results);
+                    let tn = normalize(&text_results);
+                    for id in vn.keys().chain(tn.keys()) {
+                        let score = vector_weight * vn.get(id).copied().unwrap_or(0.0)
+                            + text_weight * tn.get(id).copied().unwrap_or(0.0);
+                        expected_scores.insert(id.clone(), score);
+                    }
+                }
+            }
+        }
+        let mut expected: Vec<(String, f64)> = expected_scores.into_iter().collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected.truncate(5);
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            expected.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        );
+    }
+}
