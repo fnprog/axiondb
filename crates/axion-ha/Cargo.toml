@@ -1,0 +1,18 @@
+[package]
+name = "axion-ha"
+version = "0.1.0"
+edition = "2021"
+description = "Std-only synchronous primary/standby replication and fencing for AxionDB SQL"
+
+[[bin]]
+name = "axion-ha"
+path = "src/bin/axion_ha.rs"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-schema = { path = "../axion-schema" }
+axion-storage = { path = "../axion-storage" }
+
+[dev-dependencies]
+axion-backup = { path = "../axion-backup" }
+axion-pgwire = { path = "../axion-pgwire" }

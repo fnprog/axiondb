@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
+use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::ldap::encode_filter;
 use axion_pgwire::{
@@ -112,6 +113,20 @@ pub struct ServeConfig {
     pub online_backup_key_env: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
     pub allow_insecure: bool,
+    /// Optional synchronous HA role: "primary" or "standby".
+    pub ha_role: Option<String>,
+    pub ha_node_id: Option<String>,
+    pub ha_listen: Option<String>,
+    pub ha_peers: Vec<String>,
+    pub ha_primary_addr: Option<String>,
+    pub ha_sync_replicas: Option<u64>,
+    pub ha_promote: bool,
+    pub ha_force_promote: bool,
+    pub ha_quorum_timeout_ms: Option<u64>,
+    pub ha_io_timeout_ms: Option<u64>,
+    pub ha_token: Option<String>,
+    pub ha_token_file: Option<PathBuf>,
+    pub ha_token_env: Option<String>,
     /// CLI-only path of the startup config file, if any (never read from JSON).
     pub config_path: Option<PathBuf>,
     /// CLI-only original `serve` args used to re-read the same config on SIGHUP.
@@ -196,6 +211,19 @@ impl Default for ServeConfig {
             online_backup_key_file: None,
             online_backup_key_env: None,
             allow_insecure: false,
+            ha_role: None,
+            ha_node_id: None,
+            ha_listen: None,
+            ha_peers: Vec::new(),
+            ha_primary_addr: None,
+            ha_sync_replicas: None,
+            ha_promote: false,
+            ha_force_promote: false,
+            ha_quorum_timeout_ms: None,
+            ha_io_timeout_ms: None,
+            ha_token: None,
+            ha_token_file: None,
+            ha_token_env: None,
             config_path: None,
             reload_args: None,
         }
@@ -205,6 +233,7 @@ impl Default for ServeConfig {
 pub struct PreparedServe {
     pub pg_config: PgServerConfig,
     pub data_key: Option<CryptoKey>,
+    pub ha: Option<HaConfig>,
 }
 
 impl std::fmt::Debug for PreparedServe {
@@ -212,6 +241,7 @@ impl std::fmt::Debug for PreparedServe {
         f.debug_struct("PreparedServe")
             .field("pg_config", &self.pg_config)
             .field("data_key_configured", &self.data_key.is_some())
+            .field("ha", &self.ha)
             .finish()
     }
 }
@@ -815,6 +845,34 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "online_backup_key_env" => {
                 cfg.online_backup_key_env = Some(json_string(&value, &key)?)
             }
+            "ha_role" => cfg.ha_role = Some(json_string(&value, &key)?),
+            "ha_node_id" => cfg.ha_node_id = Some(json_string(&value, &key)?),
+            "ha_listen" => cfg.ha_listen = Some(json_string(&value, &key)?),
+            "ha_peers" => match value {
+                JsonValue::Array(items) => {
+                    for item in items {
+                        cfg.ha_peers.push(json_string(&item, "ha_peers[]")?);
+                    }
+                }
+                _ => return Err("config key \"ha_peers\" must be an array of strings".to_string()),
+            },
+            "ha_primary_addr" => {
+                cfg.ha_primary_addr = Some(json_string(&value, &key)?)
+            }
+            "ha_sync_replicas" => {
+                cfg.ha_sync_replicas = Some(json_u64(&value, &key)?)
+            }
+            "ha_promote" => cfg.ha_promote = json_bool(&value, &key)?,
+            "ha_force_promote" => cfg.ha_force_promote = json_bool(&value, &key)?,
+            "ha_quorum_timeout_ms" => {
+                cfg.ha_quorum_timeout_ms = Some(json_u64(&value, &key)?)
+            }
+            "ha_io_timeout_ms" => cfg.ha_io_timeout_ms = Some(json_u64(&value, &key)?),
+            "ha_token" => cfg.ha_token = Some(json_string(&value, &key)?),
+            "ha_token_file" => {
+                cfg.ha_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ha_token_env" => cfg.ha_token_env = Some(json_string(&value, &key)?),
             other => return Err(format!("unknown config key: {other}")),
         }
     }
@@ -1218,6 +1276,51 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--online-backup-key-env" => {
                 cfg.online_backup_key_env =
                     Some(require_value(args, &mut i, "--online-backup-key-env")?)
+            }
+            "--ha-role" => cfg.ha_role = Some(require_value(args, &mut i, "--ha-role")?),
+            "--ha-node-id" => {
+                cfg.ha_node_id = Some(require_value(args, &mut i, "--ha-node-id")?)
+            }
+            "--ha-listen" => {
+                cfg.ha_listen = Some(require_value(args, &mut i, "--ha-listen")?)
+            }
+            "--ha-peer" => {
+                cfg.ha_peers.push(require_value(args, &mut i, "--ha-peer")?)
+            }
+            "--ha-primary-addr" => {
+                cfg.ha_primary_addr =
+                    Some(require_value(args, &mut i, "--ha-primary-addr")?)
+            }
+            "--ha-sync-replicas" => {
+                let val = require_value(args, &mut i, "--ha-sync-replicas")?;
+                cfg.ha_sync_replicas = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-sync-replicas value: {val}")
+                })?);
+            }
+            "--ha-promote" => cfg.ha_promote = true,
+            "--ha-force-promote" => cfg.ha_force_promote = true,
+            "--ha-quorum-timeout-ms" => {
+                let val = require_value(args, &mut i, "--ha-quorum-timeout-ms")?;
+                cfg.ha_quorum_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-quorum-timeout-ms value: {val}")
+                })?);
+            }
+            "--ha-io-timeout-ms" => {
+                let val = require_value(args, &mut i, "--ha-io-timeout-ms")?;
+                cfg.ha_io_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-io-timeout-ms value: {val}")
+                })?);
+            }
+            "--ha-token" => cfg.ha_token = Some(require_value(args, &mut i, "--ha-token")?),
+            "--ha-token-file" => {
+                cfg.ha_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--ha-token-file",
+                )?))
+            }
+            "--ha-token-env" => {
+                cfg.ha_token_env = Some(require_value(args, &mut i, "--ha-token-env")?)
             }
             "--allow-insecure" => cfg.allow_insecure = true,
             "-h" | "--help" => {
@@ -2334,6 +2437,134 @@ fn load_admin_tokens(
 }
 
 /// Validates and loads all configuration, failing closed before any bind or data-dir open.
+fn load_ha_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let sources = usize::from(cfg.ha_token.is_some())
+        + usize::from(cfg.ha_token_file.is_some())
+        + usize::from(cfg.ha_token_env.is_some());
+    if sources > 1 {
+        return Err(
+            "specify at most one of ha_token, ha_token_file, or ha_token_env".to_string(),
+        );
+    }
+    let token = if let Some(token) = &cfg.ha_token {
+        token.clone()
+    } else if let Some(path) = &cfg.ha_token_file {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read ha_token_file {}: {e}", path.display()))?;
+        raw.trim_end_matches(['\r', '\n']).to_string()
+    } else if let Some(var) = &cfg.ha_token_env {
+        if var.is_empty() {
+            return Err("ha_token_env must not be empty".to_string());
+        }
+        std::env::var(var)
+            .map_err(|_| format!("environment variable {var} for ha_token_env is not set"))?
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    } else {
+        String::new()
+    };
+    if token.len() > 512 {
+        return Err("HA token exceeds 512 bytes".to_string());
+    }
+    Ok(if token.is_empty() { None } else { Some(token) })
+}
+
+fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<Option<HaConfig>, String> {
+    let requested = cfg.ha_role.is_some()
+        || cfg.ha_node_id.is_some()
+        || cfg.ha_listen.is_some()
+        || !cfg.ha_peers.is_empty()
+        || cfg.ha_primary_addr.is_some()
+        || cfg.ha_sync_replicas.is_some()
+        || cfg.ha_promote
+        || cfg.ha_force_promote
+        || cfg.ha_quorum_timeout_ms.is_some()
+        || cfg.ha_io_timeout_ms.is_some()
+        || cfg.ha_token.is_some()
+        || cfg.ha_token_file.is_some()
+        || cfg.ha_token_env.is_some();
+    if !requested {
+        return Ok(None);
+    }
+    if data_key.is_some() {
+        return Err(
+            "HA replication does not support an encrypted data_dir (data_key_file/data_key_env) yet"
+                .to_string(),
+        );
+    }
+    let role_text = cfg
+        .ha_role
+        .as_deref()
+        .ok_or_else(|| "HA requires ha_role (primary|standby)".to_string())?;
+    let role = match role_text {
+        "primary" => HaRole::Primary {
+            promote: cfg.ha_promote,
+            force_promote: cfg.ha_force_promote,
+        },
+        "standby" => {
+            if cfg.ha_promote || cfg.ha_force_promote {
+                return Err("ha_promote/ha_force_promote require ha_role=primary".to_string());
+            }
+            HaRole::Standby
+        }
+        other => {
+            return Err(format!(
+                "invalid ha_role {other:?} (expected primary or standby)"
+            ))
+        }
+    };
+    if cfg.ha_force_promote && !cfg.ha_promote {
+        return Err("ha_force_promote requires ha_promote".to_string());
+    }
+    let node_id = cfg
+        .ha_node_id
+        .clone()
+        .ok_or_else(|| "HA requires ha_node_id".to_string())?;
+    let listen = cfg
+        .ha_listen
+        .clone()
+        .ok_or_else(|| "HA requires ha_listen".to_string())?;
+    let _ = split_host_port(&listen, "ha_listen")?;
+    if cfg.ha_peers.is_empty() {
+        return Err("HA requires at least one --ha-peer id=host:port (including this node)".to_string());
+    }
+    let mut peers = Vec::new();
+    for spec in &cfg.ha_peers {
+        let (id, addr) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --ha-peer (expected id=host:port): {spec}"))?;
+        if id.is_empty() || addr.is_empty() {
+            return Err(format!("invalid --ha-peer (expected id=host:port): {spec}"));
+        }
+        let _ = split_host_port(addr, "ha_peer addr")?;
+        peers.push(HaPeer {
+            id: id.to_string(),
+            addr: addr.to_string(),
+        });
+    }
+    if let Some(primary_addr) = &cfg.ha_primary_addr {
+        let _ = split_host_port(primary_addr, "ha_primary_addr")?;
+    }
+    let token = load_ha_token(cfg)?;
+    let loopback = is_loopback_addr(&listen, "ha_listen")?;
+    if !loopback && token.is_none() {
+        return Err(format!(
+            "refusing to bind non-loopback ha_listen {listen} without ha_token/ha_token_file/ha_token_env"
+        ));
+    }
+    let io_timeout = Duration::from_millis(cfg.ha_io_timeout_ms.unwrap_or(5_000).max(1));
+    let quorum_timeout =
+        Duration::from_millis(cfg.ha_quorum_timeout_ms.unwrap_or(5_000).max(1));
+    let mut ha = HaConfig::new(node_id, role, listen, peers, cfg.data_dir.clone());
+    ha.sync_replicas = cfg.ha_sync_replicas.map(|v| v as usize);
+    ha.token = token;
+    ha.io_timeout = io_timeout;
+    ha.quorum_timeout = quorum_timeout;
+    ha.primary_addr = cfg.ha_primary_addr.clone();
+    axion_ha::validate_quorum(&ha).map_err(|e| e.to_string())?;
+    Ok(Some(ha))
+}
+
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.state_flush_interval_ms > MAX_STATE_FLUSH_INTERVAL_MS {
         return Err(format!(
@@ -2436,12 +2667,13 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
+    let ha = prepare_ha_config(cfg, data_key.as_ref())?;
     pg = validate_and_apply_ops_config(cfg, pg)?;
     if let Some(online) = load_online_backup_config(cfg, data_key)? {
         pg = pg.with_online_backup(online);
     }
 
-    Ok(PreparedServe { pg_config: pg, data_key })
+    Ok(PreparedServe { pg_config: pg, data_key, ha })
 }
 
 // ---------------------------------------------------------------------------
@@ -2482,6 +2714,19 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(online_backup_key_file);
     check_immutable!(online_backup_key_env);
     check_immutable!(allow_insecure);
+    check_immutable!(ha_role);
+    check_immutable!(ha_node_id);
+    check_immutable!(ha_listen);
+    check_immutable!(ha_peers);
+    check_immutable!(ha_primary_addr);
+    check_immutable!(ha_sync_replicas);
+    check_immutable!(ha_promote);
+    check_immutable!(ha_force_promote);
+    check_immutable!(ha_quorum_timeout_ms);
+    check_immutable!(ha_io_timeout_ms);
+    check_immutable!(ha_token);
+    check_immutable!(ha_token_file);
+    check_immutable!(ha_token_env);
     if changed.is_empty() {
         Ok(())
     } else {
@@ -2527,6 +2772,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 encrypted,
                 cfg,
                 prepared.pg_config,
+                prepared.ha,
                 "encrypted",
                 expected_data_key,
             )
@@ -2534,7 +2780,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         None => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
-            serve_with_env(env, cfg, prepared.pg_config, "plaintext", None)
+            serve_with_env(env, cfg, prepared.pg_config, prepared.ha, "plaintext", None)
         }
     }
 }
@@ -2608,10 +2854,25 @@ mod shutdown_signal {
     }
 }
 
+struct HaPrimaryHook {
+    primary: Arc<HaPrimary>,
+}
+
+impl axion_pgwire::HaReplicationHook for HaPrimaryHook {
+    fn check_fenced(&self) -> Result<(), String> {
+        self.primary.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String> {
+        self.primary.replicate_frames(frames).map_err(|e| e.to_string())
+    }
+}
+
 fn serve_with_env<E: Environment + Send + Sync + 'static>(
     env: E,
     cfg: &ServeConfig,
-    pg_config: PgServerConfig,
+    mut pg_config: PgServerConfig,
+    ha: Option<HaConfig>,
     storage_mode: &str,
     expected_data_key: Option<CryptoKey>,
 ) -> Result<(), String>
@@ -2625,6 +2886,41 @@ where
         TableEngine::open_owned(env, "axion")
             .map_err(|e| format!("failed to open TableEngine: {e}"))?,
     ));
+    let mut ha_primary: Option<Arc<HaPrimary>> = None;
+    let mut ha_standby: Option<HaStandby> = None;
+    let mut ha_description = String::new();
+    if let Some(ha_cfg) = ha {
+        match &ha_cfg.role {
+            HaRole::Primary { .. } => {
+                let primary = Arc::new(
+                    HaPrimary::start(Arc::clone(&engine), ha_cfg.clone())
+                        .map_err(|e| format!("failed to start HA primary: {e}"))?,
+                );
+                ha_description = format!(
+                    "ha=primary node={} ha_listen={} epoch={}",
+                    ha_cfg.node_id,
+                    primary.local_addr(),
+                    primary.status().epoch
+                );
+                pg_config = pg_config.with_ha_hook(Arc::new(HaPrimaryHook {
+                    primary: Arc::clone(&primary),
+                }));
+                ha_primary = Some(primary);
+            }
+            HaRole::Standby => {
+                let standby = HaStandby::start(Arc::clone(&engine), ha_cfg.clone())
+                    .map_err(|e| format!("failed to start HA standby: {e}"))?;
+                ha_description = format!(
+                    "ha=standby node={} ha_listen={} epoch={} read_only=true",
+                    ha_cfg.node_id,
+                    standby.local_addr(),
+                    standby.status().epoch
+                );
+                pg_config = pg_config.with_read_only(true);
+                ha_standby = Some(standby);
+            }
+        }
+    }
     let server = Arc::new(
         PgServer::bind_with_config(&cfg.addr, Arc::clone(&engine), pg_config)
             .map_err(|e| format!("failed to bind PostgreSQL wire server at {}: {e}", cfg.addr))?,
@@ -2643,10 +2939,15 @@ where
         .local_addr()
         .map_err(|e| format!("failed to read local server address: {e}"))?;
     println!(
-        "AxionDB PGWire v3 listening on {bound} (data-dir: {}, maintenance: {} ms, storage: {})",
+        "AxionDB PGWire v3 listening on {bound} (data-dir: {}, maintenance: {} ms, storage: {}{})",
         cfg.data_dir.display(),
         cfg.maintenance_interval_ms,
-        storage_mode
+        storage_mode,
+        if ha_description.is_empty() {
+            String::new()
+        } else {
+            format!(", {ha_description}")
+        }
     );
     if let Some(admin_addr) = &cfg.admin_addr {
         let admin = server.spawn_admin_http_server(admin_addr).map_err(|e| {
@@ -2689,6 +2990,12 @@ where
         .map_err(|e| format!("server error: {e}"));
     shutdown.store(true, Ordering::SeqCst);
     let _ = reload_thread.join();
+    if let Some(primary) = &ha_primary {
+        primary.signal_shutdown();
+    }
+    if let Some(standby) = &ha_standby {
+        standby.signal_shutdown();
+    }
     serve_result
 }
 
@@ -4459,6 +4766,83 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn ha_config_parsing_and_validation() {
+        let args: Vec<String> = [
+            "--addr",
+            "127.0.0.1:0",
+            "--ha-role",
+            "standby",
+            "--ha-node-id",
+            "b",
+            "--ha-listen",
+            "127.0.0.1:7000",
+            "--ha-peer",
+            "a=127.0.0.1:7001",
+            "--ha-peer",
+            "b=127.0.0.1:7000",
+            "--ha-primary-addr",
+            "127.0.0.1:7001",
+            "--ha-sync-replicas",
+            "1",
+            "--ha-quorum-timeout-ms",
+            "1234",
+            "--ha-token",
+            "t0k",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_serve_args(&args).unwrap();
+        assert_eq!(parsed.ha_role.as_deref(), Some("standby"));
+        assert_eq!(parsed.ha_node_id.as_deref(), Some("b"));
+        assert_eq!(parsed.ha_peers.len(), 2);
+        assert_eq!(parsed.ha_quorum_timeout_ms, Some(1234));
+        let ha = prepare_ha_config(&parsed, None).unwrap().unwrap();
+        assert_eq!(ha.node_id, "b");
+        assert_eq!(ha.sync_replicas, Some(1));
+        assert_eq!(ha.quorum_timeout, Duration::from_millis(1234));
+        assert_eq!(ha.token.as_deref(), Some("t0k"));
+
+        // Unsafe below-majority config is rejected.
+        let mut bad = parsed.clone();
+        bad.ha_sync_replicas = Some(0);
+        assert!(prepare_ha_config(&bad, None)
+            .unwrap_err()
+            .contains("below majority"));
+
+        // Encrypted data dirs are rejected with HA.
+        assert!(prepare_ha_config(&parsed, Some(&[0u8; 32]))
+            .unwrap_err()
+            .contains("encrypted data_dir"));
+
+        // Non-loopback HA listener requires a token.
+        let mut no_token = parsed.clone();
+        no_token.ha_token = None;
+        no_token.ha_listen = Some("0.0.0.0:7000".into());
+        assert!(prepare_ha_config(&no_token, None)
+            .unwrap_err()
+            .contains("without ha_token"));
+
+        // Promote flags only apply to primary role; force requires promote.
+        let mut bad_role = parsed;
+        bad_role.ha_role = Some("standby".into());
+        bad_role.ha_promote = true;
+        assert!(prepare_ha_config(&bad_role, None)
+            .unwrap_err()
+            .contains("require ha_role=primary"));
+
+        let json = r#"{"ha_role":"primary","ha_node_id":"a","ha_listen":"127.0.0.1:7000","ha_peers":["a=127.0.0.1:7000","b=127.0.0.1:7001"],"ha_promote":true,"ha_force_promote":true}"#;
+        let parsed_json = parse_config_json(json).unwrap();
+        assert_eq!(parsed_json.ha_role.as_deref(), Some("primary"));
+        assert!(parsed_json.ha_force_promote);
+        let ha_json = prepare_ha_config(&parsed_json, None).unwrap().unwrap();
+        assert!(matches!(
+            ha_json.role,
+            HaRole::Primary { promote: true, force_promote: true }
+        ));
     }
 
     #[test]

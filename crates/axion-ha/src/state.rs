@@ -1,0 +1,443 @@
+//! Durable HA node metadata and append-only replication log.
+//!
+//! Uses std only (edge crate). Files are atomically replaced with fsync so a crash
+//! leaves either the previous or the next state, never a truncated mix.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use axion_hal::crc32c;
+
+use crate::HaError;
+
+pub const STATE_FILE_NAME: &str = ".axion-ha-state";
+pub const LOG_FILE_NAME: &str = ".axion-ha-log";
+
+const STATE_MAGIC: u32 = 0x4158_4841; // AXHA
+const STATE_VERSION: u32 = 1;
+const LOG_MAGIC: u32 = 0x4158_484C; // AXHL
+const LOG_VERSION: u32 = 1;
+
+pub const ROLE_PRIMARY: u8 = 1;
+pub const ROLE_STANDBY: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApply {
+    pub index: u64,
+    pub epoch: u64,
+    pub lsn: u64,
+    pub log_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeState {
+    pub node_id: String,
+    pub role: u8,
+    pub epoch: u64,
+    pub voted_for: String,
+    pub fenced_primary: bool,
+    pub force_single: bool,
+    pub base_index: u64,
+    pub base_lsn: u64,
+    pub base_log_epoch: u64,
+    pub last_index: u64,
+    pub last_log_epoch: u64,
+    pub local_lsn: u64,
+    pub pending: Option<PendingApply>,
+}
+
+impl NodeState {
+    pub fn new(node_id: impl Into<String>, role: u8, epoch: u64, local_lsn: u64) -> Self {
+        Self {
+            node_id: node_id.into(),
+            role,
+            epoch,
+            voted_for: String::new(),
+            fenced_primary: false,
+            force_single: false,
+            base_index: 0,
+            base_lsn: local_lsn,
+            base_log_epoch: 0,
+            last_index: 0,
+            last_log_epoch: 0,
+            local_lsn,
+            pending: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub index: u64,
+    pub epoch: u64,
+    pub primary_lsn: u64,
+    pub payload: Vec<u8>,
+}
+
+fn put_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    put_u32(buf, s.len() as u32);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], HaError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| HaError::Corrupt("length overflow".to_string()))?;
+        if end > self.buf.len() {
+            return Err(HaError::Corrupt("truncated HA state".to_string()));
+        }
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, HaError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, HaError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, HaError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn string(&mut self) -> Result<String, HaError> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| HaError::Corrupt("non-UTF-8 HA state string".to_string()))
+    }
+    fn finish(&self) -> Result<(), HaError> {
+        if self.pos != self.buf.len() {
+            return Err(HaError::Corrupt("trailing HA state bytes".to_string()));
+        }
+        Ok(())
+    }
+}
+
+fn encode_state(state: &NodeState) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_u32(&mut body, STATE_MAGIC);
+    put_u32(&mut body, STATE_VERSION);
+    put_str(&mut body, &state.node_id);
+    body.push(state.role);
+    put_u64(&mut body, state.epoch);
+    put_str(&mut body, &state.voted_for);
+    let mut flags = 0u8;
+    if state.fenced_primary {
+        flags |= 1;
+    }
+    if state.force_single {
+        flags |= 2;
+    }
+    body.push(flags);
+    put_u64(&mut body, state.base_index);
+    put_u64(&mut body, state.base_lsn);
+    put_u64(&mut body, state.base_log_epoch);
+    put_u64(&mut body, state.last_index);
+    put_u64(&mut body, state.last_log_epoch);
+    put_u64(&mut body, state.local_lsn);
+    match &state.pending {
+        Some(p) => {
+            body.push(1);
+            put_u64(&mut body, p.index);
+            put_u64(&mut body, p.epoch);
+            put_u64(&mut body, p.lsn);
+            put_u64(&mut body, p.log_epoch);
+        }
+        None => body.push(0),
+    }
+    let crc = crc32c(&body);
+    put_u32(&mut body, crc);
+    body
+}
+
+fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
+    if bytes.len() < 8 {
+        return Err(HaError::Corrupt("HA state file too short".to_string()));
+    }
+    let body_len = bytes.len() - 4;
+    let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
+    if crc32c(&bytes[..body_len]) != stored_crc {
+        return Err(HaError::Corrupt("HA state CRC mismatch".to_string()));
+    }
+    let mut c = Cursor::new(&bytes[..body_len]);
+    if c.u32()? != STATE_MAGIC {
+        return Err(HaError::Corrupt("bad HA state magic".to_string()));
+    }
+    if c.u32()? != STATE_VERSION {
+        return Err(HaError::Corrupt("unsupported HA state version".to_string()));
+    }
+    let node_id = c.string()?;
+    let role = c.u8()?;
+    let epoch = c.u64()?;
+    let voted_for = c.string()?;
+    let flags = c.u8()?;
+    if flags & !3 != 0 {
+        return Err(HaError::Corrupt("unknown HA state flags".to_string()));
+    }
+    let base_index = c.u64()?;
+    let base_lsn = c.u64()?;
+    let base_log_epoch = c.u64()?;
+    let last_index = c.u64()?;
+    let last_log_epoch = c.u64()?;
+    let local_lsn = c.u64()?;
+    let pending = if c.u8()? == 1 {
+        Some(PendingApply {
+            index: c.u64()?,
+            epoch: c.u64()?,
+            lsn: c.u64()?,
+            log_epoch: c.u64()?,
+        })
+    } else {
+        None
+    };
+    c.finish()?;
+    Ok(NodeState {
+        node_id,
+        role,
+        epoch,
+        voted_for,
+        fenced_primary: flags & 1 != 0,
+        force_single: flags & 2 != 0,
+        base_index,
+        base_lsn,
+        base_log_epoch,
+        last_index,
+        last_log_epoch,
+        local_lsn,
+        pending,
+    })
+}
+
+pub fn state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(STATE_FILE_NAME)
+}
+
+pub fn log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(LOG_FILE_NAME)
+}
+
+pub fn load_state(state_dir: &Path) -> Result<Option<NodeState>, HaError> {
+    let path = state_path(state_dir);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(decode_state(&bytes)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HaError::Io(format!(
+            "failed to read HA state {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+pub fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), HaError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| HaError::Io(format!("failed to create {}: {e}", dir.display())))?;
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("ha"),
+        std::process::id()
+    ));
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| HaError::Io(format!("failed to create {}: {e}", tmp.display())))?;
+        f.write_all(bytes)
+            .map_err(|e| HaError::Io(format!("failed to write {}: {e}", tmp.display())))?;
+        f.sync_all()
+            .map_err(|e| HaError::Io(format!("failed to sync {}: {e}", tmp.display())))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| HaError::Io(format!("failed to rename {}: {e}", path.display())))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+pub fn save_state(state_dir: &Path, state: &NodeState) -> Result<(), HaError> {
+    write_atomic(state_dir, &state_path(state_dir), &encode_state(state))
+}
+
+fn encode_log_record(entry: &LogEntry) -> Result<Vec<u8>, HaError> {
+    let payload_len = u32::try_from(entry.payload.len())
+        .map_err(|_| HaError::InvalidArgument("replication frame too large".to_string()))?;
+    let body_len = 8usize
+        .checked_add(8)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(entry.payload.len()))
+        .ok_or_else(|| HaError::InvalidArgument("log record length overflow".to_string()))?;
+    let total_len = u32::try_from(body_len)
+        .map_err(|_| HaError::InvalidArgument("log record too large".to_string()))?;
+    let mut out = Vec::with_capacity(8 + body_len);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    let crc_start = out.len();
+    out.extend_from_slice(&entry.index.to_le_bytes());
+    out.extend_from_slice(&entry.epoch.to_le_bytes());
+    out.extend_from_slice(&entry.primary_lsn.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&entry.payload);
+    let crc = crc32c(&out[crc_start..]);
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+pub fn append_log(path: &Path, entries: &[LogEntry]) -> Result<(), HaError> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| HaError::Io(format!("failed to open HA log {}: {e}", path.display())))?;
+    let len = f
+        .metadata()
+        .map_err(|e| HaError::Io(format!("failed to stat HA log: {e}")))?
+        .len();
+    if len == 0 {
+        let mut header = Vec::with_capacity(8);
+        put_u32(&mut header, LOG_MAGIC);
+        put_u32(&mut header, LOG_VERSION);
+        f.write_all(&header)
+            .map_err(|e| HaError::Io(format!("failed to write HA log header: {e}")))?;
+    }
+    f.seek(SeekFrom::End(0))
+        .map_err(|e| HaError::Io(format!("failed to seek HA log: {e}")))?;
+    let mut batch = Vec::new();
+    for entry in entries {
+        batch.extend_from_slice(&encode_log_record(entry)?);
+    }
+    f.write_all(&batch)
+        .map_err(|e| HaError::Io(format!("failed to append HA log: {e}")))?;
+    f.sync_all()
+        .map_err(|e| HaError::Io(format!("failed to sync HA log: {e}")))?;
+    Ok(())
+}
+
+pub fn reset_log(path: &Path) -> Result<(), HaError> {
+    let mut header = Vec::with_capacity(8);
+    put_u32(&mut header, LOG_MAGIC);
+    put_u32(&mut header, LOG_VERSION);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    write_atomic(parent, path, &header)
+}
+
+pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, HaError> {
+    let mut f = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(HaError::Io(format!(
+                "failed to open HA log {}: {err}",
+                path.display()
+            )))
+        }
+    };
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)
+        .map_err(|e| HaError::Io(format!("failed to read HA log: {e}")))?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() < 8 {
+        return Err(HaError::Corrupt("HA log header truncated".to_string()));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if magic != LOG_MAGIC || version != LOG_VERSION {
+        return Err(HaError::Corrupt(format!(
+            "bad HA log header magic={magic:#x} version={version}"
+        )));
+    }
+    let mut pos = 8usize;
+    let mut valid_end = 8usize;
+    let mut entries = Vec::new();
+    while pos < bytes.len() {
+        if pos + 8 > bytes.len() {
+            break;
+        }
+        let total_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let stored_crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let end = match pos.checked_add(8).and_then(|n| n.checked_add(total_len)) {
+            Some(end) => end,
+            None => return Err(HaError::Corrupt("HA log record length overflow".to_string())),
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let body = &bytes[pos + 8..end];
+        if crc32c(body) != stored_crc {
+            return Err(HaError::Corrupt(format!(
+                "HA log CRC mismatch at offset {pos}"
+            )));
+        }
+        if body.len() < 28 {
+            return Err(HaError::Corrupt("HA log record too short".to_string()));
+        }
+        let index = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let epoch = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let primary_lsn = u64::from_le_bytes(body[16..24].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
+        if 28 + payload_len != body.len() {
+            return Err(HaError::Corrupt("HA log payload length mismatch".to_string()));
+        }
+        let payload = body[28..].to_vec();
+        if let Some(prev) = entries.last() {
+            let prev: &LogEntry = prev;
+            if index != prev.index + 1 {
+                return Err(HaError::Corrupt(format!(
+                    "HA log index gap: {} -> {index}",
+                    prev.index
+                )));
+            }
+            if primary_lsn != prev.primary_lsn + 1 {
+                return Err(HaError::Corrupt(format!(
+                    "HA log LSN gap: {} -> {primary_lsn}",
+                    prev.primary_lsn
+                )));
+            }
+        }
+        entries.push(LogEntry {
+            index,
+            epoch,
+            primary_lsn,
+            payload,
+        });
+        pos = end;
+        valid_end = end;
+    }
+    if valid_end < bytes.len() {
+        f.set_len(valid_end as u64)
+            .map_err(|e| HaError::Io(format!("failed to truncate torn HA log: {e}")))?;
+        f.sync_all()
+            .map_err(|e| HaError::Io(format!("failed to sync truncated HA log: {e}")))?;
+    }
+    Ok(entries)
+}

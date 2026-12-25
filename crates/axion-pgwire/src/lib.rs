@@ -31,7 +31,8 @@ pub use audit::{AuditLog, AuditRecord};
 use axion_schema::TableEngine;
 
 pub use auth::{
-    check_session_sql_permission, check_sql_permission, extract_index_refs, extract_table_refs,
+    check_session_sql_permission, check_sql_permission, check_sql_read_only,
+    extract_index_refs, extract_table_refs,
     load_client_tls_config, load_client_tls_config_with_identity, load_system_client_tls_config,
     load_system_client_tls_config_with_identity, load_tls_config, ApiKeyError, ApiKeyMetadata,
     ApiKeySpec, ApiKeyStore, ClaimRowPolicy, CreatedApiKey, PgAuthConfig, PgRole, PgServerConfig,
@@ -53,6 +54,21 @@ pub use online_backup::{
     OnlineBackupJobState, OnlineBackupSummary, DEFAULT_MAX_JOB_HISTORY,
 };
 use online_backup::{EngineOnlineBackup, OnlineBackupHook};
+
+/// Synchronous HA replication hook invoked by the SQL committer after a mutating
+/// group batch is flushed locally and before any client result is acknowledged.
+/// `replicate` must return Ok only after the required quorum has durably applied
+/// the frames; failure must fence the primary and surface an error to clients.
+pub trait HaReplicationHook: Send + Sync {
+    /// Returns Err when this node has been fenced and must reject execution.
+    fn check_fenced(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Synchronously replicate exact WAL frames and wait for the configured quorum.
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String>;
+}
+
 pub use protocol::{
     serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
 };
@@ -269,6 +285,8 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             Arc::clone(&engine),
             Arc::clone(&metrics),
             Arc::clone(&active_connections),
+            config.ha_hook.clone(),
+            config.read_only,
         );
         let online_backup: Option<Arc<dyn OnlineBackupHook>> =
             match config.online_backup.as_ref() {

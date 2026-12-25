@@ -27,6 +27,13 @@ const SNAPSHOT_HEADER_SIZE: usize = 24;
 
 type VersionList = Vec<(u64, Option<Vec<u8>>)>;
 
+/// A captured WAL record: the assigned LSN and exact encoded mutation payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFrame {
+    pub lsn: u64,
+    pub payload: Vec<u8>,
+}
+
 /// A single mutation inside an atomic `WriteBatch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOp {

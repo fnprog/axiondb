@@ -1,0 +1,283 @@
+#![allow(dead_code)]
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby, NodeStatus};
+use axion_hal::OsEnv;
+use axion_pgwire::{PgClient, PgServer, PgServerConfig};
+use axion_schema::TableEngine;
+
+pub const TOKEN: &str = "ha-integration-test-token";
+pub const PREFIX: &str = "axion";
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn temp_dir(tag: &str) -> PathBuf {
+    let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "axion_ha_test_{tag}_{}_{}",
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub fn free_addr() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+pub fn make_peers(ids: &[&str], addrs: &[String]) -> Vec<HaPeer> {
+    ids.iter()
+        .zip(addrs.iter())
+        .map(|(id, addr)| HaPeer {
+            id: (*id).to_string(),
+            addr: addr.clone(),
+        })
+        .collect()
+}
+
+pub fn wait_until(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("condition not met within {:?}: {}", timeout, what);
+}
+
+struct Hook(Arc<HaPrimary>);
+
+impl axion_pgwire::HaReplicationHook for Hook {
+    fn check_fenced(&self) -> Result<(), String> {
+        self.0.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String> {
+        self.0.replicate_frames(frames).map_err(|e| e.to_string())
+    }
+}
+
+pub struct Node {
+    pub id: String,
+    pub dir: PathBuf,
+    pub ha_addr: String,
+    pub pg_addr: SocketAddr,
+    pub engine: Arc<Mutex<TableEngine<OsEnv>>>,
+    pub server: Arc<PgServer<OsEnv>>,
+    pg_shutdown: Arc<AtomicBool>,
+    pg_handle: Option<JoinHandle<std::io::Result<()>>>,
+    pub primary: Option<Arc<HaPrimary>>,
+    pub standby: Option<HaStandby>,
+}
+
+#[derive(Clone)]
+pub struct StartOpts {
+    pub id: String,
+    pub dir: PathBuf,
+    pub ha_addr: String,
+    pub peers: Vec<HaPeer>,
+    pub role: HaRole,
+    pub primary_addr: Option<String>,
+    pub sync_replicas: Option<usize>,
+    pub quorum_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl StartOpts {
+    pub fn new(id: &str, dir: PathBuf, ha_addr: String, peers: Vec<HaPeer>, role: HaRole) -> Self {
+        Self {
+            id: id.to_string(),
+            dir,
+            ha_addr,
+            peers,
+            role,
+            primary_addr: None,
+            sync_replicas: None,
+            quorum_timeout: Duration::from_millis(900),
+            io_timeout: Duration::from_millis(450),
+        }
+    }
+}
+
+impl Node {
+    fn build_ha(opts: &StartOpts) -> HaConfig {
+        let mut ha = HaConfig::new(
+            opts.id.clone(),
+            opts.role.clone(),
+            opts.ha_addr.clone(),
+            opts.peers.clone(),
+            opts.dir.clone(),
+        );
+        ha.token = Some(TOKEN.to_string());
+        ha.sync_replicas = opts.sync_replicas;
+        ha.quorum_timeout = opts.quorum_timeout;
+        ha.io_timeout = opts.io_timeout;
+        ha.reconnect_delay = Duration::from_millis(25);
+        ha.probe_interval = Duration::from_millis(80);
+        ha.primary_addr = opts.primary_addr.clone();
+        ha
+    }
+
+    pub fn start(opts: StartOpts) -> Self {
+        Self::try_start(opts).unwrap_or_else(|e| panic!("start node failed: {e}"))
+    }
+
+    pub fn try_start(opts: StartOpts) -> Result<Self, String> {
+        let env = OsEnv::new(opts.dir.clone()).map_err(|e| e.to_string())?;
+        let engine = Arc::new(Mutex::new(
+            TableEngine::open_owned(env, PREFIX).map_err(|e| e.to_string())?,
+        ));
+        let is_standby = matches!(opts.role, HaRole::Standby);
+        let mut pg_config = PgServerConfig::default();
+        if is_standby {
+            pg_config = pg_config.with_read_only(true);
+        }
+        let ha = Self::build_ha(&opts);
+        let mut primary_handle = None;
+        let mut standby_handle = None;
+        if is_standby {
+            let standby =
+                HaStandby::start(Arc::clone(&engine), ha).map_err(|e| e.to_string())?;
+            let addr = standby.local_addr();
+            if addr.to_string() != opts.ha_addr {
+                return Err(format!(
+                    "standby bound {} instead of expected {}",
+                    addr, opts.ha_addr
+                ));
+            }
+            standby_handle = Some(standby);
+        } else {
+            let primary = Arc::new(
+                HaPrimary::start(Arc::clone(&engine), ha).map_err(|e| e.to_string())?,
+            );
+            let addr = primary.local_addr();
+            if addr.to_string() != opts.ha_addr {
+                return Err(format!(
+                    "primary bound {} instead of expected {}",
+                    addr, opts.ha_addr
+                ));
+            }
+            pg_config = pg_config.with_ha_hook(Arc::new(Hook(Arc::clone(&primary))));
+            primary_handle = Some(primary);
+        }
+        let server = Arc::new(
+            PgServer::bind_with_config("127.0.0.1:0", Arc::clone(&engine), pg_config)
+                .map_err(|e| format!("bind pg for {}: {e}", opts.id))?,
+        );
+        let pg_addr = server.local_addr().unwrap();
+        let pg_shutdown = Arc::new(AtomicBool::new(false));
+        let srv = Arc::clone(&server);
+        let flag = Arc::clone(&pg_shutdown);
+        let pg_handle = thread::spawn(move || srv.serve_with_shutdown(flag));
+        Ok(Self {
+            id: opts.id,
+            dir: opts.dir,
+            ha_addr: opts.ha_addr,
+            pg_addr,
+            engine,
+            server,
+            pg_shutdown,
+            pg_handle: Some(pg_handle),
+            primary: primary_handle,
+            standby: standby_handle,
+        })
+    }
+
+    pub fn connect(&self) -> PgClient<TcpStream> {
+        PgClient::connect(
+            TcpStream::connect(self.pg_addr).unwrap(),
+            "postgres",
+            "axiondb",
+            false,
+        )
+        .unwrap()
+    }
+
+    pub fn query(&self, sql: &str) -> axion_pgwire::PgQueryOutput {
+        let mut client = self.connect();
+        client.query(sql).unwrap()
+    }
+
+    pub fn expect_ok(&self, sql: &str) -> axion_pgwire::PgQueryOutput {
+        let out = self.query(sql);
+        assert!(
+            out.error.is_none(),
+            "{}: `{}` failed: {:?}",
+            self.id,
+            sql,
+            out.error
+        );
+        out
+    }
+
+    pub fn checksum(&self) -> u64 {
+        let guard = self.engine.lock().unwrap();
+        guard.store().committed_state_checksum().unwrap()
+    }
+
+    pub fn latest_lsn(&self) -> u64 {
+        let guard = self.engine.lock().unwrap();
+        guard.store().latest_lsn()
+    }
+
+    pub fn checkpoint(&self) {
+        let mut guard = self.engine.lock().unwrap();
+        guard.checkpoint_owned().unwrap();
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        if let Some(primary) = &self.primary {
+            primary.status()
+        } else if let Some(standby) = &self.standby {
+            standby.status()
+        } else {
+            panic!("node stopped")
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.pg_shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.pg_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(primary) = self.primary.take() {
+            primary.signal_shutdown();
+        }
+        if let Some(standby) = self.standby.take() {
+            standby.shutdown();
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.pg_shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.pg_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(primary) = self.primary.take() {
+            primary.signal_shutdown();
+        }
+        if let Some(standby) = self.standby.take() {
+            standby.shutdown();
+        }
+    }
+}
+
+pub fn row_text(out: &axion_pgwire::PgQueryOutput, row: usize, col: usize) -> String {
+    out.rows
+        .get(row)
+        .and_then(|r| r.get(col))
+        .and_then(|v| v.clone())
+        .unwrap_or_default()
+}

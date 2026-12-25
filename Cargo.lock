@@ -373,6 +373,7 @@ dependencies = [
  "axion-codegen",
  "axion-consensus",
  "axion-crypto",
+ "axion-ha",
  "axion-hal",
  "axion-lakehouse",
  "axion-pgwire",
@@ -445,6 +446,17 @@ dependencies = [
  "axion-backup",
  "axion-crypto",
  "axion-hal",
+ "axion-schema",
+ "axion-storage",
+]
+
+[[package]]
+name = "axion-ha"
+version = "0.1.0"
+dependencies = [
+ "axion-backup",
+ "axion-hal",
+ "axion-pgwire",
  "axion-schema",
  "axion-storage",
 ]

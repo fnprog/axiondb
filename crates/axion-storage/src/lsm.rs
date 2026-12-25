@@ -8,6 +8,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
+use crate::WalFrame;
 use axion_wal::{inspect_wal, Wal};
 
 use crate::{
@@ -1551,6 +1552,9 @@ pub struct LsmStore<E: Environment> {
     /// Monotonic counter of visible key/overlay mutations, used by schema caches
     /// to detect when a cached lookup may be stale.
     mutation_epoch: u64,
+    /// When enabled, every appended WAL frame is also recorded here for
+    /// synchronous replication by an edge adapter.
+    wal_capture: Option<Vec<WalFrame>>,
 }
 
 impl<E: Environment> std::fmt::Debug for LsmStore<E> {
@@ -2105,6 +2109,7 @@ impl<E: Environment> LsmStore<E> {
             commit_version: 0,
             commit_history: Vec::new(),
             mutation_epoch: 0,
+            wal_capture: None,
         })
     }
 
@@ -3564,6 +3569,12 @@ impl<E: Environment> LsmStore<E> {
     where
         F: FnOnce(&mut Vec<u8>) -> IoResult<()>,
     {
+        if self.wal_capture.is_some() {
+            let mut payload = Vec::with_capacity(payload_capacity);
+            encode(&mut payload)?;
+            self.append_wal_raw(&payload)?;
+            return Ok(());
+        }
         self.wal_mut().append_with(payload_capacity, encode)?;
         self.unsynced_frames = self.unsynced_frames.saturating_add(1);
         let should_sync = match self.config.sync_policy {
@@ -3577,6 +3588,149 @@ impl<E: Environment> LsmStore<E> {
         }
         self.mark_mutated();
         Ok(())
+    }
+
+    fn append_wal_raw(&mut self, payload: &[u8]) -> IoResult<u64> {
+        let lsn = self.wal_mut().append(payload)?;
+        if let Some(capture) = self.wal_capture.as_mut() {
+            capture.push(WalFrame {
+                lsn,
+                payload: payload.to_vec(),
+            });
+        }
+        self.unsynced_frames = self.unsynced_frames.saturating_add(1);
+        let should_sync = match self.config.sync_policy {
+            SyncPolicy::OnFlush => false,
+            SyncPolicy::Always => true,
+            SyncPolicy::EveryN { frames } => self.unsynced_frames >= frames,
+        };
+        if should_sync {
+            self.wal_mut().sync()?;
+            self.unsynced_frames = 0;
+        }
+        self.mark_mutated();
+        Ok(lsn)
+    }
+
+    /// Starts recording exact WAL frames appended until `take_wal_capture`.
+    pub fn begin_wal_capture(&mut self) {
+        self.wal_capture = Some(Vec::new());
+    }
+
+    /// Ends capture and returns all frames recorded since `begin_wal_capture`.
+    pub fn take_wal_capture(&mut self) -> Vec<WalFrame> {
+        self.wal_capture.take().unwrap_or_default()
+    }
+
+    /// Ends capture without returning frames.
+    pub fn cancel_wal_capture(&mut self) {
+        self.wal_capture = None;
+    }
+
+    /// Applies a committed WAL mutation payload exactly as WAL recovery would,
+    /// appending the same raw payload to this store's WAL and returning its local LSN.
+    /// Used by synchronous standby replication; does not stage into an active local
+    /// transaction overlay.
+    pub fn apply_replicated_wal_frame(&mut self, payload: &[u8]) -> IoResult<u64> {
+        if payload.is_empty() {
+            return Err(IoError::InvalidInput(
+                "empty replicated WAL frame".to_string(),
+            ));
+        }
+        let ops = decode_wal_payload(payload)?;
+        if ops.is_empty() {
+            return Err(IoError::InvalidInput(
+                "replicated WAL frame has no mutations".to_string(),
+            ));
+        }
+        if !self.txns.is_empty() {
+            self.resolve_deferred_bases()?;
+        }
+        let batch = WriteBatch::from_ops(ops);
+        let old_values = if !self.txns.is_empty() {
+            Some(self.capture_old_values(&batch)?)
+        } else {
+            None
+        };
+        let next_version = self.next_commit_version()?;
+        let lsn = self.append_wal_raw(payload)?;
+        for op in batch.into_ops() {
+            match op {
+                BatchOp::Put { key, value } => {
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
+                        MemKey::from_vec(key),
+                        Some(value),
+                    );
+                }
+                BatchOp::Delete { key } => {
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
+                        MemKey::from_vec(key),
+                        None,
+                    );
+                }
+                BatchOp::DeleteRange { start, end } => {
+                    let keys = visible_range_keys(&self.tables, &self.memtable, &start, &end)?;
+                    for key in keys {
+                        memtable_set(
+                            &mut self.memtable,
+                            &mut self.memtable_bytes,
+                            &mut self.memtable_bloom,
+                            MemKey::from_vec(key),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(old_values) = old_values {
+            self.record_commit(old_values, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
+        Ok(lsn)
+    }
+
+    /// Returns every live committed key/value pair in ascending key order.
+    pub fn scan_all_committed(&self) -> IoResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for table in &self.tables {
+            for (idx, _) in table.blocks.iter().enumerate() {
+                let block = self.block_cache.get_block(table, idx)?;
+                for entry in &block.entries {
+                    merged.insert(
+                        block.key(entry).to_vec(),
+                        block.value(entry).map(|v| v.to_vec()),
+                    );
+                }
+            }
+        }
+        for (key, value) in &self.memtable {
+            merged.insert(key.to_vec(), value.clone());
+        }
+        Ok(merged
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect())
+    }
+
+    /// Deterministic CRC32C over the full sorted live key/value state.
+    pub fn committed_state_checksum(&self) -> IoResult<u64> {
+        let pairs = self.scan_all_committed()?;
+        let mut hasher = Crc32c::new();
+        for (key, value) in &pairs {
+            hasher.update(&(key.len() as u64).to_le_bytes());
+            hasher.update(key);
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        }
+        let crc = hasher.finalize() as u64;
+        Ok(crc ^ ((pairs.len() as u64).rotate_left(32)))
     }
 
     pub fn checkpoint_lsn(&self) -> u64 {

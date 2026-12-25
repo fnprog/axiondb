@@ -1,0 +1,1103 @@
+//! Synchronous primary node: captures WAL frames, appends a durable HA log,
+//! streams entries to standbys, and waits for quorum acknowledgements before
+//! allowing SQL results to reach clients.
+
+use std::collections::BTreeMap;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use axion_hal::Environment;
+use axion_schema::TableEngine;
+use axion_storage::{StorageEngine, WalFrame};
+
+use crate::proto::*;
+use crate::state::*;
+use crate::{constant_time_eq, HaConfig, HaError, HaRole, QuorumConfig};
+
+struct ReplicaSession {
+    conn_id: u64,
+    epoch: u64,
+    acked_index: u64,
+    acked_lsn: u64,
+    alive: bool,
+    stop: Arc<AtomicBool>,
+}
+
+struct PrimaryInner {
+    state: NodeState,
+    entries: Vec<LogEntry>,
+    sessions: BTreeMap<String, ReplicaSession>,
+    next_conn_id: u64,
+    fenced_reason: Option<String>,
+    local_lsn: u64,
+    last_error: String,
+}
+
+pub struct PrimaryShared {
+    pub(crate) node_id: String,
+    pub(crate) token: String,
+    pub(crate) peers: Vec<crate::HaPeer>,
+    pub(crate) quorum: QuorumConfig,
+    pub(crate) quorum_timeout: Duration,
+    pub(crate) io_timeout: Duration,
+    pub(crate) state_dir: PathBuf,
+    log_path: PathBuf,
+    inner: Mutex<PrimaryInner>,
+    cv: Condvar,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PrimaryShared {
+    fn lock(&self) -> MutexGuard<'_, PrimaryInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn save_locked(&self, inner: &PrimaryInner) -> Result<(), HaError> {
+        save_state(&self.state_dir, &inner.state)
+    }
+
+    fn fence_primary_locked(&self, inner: &mut PrimaryInner, reason: &str) {
+        if inner.fenced_reason.is_none() {
+            inner.fenced_reason = Some(reason.to_string());
+        }
+        inner.last_error = reason.to_string();
+        inner.state.fenced_primary = true;
+        if let Err(err) = self.save_locked(inner) {
+            eprintln!("axion-ha primary: failed to persist fenced state: {err}");
+        }
+        for session in inner.sessions.values_mut() {
+            session.alive = false;
+            session.stop.store(true, Ordering::SeqCst);
+        }
+        self.cv.notify_all();
+    }
+
+    fn remove_session(&self, node_id: &str, conn_id: u64) {
+        let mut inner = self.lock();
+        if inner
+            .sessions
+            .get(node_id)
+            .is_some_and(|s| s.conn_id == conn_id)
+        {
+            if let Some(session) = inner.sessions.remove(node_id) {
+                session.stop.store(true, Ordering::SeqCst);
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        let inner = self.lock();
+        NodeStatus {
+            node_id: self.node_id.clone(),
+            role: inner.state.role,
+            epoch: inner.state.epoch,
+            fenced: inner.fenced_reason.is_some() || inner.state.fenced_primary,
+            fenced_reason: inner
+                .fenced_reason
+                .clone()
+                .unwrap_or_else(|| {
+                    if inner.state.fenced_primary {
+                        "fenced".to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
+            force_single: inner.state.force_single,
+            base_index: inner.state.base_index,
+            base_lsn: inner.state.base_lsn,
+            last_index: inner.state.last_index,
+            last_log_epoch: inner.state.last_log_epoch,
+            local_lsn: inner.local_lsn,
+            last_error: inner.last_error.clone(),
+        }
+    }
+
+    pub fn check_fenced(&self) -> Result<(), HaError> {
+        let inner = self.lock();
+        if let Some(reason) = &inner.fenced_reason {
+            return Err(HaError::Fenced(reason.clone()));
+        }
+        if inner.state.fenced_primary {
+            return Err(HaError::Fenced("primary is fenced".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Durably append the exact WAL frames to the HA log, stream them to standbys,
+    /// and wait until the configured quorum has acknowledged the last frame.
+    pub fn replicate_frames(&self, frames: &[WalFrame]) -> Result<(), HaError> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.lock();
+        if let Some(reason) = &inner.fenced_reason {
+            return Err(HaError::Fenced(reason.clone()));
+        }
+        if inner.state.fenced_primary {
+            let reason = "primary is fenced".to_string();
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Fenced(reason));
+        }
+        let mut expected_lsn = inner.local_lsn;
+        for frame in frames {
+            if frame.lsn != expected_lsn.saturating_add(1) {
+                let reason = format!(
+                    "WAL LSN discontinuity on primary: expected {}, got {} (fencing)",
+                    expected_lsn.saturating_add(1),
+                    frame.lsn
+                );
+                self.fence_primary_locked(&mut inner, &reason);
+                return Err(HaError::Fenced(reason));
+            }
+            expected_lsn = frame.lsn;
+        }
+        let epoch = inner.state.epoch;
+        let mut next_index = inner.state.last_index;
+        let mut new_entries = Vec::with_capacity(frames.len());
+        for frame in frames {
+            next_index = next_index
+                .checked_add(1)
+                .ok_or_else(|| HaError::InvalidArgument("HA log index overflow".to_string()))?;
+            new_entries.push(LogEntry {
+                index: next_index,
+                epoch,
+                primary_lsn: frame.lsn,
+                payload: frame.payload.clone(),
+            });
+        }
+        if let Err(err) = append_log(&self.log_path, &new_entries) {
+            let reason = format!("failed to persist HA log: {err}");
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Io(reason));
+        }
+        inner.entries.extend(new_entries);
+        inner.state.last_index = next_index;
+        inner.state.last_log_epoch = epoch;
+        inner.state.local_lsn = frames.last().unwrap().lsn;
+        inner.local_lsn = frames.last().unwrap().lsn;
+        self.cv.notify_all();
+
+        let target_index = next_index;
+        let required_standbys = if inner.state.force_single {
+            0
+        } else {
+            self.quorum.required_total.saturating_sub(1)
+        };
+        let deadline = Instant::now() + self.quorum_timeout;
+        loop {
+            if let Some(reason) = &inner.fenced_reason {
+                return Err(HaError::Fenced(reason.clone()));
+            }
+            let acks = inner
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.alive
+                        && s.epoch == inner.state.epoch
+                        && s.acked_index >= target_index
+                })
+                .count();
+            if acks >= required_standbys {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let reason = format!(
+                    "quorum not reached for index {target_index}: {acks}/{required_standbys} standby acks after {} ms (write not acknowledged; primary fenced)",
+                    self.quorum_timeout.as_millis()
+                );
+                self.fence_primary_locked(&mut inner, &reason);
+                return Err(HaError::Quorum(reason));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(inner, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            inner = guard;
+        }
+    }
+
+    fn vote(&self, req: &VoteRequest) -> VoteReply {
+        let mut inner = self.lock();
+        let mut persist = false;
+        let mut grant = false;
+        let mut reason = String::new();
+        if req.candidate_id == self.node_id {
+            reason = "cannot vote for self".to_string();
+        } else if req.target_epoch < inner.state.epoch {
+            reason = format!(
+                "stale epoch {} < current {}",
+                req.target_epoch, inner.state.epoch
+            );
+        } else {
+            if req.target_epoch > inner.state.epoch {
+                let old_epoch = inner.state.epoch;
+                inner.state.epoch = req.target_epoch;
+                inner.state.voted_for.clear();
+                persist = true;
+                if inner.state.role == ROLE_PRIMARY && req.target_epoch > old_epoch {
+                    let reason = format!(
+                        "observed higher epoch {} via vote from {}; fencing old primary",
+                        req.target_epoch, req.candidate_id
+                    );
+                    inner.fenced_reason = Some(reason.clone());
+                    inner.state.fenced_primary = true;
+                    inner.last_error = reason;
+                    for session in inner.sessions.values_mut() {
+                        session.alive = false;
+                        session.stop.store(true, Ordering::SeqCst);
+                    }
+                    self.cv.notify_all();
+                }
+            }
+            let voted_other = !inner.state.voted_for.is_empty()
+                && inner.state.voted_for != req.candidate_id;
+            let local_log = (inner.state.last_index, inner.state.last_log_epoch);
+            let candidate_log = (req.last_index, req.last_log_epoch);
+            if voted_other {
+                reason = format!(
+                    "already voted for {} in epoch {}",
+                    inner.state.voted_for, inner.state.epoch
+                );
+            } else if candidate_log < local_log {
+                reason = format!(
+                    "candidate log {:?} behind local {:?}",
+                    candidate_log, local_log
+                );
+            } else {
+                grant = true;
+                if inner.state.voted_for != req.candidate_id {
+                    inner.state.voted_for = req.candidate_id.clone();
+                    persist = true;
+                }
+            }
+        }
+        if persist {
+            if let Err(err) = self.save_locked(&inner) {
+                eprintln!("axion-ha primary: failed to persist vote/fence state: {err}");
+                grant = false;
+                reason = format!("failed to persist vote state: {err}");
+            }
+        }
+        VoteReply {
+            granted: grant,
+            epoch: inner.state.epoch,
+            last_index: inner.state.last_index,
+            last_log_epoch: inner.state.last_log_epoch,
+            local_lsn: inner.local_lsn,
+            voter_id: self.node_id.clone(),
+            reason,
+        }
+    }
+
+    fn check_auth(&self, token: &str) -> Result<(), RemoteError> {
+        if constant_time_eq(token.as_bytes(), self.token.as_bytes()) {
+            Ok(())
+        } else {
+            Err(RemoteError {
+                code: ERR_UNAUTHORIZED,
+                message: "invalid HA token".to_string(),
+            })
+        }
+    }
+}
+
+fn send_error(stream: &mut TcpStream, code: u16, msg: &str) {
+    let _ = write_frame(stream, MSG_ERROR, &encode_error(code, msg));
+}
+
+fn handle_connection(shared: Arc<PrimaryShared>, mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(shared.io_timeout));
+    let _ = stream.set_read_timeout(Some(shared.io_timeout));
+    let (tag, body) = match read_frame(&mut stream) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+    match tag {
+        MSG_JOIN => handle_join(shared, stream, body),
+        MSG_VOTE => {
+            let req = match decode_vote(&body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&req.token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let reply = shared.vote(&req);
+            let _ = write_frame(&mut stream, MSG_VOTE_OK, &encode_vote_reply(&reply));
+        }
+        MSG_STATUS => {
+            let mut dec = Dec::new(&body);
+            let token = match dec.str() {
+                Ok(t) => t,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let status = shared.status();
+            let _ = write_frame(&mut stream, MSG_STATUS_OK, &encode_status_reply(&status));
+        }
+        _ => send_error(&mut stream, ERR_BAD_REQUEST, "unknown HA message type"),
+    }
+}
+
+fn handle_join(shared: Arc<PrimaryShared>, mut stream: TcpStream, body: Vec<u8>) {
+    let req = match decode_join(&body) {
+        Ok(r) => r,
+        Err(msg) => {
+            send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+            return;
+        }
+    };
+    if let Err(err) = shared.check_auth(&req.token) {
+        send_error(&mut stream, err.code, &err.message);
+        return;
+    }
+    if req.node_id == shared.node_id || !shared.peers.iter().any(|p| p.id == req.node_id) {
+        send_error(
+            &mut stream,
+            ERR_UNKNOWN_NODE,
+            &format!("unknown or invalid replication node id {}", req.node_id),
+        );
+        return;
+    }
+    let (reply, conn_id, stop) = {
+        let mut inner = shared.lock();
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(reason) = &inner.fenced_reason {
+            send_error(&mut stream, ERR_FENCED, reason);
+            return;
+        }
+        if inner.state.fenced_primary {
+            send_error(&mut stream, ERR_FENCED, "primary is fenced");
+            return;
+        }
+        if req.epoch > inner.state.epoch {
+            let reason = format!(
+                "peer {} reported epoch {} > local epoch {}; fencing old primary",
+                req.node_id, req.epoch, inner.state.epoch
+            );
+            inner.state.epoch = req.epoch;
+            shared.fence_primary_locked(&mut inner, &reason);
+            send_error(&mut stream, ERR_HIGHER_EPOCH, &reason);
+            return;
+        }
+        let current_last_index = inner
+            .entries
+            .last()
+            .map(|e| e.index)
+            .unwrap_or(inner.state.base_index);
+        let baseline = if req.last_index == 0 {
+            if req.local_lsn == inner.state.base_lsn {
+                Some((
+                    inner.state.base_index,
+                    inner.state.base_log_epoch,
+                    inner.state.base_lsn,
+                ))
+            } else if req.local_lsn > inner.state.base_lsn {
+                inner
+                    .entries
+                    .iter()
+                    .find(|e| e.primary_lsn == req.local_lsn)
+                    .map(|e| (e.index, e.epoch, e.primary_lsn))
+            } else {
+                None
+            }
+        } else if req.last_index > current_last_index || req.last_index < inner.state.base_index {
+            None
+        } else if req.last_index == inner.state.base_index {
+            if req.local_lsn == inner.state.base_lsn {
+                Some((
+                    inner.state.base_index,
+                    inner.state.base_log_epoch,
+                    inner.state.base_lsn,
+                ))
+            } else {
+                None
+            }
+        } else {
+            let pos = (req.last_index - inner.state.base_index - 1) as usize;
+            inner.entries.get(pos).and_then(|e| {
+                if e.index == req.last_index && e.primary_lsn == req.local_lsn {
+                    Some((e.index, e.epoch, e.primary_lsn))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((baseline_index, baseline_log_epoch, baseline_lsn)) = baseline else {
+            let msg = format!(
+                "standby {} at index {} lsn {} cannot resume from primary base index {} lsn {} / last index {} lsn {}; restore a fresh backup (resnapshot required)",
+                req.node_id,
+                req.last_index,
+                req.local_lsn,
+                inner.state.base_index,
+                inner.state.base_lsn,
+                current_last_index,
+                inner
+                    .entries
+                    .last()
+                    .map(|e| e.primary_lsn)
+                    .unwrap_or(inner.state.base_lsn)
+            );
+            inner.last_error = msg.clone();
+            drop(inner);
+            send_error(&mut stream, ERR_RESNAPSHOT, &msg);
+            return;
+        };
+        inner.next_conn_id = inner.next_conn_id.wrapping_add(1).max(1);
+        let conn_id = inner.next_conn_id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let session_epoch = inner.state.epoch;
+        if let Some(old) = inner.sessions.insert(
+            req.node_id.clone(),
+            ReplicaSession {
+                conn_id,
+                epoch: session_epoch,
+                acked_index: baseline_index,
+                acked_lsn: baseline_lsn,
+                alive: true,
+                stop: Arc::clone(&stop),
+            },
+        ) {
+            old.stop.store(true, Ordering::SeqCst);
+        }
+        inner.state.last_log_epoch = inner
+            .entries
+            .last()
+            .map(|e| e.epoch)
+            .unwrap_or(inner.state.base_log_epoch);
+        let reply = JoinReply {
+            epoch: inner.state.epoch,
+            baseline_index,
+            baseline_log_epoch,
+            baseline_lsn,
+            primary_id: shared.node_id.clone(),
+        };
+        (reply, conn_id, stop)
+    };
+    if write_frame(&mut stream, MSG_HELLO_OK, &encode_join_reply(&reply)).is_err() {
+        shared.remove_session(&req.node_id, conn_id);
+        return;
+    }
+    let writer_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => {
+            shared.remove_session(&req.node_id, conn_id);
+            return;
+        }
+    };
+    let writer_shared = Arc::clone(&shared);
+    let writer_node = req.node_id.clone();
+    let writer = thread::spawn(move || {
+        session_writer(
+            writer_shared,
+            writer_node,
+            conn_id,
+            writer_stream,
+            reply.baseline_index,
+        );
+    });
+    let mut reader = stream;
+    let _ = reader.set_read_timeout(Some(Duration::from_millis(100)));
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst)
+            || stop.load(Ordering::SeqCst)
+            || shared.check_fenced().is_err()
+        {
+            break;
+        }
+        match read_frame(&mut reader) {
+            Ok((MSG_ACK, ack_body)) => {
+                if let Ok(ack) = decode_ack(&ack_body) {
+                    let mut inner = shared.lock();
+                    let current_epoch = inner.state.epoch;
+                    let ack_lsn_valid = if ack.last_index == inner.state.base_index {
+                        ack.local_lsn == inner.state.base_lsn
+                    } else if ack.last_index > inner.state.base_index {
+                        let pos = (ack.last_index - inner.state.base_index - 1) as usize;
+                        inner
+                            .entries
+                            .get(pos)
+                            .is_some_and(|e| e.index == ack.last_index && e.primary_lsn == ack.local_lsn)
+                    } else {
+                        false
+                    };
+                    if ack_lsn_valid {
+                        if let Some(session) = inner.sessions.get_mut(&req.node_id) {
+                            if session.conn_id == conn_id
+                                && session.epoch == ack.epoch
+                                && ack.epoch == current_epoch
+                            {
+                                if ack.last_index > session.acked_index {
+                                    session.acked_index = ack.last_index;
+                                    session.acked_lsn = ack.local_lsn;
+                                }
+                                shared.cv.notify_all();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((MSG_ERROR, _)) => break,
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    shared.remove_session(&req.node_id, conn_id);
+    stop.store(true, Ordering::SeqCst);
+    let _ = reader.shutdown(Shutdown::Both);
+    let _ = writer.join();
+}
+
+fn session_writer(
+    shared: Arc<PrimaryShared>,
+    node_id: String,
+    conn_id: u64,
+    mut stream: TcpStream,
+    baseline_index: u64,
+) {
+    let mut sent = baseline_index;
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let next = {
+            let inner = shared.lock();
+            let stop = match inner.sessions.get(&node_id) {
+                Some(s) if s.conn_id == conn_id && s.alive => Arc::clone(&s.stop),
+                _ => return,
+            };
+            if stop.load(Ordering::SeqCst)
+                || inner.fenced_reason.is_some()
+                || inner.state.fenced_primary
+            {
+                return;
+            }
+            let Some(next_idx) = sent.checked_add(1) else {
+                return;
+            };
+            if next_idx <= inner.state.base_index {
+                return;
+            }
+            let pos = (next_idx - inner.state.base_index - 1) as usize;
+            match inner.entries.get(pos).cloned() {
+                Some(entry) => Some((entry, stop)),
+                None => {
+                    let (guard, _) = shared
+                        .cv
+                        .wait_timeout(inner, Duration::from_millis(100))
+                        .unwrap_or_else(|p| p.into_inner());
+                    drop(guard);
+                    None
+                }
+            }
+        };
+        let Some((entry, stop)) = next else {
+            continue;
+        };
+        if stop.load(Ordering::SeqCst) || shared.check_fenced().is_err() {
+            break;
+        }
+        let frame = EntryFrame {
+            index: entry.index,
+            epoch: entry.epoch,
+            primary_lsn: entry.primary_lsn,
+            payload: entry.payload,
+        };
+        if write_frame(&mut stream, MSG_ENTRY, &encode_entry(&frame)).is_err() {
+            break;
+        }
+        sent = entry.index;
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+pub struct HaPrimary {
+    shared: Arc<PrimaryShared>,
+    shutdown: Arc<AtomicBool>,
+    local_addr: SocketAddr,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl HaPrimary {
+    pub fn start<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+    ) -> Result<Self, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        let quorum = crate::validate_quorum(&cfg)?;
+        let (promote, force_promote) = match &cfg.role {
+            HaRole::Primary {
+                promote,
+                force_promote,
+            } => (*promote, *force_promote),
+            HaRole::Standby => {
+                return Err(HaError::InvalidArgument(
+                    "HaPrimary requires primary role".to_string(),
+                ))
+            }
+        };
+        if force_promote && !promote {
+            return Err(HaError::InvalidArgument(
+                "force_promote requires promote=true".to_string(),
+            ));
+        }
+        std::fs::create_dir_all(&cfg.state_dir)
+            .map_err(|e| HaError::Io(format!("create state dir: {e}")))?;
+        let token = cfg.token.clone().unwrap_or_default();
+        let store_lsn = {
+            let guard = engine
+                .lock()
+                .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
+            guard.store().latest_lsn()
+        };
+        let mut state = match load_state(&cfg.state_dir)? {
+            Some(mut s) => {
+                if s.node_id.is_empty() {
+                    s.node_id = cfg.node_id.clone();
+                }
+                if s.node_id != cfg.node_id {
+                    return Err(HaError::Corrupt(format!(
+                        "HA state belongs to node {} but config is {}",
+                        s.node_id, cfg.node_id
+                    )));
+                }
+                s
+            }
+            None => {
+                let role = if promote {
+                    ROLE_STANDBY
+                } else {
+                    ROLE_PRIMARY
+                };
+                NodeState::new(cfg.node_id.clone(), role, 1, store_lsn)
+            }
+        };
+        if promote && state.role == ROLE_PRIMARY {
+            return Err(HaError::InvalidArgument(
+                "data directory is already a primary; --promote is only for a standby".to_string(),
+            ));
+        }
+        let is_promotion = state.role == ROLE_STANDBY;
+        if is_promotion {
+            if let Some(p) = state.pending.clone() {
+                if store_lsn == p.lsn {
+                    state.last_index = p.index;
+                    state.last_log_epoch = p.log_epoch;
+                    state.local_lsn = p.lsn;
+                    state.pending = None;
+                } else if store_lsn.saturating_add(1) == p.lsn {
+                    state.pending = None;
+                } else {
+                    return Err(HaError::Corrupt(format!(
+                        "pending replication state does not match engine LSN {store_lsn}"
+                    )));
+                }
+            }
+            if state.local_lsn != store_lsn {
+                return Err(HaError::Corrupt(format!(
+                    "standby state LSN {} differs from engine LSN {store_lsn}; cannot promote without re-bootstrap",
+                    state.local_lsn
+                )));
+            }
+            let target_epoch = state
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| HaError::InvalidArgument("epoch overflow".to_string()))?;
+            if force_promote {
+                state.epoch = target_epoch;
+            } else {
+                let majority = quorum.majority;
+                let mut grants = 1usize;
+                let mut max_observed_epoch = state.epoch;
+                let mut denied_reasons = Vec::new();
+                for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
+                    let req = VoteRequest {
+                        token: token.clone(),
+                        candidate_id: cfg.node_id.clone(),
+                        target_epoch,
+                        last_index: state.last_index,
+                        last_log_epoch: state.last_log_epoch,
+                    };
+                    match crate::send_vote(&peer.addr, &req, cfg.io_timeout) {
+                        Ok(reply) => {
+                            if reply.epoch > max_observed_epoch {
+                                max_observed_epoch = reply.epoch;
+                            }
+                            if reply.granted {
+                                grants += 1;
+                            } else {
+                                denied_reasons.push(format!(
+                                    "{} denied: {} (epoch {})",
+                                    peer.id, reply.reason, reply.epoch
+                                ));
+                            }
+                        }
+                        Err(err) => denied_reasons.push(format!("{}: {err}", peer.id)),
+                    }
+                }
+                if max_observed_epoch > target_epoch || grants < majority {
+                    if max_observed_epoch > state.epoch {
+                        state.epoch = max_observed_epoch;
+                        state.voted_for.clear();
+                        let _ = save_state(&cfg.state_dir, &state);
+                    }
+                    return Err(HaError::Quorum(format!(
+                        "promotion vote failed: {grants}/{majority} grants (target epoch {target_epoch}); {}",
+                        denied_reasons.join("; ")
+                    )));
+                }
+                state.epoch = target_epoch;
+            }
+            state.role = ROLE_PRIMARY;
+            state.voted_for = cfg.node_id.clone();
+            state.fenced_primary = false;
+            state.force_single = force_promote;
+            state.base_index = state.last_index;
+            state.base_lsn = store_lsn;
+            state.base_log_epoch = state.last_log_epoch;
+            state.local_lsn = store_lsn;
+            state.pending = None;
+            save_state(&cfg.state_dir, &state)?;
+            reset_log(&log_path(&cfg.state_dir))?;
+        } else {
+            if state.fenced_primary {
+                return Err(HaError::Fenced(
+                    "primary data directory is fenced; restore a fresh backup or promote a standby"
+                        .to_string(),
+                ));
+            }
+            if state.role != ROLE_PRIMARY {
+                return Err(HaError::Corrupt(
+                    "invalid non-primary state for primary startup".to_string(),
+                ));
+            }
+            if state.epoch == 0 {
+                state.epoch = 1;
+            }
+            state.voted_for = cfg.node_id.clone();
+            state.pending = None;
+            state.local_lsn = store_lsn;
+            if !log_path(&cfg.state_dir).exists() {
+                reset_log(&log_path(&cfg.state_dir))?;
+            }
+        }
+
+        let mut entries = read_log(&log_path(&cfg.state_dir))?;
+        let base_index = state.base_index;
+        let base_lsn = state.base_lsn;
+        if let Some(first) = entries.first() {
+            if first.index != base_index.saturating_add(1) {
+                return Err(HaError::Corrupt(format!(
+                    "HA log first index {} does not follow base index {base_index}",
+                    first.index
+                )));
+            }
+            if first.primary_lsn != base_lsn.saturating_add(1) {
+                return Err(HaError::Corrupt(format!(
+                    "HA log first LSN {} does not follow base LSN {base_lsn}",
+                    first.primary_lsn
+                )));
+            }
+        }
+        let mut log_last_lsn = entries
+            .last()
+            .map(|e| e.primary_lsn)
+            .unwrap_or(base_lsn);
+        let mut log_last_index = entries.last().map(|e| e.index).unwrap_or(base_index);
+        let mut log_last_epoch = entries
+            .last()
+            .map(|e| e.epoch)
+            .unwrap_or(state.base_log_epoch);
+        {
+            let mut guard = engine
+                .lock()
+                .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
+            let store_lsn = guard.store().latest_lsn();
+            if store_lsn < log_last_lsn {
+                for entry in entries.iter().filter(|e| e.primary_lsn > store_lsn) {
+                    let current = guard.store().latest_lsn();
+                    if entry.primary_lsn != current.saturating_add(1) {
+                        return Err(HaError::Corrupt(format!(
+                            "HA log LSN gap during replay: engine {current}, log {}",
+                            entry.primary_lsn
+                        )));
+                    }
+                    let applied = guard
+                        .store_mut()
+                        .apply_replicated_wal_frame(&entry.payload)
+                        .map_err(|e| HaError::Io(format!("replay HA log into LSM: {e}")))?;
+                    if applied != entry.primary_lsn {
+                        return Err(HaError::Corrupt(format!(
+                            "replayed log LSN {applied} != recorded {}",
+                            entry.primary_lsn
+                        )));
+                    }
+                }
+                guard
+                    .store_mut()
+                    .flush()
+                    .map_err(|e| HaError::Io(format!("flush replayed LSM WAL: {e}")))?;
+            } else if store_lsn > log_last_lsn {
+                let prefix = guard.store().storage_prefix().to_string();
+                let frames = crate::scan_wal_frames(
+                    &cfg.state_dir,
+                    &prefix,
+                    log_last_lsn,
+                    store_lsn,
+                )?;
+                let mut expect = log_last_lsn.saturating_add(1);
+                let mut new_entries = Vec::new();
+                for (lsn, payload) in frames {
+                    if lsn != expect {
+                        return Err(HaError::Corrupt(format!(
+                            "unrecoverable WAL tail: expected LSN {expect}, found {lsn}"
+                        )));
+                    }
+                    log_last_index = log_last_index.saturating_add(1);
+                    new_entries.push(LogEntry {
+                        index: log_last_index,
+                        epoch: state.epoch,
+                        primary_lsn: lsn,
+                        payload,
+                    });
+                    expect = expect.saturating_add(1);
+                }
+                if expect != store_lsn.saturating_add(1) {
+                    return Err(HaError::Corrupt(format!(
+                        "unrecoverable unlogged LSM state: WAL ends at {}, engine at {store_lsn}",
+                        expect.saturating_sub(1)
+                    )));
+                }
+                append_log(&log_path(&cfg.state_dir), &new_entries)?;
+                entries.extend(new_entries);
+                log_last_lsn = store_lsn;
+                log_last_epoch = state.epoch;
+            }
+            let final_lsn = guard.store().latest_lsn();
+            if final_lsn != log_last_lsn {
+                return Err(HaError::Corrupt(format!(
+                    "engine LSN {final_lsn} does not match HA log LSN {log_last_lsn} after recovery"
+                )));
+            }
+        }
+        state.last_index = log_last_index;
+        state.last_log_epoch = log_last_epoch;
+        state.local_lsn = log_last_lsn;
+        save_state(&cfg.state_dir, &state)?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(PrimaryShared {
+            node_id: cfg.node_id.clone(),
+            token: token.clone(),
+            peers: cfg.peers.clone(),
+            quorum,
+            quorum_timeout: cfg.quorum_timeout,
+            io_timeout: cfg.io_timeout,
+            state_dir: cfg.state_dir.clone(),
+            log_path: log_path(&cfg.state_dir),
+            inner: Mutex::new(PrimaryInner {
+                state,
+                entries,
+                sessions: BTreeMap::new(),
+                next_conn_id: 0,
+                fenced_reason: None,
+                local_lsn: log_last_lsn,
+                last_error: String::new(),
+            }),
+            cv: Condvar::new(),
+            shutdown: Arc::clone(&shutdown),
+        });
+
+        let local_epoch = shared.lock().state.epoch;
+        let probe_timeout = cfg.io_timeout.min(Duration::from_millis(250));
+        for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
+            if let Ok(status) = crate::query_status(&peer.addr, &token, probe_timeout) {
+                let competing = status.epoch > local_epoch
+                    || (status.role == ROLE_PRIMARY
+                        && status.node_id != cfg.node_id
+                        && status.epoch >= local_epoch
+                        && !status.fenced);
+                if competing {
+                    let reason = format!(
+                        "peer {} reports epoch {} role {}; local primary epoch {} is stale (fenced)",
+                        peer.id,
+                        status.epoch,
+                        status.role_str(),
+                        local_epoch
+                    );
+                    let mut inner = shared.lock();
+                    shared.fence_primary_locked(&mut inner, &reason);
+                    return Err(HaError::Fenced(reason));
+                }
+            }
+        }
+
+        let listener = TcpListener::bind(&cfg.listen)
+            .map_err(|e| HaError::Io(format!("bind HA listener {}: {e}", cfg.listen)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| HaError::Io(format!("HA local_addr: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| HaError::Io(format!("HA listener nonblocking: {e}")))?;
+        let accept_shared = Arc::clone(&shared);
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_handle = thread::spawn(move || {
+            let listener = listener;
+            loop {
+                if accept_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if accept_shutdown.load(Ordering::SeqCst) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        let conn_shared = Arc::clone(&accept_shared);
+                        thread::spawn(move || handle_connection(conn_shared, stream));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => thread::sleep(Duration::from_millis(15)),
+                }
+            }
+        });
+        let probe_shared = Arc::clone(&shared);
+        let probe_shutdown = Arc::clone(&shutdown);
+        let probe_interval = cfg.probe_interval.max(Duration::from_millis(20));
+        let probe_token = token.clone();
+        let probe_handle = thread::spawn(move || loop {
+            let mut slept = Duration::ZERO;
+            while slept < probe_interval {
+                if probe_shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let step = Duration::from_millis(25).min(probe_interval - slept);
+                thread::sleep(step);
+                slept += step;
+            }
+            if probe_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let local_epoch = probe_shared.lock().state.epoch;
+            let timeout = Duration::from_millis(250).min(probe_shared.io_timeout);
+            for peer in probe_shared
+                .peers
+                .iter()
+                .filter(|p| p.id != probe_shared.node_id)
+            {
+                if let Ok(status) = crate::query_status(&peer.addr, &probe_token, timeout) {
+                    let competing = status.epoch > local_epoch
+                        || (status.role == ROLE_PRIMARY
+                            && status.node_id != probe_shared.node_id
+                            && status.epoch >= local_epoch
+                            && !status.fenced);
+                    if competing {
+                        let reason = format!(
+                            "observed peer {} at epoch {} role {}; fencing stale primary epoch {}",
+                            peer.id,
+                            status.epoch,
+                            status.role_str(),
+                            local_epoch
+                        );
+                        let mut inner = probe_shared.lock();
+                        if inner.state.epoch <= status.epoch {
+                            probe_shared.fence_primary_locked(&mut inner, &reason);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            shared,
+            shutdown,
+            local_addr,
+            threads: vec![accept_handle, probe_handle],
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        self.shared.status()
+    }
+
+    pub fn check_fenced(&self) -> Result<(), HaError> {
+        self.shared.check_fenced()
+    }
+
+    pub fn replicate_frames(&self, frames: &[WalFrame]) -> Result<(), HaError> {
+        self.shared.replicate_frames(frames)
+    }
+
+    pub fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_all();
+        let mut inner = self.shared.lock();
+        for session in inner.sessions.values_mut() {
+            session.alive = false;
+            session.stop.store(true, Ordering::SeqCst);
+        }
+        self.shared.cv.notify_all();
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.signal_shutdown();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HaPrimary {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

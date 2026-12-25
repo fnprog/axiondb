@@ -716,6 +716,8 @@ pub(crate) struct GroupCommitter<E: Environment> {
     metrics: Arc<Metrics>,
     engine: Arc<Mutex<TableEngine<E>>>,
     active_connections: Arc<AtomicUsize>,
+    ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    read_only: bool,
 }
 
 impl<E: Environment> Clone for GroupCommitter<E> {
@@ -725,8 +727,26 @@ impl<E: Environment> Clone for GroupCommitter<E> {
             metrics: Arc::clone(&self.metrics),
             engine: Arc::clone(&self.engine),
             active_connections: Arc::clone(&self.active_connections),
+            ha_hook: self.ha_hook.clone(),
+            read_only: self.read_only,
         }
     }
+}
+
+fn ha_precheck(
+    hook: &Option<Arc<dyn crate::HaReplicationHook>>,
+    read_only: bool,
+    sql: &str,
+) -> Result<(), SchemaError> {
+    if read_only {
+        crate::auth::check_sql_read_only(sql)
+            .map_err(SchemaError::PermissionDenied)?;
+    }
+    if let Some(hook) = hook {
+        hook.check_fenced()
+            .map_err(SchemaError::PermissionDenied)?;
+    }
+    Ok(())
 }
 
 impl<E> GroupCommitter<E>
@@ -738,6 +758,8 @@ where
         engine: Arc<Mutex<TableEngine<E>>>,
         metrics: Arc<Metrics>,
         active_connections: Arc<AtomicUsize>,
+        ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+        read_only: bool,
     ) -> Self {
         let shared = Arc::new(CommitterShared {
             queue: Mutex::new(CommitQueue {
@@ -750,15 +772,26 @@ where
         let worker_shared = Arc::clone(&shared);
         let worker_metrics = Arc::clone(&metrics);
         let worker_engine = Arc::clone(&engine);
+        let worker_hook = ha_hook.clone();
         std::thread::Builder::new()
             .name("axion-group-commit".to_string())
-            .spawn(move || committer_loop(worker_engine, worker_shared, worker_metrics))
+            .spawn(move || {
+                committer_loop(
+                    worker_engine,
+                    worker_shared,
+                    worker_metrics,
+                    worker_hook,
+                    read_only,
+                )
+            })
             .expect("failed to spawn group commit thread");
         Self {
             control: Arc::new(CommitterControl { shared }),
             metrics,
             engine,
             active_connections,
+            ha_hook,
+            read_only,
         }
     }
 
@@ -845,8 +878,53 @@ where
                 let _flight = InFlightGuard {
                     shared: Arc::clone(&self.control.shared),
                 };
+                if let Err(err) = ha_precheck(&self.ha_hook, self.read_only, sql) {
+                    self.metrics.inc("pgwire_query_errors_total", &[], 1);
+                    return (Err(err), b'I');
+                }
                 let outcome = match self.engine.lock() {
-                    Ok(mut guard) => Self::execute_single_locked(&mut guard, session, sql, filters),
+                    Ok(mut guard) => {
+                        let capture = self.ha_hook.is_some();
+                        if capture {
+                            guard.store_mut().begin_wal_capture();
+                        }
+                        let exec = Self::execute_single_locked(&mut guard, session, sql, filters);
+                        let frames = if capture {
+                            guard.store_mut().take_wal_capture()
+                        } else {
+                            Vec::new()
+                        };
+                        match exec {
+                            Ok((result, status)) => {
+                                if !frames.is_empty() {
+                                    if let Some(hook) = &self.ha_hook {
+                                        if let Err(msg) = hook.replicate(&frames) {
+                                            Ok((
+                                                Err(SchemaError::PermissionDenied(format!(
+                                                    "HA replication failed: {msg}"
+                                                ))),
+                                                b'I',
+                                            ))
+                                        } else {
+                                            Ok((result, status))
+                                        }
+                                    } else {
+                                        Ok((result, status))
+                                    }
+                                } else {
+                                    Ok((result, status))
+                                }
+                            }
+                            Err(err) => {
+                                if !frames.is_empty() {
+                                    if let Some(hook) = &self.ha_hook {
+                                        let _ = hook.replicate(&frames);
+                                    }
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
                     Err(_) => Err(SchemaError::Io(IoError::Other(
                         "TableEngine mutex poisoned".to_string(),
                     ))),
@@ -889,6 +967,8 @@ fn committer_loop<E>(
     engine: Arc<Mutex<TableEngine<E>>>,
     shared: Arc<CommitterShared>,
     metrics: Arc<Metrics>,
+    ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    read_only: bool,
 ) where
     E: Environment + Send + 'static,
     E::File: Send,
@@ -926,12 +1006,30 @@ fn committer_loop<E>(
         ]);
 
         let any_search = jobs.iter().any(|job| is_search_sql(&job.sql));
+        if !read_only {
+            if let Some(hook) = &ha_hook {
+                if let Err(msg) = hook.check_fenced() {
+                    let err = SchemaError::PermissionDenied(msg);
+                    metrics.inc("group_commit_batches_failed_total", &[], 1);
+                    metrics.inc("pgwire_query_errors_total", &[], jobs.len() as u64);
+                    for job in jobs {
+                        let _ = job.reply.send((Err(err.clone()), b'I'));
+                    }
+                    continue;
+                }
+            }
+        }
         let outcome = match engine.lock() {
             Ok(mut guard) => {
-                if any_search {
+                if read_only {
                     let mut per_job = Vec::with_capacity(jobs.len());
                     let mut statuses = Vec::with_capacity(jobs.len());
                     for job in &jobs {
+                        if let Err(err) = ha_precheck(&ha_hook, true, &job.sql) {
+                            per_job.push(Err(err));
+                            statuses.push(b'I');
+                            continue;
+                        }
                         let (result, status) = guard.run_in_session(job.session, |engine| {
                             let result = execute_sql_routed(engine, &job.sql, &job.filters);
                             (result, engine.transaction_status())
@@ -941,13 +1039,59 @@ fn committer_loop<E>(
                     }
                     Ok((per_job, statuses))
                 } else {
-                    let requests: Vec<(u64, &str, &[RowFilter])> = jobs
-                        .iter()
-                        .map(|job| {
-                            (job.session, job.sql.as_str(), job.filters.as_slice())
-                        })
-                        .collect();
-                    guard.execute_sql_group_with_sessions_and_status(&requests)
+                    let capture = ha_hook.is_some();
+                    if capture {
+                        guard.store_mut().begin_wal_capture();
+                    }
+                    let exec = if any_search {
+                        let mut per_job = Vec::with_capacity(jobs.len());
+                        let mut statuses = Vec::with_capacity(jobs.len());
+                        for job in &jobs {
+                            let (result, status) = guard.run_in_session(job.session, |engine| {
+                                let result = execute_sql_routed(engine, &job.sql, &job.filters);
+                                (result, engine.transaction_status())
+                            });
+                            per_job.push(result);
+                            statuses.push(status);
+                        }
+                        Ok((per_job, statuses))
+                    } else {
+                        let requests: Vec<(u64, &str, &[RowFilter])> = jobs
+                            .iter()
+                            .map(|job| {
+                                (job.session, job.sql.as_str(), job.filters.as_slice())
+                            })
+                            .collect();
+                        guard.execute_sql_group_with_sessions_and_status(&requests)
+                    };
+                    let frames = if capture {
+                        guard.store_mut().take_wal_capture()
+                    } else {
+                        Vec::new()
+                    };
+                    match exec {
+                        Ok((mut per_job, statuses)) => {
+                            if !frames.is_empty() {
+                                if let Some(hook) = &ha_hook {
+                                    if let Err(msg) = hook.replicate(&frames) {
+                                        let err = SchemaError::PermissionDenied(format!(
+                                            "HA replication failed: {msg}"
+                                        ));
+                                        per_job = vec![Err(err); per_job.len()];
+                                    }
+                                }
+                            }
+                            Ok((per_job, statuses))
+                        }
+                        Err(err) => {
+                            if !frames.is_empty() {
+                                if let Some(hook) = &ha_hook {
+                                    let _ = hook.replicate(&frames);
+                                }
+                            }
+                            Err(err)
+                        }
+                    }
                 }
             }
             Err(_) => Err(SchemaError::Io(IoError::Other(
@@ -994,6 +1138,9 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
 ) -> io::Result<()> {
     let audit = AuditLog::new();
     serve_stream_config_with(stream, config, &audit, None, |session, sql, filters, _class| {
+        if let Err(err) = ha_precheck(&config.ha_hook, config.read_only, sql) {
+            return (Err(err), b'I');
+        }
         let mut guard = match engine.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -1005,11 +1152,33 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
                 )
             }
         };
-        guard.run_in_session(session, |engine| {
+        let capture = config.ha_hook.is_some();
+        if capture {
+            guard.store_mut().begin_wal_capture();
+        }
+        let (result, status) = guard.run_in_session(session, |engine| {
             let result = execute_sql_routed(engine, sql, filters);
             let status = engine.transaction_status();
             (result, status)
-        })
+        });
+        let frames = if capture {
+            guard.store_mut().take_wal_capture()
+        } else {
+            Vec::new()
+        };
+        if !frames.is_empty() {
+            if let Some(hook) = &config.ha_hook {
+                if let Err(msg) = hook.replicate(&frames) {
+                    return (
+                        Err(SchemaError::PermissionDenied(format!(
+                            "HA replication failed: {msg}"
+                        ))),
+                        b'I',
+                    );
+                }
+            }
+        }
+        (result, status)
     })
 }
 

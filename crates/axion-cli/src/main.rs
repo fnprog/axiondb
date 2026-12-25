@@ -158,6 +158,21 @@ pub(crate) fn print_usage() {
          \t--online-backup-key-file <path>   Backup key-ring file for online backup encryption (active=<id>;<id>=<64-hex>)\n\
          \t--online-backup-key-env <var>     Environment variable holding the online backup key ring\n\
          \t--allow-insecure     CLI-only override allowing non-loopback addr without TLS\n\
+         \tHA OPTIONS (serve, synchronous primary/standby replication; see docs/ha.md):\n\
+         \t--ha-role <primary|standby>       Enable synchronous HA for SQL commits/reads\n\
+         \t--ha-node-id <id>                Stable node id (must appear in --ha-peer list)\n\
+         \t--ha-listen <host:port>          HA replication/vote/status listener address\n\
+         \t--ha-peer <id=host:port>         Voter address (repeatable; include all voters and this node)\n\
+         \t--ha-primary-addr <host:port>    Preferred primary HA address for a standby (falls back to discovery)\n\
+         \t--ha-sync-replicas <n>           Standby acks required per write batch (default: majority-1)\n\
+         \t--ha-promote                     Promote a standby data dir to primary at epoch+1 (majority vote)\n\
+         \t--ha-force-promote               With --ha-promote, skip election on operator fencing assertion (single-node quorum)\n\
+         \t--ha-quorum-timeout-ms <ms>      Max wait for quorum before fencing primary (default 5000)\n\
+         \t--ha-io-timeout-ms <ms>          HA TCP connect/read/write timeout (default 5000)\n\
+         \t--ha-token <token> | --ha-token-file <path> | --ha-token-env <var>  Shared HA RPC token\n\
+         \tAcknowledged SQL writes wait for the configured quorum (default majority). Standbys are read-only,\n\
+         \tapply exact WAL frames under the engine lock, persist resume state, and discover promoted primaries.\n\
+         \tFenced primaries reject SQL; promotion requires a majority vote (or explicit --ha-force-promote).\n\
          \tSIGINT/SIGTERM stop accepting, drain up to the shutdown grace, and flush operational state.\n\
          \tAPI keys and audit appends are synchronous; quota/metrics can lose up to state_flush_interval_ms on hard crash. QoS/session state stays in memory.\n\
          	SIGHUP atomically reloads the same --config file and referenced TLS/user/JWT/LDAP files;

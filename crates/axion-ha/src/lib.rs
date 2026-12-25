@@ -1,0 +1,352 @@
+//! Std-only synchronous primary/standby replication and fencing for AxionDB SQL.
+//!
+//! The primary captures exact committed WAL frames produced by `TableEngine` SQL
+//! execution, appends them to its own durable HA log, streams them to standbys over
+//! framed TCP, and acknowledges a SQL batch only after the configured quorum has
+//! durably applied every frame. Standbys apply frames directly to their own
+//! `LsmStore` under the engine mutex, persist applied-index/epoch metadata for
+//! crash-safe resume, serve read-only SQL via `axion-pgwire`, and can be promoted
+//! with a majority vote or an explicit operator-forced epoch bump.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+pub mod primary;
+pub mod proto;
+pub mod standby;
+pub mod state;
+
+pub use primary::HaPrimary;
+pub use proto::{NodeStatus, VoteReply};
+pub use standby::HaStandby;
+pub use state::{LogEntry, NodeState};
+
+use axion_hal::crc32c;
+
+#[derive(Debug)]
+pub enum HaError {
+    Io(String),
+    Protocol(String),
+    Corrupt(String),
+    InvalidArgument(String),
+    Fenced(String),
+    Quorum(String),
+    Rejected(String),
+}
+
+impl std::fmt::Display for HaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HaError::Io(m) => write!(f, "HA I/O error: {m}"),
+            HaError::Protocol(m) => write!(f, "HA protocol error: {m}"),
+            HaError::Corrupt(m) => write!(f, "HA state corruption: {m}"),
+            HaError::InvalidArgument(m) => write!(f, "invalid HA argument: {m}"),
+            HaError::Fenced(m) => write!(f, "HA primary fenced: {m}"),
+            HaError::Quorum(m) => write!(f, "HA quorum failure: {m}"),
+            HaError::Rejected(m) => write!(f, "HA request rejected: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for HaError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaPeer {
+    pub id: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaRole {
+    Primary { promote: bool, force_promote: bool },
+    Standby,
+}
+
+#[derive(Clone)]
+pub struct HaConfig {
+    pub node_id: String,
+    pub role: HaRole,
+    /// Address this node binds for HA replication/vote/status RPCs.
+    pub listen: String,
+    /// Static voter set including this node.
+    pub peers: Vec<HaPeer>,
+    /// Number of standby acknowledgements required per commit batch.
+    /// Defaults to majority - 1 (including the primary itself as one copy).
+    pub sync_replicas: Option<usize>,
+    /// Shared secret token for all HA RPCs (empty allows unauthenticated loopback).
+    pub token: Option<String>,
+    pub io_timeout: Duration,
+    pub quorum_timeout: Duration,
+    pub reconnect_delay: Duration,
+    pub probe_interval: Duration,
+    /// Primary/standby data directory containing the LSM files.
+    pub state_dir: std::path::PathBuf,
+    /// Optional preferred primary HA address for a standby. If omitted or
+    /// unreachable, standbys discover the highest-epoch primary from `peers`.
+    pub primary_addr: Option<String>,
+}
+
+impl std::fmt::Debug for HaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaConfig")
+            .field("node_id", &self.node_id)
+            .field("role", &self.role)
+            .field("listen", &self.listen)
+            .field("peers", &self.peers)
+            .field("sync_replicas", &self.sync_replicas)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("io_timeout", &self.io_timeout)
+            .field("quorum_timeout", &self.quorum_timeout)
+            .field("reconnect_delay", &self.reconnect_delay)
+            .field("probe_interval", &self.probe_interval)
+            .field("state_dir", &self.state_dir)
+            .field("primary_addr", &self.primary_addr)
+            .finish()
+    }
+}
+
+impl HaConfig {
+    pub fn new(
+        node_id: impl Into<String>,
+        role: HaRole,
+        listen: impl Into<String>,
+        peers: Vec<HaPeer>,
+        state_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            role,
+            listen: listen.into(),
+            peers,
+            sync_replicas: None,
+            token: None,
+            io_timeout: Duration::from_secs(5),
+            quorum_timeout: Duration::from_secs(5),
+            reconnect_delay: Duration::from_millis(200),
+            probe_interval: Duration::from_millis(250),
+            state_dir: state_dir.into(),
+            primary_addr: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuorumConfig {
+    pub voters: usize,
+    pub majority: usize,
+    pub required_total: usize,
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+pub fn validate_quorum(cfg: &HaConfig) -> Result<QuorumConfig, HaError> {
+    if cfg.node_id.is_empty() || cfg.node_id.len() > 128 {
+        return Err(HaError::InvalidArgument(
+            "node_id must be 1..=128 bytes".to_string(),
+        ));
+    }
+    if cfg.listen.is_empty() {
+        return Err(HaError::InvalidArgument(
+            "HA listen address must not be empty".to_string(),
+        ));
+    }
+    if let Some(token) = &cfg.token {
+        if token.len() > 512 {
+            return Err(HaError::InvalidArgument(
+                "HA token exceeds 512 bytes".to_string(),
+            ));
+        }
+    }
+    if cfg.peers.len() < 2 {
+        return Err(HaError::InvalidArgument(
+            "HA requires at least 2 configured voters (primary + standby)".to_string(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    let mut addrs = BTreeSet::new();
+    for peer in &cfg.peers {
+        if peer.id.is_empty() || peer.addr.is_empty() {
+            return Err(HaError::InvalidArgument(
+                "HA peer id and addr must not be empty".to_string(),
+            ));
+        }
+        if !ids.insert(peer.id.clone()) {
+            return Err(HaError::InvalidArgument(format!(
+                "duplicate HA peer id {}",
+                peer.id
+            )));
+        }
+        if !addrs.insert(peer.addr.clone()) {
+            return Err(HaError::InvalidArgument(format!(
+                "duplicate HA peer addr {}",
+                peer.addr
+            )));
+        }
+    }
+    if !ids.contains(&cfg.node_id) {
+        return Err(HaError::InvalidArgument(format!(
+            "HA peers must include this node id {}",
+            cfg.node_id
+        )));
+    }
+    let voters = cfg.peers.len();
+    let majority = voters / 2 + 1;
+    let standbys = voters - 1;
+    let sync = cfg.sync_replicas.unwrap_or(majority - 1);
+    let required_total = 1usize
+        .checked_add(sync)
+        .ok_or_else(|| HaError::InvalidArgument("too many sync replicas".to_string()))?;
+    if sync > standbys {
+        return Err(HaError::InvalidArgument(format!(
+            "sync_replicas {sync} exceeds standby count {standbys}"
+        )));
+    }
+    if required_total < majority {
+        return Err(HaError::InvalidArgument(format!(
+            "required acknowledgements {required_total} is below majority {majority}; refusing unsafe sync_replicas {sync}"
+        )));
+    }
+    Ok(QuorumConfig {
+        voters,
+        majority,
+        required_total,
+    })
+}
+
+/// Sends a status RPC to an HA listener and returns the decoded status.
+pub fn query_status(addr: &str, token: &str, timeout: Duration) -> Result<NodeStatus, HaError> {
+    let mut stream = proto::connect_with_timeout(addr, timeout)
+        .map_err(|e| HaError::Io(format!("connect to {addr}: {e}")))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    let mut body = Vec::new();
+    proto::Enc(&mut body).str(token);
+    proto::write_frame(&mut stream, proto::MSG_STATUS, &body)
+        .map_err(|e| HaError::Io(format!("send status to {addr}: {e}")))?;
+    let (tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read status from {addr}: {e}")))?;
+    match tag {
+        proto::MSG_STATUS_OK => proto::decode_status_reply(&reply).map_err(HaError::Protocol),
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("status error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected status reply tag {other:#x}"
+        ))),
+    }
+}
+
+pub(crate) fn send_vote(addr: &str, req: &proto::VoteRequest, timeout: Duration) -> Result<VoteReply, HaError> {
+    let mut stream = proto::connect_with_timeout(addr, timeout)
+        .map_err(|e| HaError::Io(format!("connect to {addr}: {e}")))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    proto::write_frame(&mut stream, proto::MSG_VOTE, &proto::encode_vote(req))
+        .map_err(|e| HaError::Io(format!("send vote to {addr}: {e}")))?;
+    let (tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read vote from {addr}: {e}")))?;
+    match tag {
+        proto::MSG_VOTE_OK => proto::decode_vote_reply(&reply).map_err(HaError::Protocol),
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("vote error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected vote reply tag {other:#x}"
+        ))),
+    }
+}
+
+/// Reads LSM WAL files in `dir` matching `{prefix}.wal.*`, returning complete valid
+/// records with `min_lsn < lsn <= max_lsn`, in ascending LSN order.
+pub(crate) fn scan_wal_frames(
+    dir: &Path,
+    prefix: &str,
+    min_lsn: u64,
+    max_lsn: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, HaError> {
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| HaError::Io(format!("read_dir {}: {e}", dir.display())))?;
+    let file_prefix = format!("{prefix}.wal.");
+    for entry in entries {
+        let entry = entry.map_err(|e| HaError::Io(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(suffix) = name.strip_prefix(&file_prefix) {
+            if suffix.len() == 16 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+                files.push((suffix.to_string(), entry.path()));
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for (name, path) in files {
+        let bytes = fs::read(&path)
+            .map_err(|e| HaError::Io(format!("read WAL {}: {e}", path.display())))?;
+        if bytes.len() < 8 {
+            continue;
+        }
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if magic != 0x4158_5746 || version != 1 {
+            return Err(HaError::Corrupt(format!(
+                "unexpected WAL header in {name}: magic={magic:#x} version={version}"
+            )));
+        }
+        let mut pos = 8usize;
+        while pos + 20 <= bytes.len() {
+            let frame_magic = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+            if frame_magic != 0x4158_574C {
+                return Err(HaError::Corrupt(format!(
+                    "unexpected WAL frame magic in {name} at {pos}"
+                )));
+            }
+            let lsn = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+            let crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
+            let Some(end) = pos.checked_add(20).and_then(|n| n.checked_add(len)) else {
+                break;
+            };
+            if end > bytes.len() {
+                break;
+            }
+            let payload = &bytes[pos + 20..end];
+            let mut crc_input = Vec::with_capacity(16 + payload.len());
+            crc_input.extend_from_slice(&bytes[pos..pos + 4]);
+            crc_input.extend_from_slice(&bytes[pos + 4..pos + 12]);
+            crc_input.extend_from_slice(&bytes[pos + 12..pos + 16]);
+            crc_input.extend_from_slice(payload);
+            if crc32c(&crc_input) != crc {
+                return Err(HaError::Corrupt(format!(
+                    "WAL CRC mismatch in {name} at lsn {lsn}"
+                )));
+            }
+            if lsn > min_lsn && lsn <= max_lsn {
+                out.push((lsn, payload.to_vec()));
+            }
+            pos = end;
+        }
+    }
+    out.sort_by_key(|(lsn, _)| *lsn);
+    Ok(out)
+}

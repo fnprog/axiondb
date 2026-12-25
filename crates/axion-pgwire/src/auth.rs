@@ -433,6 +433,117 @@ fn copy_statement_kind(sql: &str, start: usize) -> SqlStatementKind {
     }
 }
 
+/// Rejects every statement that can mutate storage or schema. Used by read-only
+/// HA standbys; only SELECT/WITH/SHOW/EXPLAIN, transaction control, and SET TRANSACTION
+/// are accepted. Fail-closed on lexing errors.
+pub fn check_sql_read_only(sql: &str) -> Result<(), String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut at_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment".to_string());
+            }
+            continue;
+        }
+        if b == b';' {
+            at_start = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal".to_string());
+            }
+            if at_start {
+                return Err("read-only standby rejects this statement".to_string());
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err("unterminated quoted identifier".to_string());
+            }
+            i += 1;
+            if at_start {
+                return Err("read-only standby rejects this statement".to_string());
+            }
+            continue;
+        }
+        if at_start {
+            if !(b.is_ascii_alphabetic() || b == b'_') {
+                return Err("read-only standby rejects this statement".to_string());
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            let keyword = sql[start..i].to_ascii_uppercase();
+            let allowed = match keyword.as_str() {
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "BEGIN" | "START" | "COMMIT"
+                | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => true,
+                "SET" => peek_next_keyword(sql, i) == "TRANSACTION",
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!(
+                    "read-only standby rejects {} statements",
+                    keyword
+                ));
+            }
+            at_start = false;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Authorizes every statement in `sql` against `role`. Returns an error message when denied.
 pub fn check_sql_permission(role: PgRole, sql: &str) -> Result<(), String> {
     let kinds = statement_kinds(sql)?;
@@ -522,6 +633,11 @@ pub struct PgServerConfig {
     pub online_backup: Option<crate::OnlineBackupConfig>,
     /// Optional durable online-backup job history file (overrides/attaches to online_backup).
     pub online_backup_jobs_file: Option<PathBuf>,
+    /// Optional synchronous HA replication hook; when set, mutating SQL groups
+    /// must be durably replicated before results are acknowledged.
+    pub ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    /// Reject every SQL statement that can mutate storage or schema (standby mode).
+    pub read_only: bool,
 }
 
 impl PgServerConfig {
@@ -725,6 +841,18 @@ impl PgServerConfig {
         self
     }
 
+    /// Attaches a synchronous HA replication hook for mutating SQL commits.
+    pub fn with_ha_hook(mut self, hook: Arc<dyn crate::HaReplicationHook>) -> Self {
+        self.ha_hook = Some(hook);
+        self
+    }
+
+    /// Enforces read-only standby semantics for every SQL statement.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     pub fn with_online_backup(mut self, mut backup: crate::OnlineBackupConfig) -> Self {
         if backup.jobs_file.is_none() {
             backup.jobs_file = self.online_backup_jobs_file.clone();
@@ -894,6 +1022,8 @@ impl std::fmt::Debug for PgServerConfig {
             .field("state_flush_interval", &self.state_flush_interval)
             .field("online_backup", &self.online_backup)
             .field("online_backup_jobs_file", &self.online_backup_jobs_file.is_some())
+            .field("ha_hook", &self.ha_hook.is_some())
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
