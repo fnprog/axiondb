@@ -33,8 +33,20 @@ pub fn temp_dir(tag: &str) -> PathBuf {
 }
 
 pub fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+    static RESERVED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut reserved = RESERVED
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap();
+        if reserved.insert(addr.clone()) {
+            return addr;
+        }
+    }
 }
 
 pub fn make_peers(ids: &[&str], addrs: &[String]) -> Vec<HaPeer> {
