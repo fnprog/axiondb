@@ -105,6 +105,123 @@ jobs:
           assert keys == sorted(keys)
           PY
 
+  deploy-artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell and Python syntax checks
+        run: |
+          set -euo pipefail
+          bash -n deploy/healthcheck.sh deploy/systemd/axion-backup.sh scripts/docker_smoke.sh
+          python3 -m py_compile scripts/pgwire_smoke.py
+      - name: Helm chart lint/render and rendered config JSON validation
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" | tar -xz -C "$work"
+          export PATH="$work/linux-amd64:$PATH"
+          helm lint deploy/helm/axion
+          helm lint deploy/helm/axion -f deploy/helm/axion/ci/feature-values.yaml
+          helm template axion deploy/helm/axion > "$work/default.yaml"
+          helm template prod deploy/helm/axion \
+            -f deploy/helm/axion/ci/feature-values.yaml > "$work/feature.yaml"
+          helm template prod deploy/helm/axion --set persistence.existingClaim=custom-pvc \
+            > "$work/existingclaim.yaml"
+          ! grep -q 'kind: PersistentVolumeClaim' "$work/existingclaim.yaml"
+          helm template prod deploy/helm/axion \
+            -f deploy/helm/axion/ci/feature-values.yaml \
+            --set onlineBackup.keySecretKey= \
+            --set onlineBackup.keyEnv=AXION_ONLINE_BACKUP_KEY \
+            --set onlineBackup.keyEnvSecretKey=online-backup-key > "$work/keyenv.yaml"
+          if helm template prod deploy/helm/axion \
+            -f deploy/helm/axion/ci/feature-values.yaml \
+            --set onlineBackup.keySecretKey=online-backup.key \
+            --set onlineBackup.keyEnv=AXION_ONLINE_BACKUP_KEY \
+            --set onlineBackup.keyEnvSecretKey=online-backup-key >/dev/null 2>&1; then
+            echo "expected conflicting online backup key settings to fail" >&2
+            exit 1
+          fi
+          python3 - "$work/default.yaml" "$work/feature.yaml" "$work/keyenv.yaml" <<'PY'
+          import json, re, sys
+          configs = []
+          for path in sys.argv[1:]:
+              text = open(path, encoding="utf-8").read()
+              match = re.search(r"axion\.json\.tmpl: \|\n((?:    .*\n)+)", text)
+              assert match, f"ConfigMap template not found in {path}"
+              raw = "\n".join(line[4:] for line in match.group(1).splitlines())
+              cfg = json.loads(raw)
+              assert "allow_insecure" not in cfg
+              assert cfg["admin_token"] == "__AXION_ADMIN_TOKEN__"
+              assert cfg["addr"] == "0.0.0.0:5432"
+              assert cfg["data_dir"] == "/var/lib/axion"
+              configs.append(cfg)
+          default, feature, keyenv = configs
+          assert "admin_tls_cert" not in default
+          for key in (
+              "admin_tls_cert", "admin_tls_key", "admin_tokens", "ldap_url",
+              "online_backup_repo", "online_backup_key_file", "jwks_file",
+              "oidc_discovery_url",
+          ):
+              assert key in feature, key
+          assert feature["ldap_search_bind_password"] == "__AXION_LDAP_SEARCH_BIND_PASSWORD__"
+          assert "online_backup_key_env" not in feature
+          assert "online_backup_key_file" not in keyenv
+          assert "online_backup_key_env" in keyenv
+          print(f"validated rendered ConfigMap JSON: {len(feature)} feature keys")
+          PY
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C "$work"
+          "$work/kubeconform" -strict -summary -kubernetes-version 1.25.0 \
+            deploy/kubernetes/axion.yaml "$work/default.yaml" "$work/feature.yaml" \
+            "$work/existingclaim.yaml" "$work/keyenv.yaml"
+      - name: Compose config validation
+        run: |
+          set -euo pipefail
+          (cd deploy && AXION_DATA_KEY="$(printf 'a%.0s' $(seq 1 64))" docker compose config --quiet)
+      - name: Systemd unit verification
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          mkdir -p "$root/etc/systemd/system" "$root/etc/axion" "$root/usr/local/bin" \
+            "$root/usr/local/lib/axion" "$root/usr/share/doc/axiondb" "$root/bin"
+          cp deploy/systemd/axion.service deploy/systemd/axion-backup.service \
+            deploy/systemd/axion-backup.timer "$root/etc/systemd/system/"
+          cp deploy/systemd/axion.env.example "$root/etc/axion/axion.env"
+          cp deploy/systemd/axion-backup.env.example "$root/etc/axion/backup.env"
+          cp docs/deployment.md "$root/usr/share/doc/axiondb/deployment.md"
+          for f in usr/local/bin/axion usr/local/lib/axion/axion-backup.sh bin/kill; do
+            printf '#!/bin/sh\nexit 0\n' > "$root/$f"
+            chmod 0755 "$root/$f"
+          done
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            systemd-analyze verify --root="$root" --man=no \
+              /etc/systemd/system/axion.service \
+              /etc/systemd/system/axion-backup.service \
+              /etc/systemd/system/axion-backup.timer
+          fi
+
+  deploy-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install smoke prerequisites
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client openssl
+      - name: Build release CLI
+        run: cargo build --release --locked -p axion-cli --bin axion
+      - name: Dockerfile check, Compose config, and prebuilt runtime smoke
+        run: |
+          set -euo pipefail
+          scripts/docker_smoke.sh --dry-run
+          docker build --check .
+          (cd deploy && AXION_DATA_KEY="$(printf 'a%.0s' $(seq 1 64))" docker compose config --quiet)
+          scripts/docker_smoke.sh --prebuilt target/release/axion --image axiondb:ci-smoke
+
   feature-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60

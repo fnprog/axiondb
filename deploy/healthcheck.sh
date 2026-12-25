@@ -44,7 +44,12 @@ if [[ "${scheme}" == "https" ]]; then
         echo "axion-healthcheck: https requires timeout" >&2
         exit 1
     fi
-    tls_args=(-quiet -servername "${host}" -verify_return_error -verify_hostname "${host}")
+    # OpenSSL treats -verify_hostname as DNS-only; IP literals need -verify_ip.
+    if [[ "${host}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "${host}" == *:* ]]; then
+        tls_args=(-quiet -servername "${host}" -verify_return_error -verify_ip "${host}")
+    else
+        tls_args=(-quiet -servername "${host}" -verify_return_error -verify_hostname "${host}")
+    fi
     if [[ -n "${ca_file}" ]]; then
         if [[ ! -r "${ca_file}" ]]; then
             echo "axion-healthcheck: cannot read AXION_ADMIN_TLS_CA_FILE" >&2

@@ -119,6 +119,10 @@ spec:
               cp /etc/axion-secret/online-backup.key /etc/axion/online-backup.key
               chmod 0600 /etc/axion/online-backup.key
               {{ end }}
+              {{ if and .Values.adminTls.enabled .Values.adminTls.caSecretKey }}
+              cp /etc/axion-secret/admin-ca.pem /etc/axion/admin-ca.pem
+              chmod 0644 /etc/axion/admin-ca.pem
+              {{ end }}
               {{ range .Values.adminTokens }}
               cp /etc/axion-secret/admin-token-{{ .label }} /etc/axion/admin-token-{{ .label }}
               chmod 0600 /etc/axion/admin-token-{{ .label }}
@@ -171,12 +175,17 @@ spec:
               containerPort: {{ include "axion.pgPort" . }}
               protocol: TCP
           env:
+            # Keep exec probes aligned with a customized loopback adminAddr.
+            - name: AXION_ADMIN_HOST
+              value: {{ include "axion.adminHost" . | quote }}
+            - name: AXION_ADMIN_PORT
+              value: {{ include "axion.adminPort" . | quote }}
             {{- if .Values.adminTls.enabled }}
             - name: AXION_ADMIN_SCHEME
               value: https
             {{- if .Values.adminTls.caSecretKey }}
             - name: AXION_ADMIN_TLS_CA_FILE
-              value: /etc/axion-secret/admin-ca.pem
+              value: /etc/axion/admin-ca.pem
             {{- end }}
             {{- end }}
             {{- if .Values.config.dataKeyEnv }}

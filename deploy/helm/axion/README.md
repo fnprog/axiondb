@@ -29,8 +29,11 @@ chart above one replica.
       as `admin_tokens` entries with `token_file` and scopes `read`/`ops`/`keys`/`backup`/
       `full`; see the example below.
     - Optional `adminTls.caSecretKey`: CA PEM used by the HTTPS exec probe when
-      `adminTls.enabled=true` with a private certificate (mounted as
-      `AXION_ADMIN_TLS_CA_FILE`).
+      `adminTls.enabled=true` with a private certificate (copied into the memory
+      `/etc/axion` volume as `/etc/axion/admin-ca.pem` and set as
+      `AXION_ADMIN_TLS_CA_FILE`). The shared TLS certificate must also include the
+      probe host (`127.0.0.1` by default, or the host part of `config.adminAddr`)
+      in its SAN list or the exec probe fails certificate verification.
     - `data-key` (`secretKeys.dataKey`): single 64-hex (32-byte)
       XChaCha20-Poly1305 at-rest key, not a backup key ring; generate with
       `openssl rand -hex 32`.
@@ -119,7 +122,10 @@ to destroy data.
 - **Service**: `ClusterIP` publishing only PGWire (default port 5432). No admin
   port, no Ingress, and no admin Service: admin is loopback/private (plain HTTP
   by default, optional HTTPS via `adminTls.enabled`; use `kubectl exec` probes or
-  a temporary debug container in the Pod network namespace).
+  a temporary debug container in the Pod network namespace). The chart
+  intentionally renders no Ingress resource: PGWire is a TCP protocol and admin
+  must never be exposed through an Ingress. Probes receive
+  `AXION_ADMIN_HOST`/`AXION_ADMIN_PORT` derived from `config.adminAddr`.
 - **PersistentVolumeClaim**: created unless `persistence.existingClaim` is set;
   `ReadWriteOnce`, `helm.sh/resource-policy: keep` by default. Adjust
   `storageClassName`/size for your workload (plan for live data + WAL + snapshots/
@@ -150,10 +156,10 @@ schema as follows:
 | `config.dataDir` | `data_dir` | Default `/var/lib/axion`; must match a writable mounted volume (PVC). |
 | `config.maintenanceIntervalMs` | `maintenance_interval_ms` | Default `1000`; `0` disables background maintenance. |
 | `config.stateFlushIntervalMs` | `state_flush_interval_ms` | Default `5000`; periodic dirty quota/metrics flush; `0` disables, max `86400000`. |
-| `config.adminAddr` | `admin_addr` | Default loopback `127.0.0.1:9090`; required by probes. |
+| `config.adminAddr` | `admin_addr` | Default loopback `127.0.0.1:9090`; required by probes, which parse host/port into `AXION_ADMIN_HOST`/`AXION_ADMIN_PORT`. |
 | `existingSecret` / `secretKeys.adminToken` | `admin_token` | Legacy full-access token rendered at pod start from Secret via init container; placeholder never stored in ConfigMap. |
 | `adminTokens[]` (`label`, `secretKey`, `scopes`) | `admin_tokens` | Optional scoped tokens: init container copies each Secret key to `/etc/axion/admin-token-<label>` mode `0600`; rendered entries use `token_file`, `scopes`, `label` (values never in ConfigMap; scopes are `read`, `ops`, `keys`, `backup`, or `full`/`admin`). |
-| `adminTls.enabled` / `adminTls.caSecretKey` | `admin_tls_cert`, `admin_tls_key` (+ probe env) | Optional HTTPS on loopback admin; reuses `tls.existingSecret` cert/key (requires `tls.enabled=true`); `caSecretKey` sets `AXION_ADMIN_TLS_CA_FILE` for probes. |
+| `adminTls.enabled` / `adminTls.caSecretKey` | `admin_tls_cert`, `admin_tls_key` (+ probe env) | Optional HTTPS on loopback admin; reuses `tls.existingSecret` cert/key (requires `tls.enabled=true`); `caSecretKey` is copied to `/etc/axion/admin-ca.pem` and sets `AXION_ADMIN_TLS_CA_FILE` for probes. Cert must cover the probe host SAN. |
 | `tls.*` | `tls_cert`, `tls_key`, `require_tls` | Enabled path `/etc/axion-tls/tls.crt` + `tls.key`; `tls.enabled=false` fails validation when `config.requireTls=true`. |
 | `auth.usersFile.*` | `user_file` | Secret `users.txt` copied to memory volume mode `0600`. |
 | `auth.jwt.*` | `jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`, `oidc_tls_ca_file`, `oidc_system_roots`, `oidc_http_proxy`, `oidc_https_proxy`, `oidc_background_refresh_secs`, `jwt_issuer`, `jwt_audience` | File modes use mounted Secret files; no direct HS256 secret in ConfigMap; OIDC transport keys require `oidcDiscoveryUrl`. |
@@ -178,16 +184,20 @@ supports them and understand the secret may land in the ConfigMap.
 
 ### Validation notes
 
-- The chart validates: non-empty `existingSecret`; non-empty loopback/configured
-  `config.adminAddr` (probes need it); `tls.enabled` when `config.requireTls` or
-  `adminTls.enabled` is true and `tls.existingSecret` when TLS is enabled; data-key
-  secret key when `config.dataKeyEnv` is set; `auth.usersFile.path` under
-  `/etc/axion/`; authentication source present when `auth.requireAuth` is true;
-  LDAP URL/base DN/TLS consistency, CA/system-roots requirement, paired
-  client cert/key Secret keys, paired search bind DN/password Secret key, and
-  positive LDAP timeout/caps; online backup `repo`, key-env Secret key
-  consistency, and positive `maxJobs`.
-  Values not passing fail `helm template`/`install` before resources are applied.
+- The chart validates: non-empty `existingSecret`; non-empty host:port
+  `config.adminAddr` (probes parse it into `AXION_ADMIN_HOST`/`AXION_ADMIN_PORT`);
+  `tls.enabled` when `config.requireTls` or `adminTls.enabled` is true and
+  `tls.existingSecret` when TLS is enabled; data-key secret key when
+  `config.dataKeyEnv` is set; `auth.usersFile.path` under `/etc/axion/`;
+  authentication source present when `auth.requireAuth` is true; JWT enabled
+  requires `hs256SecretKey`, `jwksSecretKey`, or `oidcDiscoveryUrl`;
+  OIDC-only options require `oidcDiscoveryUrl`; LDAP URL/base DN/TLS
+  consistency, CA/system-roots requirement, paired client cert/key Secret keys,
+  paired search bind DN/password Secret key, search-base requirements for
+  search-bind/user/group attributes and filters, and positive LDAP timeout/caps;
+  online backup `repo`, key-env Secret key consistency, mutually exclusive
+  `keySecretKey` + `keyEnv`, and positive `maxJobs`. Values not passing fail
+  `helm template`/`install` before resources are applied.
 - The server performs the remaining strict validation at startup and fails closed
   before binding or opening `data_dir`: JSON unknown/duplicate keys and types,
   TLS cert/key pairing and PEM load, non-loopback requirements, SCRAM user lines
@@ -221,3 +231,10 @@ supports them and understand the secret may land in the ConfigMap.
   SCRAM password logins when both are configured.
 - Values marked null in YAML can be removed from the rendered config (for optional
   numeric/state fields); defaults shown above are production-oriented.
+- `ci/feature-values.yaml` is a validation fixture exercising admin TLS, scoped
+  admin tokens, JWT/OIDC, LDAP, online backup (file key ring), service/PVC/
+  NetworkPolicy/PDB overrides. CI and the deployment runbook render it, parse the
+  ConfigMap JSON, validate with kubeconform, and in the recorded runtime
+  validation the rendered config was started with the actual release binary.
+  `docs/deployment.md` has the exact commands/results and remaining host-only
+  limits (Docker full source build, live cluster install, real systemd host).
