@@ -1,8 +1,11 @@
 # Axion Facade and Manifest (Phase 0/1)
 
 Status: embedded facade + manifest core implemented (2026-12-25); optional
-capability crates are feature-gated adapters and `cluster`/hybrid execution are
-still planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
+capability crates are feature-gated adapters. Profile-driven HA (`ha`/`cluster`
+require complete HA config), compiled `analytics` serving APIs, and a standalone
+sharded SQL router prototype (`axion-sharding::SqlShardCluster`) are in place;
+hybrid planner execution and wiring the sharded SQL router into `axion serve`
+remain planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -56,6 +59,16 @@ Key APIs:
   reload the sidecar; queries are read-only and `checkpoint()` does not save graph state
   automatically (call `save_graph()` after typed mutations), and memory handles return
   `MemoryBackendNotPersistent` from `save_graph()`. See [graph.md](graph.md).
+- With Cargo feature `analytics` (optional path deps `axion-columnar`, `axion-arrow`,
+  `axion-lakehouse`): `analytics_query(&mut self, sql)` executes read-only
+  `SELECT`/`WITH`/`SHOW`/`EXPLAIN` SQL via a lexical gate and returns
+  `AnalyticsQueryResult { columns, rows, ipc_stream }` with a deterministic
+  std-only Arrow IPC stream; `analytics_table_batch(table, projection)` exports
+  current rows as a projected `axion_columnar::ColumnBatch` plus IPC stream.
+  Both APIs fail closed with `CapabilityNotEnabled("analytics")` unless the handle
+  profile includes `analytics`. This is an embedded facade API, not a separate
+  analytics HTTP/PGWire listener, and it does not integrate the `HybridTable`
+  planner/Lakehouse tier.
 - With Cargo feature `compiler` (optional path dep `axion-compiler`):
   `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
   &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
@@ -171,15 +184,17 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   `sync`, profile capability `sync`) with optional bearer auth, rustls TLS,
   encrypted store, and the SQL mirror bridge (default XChaCha20-Poly1305 for
   `sync_data_key`; facade does not start HA itself, so mirrored writes are only
-  WAL-replicated when CLI `--ha-*` attaches the primary replicator); `analytics` and `ha` are
-  accepted only when their Cargo feature is compiled and profile-enabled, but
-  this surface does not start analytics/HA services (HA remains `axion serve
-  --ha-*` until later phases); `search` is validated as a
-  compiled/profile capability and works through PGWire's existing `SEARCH` SQL
-  routing (and sync `/search/*` uses its own snapshot dir); SQL HTTP has no
-  TLS (use loopback or a token, and the CLI enforces a token for non-loopback
-  `sql_http_addr`); SQL HTTP connection handler threads are detached, so
-  `stop()` joins the accept loop but does not drain in-flight HTTP requests;
+  WAL-replicated when CLI `--ha-*` attaches the primary replicator); `analytics`
+  is compiled and profile-validated but this surface does not start an analytics
+  listener (use the facade analytics APIs above); `ha`/`cluster` profiles require
+  complete HA configuration and start HA through `axion serve` (legacy `server` +
+  explicit `--ha-*` flags still start HA; the sharded SQL router is not yet wired
+  into `axion serve`, so `cluster` remains a server+HA composition gate); `search`
+  is validated as a compiled/profile capability and works through PGWire's
+  existing `SEARCH` SQL routing (and sync `/search/*` uses its own snapshot dir);
+  SQL HTTP has no TLS (use loopback or a token, and the CLI enforces a token for
+  non-loopback `sql_http_addr`); SQL HTTP connection handler threads are detached,
+  so `stop()` joins the accept loop but does not drain in-flight HTTP requests;
   admin accepts stop via the shared flag without a join handle; sync `stop()`
   drains active connections up to 2 s then detaches long-lived handlers.
 
@@ -195,12 +210,12 @@ build.
 | `embedded` | — | always compiled | Stable | Row SQL engine, transactions, WAL/LSM |
 | `sql-http` | `embedded` | `sql-http` → `axion-sql-http` | Stable | JSON-over-HTTP SQL frontend |
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
-| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Planning hooks/crates compiled; hybrid planner is Phase 2 |
+| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Compiled crates plus facade `analytics_query`/`analytics_table_batch` Arrow IPC serving APIs; no separate listener or hybrid planner integration |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server |
-| `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled |
+| `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + read-only bounded SQL/PGQ (`execute_graph_sql`/`plan_graph_sql`, `axion graph query|plan`); no PGWire/HTTP graph SQL routing |
-| `cluster` | `server`, `ha` | `server` + `ha` | Planned | Composition gate only; no sharded SQL router yet |
+| `cluster` | `server`, `ha` | `server` + `ha` | Planned | Server+HA composition gate requiring complete HA config; standalone sharded SQL router prototype lives in `axion-sharding::SqlShardCluster` (not wired into serve) |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
 Parsing accepts comma- or whitespace-separated tokens (case-insensitive),
@@ -221,13 +236,14 @@ let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 `axion serve --profile ...` uses this helper with precedence CLI/config >
 `AXION_PROFILE` > `server` (the existing serve default, preserving behavior),
 and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
-binary enables `axion` features `server`, `search`, `sync`, `ha`, `graph`, and `compiler`;
-requesting uncompiled capabilities (`analytics`) fails closed before bind.
+binary enables `axion` features `server`, `search`, `sync`, `ha`, `analytics`, `graph`,
+and `compiler`; requesting uncompiled capabilities fails closed before bind.
 Sync starts only when `sync_addr` is set (plaintext by default; bearer token/TLS/encrypted store via `sync_token*`/`sync_tls_*`/`data_key_*`; SQL mirror enabled);
 graph SQL/PGQ is available through the embedded facade (`execute_graph_sql`/`plan_graph_sql`) and the CLI
 `axion graph` subcommand, but PGWire/HTTP graph SQL routing is not started by the profile yet.
-`cluster` resolves only as the compiled `server`+`ha` composition gate; no
-sharded router or HA service is started by the profile. The `server` profile
+`ha`/`cluster` profiles require complete `--ha-*` configuration and start HA; the
+`cluster` profile remains a server+HA composition gate (the sharded SQL router is
+not wired into serve). The `server` profile
 remains required because `axion serve` always starts PGWire; `--profile
 embedded`/`sql-http` are rejected. SQL HTTP starts only when `sql_http_addr`
 is configured (profile `server` resolves `sql-http` automatically). Sync
@@ -236,8 +252,10 @@ additionally rejects non-loopback `sync_addr` unless a sync bearer token or
 sync TLS is configured (or `--allow-insecure`), encrypts the sync store/search
 snapshots when `data_key_file`/`data_key_env` is set (same key/cipher as the
 engine; fails closed without the key on an encrypted store), and mirrors sync
-rows into SQL tables for backup/HA. HA still requires `--ha-*` flags (profile
-validation does not start HA); analytics/lakehouse remain separate
+rows into SQL tables for backup/HA. `ha`/`cluster` profiles require and start HA
+when configured; legacy `server` with explicit `--ha-*` flags remains supported.
+Analytics is compiled and profile-validated but serve has no separate analytics
+listener (use the facade analytics APIs); lakehouse remain separate
 features/services until later phases.
 
 ## AxionManifest v1 (`crates/axion-manifest`)

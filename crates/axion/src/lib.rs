@@ -5,6 +5,8 @@
 //! `sql-http`, `search`, `analytics`, `sync`, `ha`, `graph`, `compiler`), and a runtime
 //! profile fails closed if it requests a capability that was not compiled in.
 
+#[cfg(feature = "analytics")]
+pub mod analytics;
 pub mod contracts;
 pub mod error;
 #[cfg(feature = "graph")]

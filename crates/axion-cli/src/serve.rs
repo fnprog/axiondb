@@ -3752,6 +3752,16 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     let data_algorithm = parse_cipher_option(cfg.data_cipher.as_deref(), "data_cipher")?;
     let sync = prepare_sync(cfg, &profile, data_key.as_ref(), data_algorithm)?;
     let ha = prepare_ha_config_with_cipher(cfg, data_key.as_ref(), data_algorithm)?;
+    let ha_capability = profile.capabilities().contains(axion::CapabilityId::Ha)
+        || profile
+            .capabilities()
+            .contains(axion::CapabilityId::Cluster);
+    if ha_capability && ha.is_none() {
+        return Err(format!(
+            "serve profile `{}` enables the `ha`/`cluster` capability and requires complete HA configuration (ha_role, ha_node_id, ha_listen, ha_peers; see docs/ha.md); no implicit single-node fallback",
+            profile.source()
+        ));
+    }
     if cfg.fips_mode {
         return Err(
             "fips_mode is enabled but serve data encryption uses raw keys/plaintext which are not provider-attested; fips_strict requires an attested external KMS/HSM path (online backup KMS path is configured separately via online_backup_fips_mode) and fails closed"
@@ -4862,7 +4872,6 @@ mod tests {
         for (profile, needle) in [
             ("embedded", "requires the `server` capability"),
             ("sql-http", "requires the `server` capability"),
-            ("server,analytics", "not compiled"),
             ("server,nope", "invalid serve profile"),
         ] {
             let mut bad = cfg_with_dir(&dir);
@@ -6370,6 +6379,73 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn serve_profile_drives_analytics_and_ha_requirements() {
+        let dir = TempDir::new("profile_analytics_ha");
+        // analytics is compiled in axion-cli and resolves server,analytics.
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.profile = Some("server,analytics".into());
+        let prepared = prepare_serve(&cfg).expect("prepare server,analytics");
+        assert!(prepared
+            .profile
+            .capabilities()
+            .contains(axion::CapabilityId::Analytics));
+        assert!(prepared.ha.is_none());
+        assert!(prepared.sync.is_none());
+
+        // Profile-enabled HA capability fails closed without complete HA config.
+        for profile in ["server,ha", "cluster"] {
+            let mut bad = cfg_with_dir(&dir);
+            bad.addr = "127.0.0.1:0".into();
+            bad.profile = Some(profile.into());
+            let err = prepare_serve(&bad).unwrap_err();
+            assert!(
+                err.contains("requires complete HA configuration"),
+                "profile={profile} err={err}"
+            );
+        }
+        // Partial HA config fails closed with the specific missing field.
+        let mut partial = cfg_with_dir(&dir);
+        partial.addr = "127.0.0.1:0".into();
+        partial.profile = Some("server,ha".into());
+        partial.ha_role = Some("standby".into());
+        let err = prepare_serve(&partial).unwrap_err();
+        assert!(err.contains("ha_node_id"), "{err}");
+
+        // Complete complete HA config starts HA through the profile.
+        for profile in ["server,ha", "cluster"] {
+            let mut ok = cfg_with_dir(&dir);
+            ok.addr = "127.0.0.1:0".into();
+            ok.profile = Some(profile.into());
+            ok.ha_role = Some("standby".into());
+            ok.ha_node_id = Some("b".into());
+            ok.ha_listen = Some("127.0.0.1:7000".into());
+            ok.ha_peers = vec![
+                "a=127.0.0.1:7001".into(),
+                "b=127.0.0.1:7000".into(),
+            ];
+            ok.ha_token = Some("ha-token".into());
+            let prepared = prepare_serve(&ok).expect("prepare profile HA");
+            let ha = prepared.ha.expect("HA config prepared from profile");
+            assert_eq!(ha.node_id, "b");
+            assert!(matches!(ha.role, HaRole::Standby));
+            assert!(prepared
+                .profile
+                .capabilities()
+                .contains(axion::CapabilityId::Ha));
+        }
+        // Back-compat: server profile with explicit --ha-* still starts HA.
+        let mut legacy = cfg_with_dir(&dir);
+        legacy.addr = "127.0.0.1:0".into();
+        legacy.ha_role = Some("standby".into());
+        legacy.ha_node_id = Some("b".into());
+        legacy.ha_listen = Some("127.0.0.1:7000".into());
+        legacy.ha_peers = vec!["a=127.0.0.1:7001".into(), "b=127.0.0.1:7000".into()];
+        let prepared = prepare_serve(&legacy).expect("legacy server + ha flags");
+        assert!(prepared.ha.is_some());
     }
 
     #[test]

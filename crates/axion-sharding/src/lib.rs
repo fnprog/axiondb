@@ -5,6 +5,7 @@ pub mod read;
 pub mod reshard;
 pub mod router;
 pub mod routing;
+pub mod sql_router;
 
 pub use cluster::{ShardedCluster, TransactionOutcome};
 pub use read::{ReadConsistency, ReadReport};
@@ -13,3 +14,6 @@ pub use reshard::{
 };
 pub use router::ShardRouter;
 pub use routing::{ReshardOp, RoutingTable, TokenRange};
+pub use sql_router::{
+    RecoveryReport, RouterError, SqlShardCluster, SqlTxnOutcome, TxnFault, TXN_MARKER_TABLE,
+};
