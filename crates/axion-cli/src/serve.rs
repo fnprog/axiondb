@@ -12,12 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
-use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby};
 use axion_crypto::{
     CryptoAlgorithm, CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider, FipsAttestation,
     FipsPolicy, HttpKmsProvider,
 };
+use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::ldap::encode_filter;
 use axion_pgwire::{
@@ -1472,6 +1471,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             }
             "--ha-token-env" => {
                 cfg.ha_token_env = Some(require_value(args, &mut i, "--ha-token-env")?)
+            }
             "--online-backup-cipher" => {
                 cfg.online_backup_cipher =
                     Some(require_value(args, &mut i, "--online-backup-cipher")?)
@@ -3058,10 +3058,10 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         pg = pg.with_online_backup(online);
     }
 
-    Ok(PreparedServe { pg_config: pg, data_key, ha })
     Ok(PreparedServe {
         pg_config: pg,
         data_key,
+        ha,
         data_algorithm,
     })
 }
@@ -5335,6 +5335,7 @@ mod tests {
         assert!(prepare_serve(&soft_fips)
             .unwrap_err()
             .contains("online_backup_fips_mode requires online_backup_kms_url"));
+    }
 
     #[test]
     fn audit_ring_and_pending_queue_config_defaults_validation_and_flags() {

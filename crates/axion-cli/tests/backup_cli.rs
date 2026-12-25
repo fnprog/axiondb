@@ -759,7 +759,7 @@ fn cli_aes_cipher_data_dir_backup_restore_and_fips_fail_closed() {
     let data_key = [0x5Bu8; 32];
     let data_hex = "5b".repeat(32);
     let data_key_file = base.join("data.key");
-    std::fs::write(&data_key_file, format!("{data_hex}\n")).unwrap();
+    write_secret(&data_key_file, format!("{data_hex}\n"));
 
     {
         let env = OsEnv::new(data.clone()).unwrap();

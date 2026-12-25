@@ -791,9 +791,11 @@ impl Default for PgServerConfig {
             default_service_class: ServiceClass::default(),
             api_keys_file: None,
             audit_file: None,
+            audit_max_entries: None,
             quota_file: None,
             metrics_file: None,
             max_connections: None,
+            max_pending_queries: None,
             read_timeout: None,
             write_timeout: None,
             idle_timeout: None,
@@ -804,6 +806,8 @@ impl Default for PgServerConfig {
             state_flush_interval: None,
             online_backup: None,
             online_backup_jobs_file: None,
+            ha_hook: None,
+            read_only: false,
         }
     }
 }
@@ -1490,6 +1494,15 @@ pub fn scram_client_final(
     client_first_bare: &str,
     server_first: &str,
 ) -> Result<ScramClientFinish, String> {
+    scram_client_final_with_binding(password, client_first_bare, server_first, "biws")
+}
+
+fn scram_client_final_with_binding(
+    password: &str,
+    client_first_bare: &str,
+    server_first: &str,
+    c_b64: &str,
+) -> Result<ScramClientFinish, String> {
     let cf = parse_scram_attrs(client_first_bare)?;
     let client_nonce = cf
         .get("r")
@@ -1523,7 +1536,7 @@ pub fn scram_client_final(
     let salted = pbkdf2_sha256(password.as_bytes(), &salt, iterations);
     let client_key = hmac_sha256(&salted, b"Client Key");
     let stored_key = sha256(&client_key);
-    let client_final_without_proof = format!("c=biws,r={combined_nonce}");
+    let client_final_without_proof = format!("c={c_b64},r={combined_nonce}");
     let auth_message = format!("{client_first_bare},{server_first},{client_final_without_proof}");
     let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
     let mut proof = [0u8; 32];
@@ -1564,6 +1577,7 @@ pub fn scram_verify_server_final(
 
 /// Server-side SCRAM state after `client-first-message`.
 pub struct ScramServerState {
+    gs2_header: String,
     client_first_bare: String,
     server_first: String,
     combined_nonce: String,
@@ -1586,12 +1600,14 @@ pub fn scram_server_start(
     client_first: &str,
     iterations: u32,
 ) -> Result<(String, ScramServerState), String> {
-    let gs2 = if let Some(rest) = client_first.strip_prefix("n,,") {
-        Some(rest)
+    let (gs2_header, client_first_bare) = if let Some(rest) = client_first.strip_prefix("n,,") {
+        ("n,,", rest)
+    } else if let Some(rest) = client_first.strip_prefix("y,,") {
+        // libpq over TLS sends y,, (client supports channel binding; server did not offer -PLUS).
+        ("y,,", rest)
     } else {
-        client_first.strip_prefix("y,,")
+        return Err("unsupported SCRAM channel binding".to_string());
     };
-    let client_first_bare = gs2.ok_or_else(|| "unsupported SCRAM channel binding".to_string())?;
     let attrs = parse_scram_attrs(client_first_bare)?;
     if attrs.contains_key("m") {
         return Err("mandatory SCRAM extensions are unsupported".to_string());
@@ -1600,7 +1616,9 @@ pub fn scram_server_start(
         .get("n")
         .copied()
         .ok_or_else(|| "client-first missing username".to_string())?;
-    if unescape_username(raw_user)? != expected_user {
+    let supplied_user = unescape_username(raw_user)?;
+    // libpq/psql sends `n=,r=...` (empty username) and relies on the startup user.
+    if !supplied_user.is_empty() && supplied_user != expected_user {
         return Err("SCRAM username mismatch".to_string());
     }
     let client_nonce = attrs
@@ -1624,6 +1642,7 @@ pub fn scram_server_start(
     Ok((
         server_first.clone(),
         ScramServerState {
+            gs2_header: gs2_header.to_string(),
             client_first_bare: client_first_bare.to_string(),
             server_first,
             combined_nonce,
@@ -1646,7 +1665,8 @@ impl ScramServerState {
         }
         let without_proof = &client_final[..proof_pos];
         let attrs = parse_scram_attrs(without_proof)?;
-        if attrs.get("c").copied() != Some("biws") {
+        let expected_c = STANDARD.encode(self.gs2_header.as_bytes());
+        if attrs.get("c").copied() != Some(expected_c.as_str()) {
             return Err("unsupported SCRAM channel binding data".to_string());
         }
         if attrs.get("r").copied() != Some(self.combined_nonce.as_str()) {
@@ -3450,6 +3470,37 @@ mod tests {
             scram_client_final("wrong password", &client_first_bare, &server_first).unwrap();
         assert!(state.finish(&wrong.client_final).is_err());
         assert!(scram_verify_server_final(&finish.expected_server_final, "v=bogus").is_err());
+    }
+
+    #[test]
+    fn test_scram_libpq_empty_username_uses_startup_user() {
+        // Standard libpq/psql transcript: startup carries user=alice, SCRAM n= is empty.
+        let client_first = "n,,n=,r=libpq-nonce";
+        let client_first_bare = "n=,r=libpq-nonce";
+        let (server_first, state) =
+            scram_server_start("alice", "secret", client_first, 4_096).unwrap();
+        let finish = scram_client_final("secret", client_first_bare, &server_first).unwrap();
+        let server_final = state.finish(&finish.client_final).unwrap();
+        scram_verify_server_final(&finish.expected_server_final, &server_final).unwrap();
+
+        // A non-empty mismatched username is still rejected.
+        assert!(scram_server_start("alice", "secret", "n,,n=bob,r=x", 4_096).is_err());
+
+        // libpq over TLS sends y,, and c=eSws when -PLUS was not offered.
+        let (server_first, state) =
+            scram_server_start("alice", "secret", "y,,n=,r=tls-nonce", 4_096).unwrap();
+        let finish = scram_client_final_with_binding(
+            "secret",
+            "n=,r=tls-nonce",
+            &server_first,
+            "eSws",
+        )
+        .unwrap();
+        let server_final = state.finish(&finish.client_final).unwrap();
+        scram_verify_server_final(&finish.expected_server_final, &server_final).unwrap();
+        // Wrong channel binding data is still rejected.
+        let wrong_c = scram_client_final("secret", "n=,r=tls-nonce", &server_first).unwrap();
+        assert!(state.finish(&wrong_c.client_final).is_err());
     }
 
     #[test]

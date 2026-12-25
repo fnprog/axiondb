@@ -3041,6 +3041,7 @@ where
             metrics.inc("pgwire_auth_success_total", &[("method", "scram")], 1);
         }
         auth_limiter.record_success(&user);
+        send_auth_ok_flag = true;
         PgSession {
             user: user.clone(),
             role: auth.role_for(&user).unwrap_or(PgRole::ReadOnly),
