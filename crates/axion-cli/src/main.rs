@@ -96,8 +96,16 @@ pub(crate) fn print_usage() {
          \n\
          OPTIONS (serve):\n\
          \t--config <path>      Strict JSON config file (unknown keys/wrong types rejected); CLI flags override it\n\
+         \t--profile <list>     Capability profile, comma/space separated (default: server; e.g. server,search,ha); uncompiled capabilities fail closed\n\
          \t--addr <host:port>   TCP listen address (default: 127.0.0.1:5432)\n\
          \t--data-dir <path>    Storage directory (default: ./axion_data)\n\
+         \t--sql-http-addr <host:port>  Optional SQL HTTP listener over the same engine (requires the compiled server/sql-http profile)\n\
+         \t--sql-http-token <token> | --sql-http-token-file <path> | --sql-http-token-env <var>  SQL HTTP bearer/X-API-Key auth (required for non-loopback sql_http_addr)\n\
+         \t--sql-http-read-only  Restrict SQL HTTP to read-only statements\n\
+         \t--sql-http-max-request-bytes <n> --sql-http-max-sql-bytes <n> --sql-http-max-result-rows <n>\n\
+         \t--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0)\n\
+         \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`).\n\
+         \t\tProfiles validate compiled capabilities only: this binary includes server, search, and ha; sync/analytics/cluster fail closed. HA remains configured by --ha-* flags (profile does not start services).\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\

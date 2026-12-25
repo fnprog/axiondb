@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -1291,15 +1291,56 @@ fn serve_admin_stream(stream: TcpStream, state: Arc<AdminState>) {
 /// Each connection is single-request, bounded by timeouts and a fixed concurrency cap.
 /// Connections are wrapped with rustls when `PgServerConfig::admin_tls` is configured.
 pub fn spawn_admin_http_server(addr: &str, state: AdminState) -> io::Result<AdminHttpServer> {
+    spawn_admin_http_server_impl(addr, state, None)
+}
+
+/// Like `spawn_admin_http_server`, but stops accepting when the shared `shutdown` flag is set.
+pub fn spawn_admin_http_server_with_shutdown(
+    addr: &str,
+    state: AdminState,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<AdminHttpServer> {
+    spawn_admin_http_server_impl(addr, state, Some(shutdown))
+}
+
+fn spawn_admin_http_server_impl(
+    addr: &str,
+    state: AdminState,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> io::Result<AdminHttpServer> {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
+    if shutdown.is_some() {
+        listener.set_nonblocking(true)?;
+    }
     let state = Arc::new(state);
     thread::spawn(move || {
         let active = Arc::new(AtomicUsize::new(0));
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                continue;
+        let is_stopped = || {
+            shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        };
+        loop {
+            if is_stopped() {
+                break;
+            }
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => {
+                    if is_stopped() {
+                        break;
+                    }
+                    continue;
+                }
             };
+            if is_stopped() {
+                break;
+            }
             if active.fetch_add(1, Ordering::SeqCst) >= MAX_ADMIN_CONNECTIONS {
                 active.fetch_sub(1, Ordering::SeqCst);
                 if state.current_admin_tls().is_some() {

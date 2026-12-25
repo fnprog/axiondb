@@ -87,7 +87,7 @@ impl Default for SqlHttpConfig {
 }
 
 struct ServerState<E: Environment> {
-    engine: Mutex<TableEngine<E>>,
+    engine: Arc<Mutex<TableEngine<E>>>,
     config: SqlHttpConfig,
 }
 
@@ -105,17 +105,57 @@ impl SqlHttpServer {
         E: Environment + Send + 'static,
         E::File: Send,
     {
+        Self::bind_impl(addr, Arc::new(Mutex::new(engine)), config, None)
+    }
+
+    /// Binds `addr` over an engine shared with another frontend (for example PGWire).
+    pub fn bind_shared<E>(
+        addr: &str,
+        engine: Arc<Mutex<TableEngine<E>>>,
+        config: SqlHttpConfig,
+    ) -> io::Result<Self>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        Self::bind_impl(addr, engine, config, None)
+    }
+
+    /// Like `bind_shared`, but also stops accepting when the shared `shutdown` flag is set.
+    pub fn bind_shared_with_shutdown<E>(
+        addr: &str,
+        engine: Arc<Mutex<TableEngine<E>>>,
+        config: SqlHttpConfig,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<Self>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
+        Self::bind_impl(addr, engine, config, Some(shutdown))
+    }
+
+    fn bind_impl<E>(
+        addr: &str,
+        engine: Arc<Mutex<TableEngine<E>>>,
+        config: SqlHttpConfig,
+        shutdown: Option<Arc<AtomicBool>>,
+    ) -> io::Result<Self>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
-        let state = Arc::new(ServerState {
-            engine: Mutex::new(engine),
-            config,
-        });
+        if shutdown.is_some() {
+            listener.set_nonblocking(true)?;
+        }
+        let state = Arc::new(ServerState { engine, config });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let accept_thread = thread::Builder::new()
             .name("axion-sql-http".to_string())
-            .spawn(move || accept_loop(listener, state, thread_stop))?;
+            .spawn(move || accept_loop(listener, state, thread_stop, shutdown))?;
         Ok(Self {
             addr: local_addr,
             stop,
@@ -126,12 +166,17 @@ impl SqlHttpServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
+
+    /// Signals the accept loop to stop without waiting for the accept thread.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+    }
 }
 
 impl Drop for SqlHttpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        self.shutdown();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -142,13 +187,20 @@ fn accept_loop<E: Environment + Send + 'static>(
     listener: TcpListener,
     state: Arc<ServerState<E>>,
     stop: Arc<AtomicBool>,
+    shutdown: Option<Arc<AtomicBool>>,
 ) where
     E::File: Send,
 {
-    while !stop.load(Ordering::SeqCst) {
+    let is_stopped = || {
+        stop.load(Ordering::SeqCst)
+            || shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    while !is_stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
-                if stop.load(Ordering::SeqCst) {
+                if is_stopped() {
                     break;
                 }
                 let state = Arc::clone(&state);
@@ -156,8 +208,11 @@ fn accept_loop<E: Environment + Send + 'static>(
                     .name("axion-sql-http-conn".to_string())
                     .spawn(move || handle_connection(stream, state));
             }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) => {
-                if stop.load(Ordering::SeqCst) {
+                if is_stopped() {
                     break;
                 }
             }

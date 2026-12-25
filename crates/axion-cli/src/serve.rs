@@ -27,6 +27,7 @@ use axion_pgwire::{
     DEFAULT_AUDIT_MAX_ENTRIES,
 };
 use axion_schema::TableEngine;
+use axion_sql_http::SqlHttpConfig;
 
 const MAX_STATE_FLUSH_INTERVAL_MS: u64 = 86_400_000;
 
@@ -55,6 +56,19 @@ impl std::fmt::Debug for ServeAdminTokenSpec {
 pub struct ServeConfig {
     pub addr: String,
     pub data_dir: PathBuf,
+    /// Capability profile (comma/whitespace separated); resolved CLI > AXION_PROFILE > `server`.
+    pub profile: Option<String>,
+    /// Optional JSON-over-HTTP SQL listener sharing the PGWire engine.
+    pub sql_http_addr: Option<String>,
+    pub sql_http_token: Option<String>,
+    pub sql_http_token_file: Option<PathBuf>,
+    pub sql_http_token_env: Option<String>,
+    pub sql_http_read_only: bool,
+    pub sql_http_max_request_bytes: Option<u64>,
+    pub sql_http_max_sql_bytes: Option<u64>,
+    pub sql_http_max_result_rows: Option<u64>,
+    pub sql_http_max_response_bytes: Option<u64>,
+    pub sql_http_max_statements: Option<u64>,
     pub maintenance_interval_ms: u64,
     pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
@@ -179,6 +193,17 @@ impl Default for ServeConfig {
         Self {
             addr: "127.0.0.1:5432".to_string(),
             data_dir: PathBuf::from("./axion_data"),
+            profile: None,
+            sql_http_addr: None,
+            sql_http_token: None,
+            sql_http_token_file: None,
+            sql_http_token_env: None,
+            sql_http_read_only: false,
+            sql_http_max_request_bytes: None,
+            sql_http_max_sql_bytes: None,
+            sql_http_max_result_rows: None,
+            sql_http_max_response_bytes: None,
+            sql_http_max_statements: None,
             maintenance_interval_ms: 1_000,
             state_flush_interval_ms: 5_000,
             admin_addr: None,
@@ -301,6 +326,15 @@ impl std::fmt::Debug for ServeConfig {
         f.debug_struct("ServeConfig")
             .field("addr", &self.addr)
             .field("data_dir", &self.data_dir)
+            .field("profile", &self.profile)
+            .field("sql_http_addr", &self.sql_http_addr)
+            .field(
+                "sql_http_token_configured",
+                &(self.sql_http_token.is_some()
+                    || self.sql_http_token_file.is_some()
+                    || self.sql_http_token_env.is_some()),
+            )
+            .field("sql_http_read_only", &self.sql_http_read_only)
             .field("admin_addr", &self.admin_addr)
             .field("admin_auth_configured", &(self.admin_token.is_some() || self.admin_token_file.is_some() || self.admin_token_env.is_some() || !self.admin_tokens.is_empty() || self.admin_tokens_file.is_some()))
             .field("admin_tokens_inline", &self.admin_tokens.len())
@@ -327,20 +361,39 @@ impl std::fmt::Debug for ServeConfig {
     }
 }
 
+#[derive(Clone)]
+pub struct PreparedSqlHttp {
+    pub addr: String,
+    pub config: SqlHttpConfig,
+}
+
+impl std::fmt::Debug for PreparedSqlHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSqlHttp")
+            .field("addr", &self.addr)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
 pub struct PreparedServe {
+    pub profile: axion::Profile,
     pub pg_config: PgServerConfig,
     pub data_key: Option<CryptoKey>,
     pub ha: Option<HaConfig>,
     pub data_algorithm: CryptoAlgorithm,
+    pub sql_http: Option<PreparedSqlHttp>,
 }
 
 impl std::fmt::Debug for PreparedServe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedServe")
+            .field("profile", &self.profile.source())
             .field("pg_config", &self.pg_config)
             .field("data_key_configured", &self.data_key.is_some())
             .field("ha", &self.ha)
             .field("data_algorithm", &self.data_algorithm)
+            .field("sql_http", &self.sql_http)
             .finish()
     }
 }
@@ -782,6 +835,31 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
         match key.as_str() {
             "addr" => cfg.addr = json_string(&value, &key)?,
             "data_dir" => cfg.data_dir = PathBuf::from(json_string(&value, &key)?),
+            "profile" => cfg.profile = Some(json_string(&value, &key)?),
+            "sql_http_addr" => cfg.sql_http_addr = Some(json_string(&value, &key)?),
+            "sql_http_token" => cfg.sql_http_token = Some(json_string(&value, &key)?),
+            "sql_http_token_file" => {
+                cfg.sql_http_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "sql_http_token_env" => {
+                cfg.sql_http_token_env = Some(json_string(&value, &key)?)
+            }
+            "sql_http_read_only" => cfg.sql_http_read_only = json_bool(&value, &key)?,
+            "sql_http_max_request_bytes" => {
+                cfg.sql_http_max_request_bytes = Some(json_u64(&value, &key)?)
+            }
+            "sql_http_max_sql_bytes" => {
+                cfg.sql_http_max_sql_bytes = Some(json_u64(&value, &key)?)
+            }
+            "sql_http_max_result_rows" => {
+                cfg.sql_http_max_result_rows = Some(json_u64(&value, &key)?)
+            }
+            "sql_http_max_response_bytes" => {
+                cfg.sql_http_max_response_bytes = Some(json_u64(&value, &key)?)
+            }
+            "sql_http_max_statements" => {
+                cfg.sql_http_max_statements = Some(json_u64(&value, &key)?)
+            }
             "maintenance_interval_ms" => {
                 cfg.maintenance_interval_ms = json_u64(&value, &key)?;
             }
@@ -1084,6 +1162,55 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--addr" => cfg.addr = require_value(args, &mut i, "--addr")?,
             "--data-dir" => {
                 cfg.data_dir = PathBuf::from(require_value(args, &mut i, "--data-dir")?)
+            }
+            "--profile" => cfg.profile = Some(require_value(args, &mut i, "--profile")?),
+            "--sql-http-addr" => {
+                cfg.sql_http_addr = Some(require_value(args, &mut i, "--sql-http-addr")?)
+            }
+            "--sql-http-token" => {
+                cfg.sql_http_token = Some(require_value(args, &mut i, "--sql-http-token")?)
+            }
+            "--sql-http-token-file" => {
+                cfg.sql_http_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sql-http-token-file",
+                )?))
+            }
+            "--sql-http-token-env" => {
+                cfg.sql_http_token_env =
+                    Some(require_value(args, &mut i, "--sql-http-token-env")?)
+            }
+            "--sql-http-read-only" => cfg.sql_http_read_only = true,
+            "--sql-http-max-request-bytes" => {
+                let val = require_value(args, &mut i, "--sql-http-max-request-bytes")?;
+                cfg.sql_http_max_request_bytes = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --sql-http-max-request-bytes value: {val}")
+                })?);
+            }
+            "--sql-http-max-sql-bytes" => {
+                let val = require_value(args, &mut i, "--sql-http-max-sql-bytes")?;
+                cfg.sql_http_max_sql_bytes = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --sql-http-max-sql-bytes value: {val}")
+                })?);
+            }
+            "--sql-http-max-result-rows" => {
+                let val = require_value(args, &mut i, "--sql-http-max-result-rows")?;
+                cfg.sql_http_max_result_rows = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --sql-http-max-result-rows value: {val}")
+                })?);
+            }
+            "--sql-http-max-response-bytes" => {
+                let val = require_value(args, &mut i, "--sql-http-max-response-bytes")?;
+                cfg.sql_http_max_response_bytes = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --sql-http-max-response-bytes value: {val}")
+                })?);
+            }
+            "--sql-http-max-statements" => {
+                let val = require_value(args, &mut i, "--sql-http-max-statements")?;
+                cfg.sql_http_max_statements = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --sql-http-max-statements value: {val}")
+                })?);
             }
             "--maintenance-interval-ms" => {
                 let val = require_value(args, &mut i, "--maintenance-interval-ms")?;
@@ -3047,6 +3174,129 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     Ok(Some(ha))
 }
 
+fn load_sql_http_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let mut sources = Vec::new();
+    if cfg.sql_http_token.is_some() {
+        sources.push("sql_http_token");
+    }
+    if cfg.sql_http_token_file.is_some() {
+        sources.push("sql_http_token_file");
+    }
+    if cfg.sql_http_token_env.is_some() {
+        sources.push("sql_http_token_env");
+    }
+    if sources.len() > 1 {
+        return Err(format!(
+            "specify only one of sql_http_token, sql_http_token_file, or sql_http_token_env (got {})",
+            sources.join(", ")
+        ));
+    }
+    let token = if let Some(token) = &cfg.sql_http_token {
+        if token.is_empty() {
+            return Err("sql_http_token must not be empty".to_string());
+        }
+        Some(token.clone())
+    } else if let Some(path) = &cfg.sql_http_token_file {
+        check_secret_file_permissions(path, "sql_http_token_file")?;
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!("failed to read sql_http_token_file {}: {e}", path.display())
+        })?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() {
+            return Err(format!("sql_http_token_file {} is empty", path.display()));
+        }
+        Some(token)
+    } else if let Some(var) = &cfg.sql_http_token_env {
+        if var.is_empty() {
+            return Err("sql_http_token_env must not be empty".to_string());
+        }
+        let token = std::env::var(var).map_err(|_| {
+            format!("environment variable {var} for sql_http_token_env is not set")
+        })?;
+        if token.is_empty() {
+            return Err(format!(
+                "environment variable {var} for sql_http_token_env is empty"
+            ));
+        }
+        Some(token)
+    } else {
+        None
+    };
+    Ok(token)
+}
+
+fn sql_http_limit(value: Option<u64>, key: &str) -> Result<Option<usize>, String> {
+    match value {
+        None => Ok(None),
+        Some(0) => Err(format!("{key} must be > 0")),
+        Some(v) => usize::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("{key} value {v} is too large for this platform")),
+    }
+}
+
+fn prepare_sql_http(
+    cfg: &ServeConfig,
+    profile: &axion::Profile,
+) -> Result<Option<PreparedSqlHttp>, String> {
+    let has_options = cfg.sql_http_token.is_some()
+        || cfg.sql_http_token_file.is_some()
+        || cfg.sql_http_token_env.is_some()
+        || cfg.sql_http_read_only
+        || cfg.sql_http_max_request_bytes.is_some()
+        || cfg.sql_http_max_sql_bytes.is_some()
+        || cfg.sql_http_max_result_rows.is_some()
+        || cfg.sql_http_max_response_bytes.is_some()
+        || cfg.sql_http_max_statements.is_some();
+    let Some(addr) = &cfg.sql_http_addr else {
+        if has_options {
+            return Err(
+                "sql_http_addr is required when other sql_http_* options are configured"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    if !profile
+        .capabilities()
+        .contains(axion::CapabilityId::SqlHttp)
+    {
+        return Err(format!(
+            "sql_http_addr requires the `sql-http` capability (profile `{}` does not enable it)",
+            profile.source()
+        ));
+    }
+    let loopback = is_loopback_addr(addr, "sql_http_addr")?;
+    let token = load_sql_http_token(cfg)?;
+    if !loopback && token.is_none() {
+        return Err(format!(
+            "refusing to bind non-loopback sql_http_addr {addr} without sql_http_token (SQL HTTP has no TLS)"
+        ));
+    }
+    let mut config = SqlHttpConfig::default();
+    config.auth_token = token;
+    config.read_only = cfg.sql_http_read_only;
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_request_bytes, "sql_http_max_request_bytes")? {
+        config.max_request_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_sql_bytes, "sql_http_max_sql_bytes")? {
+        config.max_sql_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_result_rows, "sql_http_max_result_rows")? {
+        config.max_result_rows = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_response_bytes, "sql_http_max_response_bytes")? {
+        config.max_response_bytes = v;
+    }
+    if let Some(v) = sql_http_limit(cfg.sql_http_max_statements, "sql_http_max_statements")? {
+        config.max_statements = v;
+    }
+    Ok(Some(PreparedSqlHttp {
+        addr: addr.clone(),
+        config,
+    }))
+}
+
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.state_flush_interval_ms > MAX_STATE_FLUSH_INTERVAL_MS {
         return Err(format!(
@@ -3056,6 +3306,23 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.data_dir.as_os_str().is_empty() {
         return Err("data_dir must not be empty".to_string());
     }
+    let env_profile = std::env::var("AXION_PROFILE").ok();
+    let profile = axion::resolve_profile(
+        cfg.profile.as_deref(),
+        env_profile.as_deref(),
+        Some("server"),
+    )
+    .map_err(|e| format!("invalid serve profile: {e}"))?;
+    profile
+        .validate()
+        .map_err(|e| format!("serve profile `{}` is not compiled: {e}", profile.source()))?;
+    if !profile.capabilities().contains(axion::CapabilityId::Server) {
+        return Err(format!(
+            "axion serve requires the `server` capability (profile `{}` does not enable it)",
+            profile.source()
+        ));
+    }
+    let sql_http = prepare_sql_http(cfg, &profile)?;
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
     let (admin_token, admin_tokens) = load_admin_tokens(cfg)?;
 
@@ -3165,10 +3432,12 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     Ok(PreparedServe {
+        profile,
         pg_config: pg,
         data_key,
         ha,
         data_algorithm,
+        sql_http,
     })
 }
 
@@ -3187,6 +3456,17 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     }
     check_immutable!(addr);
     check_immutable!(data_dir);
+    check_immutable!(profile);
+    check_immutable!(sql_http_addr);
+    check_immutable!(sql_http_token);
+    check_immutable!(sql_http_token_file);
+    check_immutable!(sql_http_token_env);
+    check_immutable!(sql_http_read_only);
+    check_immutable!(sql_http_max_request_bytes);
+    check_immutable!(sql_http_max_sql_bytes);
+    check_immutable!(sql_http_max_result_rows);
+    check_immutable!(sql_http_max_response_bytes);
+    check_immutable!(sql_http_max_statements);
     check_immutable!(maintenance_interval_ms);
     check_immutable!(state_flush_interval_ms);
     check_immutable!(admin_addr);
@@ -3283,6 +3563,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
     let _data_lock = crate::lock::DataDirLock::acquire(&cfg.data_dir)
         .map_err(|e| format!("cannot start server: {e}"))?;
     let expected_data_key = prepared.data_key;
+    let sql_http = prepared.sql_http;
     match expected_data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
@@ -3294,6 +3575,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 cfg,
                 prepared.pg_config,
                 prepared.ha,
+                sql_http,
                 "encrypted",
                 expected_data_key,
             )
@@ -3301,7 +3583,15 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         None => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
-            serve_with_env(env, cfg, prepared.pg_config, prepared.ha, "plaintext", None)
+            serve_with_env(
+                env,
+                cfg,
+                prepared.pg_config,
+                prepared.ha,
+                sql_http,
+                "plaintext",
+                None,
+            )
         }
     }
 }
@@ -3394,6 +3684,7 @@ fn serve_with_env<E: Environment + Send + Sync + 'static>(
     cfg: &ServeConfig,
     mut pg_config: PgServerConfig,
     ha: Option<HaConfig>,
+    sql_http: Option<PreparedSqlHttp>,
     storage_mode: &str,
     expected_data_key: Option<CryptoKey>,
 ) -> Result<(), String>
@@ -3478,6 +3769,24 @@ where
         })?;
         println!("AxionDB admin HTTP listening on {}", admin.local_addr());
     }
+    let sql_http_server = if let Some(prepared_http) = sql_http {
+        let http = axion_sql_http::SqlHttpServer::bind_shared_with_shutdown(
+            &prepared_http.addr,
+            Arc::clone(&engine),
+            prepared_http.config,
+            Arc::clone(&shutdown),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to bind SQL HTTP server at {}: {e}",
+                prepared_http.addr
+            )
+        })?;
+        println!("AxionDB SQL HTTP listening on {}", http.local_addr());
+        Some(http)
+    } else {
+        None
+    };
     let reload_server = Arc::clone(&server);
     let reload_cfg = cfg.clone();
     let reload_flag = Arc::clone(&reload_requested);
@@ -3512,6 +3821,7 @@ where
         .serve_with_shutdown(Arc::clone(&shutdown))
         .map_err(|e| format!("server error: {e}"));
     shutdown.store(true, Ordering::SeqCst);
+    drop(sql_http_server);
     let _ = reload_thread.join();
     if let Some(primary) = &ha_primary {
         primary.signal_shutdown();
@@ -3574,6 +3884,28 @@ mod tests {
         }
     }
 
+    fn http_post_json(addr: std::net::SocketAddr, body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect HTTP");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let request = format!(
+            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("write HTTP");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read HTTP");
+        let text = String::from_utf8(response).expect("UTF-8 response");
+        let (head, body) = text.split_once("\r\n\r\n").expect("HTTP split");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("HTTP status");
+        (status, body.to_string())
+    }
+
     #[test]
     fn json_parser_handles_values_and_rejects_malformed() {
         let parsed = JsonParser::parse(
@@ -3623,6 +3955,17 @@ mod tests {
         let json = r#"{
             "addr":"127.0.0.1:6543",
             "data_dir":"/tmp/axion",
+            "profile":"server,search",
+            "sql_http_addr":"127.0.0.1:8088",
+            "sql_http_token":"http-tok",
+            "sql_http_token_file":"/tmp/http.token",
+            "sql_http_token_env":"AXION_HTTP_TOKEN",
+            "sql_http_read_only":true,
+            "sql_http_max_request_bytes":2097152,
+            "sql_http_max_sql_bytes":65536,
+            "sql_http_max_result_rows":200,
+            "sql_http_max_response_bytes":1048576,
+            "sql_http_max_statements":8,
             "maintenance_interval_ms":250,
             "state_flush_interval_ms":7500,
             "admin_addr":"127.0.0.1:9090",
@@ -3695,6 +4038,17 @@ mod tests {
         let cfg = parse_config_json(json).unwrap();
         assert_eq!(cfg.addr, "127.0.0.1:6543");
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/axion"));
+        assert_eq!(cfg.profile.as_deref(), Some("server,search"));
+        assert_eq!(cfg.sql_http_addr.as_deref(), Some("127.0.0.1:8088"));
+        assert_eq!(cfg.sql_http_token.as_deref(), Some("http-tok"));
+        assert_eq!(cfg.sql_http_token_file, Some(PathBuf::from("/tmp/http.token")));
+        assert_eq!(cfg.sql_http_token_env.as_deref(), Some("AXION_HTTP_TOKEN"));
+        assert!(cfg.sql_http_read_only);
+        assert_eq!(cfg.sql_http_max_request_bytes, Some(2097152));
+        assert_eq!(cfg.sql_http_max_sql_bytes, Some(65536));
+        assert_eq!(cfg.sql_http_max_result_rows, Some(200));
+        assert_eq!(cfg.sql_http_max_response_bytes, Some(1048576));
+        assert_eq!(cfg.sql_http_max_statements, Some(8));
         assert_eq!(cfg.maintenance_interval_ms, 250);
         assert_eq!(cfg.state_flush_interval_ms, 7500);
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
@@ -3831,6 +4185,18 @@ mod tests {
             (r#"{"addr":null}"#, "must be a string"),
             (r#"[]"#, "root must be a JSON object"),
             (r#"{"addr":"a","addr":"b"}"#, "duplicate key"),
+            (r#"{"profile":1}"#, "must be a string"),
+            (r#"{"profile":null}"#, "must be a string"),
+            (r#"{"sql_http_addr":1}"#, "must be a string"),
+            (r#"{"sql_http_token":null}"#, "must be a string"),
+            (r#"{"sql_http_token_file":1}"#, "must be a string"),
+            (r#"{"sql_http_token_env":null}"#, "must be a string"),
+            (r#"{"sql_http_read_only":"yes"}"#, "must be a boolean"),
+            (r#"{"sql_http_max_request_bytes":"5"}"#, "unsigned integer"),
+            (r#"{"sql_http_max_sql_bytes":-1}"#, "unsigned integer"),
+            (r#"{"sql_http_max_result_rows":1.5}"#, "unsigned integer"),
+            (r#"{"sql_http_max_response_bytes":null}"#, "unsigned integer"),
+            (r#"{"sql_http_max_statements":true}"#, "unsigned integer"),
         ] {
             let err = parse_config_json(json).unwrap_err();
             assert!(err.contains(needle), "json={json} err={err}");
@@ -3858,6 +4224,23 @@ mod tests {
             config.to_string_lossy().into_owned(),
             "--addr".into(),
             "127.0.0.1:7000".into(),
+            "--profile".into(),
+            "server,search".into(),
+            "--sql-http-addr".into(),
+            "127.0.0.1:8088".into(),
+            "--sql-http-token".into(),
+            "http-tok".into(),
+            "--sql-http-read-only".into(),
+            "--sql-http-max-request-bytes".into(),
+            "2048".into(),
+            "--sql-http-max-sql-bytes".into(),
+            "1024".into(),
+            "--sql-http-max-result-rows".into(),
+            "50".into(),
+            "--sql-http-max-response-bytes".into(),
+            "4096".into(),
+            "--sql-http-max-statements".into(),
+            "4".into(),
             "--maintenance-interval-ms".into(),
             "25".into(),
             "--state-flush-interval-ms".into(),
@@ -3893,6 +4276,15 @@ mod tests {
         let cfg = parse_serve_args(&args).unwrap();
         assert_eq!(cfg.addr, "127.0.0.1:7000");
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/from-config"));
+        assert_eq!(cfg.profile.as_deref(), Some("server,search"));
+        assert_eq!(cfg.sql_http_addr.as_deref(), Some("127.0.0.1:8088"));
+        assert_eq!(cfg.sql_http_token.as_deref(), Some("http-tok"));
+        assert!(cfg.sql_http_read_only);
+        assert_eq!(cfg.sql_http_max_request_bytes, Some(2048));
+        assert_eq!(cfg.sql_http_max_sql_bytes, Some(1024));
+        assert_eq!(cfg.sql_http_max_result_rows, Some(50));
+        assert_eq!(cfg.sql_http_max_response_bytes, Some(4096));
+        assert_eq!(cfg.sql_http_max_statements, Some(4));
         assert_eq!(cfg.maintenance_interval_ms, 25);
         assert_eq!(cfg.state_flush_interval_ms, 1500);
         assert_eq!(cfg.users, vec!["bob:admin:newpw"]);
@@ -3918,6 +4310,11 @@ mod tests {
             "--write-timeout-ms",
             "--idle-timeout-ms",
             "--shutdown-grace-ms",
+            "--sql-http-max-request-bytes",
+            "--sql-http-max-sql-bytes",
+            "--sql-http-max-result-rows",
+            "--sql-http-max-response-bytes",
+            "--sql-http-max-statements",
         ] {
             let bad = parse_serve_args(&[flag.to_string(), "nope".to_string()]);
             assert!(bad.unwrap_err().contains("invalid "), "flag={flag}");
@@ -3938,6 +4335,121 @@ mod tests {
         assert!(twice.unwrap_err().contains("only be specified once"));
         let unknown = parse_serve_args(&["--bogus".to_string()]);
         assert!(unknown.unwrap_err().contains("unknown argument"));
+    }
+
+    #[test]
+    fn serve_profile_validation_sql_http_limits_and_smoke() {
+        let dir = TempDir::new("profile_sql_http");
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.sql_http_addr = Some("127.0.0.1:0".into());
+        cfg.sql_http_max_result_rows = Some(10);
+        cfg.sql_http_max_statements = Some(3);
+        let prepared = prepare_serve(&cfg).expect("prepare default server profile");
+        assert_eq!(prepared.profile.source(), "server");
+        assert!(prepared.profile.capabilities().contains(axion::CapabilityId::Server));
+        let http = prepared.sql_http.as_ref().expect("sql http prepared");
+        assert_eq!(http.addr, "127.0.0.1:0");
+        assert_eq!(http.config.max_result_rows, 10);
+        assert_eq!(http.config.max_statements, 3);
+        assert!(!http.config.read_only);
+        assert!(http.config.auth_token.is_none());
+
+        cfg.profile = Some("server,search".into());
+        cfg.sql_http_read_only = true;
+        cfg.sql_http_token = Some("secret-http-token".into());
+        let prepared = prepare_serve(&cfg).expect("prepare server,search");
+        assert_eq!(prepared.profile.source(), "server,search");
+        assert!(prepared.profile.capabilities().contains(axion::CapabilityId::Search));
+        let http = prepared.sql_http.as_ref().unwrap();
+        assert!(http.config.read_only);
+        assert_eq!(http.config.auth_token.as_deref(), Some("secret-http-token"));
+        assert!(!format!("{cfg:?}").contains("secret-http-token"));
+        assert!(!format!("{http:?}").contains("secret-http-token"));
+
+        for (profile, needle) in [
+            ("embedded", "requires the `server` capability"),
+            ("sql-http", "requires the `server` capability"),
+            ("server,sync", "not compiled"),
+            ("server,nope", "invalid serve profile"),
+        ] {
+            let mut bad = cfg_with_dir(&dir);
+            bad.addr = "127.0.0.1:0".into();
+            bad.profile = Some(profile.into());
+            let err = prepare_serve(&bad).unwrap_err();
+            assert!(err.contains(needle), "profile={profile} err={err}");
+        }
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.sql_http_token = Some("t".into());
+        assert!(prepare_serve(&bad).unwrap_err().contains("sql_http_addr is required"));
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.sql_http_addr = Some("127.0.0.1:0".into());
+        bad.sql_http_token = Some("a".into());
+        bad.sql_http_token_env = Some("AXION_TEST_TOKEN".into());
+        assert!(prepare_serve(&bad).unwrap_err().contains("only one"));
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.sql_http_addr = Some("0.0.0.0:8088".into());
+        assert!(prepare_serve(&bad).unwrap_err().contains("non-loopback sql_http_addr"));
+        bad.sql_http_token = Some("tok".into());
+        assert!(prepare_serve(&bad).is_ok());
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.sql_http_addr = Some("127.0.0.1:0".into());
+        bad.sql_http_max_result_rows = Some(0);
+        assert!(prepare_serve(&bad).unwrap_err().contains("must be > 0"));
+
+        let token_file = write_file(&dir, "http.token", b"file-token\n");
+        let mut ok = cfg_with_dir(&dir);
+        ok.addr = "127.0.0.1:0".into();
+        ok.sql_http_addr = Some("127.0.0.1:0".into());
+        ok.sql_http_token_file = Some(token_file);
+        let prepared = prepare_serve(&ok).expect("token file");
+        assert_eq!(
+            prepared.sql_http.as_ref().unwrap().config.auth_token.as_deref(),
+            Some("file-token")
+        );
+
+        let mut smoke_cfg = cfg_with_dir(&dir);
+        smoke_cfg.addr = "127.0.0.1:0".into();
+        smoke_cfg.sql_http_addr = Some("127.0.0.1:0".into());
+        let prepared = prepare_serve(&smoke_cfg).expect("smoke prepare");
+        let http = prepared.sql_http.expect("sql http");
+        let env = OsEnv::new(dir.path().to_path_buf()).expect("open env");
+        let engine =
+            Arc::new(Mutex::new(TableEngine::open_owned(env, "axion").expect("open engine")));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server = axion_sql_http::SqlHttpServer::bind_shared_with_shutdown(
+            &http.addr,
+            engine,
+            http.config,
+            Arc::clone(&shutdown),
+        )
+        .expect("bind sql http");
+        let addr = server.local_addr();
+        let (status, body) = http_post_json(
+            addr,
+            r#"{"sql":"CREATE TABLE smoke (id INT PRIMARY KEY, name TEXT)"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) =
+            http_post_json(addr, r#"{"sql":"INSERT INTO smoke VALUES (1, 'ok')"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = http_post_json(
+            addr,
+            r#"{"sql":"SELECT name FROM smoke WHERE id = 1"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("ok"), "{body}");
+        shutdown.store(true, Ordering::SeqCst);
+        drop(server);
+        assert!(std::net::TcpStream::connect(addr).is_err());
     }
 
     #[test]
@@ -4411,6 +4923,9 @@ mod tests {
 
         let base = ServeConfig::default();
         for mutate in [
+            |c: &mut ServeConfig| c.profile = Some("server,search".into()),
+            |c: &mut ServeConfig| c.sql_http_addr = Some("127.0.0.1:8080".into()),
+            |c: &mut ServeConfig| c.sql_http_max_statements = Some(99),
             |c: &mut ServeConfig| c.state_flush_interval_ms = 6000,
             |c: &mut ServeConfig| c.online_backup_async = Some(true),
             |c: &mut ServeConfig| c.online_backup_max_jobs = Some(5),

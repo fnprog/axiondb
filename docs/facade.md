@@ -45,14 +45,88 @@ Key APIs:
   `release_savepoint`, `in_transaction`
 - `checkpoint`, `reopen`, `list_tables`, `schema`
 - `profile()`, `capabilities()`, `manifest()`
+- `into_engine()` (consumes the handle, returns the owned disk
+  `TableEngine<OsEnv>`; in-memory handles return `MemoryBackendNotShareable`)
+- `serve(ServeConfig)` / `AxionServer::from_axion` / `AxionServer::from_engine`
+  behind the optional `server`/`sql-http` features (see below)
 - Errors are unified in `AxionError` (I/O, SQL/schema, manifest, profile and
   capability errors). `AxionManifest` errors are re-exported via
   `axion::manifest`.
 
 Limits of this phase: online backup/restore is not wrapped yet (use
-`axion-backup` directly); `reopen` only applies to on-disk handles; SQL HTTP /
-PGWire serving is not exposed through an `Axion::serve` method yet — the CLI
-and adapter crates remain the entry points.
+`axion-backup` directly); `reopen` only applies to on-disk handles; the facade
+server currently shares one disk engine only (in-memory `SimEnv` handles cannot
+be served).
+
+## Unified server surface (`server` / `sql-http` features)
+
+The default embedded build still compiles no server code and adds no
+dependencies. Enabling `server` (which implies `sql-http`) adds the facade
+server over the same owned disk `TableEngine<OsEnv>` used by PGWire and SQL
+HTTP; `sql-http` alone compiles a SQL-HTTP-only surface without linking
+PGWire.
+
+```rust
+use axion::{Axion, ServeConfig};
+
+let mut db = Axion::open_with_profile("./app", "server,search")?;
+db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)")?;
+db.execute_sql("INSERT INTO items VALUES (1, 'widget')")?;
+let config = ServeConfig::default()
+    .with_pg_addr("127.0.0.1:0")          // ephemeral port; default 127.0.0.1:5432
+    .with_sql_http_addr("127.0.0.1:0")    // optional SQL HTTP on the same engine
+    .with_admin_addr("127.0.0.1:0");      // optional admin surface via PgServer
+let mut server = db.serve(config)?;       // AxionServer::from_axion / from_engine
+let pg_addr = server.pg_addr().unwrap();
+let http_addr = server.sql_http_addr().unwrap();
+server.flush()?;                          // flush ops state + checkpoint engine
+server.stop()?;                           // shared shutdown flag, join, flush, checkpoint
+```
+
+- `ServeConfig` fields: `profile: Option<String>`, `pg_addr: Option<String>`,
+  `sql_http_addr: Option<String>` (`sql-http` feature), `admin_addr:
+  Option<String>`, `pg: PgServerConfig` (`server` feature), and `sql_http:
+  SqlHttpConfig` (`sql-http` feature). Builders: `with_profile`, `with_pg_addr`,
+  `without_pg`, `with_sql_http_addr`, `with_admin_addr`. For
+  `AxionServer::from_axion`, `profile = None` uses the facade handle's profile;
+  for `from_engine`, it defaults to `server`.
+- Validation runs before any listener is bound and fails closed:
+  `Profile::parse_validated` rejects unknown and uncompiled capabilities
+  (`UnsupportedCapability`); endpoints not enabled by the profile return
+  `CapabilityNotEnabled` (`server` for `pg_addr`/`admin_addr`, `sql-http` for
+  `sql_http_addr`); `admin_addr` requires `pg_addr` because admin is served by
+  `PgServer`; at least one endpoint is required; a `sql-http`-only build can
+  serve `profile = "sql-http"` with `without_pg()`.
+- Binding happens synchronously in `from_engine`/`from_axion`, so returned
+  endpoint addresses are immediately usable (including ephemeral `:0`), bind
+  errors propagate, and there is no background startup race. `profile()`
+  exposes the validated profile.
+- Shared lifecycle: all frontends use the same engine
+  `Arc<Mutex<TableEngine<OsEnv>>>` and one `shutdown: Arc<AtomicBool>`
+  (`shutdown_flag()` returns a clone for external signal handlers;
+  `request_shutdown()` sets it without blocking). `is_ready()` is true while
+  listeners are bound and not stopping; `is_shutting_down()` reports the flag.
+  SQL HTTP `/health` and admin `/health` are the readiness HTTP endpoints.
+- `stop()` (also called by `Drop`) sets the shutdown flag, stops SQL HTTP and
+  admin accept loops, joins the PGWire loop (draining within
+  `shutdown_grace`), flushes PGWire operational state, checkpoints the engine,
+  and drops listeners; `flush()` flushes ops state and checkpoints without
+  stopping. Both are idempotent. `stop()` returns an error if a listener loop
+  failed/panicked or flush/checkpoint fails.
+- Admin uses `PgServer::spawn_admin_http_server_with_shutdown` (same shared
+  flag). SQL HTTP uses `SqlHttpServer::bind_shared` /
+  `bind_shared_with_shutdown` from `axion-sql-http` so existing
+  `SqlHttpServer::bind` callers are unchanged.
+- Limits of the facade server: one single-writer engine mutex shared by both
+  frontends; `sync`, `analytics`, and `ha` are accepted only when their Cargo
+  feature is compiled and profile-enabled, but this surface does not start
+  sync/HA/analytics services (HA remains `axion serve --ha-*` until later
+  phases); `search` is validated as a compiled/profile capability and works
+  through PGWire's existing `SEARCH` SQL routing; SQL HTTP has no TLS (use
+  loopback or a token, and the CLI enforces a token for non-loopback
+  `sql_http_addr`); SQL HTTP connection handler threads are detached, so
+  `stop()` joins the accept loop but does not drain in-flight HTTP requests;
+  admin accepts stop via the shared flag without a join handle.
 
 ## Capability profiles and Cargo features
 
@@ -88,8 +162,18 @@ strings as unset:
 let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 ```
 
-The CLI `axion serve --profile ...` wiring (Phase 1) should call this helper;
-current server CLI still uses its existing config flags.
+`axion serve --profile ...` uses this helper with precedence CLI/config >
+`AXION_PROFILE` > `server` (the existing serve default, preserving behavior),
+and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
+binary enables `axion` features `server`, `search`, and `ha`; requesting
+uncompiled capabilities (`sync` or `analytics`) fails closed before bind.
+`cluster` resolves only as the compiled `server`+`ha` composition gate; no
+sharded router or HA service is started by the profile. The `server` profile
+remains required because `axion serve` always starts PGWire; `--profile
+embedded`/`sql-http` are rejected. SQL HTTP starts only when `sql_http_addr`
+is configured (profile `server` resolves `sql-http` automatically). HA still
+requires `--ha-*` flags (profile validation does not start HA);
+sync/analytics/lakehouse remain separate features/services until later phases.
 
 ## AxionManifest v1 (`crates/axion-manifest`)
 
@@ -146,6 +230,14 @@ Documented, not yet wired into `TableEngine`:
 - `cargo test -p axion` — embedded CRUD/tx/savepoints/checkpoint/reopen/memory,
   profile parsing/dependency closure/compiled validation, manifest validation,
   config precedence, contract stubs.
+- `cargo test -p axion --features server --test server` — in-process PGWire +
+  SQL HTTP shared-table visibility both directions, `/health` readiness,
+  profile gating (disabled/uncompiled/admin-without-PG), shared shutdown,
+  checkpoint/reopen persistence, and `MemoryBackendNotShareable`;
+  `--features sql-http` covers the SQL-HTTP-only surface.
 - Feature-matrix compile checks: default (embedded), and each optional feature
   (`search`, `sync`, `ha`, `analytics`, `sql-http`, `server`). The profile test
   asserts compiled flags track the actual Cargo feature set.
+- `axion-cli` serve tests cover strict JSON/CLI parsing for `profile`,
+  `sql_http_*`, profile compile validation, token/loopback/limit fail-closed
+  rules, and a shared-engine SQL HTTP smoke request.

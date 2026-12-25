@@ -1,9 +1,16 @@
 # AxionDB Adaptive / Compiled Database Plan
 
-Status: Phase 0/1 embedded facade + manifest core implemented (2026-12-25; see
-`docs/facade.md`); optional server/analytics/search/sync/HA crates are
-feature-gated adapters and the hybrid table/compiler/cluster phases remain
-planned. See `docs/facade.md` for implemented APIs and limits.
+Status: Phase 0/1 embedded facade + manifest core and Phase 1 unified
+server/profile surface implemented (2026-12-25; see `docs/facade.md`):
+`axion::AxionServer`/`ServeConfig` share one disk `TableEngine<OsEnv>` across
+PGWire (`server` feature), SQL HTTP (`sql-http` feature), admin (via
+`PgServer`), and compiled profile validation; `axion serve` accepts strict
+`profile`/`--profile` and optional `sql_http_*` config for PGWire + SQL HTTP
+over the same engine with shared graceful shutdown. Optional
+analytics/search/sync/HA crates remain feature-gated adapters (sync/analytics/
+HA serving are not wired into the unified runtime yet), and the hybrid
+table/compiler/cluster phases remain planned. See `docs/facade.md` for
+implemented APIs and limits.
 Inputs: `GOAL.md`, `TOGET.md`, `docs/architecture.md`, benchmark and durability reports in `docs/`.
 
 ## 1. North Star
@@ -259,8 +266,19 @@ Availability must be designed into the table/catalog/log contracts from day one,
   no existing behavior changes.
 
 ### Phase 1 — One simple binary, one embedded API
+- **Status (2026-12-25)**: embedded API and unified server/profile surface landed:
+  `axion` facade server (`AxionServer`/`ServeConfig`, `Axion::serve`/`from_axion`/
+  `from_engine`) runs PGWire + optional SQL HTTP + admin over one shared disk engine with
+  shared shutdown/readiness/flush/stop; `axion serve` accepts strict `profile`/`--profile`
+  (CLI > config > `AXION_PROFILE` > default `server`, compiled-capability validation, fails
+  closed on uncompiled capabilities) and optional `sql_http_*` listener/auth/read-only/limit
+  config with graceful shutdown for both frontends. Limits: single runtime currently
+  PGWire + SQL HTTP + search/admin; sync/lakehouse/analytics serving and HA remain separate
+  flags/services (`--ha-*`) until later phases; the CLI does not compile `sync`/`analytics`
+  profiles (the `cluster` profile resolves only as the compiled server+ha composition gate).
 - `axion` embedded API (`open`, transactions, SQL) with row profile; unified server binary
-  exposing PGWire + SQL HTTP + sync + search/admin under profile flags and one config schema.
+  exposing PGWire + SQL HTTP + sync + search/admin under profile flags and one config schema
+  (remaining: sync/analytics serving and profile-driven HA wiring).
 - Zero-config embedded defaults; deployment smoke and feature-matrix packaging; embedded
   performance gates vs SQLite on core CRUD/range/aggregate/insert workloads.
 - **Exit**: single binary can start simple server with only server profile; embedded profile

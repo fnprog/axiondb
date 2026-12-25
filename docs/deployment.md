@@ -412,6 +412,7 @@ Example config shape:
 {
   "addr": "0.0.0.0:5432",
   "data_dir": "/var/lib/axion",
+  "profile": "server,search",
   "maintenance_interval_ms": 1000,
   "state_flush_interval_ms": 5000,
   "admin_addr": "127.0.0.1:9090",
@@ -443,6 +444,32 @@ Example config shape:
 ```
 
 - `addr` is the PGWire listener; `data_dir` must be dedicated to this process.
+- `profile` (JSON) / `--profile` selects compiled capabilities through `axion::Profile`
+  (precedence CLI/config > `AXION_PROFILE` > default `server`). The CLI enables `server`,
+  `search`, and `ha`; uncompiled capabilities (`sync`, `analytics`) and profiles without
+  `server` fail closed before binding/opening `data_dir`. `cluster` resolves only as the
+  compiled `server`+`ha` composition gate (no sharded router is started). The default
+  remains `server` for compatibility. Profile validation is compile-time capability gating
+  only: HA still requires `--ha-*` flags, and sync/analytics/lakehouse serving remain
+  separate crates/features until later phases.
+- `sql_http_addr` optionally starts `axion-sql-http` in the same process over the same
+  `TableEngine` as PGWire (profile `server` resolves `sql-http`; compiled `sql-http` is
+  required). It uses the strict `sql_http_token` / `sql_http_token_file` /
+  `sql_http_token_env` auth source (mutually exclusive; files require mode `0600`),
+  `sql_http_read_only`, and `sql_http_max_request_bytes` / `sql_http_max_sql_bytes` /
+  `sql_http_max_result_rows` / `sql_http_max_response_bytes` / `sql_http_max_statements`
+  limits (all `> 0`). Other `sql_http_*` keys require `sql_http_addr`. SQL HTTP has no TLS:
+  non-loopback `sql_http_addr` is refused unless a token is configured (no
+  `--allow-insecure` bypass); bind it to loopback or front it with a TLS proxy. Both
+  listeners share the SIGINT/SIGTERM shutdown flag, so graceful stop drains/flushes both;
+  in-flight SQL HTTP handlers are detached, and `http://<sql_http_addr>/health` is its
+  readiness endpoint. `profile`, `sql_http_addr`, token sources, read-only, and limits are
+  immutable across SIGHUP (restart required).
+  Optional shared-engine SQL HTTP example (loopback only; omit `sql_http_token*`; use
+  `0.0.0.0:8080` only with `sql_http_token_file`/`sql_http_token_env` and a TLS proxy):
+  `"sql_http_addr": "127.0.0.1:8080", "sql_http_read_only": true,
+  "sql_http_max_result_rows": 1000`. See the facade server section of
+  [docs/facade.md](facade.md) for the library API and limits.
 - `maintenance_interval_ms` drives background WAL checkpoint/maintenance; `0` disables
   it. Keep it enabled in production.
 - `state_flush_interval_ms` controls periodic dirty quota/metrics flush while serving
@@ -1255,6 +1282,7 @@ connections/admin requests: PGWire `tls_cert`/`tls_key`/`require_tls`, admin
 `ldap_*` config/credentials/TLS files, and `admin_token`/`admin_tokens` (re-reading token
 files/env sources). Existing connections keep their old TLS/auth snapshot. Invalid
 config/TLS/credential/LDAP files or changes to immutable keys (`addr`, `data_dir`,
+`profile`, `sql_http_*`,
 `admin_addr`, maintenance/timeout/shutdown settings, max_connections, max_pending_queries,
 audit_max_entries, auth rate-limit settings, state/backup paths,
 online-backup cipher/KMS/FIPS/attestation settings, data key/cipher/FIPS mode, HA settings)
@@ -1290,6 +1318,7 @@ and leave the previous config unchanged. Reloadable fields are `tls_cert`/`tls_k
 `require_tls`, `users`/`user_file`, JWT/OIDC settings, all `ldap_*` settings (including
 bind/search credentials and TLS CA/client files), `admin_tls_cert`/`admin_tls_key`, and
 `admin_token`/`admin_tokens` (including token file/env sources); immutable fields (`addr`,
+`profile`, `sql_http_*`,
 `data_dir`, `admin_addr`, timeouts,
 `max_connections`, `max_pending_queries`, `audit_max_entries`, auth rate-limit settings,
 state/backup paths, online-backup cipher/KMS/FIPS/attestation settings, data key/cipher/FIPS

@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use axion_hal::Environment;
 use axion_metrics::Metrics;
 
-pub use admin::{spawn_admin_http_server, AdminHttpServer, AdminState};
+pub use admin::{
+    spawn_admin_http_server, spawn_admin_http_server_with_shutdown, AdminHttpServer, AdminState,
+};
 pub use admin_auth::{
     match_admin_token, validate_admin_auth, AdminIdentity, AdminScopes, AdminTokenEntry,
 };
@@ -439,13 +441,33 @@ impl<E: Environment + Send + 'static> PgServer<E> {
 
     /// Spawns the HTTP/JSON admin surface for this server (health/metrics/config/audit/keys/quotas).
     pub fn spawn_admin_http_server(&self, addr: &str) -> io::Result<AdminHttpServer> {
+        self.spawn_admin_http_server_impl(addr, None)
+    }
+
+    /// Like `spawn_admin_http_server`, but stops accepting when the shared `shutdown` flag is set.
+    pub fn spawn_admin_http_server_with_shutdown(
+        &self,
+        addr: &str,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<AdminHttpServer> {
+        self.spawn_admin_http_server_impl(addr, Some(shutdown))
+    }
+
+    fn spawn_admin_http_server_impl(
+        &self,
+        addr: &str,
+        shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> io::Result<AdminHttpServer> {
         let mut state = AdminState::from_shared_config(
             Arc::clone(&self.config),
             Arc::clone(&self.metrics),
             Arc::clone(&self.audit),
         );
         state.online_backup = self.online_backup.clone();
-        admin::spawn_admin_http_server(addr, state)
+        match shutdown {
+            Some(flag) => admin::spawn_admin_http_server_with_shutdown(addr, state, flag),
+            None => admin::spawn_admin_http_server(addr, state),
+        }
     }
 
     /// Persists configured operational state (API keys, audit, quotas, metrics) atomically.
