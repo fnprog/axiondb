@@ -617,6 +617,7 @@ fn interrupted_backup_restore_and_crash_recovery() {
         write_error_prob_pct: 25,
         sync_error_prob_pct: 20,
         corrupt_torn_tail_prob_pct: 0,
+        ..FaultConfig::lossless()
     };
     let mut source = SimEnv::new(901, FaultConfig::lossless());
     let mut engine = table_engine(&mut source, "data");

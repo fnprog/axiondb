@@ -17,6 +17,9 @@ use crate::traits::{
 };
 
 fn map_io_err(err: io::Error) -> IoError {
+    if err.raw_os_error() == Some(28) {
+        return IoError::NoSpace;
+    }
     match err.kind() {
         io::ErrorKind::NotFound => IoError::NotFound,
         io::ErrorKind::Interrupted => IoError::Interrupted,
@@ -31,7 +34,8 @@ fn map_errno(errno: i32) -> IoError {
     match errno {
         2 => IoError::NotFound,
         4 => IoError::Interrupted,
-        22 | 28 => IoError::InvalidInput(io::Error::from_raw_os_error(errno).to_string()),
+        22 => IoError::InvalidInput(io::Error::from_raw_os_error(errno).to_string()),
+        28 => IoError::NoSpace,
         _ => IoError::Other(format!(
             "os error {errno}: {}",
             io::Error::from_raw_os_error(errno)

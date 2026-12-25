@@ -67,6 +67,7 @@ pub enum IoError {
     NotFound,
     Interrupted,
     UnexpectedEof,
+    NoSpace,
     InvalidInput(String),
     BufferInUse(u64),
     Other(String),
@@ -78,6 +79,7 @@ impl fmt::Display for IoError {
             IoError::NotFound => write!(f, "resource not found"),
             IoError::Interrupted => write!(f, "operation interrupted"),
             IoError::UnexpectedEof => write!(f, "unexpected end of file"),
+            IoError::NoSpace => write!(f, "no space left on device"),
             IoError::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             IoError::BufferInUse(id) => write!(
                 f,

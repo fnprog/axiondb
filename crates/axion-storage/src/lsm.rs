@@ -3561,6 +3561,15 @@ impl<E: Environment> LsmStore<E> {
         self.wal.as_mut().expect("LsmStore WAL handle missing")
     }
 
+    fn sync_wal_retry(&mut self) -> IoResult<()> {
+        loop {
+            match self.wal_mut().sync() {
+                Err(IoError::Interrupted) => continue,
+                other => return other,
+            }
+        }
+    }
+
     pub fn config(&self) -> LsmConfig {
         self.config
     }
@@ -3583,7 +3592,7 @@ impl<E: Environment> LsmStore<E> {
             SyncPolicy::EveryN { frames } => self.unsynced_frames >= frames,
         };
         if should_sync {
-            self.wal_mut().sync()?;
+            self.sync_wal_retry()?;
             self.unsynced_frames = 0;
         }
         self.mark_mutated();
@@ -3790,7 +3799,7 @@ impl<E: Environment> LsmStore<E> {
     /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {
         if self.unsynced_frames > 0 {
-            self.wal_mut().sync()?;
+            self.sync_wal_retry()?;
             self.unsynced_frames = 0;
         }
         let ckpt_lsn = self.wal_ref().last_lsn();
@@ -3896,11 +3905,13 @@ impl<E: Environment> LsmStore<E> {
             active_ssts: active_ids,
             next_sst_id,
         };
-        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
-
         let new_wal_path = wal_segment_path(&self.prefix, new_gen);
+        // Create/sync the new generation's WAL header before the manifest commit so a
+        // post-commit WAL failure cannot leave disk pointing at a generation the live
+        // in-memory store is not writing to.
         let (new_wal, existing, _) = Wal::open_from(env, &new_wal_path, ckpt_lsn + 1)?;
         debug_assert!(existing.is_empty());
+        write_manifest_atomic(env, &self.prefix, &manifest, self.config.manifest_backup)?;
 
         self.wal = Some(new_wal);
         self.wal_generation = new_gen;
@@ -4096,7 +4107,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        self.wal_mut().sync()?;
+        self.sync_wal_retry()?;
         self.unsynced_frames = 0;
         Ok(())
     }
@@ -4392,7 +4403,12 @@ pub fn repair_lsm_store<E: Environment>(
             .filter(|path| path.starts_with(&sst_file_prefix(prefix)))
             .cloned()
             .collect();
-        if primary.is_none() && sst_files.is_empty() {
+        let implicit_wal_ok = primary.is_none()
+            && backup.is_none()
+            && files
+                .iter()
+                .any(|path| path == &wal_segment_path(prefix, 1));
+        if (primary.is_none() && sst_files.is_empty()) || implicit_wal_ok {
             let has_wal = files
                 .iter()
                 .any(|path| path.starts_with(&format!("{prefix}.wal.")));
@@ -4402,6 +4418,9 @@ pub fn repair_lsm_store<E: Environment>(
                     ..RepairReport::default()
                 });
             }
+            // No manifest was ever committed (crash during first checkpoint), or this is
+            // a fresh WAL-only store: WAL generation 1 is the source of truth and any
+            // unreferenced SSTs are failed-checkpoint orphans.
             Manifest {
                 wal_generation: 1,
                 checkpoint_lsn: 0,

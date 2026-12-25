@@ -21,6 +21,19 @@ pub struct FaultConfig {
     pub sync_error_prob_pct: u32,
     /// Probability that a torn tail on `crash()` has 1..=8 trailing bytes corrupted.
     pub corrupt_torn_tail_prob_pct: u32,
+    /// When > 0, each dirty write/truncate op queued since the last successful sync is
+    /// persisted independently on `crash()` with this probability, in shuffled order
+    /// (out-of-order power-loss persistence). 0 keeps the legacy whole-file torn model.
+    pub out_of_order_dirty_prob_pct: u32,
+    /// Probability that `write_at` persists a partial prefix and fails with `IoError::NoSpace`.
+    pub enospc_prob_pct: u32,
+    /// Probability that `write_at` returns a short `Ok(n < len)` without an error.
+    pub short_write_prob_pct: u32,
+    /// Probability that `sync_all` persists a random subset of dirty ops and then fails
+    /// with `IoError::Interrupted` (partial fsync).
+    pub partial_sync_prob_pct: u32,
+    /// Probability that `rename_file` fails with `IoError::Interrupted` without mutating.
+    pub rename_error_prob_pct: u32,
 }
 
 impl Default for FaultConfig {
@@ -30,6 +43,11 @@ impl Default for FaultConfig {
             write_error_prob_pct: 3,
             sync_error_prob_pct: 2,
             corrupt_torn_tail_prob_pct: 30,
+            out_of_order_dirty_prob_pct: 0,
+            enospc_prob_pct: 0,
+            short_write_prob_pct: 0,
+            partial_sync_prob_pct: 0,
+            rename_error_prob_pct: 0,
         }
     }
 }
@@ -42,7 +60,31 @@ impl FaultConfig {
             write_error_prob_pct: 0,
             sync_error_prob_pct: 0,
             corrupt_torn_tail_prob_pct: 0,
+            out_of_order_dirty_prob_pct: 0,
+            enospc_prob_pct: 0,
+            short_write_prob_pct: 0,
+            partial_sync_prob_pct: 0,
+            rename_error_prob_pct: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PendingOp {
+    Write { offset: usize, data: Vec<u8> },
+    SetLen { len: usize },
+}
+
+fn apply_pending_op(durable: &mut Vec<u8>, op: &PendingOp) {
+    match op {
+        PendingOp::Write { offset, data } => {
+            let end = offset.saturating_add(data.len());
+            if end > durable.len() {
+                durable.resize(end, 0);
+            }
+            durable[*offset..end].copy_from_slice(data);
+        }
+        PendingOp::SetLen { len } => durable.resize(*len, 0),
     }
 }
 
@@ -50,6 +92,7 @@ impl FaultConfig {
 struct SimFileState {
     durable: Vec<u8>,
     staged: Vec<u8>,
+    pending: Vec<PendingOp>,
     dirty: bool,
 }
 
@@ -61,6 +104,11 @@ struct SimDiskState {
     sync_calls: u64,
     in_flight_buffers: BTreeSet<BufferId>,
     next_io_token: u64,
+    enospc_errors_injected: u64,
+    short_writes_injected: u64,
+    partial_syncs_injected: u64,
+    rename_errors_injected: u64,
+    out_of_order_ops_persisted: u64,
 }
 
 /// Deterministic event scheduler backed by a `BTreeMap` ordered by `(due_time, seq)`.
@@ -411,11 +459,57 @@ impl StorageFile for SimFile {
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> IoResult<usize> {
         let mut disk = self.disk.borrow_mut();
-        let write_err_pct = disk.faults.write_error_prob_pct;
-        let inject_err = write_err_pct > 0 && disk.rng.gen_bool(write_err_pct, 100);
-
+        let faults = disk.faults;
         let start = usize::try_from(offset)
             .map_err(|_| IoError::InvalidInput("offset overflow".to_string()))?;
+
+        let inject_enospc =
+            faults.enospc_prob_pct > 0 && disk.rng.gen_bool(faults.enospc_prob_pct, 100);
+        let inject_short = !inject_enospc
+            && faults.short_write_prob_pct > 0
+            && data.len() > 1
+            && disk.rng.gen_bool(faults.short_write_prob_pct, 100);
+        let write_err_pct = faults.write_error_prob_pct;
+        let inject_err =
+            !inject_enospc && !inject_short && write_err_pct > 0 && disk.rng.gen_bool(write_err_pct, 100);
+
+        if inject_enospc {
+            if !data.is_empty() {
+                let partial = disk.rng.gen_range(data.len() as u64) as usize;
+                if partial > 0 {
+                    let file = disk.files.get_mut(&self.path).ok_or(IoError::NotFound)?;
+                    let end = start + partial;
+                    if end > file.staged.len() {
+                        file.staged.resize(end, 0);
+                    }
+                    file.staged[start..end].copy_from_slice(&data[..partial]);
+                    file.pending.push(PendingOp::Write {
+                        offset: start,
+                        data: data[..partial].to_vec(),
+                    });
+                    file.dirty = true;
+                }
+            }
+            disk.enospc_errors_injected += 1;
+            return Err(IoError::NoSpace);
+        }
+
+        if inject_short {
+            let partial = 1 + disk.rng.gen_range((data.len() - 1) as u64) as usize;
+            let file = disk.files.get_mut(&self.path).ok_or(IoError::NotFound)?;
+            let end = start + partial;
+            if end > file.staged.len() {
+                file.staged.resize(end, 0);
+            }
+            file.staged[start..end].copy_from_slice(&data[..partial]);
+            file.pending.push(PendingOp::Write {
+                offset: start,
+                data: data[..partial].to_vec(),
+            });
+            file.dirty = true;
+            disk.short_writes_injected += 1;
+            return Ok(partial);
+        }
 
         if inject_err {
             if !data.is_empty() {
@@ -427,6 +521,10 @@ impl StorageFile for SimFile {
                         file.staged.resize(end, 0);
                     }
                     file.staged[start..end].copy_from_slice(&data[..partial]);
+                    file.pending.push(PendingOp::Write {
+                        offset: start,
+                        data: data[..partial].to_vec(),
+                    });
                     file.dirty = true;
                 }
             }
@@ -440,22 +538,51 @@ impl StorageFile for SimFile {
         }
         assert!(end <= file.staged.len(), "SimFile staged buffer resize invariant");
         file.staged[start..end].copy_from_slice(data);
+        file.pending.push(PendingOp::Write {
+            offset: start,
+            data: data.to_vec(),
+        });
         file.dirty = true;
         Ok(data.len())
     }
 
     fn sync_all(&mut self) -> IoResult<()> {
         let mut disk = self.disk.borrow_mut();
-        let sync_err_pct = disk.faults.sync_error_prob_pct;
+        let faults = disk.faults;
+        let sync_err_pct = faults.sync_error_prob_pct;
         let inject_err = sync_err_pct > 0 && disk.rng.gen_bool(sync_err_pct, 100);
         if inject_err {
             return Err(IoError::Interrupted);
         }
-        let file = disk.files.get_mut(&self.path).ok_or(IoError::NotFound)?;
+        let partial_pct = faults.partial_sync_prob_pct;
+        let SimDiskState {
+            ref mut files,
+            ref mut rng,
+            ref mut partial_syncs_injected,
+            ref mut sync_calls,
+            ..
+        } = *disk;
+        let file = files.get_mut(&self.path).ok_or(IoError::NotFound)?;
+        if partial_pct > 0 && !file.pending.is_empty() && rng.gen_bool(partial_pct, 100) {
+            let ops = std::mem::take(&mut file.pending);
+            let mut kept = Vec::new();
+            for op in ops {
+                if rng.gen_bool(50, 100) {
+                    apply_pending_op(&mut file.durable, &op);
+                } else {
+                    kept.push(op);
+                }
+            }
+            file.pending = kept;
+            file.dirty = !file.pending.is_empty() || file.staged != file.durable;
+            *partial_syncs_injected += 1;
+            return Err(IoError::Interrupted);
+        }
         file.durable = file.staged.clone();
+        file.pending.clear();
         file.dirty = false;
         assert_eq!(file.durable, file.staged, "SimFile durable/staged sync invariant");
-        disk.sync_calls += 1;
+        *sync_calls += 1;
         Ok(())
     }
 
@@ -471,6 +598,7 @@ impl StorageFile for SimFile {
         let mut disk = self.disk.borrow_mut();
         let file = disk.files.get_mut(&self.path).ok_or(IoError::NotFound)?;
         file.staged.resize(new_len, 0);
+        file.pending.push(PendingOp::SetLen { len: new_len });
         file.dirty = true;
         Ok(())
     }
@@ -498,6 +626,11 @@ impl SimEnv {
                 sync_calls: 0,
                 in_flight_buffers: BTreeSet::new(),
                 next_io_token: 1,
+                enospc_errors_injected: 0,
+                short_writes_injected: 0,
+                partial_syncs_injected: 0,
+                rename_errors_injected: 0,
+                out_of_order_ops_persisted: 0,
             })),
             scheduler: SimScheduler::default(),
             network: SimNetwork::default(),
@@ -508,51 +641,116 @@ impl SimEnv {
 
     /// Simulates an abrupt power-loss / process crash across all open/dirty files.
     pub fn crash(&mut self) {
-        let mut disk = self.disk.borrow_mut();
-        let faults = disk.faults;
-        let SimDiskState {
-            ref mut files,
-            ref mut rng,
-            ..
-        } = *disk;
+        let mut torn_add = 0u64;
+        let mut corrupt_add = 0u64;
+        {
+            let mut disk = self.disk.borrow_mut();
+            let faults = disk.faults;
+            let SimDiskState {
+                ref mut files,
+                ref mut rng,
+                ref mut out_of_order_ops_persisted,
+                ..
+            } = *disk;
 
-        for file in files.values_mut() {
-            if !file.dirty {
-                continue;
-            }
+            for file in files.values_mut() {
+                if !file.dirty {
+                    continue;
+                }
 
-            let torn = faults.torn_write_prob_pct > 0
-                && rng.gen_bool(faults.torn_write_prob_pct, 100);
-
-            if torn && file.staged.len() > file.durable.len() {
-                let delta = file.staged.len() - file.durable.len();
-                let partial = rng.gen_range((delta + 1) as u64) as usize;
-                let old_len = file.durable.len();
-                let cut = old_len + partial;
-                assert!(cut <= file.staged.len());
-                file.durable.extend_from_slice(&file.staged[old_len..cut]);
-
-                if partial > 0 {
-                    self.torn_writes_injected += 1;
-                    if faults.corrupt_torn_tail_prob_pct > 0
-                        && rng.gen_bool(faults.corrupt_torn_tail_prob_pct, 100)
-                    {
-                        let max_corrupt = partial.min(8);
-                        let corrupt_count = 1 + rng.gen_range(max_corrupt as u64) as usize;
-                        assert!(corrupt_count <= partial && corrupt_count <= cut);
-                        let start_idx = cut - corrupt_count;
-                        for byte in &mut file.durable[start_idx..cut] {
-                            let mask = (1 + rng.gen_range(255)) as u8;
-                            *byte ^= mask;
+                if faults.out_of_order_dirty_prob_pct > 0 && !file.pending.is_empty() {
+                    let ops = std::mem::take(&mut file.pending);
+                    let mut selected: Vec<PendingOp> = Vec::new();
+                    for op in ops {
+                        if !rng.gen_bool(faults.out_of_order_dirty_prob_pct, 100) {
+                            continue;
                         }
-                        self.corrupted_tails_injected += 1;
+                        let torn = faults.torn_write_prob_pct > 0
+                            && rng.gen_bool(faults.torn_write_prob_pct, 100);
+                        match op {
+                            PendingOp::Write { offset, data } => {
+                                if torn && !data.is_empty() {
+                                    let partial = rng.gen_range((data.len() + 1) as u64) as usize;
+                                    if partial == 0 {
+                                        continue;
+                                    }
+                                    let mut prefix = data[..partial].to_vec();
+                                    torn_add += 1;
+                                    if faults.corrupt_torn_tail_prob_pct > 0
+                                        && rng.gen_bool(faults.corrupt_torn_tail_prob_pct, 100)
+                                    {
+                                        let max_corrupt = partial.min(8);
+                                        let corrupt_count =
+                                            1 + rng.gen_range(max_corrupt as u64) as usize;
+                                        let start_idx = partial - corrupt_count;
+                                        for byte in &mut prefix[start_idx..partial] {
+                                            let mask = (1 + rng.gen_range(255)) as u8;
+                                            *byte ^= mask;
+                                        }
+                                        corrupt_add += 1;
+                                    }
+                                    selected.push(PendingOp::Write {
+                                        offset,
+                                        data: prefix,
+                                    });
+                                } else {
+                                    selected.push(PendingOp::Write { offset, data });
+                                }
+                            }
+                            PendingOp::SetLen { len } => {
+                                if !torn {
+                                    selected.push(PendingOp::SetLen { len });
+                                }
+                            }
+                        }
+                    }
+                    // Persist selected dirty regions in an out-of-order (shuffled) order.
+                    for i in (1..selected.len()).rev() {
+                        let j = rng.gen_range((i + 1) as u64) as usize;
+                        selected.swap(i, j);
+                    }
+                    for op in &selected {
+                        apply_pending_op(&mut file.durable, op);
+                        *out_of_order_ops_persisted += 1;
+                    }
+                } else {
+                    let torn = faults.torn_write_prob_pct > 0
+                        && rng.gen_bool(faults.torn_write_prob_pct, 100);
+
+                    if torn && file.staged.len() > file.durable.len() {
+                        let delta = file.staged.len() - file.durable.len();
+                        let partial = rng.gen_range((delta + 1) as u64) as usize;
+                        let old_len = file.durable.len();
+                        let cut = old_len + partial;
+                        assert!(cut <= file.staged.len());
+                        file.durable.extend_from_slice(&file.staged[old_len..cut]);
+
+                        if partial > 0 {
+                            torn_add += 1;
+                            if faults.corrupt_torn_tail_prob_pct > 0
+                                && rng.gen_bool(faults.corrupt_torn_tail_prob_pct, 100)
+                            {
+                                let max_corrupt = partial.min(8);
+                                let corrupt_count = 1 + rng.gen_range(max_corrupt as u64) as usize;
+                                assert!(corrupt_count <= partial && corrupt_count <= cut);
+                                let start_idx = cut - corrupt_count;
+                                for byte in &mut file.durable[start_idx..cut] {
+                                    let mask = (1 + rng.gen_range(255)) as u8;
+                                    *byte ^= mask;
+                                }
+                                corrupt_add += 1;
+                            }
+                        }
                     }
                 }
-            }
 
-            file.staged = file.durable.clone();
-            file.dirty = false;
+                file.staged = file.durable.clone();
+                file.pending.clear();
+                file.dirty = false;
+            }
         }
+        self.torn_writes_injected += torn_add;
+        self.corrupted_tails_injected += corrupt_add;
     }
 
     /// Flips a bit at `offset` in both durable and staged views of `path`.
@@ -592,6 +790,26 @@ impl SimEnv {
 
     pub fn sync_all_count(&self) -> u64 {
         self.disk.borrow().sync_calls
+    }
+
+    pub fn enospc_errors_injected(&self) -> u64 {
+        self.disk.borrow().enospc_errors_injected
+    }
+
+    pub fn short_writes_injected(&self) -> u64 {
+        self.disk.borrow().short_writes_injected
+    }
+
+    pub fn partial_syncs_injected(&self) -> u64 {
+        self.disk.borrow().partial_syncs_injected
+    }
+
+    pub fn rename_errors_injected(&self) -> u64 {
+        self.disk.borrow().rename_errors_injected
+    }
+
+    pub fn out_of_order_ops_persisted(&self) -> u64 {
+        self.disk.borrow().out_of_order_ops_persisted
     }
 }
 
@@ -638,6 +856,12 @@ impl Environment for SimEnv {
         let mut disk = self.disk.borrow_mut();
         let err_pct = disk.faults.sync_error_prob_pct;
         if err_pct > 0 && disk.rng.gen_bool(err_pct, 100) {
+            disk.rename_errors_injected += 1;
+            return Err(IoError::Interrupted);
+        }
+        let rename_pct = disk.faults.rename_error_prob_pct;
+        if rename_pct > 0 && disk.rng.gen_bool(rename_pct, 100) {
+            disk.rename_errors_injected += 1;
             return Err(IoError::Interrupted);
         }
         let file = disk.files.remove(from).ok_or(IoError::NotFound)?;
