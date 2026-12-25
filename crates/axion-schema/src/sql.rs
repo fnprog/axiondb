@@ -4894,6 +4894,61 @@ struct JoinedColumn {
     qualifier: String,
 }
 
+enum RightLookup {
+    Pk,
+    Index(u16),
+}
+
+fn predicate_has_real_subquery(pred: &Predicate) -> bool {
+    match pred {
+        Predicate::InSubquery { .. } | Predicate::CmpSubquery { .. } | Predicate::Exists { .. } => {
+            true
+        }
+        Predicate::And(subs) | Predicate::Or(subs) => subs.iter().any(predicate_has_real_subquery),
+        Predicate::Not(sub) => predicate_has_real_subquery(sub),
+        _ => false,
+    }
+}
+
+fn simple_predicate_single_source(
+    pred: &Predicate,
+    columns: &[JoinedColumn],
+    base_len: usize,
+    source: &mut Option<usize>,
+) -> bool {
+    match pred {
+        Predicate::Const(_) => true,
+        Predicate::Cmp { col, .. }
+        | Predicate::IsNull { col, .. }
+        | Predicate::IsBool { col, .. }
+        | Predicate::Like { col, .. }
+        | Predicate::InList { col, .. }
+        | Predicate::Between { col, .. } => {
+            let Ok(idx) = resolve_joined_column(columns, col) else {
+                return false;
+            };
+            let current = usize::from(idx >= base_len);
+            match *source {
+                Some(existing) if existing != current => false,
+                _ => {
+                    *source = Some(current);
+                    true
+                }
+            }
+        }
+        Predicate::And(subs) | Predicate::Or(subs) => subs
+            .iter()
+            .all(|sub| simple_predicate_single_source(sub, columns, base_len, source)),
+        Predicate::Not(sub) => simple_predicate_single_source(sub, columns, base_len, source),
+        Predicate::CmpColumn { .. }
+        | Predicate::ScalarCmp { .. }
+        | Predicate::ExprBool { .. }
+        | Predicate::InSubquery { .. }
+        | Predicate::CmpSubquery { .. }
+        | Predicate::Exists { .. } => false,
+    }
+}
+
 fn resolve_joined_column(columns: &[JoinedColumn], name: &str) -> Result<usize, SchemaError> {
     if let Some((qualifier, column)) = name.split_once('.') {
         let mut found = None;
@@ -8247,6 +8302,25 @@ impl<E: Environment> TableEngine<E> {
         }
 
         let total_rows = self.table_row_count_by_schema(schema)? as f64;
+        if total_rows > 1.0 {
+            if let Some(col) = bounds.get(&schema.pk_idx) {
+                if let Some(val) = &col.eq {
+                    if !val.is_null() {
+                        let row = match selected {
+                            Some(selected) => {
+                                self.get_by_pk_by_schema_projected(schema, val, selected)?
+                            }
+                            None => self.get_by_pk_by_schema(schema, val)?,
+                        };
+                        let rows = match row {
+                            Some(row) => vec![row],
+                            None => Vec::new(),
+                        };
+                        return Ok((rows, ScanPlan::PrimaryKeyLookup));
+                    }
+                }
+            }
+        }
         let stats = self.load_table_stats_by_schema(schema)?;
         let full_cost = total_rows;
         let mut best: (f64, AccessPath) = (full_cost, AccessPath::FullScan);
@@ -9528,6 +9602,205 @@ impl<E: Environment> TableEngine<E> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_exec_simple_inner_join(
+        &self,
+        base_schema: &TableSchema,
+        base_table: &str,
+        base_alias: Option<&str>,
+        projection: &Projection,
+        joins: &[JoinClause],
+        predicates: &[Predicate],
+        filters: &[RowFilter],
+    ) -> Result<
+        Option<(
+            Vec<JoinedColumn>,
+            Vec<Vec<Value>>,
+            ScanPlan,
+            BTreeMap<String, FunctionDef>,
+        )>,
+        SchemaError,
+    > {
+        if joins.len() != 1 {
+            return Ok(None);
+        }
+        let join = &joins[0];
+        if join.join_type != JoinType::Inner
+            || join.as_of.is_some()
+            || join.valid_time.is_some()
+            || join.on.len() != 1
+        {
+            return Ok(None);
+        }
+        if let Projection::Items(items) = projection {
+            if items.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::Aggregate { .. } | SelectItem::Window { .. }
+                )
+            }) {
+                return Ok(None);
+            }
+        }
+        if predicates.iter().any(predicate_has_real_subquery) {
+            return Ok(None);
+        }
+        let right_schema = match self.table_schema(&join.table)? {
+            Some(schema) => schema,
+            None => return Ok(None),
+        };
+        if base_schema.valid_time.is_some() || right_schema.valid_time.is_some() {
+            return Ok(None);
+        }
+        if !filters.is_empty()
+            && (valid_rls_predicates_for_table(base_table, base_schema, filters).is_none()
+                || valid_rls_predicates_for_table(&join.table, &right_schema, filters).is_none())
+        {
+            return Ok(None);
+        }
+        let funcs = self.all_functions_map()?;
+        let base_qualifier = base_alias.unwrap_or(base_table);
+        let right_qualifier = join.alias.as_deref().unwrap_or(&join.table);
+        let base_len = base_schema.columns.len();
+        let mut columns = join_columns_from_schema(base_schema, base_qualifier);
+        columns.extend(join_columns_from_schema(&right_schema, right_qualifier));
+        validate_predicates_for_columns(&columns, None, predicates, &funcs)?;
+
+        let (lhs, rhs) = &join.on[0];
+        let (left_col_idx, right_abs_idx) = match (
+            resolve_joined_column(&columns[..base_len], lhs),
+            resolve_joined_column(&columns[base_len..], rhs).map(|idx| idx + base_len),
+        ) {
+            (Ok(left), Ok(right)) => (left, right),
+            _ => match (
+                resolve_joined_column(&columns[..base_len], rhs),
+                resolve_joined_column(&columns[base_len..], lhs).map(|idx| idx + base_len),
+            ) {
+                (Ok(left), Ok(right)) => (left, right),
+                _ => return Ok(None),
+            },
+        };
+        let right_col_idx = right_abs_idx - base_len;
+        if base_schema.columns[left_col_idx].col_type
+            != right_schema.columns[right_col_idx].col_type
+        {
+            return Ok(None);
+        }
+        let right_lookup = if right_col_idx == right_schema.pk_idx {
+            RightLookup::Pk
+        } else {
+            match right_schema.index_for_column(right_col_idx) {
+                Some(idx) => RightLookup::Index(idx.id),
+                None => return Ok(None),
+            }
+        };
+
+        let mut base_local: Vec<&Predicate> = Vec::new();
+        let mut right_local: Vec<&Predicate> = Vec::new();
+        let mut residual: Vec<&Predicate> = Vec::new();
+        for predicate in predicates {
+            let mut source = None;
+            if simple_predicate_single_source(predicate, &columns, base_len, &mut source) {
+                match source {
+                    Some(0) => base_local.push(predicate),
+                    Some(1) => right_local.push(predicate),
+                    _ => residual.push(predicate),
+                }
+            } else {
+                residual.push(predicate);
+            }
+        }
+        let mut base_converted = Vec::with_capacity(base_local.len());
+        for predicate in base_local {
+            match predicate_for_source_schema(predicate, base_qualifier) {
+                Some(converted) => base_converted.push(converted),
+                None => residual.push(predicate),
+            }
+        }
+        let mut right_converted = Vec::with_capacity(right_local.len());
+        for predicate in right_local {
+            match predicate_for_source_schema(predicate, right_qualifier) {
+                Some(converted) => right_converted.push(converted),
+                None => residual.push(predicate),
+            }
+        }
+        let base_bound = match bind_predicates(base_schema, &base_converted, &funcs) {
+            Ok(bound) => bound,
+            Err(_) => return Ok(None),
+        };
+        let right_bound = match bind_predicates(&right_schema, &right_converted, &funcs) {
+            Ok(bound) => bound,
+            Err(_) => return Ok(None),
+        };
+
+        let (mut base_rows, _) = self.fetch_candidates(base_schema, &base_bound, None)?;
+        if !base_bound.is_empty() {
+            let mut kept = Vec::with_capacity(base_rows.len());
+            for row in base_rows {
+                if row_matches(&row, &base_bound, &funcs)? {
+                    kept.push(row);
+                }
+            }
+            base_rows = kept;
+        }
+        if !filters.is_empty() {
+            let mut kept = Vec::with_capacity(base_rows.len());
+            for row in base_rows {
+                if row_satisfies_filters(base_table, base_schema, &row, filters)? {
+                    kept.push(row);
+                }
+            }
+            base_rows = kept;
+        }
+        if base_rows.len() > 1 {
+            base_rows
+                .sort_by_cached_key(|row| crate::codec::encode_key_value(&row[base_schema.pk_idx]));
+        }
+
+        let ctes = BTreeMap::new();
+        let mut matched: Vec<Vec<Value>> = Vec::new();
+        for base_row in &base_rows {
+            let key = &base_row[left_col_idx];
+            if key.is_null() {
+                continue;
+            }
+            let fetched = match right_lookup {
+                RightLookup::Pk => match self.get_by_pk_by_schema(&right_schema, key)? {
+                    Some(row) => vec![row],
+                    None => Vec::new(),
+                },
+                RightLookup::Index(id) => self.lookup_by_index_by_schema(&right_schema, id, key)?,
+            };
+            for right_row in fetched {
+                if right_row[right_col_idx].is_null()
+                    || cmp_value(key, &right_row[right_col_idx]) != Ordering::Equal
+                {
+                    continue;
+                }
+                if !right_bound.is_empty() && !row_matches(&right_row, &right_bound, &funcs)? {
+                    continue;
+                }
+                if !filters.is_empty()
+                    && !row_satisfies_filters(&join.table, &right_schema, &right_row, filters)?
+                {
+                    continue;
+                }
+                let mut combined = Vec::with_capacity(columns.len());
+                combined.extend_from_slice(base_row);
+                combined.extend_from_slice(&right_row);
+                if !residual.is_empty()
+                    && !self.row_matches_residual_preds(
+                        &columns, &combined, &residual, None, &ctes, filters, &funcs,
+                    )?
+                {
+                    continue;
+                }
+                matched.push(combined);
+            }
+        }
+        Ok(Some((columns, matched, ScanPlan::IndexJoinScan, funcs)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn exec_select_joined(
         &self,
         projection: Projection,
@@ -10137,6 +10410,33 @@ impl<E: Environment> TableEngine<E> {
             );
         }
 
+        return self.finish_select_projection(
+            projection,
+            &columns,
+            matched,
+            distinct,
+            order_by,
+            limit,
+            offset,
+            result_plan,
+            &funcs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_select_projection(
+        &self,
+        projection: Projection,
+        columns: &[JoinedColumn],
+        matched: Vec<Vec<Value>>,
+        distinct: bool,
+        order_by: &[(KeyExpr, bool)],
+        limit: Option<usize>,
+        offset: Option<usize>,
+        result_plan: ScanPlan,
+        funcs: &BTreeMap<String, FunctionDef>,
+    ) -> Result<QueryResult, SchemaError> {
+        let mut matched = matched;
         if !matches!(projection, Projection::Items(_)) && !order_by.is_empty() {
             enum SortSource {
                 Column(usize),
@@ -11546,6 +11846,40 @@ impl<E: Environment> TableEngine<E> {
                             offset,
                             filters,
                         );
+                    }
+                }
+                if let Some(schema) = &table_schema {
+                    if joins.len() == 1
+                        && as_of.is_none()
+                        && valid_time.is_none()
+                        && !has_valid_time
+                        && !has_aggregate
+                        && group_by.is_empty()
+                        && having.is_empty()
+                    {
+                        if let Some((columns, matched, plan, funcs)) = self
+                            .try_exec_simple_inner_join(
+                                schema,
+                                &table,
+                                alias.as_deref(),
+                                &projection,
+                                &joins,
+                                &predicates,
+                                filters,
+                            )?
+                        {
+                            return self.finish_select_projection(
+                                projection,
+                                &columns,
+                                matched,
+                                distinct,
+                                order_by.as_slice(),
+                                limit,
+                                offset,
+                                plan,
+                                &funcs,
+                            );
+                        }
                     }
                 }
                 if as_of.is_some()
