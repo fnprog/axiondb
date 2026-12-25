@@ -274,8 +274,8 @@ It covers `point_select`, `indexed_range`, `aggregate_group_by`, `count_star`,
 state aggregates per engine. See [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md#43-inspirations-relational-sql-benchmark-postgresql-sqlite-turso-duckdb-axiondb)
 for methodology and measured results.
 
-Compare features borrowed from TigerBeetle, Kuzu, and LanceDB with three sequential harnesses
-(methodology, observed local results, and caveats in
+Compare features borrowed from TigerBeetle, Kuzu, LanceDB, Dolt, and Zero with five sequential
+harnesses (methodology, observed local results, and caveats in
 [docs/inspiration-benchmarks.md](docs/inspiration-benchmarks.md)):
 
 ```sh
@@ -291,7 +291,23 @@ Compare features borrowed from TigerBeetle, Kuzu, and LanceDB with three sequent
 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-search --bin vector_bench
 /tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_vector.py \
   --vector-bench-bin target/release/vector_bench --n-list 1000,10000 --queries 100 --k 10
+
+# Dolt branching/commits/time travel vs Axion lakehouse (needs dolt + pymysql)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-lakehouse --bin lakehouse_version_bench
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_versioning.py \
+  --dolt-bin /path/to/dolt --lakehouse-bin target/release/lakehouse_version_bench \
+  --counts 1000,10000
+
+# Axion sync baseline (script) and real @rocicorp/zero stack (needs Node/npm + Docker Postgres)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p axion-sync-server --bin sync_bench
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_sync.py \
+  --sync-bench-bin target/release/sync_bench --counts 1000,10000
+/tmp/opencode/insp-venv/bin/python scripts/bench_inspirations_zero_sync.py \
+  --counts 1000,10000 --workspace-dir /tmp/opencode/zero-bench --npm-cache /tmp/opencode/npm-cache
 ```
+
+`scripts/zero_sync_app/` holds the minimal Zero schema/query/mutator API server and Node client
+used by the Zero orchestration script.
 
 Each script supports `--self-check`, `--json-out`, and `--markdown-out`.
 

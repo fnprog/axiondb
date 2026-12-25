@@ -589,11 +589,11 @@ Inserted-row throughput (`rows/s`) from the 10k run:
   repository; `python3 scripts/bench_inspirations_sql.py --self-check` validates plan determinism
   and normalization/percentile helpers with stdlib only.
 
-## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB)
+## 4.4 Inspiration-Feature Benchmarks (TigerBeetle, Kuzu, LanceDB, Dolt, Zero)
 
-Three additional reproducible sequential harnesses benchmark features borrowed from other
-databases on this Linux host; full methodology, commands, observed results, and limitations are
-in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
+Five additional reproducible sequential harnesses benchmark features borrowed from other
+databases/sync systems on this Linux host; full methodology, commands, observed results, and
+limitations are in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
 
 - **`scripts/bench_inspirations_ledger.py`** — TigerBeetle native ledger (`tigerbeetle format`/
   `start --development` single node on a temporary `/dev/shm` file, driven through the
@@ -623,6 +623,35 @@ in [docs/inspiration-benchmarks.md](inspiration-benchmarks.md).
   `1.000`/`0.996` (HNSW build `233.279`/`3,976.313 ms`). LanceDB query latency includes Python
   binding/Arrow conversion; all queries verified; no filtered/persistence/concurrency vector
   benchmarks were run.
+- **`scripts/bench_inspirations_versioning.py` + `crates/axion-lakehouse/src/bin/lakehouse_version_bench.rs`**
+  — deterministic N=1,000/10,000 `events` rows (`splitmix64`, shared FNV-1a-64 checksums) comparing
+  Dolt 2.9.1 `dolt sql-server` (MySQL protocol/pymysql: initial load + `DOLT_COMMIT`, 50
+  branches/tags, 50 upsert batch commits via `INSERT ... ON DUPLICATE KEY UPDATE` +
+  `DOLT_COMMIT`, 100 `AS OF` time-travel aggregates, 100 head aggregates, branch reads/checkout)
+  against in-process Rust axion-lakehouse (`append_rows`, `create_branch`/`create_tag`,
+  `upsert_rows`, `scan_rows`/`aggregate` at snapshot/branch). Observed (1k/10k) p50: initial
+  load+commit Dolt `8.26`/`70.27 ms` vs lakehouse `0.68`/`4.26 ms`; branch create Dolt
+  `0.64`/`0.62 ms` vs lakehouse `0.024`/`0.012 ms`; batch update+commit Dolt `1.43`/`1.68 ms` vs
+  lakehouse `0.132`/`0.060 ms`; time-travel aggregate Dolt `0.391`/`0.852 ms` vs lakehouse
+  `0.244`/`3.17 ms`; head query Dolt `0.375`/`0.849 ms` vs lakehouse `0.511`/`3.27 ms`. Full
+  initial/branch/head rows verified equal hashes/counts/sums; caveat: Dolt MySQL/SQL transactional
+  server vs in-process object-store columnar API, no compaction, tmpfs temp dirs.
+- **`scripts/bench_inspirations_sync.py` + `crates/axion-sync-server/src/bin/sync_bench.rs`** and
+  **`scripts/bench_inspirations_zero_sync.py` + `scripts/zero_sync_app/`** — local-first sync
+  baselines. Axion in-process release Rust `sync_bench` measures `axion-sync`
+  `SyncAuthority`/`Replica` wire-coded commit push/fate, snapshot/query pull, query delta, and
+  incremental pull on the deterministic events dataset: at 1k/10k rows, snapshot pull p50
+  `2.01`/`24.36 ms` (139 KB/1.40 MB reply), single-row commit push/fate p50
+  `0.011`/`0.013 ms`, query-delta sync p50 `0.76`/`8.56 ms` (authority subscription scans rows;
+  delta grows with N), batch-10 push/fate `0.069`/`0.081 ms`, incremental pull-10
+  `0.678`/`5.29 ms`. Real `@rocicorp/zero` 1.13.0 (temporary Postgres 17 `wal_level=logical`
+  container + Node API server + `zero-cache` + Node client `kvStore:'mem'`) measured at
+  1k/10k: initial `grp=0` query hydration `92.35`/`121.62 ms` (93/960 rows), local optimistic ack
+  p50 `0.35`/`0.47 ms`, mutation server ack p50 `12.62`/`13.30 ms`, Postgres UPDATE p50
+  `1.29`/`1.32 ms`, upstream-change-to-client-view delta p50 `9.06`/`9.34 ms`; all view/Postgres
+  states verified. Caveat: in-process Rust state machine vs full Node/WebSocket/HTTP/
+  zero-cache/Postgres stack; no standalone Replicache/Mono benchmark, no multi-client/concurrency/
+  offline testing; Zero query hydration is one sample per N after untimed seed/replication warmup.
 
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
