@@ -14,6 +14,7 @@ pub mod error;
 pub mod http_store;
 pub mod manifest;
 pub mod object_store;
+pub mod retention;
 pub mod segment;
 pub mod sigv4;
 mod wire;
@@ -36,10 +37,11 @@ pub use manifest::{
 pub use object_store::{
     EnvObjectStore, LocalObjectStore, MemoryObjectStore, ObjectMeta, ObjectStore,
 };
+pub use retention::{RetentionMetrics, RetentionPlan, RetentionPolicy, RetentionReport};
 pub use segment::{
     batch_from_rows, decode_segment, decode_segment_projected, encode_segment,
     encode_segment_with_row_group_rows, rows_from_batch, segment_info, segment_schema,
-    segment_stats, ColumnStats, RowGroupStats, SegmentReader, SegmentStats,
+    segment_stats, ColumnStats, RowGroupStats, SegmentReader, SegmentStats, SegmentStatsSummary,
     DEFAULT_SEGMENT_ROW_GROUP_ROWS,
 };
 pub use sigv4::{
@@ -212,11 +214,15 @@ fn next_id_key(table: &str) -> String {
 /// Generic lakehouse table layer over any [`ObjectStore`].
 pub struct Lakehouse<S: ObjectStore> {
     store: S,
+    pub(crate) retention_metrics: RetentionMetrics,
 }
 
 impl<S: ObjectStore> Lakehouse<S> {
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self {
+            store,
+            retention_metrics: RetentionMetrics::default(),
+        }
     }
 
     pub fn store(&self) -> &S {
@@ -402,7 +408,11 @@ impl<S: ObjectStore> Lakehouse<S> {
                 .store
                 .get(&seg_ref.key)
                 .map_err(|e| self.store_err(e, &format!("segment {} of {table}", seg_ref.key)))?;
-            let batch = decode_segment(&bytes)?;
+            let reader = SegmentReader::open(&bytes)?;
+            if let Some(summary) = &seg_ref.stats {
+                summary.validate_against(&segment::segment_stats(&bytes)?)?;
+            }
+            let batch = reader.decode_all()?;
             if batch.num_rows as u64 != seg_ref.row_count {
                 return Err(LakehouseError::Corrupt(format!(
                     "segment {} row count {} does not match manifest {}",
@@ -574,6 +584,8 @@ impl<S: ObjectStore> Lakehouse<S> {
 
             let new_id = self.alloc_id(table)?;
             let seg_bytes = encode_segment(&head.schema_pairs(), &rows)?;
+            let seg_stats = segment::segment_stats(&seg_bytes)?;
+            let summary = SegmentStatsSummary::from_segment_stats(&seg_stats);
             let keys: Vec<Vec<u8>> = rows
                 .iter()
                 .map(|row| encode_key_value(&row[pk_idx]))
@@ -612,6 +624,7 @@ impl<S: ObjectStore> Lakehouse<S> {
                 kind,
                 min_key,
                 max_key,
+                stats: Some(summary),
             });
             new_manifest.indexes.push(IndexRef {
                 key: idx_key,
@@ -830,7 +843,22 @@ impl<S: ObjectStore> Lakehouse<S> {
                     "manifest lineage cycle at id {current}"
                 )));
             }
-            let manifest = self.load_manifest(table, current)?;
+            let manifest = match self.load_manifest(table, current) {
+                Ok(manifest) => manifest,
+                Err(LakehouseError::NotFound(_))
+                | Err(LakehouseError::Store(StoreError::NotFound))
+                    if !out.is_empty() =>
+                {
+                    let pruned = retention::load_pruned(&mut self.store, table)?;
+                    if pruned.contains(&current) {
+                        break;
+                    }
+                    return Err(LakehouseError::Corrupt(format!(
+                        "manifest lineage references missing pruned boundary {current}"
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
             id = manifest.parent;
             out.push(manifest);
         }

@@ -539,6 +539,7 @@ fn malformed_manifest_and_segment_objects_are_reported() {
         kind: MutationKind::Insert,
         min_key: None,
         max_key: None,
+        stats: None,
     });
     lh.store_mut()
         .put(

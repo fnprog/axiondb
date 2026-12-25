@@ -3,12 +3,13 @@
 use axion_schema::{ColumnType, Value};
 
 use crate::error::LakehouseError;
+use crate::segment::SegmentStatsSummary;
 use crate::wire::{
     append_crc, put_bytes, put_opt_bytes, put_opt_value, put_str, split_crc, Reader,
 };
 
 const MANIFEST_MAGIC: &[u8; 4] = b"AXLM";
-const MANIFEST_VERSION: u8 = 1;
+const MANIFEST_VERSION: u8 = 2;
 const INDEX_MAGIC: &[u8; 4] = b"AXLI";
 const INDEX_VERSION: u8 = 1;
 
@@ -99,7 +100,7 @@ impl MutationKind {
 }
 
 /// Reference to one immutable data segment object in a manifest epoch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SegmentRef {
     pub key: String,
     pub epoch: u64,
@@ -107,6 +108,8 @@ pub struct SegmentRef {
     pub kind: MutationKind,
     pub min_key: Option<Vec<u8>>,
     pub max_key: Option<Vec<u8>>,
+    /// Persisted segment-stats summary (v2 manifests; absent/none for legacy v1).
+    pub stats: Option<SegmentStatsSummary>,
 }
 
 /// Reference to one immutable index-epoch metadata object.
@@ -118,7 +121,7 @@ pub struct IndexRef {
 }
 
 /// Immutable table manifest; `parent` links snapshots into a lineage for time travel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
     pub table: String,
     pub id: u64,
@@ -176,6 +179,13 @@ impl Manifest {
             buf.push(seg.kind.tag());
             put_opt_bytes(&mut buf, seg.min_key.as_deref());
             put_opt_bytes(&mut buf, seg.max_key.as_deref());
+            match &seg.stats {
+                None => buf.push(0),
+                Some(stats) => {
+                    buf.push(1);
+                    put_bytes(&mut buf, &stats.encode());
+                }
+            }
         }
         buf.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
         for idx in &self.indexes {
@@ -194,7 +204,7 @@ impl Manifest {
             return Err(LakehouseError::Corrupt("bad manifest magic".to_string()));
         }
         let version = reader.u8()?;
-        if version != MANIFEST_VERSION {
+        if version != 1 && version != MANIFEST_VERSION {
             return Err(LakehouseError::Corrupt(format!(
                 "unsupported manifest version {version}"
             )));
@@ -229,6 +239,23 @@ impl Manifest {
             let kind = MutationKind::from_tag(reader.u8()?)?;
             let min_key = reader.opt_bytes()?;
             let max_key = reader.opt_bytes()?;
+            let stats = if version >= 2 {
+                match reader.u8()? {
+                    0 => None,
+                    1 => {
+                        let raw = reader.bytes()?;
+                        let summary = SegmentStatsSummary::decode(&raw)?;
+                        Some(summary)
+                    }
+                    other => {
+                        return Err(LakehouseError::Corrupt(format!(
+                            "invalid segment stats flag {other}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
             segments.push(SegmentRef {
                 key,
                 epoch,
@@ -236,6 +263,7 @@ impl Manifest {
                 kind,
                 min_key,
                 max_key,
+                stats,
             });
         }
         let idx_count = reader.u32()? as usize;
@@ -249,6 +277,11 @@ impl Manifest {
                 epoch,
                 entry_count,
             });
+        }
+        for seg in &segments {
+            if let Some(stats) = &seg.stats {
+                stats.validate_shape(&schema, seg.row_count)?;
+            }
         }
         reader.finish()?;
         Ok(Self {

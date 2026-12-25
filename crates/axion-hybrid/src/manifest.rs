@@ -9,7 +9,7 @@ use axion_schema::{cmp_value, codec, ColumnType, SchemaError, TableSchema, Value
 use crate::error::{HybridError, HybridResult};
 
 pub(crate) const MANIFEST_MAGIC: u32 = 0x4D48_5841; // "AXHM" little-endian
-pub(crate) const MANIFEST_FORMAT_VERSION: u32 = 2;
+pub(crate) const MANIFEST_FORMAT_VERSION: u32 = 3;
 
 /// Per-column min/max/null-count metadata for one immutable `.axcol` segment.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,13 @@ pub struct ColumnZoneMap {
     pub min: Option<Value>,
     pub max: Option<Value>,
     pub null_count: u64,
+}
+
+/// Per-row-group min/max/null-count metadata (manifest-level summary).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentRowGroup {
+    pub row_count: u64,
+    pub zone_maps: Vec<ColumnZoneMap>,
 }
 
 /// Durable description of one immutable `.axcol` segment.
@@ -30,6 +37,8 @@ pub struct SegmentMeta {
     pub row_fingerprint: u64,
     /// One entry per table column (empty for decoded legacy v1 manifests).
     pub zone_maps: Vec<ColumnZoneMap>,
+    /// Persisted row-group stats summary (empty for legacy v1/v2 manifests).
+    pub row_groups: Vec<SegmentRowGroup>,
 }
 
 /// Durable description of one table's materialized `.axcol` projection.
@@ -64,7 +73,11 @@ impl ProjectionManifest {
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             96 + self.table.len()
-                + self.segments.iter().map(|s| s.file.len() + 128).sum::<usize>()
+                + self
+                    .segments
+                    .iter()
+                    .map(|s| s.file.len() + 128)
+                    .sum::<usize>()
                 + self.columns.len() * 24,
         );
         buf.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
@@ -121,6 +134,28 @@ impl ProjectionManifest {
                     None => buf.push(0),
                 }
             }
+            buf.extend_from_slice(&(seg.row_groups.len() as u32).to_le_bytes());
+            for group in &seg.row_groups {
+                buf.extend_from_slice(&group.row_count.to_le_bytes());
+                buf.extend_from_slice(&(group.zone_maps.len() as u32).to_le_bytes());
+                for zm in &group.zone_maps {
+                    buf.extend_from_slice(&zm.null_count.to_le_bytes());
+                    match &zm.min {
+                        Some(v) => {
+                            buf.push(1);
+                            put_value(&mut buf, v);
+                        }
+                        None => buf.push(0),
+                    }
+                    match &zm.max {
+                        Some(v) => {
+                            buf.push(1);
+                            put_value(&mut buf, v);
+                        }
+                        None => buf.push(0),
+                    }
+                }
+            }
         }
         let crc = crc32c(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
@@ -143,7 +178,7 @@ impl ProjectionManifest {
             return Err(corrupt("invalid manifest magic"));
         }
         let format_version = read_u32(&bytes[..body_end], &mut pos)?;
-        if format_version != 1 && format_version != MANIFEST_FORMAT_VERSION {
+        if format_version != 1 && format_version != 2 && format_version != MANIFEST_FORMAT_VERSION {
             return Err(HybridError::ManifestCorrupt(format!(
                 "unsupported manifest format version {format_version}"
             )));
@@ -175,6 +210,7 @@ impl ProjectionManifest {
                 history_seq,
                 row_fingerprint,
                 zone_maps: Vec::new(),
+                row_groups: Vec::new(),
             }];
             return Ok(Self {
                 format_version,
@@ -239,12 +275,72 @@ impl ProjectionManifest {
                     null_count,
                 });
             }
+            let row_groups = if format_version >= 3 {
+                let num_groups = read_u32(&bytes[..body_end], &mut pos)? as usize;
+                if num_groups > 1_000_000 {
+                    return Err(corrupt("manifest row group count is implausible"));
+                }
+                let mut groups = Vec::with_capacity(num_groups.min(1024));
+                for _ in 0..num_groups {
+                    let group_rows = read_u64(&bytes[..body_end], &mut pos)?;
+                    let num_zone = read_u32(&bytes[..body_end], &mut pos)? as usize;
+                    if num_zone != columns.len() {
+                        return Err(corrupt("row group zone map count does not match columns"));
+                    }
+                    let mut group_zones = Vec::with_capacity(num_zone);
+                    for _ in 0..num_zone {
+                        let null_count = read_u64(&bytes[..body_end], &mut pos)?;
+                        let min = match take(&bytes[..body_end], &mut pos, 1)?[0] {
+                            0 => None,
+                            1 => Some(read_value(&bytes[..body_end], &mut pos)?),
+                            _ => return Err(corrupt("invalid row group min flag")),
+                        };
+                        let max = match take(&bytes[..body_end], &mut pos, 1)?[0] {
+                            0 => None,
+                            1 => Some(read_value(&bytes[..body_end], &mut pos)?),
+                            _ => return Err(corrupt("invalid row group max flag")),
+                        };
+                        group_zones.push(ColumnZoneMap {
+                            min,
+                            max,
+                            null_count,
+                        });
+                    }
+                    validate_zone_maps(&group_zones, group_rows, &columns)
+                        .map_err(|msg| corrupt(&msg))?;
+                    groups.push(SegmentRowGroup {
+                        row_count: group_rows,
+                        zone_maps: group_zones,
+                    });
+                }
+                groups
+            } else {
+                Vec::new()
+            };
+            if !zone_maps.is_empty() {
+                validate_zone_maps(&zone_maps, seg_rows, &columns).map_err(|msg| corrupt(&msg))?;
+            }
+            if !row_groups.is_empty() {
+                let group_rows: u64 = row_groups.iter().try_fold(0u64, |acc, g| {
+                    acc.checked_add(g.row_count)
+                        .ok_or_else(|| corrupt("row group row count overflow"))
+                })?;
+                if group_rows != seg_rows {
+                    return Err(corrupt(
+                        "row group row counts do not sum to segment row count",
+                    ));
+                }
+                if let Some(bad) = row_groups.iter().find(|g| g.row_count == 0) {
+                    let _ = bad;
+                    return Err(corrupt("empty row group in manifest"));
+                }
+            }
             if file.is_empty() {
                 return Err(corrupt("empty segment file path"));
             }
-            total_rows = total_rows
-                .checked_add(seg_rows)
-                .ok_or_else(|| HybridError::ManifestCorrupt("segment row count overflow".to_string()))?;
+            total_rows = total_rows.checked_add(seg_rows).ok_or_else(|| {
+                HybridError::ManifestCorrupt("segment row count overflow".to_string())
+            })?;
             segments.push(SegmentMeta {
                 file,
                 len,
@@ -253,6 +349,7 @@ impl ProjectionManifest {
                 history_seq: seg_seq,
                 row_fingerprint: seg_fp,
                 zone_maps,
+                row_groups,
             });
         }
         if pos != body_end {
@@ -262,7 +359,9 @@ impl ProjectionManifest {
             return Err(corrupt("empty manifest table"));
         }
         if total_rows != row_count {
-            return Err(corrupt("segment row counts do not sum to manifest row count"));
+            return Err(corrupt(
+                "segment row counts do not sum to manifest row count",
+            ));
         }
         Ok(Self {
             format_version,
@@ -285,10 +384,7 @@ impl ProjectionManifest {
     }
 }
 
-fn read_columns(
-    bytes: &[u8],
-    pos: &mut usize,
-) -> HybridResult<(Vec<(String, ColumnType)>, usize)> {
+fn read_columns(bytes: &[u8], pos: &mut usize) -> HybridResult<(Vec<(String, ColumnType)>, usize)> {
     let num_columns = read_u32(bytes, pos)? as usize;
     if num_columns == 0 || num_columns > 4096 {
         return Err(HybridError::ManifestCorrupt(
@@ -299,9 +395,8 @@ fn read_columns(
     for _ in 0..num_columns {
         let name = read_str(bytes, pos)?;
         let tag = take(bytes, pos, 1)?[0];
-        let col_type = ColumnType::from_tag(tag).map_err(|_| {
-            HybridError::ManifestCorrupt(format!("invalid column type tag {tag}"))
-        })?;
+        let col_type = ColumnType::from_tag(tag)
+            .map_err(|_| HybridError::ManifestCorrupt(format!("invalid column type tag {tag}")))?;
         columns.push((name, col_type));
     }
     Ok((columns, num_columns))
@@ -415,6 +510,52 @@ pub(crate) fn fingerprint_rows_v1(rows: &[Vec<Value>]) -> u64 {
         feed_bytes(&mut hash, &encoded);
     }
     hash
+}
+
+pub(crate) fn validate_zone_maps(
+    zones: &[ColumnZoneMap],
+    row_count: u64,
+    columns: &[(String, ColumnType)],
+) -> Result<(), String> {
+    if zones.len() != columns.len() {
+        return Err("zone map column count does not match schema".to_string());
+    }
+    for (zone, (name, col_type)) in zones.iter().zip(columns) {
+        if zone.null_count > row_count {
+            return Err(format!(
+                "column {name} null_count {} exceeds row count {row_count}",
+                zone.null_count
+            ));
+        }
+        match (&zone.min, &zone.max) {
+            (None, None) => {
+                if zone.null_count < row_count {
+                    return Err(format!("column {name} has non-null rows but no min/max"));
+                }
+            }
+            (Some(min), Some(max)) => {
+                if zone.null_count == row_count {
+                    return Err(format!(
+                        "column {name} has all-null rows but min/max present"
+                    ));
+                }
+                if min.is_null()
+                    || max.is_null()
+                    || !min.matches_type(*col_type)
+                    || !max.matches_type(*col_type)
+                {
+                    return Err(format!("column {name} min/max type mismatch"));
+                }
+                if cmp_value(min, max) == Ordering::Greater {
+                    return Err(format!("column {name} min > max"));
+                }
+            }
+            _ => {
+                return Err(format!("column {name} min/max presence mismatch"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn compute_zone_maps(batch: &ColumnBatch) -> Vec<ColumnZoneMap> {

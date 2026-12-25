@@ -51,8 +51,10 @@ let all_hist = ht.cold_history(&ColdSnapshotRef::main())?;
 let cache_cfg = ht.cold_cache_config();        // ColdCacheConfig { max_bytes, max_entries }
 ht.set_cold_cache_config(ColdCacheConfig::new(64 * 1024 * 1024, 256));
 let cstats = ht.cold_cache_stats();            // hits, misses, evictions, segments/row-groups/columns decoded+pruned
-let cm = ht.cold_stats();                      // refresh/rebuild/compact/stale checks+cache
+let cm = ht.cold_stats();                      // refresh/rebuild/compact/stale/retention metrics
 ht.clear_cold_cache();
+let plan = ht.prune_cold_dry_run(&RetentionPolicy::keep_last(2))?;
+let report = ht.prune_cold(&RetentionPolicy::keep_last(2))?; // safe GC, protects active refs
 ```
 
 Key API pieces:
@@ -97,9 +99,13 @@ Key API pieces:
   (`full_refreshes`, `incremental_refreshes`, `compactions`, `auto_write_refreshes`,
   `auto_compactions`), and (with `lakehouse`) `cold_status`, `cold_stats`, and `cold_cache`.
   `cold_stats()` reports `refreshes`, `rebuilds`, `compactions`, `stale_checks`,
-  `stale_detections`, last snapshot/segment count/bytes/row count/ticks, and cache counters;
-  `cold_cache_stats()` reports current bounded entries/bytes, limits, hits/misses/evictions,
-  decoded segments/columns, pruned segments, and row groups scanned/pruned (`row_groups_scanned`, `row_groups_pruned`).
+  `stale_detections`, last snapshot/segment count/bytes/row count/ticks, retention metrics
+  (`retention_plans`, `prunes`, `pruned_snapshots`, `pruned_segments`, `reclaimed_bytes`), and
+  cache counters; `cold_cache_stats()` reports current bounded entries/bytes, limits,
+  hits/misses/evictions, decoded segments/columns, pruned segments, and row groups
+  scanned/pruned (`row_groups_scanned`, `row_groups_pruned`). `HybridStats` additionally exposes
+  warm row-group counters `warm_segments_pruned`, `warm_row_groups_scanned`,
+  `warm_row_groups_pruned`, and `warm_columns_decoded`.
 
 ## SQL routing (`query_sql`)
 
@@ -234,18 +240,31 @@ Honest limits of this wiring:
 
 Files live in the prefix namespace:
 
-- `{prefix}.hybrid.{hex(table)}.manifest` — magic `AXHM`, format version 2, embedded CRC32C.
+- `{prefix}.hybrid.{hex(table)}.manifest` — magic `AXHM`, format version 3, embedded CRC32C.
   Records: table name/id, schema CRC, history sequence, row count, chainable FNV-1a row
   fingerprint/state, deterministic build timestamp ticks, optional last primary key, column
-  schema, and an ordered segment list. Decoding version 1 manifests (single segment) is supported
-  read-only and upgrades on full refresh; future format versions fail closed.
+  schema, and an ordered segment list. Decoding version 1 and 2 manifests (whole-segment zone
+  maps only) remains supported; new writes emit v3 with per-row-group stats summaries. Future
+  format versions fail closed.
 - Each segment entry records file name/length/CRC32C, row count, materialization history
-  sequence, segment row fingerprint, and one zone map per column
-  `{ min: Option<Value>, max: Option<Value>, null_count }`.
+  sequence, segment row fingerprint, one whole-segment zone map per column
+  `{ min: Option<Value>, max: Option<Value>, null_count }`, and a v3 `row_groups` list with
+  per-row-group row counts and column zone maps. Manifest decode validates zone-map column
+  counts, null counts, typed min/max presence/order, and row-group row-count sums; valid-CRC
+  semantically invalid summaries fail closed (`ManifestCorrupt`).
 - `{prefix}.hybrid.{hex(table)}.{history_seq}.{fingerprint:016x}.axcol` — immutable `.axcol`
-  segment produced by `axion-columnar` (internal CRC32C plus manifest CRC32C). Multiple segments
+  segment produced by `axion-columnar` (internal CRC32C plus manifest CRC32C). Version 2
+  segments split rows into deterministic 1,024-row groups with persisted per-group column
+  min/max/null-count stats and chunk byte ranges; legacy v1 segments remain readable with one
+  implicit group and no persisted row-group stats. New writes always emit v2. Multiple segments
   are concatenated in manifest order, which equals row scan order (primary-key order) for the
   append-only fast path.
+- Manifest row-group stats are a summary for pruning without opening segments; the segment
+  header stats remain authoritative. Opening a segment cross-checks manifest row-group counts and
+  min/max/null stats against the v2 segment header (mismatch -> `CorruptProjection`, Auto falls
+  back to rows, strict Columnar errors), and decoded groups re-check persisted stats against
+  decoded values. Legacy v1/v2 manifests without row-group summaries fall back to whole-segment
+  pruning/header stats.
 
 `projection_status()` marks a projection `Fresh` only when the manifest table id/schema match
 the current table, `history_seq` and `row_count` match the row engine, and every segment file
@@ -253,12 +272,17 @@ exists with its expected length. Segment bytes and the manifest CRC are checked 
 `verify_projection()` reloads every segment, checks manifest/segment checksums and schema,
 and compares every row plus sequence, row count, row fingerprint, and exact row values.
 
-Zone maps prune segments for filter predicates before reading/decoding them. Pruning is
-conservative (never skips a segment that could match): `IS NULL`/`IS NOT NULL` use null counts;
-comparisons skip when the literal is outside `[min, max]`, when all rows are NULL, or (for `NEQ`)
-when the segment is non-NULL and constant equal to the literal; `AND` requires all children
-potentially matching, `OR` any, and `NOT` is never pruned. A corrupted segment excluded by zone
-maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
+Zone maps prune segments and row groups for filter predicates before reading/decoding them.
+Pruning is conservative (never skips a segment/group that could match): `IS NULL`/`IS NOT NULL`
+use null counts; comparisons skip when the literal is outside `[min, max]`, when all rows are
+NULL, or (for `NEQ`) when the range is non-NULL and constant equal to the literal; `AND`
+requires all children potentially matching, `OR` any, and `NOT` is never pruned. Warm scans first
+apply whole-segment zone maps (`warm_segments_pruned`), then persisted row-group stats
+(`warm_row_groups_scanned`/`warm_row_groups_pruned`). Matching groups decode only filter columns
+first; projection-only columns are decoded only when at least one row matches (late
+materialization, counted by `warm_columns_decoded`). A corrupted segment excluded by zone maps
+is not read; a filter overlapping it falls back to row SQL in `Auto`. `verify_projection()`
+counts its scan in these readiness counters because it exercises the same decode path.
 
 ## Incremental materialization, auto-refresh, and compaction heuristics
 
@@ -269,7 +293,8 @@ maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
   corrupt segment bytes, missing segments, and zone-map-pruned corrupt segments.
 - Fingerprint v2 hashes canonical rows in scan order and appends the row count suffix so append
   deltas can chain `row_hash_state`; v1 manifests use the legacy fingerprint layout for verify.
-- `auto_refresh` (no background thread/runtime): after each successful non-transactional
+- `auto_refresh` (synchronous path; an optional edge worker is described below, with no
+  background thread/runtime inside `axion-hybrid`): after each successful non-transactional
   `execute_sql`/`commit_transaction`, if a warm manifest exists and the projection is stale only
   by `HistorySeq`, the table attempts `refresh_incremental()`. Ordered pure inserts update the
   sidecar immediately (`auto_write_refreshes`); non-appendable updates/deletes leave the
@@ -283,6 +308,38 @@ maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
 - Maintenance counters and manifest metrics are available via `stats()`. Direct mutations via
   `engine_mut()` bypass write-time hooks and are reconciled on the next `Auto` read /
   `refresh_if_due` when the policy is enabled.
+
+## Optional background/async materializer (`axion` facade, `hybrid` feature)
+
+Kernel `HybridTable` APIs stay synchronous and deterministic. The optional edge worker lives in
+`axion::hybrid_worker` (`HybridMaterializer`, `HybridWorkerConfig`, `HybridWorkerMetrics`,
+`MaterializeTarget`, `MaterializeOutcome`) behind the facade `hybrid` feature:
+
+```rust
+let shared = Arc::new(Mutex::new(hybrid));
+let mut worker = HybridMaterializer::for_table(
+    Arc::clone(&shared),
+    HybridWorkerConfig::new(Duration::from_millis(50), Duration::from_secs(1)),
+);
+worker.start()?;
+// ... concurrent users lock the same table handle for reads/writes ...
+worker.drain(Duration::from_secs(5));
+worker.stop()?;
+```
+
+- The default `Arc<Mutex<HybridTable<E>>>` target checks `projection_status` and calls
+  `refresh_if_due` (so it respects the table's `RefreshPolicy`; missing projections are never
+  built implicitly). Custom targets implement `MaterializeTarget::tick`.
+- Lifecycle is bounded: at most one tick in flight, no command/result queue, `start` is
+  idempotent, `stop` signals + joins (waiting for the in-flight tick) and recovers the target so
+  the worker can be restarted, `drain` waits for an in-flight tick with a caller timeout, and
+  `Drop` stops. Errors are counted, truncated to a bounded message, and retried with exponential
+  backoff capped at `max_backoff`; a successful tick resets the error streak.
+- The worker owns no kernel state and never runs inside `axion-hybrid`/deterministic kernels;
+  tick scheduling uses wall-clock waits and OS threads only in this opt-in facade API. Existing
+  synchronous `auto_refresh`/`refresh_if_due` behavior is unchanged. Honest limits: one shared
+  table target per worker, work is serialized by the caller's `Mutex` (no parallel materializer
+  pool), and stale detection requires an enabled `RefreshPolicy`.
 
 ## Cold lakehouse tier (`lakehouse` / `parquet` features)
 
@@ -378,6 +435,28 @@ maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
   Cold writes from `refresh_cold` always target `main`; branches/tags are immutable views.
   `export_cold_parquet(ref)` (feature `parquet`) exports a cold snapshot via
   `axion_arrow::export_lakehouse_parquet` preserving `axion.primary_key` metadata.
+- Cold sidecar manifests are magic `AXHC` v2 (v1 decodes without segment summaries). Sidecar v2
+  persists the lakehouse head's segment summaries (key/epoch/row count/kind + stats summary).
+  `cold_status()` verifies sidecar segment metadata matches the lakehouse manifest exactly and
+  `cold_scan` cross-checks lakehouse manifest segment stats against the authoritative segment
+  header; mismatch/corruption fails closed (`ColdStale(Corrupt)`/`ColdCorrupt`; Auto falls back
+  to rows). `ColdManifest::decode` also validates summary shape/types/row-count sums.
+- Cold retention/GC: `axion_lakehouse::RetentionPolicy` (`keep_last_snapshots`,
+  `retain_tag_history`, `retain_branch_history`, `protect_snapshots`) and
+  `Lakehouse::{plan_retention, prune_retention, retention_metrics}` are exposed through
+  `HybridTable::{cold_plan_retention, prune_cold_dry_run, prune_cold, cold_prune_retention}`
+  plus cumulative `ColdStats` counters (`retention_plans`, `prunes`, `pruned_snapshots`,
+  `pruned_segments`, `reclaimed_bytes`). Dry-run planning never mutates objects; destructive
+  pruning recomputes a plan, validates every ref/manifest (corrupt/missing/unexpected keys fail
+  closed), writes a CRC-checked prune marker before deleting, protects branch heads, tag targets,
+  explicit protected ids, and always the active cold sidecar snapshot, and never deletes refs,
+  `next_id`, or `main`/branch/tag targets. `cold_history` stops cleanly at recorded retention
+  boundaries and still fails closed on unmarked missing parents or corrupt manifests. Honest
+  limits: lakehouse manifests are log-structured and retain references to historical segments,
+  so pruning old snapshots mainly reclaims manifest objects (and only segments no retained
+  manifest references); physical segment compaction/rewrite is not implemented, refs/tags/branches
+  are never deleted by GC, and policy is count/explicit-id based (deterministic, no wall-clock
+  TTL).
 - Cold verification: `verify_cold()` checks sidecar table/id/schema/sequence/row count/
   fingerprint and scans every lakehouse row, comparing exact rows and recomputed fingerprint
   against the hot row store.
@@ -413,18 +492,20 @@ Prototype limits (intentional):
   since the last manifest sequence; updates/deletes, interleaving keys, and schema changes
   require full `refresh()`/`compact()` or auto-refresh repair. Segments are immutable and never
   overwritten; compaction rewrites one full segment from the row store.
-- Warm `.axcol` zone maps prune whole segments only (warm `.axcol` has no row groups;
-  `OR`/`NOT` and unsupported predicate shapes are not pruned). Lakehouse cold v2 segments prune
-  per row group from persisted stats and late-materialize projection columns at row-group
-  granularity; a matching row group still decodes whole selected column chunks (no sub-page
-  skipping or distinct/Bloom filters), and aggregate `SUM`/`AVG` decodes their columns.
-  Persisted stats are trusted when the segment CRC and semantic checks pass; a valid-CRC forged
-  row-group stat for a group that is pruned or only used for `MIN`/`MAX` cannot be detected
-  without decoding (decoded groups are cross-checked and fail closed). Segment reads still
-  verify the full segment CRC. HAVING/distinct/offset are evaluated after materializing
+- Warm `.axcol` v2 segments and lakehouse cold v2 segments prune per row group from persisted
+  stats and late-materialize projection columns at row-group granularity; a matching row group
+  still decodes whole selected column chunks (no sub-page skipping, distinct/Bloom filters, or
+  partial string decoding), and aggregate `SUM`/`AVG` decodes their columns. `OR`/`NOT` and
+  unsupported predicate shapes are not pruned. Persisted stats are trusted when the segment CRC
+  and semantic checks pass; a valid-CRC forged row-group stat for a group that is pruned or only
+  used for `MIN`/`MAX` cannot be detected without decoding (decoded groups are cross-checked and
+  fail closed; manifest summaries are cross-checked against segment headers on open). Segment
+  reads verify the full segment CRC. HAVING/distinct/offset are evaluated after materializing
   grouped/projected rows.
-- Refresh/row scans/verification materialize the whole table in memory; no background
-  materializer/thread or bounded memory/spill path. Auto-refresh maintenance is synchronous.
+- Refresh/row scans/verification materialize the whole table in memory; the optional facade
+  background materializer is single-target, serialized by the shared table handle, and
+  policy-gated (no parallel materializer pool or spill path). Auto-refresh maintenance itself
+  remains synchronous.
 - SQL routing is a conservative textual parser subset (no cached prepared plans, joins, aliases,
   expressions/functions, unselected HAVING aggregates, subqueries, `COUNT(col)`, NULL comparison
   literals, or set operations); ineligible SQL always falls back to the row engine.
@@ -432,12 +513,15 @@ Prototype limits (intentional):
   to detect tampering, and multi-segment snapshots merge key maps per query. Cache bounds are
   configured per table in memory (no shared/process-global cache), and cold p50 can remain
   slower than warm columnar scans on very small data or filters requiring full-row decoding.
-  Persisted stats live in v2 lakehouse segment headers (not the lakehouse manifest), so pruning
-  still requires reading the segment object/CRC; old v1 segments only get decoded-column zone
-  maps and one implicit row group. Row-group stats are per column per page (min/max/null count +
-  chunk byte length, no distinct count); matching pages decode whole column chunks. Global
-  aggregate pushdown is limited to no-filter all-Insert snapshots; filtered/grouped aggregates
-  use cached columnar batches. Incompatible cold schema changes/rebuild reset cold lineage;
-  there is no cold retention/GC policy yet.
+  Persisted stats live in v2 lakehouse segment headers and are summarized in v2 lakehouse
+  manifests and v2 cold sidecars (CRC-verified and cross-checked), so stats are available
+  without opening segments; decoding/pruning groups still opens and CRC-verifies segment
+  objects. Old v1 segments only get decoded-column zone maps and one implicit row group.
+  Row-group stats are per column per page (min/max/null count + chunk byte length, no distinct
+  count); matching pages decode whole column chunks. Global aggregate pushdown is limited to
+  no-filter all-Insert snapshots; filtered/grouped aggregates use cached columnar batches.
+  Incompatible cold schema changes/rebuild reset cold lineage. Cold retention/GC is
+  count/explicit-id based (no TTL), does not delete refs, and reclaims manifest lineage objects
+  (physical segments referenced by retained heads remain until compaction is implemented).
 - Single-threaded ownership assumes `Environment`/`TableEngine` synchronization is handled by
   the caller; sidecar and cold I/O go only through `Environment` (deterministic SimEnv/OsEnv).

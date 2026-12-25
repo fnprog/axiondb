@@ -26,10 +26,15 @@ tables/<table>/refs/heads/<branch>  mutable branch head (CAS updated)
 tables/<table>/refs/tags/<tag>      immutable tag -> snapshot id
 ```
 
-Manifest includes schema (`ColumnSpec`), primary key name, ordered segment refs (kind Insert /
-Upsert / Delete, epoch, row count, min/max key), and index refs. Commit flow: load head manifest,
-validate rows, allocate epoch id, write immutable data + index + manifest objects, then CAS the
-branch ref to the new manifest id. CAS conflicts reload the head and retry (up to 64 attempts).
+Manifest (magic `AXLM`, v2; v1 legacy manifests decode with no segment stats) includes schema
+(`ColumnSpec`), primary key name, ordered segment refs (kind Insert / Upsert / Delete, epoch, row
+count, min/max key, and an optional CRC-verified `SegmentStatsSummary`), and index refs. Stats
+summaries persist per-row-group min/max/null counts + chunk byte lengths in the manifest so stats
+are available without opening every segment; decode validates summary shape/types/row-count sums,
+and scans cross-check the summary against the authoritative segment header stats (mismatch ->
+`Corrupt`). Commit flow: load head manifest, validate rows, allocate epoch id, write immutable
+data + index + manifest objects, then CAS the branch ref to the new manifest id. CAS conflicts
+reload the head and retry (up to 64 attempts).
 
 ## Segment format and persisted row-group statistics
 
@@ -63,6 +68,32 @@ it; output is primary-key sorted. `scan_batch` builds a `ColumnBatch` and applie
 `axion_columnar::FilterExpr` plus optional projection; `aggregate` runs `axion_columnar::AggFunc`
 over the filtered batch. `add_column` extends manifest schema; older segments fill missing columns
 with the column default or `NULL`.
+
+## Retention and safe GC
+
+`RetentionPolicy` configures `keep_last_snapshots: Option<usize>` (None retains all reachable
+history), `retain_tag_history` / `retain_branch_history` (default protect only the tag target /
+branch head), and `protect_snapshots: BTreeSet<u64>`. `Lakehouse::plan_retention(table, policy)`
+is a non-mutating dry run returning `RetentionPlan` (`protected_snapshots`, `protected_refs`,
+`delete_snapshots`, `delete_segment_keys`, `delete_index_keys`, `bytes_reclaimed`).
+`prune_retention` recomputes the plan, writes a CRC-checked monotonic prune marker
+(`tables/<table>/gc/pruned`, magic `AXGP`) before deletion, then removes only planned manifest and
+unreferenced segment/index objects. `retention_metrics()` returns cumulative
+`plans/applies/deleted_snapshots/deleted_segments/deleted_indexes/bytes_reclaimed`.
+
+Safety/failure behavior:
+
+- Corrupt refs, manifests, prune markers, out-of-scope object keys, or candidate objects missing
+  from the store fail closed (`Corrupt`/`NotFound`) before any deletion.
+- Branch heads, tag targets, and explicit protected snapshots are always retained; refs and
+  `next_id` are never deleted. Retention lineage walks stop cleanly at recorded prune markers;
+  unmarked missing parents or cycles fail closed.
+- `history()` accepts missing parent manifests only when the id is present in the prune marker.
+- Honest limit: manifests are log-structured and retained heads still reference historical
+  segments, so pruning old manifest snapshots typically reclaims manifest objects (plus segments
+  and indexes no retained manifest references, including abandoned branch-only data). Physical
+  segment compaction/rewrite is not implemented; retention does not delete tags/branches and has
+  no wall-clock TTL (counts/explicit ids only, deterministic).
 
 ## Limitations / design-only hooks
 

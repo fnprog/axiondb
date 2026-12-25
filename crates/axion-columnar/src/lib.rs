@@ -20,6 +20,10 @@ pub use expr::{
     ScalarFunc,
 };
 pub use join::{hash_join, hash_join_batch, hash_join_indices, JoinResult, JoinType};
-pub use segment::{read_segment, read_segment_projected, write_segment};
+pub use segment::{
+    decode_segment_stats, read_segment, read_segment_projected, read_segment_stats,
+    row_group_stats_for_batch, write_segment, write_segment_with_row_group_rows, ColumnStats,
+    RowGroupStats, SegmentReader, SegmentStats, DEFAULT_AXCOL_ROW_GROUP_ROWS,
+};
 pub use selection::SelectionBitmap;
 pub use sort::{sort_batch, sort_indices, sort_selection, take_batch, top_k, top_k_batch, SortKey};

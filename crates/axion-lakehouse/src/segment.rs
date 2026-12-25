@@ -8,6 +8,7 @@ use axion_columnar::{ColumnArray, ColumnBatch, NullBitmap};
 use axion_schema::{cmp_value, ColumnType, Value};
 
 use crate::error::LakehouseError;
+use crate::manifest::ColumnSpec;
 use crate::wire::{append_crc, put_opt_value, put_str, split_crc, Reader};
 
 const SEGMENT_MAGIC: &[u8; 4] = b"AXLS";
@@ -298,7 +299,12 @@ fn decode_column(
             }
             ColumnArray::Bool { values, validity }
         }
-        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet | ColumnType::Blob => {
+        ColumnType::Text
+        | ColumnType::Jsonb
+        | ColumnType::Uuid
+        | ColumnType::Array
+        | ColumnType::Inet
+        | ColumnType::Blob => {
             let mut offsets = Vec::with_capacity(num_rows + 1);
             for _ in 0..=num_rows {
                 offsets.push(reader.u32()?);
@@ -313,14 +319,27 @@ fn decode_column(
                     "invalid string/binary offsets".to_string(),
                 ));
             }
-            if matches!(ty, ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet)
-                && std::str::from_utf8(&data).is_err()
+            if matches!(
+                ty,
+                ColumnType::Text
+                    | ColumnType::Jsonb
+                    | ColumnType::Uuid
+                    | ColumnType::Array
+                    | ColumnType::Inet
+            ) && std::str::from_utf8(&data).is_err()
             {
                 return Err(LakehouseError::Corrupt(
                     "invalid UTF-8 in text column".to_string(),
                 ));
             }
-            if matches!(ty, ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet) {
+            if matches!(
+                ty,
+                ColumnType::Text
+                    | ColumnType::Jsonb
+                    | ColumnType::Uuid
+                    | ColumnType::Array
+                    | ColumnType::Inet
+            ) {
                 ColumnArray::Utf8 {
                     offsets,
                     data,
@@ -715,12 +734,16 @@ fn decoded_value_for_type(
             Value::Timestamp(v) => Value::TimestampTz(v),
             other => other,
         }),
-        ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => match value {
-            Value::Text(s) => Value::Text(s).coerce_for_column(ty).map_err(|e| {
-                LakehouseError::Corrupt(format!("column text does not match {ty:?} stats type: {e}"))
-            }),
-            other => Ok(other),
-        },
+        ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
+            match value {
+                Value::Text(s) => Value::Text(s).coerce_for_column(ty).map_err(|e| {
+                    LakehouseError::Corrupt(format!(
+                        "column text does not match {ty:?} stats type: {e}"
+                    ))
+                }),
+                other => Ok(other),
+            }
+        }
         _ => Ok(value),
     }
 }
@@ -877,9 +900,9 @@ impl<'a> SegmentReader<'a> {
                     "empty row group in non-empty segment".to_string(),
                 ));
             }
-            sum_rows = sum_rows
-                .checked_add(count)
-                .ok_or_else(|| LakehouseError::Corrupt("row group row count overflow".to_string()))?;
+            sum_rows = sum_rows.checked_add(count).ok_or_else(|| {
+                LakehouseError::Corrupt("row group row count overflow".to_string())
+            })?;
             row_group_rows.push(count);
         }
         if sum_rows != num_rows {
@@ -941,12 +964,12 @@ impl<'a> SegmentReader<'a> {
                     .ok_or_else(|| LakehouseError::Corrupt("segment range overflow".to_string()))?;
                 let rel_end = usize::try_from(rel_end_u64)
                     .map_err(|_| LakehouseError::Corrupt("segment range overflow".to_string()))?;
-                let start = data_start
-                    .checked_add(rel_start)
-                    .ok_or_else(|| LakehouseError::Corrupt("segment offset overflow".to_string()))?;
-                let end = data_start
-                    .checked_add(rel_end)
-                    .ok_or_else(|| LakehouseError::Corrupt("segment offset overflow".to_string()))?;
+                let start = data_start.checked_add(rel_start).ok_or_else(|| {
+                    LakehouseError::Corrupt("segment offset overflow".to_string())
+                })?;
+                let end = data_start.checked_add(rel_end).ok_or_else(|| {
+                    LakehouseError::Corrupt("segment offset overflow".to_string())
+                })?;
                 if end > body.len() {
                     return Err(LakehouseError::Corrupt(
                         "segment chunk extends past object end".to_string(),
@@ -958,9 +981,11 @@ impl<'a> SegmentReader<'a> {
             ranges.push(group_ranges);
         }
         let expected_end = data_start
-            .checked_add(usize::try_from(expected).map_err(|_| {
-                LakehouseError::Corrupt("segment data length overflow".to_string())
-            })?)
+            .checked_add(
+                usize::try_from(expected).map_err(|_| {
+                    LakehouseError::Corrupt("segment data length overflow".to_string())
+                })?,
+            )
             .ok_or_else(|| LakehouseError::Corrupt("segment data length overflow".to_string()))?;
         if expected_end != body.len() {
             return Err(LakehouseError::Corrupt(
@@ -1086,7 +1111,12 @@ impl<'a> SegmentReader<'a> {
                         .get(group_idx)
                         .and_then(|group| group.columns.get(col_idx))
                     {
-                        validate_decoded_stats(stat, &part, self.schema[col_idx].1, &self.schema[col_idx].0)?;
+                        validate_decoded_stats(
+                            stat,
+                            &part,
+                            self.schema[col_idx].1,
+                            &self.schema[col_idx].0,
+                        )?;
                     }
                 }
                 parts.push(part);
@@ -1107,12 +1137,187 @@ impl<'a> SegmentReader<'a> {
     }
 
     /// Decodes only requested columns across all row groups.
-    pub fn decode_all_projected(
-        &self,
-        wanted: &[String],
-    ) -> Result<ColumnBatch, LakehouseError> {
+    pub fn decode_all_projected(&self, wanted: &[String]) -> Result<ColumnBatch, LakehouseError> {
         let wanted: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
         self.decode_all_projected_set(&wanted)
+    }
+}
+
+/// Compact persisted segment-stats summary stored in manifests/sidecars without opening
+/// the segment object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentStatsSummary {
+    pub version: u8,
+    pub row_groups: Option<Vec<RowGroupStats>>,
+}
+
+impl SegmentStatsSummary {
+    pub fn from_segment_stats(stats: &SegmentStats) -> Self {
+        Self {
+            version: stats.version,
+            row_groups: stats.row_groups.clone(),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(self.version);
+        match &self.row_groups {
+            None => buf.push(0),
+            Some(groups) => {
+                buf.push(1);
+                buf.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+                for group in groups {
+                    buf.extend_from_slice(&(group.row_count as u64).to_le_bytes());
+                    buf.extend_from_slice(&(group.columns.len() as u32).to_le_bytes());
+                    for col in &group.columns {
+                        buf.extend_from_slice(&col.null_count.to_le_bytes());
+                        put_opt_value(&mut buf, &col.min);
+                        put_opt_value(&mut buf, &col.max);
+                        buf.extend_from_slice(&(col.byte_len as u64).to_le_bytes());
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LakehouseError> {
+        let mut reader = Reader::new(bytes);
+        let version = reader.u8()?;
+        if version != SEGMENT_VERSION_V1 && version != SEGMENT_VERSION_V2 {
+            return Err(LakehouseError::Corrupt(format!(
+                "unsupported segment stats version {version}"
+            )));
+        }
+        let row_groups = match reader.u8()? {
+            0 => None,
+            1 => {
+                let num_groups = reader.u32()? as usize;
+                if num_groups > 1_000_000 {
+                    return Err(LakehouseError::Corrupt(
+                        "segment stats row group count implausible".to_string(),
+                    ));
+                }
+                let mut groups = Vec::with_capacity(num_groups.min(1024));
+                for _ in 0..num_groups {
+                    let row_count_u64 = reader.u64()?;
+                    let row_count = usize::try_from(row_count_u64).map_err(|_| {
+                        LakehouseError::Corrupt("segment stats row count overflow".to_string())
+                    })?;
+                    let num_cols = reader.u32()? as usize;
+                    if num_cols > 4096 {
+                        return Err(LakehouseError::Corrupt(
+                            "segment stats column count implausible".to_string(),
+                        ));
+                    }
+                    let mut columns = Vec::with_capacity(num_cols.min(256));
+                    for _ in 0..num_cols {
+                        let null_count = reader.u64()?;
+                        let min = reader.opt_value()?;
+                        let max = reader.opt_value()?;
+                        let byte_len_u64 = reader.u64()?;
+                        let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
+                            LakehouseError::Corrupt(
+                                "segment stats byte length overflow".to_string(),
+                            )
+                        })?;
+                        columns.push(ColumnStats {
+                            min,
+                            max,
+                            null_count,
+                            byte_len,
+                        });
+                    }
+                    groups.push(RowGroupStats { row_count, columns });
+                }
+                Some(groups)
+            }
+            other => {
+                return Err(LakehouseError::Corrupt(format!(
+                    "invalid segment stats row_groups flag {other}"
+                )))
+            }
+        };
+        reader.finish()?;
+        if version == SEGMENT_VERSION_V1 && row_groups.is_some() {
+            return Err(LakehouseError::Corrupt(
+                "v1 segment stats cannot contain row groups".to_string(),
+            ));
+        }
+        Ok(Self {
+            version,
+            row_groups,
+        })
+    }
+
+    /// Validates the summary against manifest schema/row count and segment semantics.
+    pub fn validate_shape(
+        &self,
+        schema: &[ColumnSpec],
+        expected_rows: u64,
+    ) -> Result<(), LakehouseError> {
+        match &self.row_groups {
+            None => {
+                if self.version == SEGMENT_VERSION_V2 && expected_rows > 0 {
+                    return Err(LakehouseError::Corrupt(
+                        "v2 segment summary missing row-group stats".to_string(),
+                    ));
+                }
+            }
+            Some(groups) => {
+                if self.version != SEGMENT_VERSION_V2 {
+                    return Err(LakehouseError::Corrupt(
+                        "non-v2 segment summary carries row-group stats".to_string(),
+                    ));
+                }
+                let mut rows = 0u64;
+                for group in groups {
+                    if group.row_count == 0 {
+                        return Err(LakehouseError::Corrupt(
+                            "empty row group in segment stats summary".to_string(),
+                        ));
+                    }
+                    if group.columns.len() > schema.len() {
+                        return Err(LakehouseError::Corrupt(
+                            "segment stats summary column count exceeds schema".to_string(),
+                        ));
+                    }
+                    for (col, spec) in group.columns.iter().zip(schema) {
+                        validate_column_stats(
+                            col,
+                            group.row_count,
+                            &(spec.name.clone(), spec.col_type),
+                        )?;
+                    }
+                    rows = rows.checked_add(group.row_count as u64).ok_or_else(|| {
+                        LakehouseError::Corrupt("segment stats row count overflow".to_string())
+                    })?;
+                }
+                if rows != expected_rows {
+                    return Err(LakehouseError::Corrupt(format!(
+                        "segment stats rows {rows} != segment row_count {expected_rows}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-checks the manifest summary against authoritative segment header stats.
+    pub fn validate_against(&self, actual: &SegmentStats) -> Result<(), LakehouseError> {
+        if self.version != actual.version {
+            return Err(LakehouseError::Corrupt(format!(
+                "manifest segment stats version {} != segment header {}",
+                self.version, actual.version
+            )));
+        }
+        if self.row_groups != actual.row_groups {
+            return Err(LakehouseError::Corrupt(
+                "manifest segment stats do not match segment header stats".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -16,6 +16,8 @@ pub mod error;
 pub mod graph_api;
 #[cfg(feature = "hybrid")]
 pub mod hybrid_api;
+#[cfg(feature = "hybrid")]
+pub mod hybrid_worker;
 pub mod profile;
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
@@ -40,6 +42,11 @@ pub use axion_hybrid as hybrid;
 pub use axion_hybrid::{
     HybridError, HybridStats, ProjectionManifest, ReadConsistency, ReadPath, RefreshPolicy,
     RouteReason, RoutedSqlResult, SqlQueryResult,
+};
+#[cfg(feature = "hybrid")]
+pub use hybrid_worker::{
+    HybridMaterializer, HybridWorkerConfig, HybridWorkerMetrics, MaterializeOutcome,
+    MaterializeTarget,
 };
 #[cfg(feature = "hybrid-lakehouse")]
 pub use axion_hybrid::{

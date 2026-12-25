@@ -11,13 +11,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_columnar::{
-    filter_batch_expr, ColumnArray, ColumnBatch, NullBitmap,
-};
+use axion_columnar::{filter_batch_expr, ColumnArray, ColumnBatch, NullBitmap};
 use axion_hal::{crc32c, Environment, StorageFile};
 use axion_lakehouse::{
     batch_from_rows, ColumnSpec, Lakehouse, LakehouseError, Manifest, MutationKind, ObjectMeta,
-    ObjectStore, SegmentReader, SegmentRef, StoreError, TableRef,
+    ObjectStore, RetentionPlan, RetentionPolicy, RetentionReport, SegmentReader, SegmentRef,
+    SegmentStats, SegmentStatsSummary, StoreError, TableRef,
 };
 use axion_schema::{cmp_value, codec, ColumnType, Value};
 
@@ -32,11 +31,22 @@ use crate::{HybridTable, QueryMeta};
 pub use axion_lakehouse::TableRef as ColdSnapshotRef;
 
 const COLD_MANIFEST_MAGIC: u32 = 0x4348_5841; // "AXHC" little-endian
-const COLD_MANIFEST_VERSION: u32 = 1;
+const COLD_MANIFEST_VERSION: u32 = 2;
 const COLD_TABLE: &str = "cold";
 
+/// Segment-stats summary persisted in the cold sidecar (v2 manifests) so stats are
+/// available without opening lakehouse segment objects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColdSegmentSummary {
+    pub key: String,
+    pub epoch: u64,
+    pub row_count: u64,
+    pub kind: MutationKind,
+    pub stats: Option<SegmentStatsSummary>,
+}
+
 /// Decoded cold-tier sidecar manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColdManifest {
     pub format_version: u32,
     pub table: String,
@@ -48,6 +58,8 @@ pub struct ColdManifest {
     pub built_at_ticks: u64,
     /// Lakehouse manifest id on the cold `main` branch.
     pub snapshot_id: u64,
+    /// Segment summaries from the lakehouse head (v2 sidecar; empty for v1).
+    pub segments: Vec<ColdSegmentSummary>,
     pub columns: Vec<(String, ColumnType)>,
 }
 
@@ -80,7 +92,9 @@ impl<'a> Reader<'a> {
             .checked_add(len)
             .ok_or_else(|| HybridError::ManifestCorrupt("cold manifest offset overflow".into()))?;
         if end > self.bytes.len() {
-            return Err(HybridError::ManifestCorrupt("truncated cold manifest".into()));
+            return Err(HybridError::ManifestCorrupt(
+                "truncated cold manifest".into(),
+            ));
         }
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
@@ -116,6 +130,22 @@ impl ColdManifest {
         put_u64(&mut buf, self.row_fingerprint);
         put_u64(&mut buf, self.built_at_ticks);
         put_u64(&mut buf, self.snapshot_id);
+        put_u32(&mut buf, self.segments.len() as u32);
+        for seg in &self.segments {
+            put_str(&mut buf, &seg.key);
+            put_u64(&mut buf, seg.epoch);
+            put_u64(&mut buf, seg.row_count);
+            buf.push(mutation_kind_tag(seg.kind));
+            match &seg.stats {
+                None => buf.push(0),
+                Some(stats) => {
+                    buf.push(1);
+                    let encoded = stats.encode();
+                    put_u32(&mut buf, encoded.len() as u32);
+                    buf.extend_from_slice(&encoded);
+                }
+            }
+        }
         put_u32(&mut buf, self.columns.len() as u32);
         for (name, ty) in &self.columns {
             put_str(&mut buf, name);
@@ -141,7 +171,7 @@ impl ColdManifest {
             return Err(corrupt("invalid magic"));
         }
         let format_version = r.u32()?;
-        if format_version != COLD_MANIFEST_VERSION {
+        if format_version != 1 && format_version != COLD_MANIFEST_VERSION {
             return Err(corrupt("unsupported format version"));
         }
         let table = r.string()?;
@@ -152,6 +182,47 @@ impl ColdManifest {
         let row_fingerprint = r.u64()?;
         let built_at_ticks = r.u64()?;
         let snapshot_id = r.u64()?;
+        let mut segments = Vec::new();
+        if format_version >= 2 {
+            let num_segments = r.u32()? as usize;
+            if num_segments > 1_000_000 {
+                return Err(corrupt("implausible cold segment count"));
+            }
+            segments.reserve(num_segments.min(1024));
+            for _ in 0..num_segments {
+                let key = r.string()?;
+                let epoch = r.u64()?;
+                let row_count = r.u64()?;
+                let kind_tag = r.take(1)?[0];
+                let kind = match kind_tag {
+                    1 => MutationKind::Insert,
+                    2 => MutationKind::Upsert,
+                    3 => MutationKind::Delete,
+                    _ => return Err(corrupt("invalid cold segment kind")),
+                };
+                let stats = match r.take(1)?[0] {
+                    0 => None,
+                    1 => {
+                        let len = r.u32()? as usize;
+                        let raw = r.take(len)?;
+                        Some(SegmentStatsSummary::decode(raw).map_err(|e| {
+                            corrupt(&format!("invalid cold segment stats summary: {e}"))
+                        })?)
+                    }
+                    _ => return Err(corrupt("invalid cold segment stats flag")),
+                };
+                if key.is_empty() {
+                    return Err(corrupt("empty cold segment key"));
+                }
+                segments.push(ColdSegmentSummary {
+                    key,
+                    epoch,
+                    row_count,
+                    kind,
+                    stats,
+                });
+            }
+        }
         let num_cols = r.u32()? as usize;
         if num_cols == 0 || num_cols > 4096 {
             return Err(corrupt("invalid column count"));
@@ -160,12 +231,22 @@ impl ColdManifest {
         for _ in 0..num_cols {
             let name = r.string()?;
             let tag = r.take(1)?[0];
-            let ty = ColumnType::from_tag(tag)
-                .map_err(|_| corrupt("invalid column type tag"))?;
+            let ty = ColumnType::from_tag(tag).map_err(|_| corrupt("invalid column type tag"))?;
             columns.push((name, ty));
         }
         if r.pos != body_end || table.is_empty() || snapshot_id == 0 {
             return Err(corrupt("trailing bytes or empty metadata"));
+        }
+        let specs: Vec<ColumnSpec> = columns
+            .iter()
+            .map(|(name, ty)| ColumnSpec::new(name.clone(), *ty, true))
+            .collect();
+        for seg in &segments {
+            if let Some(stats) = &seg.stats {
+                stats
+                    .validate_shape(&specs, seg.row_count)
+                    .map_err(|e| corrupt(&format!("invalid cold sidecar segment stats: {e}")))?;
+            }
         }
         Ok(Self {
             format_version,
@@ -177,6 +258,7 @@ impl ColdManifest {
             row_fingerprint,
             built_at_ticks,
             snapshot_id,
+            segments,
             columns,
         })
     }
@@ -299,6 +381,11 @@ pub struct ColdStats {
     pub last_segment_bytes: u64,
     pub last_row_count: u64,
     pub last_built_at_ticks: u64,
+    pub retention_plans: u64,
+    pub prunes: u64,
+    pub pruned_snapshots: u64,
+    pub pruned_segments: u64,
+    pub reclaimed_bytes: u64,
     pub cache: ColdCacheStats,
 }
 
@@ -370,9 +457,7 @@ fn column_array_bytes(col: &ColumnArray) -> usize {
         ColumnArray::Timestamp64 { values, validity } => {
             values.len() * 8 + validity.as_bytes().len()
         }
-        ColumnArray::Date32 { values, validity } => {
-            values.len() * 4 + validity.as_bytes().len()
-        }
+        ColumnArray::Date32 { values, validity } => values.len() * 4 + validity.as_bytes().len(),
         ColumnArray::Bool { values, validity } => values.len() + validity.as_bytes().len(),
         ColumnArray::Utf8 {
             offsets,
@@ -537,12 +622,14 @@ fn typed_column_value(value: Value, ty: ColumnType) -> HybridResult<Value> {
             Value::Timestamp(v) => Value::TimestampTz(v),
             other => other,
         }),
-        ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => match value {
-            Value::Text(s) => Value::Text(s).coerce_for_column(ty).map_err(|e| {
-                HybridError::ColdCorrupt(format!("cold column text does not match {ty:?}: {e}"))
-            }),
-            other => Ok(other),
-        },
+        ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
+            match value {
+                Value::Text(s) => Value::Text(s).coerce_for_column(ty).map_err(|e| {
+                    HybridError::ColdCorrupt(format!("cold column text does not match {ty:?}: {e}"))
+                }),
+                other => Ok(other),
+            }
+        }
         _ => Ok(value),
     }
 }
@@ -602,9 +689,9 @@ fn repeat_utf8_column(
     offsets.push(0);
     let mut len = 0u32;
     for _ in 0..rows {
-        len = len
-            .checked_add(bytes.len() as u32)
-            .ok_or_else(|| HybridError::ColdCorrupt("cold default text exceeds u32 offsets".into()))?;
+        len = len.checked_add(bytes.len() as u32).ok_or_else(|| {
+            HybridError::ColdCorrupt("cold default text exceeds u32 offsets".into())
+        })?;
         offsets.push(len);
     }
     if !bytes.is_empty() && rows > 0 {
@@ -833,9 +920,7 @@ impl ColdCache {
             let victim = self
                 .entries
                 .iter()
-                .min_by(|(ka, a), (kb, b)| {
-                    a.last_used.cmp(&b.last_used).then_with(|| ka.cmp(kb))
-                })
+                .min_by(|(ka, a), (kb, b)| a.last_used.cmp(&b.last_used).then_with(|| ka.cmp(kb)))
                 .map(|(key, _)| key.clone());
             let Some(key) = victim else {
                 break;
@@ -903,9 +988,7 @@ impl ColdCache {
         let mut row_groups = Vec::new();
         if let Some(stats_groups) = reader.row_group_stats() {
             for (group_idx, group) in stats_groups.iter().enumerate() {
-                let expected_rows = reader
-                    .row_group_row_count(group_idx)
-                    .map_err(cold_error)?;
+                let expected_rows = reader.row_group_row_count(group_idx).map_err(cold_error)?;
                 if group.row_count != expected_rows {
                     return Err(HybridError::ColdCorrupt(format!(
                         "segment {} row group {group_idx} row count {} != {}",
@@ -1085,10 +1168,7 @@ impl ColdCache {
                     }
                 }
             }
-            let entry = self
-                .entries
-                .get_mut(id)
-                .expect("cold cache entry exists");
+            let entry = self.entries.get_mut(id).expect("cold cache entry exists");
             let old_bytes = entry.bytes;
             let group = entry.row_groups.get_mut(group_idx).ok_or_else(|| {
                 HybridError::ColdCorrupt(format!(
@@ -1178,6 +1258,11 @@ pub(crate) struct ColdState {
     pub last_segment_bytes: u64,
     pub last_row_count: u64,
     pub last_built_at_ticks: u64,
+    pub retention_plans: u64,
+    pub prunes: u64,
+    pub pruned_snapshots: u64,
+    pub pruned_segments: u64,
+    pub reclaimed_bytes: u64,
 }
 
 pub(crate) fn cold_manifest_path(prefix: &str, table: &str) -> String {
@@ -1423,6 +1508,19 @@ impl<E: Environment> ObjectStore for EnvColdStore<'_, E> {
     }
 }
 
+fn validate_cold_segment_stats(seg: &SegmentRef, reader: &SegmentReader<'_>) -> HybridResult<()> {
+    if let Some(summary) = &seg.stats {
+        let actual = SegmentStats {
+            version: reader.version(),
+            num_rows: reader.num_rows(),
+            schema: reader.schema().to_vec(),
+            row_groups: reader.row_group_stats().map(|g| g.to_vec()),
+        };
+        summary.validate_against(&actual).map_err(cold_error)?;
+    }
+    Ok(())
+}
+
 fn cold_error(err: LakehouseError) -> HybridError {
     HybridError::ColdCorrupt(err.to_string())
 }
@@ -1456,7 +1554,11 @@ fn desired_specs(schema: &axion_schema::TableSchema) -> Vec<ColumnSpec> {
         .iter()
         .enumerate()
         .map(|(idx, col)| {
-            let nullable = if idx == schema.pk_idx { false } else { col.nullable };
+            let nullable = if idx == schema.pk_idx {
+                false
+            } else {
+                col.nullable
+            };
             let spec = ColumnSpec::new(col.name.clone(), col.col_type, nullable);
             match &col.default {
                 Some(default) => spec.with_default(default.clone()),
@@ -1495,9 +1597,7 @@ fn schema_pairs_for_indices(
 
 fn key_ranges_overlap(a: &SegmentRef, b: &SegmentRef) -> bool {
     match (&a.min_key, &a.max_key, &b.min_key, &b.max_key) {
-        (Some(a_min), Some(a_max), Some(b_min), Some(b_max)) => {
-            a_min <= b_max && b_min <= a_max
-        }
+        (Some(a_min), Some(a_max), Some(b_min), Some(b_max)) => a_min <= b_max && b_min <= a_max,
         _ => true,
     }
 }
@@ -1528,10 +1628,7 @@ fn cold_segment_may_match(
         let Some(spec) = manifest.schema.get(col) else {
             return true;
         };
-        let present = entry
-            .segment_schema
-            .iter()
-            .any(|(n, _)| n == &spec.name);
+        let present = entry.segment_schema.iter().any(|(n, _)| n == &spec.name);
         let mut zone = ColumnZoneMap {
             min: None,
             max: None,
@@ -1598,11 +1695,7 @@ fn cold_group_may_match(
         };
         let zone = if let Some(zone) = group.zone_maps.get(&spec.name) {
             zone.clone()
-        } else if !entry
-            .segment_schema
-            .iter()
-            .any(|(n, _)| n == &spec.name)
-        {
+        } else if !entry.segment_schema.iter().any(|(n, _)| n == &spec.name) {
             default_zone_map(spec, group.row_count)
         } else {
             return true;
@@ -1616,9 +1709,9 @@ fn read_cold_segment<S: ObjectStore>(
     lh: &mut Lakehouse<S>,
     seg: &SegmentRef,
 ) -> HybridResult<Vec<u8>> {
-    lh.store_mut()
-        .get(&seg.key)
-        .map_err(|err| HybridError::ColdCorrupt(format!("cold segment {} read failed: {err}", seg.key)))
+    lh.store_mut().get(&seg.key).map_err(|err| {
+        HybridError::ColdCorrupt(format!("cold segment {} read failed: {err}", seg.key))
+    })
 }
 
 fn scan_single_insert_segment<S: ObjectStore>(
@@ -1642,6 +1735,7 @@ fn scan_single_insert_segment<S: ObjectStore>(
     let checksum = crc32c(&raw);
     cache.check_checksum(&id, seg, checksum)?;
     let reader = SegmentReader::open(&raw).map_err(cold_error)?;
+    validate_cold_segment_stats(seg, &reader)?;
     cache.ensure_entry(&id, seg, checksum, manifest, &reader)?;
 
     let mut stage_set = BTreeSet::new();
@@ -1725,7 +1819,11 @@ fn scan_single_insert_segment<S: ObjectStore>(
     for (idx, (_, ty)) in load_pairs.iter().enumerate() {
         out_cols.push(concat_column_parts(*ty, &parts[idx])?);
     }
-    Ok(Some(ColumnBatch::new(load_pairs.to_vec(), out_cols, total_rows)))
+    Ok(Some(ColumnBatch::new(
+        load_pairs.to_vec(),
+        out_cols,
+        total_rows,
+    )))
 }
 
 fn scan_general_merge<S: ObjectStore>(
@@ -1787,6 +1885,7 @@ fn scan_general_merge<S: ObjectStore>(
         let checksum = crc32c(&raw);
         cache.check_checksum(&id, seg, checksum)?;
         let reader = SegmentReader::open(&raw).map_err(cold_error)?;
+        validate_cold_segment_stats(seg, &reader)?;
         cache.ensure_entry(&id, seg, checksum, manifest, &reader)?;
 
         if seg.kind == MutationKind::Delete {
@@ -1982,7 +2081,11 @@ impl ColdAggState {
         if row_count == 0 || zone.null_count as usize >= row_count {
             return;
         }
-        let candidate = if is_min { zone.min.as_ref() } else { zone.max.as_ref() };
+        let candidate = if is_min {
+            zone.min.as_ref()
+        } else {
+            zone.max.as_ref()
+        };
         let Some(value) = candidate else {
             return;
         };
@@ -2125,6 +2228,7 @@ fn cold_aggregate_pushdown<S: ObjectStore>(
         let checksum = crc32c(&raw);
         cache.check_checksum(&id, seg, checksum)?;
         let reader = SegmentReader::open(&raw).map_err(cold_error)?;
+        validate_cold_segment_stats(seg, &reader)?;
         cache.ensure_entry(&id, seg, checksum, manifest, &reader)?;
         for (state, &agg) in states.iter_mut().zip(&query.aggregates) {
             if matches!(agg, AggFunc::Count) {
@@ -2227,7 +2331,10 @@ fn cold_aggregate_pushdown<S: ObjectStore>(
         }
         cache.trim();
     }
-    let mut rows = vec![states.into_iter().map(ColdAggState::finish).collect::<Vec<_>>()];
+    let mut rows = vec![states
+        .into_iter()
+        .map(ColdAggState::finish)
+        .collect::<Vec<_>>()];
     if let Some(having) = &query.having {
         let output_schema = crate::query::output_table_schema(&meta.output_columns);
         rows.retain(|r| crate::query::filter_output_row(&output_schema, r, having));
@@ -2255,9 +2362,8 @@ impl<E: Environment> HybridTable<E> {
             let len = file.len().map_err(|e| {
                 HybridError::ManifestCorrupt(format!("cold manifest len failed: {e}"))
             })?;
-            let len_usize = usize::try_from(len).map_err(|_| {
-                HybridError::ManifestCorrupt("cold manifest too large".into())
-            })?;
+            let len_usize = usize::try_from(len)
+                .map_err(|_| HybridError::ManifestCorrupt("cold manifest too large".into()))?;
             let mut buf = vec![0u8; len_usize];
             file.read_exact_at(0, &mut buf).map_err(|e| {
                 HybridError::ManifestCorrupt(format!("cold manifest read failed: {e}"))
@@ -2303,11 +2409,13 @@ impl<E: Environment> HybridTable<E> {
         snapshot_id: u64,
         columns: &[(String, ColumnType)],
         pk_name: &str,
+        expected_segments: Option<&[ColdSegmentSummary]>,
     ) -> HybridResult<Result<(), ColdStaleReason>> {
         let prefix = self.prefix.clone();
         let table = self.table.clone();
         let columns = columns.to_vec();
         let pk_name = pk_name.to_string();
+        let expected_segments = expected_segments.map(|s| s.to_vec());
         self.with_env(move |env| -> HybridResult<Result<(), ColdStaleReason>> {
             let root = env_cold_root(&prefix, &table);
             let store = EnvColdStore::new(env, root);
@@ -2349,6 +2457,25 @@ impl<E: Environment> HybridTable<E> {
             }
             if !lakehouse_manifest_matches(&manifest, &columns) {
                 return Ok(Err(ColdStaleReason::SchemaChanged));
+            }
+            if let Some(expected) = &expected_segments {
+                if expected.len() != manifest.segments.len() {
+                    return Ok(Err(ColdStaleReason::Corrupt(
+                        "cold sidecar segment count does not match lakehouse manifest".into(),
+                    )));
+                }
+                for (sidecar, actual) in expected.iter().zip(&manifest.segments) {
+                    if sidecar.key != actual.key
+                        || sidecar.epoch != actual.epoch
+                        || sidecar.row_count != actual.row_count
+                        || sidecar.kind != actual.kind
+                        || sidecar.stats != actual.stats
+                    {
+                        return Ok(Err(ColdStaleReason::Corrupt(
+                            "cold sidecar segment stats do not match lakehouse manifest".into(),
+                        )));
+                    }
+                }
             }
             for seg in &manifest.segments {
                 match lh.store_mut().head(&seg.key) {
@@ -2396,6 +2523,11 @@ impl<E: Environment> HybridTable<E> {
             last_segment_bytes: self.cold.last_segment_bytes,
             last_row_count: self.cold.last_row_count,
             last_built_at_ticks: self.cold.last_built_at_ticks,
+            retention_plans: self.cold.retention_plans,
+            prunes: self.cold.prunes,
+            pruned_snapshots: self.cold.pruned_snapshots,
+            pruned_segments: self.cold.pruned_segments,
+            reclaimed_bytes: self.cold.reclaimed_bytes,
             cache: self.cold.cache.stats(),
         }
     }
@@ -2435,9 +2567,7 @@ impl<E: Environment> HybridTable<E> {
                 current: schema.id,
             }));
         }
-        if manifest.schema_crc != schema_crc(&schema)
-            || manifest.columns != schema_pairs(&schema)
-        {
+        if manifest.schema_crc != schema_crc(&schema) || manifest.columns != schema_pairs(&schema) {
             return Ok(self.cold_stale(ColdStaleReason::SchemaChanged));
         }
         let current_seq = self.engine.current_history_seq()?;
@@ -2459,6 +2589,11 @@ impl<E: Environment> HybridTable<E> {
             manifest.snapshot_id,
             &manifest.columns,
             &pk_name,
+            if manifest.format_version >= 2 {
+                Some(&manifest.segments)
+            } else {
+                None
+            },
         )? {
             Ok(()) => Ok(ColdStatus::Fresh {
                 snapshot_id: manifest.snapshot_id,
@@ -2537,190 +2672,210 @@ impl<E: Environment> HybridTable<E> {
         let columns_for_env = columns.clone();
         let pk_name_for_env = pk_name.clone();
 
-        let (snapshot_id, built_at_ticks, rebuilt, segment_count, segment_bytes) = self.with_env(
-            move |env| -> HybridResult<(u64, u64, bool, usize, u64)> {
-                let root = env_cold_root(&prefix, &table);
-                let mut need_reset = false;
-                let mut rebuilt = force_rebuild;
-                let mut existed;
-                {
-                    let store = EnvColdStore::new(env, root.clone());
-                    let mut lh = Lakehouse::new(store);
-                    let branches = lh
-                        .list_branches(COLD_TABLE)
-                        .map_err(cold_error)?;
-                    existed = !branches.is_empty() && !force_rebuild;
-                    if force_rebuild {
-                        need_reset = true;
-                    } else if existed {
-                        match lh.resolve_manifest(COLD_TABLE, &TableRef::main()) {
-                            Ok(manifest) => {
-                                if manifest.primary_key != pk_name_for_env {
-                                    need_reset = true;
-                                } else if lakehouse_manifest_matches(&manifest, &columns_for_env)
-                                {
-                                    // exact match
-                                } else {
-                                    let old_len = manifest.schema.len();
-                                    let prefix_matches = old_len <= columns_for_env.len()
-                                        && manifest.schema.iter().zip(&columns_for_env).all(
-                                            |(spec, (name, ty))| {
-                                                spec.name == *name && spec.col_type == *ty
-                                            },
-                                        );
-                                    if !prefix_matches {
+        let (snapshot_id, built_at_ticks, rebuilt, segment_count, segment_bytes, cold_segments) =
+            self.with_env(
+                move |env| -> HybridResult<(u64, u64, bool, usize, u64, Vec<ColdSegmentSummary>)> {
+                    let root = env_cold_root(&prefix, &table);
+                    let mut need_reset = false;
+                    let mut rebuilt = force_rebuild;
+                    let mut existed;
+                    {
+                        let store = EnvColdStore::new(env, root.clone());
+                        let mut lh = Lakehouse::new(store);
+                        let branches = lh.list_branches(COLD_TABLE).map_err(cold_error)?;
+                        existed = !branches.is_empty() && !force_rebuild;
+                        if force_rebuild {
+                            need_reset = true;
+                        } else if existed {
+                            match lh.resolve_manifest(COLD_TABLE, &TableRef::main()) {
+                                Ok(manifest) => {
+                                    if manifest.primary_key != pk_name_for_env {
                                         need_reset = true;
+                                    } else if lakehouse_manifest_matches(
+                                        &manifest,
+                                        &columns_for_env,
+                                    ) {
+                                        // exact match
                                     } else {
-                                        for (idx, spec) in specs_for_env
-                                            .iter()
-                                            .enumerate()
-                                            .skip(old_len)
-                                        {
-                                            if !spec.nullable && spec.default.is_none() {
-                                                need_reset = true;
-                                                break;
-                                            }
-                                            if let Err(err) = lh.add_column(
-                                                COLD_TABLE,
-                                                "main",
-                                                ColumnSpec {
-                                                    name: spec.name.clone(),
-                                                    col_type: spec.col_type,
-                                                    // Historical segments read default/NULL.
-                                                    nullable: true,
-                                                    default: spec.default.clone(),
+                                        let old_len = manifest.schema.len();
+                                        let prefix_matches = old_len <= columns_for_env.len()
+                                            && manifest.schema.iter().zip(&columns_for_env).all(
+                                                |(spec, (name, ty))| {
+                                                    spec.name == *name && spec.col_type == *ty
                                                 },
-                                            ) {
-                                                if idx == old_len {
+                                            );
+                                        if !prefix_matches {
+                                            need_reset = true;
+                                        } else {
+                                            for (idx, spec) in
+                                                specs_for_env.iter().enumerate().skip(old_len)
+                                            {
+                                                if !spec.nullable && spec.default.is_none() {
                                                     need_reset = true;
                                                     break;
                                                 }
-                                                let _ = err;
-                                                need_reset = true;
-                                                break;
+                                                if let Err(err) = lh.add_column(
+                                                    COLD_TABLE,
+                                                    "main",
+                                                    ColumnSpec {
+                                                        name: spec.name.clone(),
+                                                        col_type: spec.col_type,
+                                                        // Historical segments read default/NULL.
+                                                        nullable: true,
+                                                        default: spec.default.clone(),
+                                                    },
+                                                ) {
+                                                    if idx == old_len {
+                                                        need_reset = true;
+                                                        break;
+                                                    }
+                                                    let _ = err;
+                                                    need_reset = true;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                Err(_) => need_reset = true,
                             }
-                            Err(_) => need_reset = true,
                         }
                     }
-                }
-                if existed && need_reset {
-                    wipe_cold_namespace(env, &root);
-                    existed = false;
-                    rebuilt = true;
-                }
-                let reconcile = {
-                    let store = EnvColdStore::new(env, root.clone());
-                    let mut lh = Lakehouse::new(store);
-                    (|| -> Result<u64, LakehouseError> {
-                        if !existed {
-                            lh.create_table(COLD_TABLE, specs_for_env.clone(), &pk_name_for_env)?;
-                            return if refresh_rows.is_empty() {
-                                Ok(lh.resolve_manifest(COLD_TABLE, &TableRef::main())?.id)
-                            } else {
-                                lh.append_rows(COLD_TABLE, "main", refresh_rows.clone())
-                            };
-                        }
-                        // Reconcile current rows against the existing cold main head.
-                        let current = lh.scan_rows(COLD_TABLE, &TableRef::main())?;
-                        let mut cold_map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
-                        for row in current.rows {
-                            if row.len() != refresh_schema.columns.len() {
-                                return Err(LakehouseError::Corrupt(
-                                    "cold row width does not match schema".into(),
-                                ));
-                            }
-                            if row[pk_idx].is_null() {
-                                return Err(LakehouseError::Corrupt(
-                                    "cold row has null primary key".into(),
-                                ));
-                            }
-                            cold_map.insert(codec::encode_key_value(&row[pk_idx]), row);
-                        }
-                        let mut hot_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-                        let mut changed_new = Vec::new();
-                        let mut changed_existing = Vec::new();
-                        for row in &refresh_rows {
-                            let key = codec::encode_key_value(&row[pk_idx]);
-                            hot_keys.insert(key.clone());
-                            match cold_map.get(&key) {
-                                Some(old) if row_value_equal(old, row) => {}
-                                Some(_) => changed_existing.push(row.clone()),
-                                None => changed_new.push(row.clone()),
-                            }
-                        }
-                        let mut deleted_keys = Vec::new();
-                        for (key, row) in &cold_map {
-                            if !hot_keys.contains(key) {
-                                deleted_keys.push(row[pk_idx].clone());
-                            }
-                        }
-                        let has_updates = !changed_existing.is_empty();
-                        let mut snapshot_id =
-                            lh.resolve_manifest(COLD_TABLE, &TableRef::main())?.id;
-                        if !deleted_keys.is_empty() {
-                            snapshot_id =
-                                lh.delete_keys(COLD_TABLE, "main", deleted_keys)?;
-                        }
-                        if has_updates {
-                            changed_new.extend(changed_existing);
-                        }
-                        if !changed_new.is_empty() {
-                            snapshot_id = if !has_updates {
-                                lh.append_rows(COLD_TABLE, "main", changed_new)?
-                            } else {
-                                lh.upsert_rows(COLD_TABLE, "main", changed_new)?
-                            };
-                        }
-                        Ok(snapshot_id)
-                    })()
-                };
-                let snapshot_id = match reconcile {
-                    Ok(id) => id,
-                    Err(_) => {
-                        // Corrupt/missing cold objects or unrecoverable reconcile failure:
-                        // deterministic full rebuild from authoritative rows.
-                        rebuilt = true;
+                    if existed && need_reset {
                         wipe_cold_namespace(env, &root);
+                        existed = false;
+                        rebuilt = true;
+                    }
+                    let reconcile = {
                         let store = EnvColdStore::new(env, root.clone());
                         let mut lh = Lakehouse::new(store);
-                        lh.create_table(COLD_TABLE, specs_for_env, &pk_name_for_env)
-                            .map_err(cold_error)?;
-                        if refresh_rows.is_empty() {
-                            lh.resolve_manifest(COLD_TABLE, &TableRef::main())
-                                .map_err(cold_error)?
-                                .id
-                        } else {
-                            lh.append_rows(COLD_TABLE, "main", refresh_rows.clone())
-                                .map_err(cold_error)?
+                        (|| -> Result<u64, LakehouseError> {
+                            if !existed {
+                                lh.create_table(
+                                    COLD_TABLE,
+                                    specs_for_env.clone(),
+                                    &pk_name_for_env,
+                                )?;
+                                return if refresh_rows.is_empty() {
+                                    Ok(lh.resolve_manifest(COLD_TABLE, &TableRef::main())?.id)
+                                } else {
+                                    lh.append_rows(COLD_TABLE, "main", refresh_rows.clone())
+                                };
+                            }
+                            // Reconcile current rows against the existing cold main head.
+                            let current = lh.scan_rows(COLD_TABLE, &TableRef::main())?;
+                            let mut cold_map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+                            for row in current.rows {
+                                if row.len() != refresh_schema.columns.len() {
+                                    return Err(LakehouseError::Corrupt(
+                                        "cold row width does not match schema".into(),
+                                    ));
+                                }
+                                if row[pk_idx].is_null() {
+                                    return Err(LakehouseError::Corrupt(
+                                        "cold row has null primary key".into(),
+                                    ));
+                                }
+                                cold_map.insert(codec::encode_key_value(&row[pk_idx]), row);
+                            }
+                            let mut hot_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+                            let mut changed_new = Vec::new();
+                            let mut changed_existing = Vec::new();
+                            for row in &refresh_rows {
+                                let key = codec::encode_key_value(&row[pk_idx]);
+                                hot_keys.insert(key.clone());
+                                match cold_map.get(&key) {
+                                    Some(old) if row_value_equal(old, row) => {}
+                                    Some(_) => changed_existing.push(row.clone()),
+                                    None => changed_new.push(row.clone()),
+                                }
+                            }
+                            let mut deleted_keys = Vec::new();
+                            for (key, row) in &cold_map {
+                                if !hot_keys.contains(key) {
+                                    deleted_keys.push(row[pk_idx].clone());
+                                }
+                            }
+                            let has_updates = !changed_existing.is_empty();
+                            let mut snapshot_id =
+                                lh.resolve_manifest(COLD_TABLE, &TableRef::main())?.id;
+                            if !deleted_keys.is_empty() {
+                                snapshot_id = lh.delete_keys(COLD_TABLE, "main", deleted_keys)?;
+                            }
+                            if has_updates {
+                                changed_new.extend(changed_existing);
+                            }
+                            if !changed_new.is_empty() {
+                                snapshot_id = if !has_updates {
+                                    lh.append_rows(COLD_TABLE, "main", changed_new)?
+                                } else {
+                                    lh.upsert_rows(COLD_TABLE, "main", changed_new)?
+                                };
+                            }
+                            Ok(snapshot_id)
+                        })()
+                    };
+                    let snapshot_id = match reconcile {
+                        Ok(id) => id,
+                        Err(_) => {
+                            // Corrupt/missing cold objects or unrecoverable reconcile failure:
+                            // deterministic full rebuild from authoritative rows.
+                            rebuilt = true;
+                            wipe_cold_namespace(env, &root);
+                            let store = EnvColdStore::new(env, root.clone());
+                            let mut lh = Lakehouse::new(store);
+                            lh.create_table(COLD_TABLE, specs_for_env, &pk_name_for_env)
+                                .map_err(cold_error)?;
+                            if refresh_rows.is_empty() {
+                                lh.resolve_manifest(COLD_TABLE, &TableRef::main())
+                                    .map_err(cold_error)?
+                                    .id
+                            } else {
+                                lh.append_rows(COLD_TABLE, "main", refresh_rows.clone())
+                                    .map_err(cold_error)?
+                            }
                         }
-                    }
-                };
-                let ticks = env.now().as_ticks();
-                let (segment_count, segment_bytes) = {
-                    let store = EnvColdStore::new(env, root);
-                    let mut lh = Lakehouse::new(store);
-                    let head = lh
-                        .manifest_at(COLD_TABLE, snapshot_id)
-                        .map_err(cold_error)?;
-                    let mut bytes = 0u64;
-                    for seg in &head.segments {
-                        let meta = lh.store_mut().head(&seg.key).map_err(|err| {
-                            HybridError::ColdCorrupt(format!(
-                                "cold segment head {} failed: {err}",
-                                seg.key
-                            ))
-                        })?;
-                        bytes = bytes.saturating_add(meta.size);
-                    }
-                    (head.segments.len(), bytes)
-                };
-                Ok((snapshot_id, ticks, rebuilt, segment_count, segment_bytes))
-            },
-        )?;
+                    };
+                    let ticks = env.now().as_ticks();
+                    let (segment_count, segment_bytes, cold_segments) = {
+                        let store = EnvColdStore::new(env, root);
+                        let mut lh = Lakehouse::new(store);
+                        let head = lh
+                            .manifest_at(COLD_TABLE, snapshot_id)
+                            .map_err(cold_error)?;
+                        let mut bytes = 0u64;
+                        for seg in &head.segments {
+                            let meta = lh.store_mut().head(&seg.key).map_err(|err| {
+                                HybridError::ColdCorrupt(format!(
+                                    "cold segment head {} failed: {err}",
+                                    seg.key
+                                ))
+                            })?;
+                            bytes = bytes.saturating_add(meta.size);
+                        }
+                        let summaries = head
+                            .segments
+                            .iter()
+                            .map(|seg| ColdSegmentSummary {
+                                key: seg.key.clone(),
+                                epoch: seg.epoch,
+                                row_count: seg.row_count,
+                                kind: seg.kind,
+                                stats: seg.stats.clone(),
+                            })
+                            .collect();
+                        (head.segments.len(), bytes, summaries)
+                    };
+                    Ok((
+                        snapshot_id,
+                        ticks,
+                        rebuilt,
+                        segment_count,
+                        segment_bytes,
+                        cold_segments,
+                    ))
+                },
+            )?;
 
         let row_count = rows.len() as u64;
         let state = rows_hash_state(&rows);
@@ -2735,6 +2890,7 @@ impl<E: Environment> HybridTable<E> {
             row_fingerprint,
             built_at_ticks,
             snapshot_id,
+            segments: cold_segments,
             columns,
         };
         let encoded = manifest.encode();
@@ -2933,8 +3089,7 @@ impl<E: Environment> HybridTable<E> {
         needed.extend(filter_cols.iter().copied());
         let load_cols: Vec<usize> = needed.into_iter().collect();
         let map = crate::source_to_loaded(schema.columns.len(), &load_cols);
-        let batch =
-            self.load_cold_combined_filtered(snapshot_id, schema, &load_cols, filter)?;
+        let batch = self.load_cold_combined_filtered(snapshot_id, schema, &load_cols, filter)?;
         let proj_loaded: Vec<usize> = proj_idx.iter().map(|&c| map[c]).collect();
         Ok(crate::select_batch_columns(&batch, &proj_loaded))
     }
@@ -2950,7 +3105,9 @@ impl<E: Environment> HybridTable<E> {
             let root = env_cold_root(&prefix, &table);
             let store = EnvColdStore::new(env, root);
             let mut lh = Lakehouse::new(store);
-            let manifest = lh.resolve_manifest(COLD_TABLE, &target).map_err(cold_error)?;
+            let manifest = lh
+                .resolve_manifest(COLD_TABLE, &target)
+                .map_err(cold_error)?;
             let columns: Vec<(String, ColumnType)> = manifest
                 .schema
                 .iter()
@@ -2994,7 +3151,9 @@ impl<E: Environment> HybridTable<E> {
             let root = env_cold_root(&prefix, &table);
             let store = EnvColdStore::new(env, root);
             let mut lh = Lakehouse::new(store);
-            let manifest = lh.resolve_manifest(COLD_TABLE, &target).map_err(cold_error)?;
+            let manifest = lh
+                .resolve_manifest(COLD_TABLE, &target)
+                .map_err(cold_error)?;
             let columns: Vec<(String, ColumnType)> = manifest
                 .schema
                 .iter()
@@ -3026,14 +3185,11 @@ impl<E: Environment> HybridTable<E> {
                     }
                     let mut idxs = Vec::with_capacity(names.len());
                     for name in names {
-                        let idx = columns
-                            .iter()
-                            .position(|(n, _)| n == name)
-                            .ok_or_else(|| {
-                                HybridError::Schema(
-                                    axion_schema::SchemaError::ColumnNotFound(name.clone()),
-                                )
-                            })?;
+                        let idx = columns.iter().position(|(n, _)| n == name).ok_or_else(|| {
+                            HybridError::Schema(axion_schema::SchemaError::ColumnNotFound(
+                                name.clone(),
+                            ))
+                        })?;
                         idxs.push(idx);
                     }
                     Some(idxs)
@@ -3069,6 +3225,65 @@ impl<E: Environment> HybridTable<E> {
         result
     }
 
+    /// Dry-run cold lakehouse retention plan. Never mutates objects; always protects the
+    /// active cold sidecar snapshot, branch/tag refs, and policy-protected snapshots.
+    pub fn cold_plan_retention(&mut self, policy: &RetentionPolicy) -> HybridResult<RetentionPlan> {
+        let mut policy = policy.clone();
+        if let Some(manifest) = &self.cold.manifest {
+            policy.protect_snapshots.insert(manifest.snapshot_id);
+        }
+        let prefix = self.prefix.clone();
+        let table = self.table.clone();
+        let plan = self.with_env(move |env| -> HybridResult<RetentionPlan> {
+            let root = env_cold_root(&prefix, &table);
+            let store = EnvColdStore::new(env, root);
+            let mut lh = Lakehouse::new(store);
+            lh.plan_retention(COLD_TABLE, &policy).map_err(cold_error)
+        })?;
+        self.cold.retention_plans += 1;
+        Ok(plan)
+    }
+
+    /// Dry-run alias for `prune_cold`.
+    pub fn prune_cold_dry_run(&mut self, policy: &RetentionPolicy) -> HybridResult<RetentionPlan> {
+        self.cold_plan_retention(policy)
+    }
+
+    /// Safely prunes unreachable/expired cold snapshots and their unique data/index objects.
+    /// Fails closed on corrupt manifests/refs and never deletes active cold sidecar snapshots,
+    /// branch heads, tag targets, or explicit protected snapshots.
+    pub fn prune_cold(&mut self, policy: &RetentionPolicy) -> HybridResult<RetentionReport> {
+        let mut policy = policy.clone();
+        if let Some(manifest) = &self.cold.manifest {
+            policy.protect_snapshots.insert(manifest.snapshot_id);
+        }
+        self.cold.cache.invalidate();
+        let prefix = self.prefix.clone();
+        let table = self.table.clone();
+        let report = self.with_env(move |env| -> HybridResult<RetentionReport> {
+            let root = env_cold_root(&prefix, &table);
+            let store = EnvColdStore::new(env, root);
+            let mut lh = Lakehouse::new(store);
+            lh.prune_retention(COLD_TABLE, &policy).map_err(cold_error)
+        })?;
+        self.cold.prunes += 1;
+        self.cold.pruned_snapshots += report.deleted_snapshots as u64;
+        self.cold.pruned_segments += report.deleted_segments as u64;
+        self.cold.reclaimed_bytes = self
+            .cold
+            .reclaimed_bytes
+            .saturating_add(report.bytes_reclaimed);
+        Ok(report)
+    }
+
+    /// Alias for [`Self::prune_cold`].
+    pub fn cold_prune_retention(
+        &mut self,
+        policy: &RetentionPolicy,
+    ) -> HybridResult<RetentionReport> {
+        self.prune_cold(policy)
+    }
+
     pub fn cold_create_tag(&mut self, tag: &str) -> HybridResult<()> {
         let snapshot_id = self
             .cold
@@ -3097,11 +3312,7 @@ impl<E: Environment> HybridTable<E> {
         })
     }
 
-    pub fn cold_create_branch(
-        &mut self,
-        branch: &str,
-        from: &ColdSnapshotRef,
-    ) -> HybridResult<()> {
+    pub fn cold_create_branch(&mut self, branch: &str, from: &ColdSnapshotRef) -> HybridResult<()> {
         self.cold.cache.invalidate();
         let prefix = self.prefix.clone();
         let table = self.table.clone();
@@ -3176,7 +3387,8 @@ impl<E: Environment> HybridTable<E> {
         let rows = self.engine.scan_table(&self.table)?;
         let current_schema_crc = schema_crc(&schema);
         let current_rows_col = schema_pairs(&schema);
-        let current_row_fingerprint = finish_row_fingerprint(rows_hash_state(&rows), rows.len() as u64);
+        let current_row_fingerprint =
+            finish_row_fingerprint(rows_hash_state(&rows), rows.len() as u64);
         let columns_match = manifest.columns == current_rows_col;
         let scan = self.cold_scan_rows_at(&ColdSnapshotRef::snapshot(manifest.snapshot_id))?;
         let cold_row_fingerprint =
@@ -3235,10 +3447,7 @@ impl<E: Environment> HybridTable<E> {
 
     /// Optional Parquet export of a cold lakehouse snapshot (feature `parquet`).
     #[cfg(feature = "parquet")]
-    pub fn export_cold_parquet(
-        &mut self,
-        r: &ColdSnapshotRef,
-    ) -> HybridResult<Vec<u8>> {
+    pub fn export_cold_parquet(&mut self, r: &ColdSnapshotRef) -> HybridResult<Vec<u8>> {
         let prefix = self.prefix.clone();
         let table = self.table.clone();
         let target = r.clone();

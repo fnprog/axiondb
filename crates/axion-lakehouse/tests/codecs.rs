@@ -109,6 +109,7 @@ fn manifest_and_index_roundtrip_and_corruption() {
             kind: MutationKind::Upsert,
             min_key: Some(vec![1, 2]),
             max_key: None,
+            stats: None,
         }],
         indexes: vec![axion_lakehouse::IndexRef {
             key: "tables/users/indexes/00000000000000000007.idx".to_string(),

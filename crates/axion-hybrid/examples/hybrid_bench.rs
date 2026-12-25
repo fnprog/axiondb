@@ -682,6 +682,16 @@ fn main() {
         incremental_ok,
         full_ok
     );
+    let warm_stats = hybrid.stats().expect("hybrid stats");
+    println!(
+        "warm_row_group_counters | segments={} segment_bytes={} warm_segments_pruned={} warm_row_groups_scanned={} warm_row_groups_pruned={} warm_columns_decoded={}",
+        warm_stats.manifest_segments,
+        warm_stats.manifest_segment_bytes,
+        warm_stats.warm_segments_pruned,
+        warm_stats.warm_row_groups_scanned,
+        warm_stats.warm_row_groups_pruned,
+        warm_stats.warm_columns_decoded
+    );
     if let Some(path) = json_out {
         let mut json = String::new();
         json.push_str(&format!(
