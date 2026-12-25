@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use axion_crypto::{CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider};
+use axion_crypto::{
+    CryptoAlgorithm, CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider, FipsAttestation,
+    FipsPolicy, HttpKmsProvider,
+};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::ldap::encode_filter;
 use axion_pgwire::{
@@ -92,6 +95,8 @@ pub struct ServeConfig {
     pub ldap_follow_referrals: bool,
     pub data_key_file: Option<PathBuf>,
     pub data_key_env: Option<String>,
+    pub data_cipher: Option<String>,
+    pub fips_mode: bool,
     pub require_auth: bool,
     pub api_keys_file: Option<PathBuf>,
     pub audit_file: Option<PathBuf>,
@@ -110,6 +115,14 @@ pub struct ServeConfig {
     pub online_backup_jobs_file: Option<PathBuf>,
     pub online_backup_key_file: Option<PathBuf>,
     pub online_backup_key_env: Option<String>,
+    pub online_backup_cipher: Option<String>,
+    pub online_backup_kms_url: Option<String>,
+    pub online_backup_kms_timeout_ms: Option<u64>,
+    pub online_backup_kms_token_env: Option<String>,
+    pub online_backup_fips_mode: bool,
+    pub online_backup_kms_attestation_provider: Option<String>,
+    pub online_backup_kms_attestation_module: Option<String>,
+    pub online_backup_kms_attestation_certificate: Option<String>,
     /// CLI-only escape hatch for non-loopback plaintext binds; never read from JSON.
     pub allow_insecure: bool,
     /// CLI-only path of the startup config file, if any (never read from JSON).
@@ -177,6 +190,8 @@ impl Default for ServeConfig {
             ldap_follow_referrals: false,
             data_key_file: None,
             data_key_env: None,
+            data_cipher: None,
+            fips_mode: false,
             require_auth: false,
             api_keys_file: None,
             audit_file: None,
@@ -195,6 +210,14 @@ impl Default for ServeConfig {
             online_backup_jobs_file: None,
             online_backup_key_file: None,
             online_backup_key_env: None,
+            online_backup_cipher: None,
+            online_backup_kms_url: None,
+            online_backup_kms_timeout_ms: None,
+            online_backup_kms_token_env: None,
+            online_backup_fips_mode: false,
+            online_backup_kms_attestation_provider: None,
+            online_backup_kms_attestation_module: None,
+            online_backup_kms_attestation_certificate: None,
             allow_insecure: false,
             config_path: None,
             reload_args: None,
@@ -205,6 +228,7 @@ impl Default for ServeConfig {
 pub struct PreparedServe {
     pub pg_config: PgServerConfig,
     pub data_key: Option<CryptoKey>,
+    pub data_algorithm: CryptoAlgorithm,
 }
 
 impl std::fmt::Debug for PreparedServe {
@@ -212,6 +236,7 @@ impl std::fmt::Debug for PreparedServe {
         f.debug_struct("PreparedServe")
             .field("pg_config", &self.pg_config)
             .field("data_key_configured", &self.data_key.is_some())
+            .field("data_algorithm", &self.data_algorithm)
             .finish()
     }
 }
@@ -776,6 +801,8 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                 cfg.data_key_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
             "data_key_env" => cfg.data_key_env = Some(json_string(&value, &key)?),
+            "data_cipher" => cfg.data_cipher = Some(json_string(&value, &key)?),
+            "fips_mode" => cfg.fips_mode = json_bool(&value, &key)?,
             "require_auth" => cfg.require_auth = json_bool(&value, &key)?,
             "api_keys_file" => {
                 cfg.api_keys_file = Some(PathBuf::from(json_string(&value, &key)?))
@@ -814,6 +841,30 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             }
             "online_backup_key_env" => {
                 cfg.online_backup_key_env = Some(json_string(&value, &key)?)
+            }
+            "online_backup_cipher" => {
+                cfg.online_backup_cipher = Some(json_string(&value, &key)?)
+            }
+            "online_backup_kms_url" => {
+                cfg.online_backup_kms_url = Some(json_string(&value, &key)?)
+            }
+            "online_backup_kms_timeout_ms" => {
+                cfg.online_backup_kms_timeout_ms = Some(json_u64(&value, &key)?)
+            }
+            "online_backup_kms_token_env" => {
+                cfg.online_backup_kms_token_env = Some(json_string(&value, &key)?)
+            }
+            "online_backup_fips_mode" => {
+                cfg.online_backup_fips_mode = json_bool(&value, &key)?
+            }
+            "online_backup_kms_attestation_provider" => {
+                cfg.online_backup_kms_attestation_provider = Some(json_string(&value, &key)?)
+            }
+            "online_backup_kms_attestation_module" => {
+                cfg.online_backup_kms_attestation_module = Some(json_string(&value, &key)?)
+            }
+            "online_backup_kms_attestation_certificate" => {
+                cfg.online_backup_kms_attestation_certificate = Some(json_string(&value, &key)?)
             }
             other => return Err(format!("unknown config key: {other}")),
         }
@@ -1139,6 +1190,10 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--data-key-env" => {
                 cfg.data_key_env = Some(require_value(args, &mut i, "--data-key-env")?)
             }
+            "--data-cipher" => {
+                cfg.data_cipher = Some(require_value(args, &mut i, "--data-cipher")?)
+            }
+            "--fips-mode" => cfg.fips_mode = true,
             "--require-auth" => cfg.require_auth = true,
             "--api-keys-file" => {
                 cfg.api_keys_file = Some(PathBuf::from(require_value(args, &mut i, "--api-keys-file")?))
@@ -1218,6 +1273,46 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--online-backup-key-env" => {
                 cfg.online_backup_key_env =
                     Some(require_value(args, &mut i, "--online-backup-key-env")?)
+            }
+            "--online-backup-cipher" => {
+                cfg.online_backup_cipher =
+                    Some(require_value(args, &mut i, "--online-backup-cipher")?)
+            }
+            "--online-backup-kms-url" => {
+                cfg.online_backup_kms_url =
+                    Some(require_value(args, &mut i, "--online-backup-kms-url")?)
+            }
+            "--online-backup-kms-timeout-ms" => {
+                let val = require_value(args, &mut i, "--online-backup-kms-timeout-ms")?;
+                cfg.online_backup_kms_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --online-backup-kms-timeout-ms value: {val}")
+                })?);
+            }
+            "--online-backup-kms-token-env" => {
+                cfg.online_backup_kms_token_env =
+                    Some(require_value(args, &mut i, "--online-backup-kms-token-env")?)
+            }
+            "--online-backup-fips-mode" => cfg.online_backup_fips_mode = true,
+            "--online-backup-kms-attestation-provider" => {
+                cfg.online_backup_kms_attestation_provider = Some(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-kms-attestation-provider",
+                )?)
+            }
+            "--online-backup-kms-attestation-module" => {
+                cfg.online_backup_kms_attestation_module = Some(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-kms-attestation-module",
+                )?)
+            }
+            "--online-backup-kms-attestation-certificate" => {
+                cfg.online_backup_kms_attestation_certificate = Some(require_value(
+                    args,
+                    &mut i,
+                    "--online-backup-kms-attestation-certificate",
+                )?)
             }
             "--allow-insecure" => cfg.allow_insecure = true,
             "-h" | "--help" => {
@@ -1959,6 +2054,42 @@ fn load_data_key(cfg: &ServeConfig) -> Result<Option<CryptoKey>, String> {
     load_data_key_sources(cfg.data_key_file.as_deref(), cfg.data_key_env.as_deref())
 }
 
+fn parse_cipher_option(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<CryptoAlgorithm, String> {
+    match raw {
+        None => Ok(CryptoAlgorithm::XChaCha20Poly1305),
+        Some(value) => CryptoAlgorithm::parse(value)
+            .map_err(|e| format!("invalid {field}: {e}")),
+    }
+}
+
+fn parse_online_backup_attestation(
+    cfg: &ServeConfig,
+) -> Result<Option<FipsAttestation>, String> {
+    match (
+        cfg.online_backup_kms_attestation_provider.as_deref(),
+        cfg.online_backup_kms_attestation_module.as_deref(),
+        cfg.online_backup_kms_attestation_certificate.as_deref(),
+    ) {
+        (Some(provider), Some(module), Some(certificate)) => {
+            let attestation = FipsAttestation::new(provider, module, certificate);
+            if !attestation.is_complete() {
+                return Err(
+                    "online_backup_kms_attestation_* fields must be non-empty".to_string(),
+                );
+            }
+            Ok(Some(attestation))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err(
+            "online_backup_kms_attestation_provider/module/certificate must be supplied together"
+                .to_string(),
+        ),
+    }
+}
+
 fn load_online_backup_config(
     cfg: &ServeConfig,
     data_key: Option<CryptoKey>,
@@ -1971,10 +2102,17 @@ fn load_online_backup_config(
             || cfg.online_backup_jobs_file.is_some()
             || cfg.online_backup_key_file.is_some()
             || cfg.online_backup_key_env.is_some()
+            || cfg.online_backup_cipher.is_some()
+            || cfg.online_backup_kms_url.is_some()
+            || cfg.online_backup_kms_timeout_ms.is_some()
+            || cfg.online_backup_kms_token_env.is_some()
+            || cfg.online_backup_fips_mode
+            || cfg.online_backup_kms_attestation_provider.is_some()
+            || cfg.online_backup_kms_attestation_module.is_some()
+            || cfg.online_backup_kms_attestation_certificate.is_some()
         {
             return Err(
-                "online_backup_prefix/online_backup_incremental/online_backup_async/online_backup_max_jobs/online_backup_jobs_file/online_backup_key_* require online_backup_repo"
-                    .to_string(),
+                "online_backup_* options require online_backup_repo".to_string(),
             );
         }
         return Ok(None);
@@ -2024,37 +2162,104 @@ fn load_online_backup_config(
     if prefix.is_empty() {
         return Err("online_backup_prefix must not be empty".to_string());
     }
+    let backup_algorithm =
+        parse_cipher_option(cfg.online_backup_cipher.as_deref(), "online_backup_cipher")?;
+    let attestation = parse_online_backup_attestation(cfg)?;
+    let key_source_count = usize::from(cfg.online_backup_key_file.is_some())
+        + usize::from(cfg.online_backup_key_env.is_some())
+        + usize::from(cfg.online_backup_kms_url.is_some());
+    if key_source_count > 1 {
+        return Err(
+            "specify only one of online_backup_key_file, online_backup_key_env, or online_backup_kms_url"
+                .to_string(),
+        );
+    }
+    if cfg.online_backup_fips_mode {
+        if cfg.online_backup_kms_url.is_none() {
+            return Err(
+                "online_backup_fips_mode requires online_backup_kms_url with an operator-attested external KMS/HSM provider; software key files/env are not FIPS-attested"
+                    .to_string(),
+            );
+        }
+        if backup_algorithm != CryptoAlgorithm::Aes256Gcm {
+            return Err(
+                "online_backup_fips_mode requires online_backup_cipher aes-256-gcm".to_string(),
+            );
+        }
+        if attestation.is_none() {
+            return Err(
+                "online_backup_fips_mode requires online_backup_kms_attestation_provider/module/certificate"
+                    .to_string(),
+            );
+        }
+    } else if cfg.online_backup_kms_url.is_none() && attestation.is_some() {
+        return Err(
+            "online_backup_kms_attestation_* options require online_backup_kms_url".to_string(),
+        );
+    }
     let provider: Option<Arc<dyn axion_crypto::KeyProvider>> =
-        match (&cfg.online_backup_key_file, &cfg.online_backup_key_env) {
-            (Some(_), Some(_)) => {
-                return Err(
-                    "specify only one of online_backup_key_file or online_backup_key_env"
-                        .to_string(),
-                )
+        if let Some(path) = &cfg.online_backup_key_file {
+            if path.as_os_str().is_empty() {
+                return Err("online_backup_key_file must not be empty".to_string());
             }
-            (Some(path), None) => {
-                if path.as_os_str().is_empty() {
-                    return Err("online_backup_key_file must not be empty".to_string());
-                }
-                let provider = FileKeyProvider::from_path(path.to_string_lossy().into_owned())
-                    .map_err(|err| {
+            let provider = FileKeyProvider::from_path(path.to_string_lossy().into_owned())
+                .map_err(|err| {
                     format!(
                         "invalid online_backup_key_file {}: {err}",
                         path.display()
                     )
-                })?;
-                Some(Arc::new(provider))
+                })?
+                .with_algorithm(backup_algorithm);
+            Some(Arc::new(provider))
+        } else if let Some(var) = &cfg.online_backup_key_env {
+            if var.is_empty() {
+                return Err("online_backup_key_env must not be empty".to_string());
             }
-            (None, Some(var)) => {
+            let provider = EnvKeyProvider::from_env(var.clone())
+                .map_err(|err| format!("invalid online_backup_key_env {var}: {err}"))?
+                .with_algorithm(backup_algorithm);
+            Some(Arc::new(provider))
+        } else if let Some(url) = &cfg.online_backup_kms_url {
+            if url.trim().is_empty() {
+                return Err("online_backup_kms_url must not be empty".to_string());
+            }
+            let mut provider = HttpKmsProvider::new(
+                url,
+                backup_algorithm,
+                cfg.online_backup_kms_timeout_ms,
+            )
+            .map_err(|err| format!("invalid online_backup_kms_url: {err}"))?;
+            if let Some(var) = &cfg.online_backup_kms_token_env {
                 if var.is_empty() {
-                    return Err("online_backup_key_env must not be empty".to_string());
+                    return Err("online_backup_kms_token_env must not be empty".to_string());
                 }
-                let provider = EnvKeyProvider::from_env(var.clone()).map_err(|err| {
-                    format!("invalid online_backup_key_env {var}: {err}")
+                let token = std::env::var(var).map_err(|_| {
+                    format!(
+                        "environment variable {var} for online_backup_kms_token_env is not set"
+                    )
                 })?;
-                Some(Arc::new(provider))
+                if token.is_empty() {
+                    return Err(format!(
+                        "environment variable {var} for online_backup_kms_token_env is empty"
+                    ));
+                }
+                provider = provider.with_bearer_token(token);
             }
-            (None, None) => None,
+            if let Some(attestation) = attestation {
+                provider = provider.with_fips_attestation(attestation);
+            }
+            if cfg.online_backup_fips_mode {
+                provider = provider.with_policy(FipsPolicy::fips_strict());
+            }
+            Some(Arc::new(provider))
+        } else {
+            if cfg.online_backup_cipher.is_some() {
+                return Err(
+                    "online_backup_cipher requires online_backup_key_file, online_backup_key_env, or online_backup_kms_url"
+                        .to_string(),
+                );
+            }
+            None
         };
     let max_jobs = match cfg.online_backup_max_jobs {
         Some(0) => return Err("online_backup_max_jobs must be > 0".to_string()),
@@ -2436,12 +2641,23 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
+    let data_algorithm = parse_cipher_option(cfg.data_cipher.as_deref(), "data_cipher")?;
+    if cfg.fips_mode {
+        return Err(
+            "fips_mode is enabled but serve data encryption uses raw keys/plaintext which are not provider-attested; fips_strict requires an attested external KMS/HSM path (online backup KMS path is configured separately via online_backup_fips_mode) and fails closed"
+                .to_string(),
+        );
+    }
     pg = validate_and_apply_ops_config(cfg, pg)?;
     if let Some(online) = load_online_backup_config(cfg, data_key)? {
         pg = pg.with_online_backup(online);
     }
 
-    Ok(PreparedServe { pg_config: pg, data_key })
+    Ok(PreparedServe {
+        pg_config: pg,
+        data_key,
+        data_algorithm,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2464,6 +2680,8 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(admin_addr);
     check_immutable!(data_key_file);
     check_immutable!(data_key_env);
+    check_immutable!(data_cipher);
+    check_immutable!(fips_mode);
     check_immutable!(api_keys_file);
     check_immutable!(audit_file);
     check_immutable!(quota_file);
@@ -2481,6 +2699,14 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(online_backup_jobs_file);
     check_immutable!(online_backup_key_file);
     check_immutable!(online_backup_key_env);
+    check_immutable!(online_backup_cipher);
+    check_immutable!(online_backup_kms_url);
+    check_immutable!(online_backup_kms_timeout_ms);
+    check_immutable!(online_backup_kms_token_env);
+    check_immutable!(online_backup_fips_mode);
+    check_immutable!(online_backup_kms_attestation_provider);
+    check_immutable!(online_backup_kms_attestation_module);
+    check_immutable!(online_backup_kms_attestation_certificate);
     check_immutable!(allow_insecure);
     if changed.is_empty() {
         Ok(())
@@ -2522,7 +2748,8 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
                 .map_err(|e| format!("failed to open data directory {}: {e}", cfg.data_dir.display()))?;
-            let encrypted = EncryptedEnv::new(env, key);
+            let encrypted =
+                EncryptedEnv::new_with_algorithm(env, key, prepared.data_algorithm);
             serve_with_env(
                 encrypted,
                 cfg,
@@ -4469,4 +4696,77 @@ mod tests {
         assert_env::<OsEnv>();
         let _ = Value::Text("ok".into());
     }
+    #[test]
+    fn data_cipher_and_fips_mode_wiring_fails_closed() {
+        let dir = TempDir::new("cipher-fips");
+        let key_file = write_file(&dir, "data.key", "11".repeat(32).as_bytes());
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.data_key_file = Some(key_file.clone());
+        cfg.data_cipher = Some("aes-256-gcm".into());
+        let prepared = prepare_serve(&cfg).unwrap();
+        assert_eq!(prepared.data_algorithm, CryptoAlgorithm::Aes256Gcm);
+        assert!(prepared.data_key.is_some());
+
+        let mut bad = cfg.clone();
+        bad.data_cipher = Some("rot13".into());
+        assert!(prepare_serve(&bad)
+            .unwrap_err()
+            .contains("invalid data_cipher"));
+
+        let mut fips = cfg.clone();
+        fips.fips_mode = true;
+        let err = prepare_serve(&fips).unwrap_err();
+        assert!(err.contains("fips_mode"), "{err}");
+        assert!(err.contains("not provider-attested"), "{err}");
+
+        let json = format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"data_key_file":{},"data_cipher":"aes-256-gcm","fips_mode":true,"online_backup_repo":{},"online_backup_cipher":"aes-256-gcm","online_backup_kms_url":"http://127.0.0.1:1","online_backup_fips_mode":true,"online_backup_kms_attestation_provider":"p","online_backup_kms_attestation_module":"m","online_backup_kms_attestation_certificate":"c"}}"#,
+            serde_json_string(dir.path().join("data").to_str().unwrap()),
+            serde_json_string(key_file.to_str().unwrap()),
+            serde_json_string(dir.path().join("repo").to_str().unwrap()),
+        );
+        let cfg_path = write_file(&dir, "cipher-fips.json", json.as_bytes());
+        let parsed = parse_serve_args(&[
+            "--config".to_string(),
+            cfg_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(parsed.fips_mode);
+        assert_eq!(parsed.data_cipher.as_deref(), Some("aes-256-gcm"));
+        assert!(parsed.online_backup_fips_mode);
+        assert_eq!(parsed.online_backup_cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(
+            parsed.online_backup_kms_url.as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+
+        let mut online = cfg.clone();
+        online.fips_mode = false;
+        online.online_backup_repo = Some(dir.path().join("repo"));
+        online.online_backup_fips_mode = true;
+        assert!(prepare_serve(&online)
+            .unwrap_err()
+            .contains("online_backup_fips_mode requires online_backup_kms_url"));
+        online.online_backup_kms_url = Some("http://127.0.0.1:1".into());
+        assert!(prepare_serve(&online)
+            .unwrap_err()
+            .contains("online_backup_cipher aes-256-gcm"));
+        online.online_backup_cipher = Some("aes-256-gcm".into());
+        assert!(prepare_serve(&online)
+            .unwrap_err()
+            .contains("online_backup_kms_attestation_provider/module/certificate"));
+        online.online_backup_kms_attestation_provider = Some("provider".into());
+        online.online_backup_kms_attestation_module = Some("module".into());
+        online.online_backup_kms_attestation_certificate = Some("cert".into());
+        let prepared = prepare_serve(&online).unwrap();
+        assert!(prepared.pg_config.online_backup.is_some());
+
+        let mut soft_fips = cfg.clone();
+        soft_fips.online_backup_repo = Some(dir.path().join("repo-soft"));
+        soft_fips.online_backup_fips_mode = true;
+        assert!(prepare_serve(&soft_fips)
+            .unwrap_err()
+            .contains("online_backup_fips_mode requires online_backup_kms_url"));
+    }
+
 }

@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use axion_crypto::EncryptedEnv;
+use axion_crypto::{CryptoAlgorithm, EncryptedEnv};
 use axion_hal::{Environment, OsEnv};
 use axion_schema::{QueryResult, TableEngine, Value};
 
@@ -438,4 +438,98 @@ fn serde_json_string(raw: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[test]
+fn rekey_migrates_between_xchacha_and_aes_data_ciphers() {
+    let base = unique_base("cipher");
+    let _guard = TempDirGuard(base.clone());
+    let src = base.join("src");
+    let out_aes = base.join("out-aes");
+    let out_back = base.join("out-back");
+    let key = [0x71u8; 32];
+    let key2 = [0x72u8; 32];
+    make_encrypted_data(&src, key);
+    let src_old = write_key(&base, "src.key", &key);
+    let new_key_file = write_key(&base, "new.key", &key2);
+
+    let out = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        out_aes.to_str().unwrap(),
+        "--old-data-key-file",
+        src_old.to_str().unwrap(),
+        "--new-data-key-file",
+        new_key_file.to_str().unwrap(),
+        "--data-cipher",
+        "aes-256-gcm",
+    ]);
+    assert!(
+        out.status.success(),
+        "aes rekey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let aes_files = raw_files(&out_aes);
+    assert!(!aes_files.is_empty());
+    for (name, bytes) in &aes_files {
+        assert_eq!(&bytes[0..4], b"FEXA", "unexpected magic in {name}");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+    }
+    let mut env = EncryptedEnv::new_with_algorithm(
+        OsEnv::new(out_aes.clone()).unwrap(),
+        key2,
+        CryptoAlgorithm::Aes256Gcm,
+    );
+    assert_eq!(
+        query_items(&mut env),
+        vec![
+            (1, "alpha".to_string()),
+            (2, "beta".to_string()),
+            (3, "gamma".to_string()),
+        ]
+    );
+
+    let back_old = write_key(&base, "back-old.key", &key2);
+    let back_new = write_key(&base, "back-new.key", &key);
+    let out = run_cli(&[
+        "rekey",
+        "--data-dir",
+        out_aes.to_str().unwrap(),
+        "--out",
+        out_back.to_str().unwrap(),
+        "--old-data-key-file",
+        back_old.to_str().unwrap(),
+        "--new-data-key-file",
+        back_new.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "back rekey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (_name, bytes) in raw_files(&out_back) {
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+    }
+    let mut env = EncryptedEnv::new(OsEnv::new(out_back.clone()).unwrap(), key);
+    assert_eq!(query_items(&mut env).len(), 3);
+
+    let fips_out = base.join("fips-out");
+    let out = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        fips_out.to_str().unwrap(),
+        "--old-data-key-file",
+        src_old.to_str().unwrap(),
+        "--new-data-key-file",
+        new_key_file.to_str().unwrap(),
+        "--data-cipher",
+        "aes-256-gcm",
+        "--fips-mode",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fips-mode"));
 }
