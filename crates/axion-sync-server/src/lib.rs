@@ -22,12 +22,18 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod env;
 mod json;
+mod tls;
 mod ws;
+#[cfg(feature = "bridge")]
+pub mod bridge;
 #[cfg(test)]
 mod search_tests;
 
-use axion_hal::{Environment, OsEnv};
+pub use axion_crypto::CryptoAlgorithm;
+use axion_crypto::CryptoKey;
+use axion_hal::Environment;
 use axion_schema::Value;
 use axion_search::sql::{parse_filter_expression, validate_index_name};
 use axion_search::{
@@ -35,12 +41,31 @@ use axion_search::{
     SearchQuery,
 };
 use axion_sync::{
-    decode_message, encode_message, ChunkAssembler, MergeStrategy, SyncAuthority,
+    decode_message, encode_message, ChunkAssembler, MergeStrategy, RowImage, SyncAuthority,
+    SyncMessage,
 };
+use env::ServerEnv;
 use json::Json;
+pub use tls::SyncTls;
+
+/// Optional SQL mirror hook; implemented by [`bridge::SqlSyncMirror`].
+pub trait SyncMirror: Send + Sync {
+    /// Loads an existing SQL mirror snapshot (for restore when authority is empty).
+    fn load_snapshot(&self) -> Result<Option<(u64, Vec<RowImage>)>, String> {
+        Ok(None)
+    }
+    /// Replaces the SQL mirror with the full authority snapshot.
+    fn reconcile(&self, seq: u64, rows: &[RowImage]) -> Result<(), String>;
+    /// Applies touched accepted post-images at authority `seq`.
+    fn apply(&self, seq: u64, rows: &[RowImage]) -> Result<(), String>;
+    /// Returns Err if the mirror cannot accept writes (for example HA standby).
+    fn ensure_writable(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 /// Configuration for [`SyncServer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SyncServerConfig {
     /// Listen address (`host:port`, port 0 for ephemeral).
     pub addr: String,
@@ -48,6 +73,31 @@ pub struct SyncServerConfig {
     pub data_dir: PathBuf,
     /// Static file root for the example web client (`/` redirects to `/examples/sync-notes/`).
     pub static_root: PathBuf,
+    /// Optional bearer token required for every endpoint except `GET /health`.
+    pub auth_token: Option<String>,
+    /// Optional TLS configuration; when set the listener serves TLS only.
+    pub tls: Option<SyncTls>,
+    /// Optional at-rest encryption key for the authority store and search snapshots.
+    pub data_key: Option<CryptoKey>,
+    /// Cipher used when `data_key` is set.
+    pub data_algorithm: CryptoAlgorithm,
+    /// Optional SQL `TableEngine` mirror.
+    pub mirror: Option<Arc<dyn SyncMirror>>,
+}
+
+impl std::fmt::Debug for SyncServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncServerConfig")
+            .field("addr", &self.addr)
+            .field("data_dir", &self.data_dir)
+            .field("static_root", &self.static_root)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("tls", &self.tls)
+            .field("data_key", &self.data_key.as_ref().map(|_| "<redacted>"))
+            .field("data_algorithm", &self.data_algorithm)
+            .field("mirror", &self.mirror.is_some())
+            .finish()
+    }
 }
 
 impl Default for SyncServerConfig {
@@ -56,6 +106,11 @@ impl Default for SyncServerConfig {
             addr: "127.0.0.1:8787".to_string(),
             data_dir: PathBuf::from("./axion_sync_data"),
             static_root: PathBuf::from("."),
+            auth_token: None,
+            tls: None,
+            data_key: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            mirror: None,
         }
     }
 }
@@ -88,17 +143,74 @@ impl SyncServer {
     }
 
     fn bind_with_flag(config: SyncServerConfig, flag: Arc<AtomicBool>) -> io::Result<Self> {
-        let mut env = OsEnv::new(config.data_dir.clone())
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to open data dir: {err}")))?;
-        let mut authority = SyncAuthority::open(&mut env, "sync_auth")
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to open authority store: {err}")))?;
-        authority
-            .set_merge_strategy("notes", "likes", MergeStrategy::Counter)
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to configure merge strategy: {err}")))?;
+        fn other(msg: impl Into<String>) -> io::Error {
+            io::Error::new(io::ErrorKind::InvalidData, msg.into())
+        }
+        if let Some(token) = &config.auth_token {
+            if token.is_empty() {
+                return Err(other("sync auth_token must not be empty"));
+            }
+        }
+        let tls = config.tls.as_ref().map(SyncTls::server_config);
+        let auth_hash = config.auth_token.as_deref().map(hash_token);
 
         let listener = TcpListener::bind(&config.addr)?;
         let local_addr = listener.local_addr()?;
+        if !local_addr.ip().is_loopback() && auth_hash.is_none() && tls.is_none() {
+            return Err(other(
+                "refusing non-loopback sync listener without auth_token or TLS",
+            ));
+        }
         listener.set_nonblocking(true)?;
+
+        let mut env = ServerEnv::open(
+            &config.data_dir,
+            config.data_key,
+            config.data_algorithm,
+        )?;
+        let mut authority = SyncAuthority::open(&mut env, "sync_auth")
+            .map_err(|err| other(format!("failed to open authority store: {err}")))?;
+        authority
+            .set_merge_strategy("notes", "likes", MergeStrategy::Counter)
+            .map_err(|err| other(format!("failed to configure merge strategy: {err}")))?;
+
+        if let Some(mirror) = &config.mirror {
+            let sql_snapshot = mirror
+                .load_snapshot()
+                .map_err(|err| other(format!("failed to read SQL sync mirror: {err}")))?;
+            if authority.seq() == 0 {
+                if let Some((seq, rows)) = sql_snapshot.as_ref() {
+                    if *seq > 0 {
+                        authority
+                            .import_snapshot(*seq, rows.clone())
+                            .map_err(|err| other(format!("failed to restore authority from SQL mirror: {err}")))?;
+                    }
+                }
+            }
+            let rows = authority
+                .all_rows()
+                .map_err(|err| other(format!("failed to snapshot authority for SQL mirror: {err}")))?;
+            let seq = authority.seq();
+            if let Some((sql_seq, sql_rows)) = sql_snapshot.as_ref() {
+                if *sql_seq > seq {
+                    return Err(other(format!(
+                        "SQL sync mirror seq {sql_seq} is ahead of authority seq {seq}; refusing to reconcile"
+                    )));
+                }
+                if *sql_seq == seq {
+                    let mut normalized = sql_rows.clone();
+                    normalized.sort_by(|a, b| a.key.cmp(&b.key));
+                    if normalized != rows {
+                        return Err(other(format!(
+                            "SQL sync mirror diverges from authority at seq {seq}"
+                        )));
+                    }
+                }
+            }
+            mirror
+                .reconcile(seq, &rows)
+                .map_err(|err| other(format!("initial SQL sync mirror reconcile failed: {err}")))?;
+        }
 
         let state = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
@@ -110,6 +222,12 @@ impl SyncServer {
             shutdown: Arc::clone(&flag),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
+            tls,
+            auth_hash,
+            data_key: config.data_key,
+            data_algorithm: config.data_algorithm,
+            mirror: config.mirror,
+            mirror_error: Mutex::new(None),
         });
         let accept_state = Arc::clone(&state);
         let accept_flag = Arc::clone(&flag);
@@ -250,7 +368,7 @@ fn decode_batch(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 struct Server {
-    authority: Arc<Mutex<SyncAuthority<OsEnv>>>,
+    authority: Arc<Mutex<SyncAuthority<ServerEnv>>>,
     chunks: Mutex<ChunkAssembler>,
     sse_subscribers: Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
     static_root: PathBuf,
@@ -259,6 +377,56 @@ struct Server {
     shutdown: Arc<AtomicBool>,
     active: Mutex<usize>,
     active_cv: Condvar,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    auth_hash: Option<[u8; 32]>,
+    data_key: Option<CryptoKey>,
+    data_algorithm: CryptoAlgorithm,
+    mirror: Option<Arc<dyn SyncMirror>>,
+    mirror_error: Mutex<Option<String>>,
+}
+
+fn hash_token(token: &str) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn token_matches(expected: &[u8; 32], candidate: &str) -> bool {
+    let actual = hash_token(candidate);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(actual.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+impl Server {
+    fn authorized(&self, headers: &BTreeMap<String, String>) -> bool {
+        let Some(expected) = &self.auth_hash else {
+            return true;
+        };
+        let Some(value) = headers.get("authorization") else {
+            return false;
+        };
+        let mut parts = value.split_whitespace();
+        let scheme = parts.next().unwrap_or("");
+        let token = parts.next().unwrap_or("");
+        if !scheme.eq_ignore_ascii_case("bearer")
+            || token.is_empty()
+            || parts.next().is_some()
+        {
+            return false;
+        }
+        token_matches(expected, token)
+    }
+
+    fn mirror_degraded(&self) -> Option<String> {
+        self.mirror_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
 }
 
 struct ActiveGuard<'a>(&'a Server);
@@ -281,13 +449,22 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
+fn handle_connection(stream: TcpStream, server: Arc<Server>) {
     let _active = ActiveGuard::new(&server);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = match stream.try_clone() {
-        Ok(clone) => BufReader::new(clone),
-        Err(_) => return,
-    };
+    if let Some(tls) = server.tls.clone() {
+        let Ok(conn) = rustls::ServerConnection::new(tls) else {
+            return;
+        };
+        let tls_stream = rustls::StreamOwned::new(conn, stream);
+        handle_http(tls_stream, &server);
+    } else {
+        handle_http(stream, &server);
+    }
+}
+
+fn handle_http<S: Read + Write>(stream: S, server: &Server) {
+    let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return;
@@ -314,12 +491,29 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
         }
     }
     let path = target.split('?').next().unwrap_or("/");
+    let public = (method == "GET" && path == "/health") || method == "OPTIONS";
+    if !public && !server.authorized(&headers) {
+        respond(
+            &mut reader.get_mut(),
+            "401 Unauthorized",
+            "application/json",
+            b"{\"error\":\"unauthorized\"}",
+            &[("WWW-Authenticate", "Bearer")],
+        );
+        return;
+    }
     if method == "GET" && path == "/ws" {
-        ws::handle_websocket(&mut stream, &mut reader, &server, &headers);
+        ws::handle_websocket(&mut reader, server, &headers);
         return;
     }
     if content_length > 16 * 1024 * 1024 {
-        respond(&mut stream, "413 Payload Too Large", "text/plain", b"payload too large", &[]);
+        respond(
+            &mut reader.get_mut(),
+            "413 Payload Too Large",
+            "text/plain",
+            b"payload too large",
+            &[],
+        );
         return;
     }
     let mut body = vec![0u8; content_length];
@@ -327,34 +521,133 @@ fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
         return;
     }
     if method == "OPTIONS" {
-        respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
+        respond(
+            &mut reader.get_mut(),
+            "204 No Content",
+            "text/plain",
+            b"",
+            &[],
+        );
         return;
     }
+    let stream = reader.get_mut();
     match (method.as_str(), path) {
-        ("POST", "/sync") => handle_sync(&mut stream, &server, &body),
-        ("POST", "/sync/chunked") => handle_sync_chunked(&mut stream, &server, &body),
-        ("GET", "/sync/sse") => handle_sse(&mut stream, &server),
-        ("GET", "/health") => handle_health(&mut stream, &server),
-        ("POST", "/search/index") => handle_search_index(&mut stream, &server, &body),
-        ("POST", "/search/upsert") => handle_search_upsert(&mut stream, &server, &body),
-        ("POST", "/search/delete") => handle_search_delete(&mut stream, &server, &body),
-        ("POST", "/search/query") => handle_search_query(&mut stream, &server, &body),
-        ("GET", "/search/indexes") => handle_search_indexes(&mut stream, &server),
-        ("GET", "/") => {
-            respond(
-                &mut stream,
-                "302 Found",
-                "text/plain",
-                b"",
-                &[("Location", "/examples/sync-notes/")],
-            );
-        }
-        ("GET", _) => handle_static(&mut stream, &server.static_root, path),
-        _ => respond(&mut stream, "405 Method Not Allowed", "text/plain", b"method not allowed", &[]),
+        ("POST", "/sync") => handle_sync(stream, server, &body),
+        ("POST", "/sync/chunked") => handle_sync_chunked(stream, server, &body),
+        ("GET", "/sync/sse") => handle_sse(stream, server),
+        ("GET", "/health") => handle_health(stream, server),
+        ("POST", "/search/index") => handle_search_index(stream, server, &body),
+        ("POST", "/search/upsert") => handle_search_upsert(stream, server, &body),
+        ("POST", "/search/delete") => handle_search_delete(stream, server, &body),
+        ("POST", "/search/query") => handle_search_query(stream, server, &body),
+        ("GET", "/search/indexes") => handle_search_indexes(stream, server),
+        ("GET", "/") => respond(
+            stream,
+            "302 Found",
+            "text/plain",
+            b"",
+            &[("Location", "/examples/sync-notes/")],
+        ),
+        ("GET", _) => handle_static(stream, &server.static_root, path),
+        _ => respond(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"method not allowed",
+            &[],
+        ),
     }
 }
 
-fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+enum BatchError {
+    Sync(String),
+    Mirror(String),
+    Degraded(String),
+}
+
+fn process_sync_messages(
+    server: &Server,
+    messages: Vec<SyncMessage>,
+) -> Result<Vec<Vec<u8>>, BatchError> {
+    if let Some(err) = server.mirror_degraded() {
+        return Err(BatchError::Degraded(err));
+    }
+    if let Some(mirror) = &server.mirror {
+        if messages
+            .iter()
+            .any(|msg| matches!(msg, SyncMessage::Commit(_)))
+        {
+            if let Err(err) = mirror.ensure_writable() {
+                return Err(BatchError::Degraded(err));
+            }
+        }
+    }
+    let (replies, mirror_rows, seq, sync_err) = {
+        let mut authority = server
+            .authority
+            .lock()
+            .map_err(|_| BatchError::Mirror("authority mutex poisoned".to_string()))?;
+        let mut replies = Vec::new();
+        let mut mirror_rows = Vec::new();
+        let mut sync_err = None;
+        for msg in messages {
+            match authority.handle_message(msg) {
+                Ok(out) => {
+                    for reply in out {
+                        if let SyncMessage::Rows { rows, through: None } = &reply {
+                            mirror_rows.extend(rows.iter().cloned());
+                        }
+                        replies.push(encode_message(&reply));
+                    }
+                }
+                Err(err) => {
+                    sync_err = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+        (replies, mirror_rows, authority.seq(), sync_err)
+    };
+    if let Some(mirror) = &server.mirror {
+        if !mirror_rows.is_empty() {
+            if let Err(err) = mirror.apply(seq, &mirror_rows) {
+                if let Ok(mut slot) = server.mirror_error.lock() {
+                    *slot = Some(err.clone());
+                }
+                return Err(BatchError::Mirror(err));
+            }
+        }
+    }
+    if let Some(err) = sync_err {
+        return Err(BatchError::Sync(err));
+    }
+    Ok(replies)
+}
+
+fn respond_batch_error<W: Write>(stream: &mut W, err: BatchError) {
+    match err {
+        BatchError::Sync(msg) => {
+            respond(
+                stream,
+                "400 Bad Request",
+                "text/plain",
+                format!("sync error: {msg}").as_bytes(),
+                &[],
+            );
+        }
+        BatchError::Mirror(msg) | BatchError::Degraded(msg) => {
+            respond(
+                stream,
+                "500 Internal Server Error",
+                "text/plain",
+                format!("sync mirror error: {msg}").as_bytes(),
+                &[],
+            );
+        }
+    }
+}
+
+fn handle_sync<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let frames = match decode_batch(body) {
         Ok(frames) => frames,
         Err(err) => {
@@ -378,35 +671,13 @@ fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
             }
         }
     }
-    let mut replies = Vec::new();
-    {
-        let mut authority = match server.authority.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
-                return;
-            }
-        };
-        for msg in messages {
-            match authority.handle_message(msg) {
-                Ok(out) => {
-                    for reply in out {
-                        replies.push(encode_message(&reply));
-                    }
-                }
-                Err(err) => {
-                    respond(
-                        stream,
-                        "400 Bad Request",
-                        "text/plain",
-                        format!("sync error: {err}").as_bytes(),
-                        &[],
-                    );
-                    return;
-                }
-            }
+    let replies = match process_sync_messages(server, messages) {
+        Ok(replies) => replies,
+        Err(err) => {
+            respond_batch_error(stream, err);
+            return;
         }
-    }
+    };
     let body = encode_batch(&replies);
     broadcast_sse(server, &body);
     respond(
@@ -429,7 +700,7 @@ fn broadcast_sse(server: &Server, body: &[u8]) {
     subscribers.retain(|tx| tx.send(body.to_vec()).is_ok());
 }
 
-fn handle_sse(stream: &mut TcpStream, server: &Server) {
+fn handle_sse<W: Write>(stream: &mut W, server: &Server) {
     let (tx, rx) = mpsc::channel();
     {
         let mut subscribers = match server.sse_subscribers.lock() {
@@ -460,7 +731,7 @@ fn handle_sse(stream: &mut TcpStream, server: &Server) {
     }
 }
 
-fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+fn handle_sync_chunked<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let frames = match decode_batch(body) {
         Ok(frames) => frames,
         Err(err) => {
@@ -473,7 +744,13 @@ fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
         let mut assembler = match server.chunks.lock() {
             Ok(guard) => guard,
             Err(_) => {
-                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                respond(
+                    stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    b"lock poisoned",
+                    &[],
+                );
                 return;
             }
         };
@@ -514,35 +791,13 @@ fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
             }
         }
     }
-    let mut replies = Vec::new();
-    {
-        let mut authority = match server.authority.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
-                return;
-            }
-        };
-        for msg in messages {
-            match authority.handle_message(msg) {
-                Ok(out) => {
-                    for reply in out {
-                        replies.push(encode_message(&reply));
-                    }
-                }
-                Err(err) => {
-                    respond(
-                        stream,
-                        "400 Bad Request",
-                        "text/plain",
-                        format!("sync error: {err}").as_bytes(),
-                        &[],
-                    );
-                    return;
-                }
-            }
+    let replies = match process_sync_messages(server, messages) {
+        Ok(replies) => replies,
+        Err(err) => {
+            respond_batch_error(stream, err);
+            return;
         }
-    }
+    };
     let body = encode_batch(&replies);
     broadcast_sse(server, &body);
     respond(
@@ -581,7 +836,7 @@ impl ApiError {
     }
 }
 
-fn respond_api_error(stream: &mut TcpStream, err: ApiError) {
+fn respond_api_error<W: Write>(stream: &mut W, err: ApiError) {
     let mut map = BTreeMap::new();
     map.insert("error".to_string(), Json::Str(err.message().to_string()));
     let body = Json::Obj(map).render();
@@ -594,7 +849,7 @@ fn respond_api_error(stream: &mut TcpStream, err: ApiError) {
     );
 }
 
-fn respond_json(stream: &mut TcpStream, value: Json) {
+fn respond_json<W: Write>(stream: &mut W, value: Json) {
     let body = value.render();
     respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
 }
@@ -624,12 +879,12 @@ fn search_snapshot_path(name: &str) -> String {
     format!("search_{name}.snap")
 }
 
-fn open_search_env(server: &Server) -> Result<OsEnv, ApiError> {
-    OsEnv::new(server.data_dir.clone())
+fn open_search_env(server: &Server) -> Result<ServerEnv, ApiError> {
+    ServerEnv::open(&server.data_dir, server.data_key, server.data_algorithm)
         .map_err(|e| ApiError::Internal(format!("failed to open data dir: {e}")))
 }
 
-fn load_search_index(env: &mut OsEnv, name: &str) -> Result<SearchIndex, ApiError> {
+fn load_search_index(env: &mut ServerEnv, name: &str) -> Result<SearchIndex, ApiError> {
     let path = search_snapshot_path(name);
     if !env.file_exists(&path) {
         return Err(ApiError::NotFound(format!(
@@ -643,7 +898,7 @@ fn load_search_index(env: &mut OsEnv, name: &str) -> Result<SearchIndex, ApiErro
 }
 
 fn save_search_index(
-    env: &mut OsEnv,
+    env: &mut ServerEnv,
     name: &str,
     index: &SearchIndex,
 ) -> Result<(), ApiError> {
@@ -720,7 +975,7 @@ fn parse_metric_field(value: &Json) -> Result<DistanceMetric, ApiError> {
     }
 }
 
-fn handle_search_index(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+fn handle_search_index<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let result = (|| -> Result<Json, ApiError> {
         let map = parse_body_object(body)?;
         let name = request_index(&map)?;
@@ -804,7 +1059,7 @@ fn handle_search_index(stream: &mut TcpStream, server: &Server, body: &[u8]) {
     }
 }
 
-fn handle_search_upsert(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+fn handle_search_upsert<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let result = (|| -> Result<Json, ApiError> {
         let map = parse_body_object(body)?;
         let name = request_index(&map)?;
@@ -862,7 +1117,7 @@ fn handle_search_upsert(stream: &mut TcpStream, server: &Server, body: &[u8]) {
     }
 }
 
-fn handle_search_delete(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+fn handle_search_delete<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let result = (|| -> Result<Json, ApiError> {
         let map = parse_body_object(body)?;
         let name = request_index(&map)?;
@@ -890,7 +1145,7 @@ fn handle_search_delete(stream: &mut TcpStream, server: &Server, body: &[u8]) {
     }
 }
 
-fn handle_search_query(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+fn handle_search_query<W: Write>(stream: &mut W, server: &Server, body: &[u8]) {
     let result = (|| -> Result<Json, ApiError> {
         let map = parse_body_object(body)?;
         let name = request_index(&map)?;
@@ -1058,27 +1313,11 @@ fn parse_hybrid_fields(
     }
 }
 
-fn handle_search_indexes(stream: &mut TcpStream, server: &Server) {
+fn handle_search_indexes<W: Write>(stream: &mut W, server: &Server) {
     let result = (|| -> Result<Json, ApiError> {
-        let entries = match fs::read_dir(&server.data_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut response = BTreeMap::new();
-                response.insert("indexes".to_string(), Json::Arr(Vec::new()));
-                return Ok(Json::Obj(response));
-            }
-            Err(err) => {
-                return Err(ApiError::Internal(format!(
-                    "failed to list data dir: {err}"
-                )))
-            }
-        };
+        let env = open_search_env(server)?;
         let mut names = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
+        for name in env.list_files() {
             if let Some(rest) = name.strip_prefix("search_") {
                 if let Some(index_name) = rest.strip_suffix(".snap") {
                     if validate_index_name(index_name).is_ok() {
@@ -1101,17 +1340,32 @@ fn handle_search_indexes(stream: &mut TcpStream, server: &Server) {
     }
 }
 
-fn handle_health(stream: &mut TcpStream, server: &Server) {
+fn handle_health<W: Write>(stream: &mut W, server: &Server) {
     let seq = server
         .authority
         .lock()
         .map(|auth| auth.seq())
         .unwrap_or(0);
+    if let Some(err) = server.mirror_degraded() {
+        let mut map = BTreeMap::new();
+        map.insert("ok".to_string(), Json::Bool(false));
+        map.insert("seq".to_string(), Json::Int(seq as i64));
+        map.insert("error".to_string(), Json::Str(format!("sync mirror degraded: {err}")));
+        let body = Json::Obj(map).render();
+        respond(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            body.as_bytes(),
+            &[],
+        );
+        return;
+    }
     let body = format!("{{\"ok\":true,\"seq\":{seq}}}");
     respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
 }
 
-fn handle_static(stream: &mut TcpStream, root: &Path, url_path: &str) {
+fn handle_static<W: Write>(stream: &mut W, root: &Path, url_path: &str) {
     let decoded = percent_decode(url_path);
     let mut relative = decoded.trim_start_matches('/').to_string();
     if relative.is_empty() || relative.ends_with('/') {
@@ -1189,8 +1443,8 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-fn respond(
-    stream: &mut TcpStream,
+fn respond<W: Write>(
+    stream: &mut W,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -1237,7 +1491,7 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let mut env = ServerEnv::open(&dir, None, CryptoAlgorithm::XChaCha20Poly1305).unwrap();
         let authority = SyncAuthority::open(&mut env, "chunk_auth").unwrap();
         let server = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
@@ -1249,6 +1503,12 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
+            tls: None,
+            auth_hash: None,
+            data_key: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            mirror: None,
+            mirror_error: Mutex::new(None),
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1307,7 +1567,7 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let mut env = ServerEnv::open(&dir, None, CryptoAlgorithm::XChaCha20Poly1305).unwrap();
         let authority = SyncAuthority::open(&mut env, "ws_auth").unwrap();
         let server = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
@@ -1319,6 +1579,12 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
+            tls: None,
+            auth_hash: None,
+            data_key: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            mirror: None,
+            mirror_error: Mutex::new(None),
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1382,7 +1648,7 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let mut env = ServerEnv::open(&dir, None, CryptoAlgorithm::XChaCha20Poly1305).unwrap();
         let authority = SyncAuthority::open(&mut env, "sse_auth").unwrap();
         let server = Arc::new(Server {
             authority: Arc::new(Mutex::new(authority)),
@@ -1394,6 +1660,12 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(0),
             active_cv: Condvar::new(),
+            tls: None,
+            auth_hash: None,
+            data_key: None,
+            data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+            mirror: None,
+            mirror_error: Mutex::new(None),
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1472,13 +1744,15 @@ mod tests {
 
         let read_static = |url: &str| -> (String, Vec<u8>) {
             let server = Arc::new(Server {
-                authority: Arc::new(Mutex::new(
-                    SyncAuthority::open(
-                        &mut OsEnv::new(base.join("data")).unwrap(),
-                        "static_auth",
+                authority: Arc::new(Mutex::new({
+                    let mut env = ServerEnv::open(
+                        &base.join("data"),
+                        None,
+                        CryptoAlgorithm::XChaCha20Poly1305,
                     )
-                    .unwrap(),
-                )),
+                    .unwrap();
+                    SyncAuthority::open(&mut env, "static_auth").unwrap()
+                })),
                 chunks: Mutex::new(ChunkAssembler::new()),
                 sse_subscribers: Mutex::new(Vec::new()),
                 static_root: root.clone(),
@@ -1487,6 +1761,12 @@ mod tests {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 active: Mutex::new(0),
                 active_cv: Condvar::new(),
+                tls: None,
+                auth_hash: None,
+                data_key: None,
+                data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+                mirror: None,
+                mirror_error: Mutex::new(None),
             });
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1530,6 +1810,7 @@ mod tests {
             addr: "127.0.0.1:0".to_string(),
             data_dir: dir.join("data"),
             static_root: dir.to_path_buf(),
+            ..SyncServerConfig::default()
         }
     }
 

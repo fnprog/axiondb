@@ -539,6 +539,16 @@ fn pgwire_sql_http_and_sync_serve_together_and_share_shutdown() {
         .iter()
         .any(|msg| matches!(msg, SyncMessage::Settled { through: 1 })));
 
+    // Accepted sync rows are mirrored into SQL tables in the shared engine.
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT table_name FROM axion_sync_rows WHERE table_name = 'todos'"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("todos"), "{body}");
+
     let subscribe = encode_message(&SyncMessage::Subscribe {
         group_id: NodeId([9; 16]),
         query: QuerySpec::new(QueryShape::new("todos", SchemaVersion(1)), Binding::new()),
