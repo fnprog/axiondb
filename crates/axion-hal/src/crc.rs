@@ -45,6 +45,24 @@ const fn generate_slice_tables() -> [[u32; 256]; 16] {
 
 const CRC32C_TABLES: [[u32; 256]; 16] = generate_slice_tables();
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn update_sse42(state: u32, mut data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+
+    let mut crc = state as u64;
+    while data.len() >= 8 {
+        let word = u64::from_le_bytes(data[..8].try_into().unwrap());
+        crc = _mm_crc32_u64(crc, word);
+        data = &data[8..];
+    }
+    let mut crc32 = crc as u32;
+    for &byte in data {
+        crc32 = _mm_crc32_u8(crc32, byte);
+    }
+    crc32
+}
+
 /// Streaming Castagnoli CRC32C hasher.
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32c {
@@ -63,6 +81,15 @@ impl Crc32c {
     }
 
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 support was just checked at runtime; output is
+                // identical to the portable Castagnoli table implementation.
+                self.state = unsafe { update_sse42(self.state, data) };
+                return;
+            }
+        }
         let mut crc = self.state;
         let mut chunks16 = data.chunks_exact(16);
         for chunk in &mut chunks16 {

@@ -764,6 +764,7 @@ impl<E: Environment> SstTable<E> {
 struct SstWriter<F: StorageFile> {
     file: F,
     offset: u64,
+    write_buf: Vec<u8>,
     block_buf: Vec<u8>,
     block_first: Option<Vec<u8>>,
     block_last: Option<Vec<u8>>,
@@ -782,6 +783,7 @@ impl<F: StorageFile> SstWriter<F> {
         Ok(Self {
             file,
             offset: SST_HEADER_SIZE as u64,
+            write_buf: Vec::with_capacity(256 * 1024),
             block_buf: Vec::with_capacity(BLOCK_TARGET_BYTES),
             block_first: None,
             block_last: None,
@@ -791,6 +793,25 @@ impl<F: StorageFile> SstWriter<F> {
         })
     }
 
+    fn append_output(&mut self, bytes: &[u8]) -> IoResult<()> {
+        self.write_buf.extend_from_slice(bytes);
+        self.offset += bytes.len() as u64;
+        if self.write_buf.len() >= 256 * 1024 {
+            self.flush_output()?;
+        }
+        Ok(())
+    }
+
+    fn flush_output(&mut self) -> IoResult<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        let start = self.offset - self.write_buf.len() as u64;
+        self.file.write_all_at(start, &self.write_buf)?;
+        self.write_buf.clear();
+        Ok(())
+    }
+
     fn flush_block(&mut self) -> IoResult<()> {
         if self.block_buf.is_empty() {
             return Ok(());
@@ -798,7 +819,10 @@ impl<F: StorageFile> SstWriter<F> {
         let len = u32::try_from(self.block_buf.len())
             .map_err(|_| IoError::InvalidInput("SST block too large".to_string()))?;
         let crc = crc32c(&self.block_buf);
-        self.file.write_all_at(self.offset, &self.block_buf)?;
+        let block_offset = self.offset;
+        let block = std::mem::take(&mut self.block_buf);
+        self.append_output(&block)?;
+        self.block_buf = block;
         assert!(
             self.block_first.is_some() && self.block_last.is_some(),
             "non-empty SST block must have first and last keys"
@@ -812,11 +836,10 @@ impl<F: StorageFile> SstWriter<F> {
         self.blocks.push(BlockMeta {
             first_key,
             last_key,
-            offset: self.offset,
+            offset: block_offset,
             len,
             crc,
         });
-        self.offset += len as u64;
         self.block_buf.clear();
         Ok(())
     }
@@ -879,8 +902,8 @@ impl<F: StorageFile> SstWriter<F> {
         self.flush_block()?;
         let bloom_offset = self.offset;
         let bloom_len = self.bloom.len() as u64;
-        self.file.write_all_at(self.offset, &self.bloom)?;
-        self.offset += bloom_len;
+        let bloom = std::mem::take(&mut self.bloom);
+        self.append_output(&bloom)?;
 
         let mut index = Vec::new();
         for block in &self.blocks {
@@ -892,13 +915,12 @@ impl<F: StorageFile> SstWriter<F> {
         }
         let index_offset = self.offset;
         let index_len = index.len() as u64;
-        self.file.write_all_at(self.offset, &index)?;
-        self.offset += index_len;
+        self.append_output(&index)?;
 
         let block_count = u32::try_from(self.blocks.len())
             .map_err(|_| IoError::InvalidInput("too many SST blocks".to_string()))?;
         let mut meta_hasher = Crc32c::new();
-        meta_hasher.update(&self.bloom);
+        meta_hasher.update(&bloom);
         meta_hasher.update(&index);
         let meta_crc = meta_hasher.finalize();
 
@@ -913,7 +935,8 @@ impl<F: StorageFile> SstWriter<F> {
         footer[48..52].copy_from_slice(&meta_crc.to_le_bytes());
         let footer_crc = crc32c(&footer[..52]);
         footer[52..56].copy_from_slice(&footer_crc.to_le_bytes());
-        self.file.write_all_at(self.offset, &footer)?;
+        self.append_output(&footer)?;
+        self.flush_output()?;
         self.file.sync_all()?;
         Ok(self.entry_count)
     }
@@ -953,7 +976,7 @@ fn write_flush_sst<E: Environment>(
     env: &mut E,
     prefix: &str,
     id: u64,
-    memtable: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable: &BTreeMap<MemKey, Option<Vec<u8>>>,
 ) -> IoResult<(SstTable<E>, u64)> {
     let tmp = sst_tmp_path(prefix, id);
     let final_path = sst_path(prefix, id);
@@ -961,7 +984,7 @@ fn write_flush_sst<E: Environment>(
     let upper_entries = memtable.len() as u64;
     let mut writer = SstWriter::new(file, upper_entries)?;
     for (key, value) in memtable {
-        writer.add_entry(key, value.as_deref())?;
+        writer.add_entry(key.as_slice(), value.as_deref())?;
     }
     let written = writer.finish()?;
     assert!(written <= upper_entries);
@@ -1179,7 +1202,7 @@ pub struct LsmStore<E: Environment> {
     unsynced_frames: u64,
     auto_flush_threshold_bytes: Option<usize>,
     memtable_bytes: usize,
-    memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable: BTreeMap<MemKey, Option<Vec<u8>>>,
     tables: Vec<SstTable<E>>, // oldest -> newest
     wal: Option<Wal<E>>,
     txns: BTreeMap<u64, StoreTxn>,
@@ -1245,36 +1268,224 @@ fn decode_wal_payload(payload: &[u8]) -> IoResult<Vec<BatchOp>> {
     }
 }
 
+const MEMKEY_INLINE: usize = 28;
+
+/// Ordered memtable key with an inline copy of the first 28 bytes so the common
+/// short keys compare without per-comparison `memcmp` calls or pointer chasing.
+#[derive(Debug)]
+struct MemKey {
+    bytes: [u8; MEMKEY_INLINE],
+    len: u8,
+    long: Option<Box<Vec<u8>>>,
+}
+
+impl MemKey {
+    fn from_slice(bytes: &[u8]) -> Self {
+        let mut inline = [0u8; MEMKEY_INLINE];
+        let n = bytes.len().min(MEMKEY_INLINE);
+        inline[..n].copy_from_slice(&bytes[..n]);
+        let long = if bytes.len() > MEMKEY_INLINE {
+            Some(Box::new(bytes.to_vec()))
+        } else {
+            None
+        };
+        Self {
+            bytes: inline,
+            len: n as u8,
+            long,
+        }
+    }
+
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let mut inline = [0u8; MEMKEY_INLINE];
+        let n = bytes.len().min(MEMKEY_INLINE);
+        inline[..n].copy_from_slice(&bytes[..n]);
+        let long = if bytes.len() > MEMKEY_INLINE {
+            Some(Box::new(bytes))
+        } else {
+            None
+        };
+        Self {
+            bytes: inline,
+            len: n as u8,
+            long,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match &self.long {
+            Some(bytes) => bytes.as_slice(),
+            None => &self.bytes[..self.len as usize],
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl PartialEq for MemKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for MemKey {}
+
+impl PartialOrd for MemKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MemKey {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let a = &self.bytes;
+        let b = &other.bytes;
+        let a0 = u64::from_be_bytes(a[0..8].try_into().unwrap());
+        let b0 = u64::from_be_bytes(b[0..8].try_into().unwrap());
+        if a0 != b0 {
+            return a0.cmp(&b0);
+        }
+        let a1 = u64::from_be_bytes(a[8..16].try_into().unwrap());
+        let b1 = u64::from_be_bytes(b[8..16].try_into().unwrap());
+        if a1 != b1 {
+            return a1.cmp(&b1);
+        }
+        let a2 = u64::from_be_bytes(a[16..24].try_into().unwrap());
+        let b2 = u64::from_be_bytes(b[16..24].try_into().unwrap());
+        if a2 != b2 {
+            return a2.cmp(&b2);
+        }
+        let a3 = u32::from_be_bytes(a[24..28].try_into().unwrap());
+        let b3 = u32::from_be_bytes(b[24..28].try_into().unwrap());
+        if a3 != b3 {
+            return a3.cmp(&b3);
+        }
+        match (&self.long, &other.long) {
+            (Some(x), Some(y)) => x[MEMKEY_INLINE..].cmp(&y[MEMKEY_INLINE..]),
+            (None, None) => self.len.cmp(&other.len),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+fn memtable_get<'a>(
+    memtable: &'a BTreeMap<MemKey, Option<Vec<u8>>>,
+    key: &[u8],
+) -> Option<&'a Option<Vec<u8>>> {
+    memtable.get(&MemKey::from_slice(key))
+}
+
+fn validate_encoded_batch(payload: &[u8]) -> IoResult<usize> {
+    if payload.is_empty() {
+        return Err(IoError::InvalidInput("empty encoded batch".to_string()));
+    }
+    if payload[0] != OP_BATCH {
+        return Err(IoError::InvalidInput(format!(
+            "expected OP_BATCH payload, got {:#x}",
+            payload[0]
+        )));
+    }
+    if payload.len() < 5 {
+        return Err(IoError::InvalidInput("truncated BATCH frame".to_string()));
+    }
+    let count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+    let mut pos = 5usize;
+    for _ in 0..count {
+        let tag = *payload.get(pos).ok_or_else(|| {
+            IoError::InvalidInput("truncated BATCH op tag".to_string())
+        })?;
+        match tag {
+            OP_PUT => {
+                if pos + 9 > payload.len() {
+                    return Err(IoError::InvalidInput("truncated PUT frame".to_string()));
+                }
+                let key_len = u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let val_len = u32::from_le_bytes(payload[pos + 5..pos + 9].try_into().unwrap()) as usize;
+                let total = 9usize
+                    .checked_add(key_len)
+                    .and_then(|n| n.checked_add(val_len))
+                    .ok_or_else(|| IoError::InvalidInput("PUT frame length overflow".to_string()))?;
+                if pos + total > payload.len() {
+                    return Err(IoError::InvalidInput("truncated PUT frame".to_string()));
+                }
+                pos += total;
+            }
+            OP_DELETE => {
+                if pos + 5 > payload.len() {
+                    return Err(IoError::InvalidInput("truncated DELETE frame".to_string()));
+                }
+                let key_len = u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let total = 5usize
+                    .checked_add(key_len)
+                    .ok_or_else(|| IoError::InvalidInput("DELETE frame length overflow".to_string()))?;
+                if pos + total > payload.len() {
+                    return Err(IoError::InvalidInput("truncated DELETE frame".to_string()));
+                }
+                pos += total;
+            }
+            OP_DELETE_RANGE => {
+                if pos + 9 > payload.len() {
+                    return Err(IoError::InvalidInput("truncated DELETE_RANGE frame".to_string()));
+                }
+                let start_len = u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let end_len = u32::from_le_bytes(payload[pos + 5..pos + 9].try_into().unwrap()) as usize;
+                let total = 9usize
+                    .checked_add(start_len)
+                    .and_then(|n| n.checked_add(end_len))
+                    .ok_or_else(|| IoError::InvalidInput("DELETE_RANGE frame length overflow".to_string()))?;
+                if pos + total > payload.len() {
+                    return Err(IoError::InvalidInput("truncated DELETE_RANGE frame".to_string()));
+                }
+                pos += total;
+            }
+            other => {
+                return Err(IoError::InvalidInput(format!(
+                    "unknown WAL mutation tag: {other:#x}"
+                )))
+            }
+        }
+    }
+    if pos != payload.len() {
+        return Err(IoError::InvalidInput("trailing bytes in BATCH frame".to_string()));
+    }
+    Ok(count)
+}
+
 fn entry_bytes(key: &[u8], value: &Option<Vec<u8>>) -> usize {
     key.len() + value.as_ref().map_or(0, |v| v.len())
 }
 
 fn memtable_set(
-    memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable: &mut BTreeMap<MemKey, Option<Vec<u8>>>,
     memtable_bytes: &mut usize,
-    key: Vec<u8>,
+    key: MemKey,
     value: Option<Vec<u8>>,
 ) {
     match memtable.entry(key) {
         std::collections::btree_map::Entry::Occupied(mut entry) => {
-            *memtable_bytes = memtable_bytes.saturating_sub(entry_bytes(entry.key(), entry.get()));
-            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key(), &value));
+            *memtable_bytes = memtable_bytes.saturating_sub(entry_bytes(entry.key().as_slice(), entry.get()));
+            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key().as_slice(), &value));
             *entry.get_mut() = value;
         }
         std::collections::btree_map::Entry::Vacant(entry) => {
-            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key(), &value));
+            *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key().as_slice(), &value));
             entry.insert(value);
         }
     }
 }
 
-fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &mut usize, op: BatchOp) {
+fn apply_op(memtable: &mut BTreeMap<MemKey, Option<Vec<u8>>>, memtable_bytes: &mut usize, op: BatchOp) {
     match op {
         BatchOp::Put { key, value } => {
-            memtable_set(memtable, memtable_bytes, key, Some(value));
+            memtable_set(memtable, memtable_bytes, MemKey::from_vec(key), Some(value));
         }
         BatchOp::Delete { key } => {
-            memtable_set(memtable, memtable_bytes, key, None);
+            memtable_set(memtable, memtable_bytes, MemKey::from_vec(key), None);
         }
         BatchOp::DeleteRange { .. } => {
             unreachable!("range deletes are materialized by the caller")
@@ -1284,22 +1495,25 @@ fn apply_op(memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>, memtable_bytes: &
 
 fn visible_range_keys<E: Environment>(
     tables: &[SstTable<E>],
-    memtable: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    memtable: &BTreeMap<MemKey, Option<Vec<u8>>>,
     start: &[u8],
     end: &[u8],
 ) -> IoResult<Vec<Vec<u8>>> {
     if start >= end {
         return Ok(Vec::new());
     }
-    let bounds = (Bound::Included(start), Bound::Excluded(end));
+    let bounds = (
+        Bound::Included(MemKey::from_slice(start)),
+        Bound::Excluded(MemKey::from_slice(end)),
+    );
     let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
     for table in tables {
         for (key, value) in table.scan_range(start, end)? {
             merged.insert(key, value);
         }
     }
-    for (key, value) in memtable.range::<[u8], _>(bounds) {
-        merged.insert(key.clone(), value.clone());
+    for (key, value) in memtable.range(bounds) {
+        merged.insert(key.to_vec(), value.clone());
     }
     Ok(merged
         .into_iter()
@@ -1411,7 +1625,7 @@ impl<E: Environment> LsmStore<E> {
                     BatchOp::DeleteRange { start, end } => {
                         let keys = visible_range_keys(&tables, &memtable, &start, &end)?;
                         for key in keys {
-                            memtable_set(&mut memtable, &mut replay_bytes, key, None);
+                            memtable_set(&mut memtable, &mut replay_bytes, MemKey::from_vec(key), None);
                         }
                     }
                     other => apply_op(&mut memtable, &mut replay_bytes, other),
@@ -1427,7 +1641,7 @@ impl<E: Environment> LsmStore<E> {
             config,
             unsynced_frames: 0,
             auto_flush_threshold_bytes: None,
-            memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k, v)).sum(),
+            memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k.as_slice(), v)).sum(),
             memtable,
             tables,
             wal: Some(wal),
@@ -1451,7 +1665,7 @@ impl<E: Environment> LsmStore<E> {
     }
 
     fn base_get_current(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
-        if let Some(value) = self.memtable.get(key) {
+        if let Some(value) = memtable_get(&self.memtable, key) {
             return Ok(value.clone());
         }
         for table in self.tables.iter().rev() {
@@ -1491,7 +1705,7 @@ impl<E: Environment> LsmStore<E> {
                 };
             }
         }
-        if let Some(value) = self.memtable.get(key) {
+        if let Some(value) = memtable_get(&self.memtable, key) {
             return match value {
                 Some(value) => f(value).map(Some),
                 None => Ok(None),
@@ -1532,10 +1746,13 @@ impl<E: Environment> LsmStore<E> {
             if !self.tables.iter().any(|table| table.overlaps(start, end)) {
                 for (key, value) in self
                     .memtable
-                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                        .range((
+                            Bound::Included(MemKey::from_slice(start)),
+                            Bound::Excluded(MemKey::from_slice(end)),
+                        ))
                 {
                     if let Some(value) = value {
-                        visit(key, value)?;
+                        visit(key.as_slice(), value)?;
                     }
                 }
                 return Ok(());
@@ -1551,9 +1768,12 @@ impl<E: Environment> LsmStore<E> {
             }
             for (key, value) in self
                 .memtable
-                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                    .range((
+                        Bound::Included(MemKey::from_slice(start)),
+                        Bound::Excluded(MemKey::from_slice(end)),
+                    ))
             {
-                merged.insert(key.clone(), value.clone());
+                merged.insert(key.to_vec(), value.clone());
             }
             for (key, value) in &merged {
                 if let Some(value) = value {
@@ -1573,10 +1793,13 @@ impl<E: Environment> LsmStore<E> {
         let mut out = Vec::new();
         for (key, value) in self
             .memtable
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                .range((
+                    Bound::Included(MemKey::from_slice(start)),
+                    Bound::Excluded(MemKey::from_slice(end)),
+                ))
         {
             if let Some(value) = value {
-                out.push((key.clone(), value.clone()));
+                out.push((key.to_vec(), value.clone()));
             }
         }
         out
@@ -1604,9 +1827,12 @@ impl<E: Environment> LsmStore<E> {
         }
         for (key, value) in self
             .memtable
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                .range((
+                    Bound::Included(MemKey::from_slice(start)),
+                    Bound::Excluded(MemKey::from_slice(end)),
+                ))
         {
-            merged.insert(key.clone(), value.clone());
+            merged.insert(key.to_vec(), value.clone());
         }
         let mut out = Vec::with_capacity(merged.len());
         for (key, value) in merged {
@@ -1633,9 +1859,12 @@ impl<E: Environment> LsmStore<E> {
         }
         for (key, value) in self
             .memtable
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                .range((
+                    Bound::Included(MemKey::from_slice(start)),
+                    Bound::Excluded(MemKey::from_slice(end)),
+                ))
         {
-            merged.insert(key.clone(), value.clone());
+            merged.insert(key.to_vec(), value.clone());
         }
         Ok(merged)
     }
@@ -1851,7 +2080,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
-                        key.clone(),
+                        MemKey::from_slice(key),
                         Some(value.clone()),
                     );
                 }
@@ -1859,7 +2088,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
-                        key.clone(),
+                        MemKey::from_slice(key),
                         None,
                     );
                 }
@@ -1869,7 +2098,7 @@ impl<E: Environment> LsmStore<E> {
                         memtable_set(
                             &mut self.memtable,
                             &mut self.memtable_bytes,
-                            key,
+                            MemKey::from_vec(key),
                             None,
                         );
                     }
@@ -1904,17 +2133,17 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
-                        key,
+                        MemKey::from_vec(key),
                         Some(value),
                     );
                 }
                 BatchOp::Delete { key } => {
-                    memtable_set(&mut self.memtable, &mut self.memtable_bytes, key, None);
+                    memtable_set(&mut self.memtable, &mut self.memtable_bytes, MemKey::from_vec(key), None);
                 }
                 BatchOp::DeleteRange { start, end } => {
                     let keys = visible_range_keys(&self.tables, &self.memtable, &start, &end)?;
                     for key in keys {
-                        memtable_set(&mut self.memtable, &mut self.memtable_bytes, key, None);
+                        memtable_set(&mut self.memtable, &mut self.memtable_bytes, MemKey::from_vec(key), None);
                     }
                 }
             }
@@ -1939,6 +2168,90 @@ impl<E: Environment> LsmStore<E> {
             return self.stage_txn_batch_owned(session, batch);
         }
         self.apply_committed_batch_owned(batch)
+    }
+
+    /// Applies a pre-encoded `OP_BATCH` payload atomically. Preserves the same WAL
+    /// frame bytes, memtable results, transaction staging, and MVCC history semantics
+    /// as `apply_batch_owned` while skipping per-key `Vec` allocation.
+    pub fn apply_encoded_batch_owned(&mut self, payload: Vec<u8>) -> IoResult<()> {
+        let count = validate_encoded_batch(&payload)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let session = self.active_session;
+        if self.txns.contains_key(&session) || !self.txns.is_empty() {
+            let ops = decode_wal_payload(&payload)?;
+            let batch = WriteBatch::from_ops(ops);
+            if self.txns.contains_key(&session) {
+                return self.stage_txn_batch_owned(session, batch);
+            }
+            return self.apply_committed_batch_owned(batch);
+        }
+        let next_version = self.next_commit_version()?;
+        self.append_wal_with(payload.len(), |buf| {
+            buf.extend_from_slice(&payload);
+            Ok(())
+        })?;
+        let mut pos = 5usize;
+        for _ in 0..count {
+            match payload[pos] {
+                OP_PUT => {
+                    let key_len =
+                        u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                    let val_len = u32::from_le_bytes(
+                        payload[pos + 5..pos + 9].try_into().unwrap(),
+                    ) as usize;
+                    let key_start = pos + 9;
+                    let val_start = key_start + key_len;
+                    let key = &payload[key_start..val_start];
+                    let value = &payload[val_start..val_start + val_len];
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        MemKey::from_slice(key),
+                        Some(value.to_vec()),
+                    );
+                    pos = val_start + val_len;
+                }
+                OP_DELETE => {
+                    let key_len =
+                        u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                    let key = &payload[pos + 5..pos + 5 + key_len];
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        MemKey::from_slice(key),
+                        None,
+                    );
+                    pos += 5 + key_len;
+                }
+                OP_DELETE_RANGE => {
+                    let start_len =
+                        u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                    let end_len =
+                        u32::from_le_bytes(payload[pos + 5..pos + 9].try_into().unwrap()) as usize;
+                    let start = &payload[pos + 9..pos + 9 + start_len];
+                    let end = &payload[pos + 9 + start_len..pos + 9 + start_len + end_len];
+                    let keys = visible_range_keys(&self.tables, &self.memtable, start, end)?;
+                    for key in keys {
+                        memtable_set(
+                            &mut self.memtable,
+                            &mut self.memtable_bytes,
+                            MemKey::from_vec(key),
+                            None,
+                        );
+                    }
+                    pos += 9 + start_len + end_len;
+                }
+                other => {
+                    return Err(IoError::InvalidInput(format!(
+                        "unknown WAL mutation tag: {other:#x}"
+                    )))
+                }
+            }
+        }
+        self.commit_version = next_version;
+        Ok(())
     }
 
     /// Starts buffering writes in memory until commit or rollback for `session`.
@@ -2296,8 +2609,10 @@ impl<E: Environment> LsmStore<E> {
     /// Flushes the memtable into a new SSTable, rotates the WAL, and compacts all active
     /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {
-        self.wal_mut().sync()?;
-        self.unsynced_frames = 0;
+        if self.unsynced_frames > 0 {
+            self.wal_mut().sync()?;
+            self.unsynced_frames = 0;
+        }
         let ckpt_lsn = self.wal_ref().last_lsn();
         if self.memtable.is_empty() && self.checkpoint_lsn == ckpt_lsn {
             return Ok(CheckpointStats {
@@ -2503,7 +2818,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
-            key.to_vec(),
+            MemKey::from_slice(key),
             Some(value.to_vec()),
         );
         if let Some(old) = old {
@@ -2537,7 +2852,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
-            key.to_vec(),
+            MemKey::from_slice(key),
             None,
         );
         if let Some(old) = old {
@@ -2577,7 +2892,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
             .overlay
             .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
         {
-            merged.insert(key.clone(), value.clone());
+            merged.insert(key.to_vec(), value.clone());
         }
         let mut out = Vec::with_capacity(merged.len());
         for (key, value) in merged {
@@ -2973,7 +3288,103 @@ pub fn repair_lsm_store<E: Environment>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EncodedBatch;
     use axion_hal::{DeterministicRng, FaultConfig, SimEnv};
+
+    #[test]
+    fn test_memkey_preserves_lexicographic_order_inline_and_long() {
+        let mut keys: Vec<Vec<u8>> = vec![
+            b"a".to_vec(),
+            b"a\0".to_vec(),
+            b"a\0\0".to_vec(),
+            b"a\0b".to_vec(),
+            b"a\x00".iter().copied().collect(),
+        ];
+        let mut k28 = vec![b'x'; 28];
+        keys.push(k28.clone());
+        k28.push(0);
+        keys.push(k28.clone());
+        let mut k28b = vec![b'x'; 28];
+        k28b.push(1);
+        keys.push(k28b);
+        let mut k28c = vec![b'x'; 28];
+        k28c.push(0);
+        k28c.push(0);
+        keys.push(k28c);
+        let mut long_a = vec![b'x'; 40];
+        long_a[39] = 2;
+        keys.push(long_a);
+        let mut sorted = keys.clone();
+        sorted.sort();
+        for a in &keys {
+            for b in &keys {
+                let ka = MemKey::from_slice(a);
+                let kb = MemKey::from_slice(b);
+                assert_eq!(ka.cmp(&kb), a.cmp(b), "cmp mismatch {a:?} vs {b:?}");
+                assert_eq!(ka == kb, a == b, "eq mismatch");
+                let va = MemKey::from_vec(a.clone());
+                assert_eq!(va.as_slice(), a.as_slice());
+                assert_eq!(va.cmp(&kb), a.cmp(b));
+            }
+        }
+        let from_sorted: Vec<_> = sorted.iter().map(|k| MemKey::from_slice(k)).collect();
+        for pair in from_sorted.windows(2) {
+            assert!(pair[0] <= pair[1]);
+        }
+    }
+
+    #[test]
+    fn test_encoded_batch_payload_matches_write_batch_and_applies() {
+        let mut wb = WriteBatch::new();
+        wb.put(b"a".to_vec(), b"1".to_vec());
+        wb.put(b"bb".to_vec(), Vec::new());
+        wb.delete(b"c".to_vec());
+        wb.delete_range(b"d".to_vec(), b"f".to_vec());
+        let mut enc = EncodedBatch::new();
+        enc.put(b"a", b"1").unwrap();
+        enc.put(b"bb", b"").unwrap();
+        enc.delete(b"c").unwrap();
+        enc.delete_range(b"d", b"f").unwrap();
+        let mut tail = EncodedBatch::new();
+        tail.put(b"z", b"9").unwrap();
+        enc.append(&tail).unwrap();
+        wb.put(b"z".to_vec(), b"9".to_vec());
+        let mut expected = Vec::new();
+        encode_batch_into(&mut expected, &wb).unwrap();
+        assert_eq!(enc.into_payload(), expected);
+
+        let mut env_a = SimEnv::new(9321, FaultConfig::lossless());
+        let mut a = LsmStore::open(&mut env_a, "eb").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"k1".to_vec(), b"v1".to_vec());
+        batch.put(b"k2".to_vec(), b"v2".to_vec());
+        batch.delete(b"k1".to_vec());
+        batch.put(b"k3".to_vec(), b"v3".to_vec());
+        a.apply_batch_owned(batch.clone()).unwrap();
+
+        let mut enc2 = EncodedBatch::new();
+        for op in batch.ops() {
+            match op {
+                BatchOp::Put { key, value } => enc2.put(key, value).unwrap(),
+                BatchOp::Delete { key } => enc2.delete(key).unwrap(),
+                BatchOp::DeleteRange { start, end } => enc2.delete_range(start, end).unwrap(),
+            }
+        }
+        let mut env_b = SimEnv::new(9321, FaultConfig::lossless());
+        let mut b = LsmStore::open(&mut env_b, "eb").unwrap();
+        b.apply_encoded_batch_owned(enc2.into_payload()).unwrap();
+        assert_eq!(
+            a.scan(b"k0", b"k9").unwrap(),
+            b.scan(b"k0", b"k9").unwrap()
+        );
+
+        let mut bad = EncodedBatch::new();
+        bad.put(b"k4", b"v4").unwrap();
+        let mut payload = bad.into_payload();
+        payload.pop();
+        assert!(b.apply_encoded_batch_owned(payload).is_err());
+        assert_eq!(b.get(b"k4").unwrap(), None);
+    }
 
     #[test]
     fn test_lsm_metadata_decoders_fuzz_never_panic() {
@@ -3044,7 +3455,7 @@ mod tests {
         let mut memtable = BTreeMap::new();
         for i in 0..60u32 {
             memtable.insert(
-                format!("k:{i:03}").into_bytes(),
+                MemKey::from_vec(format!("k:{i:03}").into_bytes()),
                 Some(vec![(i % 251) as u8; 24 + (i as usize % 16)]),
             );
         }

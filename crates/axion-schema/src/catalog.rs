@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::{crc32c, Environment};
 use axion_storage::{
-    CheckpointStats, IsolationLevel, LsmConfig, LsmStore, StorageEngine, WriteBatch,
+    CheckpointStats, EncodedBatch, IsolationLevel, LsmConfig, LsmStore, StorageEngine, WriteBatch,
 };
 
 use crate::cdc::{
@@ -18,9 +18,9 @@ use crate::codec::{
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
     column_stats_key, decode_row, encode_key_value, encode_key_value_into, encode_row,
-    encoded_value_len, history_key, history_scan_bounds, history_seq_key, history_table_bounds,
-    index_scan_bounds, non_unique_index_prefix_bounds, prefix_end, row_key, row_key_into,
-    row_scan_bounds, table_stats_key, unique_index_key,
+    encode_row_into, encoded_value_len, history_key, history_scan_bounds, history_seq_key,
+    history_table_bounds, index_scan_bounds, non_unique_index_prefix_bounds, prefix_end,
+    row_key, row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
@@ -424,6 +424,77 @@ fn non_unique_key_for_row(
     }
     out.extend_from_slice(encoded_pk);
     out
+}
+
+fn unique_key_for_row_into(
+    out: &mut Vec<u8>,
+    table_id: u32,
+    idx: &IndexDef,
+    row: &[Value],
+) -> bool {
+    if idx.all_column_indices().any(|col_idx| row[col_idx].is_null()) {
+        return false;
+    }
+    out.clear();
+    out.push(b'u');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&idx.id.to_be_bytes());
+    out.push(0x00);
+    for col_idx in idx.all_column_indices() {
+        encode_key_value_into(out, &row[col_idx]);
+    }
+    true
+}
+
+fn non_unique_key_for_row_into(
+    out: &mut Vec<u8>,
+    table_id: u32,
+    idx: &IndexDef,
+    row: &[Value],
+    encoded_pk: &[u8],
+) {
+    out.clear();
+    out.push(b'i');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&idx.id.to_be_bytes());
+    out.push(0x00);
+    for col_idx in idx.all_column_indices() {
+        encode_key_value_into(out, &row[col_idx]);
+    }
+    out.extend_from_slice(encoded_pk);
+}
+
+fn pk_hash(bytes: &[u8]) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as usize
+}
+
+/// Returns true when `arena[start..start + len]` is already present in the
+/// open-addressed batch PK set; otherwise inserts its arena slice.
+fn pk_set_contains_or_insert(
+    slots: &mut [(usize, usize)],
+    arena: &[u8],
+    start: usize,
+    len: usize,
+) -> bool {
+    let key = &arena[start..start + len];
+    let mask = slots.len() - 1;
+    let mut idx = pk_hash(key) & mask;
+    loop {
+        let (slot_start, slot_len) = slots[idx];
+        if slot_start == usize::MAX {
+            slots[idx] = (start, len);
+            return false;
+        }
+        if slot_len == len && &arena[slot_start..slot_start + slot_len] == key {
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
 }
 
 fn resolve_fk_columns(
@@ -3797,11 +3868,10 @@ impl<E: Environment> TableEngine<E> {
         Ok(coerced)
     }
 
-    fn validate_row_fast(
-        &self,
+    fn validate_row_fast_in_place(
         schema: &TableSchema,
-        mut values: Vec<Value>,
-    ) -> Result<Vec<Value>, SchemaError> {
+        values: &mut [Value],
+    ) -> Result<(), SchemaError> {
         if values.len() != schema.columns.len() {
             return Err(SchemaError::ParseError(format!(
                 "column count mismatch for \"{}\": expected {}, got {}",
@@ -3811,8 +3881,10 @@ impl<E: Environment> TableEngine<E> {
             )));
         }
         for (val, col) in values.iter_mut().zip(&schema.columns) {
-            let taken = std::mem::replace(val, Value::Null);
-            *val = taken.coerce_for_column_owned(col.col_type)?;
+            if !val.matches_type(col.col_type) {
+                let taken = std::mem::replace(val, Value::Null);
+                *val = taken.coerce_for_column_owned(col.col_type)?;
+            }
         }
         for (v, col) in values.iter().zip(&schema.columns) {
             if v.is_null() && !col.nullable {
@@ -3821,7 +3893,7 @@ impl<E: Environment> TableEngine<E> {
                 });
             }
         }
-        Ok(values)
+        Ok(())
     }
 
     fn validate_and_coerce_row(
@@ -3887,43 +3959,77 @@ impl<E: Environment> TableEngine<E> {
         let has_generated = schema.columns.iter().any(|col| col.generated.is_some());
         let fast_validation =
             !has_generated && schema.checks.is_empty() && schema.valid_time.is_none();
-        let mut coerced_rows = Vec::with_capacity(rows.len());
-        if !schema.foreign_keys.is_empty() {
+        let coerced_rows = if !schema.foreign_keys.is_empty() {
             let mut parents = BTreeMap::new();
+            let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                coerced_rows.push(
+                out.push(
                     self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
                 );
             }
+            out
         } else if fast_validation {
-            for row in rows {
-                coerced_rows.push(self.validate_row_fast(schema, row)?);
+            let mut rows = rows;
+            for row in &mut rows {
+                Self::validate_row_fast_in_place(schema, row)?;
             }
+            rows
         } else {
+            let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                coerced_rows.push(self.validate_row_constraints(schema, row)?);
+                out.push(self.validate_row_constraints(schema, row)?);
             }
-        }
+            out
+        };
 
-        let estimated_ops = coerced_rows.len() * (3 + schema.indexes.len()) + 3;
-        let mut batch = WriteBatch::with_capacity(estimated_ops);
-        let history_seq = self.allocate_history_seq(&mut batch)?;
-        let mut batch_pks = BTreeSet::new();
-        let mut batch_unique_keys: Vec<BTreeSet<Vec<u8>>> =
-            vec![BTreeSet::new(); schema.indexes.len()];
+        let estimated_bytes = coerced_rows
+            .len()
+            .saturating_mul(300 + schema.columns.len() * 32 + schema.indexes.len() * 84)
+            .saturating_add(256);
+        let mut batch = EncodedBatch::with_capacity(estimated_bytes);
+        let history_seq = self
+            .current_history_seq()?
+            .checked_add(1)
+            .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
+        batch
+            .put(b"__cat:hseq", &history_seq.to_be_bytes())
+            .map_err(SchemaError::Io)?;
         let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
         value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
-        let value_names =
-            crate::cdc::encode_insert_value_names(&schema.columns, &value_order);
+        let value_names = crate::cdc::encode_insert_value_names(&schema.columns, &value_order);
         let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
             self.prepare_changes_begin(coerced_rows.len())?;
-        let mut pending_cdc: Vec<(Vec<u8>, Vec<u8>)> =
-            Vec::with_capacity(coerced_rows.len());
+        let mut cdc_batch =
+            EncodedBatch::with_capacity(coerced_rows.len().saturating_mul(240).saturating_add(32));
+        let slots_len = coerced_rows
+            .len()
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(16);
+        let mut pk_slots = vec![(usize::MAX, 0usize); slots_len];
+        let mut pk_arena: Vec<u8> = Vec::with_capacity(coerced_rows.len() * 12);
+        let mut rk_buf: Vec<u8> = Vec::with_capacity(40);
+        let mut key_buf: Vec<u8> = Vec::with_capacity(40);
+        let mut uk_buf: Vec<u8> = Vec::with_capacity(40);
+        let mut row_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut value_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut cdc_value_buf: Vec<u8> = Vec::with_capacity(240);
+        let mut batch_unique_keys: Vec<BTreeSet<Vec<u8>>> =
+            vec![BTreeSet::new(); schema.indexes.len()];
 
         for (row_index, row) in coerced_rows.iter().enumerate() {
-            let encoded_pk = encode_key_value(&row[schema.pk_idx]);
-            let rk = row_key(schema.id, &encoded_pk);
-            if batch_pks.contains(&encoded_pk) || self.store.get(&rk)?.is_some() {
+            let pk_start = pk_arena.len();
+            encode_key_value_into(&mut pk_arena, &row[schema.pk_idx]);
+            let pk_end = pk_arena.len();
+            let pk_len = pk_end - pk_start;
+            rk_buf.clear();
+            rk_buf.push(b'r');
+            rk_buf.extend_from_slice(&schema.id.to_be_bytes());
+            rk_buf.push(0x00);
+            rk_buf.extend_from_slice(&pk_arena[pk_start..pk_end]);
+            if pk_set_contains_or_insert(&mut pk_slots, &pk_arena, pk_start, pk_len)
+                || self.store.get(&rk_buf)?.is_some()
+            {
                 return Err(SchemaError::PrimaryKeyViolation {
                     table: schema.name.clone(),
                 });
@@ -3931,58 +4037,91 @@ impl<E: Environment> TableEngine<E> {
 
             for (pos, idx) in schema.indexes.iter().enumerate() {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
-                        if !batch_unique_keys[pos].insert(uk.clone())
-                            || self.store.get(&uk)?.is_some()
+                    if unique_key_for_row_into(&mut uk_buf, schema.id, idx, row) {
+                        if !batch_unique_keys[pos].insert(uk_buf.clone())
+                            || self.store.get(&uk_buf)?.is_some()
                         {
                             return Err(SchemaError::UniqueViolation {
                                 table: schema.name.clone(),
                                 index: idx.name.clone(),
                             });
                         }
-                        batch.put(uk, encoded_pk.clone());
+                        batch
+                            .put(&uk_buf, &pk_arena[pk_start..pk_end])
+                            .map_err(SchemaError::Io)?;
                     }
                 } else {
-                    let key = non_unique_key_for_row(schema.id, idx, row, &encoded_pk);
-                    batch.put(key, Vec::new());
+                    non_unique_key_for_row_into(
+                        &mut key_buf,
+                        schema.id,
+                        idx,
+                        row,
+                        &pk_arena[pk_start..pk_end],
+                    );
+                    batch.put(&key_buf, &[]).map_err(SchemaError::Io)?;
                 }
             }
 
-            let encoded_row = encode_row(row);
+            encode_row_into(&mut row_buf, row);
             let seq = cdc_first_seq + row_index as u64;
             if seq > cdc_meta.pruned_through {
-                let encoded = crate::cdc::encode_insert_change_event(
+                key_buf.clear();
+                key_buf.extend_from_slice(b"__cdc:log:");
+                key_buf.extend_from_slice(&seq.to_be_bytes());
+                crate::cdc::encode_insert_change_event_into(
+                    &mut cdc_value_buf,
                     seq,
                     &schema.name,
                     schema.id,
-                    &encoded_pk,
+                    &pk_arena[pk_start..pk_end],
                     row,
-                    &encoded_row,
+                    &row_buf,
                     &value_order,
                     &value_names,
                 );
-                pending_cdc.push((cdc_log_key(seq), encoded));
+                cdc_batch
+                    .put(&key_buf, &cdc_value_buf)
+                    .map_err(SchemaError::Io)?;
             }
-            let history_value =
-                Self::history_value_encoded(HistoryOp::Insert, &encoded_row);
-            batch.put(rk, encoded_row);
-            batch.put(
-                history_key(schema.id, history_seq, &encoded_pk),
-                history_value,
-            );
-            batch_pks.insert(encoded_pk);
+            batch.put(&rk_buf, &row_buf).map_err(SchemaError::Io)?;
+            key_buf.clear();
+            key_buf.push(b'h');
+            key_buf.extend_from_slice(&schema.id.to_be_bytes());
+            key_buf.extend_from_slice(&history_seq.to_be_bytes());
+            key_buf.extend_from_slice(&pk_arena[pk_start..pk_end]);
+            value_buf.clear();
+            value_buf.push(1);
+            value_buf.extend_from_slice(&row_buf);
+            batch.put(&key_buf, &value_buf).map_err(SchemaError::Io)?;
         }
 
         let current = self.table_row_count_by_schema(schema)?;
         let updated = current.saturating_add(coerced_rows.len() as u64);
-        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
-        batch.delete(column_stats_key(schema.id));
-        Self::push_pruned_cdc_deletes(&mut batch, cdc_original_pruned, cdc_delete_through);
-        for (key, value) in pending_cdc {
-            batch.put(key, value);
+        key_buf.clear();
+        key_buf.extend_from_slice(b"__cat:stat:");
+        key_buf.extend_from_slice(&schema.id.to_be_bytes());
+        batch
+            .put(&key_buf, &updated.to_le_bytes())
+            .map_err(SchemaError::Io)?;
+        key_buf.clear();
+        key_buf.extend_from_slice(b"__cat:cstat:");
+        key_buf.extend_from_slice(&schema.id.to_be_bytes());
+        batch.delete(&key_buf).map_err(SchemaError::Io)?;
+        if cdc_delete_through > cdc_original_pruned {
+            for seq in (cdc_original_pruned + 1)..=cdc_delete_through {
+                key_buf.clear();
+                key_buf.extend_from_slice(b"__cdc:log:");
+                key_buf.extend_from_slice(&seq.to_be_bytes());
+                batch.delete(&key_buf).map_err(SchemaError::Io)?;
+            }
         }
-        batch.put(cdc_meta_key(), encode_cdc_meta(&cdc_meta));
-        self.store.apply_batch_owned(batch)?;
+        batch.append(&cdc_batch).map_err(SchemaError::Io)?;
+        let cdc_meta_value = encode_cdc_meta(&cdc_meta);
+        batch
+            .put(b"__cat:cdc:meta", &cdc_meta_value)
+            .map_err(SchemaError::Io)?;
+        self.store
+            .apply_encoded_batch_owned(batch.into_payload())?;
         self.finish_write()?;
         for row in &coerced_rows {
             self.fire_triggers(&schema.name, TriggerEvent::Insert, None, Some(row))?;

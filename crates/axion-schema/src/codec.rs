@@ -421,16 +421,22 @@ fn push_encoded_value(buf: &mut Vec<u8>, v: &Value) {
 
 /// Encodes a full row of typed `Value`s into compact little-endian bytes.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + values.len() * 12);
+    encode_row_into(&mut buf, values);
+    buf
+}
+
+/// Encodes a full row into `buf`, reusing its allocation.
+pub(crate) fn encode_row_into(buf: &mut Vec<u8>, values: &[Value]) {
     assert!(
         u32::try_from(values.len()).is_ok(),
         "row column count exceeds u32::MAX"
     );
-    let mut buf = Vec::with_capacity(4 + values.len() * 12);
+    buf.clear();
     buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
     for v in values {
-        push_encoded_value(&mut buf, v);
+        push_encoded_value(buf, v);
     }
-    buf
 }
 
 /// Encodes a row whose values are reordered by `order` (column indices).
