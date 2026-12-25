@@ -25,6 +25,8 @@ pub enum AxionError {
     MemoryBackendNotReopenable,
     /// Only disk-backed engines (`OsEnv`) can be handed to network frontends.
     MemoryBackendNotShareable,
+    /// Only disk-backed handles can persist a graph snapshot sidecar.
+    MemoryBackendNotPersistent,
     /// Invalid server configuration or unsupported endpoint/profile combination.
     ServerConfig(String),
     /// Server lifecycle failure (thread/spawn/lock).
@@ -32,6 +34,9 @@ pub enum AxionError {
     /// Compiler/validation failure when applying a manifest.
     #[cfg(feature = "compiler")]
     Compiler(String),
+    /// Property-graph operation failure.
+    #[cfg(feature = "graph")]
+    Graph(axion_graph::GraphError),
 }
 
 impl fmt::Display for AxionError {
@@ -67,10 +72,15 @@ impl fmt::Display for AxionError {
             AxionError::MemoryBackendNotShareable => {
                 write!(f, "in-memory database cannot be shared with a server")
             }
+            AxionError::MemoryBackendNotPersistent => {
+                write!(f, "in-memory database cannot persist a graph snapshot")
+            }
             AxionError::ServerConfig(msg) => write!(f, "server configuration error: {msg}"),
             AxionError::Server(msg) => write!(f, "server error: {msg}"),
             #[cfg(feature = "compiler")]
             AxionError::Compiler(msg) => write!(f, "compiler error: {msg}"),
+            #[cfg(feature = "graph")]
+            AxionError::Graph(err) => write!(f, "graph error: {err}"),
         }
     }
 }
@@ -92,6 +102,13 @@ impl From<SchemaError> for AxionError {
 impl From<ManifestError> for AxionError {
     fn from(err: ManifestError) -> Self {
         AxionError::Manifest(err)
+    }
+}
+
+#[cfg(feature = "graph")]
+impl From<axion_graph::GraphError> for AxionError {
+    fn from(err: axion_graph::GraphError) -> Self {
+        AxionError::Graph(err)
     }
 }
 

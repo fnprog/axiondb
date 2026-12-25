@@ -235,7 +235,7 @@ Availability must be designed into the table/catalog/log contracts from day one,
 | 3. Search/vector/full-text SQL | Capability `search.*` registers indexes/planner/executor; transactional index maintenance; embedder/reranker hooks; facets/geo/regex/trigram | `axion-search`, SQL `SEARCH`, HNSW/IVF/BM25, CDC auto-refresh | M2/M6 |
 | 4. Bitemporal/time travel | Versioned MVCC/log layer + valid-time columns; retention/ERASE as table policy; time-travel pushdown across row/columnar/lakehouse/sync | `AS OF`, valid time, history, lakehouse branches | M2–M3 |
 | 5. Object-store columnar/lakehouse | `StorageTier::Lakehouse`; immutable manifests/CAS, branches/tags, Parquet/Iceberg/Delta, range reads, tiered cache; SQL scans over lakehouse | `axion-lakehouse`, Parquet/DataFusion, SigV4/HTTP store | M2/M5 |
-| 6. Specialized indexes/analytics | Index-registry capability (fulltext/json/bitmap/zone-map/covering/vector/geo); time-series table mode/partitions/O3; graph module/CSR/PGQ | search engines, columnar, sharding; new capability crates (`axion-graph` standalone landed; SQL/PGQ + manifest/facade wiring next) | M5–M6 |
+| 6. Specialized indexes/analytics | Index-registry capability (fulltext/json/bitmap/zone-map/covering/vector/geo); time-series table mode/partitions/O3; graph module/CSR/PGQ | search engines, columnar, sharding; `axion-graph` facade/manifest/compiler wiring landed (`graph` feature/sidecar/`GraphQuery`/`@graph`; SQL/PGQ parser + planner next) | M5–M6 |
 | 7. CDC/external streaming | Unified committed-log outbox/changefeed API shared by sync/HA/CDC; schema feed; PG logical replication/Kafka/connectors | CDC log, changefeeds, connectors | M2/M6 |
 | 8. Backup/DR/cluster lifecycle | Snapshot/backup managers over all tiers; follower reads/leases/closed ts; reshard/rebalance; DR orchestration | `axion-backup`, DR agent, HA, sharding prototypes | M4–M5 |
 | 9. Storage polish/durability | Compaction registry per tier; repair/scrub/verify all tiers; QEMU/power-cut/ENOSPC battery; encryption/KMS | WAL/LSM, compaction, verify/repair, physical/QEMU tests | M0–M5, continuous |
@@ -354,8 +354,10 @@ Availability must be designed into the table/catalog/log contracts from day one,
 ### Phase 6 — Capability ecosystem (from TOGET)
 - Transactional search/vector/embedder hooks; bitemporal retention/ERASE; time-series mode
   (`SAMPLE BY`, `LATEST ON`, `ASOF`, arrays, row expiry, partitioning/O3); graph module
-  (property graph/CSR/algorithms; standalone `axion-graph` landed — SQL/PGQ, manifest/facade
-  and feature-gate wiring next); CDC/logical replication/streaming connectors; specialized
+  (property graph/CSR/algorithms; `axion-graph` wired into `axion` `graph` feature/profile,
+  `graph.snap` sidecar, `GraphQuery` typed facade API, `GraphDescriptor` manifest extensions,
+  and compiler `@graph`; SQL/PGQ parser/planner next); CDC/logical replication/streaming
+  connectors; specialized
   indexes/zone maps/online build; protocols/bindings/OpenAPI/console/OTel; AI-facing schema/
   query tool APIs.
 - Each capability ships as a `Capability` crate with planner/executor/storage hooks, tests,

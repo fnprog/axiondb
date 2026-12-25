@@ -2,7 +2,7 @@
 //!
 //! Profiles are comma/whitespace-separated capability names:
 //! `embedded` (default), `server`, `analytics`, `search`, `sync`, `ha`,
-//! `cluster`, or `full`. Parsing expands dependency closure; validation fails
+//! `graph`, `cluster`, or `full`. Parsing expands dependency closure; validation fails
 //! closed when a requested capability was not compiled under Cargo features.
 
 use std::collections::BTreeSet;
@@ -20,6 +20,7 @@ pub enum CapabilityId {
     Search,
     Sync,
     Ha,
+    Graph,
     Cluster,
 }
 
@@ -30,7 +31,7 @@ const DEPS_CLUSTER: &[CapabilityId] = &[CapabilityId::Server, CapabilityId::Ha];
 
 impl CapabilityId {
     /// Canonical registry order.
-    pub const ALL: [CapabilityId; 8] = [
+    pub const ALL: [CapabilityId; 9] = [
         CapabilityId::Embedded,
         CapabilityId::SqlHttp,
         CapabilityId::Server,
@@ -38,6 +39,7 @@ impl CapabilityId {
         CapabilityId::Search,
         CapabilityId::Sync,
         CapabilityId::Ha,
+        CapabilityId::Graph,
         CapabilityId::Cluster,
     ];
 
@@ -50,6 +52,7 @@ impl CapabilityId {
             CapabilityId::Search => "search",
             CapabilityId::Sync => "sync",
             CapabilityId::Ha => "ha",
+            CapabilityId::Graph => "graph",
             CapabilityId::Cluster => "cluster",
         }
     }
@@ -67,7 +70,8 @@ impl CapabilityId {
             | CapabilityId::Analytics
             | CapabilityId::Search
             | CapabilityId::Sync
-            | CapabilityId::Ha => DEPS_EMBEDDED,
+            | CapabilityId::Ha
+            | CapabilityId::Graph => DEPS_EMBEDDED,
             CapabilityId::Server => DEPS_SERVER,
             CapabilityId::Cluster => DEPS_CLUSTER,
         }
@@ -83,6 +87,7 @@ impl CapabilityId {
             CapabilityId::Search => cfg!(feature = "search"),
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
+            CapabilityId::Graph => cfg!(feature = "graph"),
             // Cluster composes the server frontends with HA replication; there
             // is no separate enable-all feature.
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
@@ -103,6 +108,7 @@ impl CapabilityId {
                 CapabilityId::Search => "Full-text and vector search capability",
                 CapabilityId::Sync => "Local-first sync authority/replica state machines",
                 CapabilityId::Ha => "Synchronous HA replication and fencing adapter",
+                CapabilityId::Graph => "Deterministic property graph, CSR adjacency, and graph algorithms",
                 CapabilityId::Cluster => "Scale-out cluster composition (server + HA, planned)",
             },
             dependencies: self.dependencies(),
@@ -114,6 +120,7 @@ impl CapabilityId {
                 CapabilityId::Search => Some("search"),
                 CapabilityId::Sync => Some("sync"),
                 CapabilityId::Ha => Some("ha"),
+                CapabilityId::Graph => Some("graph"),
                 CapabilityId::Cluster => Some("server+ha"),
             },
             status: match self {
@@ -123,7 +130,7 @@ impl CapabilityId {
                 | CapabilityId::Search
                 | CapabilityId::Sync
                 | CapabilityId::Ha => CapabilityStatus::Stable,
-                CapabilityId::Analytics => CapabilityStatus::Experimental,
+                CapabilityId::Analytics | CapabilityId::Graph => CapabilityStatus::Experimental,
                 CapabilityId::Cluster => CapabilityStatus::Planned,
             },
             compiled: self.compiled(),

@@ -1,14 +1,13 @@
 # `axion-graph` — Property Graph Capability
 
-Status: standalone std-only crate in `crates/axion-graph` (workspace member). It is the
-TOGET/Kuzu-inspired property-graph slot: deterministic typed nodes/edges, CSR adjacency
-indices, graph algorithms, and versioned checksummed snapshots over the HAL `Environment`.
-It has path dependencies only on `axion-hal` and `axion-schema` (no external dependencies,
-no wall clock, no OS entropy, no direct OS I/O, no nondeterministic iteration).
-
-The crate is not yet wired into `axion`/`axion-schema` SQL parsing, the facade, or
-`AxionManifest`. `GraphCapability` exposes the metadata and planner hook surface for that
-integration (see below).
+Status: std-only capability crate in `crates/axion-graph` (workspace member), wired into the
+`axion` facade behind optional feature `graph` and into `axion-manifest`/`axion-compiler`
+descriptors. It is the TOGET/Kuzu-inspired property-graph slot: deterministic typed
+nodes/edges, CSR adjacency indices, graph algorithms, and versioned checksummed snapshots over
+the HAL `Environment`. It has path dependencies only on `axion-hal` and `axion-schema` (no
+external dependencies, no wall clock, no OS entropy, no direct OS I/O, no nondeterministic
+iteration). SQL/PGQ/Cypher parsing is still not implemented; see the facade and next-step
+sections below for the exact supported surface.
 
 ## Model and API
 
@@ -115,27 +114,60 @@ snapshot untouched. `Graph::load(env, path)` reads through the HAL and validates
 snapshot. Both `SimEnv` (crash/torn-write/fault-injection disk) and `OsEnv` (reopened on-disk
 directory) are covered by tests.
 
-## Capability / SQL-PGQ / planner slot
+## Facade, manifest, and compiler integration
 
-`axion_graph::capability` provides `GraphCapability` (`CAPABILITY_NAME = "graph"`,
-`CAPABILITY_VERSION = 1`, `PLANNER_SLOT = "Graph"`) plus `GraphOperation` descriptors,
-`GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute` (`Graph`/`RowFallback`).
-`GraphCapability::plan` currently routes every native operation to the `Graph` backend with
-its algorithm name; SQL/PGQ front-ends can call it after parsing a graph pattern and fall
-back to row SQL for non-graph shapes. Future integration points (not changed here):
+- **Facade (`axion` feature `graph`)**: `graph = ["dep:axion-graph"]` is an optional path
+  dependency; the default `axion` build remains dependency-free. Capability
+  `CapabilityId::Graph` (`"graph"`, status Experimental, feature gate `graph`, depends on
+  `embedded`) is validated by `Profile`/`Capabilities`; requesting `graph` without the Cargo
+  feature fails closed with `UnsupportedCapability`, and accessing graph APIs on an
+  `embedded` profile fails with `CapabilityNotEnabled("graph")`.
+- **Deterministic sidecar**: disk handles load/save the graph snapshot at
+  `<data-dir>/graph.snap` (`axion::GRAPH_SNAPSHOT_FILE`) through `axion-graph`'s canonical
+  CRC32C format and atomic HAL save. `open_with_profile(..., "graph")` loads the sidecar if
+  present (corrupt snapshots fail open closed); `save_graph()` writes it atomically;
+  `reopen()` reloads it (or resets to empty when `graph` is not enabled). `checkpoint()`
+  persists only the SQL engine — call `save_graph()` for graph durability, and note unsaved
+  mutations are discarded on `reopen`. Memory handles start empty and `save_graph()` returns
+  `MemoryBackendNotPersistent`.
+- **Facade APIs** (behind `feature = "graph"`, re-exported `axion::graph` = `axion_graph`):
+  `Axion::graph() -> Result<&Graph, AxionError>`, `graph_mut()`, `save_graph()`,
+  `graph_snapshot_path()`, `execute_graph_query(&GraphQuery) -> Result<GraphQueryResult,
+  AxionError>`, and `axion::{GraphQuery, GraphQueryResult}`.
+  `GraphQuery` supports exactly: `Neighbors { node, direction, edge_label, node_filter, limit }`,
+  `ShortestPath { from, to, edge_label, node_filter, weighted: Option<WeightSpec> }`,
+  `PageRank { config, edge_label, node_filter }`, and `Triangles { node_filter }`. Results are
+  `Nodes(Vec<GraphId>)`, `Path(Option<ShortestPath>)`, `PageRank(Vec<(GraphId, f64)>)`, and
+  `TriangleCount(u64)`. This is a typed embedding API, not SQL/Cypher/PGQ.
+- **Manifest**: `axion_manifest::GraphDescriptor { name, snapshot_path, node_labels,
+  edge_labels }` is stored in reserved `graph.<name>.*` extension keys (so v1 wire bytes and
+  format version are unchanged); `AxionManifest::set_graph_descriptor` / `graph_descriptors`
+  round-trip canonically, and descriptors require the `graph` capability.
+- **Compiler**: `.axion` top-level `@graph(name = "social", snapshot = "graph.snap", nodes =
+  [Person], edges = [KNOWS])` emits the descriptor (default snapshot `graph.snap`, sorted
+  labels) and requests capability `graph`; duplicate graph names or invalid options fail
+  closed. `axion`/`axion-cli` enable the `graph` feature and the CLI lists it as a compiled
+  capability.
+- **Capability / planner slot**: `axion_graph::capability` provides `GraphCapability`
+  (`CAPABILITY_NAME = "graph"`, `CAPABILITY_VERSION = 1`, `PLANNER_SLOT = "Graph"`) plus
+  `GraphOperation` descriptors, `GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute`
+  (`Graph`/`RowFallback`). `GraphCapability::plan` routes native operations to the `Graph`
+  backend with their algorithm name; SQL/PGQ front-ends can call it after parsing graph
+  patterns and fall back to row SQL for non-graph shapes.
 
-1. `axion-manifest`: emit a capability entry from `GraphCapability` fields and reference the
-   snapshot path/version in table or module descriptors.
-2. `axion-schema` SQL/PGQ: parse property-graph DDL/pattern matching and translate into
-   `Graph` mutation/query calls, using `NodeFilter` for label/property predicates.
-3. `axion` facade / adaptive planner: register the `Graph` backend slot and route eligible
-   queries via `GraphPlanHint`; expose a feature-gated graph handle in the facade later.
-4. Storage sidecar update flow: persist snapshots with `Environment` keys alongside table
-   metadata and refresh projections on schema/commit events.
+How SQL/PGQ/planner plugs in next: (1) parse property-graph DDL/pattern matching in
+`axion-schema` (or a parser module) into `GraphQuery`/`GraphOperation` calls using
+`NodeFilter` for label/property predicates; (2) register the `Graph` slot in the adaptive
+planner and route eligible plan fragments via `GraphPlanHint` (row fallback otherwise);
+(3) persist graph sidecar updates alongside commit/schema events (or fold graph into WAL
+transactions) and refresh projections; (4) add SQL-visible graph tables/functions only when
+the planner can own transaction/visibility semantics rather than faking SQL coverage.
 
 ## Verification and benchmark
 
-Tests in `crates/axion-graph/tests/`:
+Tests in `crates/axion-graph/tests/` (plus facade `crates/axion/tests/graph.rs`,
+`crates/axion/tests/profiles.rs`, compiler/manifest graph tests):
+
 
 - `graph.rs`: validation/updates, label/property filters/limits, neighbor/CSR ordering,
   BFS/DFS semantics, unweighted/weighted shortest paths, weak/strong components, PageRank,
@@ -170,7 +202,12 @@ These are single-threaded results on the development machine and are indicative 
 - Any mutation followed by a query rebuilds all CSR/label caches lazily in O(V + E); there is
   no incremental CSR maintenance. Bulk loading should add all nodes/edges first, then query.
 - No secondary property indexes/zone maps beyond the optional node filters and snapshot
-  format; no query planner/executor or SQL/PGQ parser in this crate.
+  format; no SQL/Cypher/PGQ parser or planner integration yet (the facade exposes only the
+  typed `GraphQuery` surface above).
+- Facade graph state is not transactional with SQL tables/transactions; it is an explicit
+  in-memory `Graph` with a separate `graph.snap` sidecar written on `save_graph()` and reloaded
+  on open/reopen (no automatic save on mutation/checkpoint, no sidecar for `open_memory`), and
+  mapping SQL `Value` rows to graph records is manual via `graph_mut()`.
 - Snapshots are whole-graph in-memory encode/decode; large graphs must fit in memory.
 - PageRank uses `f64` single-threaded accumulation (deterministic for a fixed build/platform
   but not a cross-platform bit-exact guarantee against different optimizer/FMA behavior).

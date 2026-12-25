@@ -45,6 +45,12 @@ Key APIs:
   `release_savepoint`, `in_transaction`
 - `checkpoint`, `reopen`, `list_tables`, `schema`
 - `profile()`, `capabilities()`, `manifest()`
+- With Cargo feature `graph` (optional path dep `axion-graph`): `graph()`, `graph_mut()`,
+  `save_graph()`, `graph_snapshot_path()`, `execute_graph_query(&GraphQuery)` for the
+  deterministic `graph.snap` sidecar in the data dir; `GraphQuery` covers neighbors,
+  shortest path (unweighted/weighted), PageRank, and triangles. Disk `reopen()`/fresh opens
+  reload the sidecar; `checkpoint()` does not save graph state automatically, and memory handles
+  return `MemoryBackendNotPersistent` from `save_graph()`. See [graph.md](graph.md).
 - With Cargo feature `compiler` (optional path dep `axion-compiler`):
   `open_with_manifest(path, &AxionManifest)`, `open_memory_with_manifest(seed,
   &AxionManifest)`, `apply_manifest(&mut self, &AxionManifest)`,
@@ -149,6 +155,7 @@ build.
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync` | Stable | Sync state machines compiled |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled |
+| `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery`; SQL/PGQ parser/planner not yet wired |
 | `cluster` | `server`, `ha` | `server` + `ha` | Planned | Composition gate only; no sharded SQL router yet |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
@@ -170,8 +177,9 @@ let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 `axion serve --profile ...` uses this helper with precedence CLI/config >
 `AXION_PROFILE` > `server` (the existing serve default, preserving behavior),
 and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
-binary enables `axion` features `server`, `search`, and `ha`; requesting
-uncompiled capabilities (`sync` or `analytics`) fails closed before bind.
+binary enables `axion` features `server`, `search`, `ha`, `graph`, and `compiler`;
+requesting uncompiled capabilities (`sync` or `analytics`) fails closed before bind.
+Graph serving over SQL/PGQ is not started by the profile yet (facade graph API only).
 `cluster` resolves only as the compiled `server`+`ha` composition gate; no
 sharded router or HA service is started by the profile. The `server` profile
 remains required because `axion serve` always starts PGWire; `--profile
@@ -203,7 +211,10 @@ missing referenced columns) plus:
   (`Strong`/`Snapshot`/`FollowerRead`/`Local`)
 - `tiering`: optional hot/warm/cold tier assignment with duplicate tiers rejected
 - `retention`: optional positive `max_rows`/`max_age_secs` and `erase_on_delete`
-- `extensions`: sorted key/value map for forward-compatible metadata
+- `extensions`: sorted key/value map for forward-compatible metadata; reserved
+  `graph.<name>.snapshot` / `graph.<name>.node.<label>` / `graph.<name>.edge.<label>` keys back
+  typed `GraphDescriptor` (`set_graph_descriptor`/`graph_descriptors`, capability `graph`
+  required, v1 wire format unchanged)
 
 API: `AxionManifest::new/default`, `validate`, `encode`, `decode`,
 `fingerprint` (CRC32C of canonical bytes), `missing_capabilities`. Encoding
@@ -241,8 +252,13 @@ Documented, not yet wired into `TableEngine`:
   checkpoint/reopen persistence, and `MemoryBackendNotShareable`;
   `--features sql-http` covers the SQL-HTTP-only surface.
 - Feature-matrix compile checks: default (embedded), and each optional feature
-  (`search`, `sync`, `ha`, `analytics`, `sql-http`, `server`, `compiler`). The
-  profile test asserts compiled flags track the actual Cargo feature set.
+  (`search`, `sync`, `ha`, `graph`, `analytics`, `sql-http`, `server`,
+  `compiler`). The profile test asserts compiled flags track the actual Cargo
+  feature set.
+- `cargo test -p axion --features graph` — graph facade capability gating, memory
+  queries/capability mismatch, sidecar save/checkpoint/reopen/fresh-open persistence,
+  corrupt-sidecar fail-closed open, manifest graph descriptor roundtrip; default
+  feature build confirms `graph` fails closed and stays dependency-free.
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).

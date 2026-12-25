@@ -12,6 +12,7 @@ search = ["dep:axion-search"]
 analytics = ["dep:axion-columnar", "dep:axion-arrow", "dep:axion-lakehouse"]
 sync = ["dep:axion-sync"]
 ha = ["dep:axion-ha"]
+graph = ["dep:axion-graph"]
 compiler = ["dep:axion-compiler"]
 
 [dependencies]
@@ -27,6 +28,7 @@ axion-arrow = { path = "../axion-arrow", optional = true, default-features = fal
 axion-lakehouse = { path = "../axion-lakehouse", optional = true }
 axion-sync = { path = "../axion-sync", optional = true }
 axion-ha = { path = "../axion-ha", optional = true }
+axion-graph = { path = "../axion-graph", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
 
 [dev-dependencies]

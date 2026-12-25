@@ -702,3 +702,29 @@ fn advisor_suggests_and_applies_validated_changes() {
     };
     assert!(apply_recommendations(&manifest, &[bad]).is_err());
 }
+
+#[test]
+fn graph_directive_emits_descriptor_and_capability() {
+    let report = compile_schema(
+        "@capability(embedded)\n\
+         @graph(name = \"social\", nodes = [Person, Company], edges = [KNOWS])\n\
+         model Person {\n    id: int @pk\n}\n",
+    )
+    .expect("compile graph schema");
+    assert!(report.manifest.capabilities.contains("graph"));
+    let graphs = report.manifest.graph_descriptors().unwrap();
+    assert_eq!(graphs.len(), 1);
+    assert_eq!(graphs[0].name, "social");
+    assert_eq!(graphs[0].snapshot_path, "graph.snap");
+    assert_eq!(graphs[0].node_labels, vec!["Company", "Person"]);
+    assert_eq!(graphs[0].edge_labels, vec!["KNOWS"]);
+
+    assert!(matches!(
+        compile_schema("@graph(name = \"social\")\n@graph(name = \"social\")\nmodel T {\n id: int @pk\n}"),
+        Err(CompileError::Validation(_))
+    ));
+    assert!(matches!(
+        compile_schema("@graph(nodes = [Person])\nmodel T {\n id: int @pk\n}"),
+        Err(CompileError::Validation(_))
+    ));
+}

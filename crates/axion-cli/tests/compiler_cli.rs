@@ -334,3 +334,53 @@ fn help_documents_manifest_and_schema_commands() {
         assert!(text.contains(needle), "help missing `{needle}`");
     }
 }
+
+#[test]
+fn compile_graph_annotation_validates_graph_profile() {
+    let dir = TempDir::new("graph");
+    let schema = dir.path().join("social.axion");
+    fs::write(
+        &schema,
+        "@capability(embedded)\n@graph(name = \"social\", snapshot = \"graph.snap\", nodes = [Person], edges = [KNOWS])\nmodel Person {\n id: int @pk\n}\n",
+    )
+    .unwrap();
+    let manifest_out = dir.path().join("social.mf");
+    let out = axion()
+        .args([
+            "compile",
+            schema.to_str().unwrap(),
+            "--manifest-out",
+            manifest_out.to_str().unwrap(),
+            "--profile",
+            "graph",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+    let manifest = AxionManifest::decode(&fs::read(&manifest_out).unwrap()).unwrap();
+    assert!(manifest.capabilities.contains("graph"));
+    assert_eq!(manifest.graph_descriptors().unwrap()[0].name, "social");
+
+    // Default compiled capability validation also knows graph.
+    let out = axion()
+        .args([
+            "compile",
+            schema.to_str().unwrap(),
+            "--manifest-stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+
+    let validate = axion()
+        .args([
+            "manifest",
+            "validate",
+            manifest_out.to_str().unwrap(),
+            "--profile",
+            "graph",
+        ])
+        .output()
+        .unwrap();
+    assert!(validate.status.success(), "{}", output_text(&validate));
+}

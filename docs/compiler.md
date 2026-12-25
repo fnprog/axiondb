@@ -89,6 +89,11 @@ model Widget {
 ### Top-level directives
 - `@schema_version(u32)` (once)
 - `@capability(name ...)` (repeatable; duplicate names rejected)
+- `@graph(name = "...", snapshot = "graph.snap", nodes = [...], edges = [...])`
+  (repeatable; unique names; emits a typed `GraphDescriptor` in reserved
+  `graph.<name>.*` manifest extension keys and requests capability `graph`;
+  `snapshot` defaults to `graph.snap`; `node_labels`/`edge_labels` are aliases
+  for `nodes`/`edges`)
 - `@extension("key", "value")` or `@extension(key = ..., value = ...)`
 
 ### Model directives

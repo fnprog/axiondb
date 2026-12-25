@@ -1,8 +1,9 @@
-//! Capability metadata and planner hook surface for future `AxionManifest`/SQL-PGQ wiring.
+//! Capability metadata and planner hook surface for `AxionManifest`/SQL-PGQ wiring.
 //!
-//! `axion-graph` is intentionally standalone and std-only. This module describes what
-//! the crate provides so `axion`, `axion-manifest`, and the adaptive multi-backend planner
-//! can register a `Graph` slot without changing kernel crates now.
+//! `axion-graph` stays std-only; this module describes what the crate provides so the
+//! `axion` facade (`graph` feature), manifest `GraphDescriptor`, and adaptive multi-backend
+//! planner can register a `Graph` slot without changing kernel crates. SQL/PGQ parsing is
+//! still a separate next step.
 
 use crate::snapshot::SNAPSHOT_VERSION;
 
