@@ -3556,6 +3556,15 @@ impl<E: Environment> LsmStore<E> {
         self.wal.as_mut().expect("LsmStore WAL handle missing")
     }
 
+    fn sync_wal_retry(&mut self) -> IoResult<()> {
+        loop {
+            match self.wal_mut().sync() {
+                Err(IoError::Interrupted) => continue,
+                other => return other,
+            }
+        }
+    }
+
     pub fn config(&self) -> LsmConfig {
         self.config
     }
@@ -3572,7 +3581,7 @@ impl<E: Environment> LsmStore<E> {
             SyncPolicy::EveryN { frames } => self.unsynced_frames >= frames,
         };
         if should_sync {
-            self.wal_mut().sync()?;
+            self.sync_wal_retry()?;
             self.unsynced_frames = 0;
         }
         self.mark_mutated();
@@ -3636,7 +3645,7 @@ impl<E: Environment> LsmStore<E> {
     /// SSTables into one when their count exceeds the configured threshold.
     pub fn checkpoint(&mut self, env: &mut E) -> IoResult<CheckpointStats> {
         if self.unsynced_frames > 0 {
-            self.wal_mut().sync()?;
+            self.sync_wal_retry()?;
             self.unsynced_frames = 0;
         }
         let ckpt_lsn = self.wal_ref().last_lsn();
@@ -3942,7 +3951,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        self.wal_mut().sync()?;
+        self.sync_wal_retry()?;
         self.unsynced_frames = 0;
         Ok(())
     }
