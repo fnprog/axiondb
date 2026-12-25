@@ -756,9 +756,7 @@ fn simplify_predicate(predicate: &Predicate) -> Predicate {
             low,
             high,
         } => {
-            if low.is_null() || high.is_null() {
-                Predicate::Const(None)
-            } else if cmp_value(low, high) == Ordering::Equal {
+            if !low.is_null() && !high.is_null() && cmp_value(low, high) == Ordering::Equal {
                 Predicate::Cmp {
                     col: col.clone(),
                     op: if *negated { CmpOp::Neq } else { CmpOp::Eq },
@@ -1008,12 +1006,10 @@ fn is_never_true(predicate: &Predicate) -> bool {
             high,
             ..
         } => {
-            if low.is_null() || high.is_null() {
-                true
-            } else if !*negated && cmp_value(low, high) == Ordering::Greater {
-                true
+            if *negated {
+                low.is_null() && high.is_null()
             } else {
-                false
+                low.is_null() || high.is_null() || cmp_value(low, high) == Ordering::Greater
             }
         }
         _ => false,

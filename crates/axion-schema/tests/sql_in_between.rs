@@ -157,3 +157,69 @@ fn between_and_not_between_inclusive_bounds_and_joins() {
         &vec![vec![Value::Int(1)], vec![Value::Int(3)]]
     );
 }
+
+#[test]
+fn between_with_null_bounds_follows_three_valued_logic() {
+    let mut engine = seeded_engine();
+
+    // x BETWEEN NULL AND 5 is (unknown AND x <= 5): false when x > 5,
+    // unknown otherwise. NOT BETWEEN is therefore true for x > 5.
+    let between_null_low = engine
+        .execute_sql(
+            "SELECT id, score BETWEEN NULL AND 20 AS b, score NOT BETWEEN NULL AND 20 AS nb
+             FROM items ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&between_null_low[0]),
+        &vec![
+            vec![Value::Int(1), Value::Null, Value::Null],
+            vec![Value::Int(2), Value::Null, Value::Null],
+            vec![Value::Int(3), Value::Bool(false), Value::Bool(true)],
+            vec![Value::Int(4), Value::Null, Value::Null],
+        ]
+    );
+
+    let filtered = engine
+        .execute_sql(
+            "SELECT id FROM items WHERE score NOT BETWEEN NULL AND 20 ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(rows(&filtered[0]), &vec![vec![Value::Int(3)]]);
+
+    // Null high bound: x BETWEEN 20 AND NULL is false when x < 20.
+    let filtered_high = engine
+        .execute_sql(
+            "SELECT id FROM items WHERE score NOT BETWEEN 20 AND NULL ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(rows(&filtered_high[0]), &vec![vec![Value::Int(1)]]);
+
+    // Both bounds NULL stays unknown for BETWEEN and NOT BETWEEN.
+    let both_null = engine
+        .execute_sql(
+            "SELECT id FROM items WHERE score BETWEEN NULL AND NULL
+             OR score NOT BETWEEN NULL AND NULL;",
+        )
+        .unwrap();
+    assert!(rows(&both_null[0]).is_empty());
+
+    // Same semantics through scalar CASE expressions and evaluator paths.
+    let case_expr = engine
+        .execute_sql(
+            "SELECT id, CASE WHEN score BETWEEN NULL AND 20 THEN 'in'
+                             WHEN score NOT BETWEEN NULL AND 20 THEN 'out'
+                             ELSE 'unknown' END AS tag
+             FROM items ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&case_expr[0]),
+        &vec![
+            vec![Value::Int(1), Value::Text("unknown".into())],
+            vec![Value::Int(2), Value::Text("unknown".into())],
+            vec![Value::Int(3), Value::Text("out".into())],
+            vec![Value::Int(4), Value::Text("unknown".into())],
+        ]
+    );
+}

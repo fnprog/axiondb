@@ -4854,12 +4854,18 @@ fn eval_bound_pred(
             high,
             negated,
         } => {
-            if cell.is_null() || low.is_null() || high.is_null() {
-                return Ok(TriBool::Unknown);
-            }
-            let in_range = cmp_value(cell, low) != Ordering::Less
-                && cmp_value(cell, high) != Ordering::Greater;
-            Ok(TriBool::from_bool(if *negated { !in_range } else { in_range }))
+            let ge = if cell.is_null() || low.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(cmp_value(cell, low) != Ordering::Less)
+            };
+            let le = if cell.is_null() || high.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(cmp_value(cell, high) != Ordering::Greater)
+            };
+            let in_range = ge.and(le);
+            Ok(if *negated { in_range.not() } else { in_range })
         }
         BoundPredKind::ScalarCmp {
             func,
@@ -6830,12 +6836,22 @@ fn eval_scalar_expr(
             let value = eval_scalar_expr(expr, row, funcs, depth)?;
             let low = eval_scalar_expr(low, row, funcs, depth)?;
             let high = eval_scalar_expr(high, row, funcs, depth)?;
-            if value.is_null() || low.is_null() || high.is_null() {
-                return Ok(Value::Null);
-            }
-            let in_range = cmp_value(&value, &low) != Ordering::Less
-                && cmp_value(&value, &high) != Ordering::Greater;
-            Ok(Value::Bool(if *negated { !in_range } else { in_range }))
+            let ge = if value.is_null() || low.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(cmp_value(&value, &low) != Ordering::Less)
+            };
+            let le = if value.is_null() || high.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(cmp_value(&value, &high) != Ordering::Greater)
+            };
+            let in_range = ge.and(le);
+            Ok(tribool_to_value(if *negated {
+                in_range.not()
+            } else {
+                in_range
+            }))
         }
     }
 }
@@ -8250,7 +8266,10 @@ impl<E: Environment> TableEngine<E> {
                     high,
                     negated: false,
                 } => {
-                    if cmp_value(low, high) != Ordering::Greater {
+                    if !low.is_null()
+                        && !high.is_null()
+                        && cmp_value(low, high) != Ordering::Greater
+                    {
                         let entry = bounds.entry(pred.col_idx).or_default();
                         add_lower(entry, low, true);
                         add_upper(entry, high, true);
@@ -9191,12 +9210,18 @@ impl<E: Environment> TableEngine<E> {
                 let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
                 let low = low.coerce_for_column(col_type)?;
                 let high = high.coerce_for_column(col_type)?;
-                if cell.is_null() || low.is_null() || high.is_null() {
-                    return Ok(TriBool::Unknown);
-                }
-                let in_range = cmp_value(&cell, &low) != Ordering::Less
-                    && cmp_value(&cell, &high) != Ordering::Greater;
-                Ok(TriBool::from_bool(if *negated { !in_range } else { in_range }))
+                let ge = if cell.is_null() || low.is_null() {
+                    TriBool::Unknown
+                } else {
+                    TriBool::from_bool(cmp_value(&cell, &low) != Ordering::Less)
+                };
+                let le = if cell.is_null() || high.is_null() {
+                    TriBool::Unknown
+                } else {
+                    TriBool::from_bool(cmp_value(&cell, &high) != Ordering::Greater)
+                };
+                let in_range = ge.and(le);
+                Ok(if *negated { in_range.not() } else { in_range })
             }
             Predicate::InSubquery {
                 col,

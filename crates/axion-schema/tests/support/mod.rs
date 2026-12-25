@@ -1766,12 +1766,21 @@ fn eval_pred(pred: &Pred, cols: &[ColMeta], row: &[OVal]) -> TriBool {
                 return TriBool::Unknown;
             };
             let cell = &row[idx];
-            if cell.is_null() || low.is_null() || high.is_null() {
+            let ge = if cell.is_null() || low.is_null() {
                 TriBool::Unknown
             } else {
-                let in_range = cell.cmp(low) != Ordering::Less
-                    && cell.cmp(high) != Ordering::Greater;
-                TriBool::from_bool(if *negated { !in_range } else { in_range })
+                TriBool::from_bool(cell.cmp(low) != Ordering::Less)
+            };
+            let le = if cell.is_null() || high.is_null() {
+                TriBool::Unknown
+            } else {
+                TriBool::from_bool(cell.cmp(high) != Ordering::Greater)
+            };
+            let in_range = ge.and(le);
+            if *negated {
+                in_range.not()
+            } else {
+                in_range
             }
         }
         Pred::ScalarCmp { expr, op, val } => {
