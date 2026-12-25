@@ -396,6 +396,11 @@ Example config shape:
 - `data_key_file` / `data_key_env`: enables at-rest encryption through `EncryptedEnv`.
   Prefer `data_key_env` (for example `AXION_DATA_KEY`) for containers/systemd
   (systemd `EnvironmentFile` or a container secret env var) or `data_key_file` on VMs.
+  `data_cipher` / `--data-cipher` selects `xchacha20-poly1305` (default) or
+  `aes-256-gcm` for new files; existing headers are auto-detected. `fips_mode` /
+  `--fips-mode` currently fails closed on serve because raw data-dir keys are not
+  provider-attested; see `docs/fips-kms.md` for the strict backup/KMS path and the
+  explicit external FIPS certification requirement.
   The value is **exactly 64 hex characters = 32 bytes** (surrounding whitespace/newline
   trimmed); file and env are mutually exclusive. This is a single key consumed directly,
   not a key ring: `axion serve` does not do online key-ring rotation for the data

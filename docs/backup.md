@@ -4,7 +4,7 @@
 restore, integrity verification, retention pruning, and optional envelope encryption on
 top of `axion-hal`, `axion-storage`, `axion-schema`, `axion-wal`, and `axion-crypto`.
 Kernel crates remain dependency-free; the only non-std dependency is the workspace edge
-crate `axion-crypto` (XChaCha20-Poly1305 envelopes).
+crate `axion-crypto` (XChaCha20-Poly1305 default or explicit AES-256-GCM self-describing envelopes; see `docs/fips-kms.md`).
 
 ## Repository Layout
 
@@ -63,7 +63,8 @@ blobs, which are ignored by listing/restore and cleaned by pruning.
   copies the active `RowStore` manifest, snapshot (`.snap.<lsn>`), and WAL segment.
 - `BackupOptions { incremental, key, key_provider }` — `incremental` reuses blobs from
   existing backups when content matches and records the latest backup as parent; `key` enables
-  XChaCha20-Poly1305 envelopes for blobs/manifests; `key_provider` enables envelope encryption
+  XChaCha20-Poly1305 or AES-256-GCM envelopes for blobs/manifests (`algorithm` selects
+  writes; restore/list/verify auto-detect versions); `key_provider` enables envelope encryption
   and rotation through a `KeyProvider` (takes precedence over `key`). `list_backups_with_options`
   lists manifests using the same selection.
 - `restore_backup(repo_env, repo_prefix, target_env, target_prefix, &RestoreOptions)` —

@@ -180,32 +180,49 @@ dependency in `axion-crypto`.
   explicitly (`load_client_tls_config`/`load_client_tls_config_with_identity`/
   `load_system_client_tls_config*`).
 
-## KMS / Key Provider & Envelope Encryption (`axion-crypto::kms`, `axion-backup`)
+## KMS / Key Provider, AES-256-GCM & FIPS Policy (`axion-crypto::kms`, `axion-backup`)
 
-- `KeyProvider` trait: `active_key_id()`, `resolve(key_id)`, `key_ids()`, `policy()`.
-- Providers:
-  - `InMemoryKeyProvider` (`new`, `insert_key`, `rotate`, `rotate_random`, `set_active`,
-    `remove_key`) keeps retired keys for decryption;
-  - `EnvKeyProvider::from_env(var)` reads `active=<id>;<id>=<64 hex>;...` (`reload()` picks up
-    rotation);
-  - `FileKeyProvider::from_path(path)` reads the same format from a file (`reload()`).
-- Envelope format `AXKE` v1: random 32-byte data key (deterministic `Environment` RNG) wraps
-  payload with XChaCha20-Poly1305; data key is wrapped by the active provider key and the
-  embedded key id is authenticated as AAD. APIs: `envelope_seal`, `envelope_open`,
-  `envelope_key_id`, `rewrap_envelope`, `encrypt_file_envelope`, `decrypt_file_envelope`.
-- Backup integration: new optional `BackupOptions.key_provider` and
-  `RestoreOptions.key_provider` fields (type `Option<Arc<dyn KeyProvider>>`), plus
-  `list_backups_with_provider`, `verify_backup_with_provider`,
-  `prune_backups_with_provider`, `backup_chain_with_provider`. Raw `key: Option<CryptoKey>`
-  paths remain supported. Rotation: create new backups under new active key while retaining
-  old keys; use `rewrap_envelope` for external rewrap hooks. Retired keys must be kept while
-  any manifest/blob still references them (backup repository rewrap is not automated).
-- FIPS policy hook: `FipsPolicy::standard()` / `FipsPolicy::fips_strict()` and
-  `CryptoAlgorithm::XChaCha20Poly1305`. **Actual constraint**: AxionDB's at-rest cipher is
-  XChaCha20-Poly1305 and the ring build is not a FIPS 140 validated module, so
-  `FipsPolicy::fips_strict()` fails closed for envelope operations and
-  `EncryptedEnv::new_with_policy`; there is no AES-GCM/FIPS-validated cipher path.
+See `docs/fips-kms.md` for the full threat model, wire protocol, deployment checklist, test
+evidence, and limitations. Summary:
 
+- `KeyProvider` trait: `active_key_id()`, `resolve(key_id)`, `key_ids()`, `policy()`,
+  `algorithm()`, `fips_attestation()`, plus `wrap_key`/`unwrap_key` hooks (default local
+  software wrapping via `resolve`; external providers override so long-term keys stay in
+  the module and may make `resolve()` fail closed).
+- Providers: `InMemoryKeyProvider` (`new`, `insert_key`, `rotate`, `rotate_random`,
+  `set_active`, `remove_key`, `.with_algorithm`), `EnvKeyProvider::from_env(var)`,
+  `FileKeyProvider::from_path(path)` (same key-ring format, explicit `reload()`), and
+  `HttpKmsProvider` (blocking std TCP HTTP/1.1 wrap/unwrap/rotate/revoke subset, loopback
+  default, optional bearer token/timeouts, injectable `KmsTransport` for TLS/mTLS; no new
+  crate dependency). Built-in software providers never claim FIPS validation.
+- Algorithms/formats: legacy/default XChaCha20-Poly1305 remains v1 (`AXCE` raw envelopes,
+  `AXEF` encrypted data-dir blocks, `AXKE` key envelopes, byte-compatible). AES-256-GCM
+  (`CryptoAlgorithm::Aes256Gcm` via `ring`) uses self-describing v2 headers/tags for raw
+  envelopes, `EncryptedEnv`, and key envelopes; existing files remain readable and
+  version/algorithm/tamper mismatches fail closed. Nonces remain deterministic from
+  `Environment::random_u64()`; header/nonce/key-id AAD layouts are authenticated; file
+  writes use temp + sync + atomic rename.
+- APIs: `seal_bytes_with_algorithm`, `open_bytes_with_algorithm`, `encrypt_file_with_algorithm`,
+  `decrypt_file`/`decrypt_envelope_bytes`, `EncryptedEnv::new_with_algorithm`,
+  `envelope_seal_with_algorithm`, `envelope_open`, `envelope_key_id`,
+  `rewrap_envelope_with_algorithm`, `encrypt_file_envelope_with_algorithm`,
+  `decrypt_file_envelope`, `validate_encrypted_file_header`.
+- Backup integration: optional `BackupOptions.key` / `key_provider` / `algorithm` and
+  `RestoreOptions.key` / `key_provider`; `RewrapOptions.new_algorithm` (or new provider's
+  algorithm) migrates repositories across ciphers/keys including same-key-id
+  XChaCha<->AES; `list/verify/prune/backup_chain_with_provider`; DR agent decodes both
+  versions. CLI `--cipher`/`--data-cipher`, `axion rekey --data-cipher`, serve
+  `data_cipher`; online backup supports provider algorithm selection, KMS URL, and strict
+  FIPS flags/config fields. Raw key backup envelopes remain supported.
+- FIPS policy: `FipsPolicy::standard()` permits both; `FipsPolicy::fips_strict()` fails
+  closed by default, rejects XChaCha20-Poly1305 and any raw/software path, and permits only
+  AES-256-GCM plus an operator-attested external provider (`FipsAttestation`, declared via
+  `KeyProvider::fips_attestation` / `HttpKmsProvider::with_fips_attestation`). Attestation
+  is operator-declared metadata and is not verified by code; **FIPS 140 validation and
+  certification require a validated module/HSM and external compliance audit** — AxionDB
+  does not self-certify. `EncryptedEnv` raw-key strict constructors and `axion serve
+  --fips-mode` fail closed; strict serve data-dir support is not provided by a validated
+  module integration.
 ## Service-Level / QoS Controls (`axion-metrics::qos`, PGWire integration)
 
 - `ServiceClass` (`Low`/`Normal`/`High`, priority 0/1/2; aliases `batch`, `interactive`),
@@ -261,9 +278,14 @@ dependency in `axion-crypto`.
   role is `read_only`. LDAP shadows SCRAM password auth when both are configured (JWT and
   API-key startup parameters still work). No `base_dn` search-scope override, SASL, or
   password-change operations. SIGHUP swaps the whole authenticator for new connections only.
-- KMS: envelope keys are XChaCha20-Poly1305 (not FIPS approved); no HSM/KMS network client;
-  file/env providers reload only on explicit `reload()`. Backup repository rewrap is a manual
-  resumable operation (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled.
+- KMS: legacy/default envelope cipher remains XChaCha20-Poly1305 (not FIPS-approved);
+  explicit AES-256-GCM v2 envelopes and an HTTP KMS/HSM wrap-unwrap provider subset are
+  available (see `docs/fips-kms.md`). The built-in HTTP transport is plaintext HTTP for
+  loopback/TLS-proxy deployments (no built-in TLS); file/env providers reload only on
+  explicit `reload()`. Backup repository rewrap is a manual resumable operation
+  (`rewrap_repository` / `axion backup rewrap`), not automatically scheduled. FIPS strict
+  is a fail-closed policy gate over AES-256-GCM + operator-attested provider only; no code
+  path constitutes FIPS 140 certification.
 - QoS: direct `serve_stream_with_config` (no `PgServer`) uses a per-config `QosRegistry`
   default; timeout cannot interrupt a running engine statement synchronously; concurrency
   is per process (not distributed). QoS limits and session cancellation/active-count state
