@@ -197,6 +197,11 @@ impl<E: Environment> Wal<E> {
                 "WAL start_lsn must be >= 1".to_string(),
             ));
         }
+        if start_lsn == u64::MAX {
+            return Err(IoError::InvalidInput(
+                "WAL start_lsn leaves no room for a record LSN".to_string(),
+            ));
+        }
 
         let mut file = env.open_file(path)?;
         let file_len = file.len()?;
@@ -350,8 +355,8 @@ impl<E: Environment> Wal<E> {
             "WAL append offset must match the previous frame end"
         );
         assert_eq!(
-            self.next_lsn,
-            self.start_lsn + self.record_end_offsets.len() as u64,
+            self.start_lsn.checked_add(self.record_end_offsets.len() as u64),
+            Some(self.next_lsn),
             "WAL next LSN must equal start LSN plus recorded frame count"
         );
         if self.deferred_tail {
@@ -359,6 +364,9 @@ impl<E: Environment> Wal<E> {
             self.deferred_tail = false;
         }
         let lsn = self.next_lsn;
+        let next_lsn = lsn
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("WAL LSN overflow".to_string()))?;
         self.frame_buf.clear();
         self.frame_buf
             .reserve(HEADER_SIZE.saturating_add(payload_capacity));
@@ -376,7 +384,7 @@ impl<E: Environment> Wal<E> {
         self.file.write_all_at(self.offset, &self.frame_buf)?;
         self.offset += self.frame_buf.len() as u64;
         self.record_end_offsets.push(self.offset);
-        self.next_lsn += 1;
+        self.next_lsn = next_lsn;
         Ok(lsn)
     }
 
