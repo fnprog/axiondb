@@ -421,3 +421,34 @@ fn update_scaling_smoke_on_large_table() {
         vec![vec![int(10_000)]]
     );
 }
+
+#[test]
+fn update_and_delete_accept_column_comparison_predicates() {
+    let mut env = SimEnv::new(9309, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "update_column_cmp").unwrap();
+    exec(
+        &mut engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, a INT, b INT, tag TEXT);
+         INSERT INTO items VALUES
+            (1, 5, 3, 'keep'), (2, 2, 9, 'drop'),
+            (3, 4, 4, 'tie'), (4, NULL, 1, 'null');",
+    );
+    exec(&mut engine, "UPDATE items SET tag = 'gt' WHERE a > b;");
+    assert_eq!(
+        query_rows(&mut engine, "SELECT id, tag FROM items ORDER BY id;"),
+        vec![
+            vec![int(1), text("gt")],
+            vec![int(2), text("drop")],
+            vec![int(3), text("tie")],
+            vec![int(4), text("null")],
+        ]
+    );
+    exec(&mut engine, "DELETE FROM items WHERE id > 1 AND a <= b;");
+    assert_eq!(
+        query_rows(&mut engine, "SELECT id, a, b, tag FROM items ORDER BY id;"),
+        vec![
+            vec![int(1), int(5), int(3), text("gt")],
+            vec![int(4), Value::Null, int(1), text("null")],
+        ]
+    );
+}

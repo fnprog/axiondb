@@ -3828,6 +3828,10 @@ struct BoundPred {
 enum BoundPredKind {
     Const(Option<bool>),
     Cmp(CmpOp, Value),
+    CmpColumn {
+        right_idx: usize,
+        op: CmpOp,
+    },
     IsNull(bool),
     IsBool {
         value: bool,
@@ -3879,6 +3883,21 @@ fn bind_predicates(
                 out.push(BoundPred {
                     col_idx,
                     kind: BoundPredKind::Cmp(op.clone(), coerced),
+                });
+            }
+            Predicate::CmpColumn { left, op, right } => {
+                let col_idx = schema
+                    .column_index(left)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(left.clone()))?;
+                let right_idx = schema
+                    .column_index(right)
+                    .ok_or_else(|| SchemaError::ColumnNotFound(right.clone()))?;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::CmpColumn {
+                        right_idx,
+                        op: op.clone(),
+                    },
                 });
             }
             Predicate::IsNull { col, negated } => {
@@ -4068,8 +4087,7 @@ fn bind_predicates(
                     kind: BoundPredKind::ExprBool(bound),
                 });
             }
-            Predicate::CmpColumn { .. }
-            | Predicate::InSubquery { .. }
+            Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. } => {
                 return Err(SchemaError::ParseError(
@@ -4815,6 +4833,14 @@ fn eval_bound_pred(
                 Ok(TriBool::Unknown)
             } else {
                 Ok(TriBool::from_bool(op_matches(op, cmp_value(cell, rhs))))
+            }
+        }
+        BoundPredKind::CmpColumn { right_idx, op } => {
+            let right = &row[*right_idx];
+            if cell.is_null() || right.is_null() {
+                Ok(TriBool::Unknown)
+            } else {
+                Ok(TriBool::from_bool(op_matches(op, cmp_value(cell, right))))
             }
         }
         BoundPredKind::Like {
@@ -8300,6 +8326,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 BoundPredKind::Const(_)
                 | BoundPredKind::Cmp(CmpOp::Neq, _)
+                | BoundPredKind::CmpColumn { .. }
                 | BoundPredKind::IsNull(_)
                 | BoundPredKind::IsBool { .. }
                 | BoundPredKind::Like { .. }
