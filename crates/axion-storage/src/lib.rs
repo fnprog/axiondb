@@ -371,6 +371,110 @@ pub(crate) fn encode_delete_range_into(buf: &mut Vec<u8>, start: &[u8], end: &[u
     Ok(())
 }
 
+/// Builds a pre-encoded `OP_BATCH` WAL payload in one contiguous buffer using the
+/// same wire format as `WriteBatch`, avoiding per-key/per-value `Vec` allocations
+/// when a caller can assemble a large batch directly.
+#[derive(Debug, Default)]
+pub struct EncodedBatch {
+    payload: Vec<u8>,
+    op_count: u32,
+}
+
+impl EncodedBatch {
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub fn with_capacity(bytes: usize) -> Self {
+        let mut payload = Vec::with_capacity(bytes.max(5));
+        payload.extend_from_slice(&[OP_BATCH, 0, 0, 0, 0]);
+        Self {
+            payload,
+            op_count: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.op_count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.op_count == 0
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> IoResult<()> {
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| IoError::InvalidInput("key exceeds u32::MAX".to_string()))?;
+        let value_len = u32::try_from(value.len())
+            .map_err(|_| IoError::InvalidInput("value exceeds u32::MAX".to_string()))?;
+        let count = self
+            .op_count
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
+        self.payload.push(OP_PUT);
+        self.payload.extend_from_slice(&key_len.to_le_bytes());
+        self.payload.extend_from_slice(&value_len.to_le_bytes());
+        self.payload.extend_from_slice(key);
+        self.payload.extend_from_slice(value);
+        self.op_count = count;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> IoResult<()> {
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| IoError::InvalidInput("key exceeds u32::MAX".to_string()))?;
+        let count = self
+            .op_count
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
+        self.payload.push(OP_DELETE);
+        self.payload.extend_from_slice(&key_len.to_le_bytes());
+        self.payload.extend_from_slice(key);
+        self.op_count = count;
+        Ok(())
+    }
+
+    pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> IoResult<()> {
+        let start_len = u32::try_from(start.len())
+            .map_err(|_| IoError::InvalidInput("range start exceeds u32::MAX".to_string()))?;
+        let end_len = u32::try_from(end.len())
+            .map_err(|_| IoError::InvalidInput("range end exceeds u32::MAX".to_string()))?;
+        let count = self
+            .op_count
+            .checked_add(1)
+            .ok_or_else(|| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
+        self.payload.push(OP_DELETE_RANGE);
+        self.payload.extend_from_slice(&start_len.to_le_bytes());
+        self.payload.extend_from_slice(&end_len.to_le_bytes());
+        self.payload.extend_from_slice(start);
+        self.payload.extend_from_slice(end);
+        self.op_count = count;
+        Ok(())
+    }
+
+    pub fn append(&mut self, other: &EncodedBatch) -> IoResult<()> {
+        let count = self
+            .op_count
+            .checked_add(other.op_count)
+            .ok_or_else(|| IoError::InvalidInput("batch exceeds u32::MAX ops".to_string()))?;
+        self.payload.extend_from_slice(&other.payload[5..]);
+        self.op_count = count;
+        Ok(())
+    }
+
+    pub fn into_payload(mut self) -> Vec<u8> {
+        self.payload[0] = OP_BATCH;
+        self.payload[1..5].copy_from_slice(&self.op_count.to_le_bytes());
+        self.payload
+    }
+}
+
+impl WriteBatch {
+    pub(crate) fn from_ops(ops: Vec<BatchOp>) -> Self {
+        Self { ops }
+    }
+}
+
 pub(crate) fn batch_payload_len(batch: &WriteBatch) -> usize {
     batch.ops.iter().fold(5usize, |acc, op| {
         acc.saturating_add(match op {

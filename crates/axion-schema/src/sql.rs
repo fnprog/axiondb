@@ -303,6 +303,212 @@ fn read_number(sql: &str, start: usize, negative: bool) -> Result<(Token, usize)
     }
 }
 
+fn skip_sql_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn scan_sql_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let start = *pos;
+    if start >= bytes.len() || !is_ident_start(bytes[start]) {
+        return None;
+    }
+    *pos += 1;
+    while *pos < bytes.len() && is_ident_cont(bytes[*pos]) {
+        *pos += 1;
+    }
+    Some(&bytes[start..*pos])
+}
+
+fn sql_kw_eq(word: &[u8], expected: &str) -> bool {
+    word.eq_ignore_ascii_case(expected.as_bytes())
+}
+
+/// Parses the literal/multi-row `INSERT INTO t VALUES (...)` shape directly
+/// from the SQL bytes, bypassing token/AST allocation. Returns `None` for any
+/// shape outside this fast path so the full tokenizer/parser handles it.
+fn parse_fast_insert_header(sql: &str, pos: &mut usize) -> Option<String> {
+    let bytes = sql.as_bytes();
+    skip_sql_ws(bytes, pos);
+    let kw = scan_sql_ident(bytes, pos)?;
+    if !sql_kw_eq(kw, "insert") {
+        return None;
+    }
+    skip_sql_ws(bytes, pos);
+    let into = scan_sql_ident(bytes, pos)?;
+    if !sql_kw_eq(into, "into") {
+        return None;
+    }
+    skip_sql_ws(bytes, pos);
+    let table = scan_sql_ident(bytes, pos)?;
+    let table = std::str::from_utf8(table).ok()?.to_ascii_lowercase();
+    skip_sql_ws(bytes, pos);
+    let values = scan_sql_ident(bytes, pos)?;
+    if !sql_kw_eq(values, "values") {
+        return None;
+    }
+    Some(table)
+}
+
+fn parse_fast_text_literal(sql: &str, pos: &mut usize) -> Option<Value> {
+    let bytes = sql.as_bytes();
+    if bytes.get(*pos) != Some(&b'\'') {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    let mut i = *pos;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                escaped = true;
+                i += 2;
+                continue;
+            }
+            let end = i;
+            *pos = i + 1;
+            if !escaped {
+                return Some(Value::Text(sql[start..end].to_string()));
+            }
+            let mut out = String::with_capacity(end - start);
+            let mut seg = start;
+            let mut j = start;
+            while j < end {
+                if bytes[j] == b'\'' && j + 1 < end && bytes[j + 1] == b'\'' {
+                    out.push_str(&sql[seg..j]);
+                    out.push('\'');
+                    j += 2;
+                    seg = j;
+                } else {
+                    j += 1;
+                }
+            }
+            out.push_str(&sql[seg..end]);
+            return Some(Value::Text(out));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_fast_number(sql: &str, pos: &mut usize) -> Option<Value> {
+    let bytes = sql.as_bytes();
+    let start = *pos;
+    let negative = match bytes.get(start) {
+        Some(b'-') => {
+            *pos += 1;
+            true
+        }
+        Some(b'+') => {
+            *pos += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits_start = *pos;
+    if !bytes.get(digits_start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut i = *pos;
+    let mut has_dot = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            i += 1;
+        } else if bytes[i] == b'.' && !has_dot {
+            has_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let raw = &sql[digits_start..i];
+    *pos = i;
+    if has_dot {
+        let v = raw.parse::<f64>().ok()?;
+        Some(Value::Float(if negative { -v } else { v }))
+    } else {
+        let mut acc: i64 = 0;
+        for &digit in raw.as_bytes() {
+            acc = acc.checked_mul(10)?.checked_add((digit - b'0') as i64)?;
+        }
+        let v = if negative { acc.checked_neg()? } else { acc };
+        Some(Value::Int(v))
+    }
+}
+
+fn parse_fast_value(sql: &str, pos: &mut usize) -> Option<Value> {
+    let bytes = sql.as_bytes();
+    skip_sql_ws(bytes, pos);
+    let b = *bytes.get(*pos)?;
+    match b {
+        b'\'' => parse_fast_text_literal(sql, pos),
+        b'0'..=b'9' | b'-' | b'+' => parse_fast_number(sql, pos),
+        _ if is_ident_start(b) => {
+            let word = scan_sql_ident(bytes, pos)?;
+            if sql_kw_eq(word, "null") {
+                Some(Value::Null)
+            } else if sql_kw_eq(word, "true") {
+                Some(Value::Bool(true))
+            } else if sql_kw_eq(word, "false") {
+                Some(Value::Bool(false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_fast_insert_rows(
+    sql: &str,
+    pos: &mut usize,
+    column_count: usize,
+) -> Option<Vec<Vec<Value>>> {
+    let bytes = sql.as_bytes();
+    let mut rows = Vec::with_capacity(16);
+    loop {
+        skip_sql_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return None;
+        }
+        *pos += 1;
+        let mut row = Vec::with_capacity(column_count);
+        loop {
+            row.push(parse_fast_value(sql, pos)?);
+            skip_sql_ws(bytes, pos);
+            match bytes.get(*pos) {
+                Some(b',') => {
+                    *pos += 1;
+                }
+                Some(b')') => {
+                    *pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        rows.push(row);
+        skip_sql_ws(bytes, pos);
+        match bytes.get(*pos) {
+            Some(b',') => {
+                *pos += 1;
+            }
+            _ => break,
+        }
+    }
+    skip_sql_ws(bytes, pos);
+    if bytes.get(*pos) == Some(&b';') {
+        *pos += 1;
+        skip_sql_ws(bytes, pos);
+    }
+    if *pos != bytes.len() {
+        return None;
+    }
+    Some(rows)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CmpOp {
     Eq,
@@ -7391,6 +7597,27 @@ impl<E: Environment> TableEngine<E> {
         self.refresh_materialized_view(&def, &rows)
     }
 
+    fn try_exec_fast_insert(&mut self, sql: &str) -> Option<Result<QueryResult, SchemaError>> {
+        let mut pos = 0usize;
+        let table = parse_fast_insert_header(sql, &mut pos)?;
+        let schema = match self.table_schema(&table) {
+            Ok(Some(schema)) => schema,
+            _ => return None,
+        };
+        if schema.columns.iter().any(|col| col.generated.is_some()) {
+            return None;
+        }
+        let rows = parse_fast_insert_rows(sql, &mut pos, schema.columns.len())?;
+        let count = rows.len();
+        self.mark_transaction_work();
+        match self.insert_rows_with_schema(&schema, rows) {
+            Ok(()) => Some(Ok(QueryResult::Command {
+                tag: format!("INSERT 0 {count}"),
+            })),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// Parses and executes one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
         self.execute_sql_with_row_filters(sql, &[])
@@ -7407,6 +7634,17 @@ impl<E: Environment> TableEngine<E> {
             row_filters.to_vec(),
         );
         let result = (|| {
+            if row_filters.is_empty() && !self.transaction_aborted() {
+                if let Some(outcome) = self.try_exec_fast_insert(sql) {
+                    return match outcome {
+                        Ok(result) => Ok(vec![result]),
+                        Err(err) => {
+                            self.mark_transaction_error();
+                            Err(err)
+                        }
+                    };
+                }
+            }
             let tokens = match tokenize(sql) {
                 Ok(tokens) => tokens,
                 Err(err) => {

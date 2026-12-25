@@ -323,7 +323,8 @@ pub(crate) fn encode_insert_value_names(
     out
 }
 
-pub(crate) fn encode_insert_change_event(
+pub(crate) fn encode_insert_change_event_into(
+    out: &mut Vec<u8>,
     seq: u64,
     table: &str,
     table_id: u32,
@@ -332,27 +333,28 @@ pub(crate) fn encode_insert_change_event(
     encoded_row: &[u8],
     value_order: &[usize],
     value_names: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        5 + 8
-            + 4
-            + 4
-            + table.len()
-            + 4
-            + row_key.len()
-            + 4
-            + encoded_row.len()
-            + 12
-            + value_names.len()
-            + 4
-            + row.len() * 12,
-    );
+) {
+    let capacity = 5
+        + 8
+        + 4
+        + 4
+        + table.len()
+        + 4
+        + row_key.len()
+        + 4
+        + encoded_row.len()
+        + 12
+        + value_names.len()
+        + 4
+        + row.len() * 12;
+    out.clear();
+    out.reserve(capacity);
     out.extend_from_slice(b"AXCE");
     out.push(1);
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&table_id.to_le_bytes());
-    push_str(&mut out, table);
-    push_bytes(&mut out, row_key);
+    push_str(out, table);
+    push_bytes(out, row_key);
     out.push(0);
     out.push(ChangeOp::Insert.tag());
     out.push(0);
@@ -361,8 +363,7 @@ pub(crate) fn encode_insert_change_event(
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(value_names);
-    encode_row_selected_into(&mut out, row, value_order);
-    out
+    encode_row_selected_into(out, row, value_order);
 }
 
 pub fn decode_change_event(bytes: &[u8]) -> Result<ChangeEvent, SchemaError> {
