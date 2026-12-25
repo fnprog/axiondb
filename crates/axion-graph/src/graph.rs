@@ -448,8 +448,12 @@ impl Graph {
                 schema.validate_properties("node", label, &node.properties)?;
             }
         }
-        self.node_label_catalog.insert(label.to_string(), schema);
+        self.node_label_catalog.insert(label.to_string(), schema.clone());
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DeclareNodeLabel {
+            label: label.to_string(),
+            schema,
+        }));
         Ok(())
     }
 
@@ -478,8 +482,12 @@ impl Graph {
                 schema.validate_properties("edge", label, &edge.properties)?;
             }
         }
-        self.edge_label_catalog.insert(label.to_string(), schema);
+        self.edge_label_catalog.insert(label.to_string(), schema.clone());
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DeclareEdgeLabel {
+            label: label.to_string(),
+            schema,
+        }));
         Ok(())
     }
 
@@ -499,6 +507,9 @@ impl Graph {
         }
         self.node_label_catalog.remove(label);
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DropNodeLabel {
+            label: label.to_string(),
+        }));
         Ok(())
     }
 
@@ -518,6 +529,9 @@ impl Graph {
         }
         self.edge_label_catalog.remove(label);
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DropEdgeLabel {
+            label: label.to_string(),
+        }));
         Ok(())
     }
 

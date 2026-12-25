@@ -20,7 +20,7 @@ use axion_schema::Value;
 use crate::error::{GraphError, GraphResult};
 use crate::graph::Graph;
 use crate::snapshot::{push_id, push_properties, push_str, push_u32, push_u64, Reader};
-use crate::types::GraphId;
+use crate::types::{GraphId, LabelField, LabelFieldType, LabelSchema};
 
 pub const GRAPH_WAL_FILE: &str = "graph.wal";
 pub const GRAPH_WAL_MAGIC: u32 = 0x5747_5841; // "AXGW"
@@ -76,6 +76,20 @@ pub enum GraphWalOp {
     },
     DeleteEdge {
         id: GraphId,
+    },
+    DeclareNodeLabel {
+        label: String,
+        schema: LabelSchema,
+    },
+    DropNodeLabel {
+        label: String,
+    },
+    DeclareEdgeLabel {
+        label: String,
+        schema: LabelSchema,
+    },
+    DropEdgeLabel {
+        label: String,
     },
 }
 
@@ -180,8 +194,80 @@ fn encode_op(op: &GraphWalOp) -> Vec<u8> {
             out.push(8);
             push_id(&mut out, id);
         }
+        GraphWalOp::DeclareNodeLabel { label, schema } => {
+            out.push(9);
+            push_str(&mut out, label);
+            push_label_schema(&mut out, schema);
+        }
+        GraphWalOp::DropNodeLabel { label } => {
+            out.push(10);
+            push_str(&mut out, label);
+        }
+        GraphWalOp::DeclareEdgeLabel { label, schema } => {
+            out.push(11);
+            push_str(&mut out, label);
+            push_label_schema(&mut out, schema);
+        }
+        GraphWalOp::DropEdgeLabel { label } => {
+            out.push(12);
+            push_str(&mut out, label);
+        }
     }
     out
+}
+
+fn push_label_schema(buf: &mut Vec<u8>, schema: &LabelSchema) {
+    buf.push(u8::from(schema.constrained));
+    push_u64(buf, schema.fields.len() as u64);
+    for (name, field) in &schema.fields {
+        push_str(buf, name);
+        buf.push(field.ty.tag());
+        buf.push(u8::from(field.not_null));
+    }
+}
+
+fn read_label_schema(r: &mut Reader<'_>) -> GraphResult<LabelSchema> {
+    let constrained = match r.read_u8("label schema constrained")? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(GraphError::CorruptWal(format!(
+                "invalid label schema constrained flag {other}"
+            )))
+        }
+    };
+    let count = r.read_count("label schema field")?;
+    let mut fields = BTreeMap::new();
+    for _ in 0..count {
+        let name = r.read_str("label schema field name")?;
+        if name.is_empty() {
+            return Err(GraphError::CorruptWal(
+                "empty label schema field name".to_string(),
+            ));
+        }
+        let tag = r.read_u8("label schema field type")?;
+        let ty = LabelFieldType::from_tag(tag).ok_or_else(|| {
+            GraphError::CorruptWal(format!("unknown label schema field type tag {tag}"))
+        })?;
+        let not_null = match r.read_u8("label schema not_null")? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(GraphError::CorruptWal(format!(
+                    "invalid label schema not_null flag {other}"
+                )))
+            }
+        };
+        if fields
+            .insert(name.clone(), LabelField { ty, not_null })
+            .is_some()
+        {
+            return Err(GraphError::CorruptWal(format!(
+                "duplicate label schema field {name:?}"
+            )));
+        }
+    }
+    Ok(LabelSchema { constrained, fields })
 }
 
 fn decode_op(payload: &[u8]) -> GraphResult<GraphWalOp> {
@@ -230,6 +316,20 @@ fn decode_op(payload: &[u8]) -> GraphResult<GraphWalOp> {
             GraphWalOp::DeleteNode { id, cascade }
         }
         8 => GraphWalOp::DeleteEdge { id: r.read_id()? },
+        9 => GraphWalOp::DeclareNodeLabel {
+            label: r.read_str("wal node label")?,
+            schema: read_label_schema(&mut r)?,
+        },
+        10 => GraphWalOp::DropNodeLabel {
+            label: r.read_str("wal node label")?,
+        },
+        11 => GraphWalOp::DeclareEdgeLabel {
+            label: r.read_str("wal edge label")?,
+            schema: read_label_schema(&mut r)?,
+        },
+        12 => GraphWalOp::DropEdgeLabel {
+            label: r.read_str("wal edge label")?,
+        },
         other => {
             return Err(GraphError::CorruptWal(format!(
                 "unknown graph op tag {other}"
@@ -532,6 +632,14 @@ fn apply_op(graph: &mut Graph, op: &GraphWalOp) -> GraphResult<()> {
             }
         }
         GraphWalOp::DeleteEdge { id } => graph.delete_edge(id).map(|_| ()),
+        GraphWalOp::DeclareNodeLabel { label, schema } => {
+            graph.declare_node_label(label, Some(schema.clone()))
+        }
+        GraphWalOp::DropNodeLabel { label } => graph.drop_node_label(label),
+        GraphWalOp::DeclareEdgeLabel { label, schema } => {
+            graph.declare_edge_label(label, Some(schema.clone()))
+        }
+        GraphWalOp::DropEdgeLabel { label } => graph.drop_edge_label(label),
     }
 }
 
