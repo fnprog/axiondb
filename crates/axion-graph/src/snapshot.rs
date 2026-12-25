@@ -10,23 +10,24 @@ use crate::graph::Graph;
 use crate::types::GraphId;
 
 pub const SNAPSHOT_MAGIC: u32 = 0x4158_4752; // "AXGR"
-pub const SNAPSHOT_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION_V1: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 3 + 8 + 4;
 
-fn push_u32(buf: &mut Vec<u8>, value: u32) {
+pub(crate) fn push_u32(buf: &mut Vec<u8>, value: u32) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_u64(buf: &mut Vec<u8>, value: u64) {
+pub(crate) fn push_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_str(buf: &mut Vec<u8>, text: &str) {
+pub(crate) fn push_str(buf: &mut Vec<u8>, text: &str) {
     push_u64(buf, text.len() as u64);
     buf.extend_from_slice(text.as_bytes());
 }
 
-fn push_id(buf: &mut Vec<u8>, id: &GraphId) {
+pub(crate) fn push_id(buf: &mut Vec<u8>, id: &GraphId) {
     match id {
         GraphId::Int(value) => {
             buf.push(0);
@@ -39,7 +40,7 @@ fn push_id(buf: &mut Vec<u8>, id: &GraphId) {
     }
 }
 
-fn push_value(buf: &mut Vec<u8>, value: &Value) {
+pub(crate) fn push_value(buf: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Null => buf.push(0),
         Value::Int(value) => {
@@ -94,7 +95,7 @@ fn push_value(buf: &mut Vec<u8>, value: &Value) {
     }
 }
 
-fn push_properties(buf: &mut Vec<u8>, properties: &BTreeMap<String, Value>) {
+pub(crate) fn push_properties(buf: &mut Vec<u8>, properties: &BTreeMap<String, Value>) {
     push_u64(buf, properties.len() as u64);
     for (key, value) in properties {
         push_str(buf, key);
@@ -102,7 +103,7 @@ fn push_properties(buf: &mut Vec<u8>, properties: &BTreeMap<String, Value>) {
     }
 }
 
-fn encode_payload(graph: &Graph) -> Vec<u8> {
+fn encode_payload_v1(graph: &Graph) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u64(&mut buf, graph.node_count() as u64);
     for node in graph.nodes() {
@@ -121,21 +122,21 @@ fn encode_payload(graph: &Graph) -> Vec<u8> {
     buf
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
 
-    fn read_bytes(&mut self, len: usize, what: &str) -> GraphResult<&'a [u8]> {
+    pub(crate) fn read_bytes(&mut self, len: usize, what: &str) -> GraphResult<&'a [u8]> {
         if len > self.remaining() {
             return Err(GraphError::CorruptSnapshot(format!(
                 "truncated {what}: need {len} byte(s), have {}",
@@ -147,21 +148,21 @@ impl<'a> Reader<'a> {
         Ok(&self.data[start..self.pos])
     }
 
-    fn read_u8(&mut self, what: &str) -> GraphResult<u8> {
+    pub(crate) fn read_u8(&mut self, what: &str) -> GraphResult<u8> {
         Ok(self.read_bytes(1, what)?[0])
     }
 
-    fn read_u32(&mut self, what: &str) -> GraphResult<u32> {
+    pub(crate) fn read_u32(&mut self, what: &str) -> GraphResult<u32> {
         let bytes = self.read_bytes(4, what)?;
         Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
     }
 
-    fn read_u64(&mut self, what: &str) -> GraphResult<u64> {
+    pub(crate) fn read_u64(&mut self, what: &str) -> GraphResult<u64> {
         let bytes = self.read_bytes(8, what)?;
         Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
     }
 
-    fn read_count(&mut self, what: &str) -> GraphResult<usize> {
+    pub(crate) fn read_count(&mut self, what: &str) -> GraphResult<usize> {
         let count = self.read_u64(what)?;
         let count = usize::try_from(count)
             .map_err(|_| GraphError::CorruptSnapshot(format!("{what} count too large")))?;
@@ -174,14 +175,14 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn read_str(&mut self, what: &str) -> GraphResult<String> {
+    pub(crate) fn read_str(&mut self, what: &str) -> GraphResult<String> {
         let len = self.read_count(what)?;
         let bytes = self.read_bytes(len, what)?;
         String::from_utf8(bytes.to_vec())
             .map_err(|_| GraphError::CorruptSnapshot(format!("{what} is not valid UTF-8")))
     }
 
-    fn read_id(&mut self) -> GraphResult<GraphId> {
+    pub(crate) fn read_id(&mut self) -> GraphResult<GraphId> {
         match self.read_u8("id tag")? {
             0 => Ok(GraphId::Int(self.read_u64("integer id")? as i64)),
             1 => Ok(GraphId::Str(self.read_str("string id")?)),
@@ -191,7 +192,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_value(&mut self) -> GraphResult<Value> {
+    pub(crate) fn read_value(&mut self) -> GraphResult<Value> {
         match self.read_u8("value tag")? {
             0 => Ok(Value::Null),
             1 => Ok(Value::Int(self.read_u64("int value")? as i64)),
@@ -223,7 +224,9 @@ impl<'a> Reader<'a> {
                 let text = self.read_str("timestamptz value")?;
                 axion_schema::parse_timestamptz(&text)
                     .map(Value::TimestampTz)
-                    .ok_or_else(|| GraphError::CorruptSnapshot("invalid timestamptz value".to_string()))
+                    .ok_or_else(|| {
+                        GraphError::CorruptSnapshot("invalid timestamptz value".to_string())
+                    })
             }
             10 => {
                 let text = self.read_str("uuid value")?;
@@ -249,7 +252,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_properties(&mut self) -> GraphResult<BTreeMap<String, Value>> {
+    pub(crate) fn read_properties(&mut self) -> GraphResult<BTreeMap<String, Value>> {
         let count = self.read_count("property")?;
         let mut properties = BTreeMap::new();
         for _ in 0..count {
@@ -265,9 +268,29 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Decoded snapshot metadata stored inside v2 snapshots (v1 decodes as
+/// unspecified `epoch == 0` / `seq == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphSnapshotMeta {
+    pub version: u8,
+    pub seq: u64,
+    pub epoch: u64,
+    pub payload_crc: u32,
+    pub bytes_crc: u32,
+}
+
+fn encode_payload(graph: &Graph) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_u64(&mut buf, graph.persist_seq);
+    push_u64(&mut buf, graph.persist_epoch);
+    buf.extend_from_slice(&encode_payload_v1(graph));
+    buf
+}
+
 impl Graph {
     /// Deterministic canonical snapshot encoding: magic + version + payload length +
     /// CRC32C(payload) + payload. Nodes/edges/properties are emitted in ascending id/key order.
+    /// Version 2 embeds stable persistence sequence/epoch metadata ahead of the v1 payload.
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let payload = encode_payload(self);
         let crc = crc32c(&payload);
@@ -281,9 +304,58 @@ impl Graph {
         out
     }
 
+    fn decode_payload(graph: &mut Graph, payload: &[u8], version: u8) -> GraphResult<()> {
+        let mut reader = Reader::new(payload);
+        let (seq, epoch) = if version == SNAPSHOT_VERSION {
+            let seq = reader.read_u64("sequence")?;
+            let epoch = reader.read_u64("epoch")?;
+            (seq, epoch)
+        } else {
+            (0, 0)
+        };
+        let node_count = reader.read_count("node")?;
+        for _ in 0..node_count {
+            let id = reader.read_id()?;
+            let label = reader.read_str("node label")?;
+            let properties = reader.read_properties()?;
+            graph.add_node(id, label, properties).map_err(|err| {
+                GraphError::CorruptSnapshot(format!("invalid node in snapshot: {err}"))
+            })?;
+        }
+        let edge_count = reader.read_count("edge")?;
+        for _ in 0..edge_count {
+            let id = reader.read_id()?;
+            let label = reader.read_str("edge label")?;
+            let from = reader.read_id()?;
+            let to = reader.read_id()?;
+            let properties = reader.read_properties()?;
+            graph
+                .add_edge(id, label, from, to, properties)
+                .map_err(|err| {
+                    GraphError::CorruptSnapshot(format!("invalid edge in snapshot: {err}"))
+                })?;
+        }
+        if reader.remaining() != 0 {
+            return Err(GraphError::CorruptSnapshot(format!(
+                "trailing payload bytes: {}",
+                reader.remaining()
+            )));
+        }
+        graph.persist_seq = seq;
+        graph.persist_epoch = epoch;
+        graph.journal.clear();
+        Ok(())
+    }
+
     /// Strict snapshot decode: rejects bad magic, unknown versions, checksum mismatch,
     /// truncation, trailing bytes, duplicate ids/keys, dangling edges, and invalid values.
+    /// Accepts legacy v1 (sequence 0 / epoch unspecified) and current v2 snapshots.
     pub fn decode_snapshot(bytes: &[u8]) -> GraphResult<Self> {
+        Self::decode_snapshot_meta(bytes).map(|(graph, _)| graph)
+    }
+
+    /// Strict snapshot decode returning the embedded snapshot metadata.
+    pub fn decode_snapshot_meta(bytes: &[u8]) -> GraphResult<(Self, GraphSnapshotMeta)> {
         if bytes.len() < HEADER_LEN {
             return Err(GraphError::CorruptSnapshot(format!(
                 "snapshot too short: {} byte(s), header needs {HEADER_LEN}",
@@ -298,7 +370,7 @@ impl Graph {
             )));
         }
         let version = header.read_u8("version")?;
-        if version != SNAPSHOT_VERSION {
+        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V1 {
             return Err(GraphError::CorruptSnapshot(format!(
                 "unsupported snapshot version {version}"
             )));
@@ -335,40 +407,21 @@ impl Graph {
                 "checksum mismatch: stored 0x{stored_crc:08x}, computed 0x{actual_crc:08x}"
             )));
         }
-
-        let mut reader = Reader::new(payload);
-        let node_count = reader.read_count("node")?;
         let mut graph = Graph::new();
-        for _ in 0..node_count {
-            let id = reader.read_id()?;
-            let label = reader.read_str("node label")?;
-            let properties = reader.read_properties()?;
-            graph
-                .add_node(id, label, properties)
-                .map_err(|err| {
-                    GraphError::CorruptSnapshot(format!("invalid node in snapshot: {err}"))
-                })?;
+        graph.persist_epoch = 1;
+        Self::decode_payload(&mut graph, payload, version)?;
+        if version == SNAPSHOT_VERSION_V1 {
+            graph.persist_seq = 0;
+            graph.persist_epoch = 0;
         }
-        let edge_count = reader.read_count("edge")?;
-        for _ in 0..edge_count {
-            let id = reader.read_id()?;
-            let label = reader.read_str("edge label")?;
-            let from = reader.read_id()?;
-            let to = reader.read_id()?;
-            let properties = reader.read_properties()?;
-            graph
-                .add_edge(id, label, from, to, properties)
-                .map_err(|err| {
-                    GraphError::CorruptSnapshot(format!("invalid edge in snapshot: {err}"))
-                })?;
-        }
-        if reader.remaining() != 0 {
-            return Err(GraphError::CorruptSnapshot(format!(
-                "trailing payload bytes: {}",
-                reader.remaining()
-            )));
-        }
-        Ok(graph)
+        let meta = GraphSnapshotMeta {
+            version,
+            seq: graph.persist_seq,
+            epoch: graph.persist_epoch,
+            payload_crc: actual_crc,
+            bytes_crc: crc32c(bytes),
+        };
+        Ok((graph, meta))
     }
 
     /// Atomically saves a snapshot through the HAL: write `{path}.tmp`, sync, rename.

@@ -10,29 +10,101 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axion_graph::{
-    Direction, Graph, GraphError, GraphId, GraphResult, GraphSqlScriptResult, NodeFilter,
-    PageRankConfig, ShortestPath, WeightSpec,
-};
 pub use axion_graph::{
-    execute_graph_sql_script as execute_graph_sql_script_raw,
-    graph_sql_is_write, is_graph_sql, plan_prepared_graph_sql, prepare_graph_sql,
-    GraphSqlPlan, GraphSqlPlanStatement, GraphSqlResult, GraphSqlRoute, PreparedGraphSql,
+    execute_graph_sql_script as execute_graph_sql_script_raw, graph_sql_is_write, is_graph_sql,
+    plan_prepared_graph_sql, prepare_graph_sql, GraphSqlPlan, GraphSqlPlanStatement,
+    GraphSqlResult, GraphSqlRoute, PreparedGraphSql,
+};
+use axion_graph::{
+    Direction, Graph, GraphError, GraphId, GraphReplicationHook, GraphResult, GraphSqlScriptResult,
+    GraphWalBatch, NodeFilter, PageRankConfig, ShortestPath, WeightSpec,
 };
 use axion_hal::{Environment, IoError, OsEnv};
-use axion_schema::{QueryResult, SchemaError};
+#[cfg(feature = "sql-http")]
+use axion_schema::QueryResult;
+use axion_schema::SchemaError;
 
 use crate::{Axion, AxionError, CapabilityId};
 
 /// Deterministic graph snapshot path relative to the data directory.
 pub const GRAPH_SNAPSHOT_FILE: &str = "graph.snap";
+/// Deterministic CRC32C-framed graph WAL path relative to the data directory.
+pub const GRAPH_WAL_FILE: &str = "graph.wal";
 
 /// Pluggable sidecar persistence for [`GraphSqlService`].
 pub trait GraphSidecar: Send + Sync {
-    /// Loads the persisted graph; `None` means no sidecar exists yet.
+    /// Loads the persisted graph (snapshot + replayed WAL); `None` means no sidecar exists yet.
     fn load_graph(&self) -> Result<Option<Graph>, AxionError>;
-    /// Atomically persists the graph snapshot.
+    /// Atomically persists the graph checkpoint/snapshot.
     fn save_graph(&self, graph: &Graph) -> Result<(), AxionError>;
+    /// Appends pending graph WAL journal records, returning the committed frame batch.
+    /// The default preserves legacy custom sidecars by saving a snapshot.
+    fn append_wal(&self, graph: &mut Graph) -> Result<Option<GraphWalBatch>, AxionError> {
+        self.save_graph(graph)?;
+        graph.clear_wal_journal();
+        Ok(None)
+    }
+    /// Atomically writes a full checkpoint snapshot and compacts the WAL.
+    fn checkpoint_graph(&self, graph: &mut Graph) -> Result<(), AxionError> {
+        self.save_graph(graph)?;
+        graph.clear_wal_journal();
+        Ok(())
+    }
+    /// Encodes a replication snapshot (canonical v2 snapshot bytes).
+    fn export_replication_snapshot(&self, graph: &Graph) -> Result<Vec<u8>, AxionError> {
+        graph
+            .export_replication_snapshot()
+            .map_err(AxionError::from)
+    }
+    /// Installs a replicated snapshot atomically (snapshot + WAL base reset).
+    fn install_replication_snapshot(
+        &self,
+        graph: &mut Graph,
+        snapshot: &[u8],
+    ) -> Result<(), AxionError> {
+        let decoded = Graph::decode_snapshot(snapshot)?;
+        *graph = decoded;
+        self.save_graph(graph)?;
+        graph.clear_wal_journal();
+        Ok(())
+    }
+    /// Applies a replicated WAL batch idempotently and persists it.
+    fn apply_replication_batch(
+        &self,
+        graph: &mut Graph,
+        batch: &GraphWalBatch,
+    ) -> Result<bool, AxionError> {
+        let updated = graph.apply_wal_batch(batch)?;
+        if updated {
+            self.save_graph(graph)?;
+            graph.clear_wal_journal();
+        }
+        Ok(updated)
+    }
+    /// Discards a locally appended batch after replication failure (best effort;
+    /// disk implementations rewrite the prior checkpoint/WAL state).
+    fn discard_unreplicated_wal(&self, _graph: &mut Graph) -> Result<(), AxionError> {
+        Ok(())
+    }
+}
+
+fn open_persistent_graph(
+    env: &mut impl Environment,
+    write_empty_snapshot: bool,
+) -> Result<Option<Graph>, AxionError> {
+    if env.file_exists(GRAPH_SNAPSHOT_FILE) || env.file_exists(GRAPH_WAL_FILE) {
+        Ok(Some(Graph::load_persistent(
+            env,
+            GRAPH_SNAPSHOT_FILE,
+            GRAPH_WAL_FILE,
+        )?))
+    } else if write_empty_snapshot {
+        let mut graph = Graph::new();
+        graph.checkpoint_persistent(env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)?;
+        Ok(Some(graph))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Default sidecar store using `OsEnv` under a data directory.
@@ -50,18 +122,80 @@ impl OsGraphSidecar {
 impl GraphSidecar for OsGraphSidecar {
     fn load_graph(&self) -> Result<Option<Graph>, AxionError> {
         let mut env = OsEnv::new(self.dir.clone())?;
-        if env.file_exists(GRAPH_SNAPSHOT_FILE) {
-            Ok(Some(Graph::load(&mut env, GRAPH_SNAPSHOT_FILE)?))
-        } else {
-            Ok(None)
-        }
+        open_persistent_graph(&mut env, true)
     }
 
     fn save_graph(&self, graph: &Graph) -> Result<(), AxionError> {
         let mut env = OsEnv::new(self.dir.clone())?;
+        let mut clone = graph.clone();
+        clone
+            .checkpoint_persistent(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+            .map_err(AxionError::from)?;
+        Ok(())
+    }
+
+    fn append_wal(&self, graph: &mut Graph) -> Result<Option<GraphWalBatch>, AxionError> {
+        let mut env = OsEnv::new(self.dir.clone())?;
         graph
-            .save(&mut env, GRAPH_SNAPSHOT_FILE)
+            .append_wal(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
             .map_err(AxionError::from)
+    }
+
+    fn checkpoint_graph(&self, graph: &mut Graph) -> Result<(), AxionError> {
+        let mut env = OsEnv::new(self.dir.clone())?;
+        graph
+            .checkpoint_persistent(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+            .map_err(AxionError::from)?;
+        Ok(())
+    }
+
+    fn install_replication_snapshot(
+        &self,
+        graph: &mut Graph,
+        snapshot: &[u8],
+    ) -> Result<(), AxionError> {
+        let mut env = OsEnv::new(self.dir.clone())?;
+        let installed = Graph::install_persistent_snapshot(
+            &mut env,
+            GRAPH_SNAPSHOT_FILE,
+            GRAPH_WAL_FILE,
+            snapshot,
+        )?;
+        *graph = installed;
+        Ok(())
+    }
+
+    fn apply_replication_batch(
+        &self,
+        graph: &mut Graph,
+        batch: &GraphWalBatch,
+    ) -> Result<bool, AxionError> {
+        let mut env = OsEnv::new(self.dir.clone())?;
+        let before = graph.clone();
+        let updated = match graph.apply_wal_batch(batch) {
+            Ok(updated) => updated,
+            Err(err) => {
+                *graph = before;
+                return Err(err.into());
+            }
+        };
+        if updated {
+            if let Err(err) =
+                graph.checkpoint_persistent(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+            {
+                *graph = before;
+                return Err(err.into());
+            }
+        }
+        Ok(updated)
+    }
+
+    fn discard_unreplicated_wal(&self, graph: &mut Graph) -> Result<(), AxionError> {
+        let mut env = OsEnv::new(self.dir.clone())?;
+        graph
+            .checkpoint_persistent(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+            .map_err(AxionError::from)?;
+        Ok(())
     }
 }
 
@@ -70,6 +204,8 @@ impl GraphSidecar for OsGraphSidecar {
 pub struct GraphSqlService {
     graph: Mutex<Graph>,
     sidecar: Option<Arc<dyn GraphSidecar>>,
+    replication: Mutex<Option<Arc<dyn GraphReplicationHook>>>,
+    replication_snapshot: Mutex<Option<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for GraphSqlService {
@@ -82,18 +218,114 @@ impl std::fmt::Debug for GraphSqlService {
 
 impl GraphSqlService {
     pub fn new(graph: Graph, sidecar: Option<Arc<dyn GraphSidecar>>) -> Self {
+        let snapshot = graph.export_replication_snapshot().ok();
         Self {
             graph: Mutex::new(graph),
             sidecar,
+            replication: Mutex::new(None),
+            replication_snapshot: Mutex::new(snapshot),
         }
     }
 
     pub fn from_sidecar(sidecar: Arc<dyn GraphSidecar>) -> Result<Self, AxionError> {
         let graph = sidecar.load_graph()?.unwrap_or_else(Graph::new);
+        let snapshot = graph.export_replication_snapshot().ok();
         Ok(Self {
             graph: Mutex::new(graph),
             sidecar: Some(sidecar),
+            replication: Mutex::new(None),
+            replication_snapshot: Mutex::new(snapshot),
         })
+    }
+
+    /// Installs a synchronous graph replication hook (HA primary/standby).
+    pub fn set_replication_hook(&self, hook: Arc<dyn GraphReplicationHook>) {
+        if let Ok(mut guard) = self.replication.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    pub fn clear_replication_hook(&self) {
+        if let Ok(mut guard) = self.replication.lock() {
+            *guard = None;
+        }
+    }
+
+    fn replication_hook(&self) -> Option<Arc<dyn GraphReplicationHook>> {
+        self.replication.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn refresh_replication_snapshot(&self, graph: &Graph) {
+        if let Ok(bytes) = graph.export_replication_snapshot() {
+            if let Ok(mut guard) = self.replication_snapshot.lock() {
+                *guard = Some(bytes);
+            }
+        }
+    }
+
+    /// Encodes the current committed graph state as a replication snapshot.
+    pub fn export_replication_snapshot(&self) -> Result<Vec<u8>, AxionError> {
+        if let Ok(guard) = self.replication_snapshot.lock() {
+            if let Some(bytes) = guard.as_ref() {
+                return Ok(bytes.clone());
+            }
+        }
+        let graph = self.graph_clone()?;
+        match &self.sidecar {
+            Some(sidecar) => sidecar.export_replication_snapshot(&graph),
+            None => graph
+                .export_replication_snapshot()
+                .map_err(AxionError::from),
+        }
+    }
+
+    /// Installs a replicated snapshot atomically (used by HA snapshot bootstrap).
+    pub fn install_replication_snapshot(&self, snapshot: &[u8]) -> Result<(), AxionError> {
+        let mut graph = self
+            .graph
+            .lock()
+            .map_err(|_| AxionError::Server("graph mutex poisoned".to_string()))?;
+        let before = graph.clone();
+        let result = match &self.sidecar {
+            Some(sidecar) => sidecar.install_replication_snapshot(&mut graph, snapshot),
+            None => {
+                let decoded = Graph::decode_snapshot(snapshot)?;
+                *graph = decoded;
+                graph.clear_wal_journal();
+                Ok(())
+            }
+        };
+        if result.is_err() {
+            *graph = before;
+        } else {
+            self.refresh_replication_snapshot(&graph);
+        }
+        result
+    }
+
+    /// Applies a replicated WAL batch idempotently (used by HA standby).
+    pub fn apply_replication_batch(&self, batch: &GraphWalBatch) -> Result<bool, AxionError> {
+        let mut graph = self
+            .graph
+            .lock()
+            .map_err(|_| AxionError::Server("graph mutex poisoned".to_string()))?;
+        let before = graph.clone();
+        let result = match &self.sidecar {
+            Some(sidecar) => sidecar.apply_replication_batch(&mut graph, batch),
+            None => graph.apply_wal_batch(batch).map_err(AxionError::from),
+        };
+        match result {
+            Ok(updated) => {
+                if updated {
+                    self.refresh_replication_snapshot(&graph);
+                }
+                Ok(updated)
+            }
+            Err(err) => {
+                *graph = before;
+                Err(err)
+            }
+        }
     }
 
     pub fn graph_clone(&self) -> Result<Graph, AxionError> {
@@ -108,42 +340,75 @@ impl GraphSqlService {
         sql: &str,
         read_only: bool,
     ) -> Result<GraphSqlScriptResult, SchemaError> {
-        let prepared =
-            axion_graph::prepare_graph_sql(sql).map_err(graph_error_to_schema)?;
+        let prepared = axion_graph::prepare_graph_sql(sql).map_err(graph_error_to_schema)?;
         if read_only && prepared.is_mutating() {
             return Err(SchemaError::PermissionDenied(
                 "read-only mode denies graph mutation statements".to_string(),
             ));
         }
-        let mut graph = self.graph.lock().map_err(|_| {
-            SchemaError::Io(IoError::Other("graph mutex poisoned".to_string()))
-        })?;
+        if prepared.is_mutating() {
+            if let Some(hook) = self.replication_hook() {
+                if let Err(msg) = hook.check_write_allowed() {
+                    return Err(SchemaError::PermissionDenied(format!(
+                        "graph write rejected: {msg}"
+                    )));
+                }
+            }
+        }
+        let mut graph = self
+            .graph
+            .lock()
+            .map_err(|_| SchemaError::Io(IoError::Other("graph mutex poisoned".to_string())))?;
         let before = graph.clone();
         let script = prepared
             .execute_script(&mut graph)
             .map_err(graph_error_to_schema)?;
-        if script.mutated && !script.in_transaction {
-            if let Some(sidecar) = &self.sidecar {
-                if let Err(err) = sidecar.save_graph(&graph) {
-                    *graph = before;
-                    return Err(SchemaError::Io(IoError::Other(format!(
-                        "graph sidecar save failed: {err}"
-                    ))));
+        if !script.in_transaction && graph.has_pending_wal() {
+            let batch = if let Some(sidecar) = &self.sidecar {
+                match sidecar.append_wal(&mut graph) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        *graph = before;
+                        return Err(SchemaError::Io(IoError::Other(format!(
+                            "graph WAL append failed: {err}"
+                        ))));
+                    }
                 }
+            } else {
+                None
+            };
+            if let Some(batch) = batch {
+                // Publish the committed in-memory/cached snapshot before waiting for
+                // quorum so a concurrent HA snapshot bootstrap pairs the same graph
+                // state with the appended aux log entry instead of a stale snapshot.
+                self.refresh_replication_snapshot(&graph);
+                if let Some(hook) = self.replication_hook() {
+                    if let Err(msg) = hook.replicate(&batch) {
+                        *graph = before;
+                        if let Some(sidecar) = &self.sidecar {
+                            let _ = sidecar.discard_unreplicated_wal(&mut graph);
+                        }
+                        self.refresh_replication_snapshot(&graph);
+                        return Err(SchemaError::PermissionDenied(format!(
+                            "graph replication failed: {msg}"
+                        )));
+                    }
+                }
+            } else {
+                self.refresh_replication_snapshot(&graph);
             }
+        } else if !script.in_transaction && script.mutated {
+            self.refresh_replication_snapshot(&graph);
         }
         Ok(script)
     }
 
     /// Executes graph SQL directly (read-only flag enforces mutation denial).
-    pub fn execute(
-        &self,
-        sql: &str,
-        read_only: bool,
-    ) -> Result<GraphSqlScriptResult, SchemaError> {
+    pub fn execute(&self, sql: &str, read_only: bool) -> Result<GraphSqlScriptResult, SchemaError> {
         self.execute_sql_text(sql, read_only)
     }
 
+    #[cfg_attr(not(any(feature = "server", feature = "sql-http")), allow(dead_code))]
     fn in_transaction_locked(&self) -> bool {
         self.graph
             .lock()
@@ -195,11 +460,7 @@ impl axion_sql_http::GraphSqlHook for GraphSqlService {
         axion_graph::graph_sql_is_write(sql)
     }
 
-    fn execute(
-        &self,
-        sql: &str,
-        read_only: bool,
-    ) -> Result<Vec<QueryResult>, SchemaError> {
+    fn execute(&self, sql: &str, read_only: bool) -> Result<Vec<QueryResult>, SchemaError> {
         self.execute_sql_text(sql, read_only).map(|script| {
             script
                 .results
@@ -214,6 +475,8 @@ pub fn graph_error_to_schema(err: GraphError) -> SchemaError {
     match err {
         GraphError::Io(io) => SchemaError::Io(io),
         GraphError::CorruptSnapshot(msg) => SchemaError::CorruptCatalog(msg),
+        GraphError::CorruptWal(msg) => SchemaError::CorruptCatalog(msg),
+        GraphError::WalGap(msg) => SchemaError::Io(IoError::Other(format!("graph WAL gap: {msg}"))),
         GraphError::Sql(msg) if msg.contains("transaction is aborted") => {
             SchemaError::TransactionAborted
         }
@@ -296,18 +559,36 @@ impl GraphQuery {
 
 pub(crate) fn load_graph_sidecar(path: &Path) -> Result<Graph, AxionError> {
     let mut env = OsEnv::new(path.to_path_buf())?;
-    if env.file_exists(GRAPH_SNAPSHOT_FILE) {
-        Ok(Graph::load(&mut env, GRAPH_SNAPSHOT_FILE)?)
-    } else {
-        Ok(Graph::new())
+    match open_persistent_graph(&mut env, true)? {
+        Some(graph) => Ok(graph),
+        None => Ok(Graph::new()),
     }
 }
 
-fn save_graph_sidecar(path: &Path, graph: &Graph) -> Result<(), AxionError> {
+fn append_graph_wal_sidecar(path: &Path, graph: &mut Graph) -> Result<(), AxionError> {
+    if !graph.has_pending_wal() {
+        return Ok(());
+    }
     let mut env = OsEnv::new(path.to_path_buf())?;
     graph
-        .save(&mut env, GRAPH_SNAPSHOT_FILE)
-        .map_err(AxionError::from)
+        .append_wal(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+        .map_err(AxionError::from)?;
+    Ok(())
+}
+
+pub(crate) fn checkpoint_graph_sidecar_pub(
+    path: &Path,
+    graph: &mut Graph,
+) -> Result<(), AxionError> {
+    checkpoint_graph_sidecar(path, graph)
+}
+
+fn checkpoint_graph_sidecar(path: &Path, graph: &mut Graph) -> Result<(), AxionError> {
+    let mut env = OsEnv::new(path.to_path_buf())?;
+    graph
+        .checkpoint_persistent(&mut env, GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE)
+        .map_err(AxionError::from)?;
+    Ok(())
 }
 
 impl Axion {
@@ -332,16 +613,22 @@ impl Axion {
         Ok(&mut self.graph)
     }
 
-    /// Writes the graph sidecar atomically through the HAL. Memory handles
-    /// cannot persist a sidecar and return `MemoryBackendNotPersistent`.
-    pub fn save_graph(&self) -> Result<(), AxionError> {
+    /// Writes the graph sidecar atomically through the HAL, flushing pending
+    /// graph WAL journal records and compacting the WAL. Memory handles cannot
+    /// persist a sidecar and return `MemoryBackendNotPersistent`.
+    pub fn save_graph(&mut self) -> Result<(), AxionError> {
         self.ensure_graph_enabled()?;
         self.engine.as_ref().ok_or(AxionError::Closed)?;
         let path = self
             .path
-            .as_ref()
+            .clone()
             .ok_or(AxionError::MemoryBackendNotPersistent)?;
-        save_graph_sidecar(path, &self.graph)
+        let before = self.graph.clone();
+        if let Err(err) = checkpoint_graph_sidecar(&path, &mut self.graph) {
+            self.graph = before;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Absolute sidecar path for disk handles, `None` for memory handles.
@@ -389,9 +676,9 @@ impl Axion {
         let script = prepared
             .execute_script(&mut self.graph)
             .map_err(AxionError::from)?;
-        if script.mutated && !script.in_transaction {
+        if !script.in_transaction && self.graph.has_pending_wal() {
             if let Some(path) = self.path.clone() {
-                if let Err(err) = save_graph_sidecar(&path, &self.graph) {
+                if let Err(err) = append_graph_wal_sidecar(&path, &mut self.graph) {
                     self.graph = before;
                     return Err(err);
                 }

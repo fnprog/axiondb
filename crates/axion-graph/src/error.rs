@@ -13,13 +13,18 @@ pub enum GraphError {
     NodeNotFound(GraphId),
     EdgeNotFound(GraphId),
     /// Refused to delete a node that still has incident edges.
-    ReferentialIntegrity { node: GraphId, incident_edges: usize },
+    ReferentialIntegrity {
+        node: GraphId,
+        incident_edges: usize,
+    },
     InvalidId(String),
     InvalidLabel(String),
     InvalidProperty(String),
     InvalidConfig(String),
     InvalidWeight(String),
     CorruptSnapshot(String),
+    CorruptWal(String),
+    WalGap(String),
     /// Deterministic SQL/PGQ parsing, planning, or execution error.
     Sql(String),
     Io(IoError),
@@ -35,16 +40,15 @@ impl fmt::Display for GraphError {
             GraphError::ReferentialIntegrity {
                 node,
                 incident_edges,
-            } => write!(
-                f,
-                "node {node} still has {incident_edges} incident edge(s)"
-            ),
+            } => write!(f, "node {node} still has {incident_edges} incident edge(s)"),
             GraphError::InvalidId(msg) => write!(f, "invalid graph id: {msg}"),
             GraphError::InvalidLabel(msg) => write!(f, "invalid graph label: {msg}"),
             GraphError::InvalidProperty(msg) => write!(f, "invalid graph property: {msg}"),
             GraphError::InvalidConfig(msg) => write!(f, "invalid graph config: {msg}"),
             GraphError::InvalidWeight(msg) => write!(f, "invalid graph edge weight: {msg}"),
             GraphError::CorruptSnapshot(msg) => write!(f, "corrupt graph snapshot: {msg}"),
+            GraphError::CorruptWal(msg) => write!(f, "corrupt graph WAL: {msg}"),
+            GraphError::WalGap(msg) => write!(f, "graph WAL gap: {msg}"),
             GraphError::Sql(msg) => write!(f, "graph sql error: {msg}"),
             GraphError::Io(err) => write!(f, "io error: {err}"),
         }

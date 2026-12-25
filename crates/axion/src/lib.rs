@@ -13,6 +13,8 @@ pub mod analytics;
 pub mod contracts;
 #[cfg(feature = "doc")]
 pub use axion_doc;
+#[cfg(feature = "cluster")]
+pub mod cluster;
 pub mod error;
 #[cfg(feature = "graph")]
 pub mod graph_api;
@@ -23,8 +25,6 @@ pub mod hybrid_worker;
 pub mod profile;
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
-#[cfg(feature = "cluster")]
-pub mod cluster;
 
 use std::path::{Path, PathBuf};
 
@@ -36,41 +36,41 @@ use axion_schema::TableEngine;
 pub use axion_compiler as compiler;
 #[cfg(feature = "graph")]
 pub use axion_graph as graph;
-#[cfg(feature = "graph")]
-pub use graph_api::{
-    GraphQuery, GraphQueryResult, GraphSidecar, GraphSqlPlan, GraphSqlPlanStatement,
-    GraphSqlResult, GraphSqlRoute, GraphSqlService, OsGraphSidecar, PreparedGraphSql,
-    GRAPH_SNAPSHOT_FILE,
-};
 #[cfg(feature = "hybrid")]
 pub use axion_hybrid as hybrid;
+#[cfg(feature = "hybrid-lakehouse")]
+pub use axion_hybrid::{
+    ColdManifest, ColdSnapshotRef, ColdStaleReason, ColdStatus, ColdVerification,
+};
 #[cfg(feature = "hybrid")]
 pub use axion_hybrid::{
     HybridError, HybridStats, ProjectionManifest, ReadConsistency, ReadPath, RefreshPolicy,
     RouteReason, RoutedSqlResult, SqlQueryResult,
+};
+pub use axion_manifest as manifest;
+pub use axion_schema as schema;
+pub use axion_schema::{QueryResult, TableSchema, Value};
+pub use axion_storage::{CheckpointStats, IsolationLevel};
+#[cfg(feature = "cluster")]
+pub use cluster::{ShardedClusterServeConfig, ShardedSqlServer};
+pub use error::AxionError;
+#[cfg(feature = "graph")]
+pub use graph_api::{
+    GraphQuery, GraphQueryResult, GraphSidecar, GraphSqlPlan, GraphSqlPlanStatement,
+    GraphSqlResult, GraphSqlRoute, GraphSqlService, OsGraphSidecar, PreparedGraphSql,
+    GRAPH_SNAPSHOT_FILE, GRAPH_WAL_FILE,
 };
 #[cfg(feature = "hybrid")]
 pub use hybrid_worker::{
     HybridMaterializer, HybridWorkerConfig, HybridWorkerMetrics, MaterializeOutcome,
     MaterializeTarget,
 };
-#[cfg(feature = "hybrid-lakehouse")]
-pub use axion_hybrid::{
-    ColdManifest, ColdSnapshotRef, ColdStatus, ColdStaleReason, ColdVerification,
-};
-pub use axion_manifest as manifest;
-pub use axion_schema as schema;
-pub use axion_schema::{QueryResult, TableSchema, Value};
-pub use axion_storage::{CheckpointStats, IsolationLevel};
-pub use error::AxionError;
 pub use profile::{
     capability, capability_registry, resolve_capabilities, resolve_profile, Capabilities,
     CapabilityDescriptor, CapabilityId, CapabilityStatus, Profile,
 };
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub use server::{AxionServer, ServeConfig};
-#[cfg(feature = "cluster")]
-pub use cluster::{ShardedClusterServeConfig, ShardedSqlServer};
 
 const ENGINE_PREFIX: &str = "axion";
 
@@ -368,17 +368,41 @@ impl Axion {
         }
     }
 
-    /// Flushes the active engine (owned env checkpoint).
+    /// Flushes the active engine (owned env checkpoint) and, for graph-enabled
+    /// disk handles, checkpoints the durable graph WAL into `graph.snap` and
+    /// compacts the WAL (pending direct `graph_mut` edits remain staged until
+    /// `save_graph`).
     pub fn checkpoint(&mut self) -> Result<CheckpointStats, AxionError> {
-        let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
-        match engine {
-            Engine::Disk(e) => e.checkpoint_owned().map_err(AxionError::from),
-            Engine::Memory(e) => e.checkpoint_owned().map_err(AxionError::from),
-            #[cfg(feature = "hybrid")]
-            Engine::HybridDisk(e) => e.engine_mut().checkpoint_owned().map_err(AxionError::from),
-            #[cfg(feature = "hybrid")]
-            Engine::HybridMemory(e) => e.engine_mut().checkpoint_owned().map_err(AxionError::from),
+        let stats = {
+            let engine = self.engine.as_mut().ok_or(AxionError::Closed)?;
+            match engine {
+                Engine::Disk(e) => e.checkpoint_owned().map_err(AxionError::from)?,
+                Engine::Memory(e) => e.checkpoint_owned().map_err(AxionError::from)?,
+                #[cfg(feature = "hybrid")]
+                Engine::HybridDisk(e) => e
+                    .engine_mut()
+                    .checkpoint_owned()
+                    .map_err(AxionError::from)?,
+                #[cfg(feature = "hybrid")]
+                Engine::HybridMemory(e) => e
+                    .engine_mut()
+                    .checkpoint_owned()
+                    .map_err(AxionError::from)?,
+            }
+        };
+        #[cfg(feature = "graph")]
+        if self.profile.capabilities().contains(CapabilityId::Graph)
+            && !self.graph.has_pending_wal()
+        {
+            if let Some(path) = self.path.clone() {
+                let before = self.graph.clone();
+                if let Err(err) = graph_api::checkpoint_graph_sidecar_pub(&path, &mut self.graph) {
+                    self.graph = before;
+                    return Err(err);
+                }
+            }
         }
+        Ok(stats)
     }
 
     /// Drops and reopens the on-disk engine, verifying that committed data

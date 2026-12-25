@@ -27,6 +27,39 @@ pub use standby::HaStandby;
 pub use state::{LogEntry, NodeState, SnapshotMeta};
 pub use tls::{load_client_config, load_server_config, HaStream, HaTls, HaTlsConfig};
 
+/// Opaque auxiliary replicated state (for example the deterministic graph snapshot/WAL).
+/// Snapshot export/install runs on bootstrap; frames are applied in HA log order and must
+/// be idempotent (the HA layer may resend a frame after a crash before state persistence).
+pub trait HaAuxState: Send + Sync {
+    fn export_aux_snapshot(&self) -> Result<Vec<u8>, String>;
+    fn install_aux_snapshot(&self, bytes: &[u8]) -> Result<(), String>;
+    fn apply_aux_frame(&self, payload: &[u8]) -> Result<(), String>;
+}
+
+pub const AUX_PAYLOAD_MAGIC: &[u8; 4] = b"AXHX";
+const AUX_PAYLOAD_VERSION: u8 = 1;
+
+pub(crate) fn encode_aux_payload(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.extend_from_slice(AUX_PAYLOAD_MAGIC);
+    out.push(AUX_PAYLOAD_VERSION);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub(crate) fn decode_aux_payload(payload: &[u8]) -> Result<Option<&[u8]>, HaError> {
+    if payload.len() < 5 || &payload[..4] != AUX_PAYLOAD_MAGIC {
+        return Ok(None);
+    }
+    if payload[4] != AUX_PAYLOAD_VERSION {
+        return Err(HaError::Corrupt(format!(
+            "unsupported auxiliary HA payload version {}",
+            payload[4]
+        )));
+    }
+    Ok(Some(&payload[5..]))
+}
+
 use axion_hal::crc32c;
 
 pub(crate) fn now_unix_ms() -> u64 {

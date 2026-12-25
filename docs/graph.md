@@ -357,13 +357,16 @@ or node-filter traversal SQL. Non-graph SQL is left to the row backend.
   feature fails closed with `UnsupportedCapability`, and accessing graph APIs on an
   `embedded` profile fails with `CapabilityNotEnabled("graph")`.
 - **Deterministic sidecar**: disk handles load/save the graph snapshot at
-  `<data-dir>/graph.snap` (`axion::GRAPH_SNAPSHOT_FILE`) through `axion-graph`'s canonical
-  CRC32C format and atomic HAL save. `open_with_profile(..., "graph")` loads the sidecar if
-  present (corrupt snapshots fail open closed); `save_graph()` writes it atomically;
-  `reopen()` reloads it (or resets to empty when `graph` is not enabled). `checkpoint()`
-  persists only the SQL engine; graph SQL commits autosave the sidecar, while typed
-  `graph_mut()` mutations still require `save_graph()` (unsaved typed mutations are
-  discarded on `reopen`). Memory handles start empty and `save_graph()` returns
+  `<data-dir>/graph.snap` (`axion::GRAPH_SNAPSHOT_FILE`) and deterministic WAL
+  `<data-dir>/graph.wal` (`axion::GRAPH_WAL_FILE`) through `axion-graph`'s canonical
+  CRC32C formats and atomic HAL writes. Snapshot v2 embeds stable `(seq, epoch)` metadata
+  and backward-decodes legacy v1 (seq 0/unspecified epoch). Graph SQL commits append
+  framed WAL records (Begin + canonical node/edge/label mutation ops + Commit, or
+  Begin/Rollback markers) and replay on `open_with_profile`/`reopen`; `checkpoint()`
+  compacts committed WAL into a snapshot when no direct typed edits are staged. Typed
+  `graph_mut()` mutations are journaled in memory and written by `save_graph()` (which
+  flushes pending WAL then checkpoints/compacts; unsaved typed edits are discarded on
+  `reopen`). Memory handles start empty and `save_graph()` returns
   `MemoryBackendNotPersistent` (graph SQL mutations update memory without a sidecar).
 - **Facade APIs** (behind `feature = "graph"`, re-exported `axion::graph` = `axion_graph`):
   `Axion::graph() -> Result<&Graph, AxionError>`, `graph_mut()`, `save_graph()`,
@@ -406,10 +409,10 @@ or node-filter traversal SQL. Non-graph SQL is left to the row backend.
   returns the last result; `execute_graph_sql_script` returns all statement results;
   `prepare_graph_sql`/`plan_prepared_graph_sql`/`execute_prepared_graph_sql`/
   `execute_prepared_graph_sql_script` support prepared/normalized plans; disk handles
-  auto-save `graph.snap` after committed mutations (restoring in-memory state if a sidecar
-  save fails), memory handles update in memory only. `GraphSqlService` (with pluggable
-  `GraphSidecar`/`OsGraphSidecar`) is the shared graph backend installed into server
-  frontends and can be used directly.
+  append committed mutations to `graph.wal` (restoring in-memory state and WAL if append or
+  replication fails), memory handles update in memory only. `GraphSqlService` (with
+  pluggable `GraphSidecar`/`OsGraphSidecar` and optional `GraphReplicationHook`) is the
+  shared graph backend installed into server frontends and can be used directly.
 - **PGWire and SQL HTTP routing** (`server`/`sql-http` features + profile `graph`):
   `AxionServer::from_axion` moves the loaded graph into `GraphSqlService` and installs it
   as a hook on PGWire and SQL HTTP; `ServeConfig::with_graph_service` supports custom
@@ -438,9 +441,60 @@ or node-filter traversal SQL. Non-graph SQL is left to the row backend.
     sidecars are interchangeable.
   Limits: one shared graph backend per server (no per-session isolation; use one active
   graph transaction at a time), graph transactions are separate from SQL-table
-  transactions, graph mutations are not WAL/HA/sync-replicated (only the local sidecar is
-  atomically rewritten), and HTTP graph Arrow export/`/query-arrow` remains SQL-table only
-  (`/graph/query` returns JSON rows).
+  transactions (no cross-engine atomic commit), graph WAL is not replicated by sync/CDC,
+  and HTTP graph Arrow export/`/query-arrow` remains SQL-table only (`/graph/query`
+  returns JSON rows). Graph changes are WAL-durable and replicated by `axion-ha` as
+  opaque auxiliary frames (see WAL/HA section below and `docs/ha.md`).
+
+## WAL, checkpoints, and HA replication
+
+`Graph::checkpoint_persistent(env, "graph.snap", "graph.wal")` writes snapshot v2
+atomically (temp + sync + rename) then resets `graph.wal` to a 32-byte header whose
+`base_seq`/`epoch`/`checkpoint_crc` match the snapshot. `Graph::append_wal` appends
+canonical records `[magic AXGW header][AXGR frames]`; each frame carries version, kind,
+`seq`, `epoch`, payload length and CRC32C, and sequence numbers are contiguous.
+`Graph::load_persistent` replays committed WAL transactions over the snapshot; a trailing
+torn frame or trailing open transaction (Begin/mutations without Commit/Rollback) is
+recoverably truncated to the last complete commit marker, while bad magic, header CRC,
+frame CRC, unknown version/kind, sequence gap, epoch mismatch, missing-snapshot non-zero
+WAL base, or snapshot/WAL checksum mismatch fail closed (`CorruptWal`/`CorruptSnapshot`).
+`GraphWalBatch` encodes/decodes bounded committed batches (max 4096 frames / 16 MiB);
+`Graph::apply_wal_batch` validates epoch/continuity, applies committed transactions
+idempotently (`Ok(false)` for already-applied batches), and returns `WalGap` when a
+resnapshot is required. `export_wal_frames(env, "graph.wal", after_seq, max_frames,
+max_bytes)` exports a bounded committed prefix; a single transaction larger than the
+bound fails closed with `WalGap`. `Graph::install_persistent_snapshot` installs a
+validated v2 snapshot and resets the WAL base for bootstrap. The `Graph::save`/`load`
+snapshot API remains available and is snapshot-only (no WAL); v2 snapshots decode with
+`decode_snapshot_meta`. The graph kernel still performs all file I/O through
+`Environment` (no OS I/O, wall clock, entropy, or external dependencies).
+
+### HA graph replication
+
+`GraphSqlService` optionally installs a `GraphReplicationHook`
+(`set_replication_hook`): after a graph SQL commit appends a WAL batch locally it calls
+`hook.replicate(&batch)` before releasing the graph lock; write prechecks call
+`check_write_allowed()` (used to reject standby writes). On replication failure the
+in-memory graph and local graph WAL are rolled back/failed closed. `axion serve --profile
+server,ha,graph` wires this into `axion-ha`: each batch is encoded as an opaque aux
+payload (`AXHX` wrapper around `GraphWalBatch`) stored in the HA log as an ordered entry
+with the current engine LSN (not advancing engine LSN), streamed and quorum-acknowledged
+like SQL WAL entries. Standby `HaStandby` applies aux batches through
+`GraphSqlService::apply_replication_batch`, which is idempotent by graph sequence and
+checkpoints its local encrypted/plaintext graph files; aux frames carry no engine WAL
+and do not change SQL LSN/transaction atomicity. On snapshot bootstrap the primary sends
+an auxiliary snapshot stream (`MSG_AUX_START/CHUNK/END`: canonical v2 graph snapshot bytes
+with length/CRC checks) before the engine snapshot; standby `receive_snapshot` installs it
+via `GraphSqlService::install_replication_snapshot` and the primary forces snapshot
+bootstrap whenever graph aux history exists at a compacted base. Graph and SQL
+transactions remain separate (no distributed atomic commit across graph and tables).
+
+Limits: graph aux replication is only wired for `axion serve --ha-*` (not `axion-dr-agent`
+backup DR or sync); graph mutation batches must fit the bounded 16 MiB / 4096-frame batch
+(oversized graph transactions fail closed), replication is synchronous with quorum for
+graph SQL commits but graph reads on standbys can lag; manual/auto failover survives
+replicated graph state and resnapshot handles lagging/empty standbys, but no multi-writer
+graph consensus or online graph rekey beyond offline `axion rekey` is provided.
 
 ## Verification and benchmark
 
@@ -458,6 +512,17 @@ graph tests):
   header/CRC/truncation/trailing/version tamper rejection, `SimEnv` atomic save/crash/fault
   injection (rename failure preserves old snapshot, temp cleanup), and `OsEnv` reopen,
   corruption, repair, and missing-path fail-closed checks.
+- `wal_persistence.rs` (crates/axion-graph/tests): SimEnv crash between WAL append and
+  checkpoint, replay, checkpoint compaction, torn-tail/uncommitted-tail truncation and
+  contiguous append after recovery, header/frame/snapshot/WAL tamper fail-closed, legacy
+  v1 decode/upgrade, bounded export/import/idempotent apply/WalGap, and replicated snapshot
+  install determinism/metadata.
+- `graph_wal.rs` (crates/axion/tests): facade SQL WAL replay/rollback markers/failed-script
+  atomicity, checkpoint compaction, corrupt WAL fail-closed, torn-tail reopen, typed
+  `graph_mut` staged-until-`save_graph` semantics.
+- `graph_ha.rs` (crates/axion-cli/tests): real multi-process HA primary/standby/late
+  standby graph replication, rollback, read-only rejection, compacted-base aux snapshot
+  bootstrap, and force-promote failover preserving graph state.
 - `pgq.rs` (crates/axion-graph/tests): MATCH directions/labels/property filters/multihop/
   cycles/self-loops/parallel edges, WHERE operators and NULL three-valued logic, ORDER
   BY/LIMIT/OFFSET deterministic ordering, all `Value` variants, `CALL GRAPH` algorithms,
@@ -470,7 +535,7 @@ graph tests):
   DELETE cascade/SET, transaction abort/savepoints/script rollback, prepared normalized plans,
   and planner statement metadata.
 - `crates/axion/tests/graph.rs`: facade SQL queries/mutations/transactions/prepared plans,
-  auto-saved sidecar persistence/reopen, capability gating, corrupt/tampered sidecar
+  WAL/sidecar persistence/reopen, capability gating, corrupt/tampered sidecar/WAL
   fail-closed, memory-handle behavior, and `GraphSqlService` read-only/save-failure rollback.
 - `crates/axion/tests/graph_server.rs` (feature `graph`+`server`): real TCP PGWire graph
   queries/mutations/transactions, SQL HTTP `/query` + `/graph/query`, sidecar persistence
@@ -499,8 +564,9 @@ These are single-threaded results on the development machine and are indicative 
 ## Limits (honest)
 
 - In-memory, single-threaded graph store with explicit base-snapshot transactions/savepoints
-  and one active transaction at a time; no MVCC, concurrent writers, per-session isolation,
-  or crash recovery of uncommitted graph transactions.
+  and one active transaction at a time; no MVCC, concurrent writers, or per-session graph
+  transactions (graph transactions are shared server-wide); WAL recovery recovers committed
+  transactions and discards trailing uncommitted/torn tails.
 - Any mutation followed by a query rebuilds all CSR/label caches lazily in O(V + E); there is
   no incremental CSR maintenance. Bulk loading should add all nodes/edges first, then query.
 - No secondary property indexes/zone maps beyond the optional node filters, snapshot
@@ -508,14 +574,15 @@ These are single-threaded results on the development machine and are indicative 
   (O(pattern hops x edges); variable-length simple paths are bounded by cap 16 and simple
   node paths) rather than using CSRs. There is no full Cypher/PGQ, no joins between graph
   SQL and SQL tables, and no graph DDL. Aggregations/UNION/ORDER BY materialize in memory.
-- Graph SQL scripts outside a transaction are atomic and facade/server auto-save the sidecar
-  after committed mutations; inside an active graph transaction, sidecar persistence waits
-  for `COMMIT` (memory handles have no sidecar). Graph state is not transactional with SQL
-  tables/SQL transactions; graph mutations are not WAL/HA/sync replicated, not included in
-  SQL backups/checkpoints, and not exposed through `/query-arrow` (JSON only). Server graph
-  state is one shared backend across sessions; closing a connection does not auto-rollback
-  an active graph transaction (send `ROLLBACK`/`ROLLBACK GRAPH`), and only one graph
-  transaction should be active at a time.
+- Graph SQL scripts outside a transaction are atomic and durable through `graph.wal` +
+  `graph.snap`; explicit transactions append Begin/Commit/Rollback markers only on commit/
+  rollback (uncommitted in-memory changes are discarded on crash/reopen); typed `graph_mut`
+  edits stage until `save_graph`. Graph state is not transactionally atomic with SQL tables/
+  SQL transactions; graph mutations are included in `axion backup`/restore via
+  `BackupFileKind::Sidecar` `graph.snap`/`graph.wal` and replicated by `axion serve --ha-*`
+  via aux frames, but not by sync/CDC or `/query-arrow` (JSON only). Server graph state is
+  one shared backend across sessions; closing a connection does not auto-rollback an active
+  graph transaction (send `ROLLBACK`/`ROLLBACK GRAPH`).
 - SQL HTTP `/graph/query` and graph hook dispatch are gated by the `graph` profile/hook;
   without the hook graph SQL is rejected by the row engine. RLS/tenant policies are not
   applied row-wise to graph nodes/edges; graph SQL fails closed for sessions with
@@ -526,5 +593,7 @@ These are single-threaded results on the development machine and are indicative 
   but not a cross-platform bit-exact guarantee against different optimizer/FMA behavior).
 - Shortest-path and traversal node filters apply to nodes other than the start node; edge
   property filters are not part of traversal options (use edge labels or inspect edges).
-- No encryption/crypto layer in this crate; wrap `Environment` with `EncryptedEnv` or store
-  snapshots in encrypted storage if needed.
+- No encryption/crypto layer in this crate; wrap `Environment` with `EncryptedEnv` (as
+  `axion serve` and `axion rekey` do for encrypted graph sidecars/WAL) or store snapshots in
+  encrypted storage if needed. WAL is unbounded until `checkpoint_persistent`/`save_graph`
+  compaction.

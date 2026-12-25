@@ -597,6 +597,35 @@ active joint phase persist in `.axion-ha-state` v5 and ordered membership log re
   process supervisor); without it there is no background auto-election timer, and
   standbys continuously reconnect and discover a newly promoted primary automatically.
 
+## Graph replication (`server,ha,graph`)
+
+When the active profile includes `graph` alongside HA, `axion serve` registers the graph
+service as an `axion_ha::HaAuxState` and a `GraphReplicationHook` on the primary or
+standby. Graph SQL commits on the primary (`axion-graph` WAL batch, bounded <=16 MiB /
+4096 frames) are stored as ordered opaque HA log entries (payload magic `AXHX` + canonical
+`GraphWalBatch` with epoch/sequence/CRC) with the current engine LSN duplicated, streamed
+with the normal HA log, and acknowledged only after the configured quorum has durably
+applied them. Standby apply validates the wrapper/CRC, applies idempotently by graph
+sequence to the shared graph backend, checkpoints its local `graph.snap`/`graph.wal`
+(encrypted when the data dir is encrypted), and persists HA last_index. Standby graph
+writes are rejected as read-only (PGWire/RBAC and the graph hook both fail closed, and
+SQL HTTP graph writes are rejected before mutation). Snapshot bootstrap streams a chunked
+CRC32C auxiliary graph snapshot (`MSG_AUX_START/CHUNK/END`, canonical v2 snapshot) before
+the engine snapshot when the primary has graph aux history at a compacted base; the
+standby installs it and resets its local graph WAL base, then resumes aux log replay.
+Failover/promotion keeps the standby's replicated graph files, so a promoted node serves
+the last applied graph state; lagging/empty standbys request a fresh snapshot.
+
+Guarantees and limits: graph and SQL transactions are separate (no distributed atomic
+commit between graph mutations and SQL rows; graph commits replicate synchronously under
+the same HA quorum/fencing and engine ordering is preserved only by serialized hook calls,
+not a shared transaction). Graph reads on standbys are asynchronous and bounded by HA
+replication lag; graph snapshot payloads are capped at 256 MiB and batches at 16 MiB.
+Graph replication is wired for `axion serve --ha-*` and the in-process serve frontends
+(PGWire/SQL HTTP); `axion-dr-agent` backup DR and `axion-sync` do not replicate graph WAL.
+Manual/auto failover resnapshot behavior follows the engine HA rules above; no online
+graph rekey/sync tooling is added beyond encrypted file rekey support.
+
 ## Limitations (honest)
 
 - **Automatic election is opt-in; dynamic membership is single-in-flight durable joint

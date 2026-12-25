@@ -48,6 +48,7 @@ pub(crate) struct StandbyShared {
     leader_lease: Duration,
     read_max_staleness: Option<Duration>,
     encryption: Option<crate::HaEncryption>,
+    aux_state: Mutex<Option<Arc<dyn crate::HaAuxState>>>,
     core: Mutex<StandbyCore>,
     cv: Condvar,
     reconnect_wake: AtomicBool,
@@ -899,6 +900,7 @@ fn receive_snapshot<E>(
     shared: &Arc<StandbyShared>,
     mut stream: HaStream,
     start: &SnapshotStart,
+    aux_snapshot: Option<&[u8]>,
 ) -> Result<(), String>
 where
     E: Environment + Send + 'static,
@@ -1014,6 +1016,19 @@ where
             ));
         }
     }
+    if let Some(aux_bytes) = aux_snapshot {
+        let aux = shared
+            .aux_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                "primary sent auxiliary snapshot but no auxiliary state hook is registered"
+                    .to_string()
+            })?;
+        aux.install_aux_snapshot(aux_bytes)
+            .map_err(|e| format!("install auxiliary snapshot: {e}"))?;
+    }
     let mut core = shared.lock();
     if core.state.epoch > start.epoch {
         return Err(format!(
@@ -1035,6 +1050,72 @@ where
     core.last_error.clear();
     shared.cv.notify_all();
     Ok(())
+}
+
+fn receive_aux_snapshot(mut stream: &mut HaStream, start: &AuxStart) -> Result<Vec<u8>, String> {
+    if start.total_len > MAX_AUX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "auxiliary snapshot length {} exceeds limit {}",
+            start.total_len, MAX_AUX_SNAPSHOT_BYTES
+        ));
+    }
+    let total = start.total_len as usize;
+    let mut payload = Vec::with_capacity(total.min(1024 * 1024));
+    let mut expected_offset = 0u64;
+    let mut hasher = Crc32c::new();
+    loop {
+        let (tag, body) =
+            read_frame(&mut stream).map_err(|e| format!("read aux snapshot chunk: {e}"))?;
+        match tag {
+            MSG_AUX_CHUNK => {
+                let chunk = decode_snapshot_chunk(&body)
+                    .map_err(|e| format!("decode aux snapshot chunk: {e}"))?;
+                if chunk.offset != expected_offset {
+                    return Err(format!(
+                        "aux snapshot chunk offset {} != expected {}",
+                        chunk.offset, expected_offset
+                    ));
+                }
+                if crc32c(&chunk.data) != chunk.crc32c {
+                    return Err("aux snapshot chunk CRC mismatch".to_string());
+                }
+                let next = expected_offset
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or_else(|| "aux snapshot offset overflow".to_string())?;
+                if next > start.total_len {
+                    return Err("aux snapshot chunk exceeds advertised length".to_string());
+                }
+                hasher.update(&chunk.data);
+                payload.extend_from_slice(&chunk.data);
+                expected_offset = next;
+            }
+            MSG_AUX_END => {
+                let end =
+                    decode_aux_end(&body).map_err(|e| format!("decode aux snapshot end: {e}"))?;
+                if end.total_len != start.total_len || end.crc32c != start.crc32c {
+                    return Err("aux snapshot end metadata mismatch".to_string());
+                }
+                if payload.len() as u64 != start.total_len {
+                    return Err(format!(
+                        "aux snapshot length {} != advertised {}",
+                        payload.len(),
+                        start.total_len
+                    ));
+                }
+                if hasher.finalize() != start.crc32c || crc32c(&payload) != start.crc32c {
+                    return Err("aux snapshot payload CRC mismatch".to_string());
+                }
+                break;
+            }
+            MSG_ERROR => {
+                let (code, msg) =
+                    decode_error(&body).map_err(|e| format!("primary error frame decode: {e}"))?;
+                return Err(format!("primary error {code}: {msg}"));
+            }
+            other => return Err(format!("unexpected aux snapshot frame tag {other:#x}")),
+        }
+    }
+    Ok(payload)
 }
 
 fn try_join_addr<E>(
@@ -1069,10 +1150,28 @@ where
     if let Err(err) = write_frame(&mut stream, MSG_JOIN, &join_body) {
         return JoinAttempt::Error(format!("send join {addr}: {err}"));
     }
-    let (tag, reply_body) = match read_frame(&mut stream) {
+    let (mut tag, mut reply_body) = match read_frame(&mut stream) {
         Ok(v) => v,
         Err(err) => return JoinAttempt::Error(format!("read join {addr}: {err}")),
     };
+    let mut aux_snapshot: Option<Vec<u8>> = None;
+    if tag == MSG_AUX_START {
+        let aux_start = match decode_aux_start(&reply_body) {
+            Ok(s) => s,
+            Err(msg) => return JoinAttempt::Error(format!("decode aux snapshot start: {msg}")),
+        };
+        match receive_aux_snapshot(&mut stream, &aux_start) {
+            Ok(bytes) => aux_snapshot = Some(bytes),
+            Err(err) => return JoinAttempt::Error(format!("aux snapshot receive failed: {err}")),
+        }
+        match read_frame(&mut stream) {
+            Ok(v) => {
+                tag = v.0;
+                reply_body = v.1;
+            }
+            Err(err) => return JoinAttempt::Error(format!("read join after aux: {err}")),
+        }
+    }
     match tag {
         MSG_HELLO_OK => {
             let reply = match decode_join_reply(&reply_body) {
@@ -1125,7 +1224,7 @@ where
                 Ok(s) => s,
                 Err(msg) => return JoinAttempt::Error(format!("decode snapshot start: {msg}")),
             };
-            match receive_snapshot(engine, shared, stream, &start) {
+            match receive_snapshot(engine, shared, stream, &start, aux_snapshot.as_deref()) {
                 Ok(()) => JoinAttempt::Error(format!(
                     "snapshot applied at index {} lsn {}; rejoining primary",
                     start.base_index, start.base_lsn
@@ -1410,6 +1509,35 @@ fn apply_entry<E: Environment + Send + 'static>(
         core.state.last_log_epoch = frame.epoch;
         shared.save_state(&core.state)?;
         core.last_error.clear();
+        shared.touch_primary(&mut core, Some(frame.index), Some(local_lsn));
+        shared.cv.notify_all();
+        return Ok(());
+    }
+    if let Some(aux_payload) = crate::decode_aux_payload(&frame.payload)? {
+        if frame.primary_lsn != core.state.local_lsn {
+            return Err(HaError::Protocol(format!(
+                "auxiliary entry LSN {} does not match local LSN {}",
+                frame.primary_lsn, core.state.local_lsn
+            )));
+        }
+        let aux = shared
+            .aux_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                HaError::Protocol(
+                    "primary sent auxiliary replication frame but no auxiliary state hook is registered"
+                        .to_string(),
+                )
+            })?;
+        aux.apply_aux_frame(aux_payload)
+            .map_err(|e| HaError::Io(format!("apply replicated auxiliary frame: {e}")))?;
+        core.state.last_index = frame.index;
+        core.state.last_log_epoch = frame.epoch;
+        shared.save_state(&core.state)?;
+        core.last_error.clear();
+        let local_lsn = core.state.local_lsn;
         shared.touch_primary(&mut core, Some(frame.index), Some(local_lsn));
         shared.cv.notify_all();
         return Ok(());
@@ -2134,7 +2262,11 @@ struct StandbyInstance {
 }
 
 impl StandbyInstance {
-    fn start<E>(engine: Arc<Mutex<TableEngine<E>>>, cfg: HaConfig) -> Result<Self, HaError>
+    fn start_with_aux<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+        aux: Option<Arc<dyn crate::HaAuxState>>,
+    ) -> Result<Self, HaError>
     where
         E: Environment + Send + 'static,
         E::File: Send,
@@ -2326,6 +2458,7 @@ impl StandbyInstance {
             leader_lease: cfg.leader_lease,
             read_max_staleness: cfg.read_max_staleness,
             encryption: cfg.encryption.clone(),
+            aux_state: Mutex::new(aux),
             reconnect_wake: AtomicBool::new(false),
             core: Mutex::new(StandbyCore {
                 state: state.clone(),
@@ -2520,15 +2653,20 @@ struct AutoStandby {
     shutdown: Arc<AtomicBool>,
     local_addr: SocketAddr,
     control: Option<JoinHandle<()>>,
+    aux: Option<Arc<dyn crate::HaAuxState>>,
 }
 
 impl AutoStandby {
-    fn start<E>(engine: Arc<Mutex<TableEngine<E>>>, cfg: HaConfig) -> Result<Self, HaError>
+    fn start<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+        aux: Option<Arc<dyn crate::HaAuxState>>,
+    ) -> Result<Self, HaError>
     where
         E: Environment + Send + 'static,
         E::File: Send,
     {
-        let inst = StandbyInstance::start(Arc::clone(&engine), cfg.clone())?;
+        let inst = StandbyInstance::start_with_aux(Arc::clone(&engine), cfg.clone(), aux.clone())?;
         let local_addr = inst.local_addr;
         let shared = Arc::new(AutoShared {
             current: Mutex::new(AutoRole::Standby(Arc::clone(&inst.shared))),
@@ -2536,14 +2674,23 @@ impl AutoStandby {
         let shutdown = Arc::new(AtomicBool::new(false));
         let control_shared = Arc::clone(&shared);
         let control_shutdown = Arc::clone(&shutdown);
+        let control_aux = aux.clone();
         let control = thread::spawn(move || {
-            auto_control_loop(engine, control_shared, cfg, inst, control_shutdown)
+            auto_control_loop(
+                engine,
+                control_shared,
+                cfg,
+                inst,
+                control_shutdown,
+                control_aux,
+            )
         });
         Ok(Self {
             shared,
             shutdown,
             local_addr,
             control: Some(control),
+            aux,
         })
     }
 
@@ -2596,6 +2743,7 @@ fn auto_control_loop<E>(
     cfg: HaConfig,
     mut standby: StandbyInstance,
     shutdown: Arc<AtomicBool>,
+    aux: Option<Arc<dyn crate::HaAuxState>>,
 ) where
     E: Environment + Send + 'static,
     E::File: Send,
@@ -2616,7 +2764,8 @@ fn auto_control_loop<E>(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                match StandbyInstance::start(Arc::clone(&engine), cfg.clone()) {
+                match StandbyInstance::start_with_aux(Arc::clone(&engine), cfg.clone(), aux.clone())
+                {
                     Ok(new_instance) => {
                         *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
                             AutoRole::Standby(Arc::clone(&new_instance.shared));
@@ -2656,7 +2805,7 @@ fn auto_control_loop<E>(
                 promote: false,
                 force_promote: false,
             };
-            match HaPrimary::start(Arc::clone(&engine), primary_cfg) {
+            match HaPrimary::start_with_aux(Arc::clone(&engine), primary_cfg, aux.clone()) {
                 Ok(p) => {
                     let p = Arc::new(p);
                     // The promoted leader starts a new HA log base at its applied
@@ -2673,7 +2822,11 @@ fn auto_control_loop<E>(
                     // Promotion state is already durable; StandbyInstance auto mode
                     // demotes a primary dir back to read-only standby and reports error.
                     let msg = format!("auto promotion failed to start primary: {err}");
-                    match StandbyInstance::start(Arc::clone(&engine), cfg.clone()) {
+                    match StandbyInstance::start_with_aux(
+                        Arc::clone(&engine),
+                        cfg.clone(),
+                        aux.clone(),
+                    ) {
                         Ok(new_instance) => {
                             new_instance.shared.set_error(msg);
                             *shared.current.lock().unwrap_or_else(|x| x.into_inner()) =
@@ -2718,14 +2871,57 @@ impl HaStandby {
         E: Environment + Send + 'static,
         E::File: Send,
     {
+        Self::start_with_aux(engine, cfg, None)
+    }
+
+    pub fn start_with_aux<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+        aux: Option<Arc<dyn crate::HaAuxState>>,
+    ) -> Result<Self, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
         if cfg.auto_election {
             Ok(Self {
-                inner: HaStandbyInner::Auto(AutoStandby::start(engine, cfg)?),
+                inner: HaStandbyInner::Auto(AutoStandby::start(engine, cfg, aux)?),
             })
         } else {
             Ok(Self {
-                inner: HaStandbyInner::Static(StandbyInstance::start(engine, cfg)?),
+                inner: HaStandbyInner::Static(StandbyInstance::start_with_aux(engine, cfg, aux)?),
             })
+        }
+    }
+
+    /// Registers auxiliary state on the current static/auto standby listener.
+    pub fn set_aux_state(&self, aux: Arc<dyn crate::HaAuxState>) {
+        match &self.inner {
+            HaStandbyInner::Static(s) => {
+                *s.shared.aux_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(aux);
+            }
+            HaStandbyInner::Auto(a) => {
+                let _ = &a.aux;
+                if let Some(s) = a.shared.current_standby() {
+                    *s.aux_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(aux);
+                }
+            }
+        }
+    }
+
+    /// Replicates an opaque auxiliary payload frame through the current primary
+    /// (auto-election promoted node); static standbys reject writes as read-only.
+    pub fn replicate_aux_frame(&self, payload: &[u8]) -> Result<(), HaError> {
+        match &self.inner {
+            HaStandbyInner::Static(_) => Err(HaError::Rejected(
+                "standby is read-only and cannot replicate writes".to_string(),
+            )),
+            HaStandbyInner::Auto(a) => match a.shared.current_primary() {
+                Some(primary) => primary.replicate_aux_frame(payload),
+                None => Err(HaError::Rejected(
+                    "auto standby has not won leadership".to_string(),
+                )),
+            },
         }
     }
 

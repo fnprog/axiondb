@@ -623,6 +623,11 @@ fn verify_output(
     let tables = engine
         .list_tables()
         .map_err(|e| format!("failed to list tables with new data key: {e}"))?;
+    if env.file_exists("graph.snap") || env.file_exists("graph.wal") {
+        axion::graph::Graph::load_persistent(&mut env, "graph.snap", "graph.wal").map_err(
+            |e| format!("rekeyed graph sidecar/WAL failed verification with new data key: {e}"),
+        )?;
+    }
     verify_sync_output(out, new_key, data_cipher)?;
     Ok(tables)
 }

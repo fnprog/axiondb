@@ -8,6 +8,7 @@ use crate::error::{GraphError, GraphResult};
 use crate::types::{
     normalize_properties, validate_id, validate_label, Direction, Edge, GraphId, Node,
 };
+use crate::wal::{GraphWalOp, GraphWalRecord};
 
 /// CSR adjacency over dense node slots; each entry is a deterministic edge id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub(crate) struct GraphData {
     nodes: BTreeMap<GraphId, Node>,
     edges: BTreeMap<GraphId, Edge>,
     version: u64,
+    journal_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +106,9 @@ pub struct Graph {
     pub(crate) indices: Option<Indices>,
     version: u64,
     pub(crate) txn: Option<GraphTxn>,
+    pub(crate) journal: Vec<GraphWalRecord>,
+    pub(crate) persist_seq: u64,
+    pub(crate) persist_epoch: u64,
 }
 
 impl Default for Graph {
@@ -126,6 +131,9 @@ impl Graph {
             indices: None,
             version: 0,
             txn: None,
+            journal: Vec::new(),
+            persist_seq: 0,
+            persist_epoch: 1,
         }
     }
 
@@ -212,6 +220,7 @@ impl Graph {
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
             version: self.version,
+            journal_len: self.journal.len(),
         }
     }
 
@@ -220,6 +229,35 @@ impl Graph {
         self.edges = data.edges;
         self.version = data.version;
         self.indices = None;
+        if data.journal_len < self.journal.len() {
+            self.journal.truncate(data.journal_len);
+        }
+    }
+
+    pub(crate) fn record_wal(&mut self, record: GraphWalRecord) {
+        self.journal.push(record);
+    }
+
+    /// Pending durable WAL records recorded since the last commit/checkpoint.
+    pub fn pending_wal_records(&self) -> usize {
+        self.journal.len()
+    }
+
+    pub fn has_pending_wal(&self) -> bool {
+        !self.journal.is_empty()
+    }
+
+    /// Stable sequence of the last durable WAL frame (0 for fresh/legacy snapshots).
+    pub fn persisted_seq(&self) -> u64 {
+        self.persist_seq
+    }
+
+    pub fn persisted_epoch(&self) -> u64 {
+        self.persist_epoch
+    }
+
+    pub fn clear_wal_journal(&mut self) {
+        self.journal.clear();
     }
 
     /// True while an explicit graph transaction is active.
@@ -251,8 +289,11 @@ impl Graph {
                 "graph transaction already active".to_string(),
             ));
         }
+        let mut base = self.data_snapshot();
+        self.journal.push(GraphWalRecord::BeginTxn);
+        base.journal_len = self.journal.len();
         self.txn = Some(GraphTxn {
-            base: self.data_snapshot(),
+            base,
             savepoints: Vec::new(),
             aborted: false,
         });
@@ -272,6 +313,7 @@ impl Graph {
                 "graph transaction is aborted; ROLLBACK required".to_string(),
             ));
         }
+        self.journal.push(GraphWalRecord::CommitTxn);
         self.txn = None;
         Ok(())
     }
@@ -284,6 +326,7 @@ impl Graph {
             ));
         };
         self.restore_data(txn.base);
+        self.journal.push(GraphWalRecord::RollbackTxn);
         Ok(())
     }
 
@@ -294,6 +337,12 @@ impl Graph {
                 "savepoint name must not be empty".to_string(),
             ));
         }
+        let snapshot = GraphData {
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            version: self.version,
+            journal_len: self.journal.len(),
+        };
         let Some(txn) = self.txn.as_mut() else {
             return Err(crate::GraphError::Sql(
                 "SAVEPOINT requires an active graph transaction".to_string(),
@@ -304,11 +353,6 @@ impl Graph {
                 "savepoint `{name}` already exists"
             )));
         }
-        let snapshot = GraphData {
-            nodes: self.nodes.clone(),
-            edges: self.edges.clone(),
-            version: self.version,
-        };
         txn.savepoints.push((name.to_string(), snapshot));
         Ok(())
     }
@@ -373,12 +417,17 @@ impl Graph {
         self.nodes.insert(
             id.clone(),
             Node {
-                id,
-                label,
-                properties,
+                id: id.clone(),
+                label: label.clone(),
+                properties: properties.clone(),
             },
         );
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::AddNode {
+            id,
+            label,
+            properties,
+        }));
         Ok(())
     }
 
@@ -409,14 +458,21 @@ impl Graph {
         self.edges.insert(
             id.clone(),
             Edge {
-                id,
-                label,
-                from,
-                to,
-                properties,
+                id: id.clone(),
+                label: label.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                properties: properties.clone(),
             },
         );
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::AddEdge {
+            id,
+            label,
+            from,
+            to,
+            properties,
+        }));
         Ok(())
     }
 
@@ -428,6 +484,10 @@ impl Graph {
             .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
         node.label = label.to_string();
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::SetNodeLabel {
+            id: id.clone(),
+            label: label.to_string(),
+        }));
         Ok(())
     }
 
@@ -441,8 +501,12 @@ impl Graph {
             .nodes
             .get_mut(id)
             .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
-        node.properties = normalized;
+        node.properties = normalized.clone();
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::SetNodeProperties {
+            id: id.clone(),
+            properties: normalized,
+        }));
         Ok(())
     }
 
@@ -454,6 +518,10 @@ impl Graph {
             .ok_or_else(|| GraphError::EdgeNotFound(id.clone()))?;
         edge.label = label.to_string();
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::SetEdgeLabel {
+            id: id.clone(),
+            label: label.to_string(),
+        }));
         Ok(())
     }
 
@@ -467,8 +535,12 @@ impl Graph {
             .edges
             .get_mut(id)
             .ok_or_else(|| GraphError::EdgeNotFound(id.clone()))?;
-        edge.properties = normalized;
+        edge.properties = normalized.clone();
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::SetEdgeProperties {
+            id: id.clone(),
+            properties: normalized,
+        }));
         Ok(())
     }
 
@@ -478,6 +550,9 @@ impl Graph {
             .remove(id)
             .ok_or_else(|| GraphError::EdgeNotFound(id.clone()))?;
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DeleteEdge {
+            id: id.clone(),
+        }));
         Ok(edge)
     }
 
@@ -502,6 +577,10 @@ impl Graph {
             .remove(id)
             .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DeleteNode {
+            id: id.clone(),
+            cascade: false,
+        }));
         Ok(node)
     }
 
@@ -527,6 +606,10 @@ impl Graph {
             .remove(id)
             .ok_or_else(|| GraphError::NodeNotFound(id.clone()))?;
         self.touch();
+        self.record_wal(GraphWalRecord::Op(GraphWalOp::DeleteNode {
+            id: id.clone(),
+            cascade: true,
+        }));
         Ok((node, removed))
     }
 

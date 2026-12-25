@@ -19,6 +19,14 @@ Each manifest is self-contained and records:
 - backup id, parent id, chain id, full vs incremental kind, monotonic creation tick;
 - `checkpoint_lsn`, `backup_lsn`, and `wal_generation` (the restore/PITR basis);
 - catalog format version, schema version, schema fingerprint, and encoded `TableSchema` snapshots;
+- graph sidecars `graph.snap` and `graph.wal` are captured when present under the source
+  data directory as `BackupFileKind::Sidecar` entries (tag 5, suffix `graph.*`, CRC/blob
+  verified and optionally repository-encrypted like other files). Restore writes sidecars
+  at the data-directory root (not under the engine prefix) and removes stale previous
+  `graph.snap`/`graph.wal`; restored graph files are validated lazily by graph open (`axion
+  restore` still validates the SQL engine). Graph sidecars are not coupled to `--target-lsn`
+  SQL PITR (the backup-time graph state is restored). `axion rekey` and encrypted data-dir
+  workflows re-encrypt and verify graph sidecars/WAL with the new data key;
 - physical file references with suffix (`.manifest`, `.sst.<id>`, `.wal.<gen>`, `.snap.<lsn>`),
   file kind, size, CRC32C, FNV-64, blob key, and encryption flag.
 

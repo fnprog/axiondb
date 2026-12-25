@@ -32,9 +32,7 @@ mod rewrap;
 pub use dr::{
     DrCheckpoint, DrConfig, DrReplicator, PendingBackup, PromotionReport, ReplicationStep,
 };
-pub use rewrap::{
-    rewrap_repository, rewrap_repository_with_options, RewrapOptions, RewrapReport,
-};
+pub use rewrap::{rewrap_repository, rewrap_repository_with_options, RewrapOptions, RewrapReport};
 
 pub const MANIFEST_MAGIC: u32 = 0x4158_424B; // "AXBK"
 pub const MANIFEST_VERSION: u32 = 1;
@@ -121,6 +119,8 @@ pub enum BackupFileKind {
     Wal,
     Snapshot,
     Other,
+    /// Data-directory sidecar (for example deterministic graph snapshot/WAL files).
+    Sidecar,
 }
 
 impl BackupFileKind {
@@ -131,6 +131,7 @@ impl BackupFileKind {
             BackupFileKind::Wal => 2,
             BackupFileKind::Snapshot => 3,
             BackupFileKind::Other => 4,
+            BackupFileKind::Sidecar => 5,
         }
     }
 
@@ -141,6 +142,7 @@ impl BackupFileKind {
             2 => Ok(BackupFileKind::Wal),
             3 => Ok(BackupFileKind::Snapshot),
             4 => Ok(BackupFileKind::Other),
+            5 => Ok(BackupFileKind::Sidecar),
             other => Err(BackupError::MalformedManifest(format!(
                 "unknown backup file kind tag {other}"
             ))),
@@ -333,7 +335,6 @@ impl<'a> KeyRef<'a> {
             None => KeyRef::None,
         }
     }
-
 }
 
 const BACKUP_ENVELOPE_AAD: &[u8] = b"axion-backup-v1";
@@ -668,7 +669,7 @@ impl<'a> Cursor<'a> {
 fn valid_suffix(suffix: &str) -> bool {
     suffix.len() > 1
         && suffix.len() <= 256
-        && suffix.starts_with('.')
+        && (suffix.starts_with('.') || suffix.starts_with("graph."))
         && !suffix.contains("..")
         && suffix
             .bytes()
@@ -733,6 +734,9 @@ fn validate_manifest_fields(m: &BackupManifest) -> Result<(), BackupError> {
             BackupFileKind::Wal => entry.suffix.starts_with(".wal."),
             BackupFileKind::Snapshot => entry.suffix.starts_with(".snap."),
             BackupFileKind::Other => true,
+            BackupFileKind::Sidecar => {
+                entry.suffix.starts_with("graph.") && !entry.suffix.contains('/')
+            }
         };
         if !kind_ok {
             return Err(BackupError::MalformedManifest(format!(
@@ -923,9 +927,7 @@ fn load_manifest_at<R: Environment>(
             if is_envelope(&raw) {
                 decrypt_file_envelope(repo_env, path, provider, BACKUP_ENVELOPE_AAD).map_err(
                     |err| {
-                        BackupError::Encryption(format!(
-                            "failed to decrypt manifest {path}: {err}"
-                        ))
+                        BackupError::Encryption(format!("failed to decrypt manifest {path}: {err}"))
                     },
                 )?
             } else {
@@ -1148,10 +1150,12 @@ fn create_backup<S: Environment, R: Environment>(
         Some(provider) => KeyRef::Provider(provider.as_ref()),
         None => KeyRef::from_key(options.key.as_ref()),
     };
-    let encryption_algorithm = options.algorithm.unwrap_or_else(|| match &options.key_provider {
-        Some(provider) => provider.algorithm(),
-        None => CryptoAlgorithm::XChaCha20Poly1305,
-    });
+    let encryption_algorithm = options
+        .algorithm
+        .unwrap_or_else(|| match &options.key_provider {
+            Some(provider) => provider.algorithm(),
+            None => CryptoAlgorithm::XChaCha20Poly1305,
+        });
     let existing = list_backups_keyed(repo_env, repo_prefix, key_ref)?;
     let latest = existing.last();
     let next_id = match latest {
@@ -1289,14 +1293,7 @@ pub fn backup_table_engine<S: Environment, E: Environment, R: Environment>(
     repo_prefix: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, BackupError> {
-    backup_table_engine_with_progress(
-        source_env,
-        engine,
-        repo_env,
-        repo_prefix,
-        options,
-        |_| true,
-    )
+    backup_table_engine_with_progress(source_env, engine, repo_env, repo_prefix, options, |_| true)
 }
 
 /// Same as `backup_table_engine`, reporting progress and supporting cooperative
@@ -1360,6 +1357,15 @@ where
         kind: BackupFileKind::Wal,
         path: format!("{prefix}{wal_suffix}"),
     });
+    for sidecar in ["graph.snap", "graph.wal"] {
+        if source_env.file_exists(sidecar) {
+            files.push(SourceFileSpec {
+                suffix: sidecar.to_string(),
+                kind: BackupFileKind::Sidecar,
+                path: sidecar.to_string(),
+            });
+        }
+    }
     let metadata = BackupMetadata {
         checkpoint_lsn,
         backup_lsn,
@@ -1424,10 +1430,7 @@ impl StageDir {
         }
         Err(fs_error(
             "failed to create backup staging directory",
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "no writable staging location",
-            ),
+            std::io::Error::new(std::io::ErrorKind::Other, "no writable staging location"),
         ))
     }
 }
@@ -1499,7 +1502,10 @@ fn stage_engine_file(
     let dst = staging_root.join(&spec.path);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            fs_error(&format!("failed to create staging directory {}", parent.display()), err)
+            fs_error(
+                &format!("failed to create staging directory {}", parent.display()),
+                err,
+            )
         })?;
     }
     let meta = fs::metadata(&src).map_err(|err| {
@@ -1595,6 +1601,15 @@ pub fn prepare_table_engine_backup<E: Environment>(
         kind: BackupFileKind::Wal,
         path: format!("{prefix}{wal_suffix}"),
     });
+    for sidecar in ["graph.snap", "graph.wal"] {
+        if source_root.join(sidecar).is_file() {
+            files.push(SourceFileSpec {
+                suffix: sidecar.to_string(),
+                kind: BackupFileKind::Sidecar,
+                path: sidecar.to_string(),
+            });
+        }
+    }
     let metadata = BackupMetadata {
         checkpoint_lsn,
         backup_lsn,
@@ -1616,14 +1631,7 @@ pub fn prepare_table_engine_backup<E: Environment>(
             spec,
             immutable,
         )?);
-        report_progress(
-            progress,
-            BackupPhase::Staging,
-            idx + 1,
-            staged_bytes,
-            0,
-            0,
-        )?;
+        report_progress(progress, BackupPhase::Staging, idx + 1, staged_bytes, 0, 0)?;
     }
     if total == 0 {
         report_progress(progress, BackupPhase::Staging, 0, 0, 0, 0)?;
@@ -1870,6 +1878,14 @@ fn select_manifest_for_restore_keyed<R: Environment>(
         .ok_or_else(|| BackupError::NotFound("repository contains no backups".to_string()))
 }
 
+fn restored_entry_path(target_prefix: &str, entry: &BackupFileEntry) -> String {
+    if entry.kind == BackupFileKind::Sidecar {
+        entry.suffix.clone()
+    } else {
+        format!("{target_prefix}{}", entry.suffix)
+    }
+}
+
 /// Restores a backup (or selected PITR LSN) into `target_prefix` on `target_env`.
 /// All blobs are verified before staged files are renamed into place, and stale files
 /// belonging to the target prefix are removed after the restore commits.
@@ -1935,13 +1951,17 @@ fn restore_manifest_payload<T: Environment>(
     let keep_paths: BTreeSet<String> = manifest
         .files
         .iter()
-        .map(|entry| format!("{target_prefix}{}", entry.suffix))
+        .map(|entry| restored_entry_path(target_prefix, entry))
         .collect();
     let owned_prefix = format!("{target_prefix}.");
     let stale: Vec<String> = target_env
         .list_files()
         .into_iter()
-        .filter(|path| path.starts_with(&owned_prefix) && !keep_paths.contains(path))
+        .filter(|path| {
+            ((path.starts_with(&owned_prefix))
+                || ((path == "graph.snap" || path == "graph.wal") && !keep_paths.contains(path)))
+                && !keep_paths.contains(path)
+        })
         .collect();
     for path in stale {
         match target_env.remove_file(&path) {
@@ -1979,14 +1999,11 @@ pub fn restore_backup<R: Environment, T: Environment>(
         Some(provider) => KeyRef::Provider(provider.as_ref()),
         None => KeyRef::from_key(options.key.as_ref()),
     };
-    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> =
+        Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
         let data = load_blob_entry(repo_env, repo_prefix, entry, key_ref)?;
-        loaded.push((
-            format!("{target_prefix}{}", entry.suffix),
-            entry.kind,
-            data,
-        ));
+        loaded.push((restored_entry_path(target_prefix, entry), entry.kind, data));
     }
     restore_manifest_payload(
         target_env,
@@ -2018,14 +2035,11 @@ pub fn restore_backup_local<E: Environment>(
         Some(provider) => KeyRef::Provider(provider.as_ref()),
         None => KeyRef::from_key(options.key.as_ref()),
     };
-    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    let mut loaded: Vec<(String, BackupFileKind, Vec<u8>)> =
+        Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
         let data = load_blob_entry(env, repo_prefix, entry, key_ref)?;
-        loaded.push((
-            format!("{target_prefix}{}", entry.suffix),
-            entry.kind,
-            data,
-        ));
+        loaded.push((restored_entry_path(target_prefix, entry), entry.kind, data));
     }
     restore_manifest_payload(env, target_prefix, &manifest, loaded, options.target_lsn)
 }

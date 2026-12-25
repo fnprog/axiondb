@@ -891,3 +891,74 @@ fn rekey_migrates_encrypted_sync_subtree_and_rejects_wrong_key_or_downgrade() {
     assert!(stderr.contains(".axion-sync-encrypted"), "{stderr}");
     assert!(!plain_out.exists());
 }
+
+
+#[test]
+fn rekey_reencrypts_graph_snapshot_and_wal_sidecars() {
+    let base = unique_base("graph_rekey");
+    let _guard = TempDirGuard(base.clone());
+    let src = base.join("src");
+    let out = base.join("out");
+    let old_key = [0x41u8; 32];
+    let new_key = [0x42u8; 32];
+    make_encrypted_data(&src, old_key);
+    {
+        let mut env = EncryptedEnv::new(OsEnv::new(src.clone()).unwrap(), old_key);
+        let mut graph = axion::graph::Graph::new();
+        graph
+            .checkpoint_persistent(&mut env, "graph.snap", "graph.wal")
+            .unwrap();
+        graph
+            .add_node(
+                1i64,
+                "Person",
+                std::collections::BTreeMap::from([(
+                    "name".to_string(),
+                    Value::Text("RekeyGraphSecret".to_string()),
+                )]),
+            )
+            .unwrap();
+        graph.add_node(2i64, "Person", std::collections::BTreeMap::new()).unwrap();
+        graph
+            .add_edge(10i64, "KNOWS", 1i64, 2i64, std::collections::BTreeMap::new())
+            .unwrap();
+        graph
+            .append_wal(&mut env, "graph.snap", "graph.wal")
+            .unwrap();
+    }
+    let old_file = write_key(&base, "old.key", &old_key);
+    let new_file = write_key(&base, "new.key", &new_key);
+    let out_result = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_file.to_str().unwrap(),
+    ]);
+    assert!(
+        out_result.status.success(),
+        "graph rekey failed: {}",
+        String::from_utf8_lossy(&out_result.stderr)
+    );
+    for name in ["graph.snap", "graph.wal"] {
+        let bytes = fs::read(out.join(name)).unwrap();
+        assert!(
+            bytes.starts_with(&axion_crypto::ENCRYPTED_FILE_MAGIC.to_le_bytes()),
+            "{name} not encrypted after rekey"
+        );
+        assert!(
+            !bytes.windows(16).any(|w| w == b"RekeyGraphSecret"),
+            "plaintext graph data leaked into rekeyed {name}"
+        );
+    }
+    let mut env = EncryptedEnv::new(OsEnv::new(out.clone()).unwrap(), new_key);
+    let graph = axion::graph::Graph::load_persistent(&mut env, "graph.snap", "graph.wal").unwrap();
+    assert_eq!(graph.node_count(), 2);
+    assert_eq!(graph.edge_count(), 1);
+    let mut wrong = EncryptedEnv::new(OsEnv::new(out).unwrap(), old_key);
+    assert!(axion::graph::Graph::load_persistent(&mut wrong, "graph.snap", "graph.wal").is_err());
+}

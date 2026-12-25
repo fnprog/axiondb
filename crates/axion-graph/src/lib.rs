@@ -16,6 +16,7 @@ pub mod graph;
 pub mod pgq;
 pub mod snapshot;
 pub mod types;
+pub mod wal;
 
 pub use capability::{
     graph_capability, GraphCapability, GraphOperation, GraphPlanHint, GraphPlanRequest,
@@ -25,12 +26,18 @@ pub use error::{GraphError, GraphResult};
 pub use graph::{Graph, GraphStats};
 pub use pgq::{
     execute_sql as execute_graph_sql, execute_sql_script as execute_graph_sql_script,
-    graph_sql_is_write, is_graph_sql, is_transaction_control, plan_graph_sql, plan_prepared_graph_sql, prepare_graph_sql,
-    GraphSqlPlan, GraphSqlPlanStatement, GraphSqlResult, GraphSqlRoute, GraphSqlScriptResult,
-    PreparedGraphSql,
+    graph_sql_is_write, is_graph_sql, is_transaction_control, plan_graph_sql,
+    plan_prepared_graph_sql, prepare_graph_sql, GraphSqlPlan, GraphSqlPlanStatement,
+    GraphSqlResult, GraphSqlRoute, GraphSqlScriptResult, PreparedGraphSql,
 };
-pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
+pub use snapshot::{GraphSnapshotMeta, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V1};
 pub use types::{
     value_eq, Direction, Edge, GraphId, Node, NodeFilter, PageRankConfig, PropPredicate,
     ShortestPath, TraversalOptions, TraversalResult, VisitedNode, WeightSpec,
+};
+pub use wal::{
+    export_persistent_snapshot, export_wal_frames, GraphReplicationHook, GraphWalBatch,
+    GraphWalFrame, GraphWalHeader, GraphWalOp, GraphWalRecord, GRAPH_WAL_BATCH_MAGIC,
+    GRAPH_WAL_FILE, GRAPH_WAL_FRAME_MAGIC, GRAPH_WAL_HEADER_LEN, GRAPH_WAL_MAGIC,
+    GRAPH_WAL_MAX_BATCH_BYTES, GRAPH_WAL_MAX_BATCH_FRAMES, GRAPH_WAL_VERSION,
 };

@@ -32,9 +32,13 @@ pub const MSG_SNAPSHOT_END: u8 = 0x87;
 pub const MSG_RECONFIG_OK: u8 = 0x88;
 pub const MSG_MEMBERSHIP_OK: u8 = 0x89;
 pub const MSG_TRANSFER_OK: u8 = 0x8a;
+pub const MSG_AUX_START: u8 = 0x8b;
+pub const MSG_AUX_CHUNK: u8 = 0x8c;
+pub const MSG_AUX_END: u8 = 0x8d;
 pub const MSG_ERROR: u8 = 0x7f;
 pub const SNAPSHOT_CHUNK_LEN: usize = 64 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_AUX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const ERR_BAD_REQUEST: u16 = 1;
 pub const ERR_UNAUTHORIZED: u16 = 2;
@@ -898,4 +902,48 @@ pub fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<std::ne
         }
     }
     Err(last_err)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxStart {
+    pub total_len: u64,
+    pub crc32c: u32,
+}
+
+pub fn encode_aux_start(s: &AuxStart) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u64(s.total_len);
+    e.u32(s.crc32c);
+    b
+}
+
+pub fn decode_aux_start(body: &[u8]) -> Result<AuxStart, String> {
+    let mut d = Dec::new(body);
+    let total_len = d.u64()?;
+    let crc32c = d.u32()?;
+    d.finish()?;
+    Ok(AuxStart { total_len, crc32c })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxEnd {
+    pub total_len: u64,
+    pub crc32c: u32,
+}
+
+pub fn encode_aux_end(e: &AuxEnd) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut enc = Enc(&mut b);
+    enc.u64(e.total_len);
+    enc.u32(e.crc32c);
+    b
+}
+
+pub fn decode_aux_end(body: &[u8]) -> Result<AuxEnd, String> {
+    let mut d = Dec::new(body);
+    let total_len = d.u64()?;
+    let crc32c = d.u32()?;
+    d.finish()?;
+    Ok(AuxEnd { total_len, crc32c })
 }

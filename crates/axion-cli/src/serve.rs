@@ -483,32 +483,162 @@ struct CliGraphSidecar {
     algorithm: CryptoAlgorithm,
 }
 
+impl CliGraphSidecar {
+    fn with_plain_env<T>(
+        &self,
+        f: impl FnOnce(&mut OsEnv) -> Result<T, axion::AxionError>,
+    ) -> Result<T, axion::AxionError> {
+        let mut env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
+        f(&mut env)
+    }
+
+    fn with_crypto_env<T>(
+        &self,
+        f: impl FnOnce(&mut EncryptedEnv<OsEnv>) -> Result<T, axion::AxionError>,
+    ) -> Result<T, axion::AxionError> {
+        let env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
+        let mut env =
+            EncryptedEnv::new_with_algorithm(env, self.key.unwrap_or([0u8; 32]), self.algorithm);
+        f(&mut env)
+    }
+}
+
+fn load_cli_graph_env<E: Environment>(env: &mut E) -> Result<Option<Graph>, axion::AxionError> {
+    if env.file_exists("graph.snap") || env.file_exists("graph.wal") {
+        Ok(Some(Graph::load_persistent(
+            env,
+            "graph.snap",
+            "graph.wal",
+        )?))
+    } else {
+        let mut empty = Graph::new();
+        empty.checkpoint_persistent(env, "graph.snap", "graph.wal")?;
+        Ok(Some(empty))
+    }
+}
+
 impl GraphSidecar for CliGraphSidecar {
     fn load_graph(&self) -> Result<Option<Graph>, axion::AxionError> {
-        if let Some(key) = self.key {
-            let env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
-            let mut env = EncryptedEnv::new_with_algorithm(env, key, self.algorithm);
-            if env.file_exists("graph.snap") {
-                Ok(Some(Graph::load(&mut env, "graph.snap")?))
-            } else {
-                Ok(None)
-            }
+        if self.key.is_some() {
+            self.with_crypto_env(|env| load_cli_graph_env(env))
         } else {
-            let sidecar = axion::OsGraphSidecar::new(self.dir.clone());
-            sidecar.load_graph()
+            self.with_plain_env(|env| load_cli_graph_env(env))
         }
     }
 
     fn save_graph(&self, graph: &Graph) -> Result<(), axion::AxionError> {
-        if let Some(key) = self.key {
-            let env = OsEnv::new(self.dir.clone()).map_err(axion::AxionError::Io)?;
-            let mut env = EncryptedEnv::new_with_algorithm(env, key, self.algorithm);
-            graph.save(&mut env, "graph.snap")?;
-            Ok(())
+        if self.key.is_some() {
+            self.with_crypto_env(|env| {
+                let mut clone = graph.clone();
+                clone.checkpoint_persistent(env, "graph.snap", "graph.wal")?;
+                Ok(())
+            })
         } else {
-            let sidecar = axion::OsGraphSidecar::new(self.dir.clone());
-            sidecar.save_graph(graph)
+            self.with_plain_env(|env| {
+                let mut clone = graph.clone();
+                clone.checkpoint_persistent(env, "graph.snap", "graph.wal")?;
+                Ok(())
+            })
         }
+    }
+
+    fn append_wal(
+        &self,
+        graph: &mut Graph,
+    ) -> Result<Option<axion::graph::GraphWalBatch>, axion::AxionError> {
+        if self.key.is_some() {
+            self.with_crypto_env(|env| {
+                graph
+                    .append_wal(env, "graph.snap", "graph.wal")
+                    .map_err(axion::AxionError::from)
+            })
+        } else {
+            self.with_plain_env(|env| {
+                graph
+                    .append_wal(env, "graph.snap", "graph.wal")
+                    .map_err(axion::AxionError::from)
+            })
+        }
+    }
+
+    fn checkpoint_graph(&self, graph: &mut Graph) -> Result<(), axion::AxionError> {
+        if self.key.is_some() {
+            self.with_crypto_env(|env| {
+                graph
+                    .checkpoint_persistent(env, "graph.snap", "graph.wal")
+                    .map_err(axion::AxionError::from)?;
+                Ok(())
+            })
+        } else {
+            self.with_plain_env(|env| {
+                graph
+                    .checkpoint_persistent(env, "graph.snap", "graph.wal")
+                    .map_err(axion::AxionError::from)?;
+                Ok(())
+            })
+        }
+    }
+
+    fn install_replication_snapshot(
+        &self,
+        graph: &mut Graph,
+        snapshot: &[u8],
+    ) -> Result<(), axion::AxionError> {
+        if self.key.is_some() {
+            self.with_crypto_env(|env| {
+                let installed =
+                    Graph::install_persistent_snapshot(env, "graph.snap", "graph.wal", snapshot)?;
+                *graph = installed;
+                Ok(())
+            })
+        } else {
+            self.with_plain_env(|env| {
+                let installed =
+                    Graph::install_persistent_snapshot(env, "graph.snap", "graph.wal", snapshot)?;
+                *graph = installed;
+                Ok(())
+            })
+        }
+    }
+
+    fn apply_replication_batch(
+        &self,
+        graph: &mut Graph,
+        batch: &axion::graph::GraphWalBatch,
+    ) -> Result<bool, axion::AxionError> {
+        let mut apply = |env: &mut dyn FnMut(&mut Graph) -> Result<bool, axion::AxionError>| {
+            let before = graph.clone();
+            let updated = match graph.apply_wal_batch(batch) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    *graph = before;
+                    return Err(err.into());
+                }
+            };
+            if updated {
+                env(graph)?;
+            }
+            Ok(updated)
+        };
+        if self.key.is_some() {
+            self.with_crypto_env(|crypto_env| {
+                apply(&mut |g| {
+                    g.checkpoint_persistent(crypto_env, "graph.snap", "graph.wal")?;
+                    Ok(true)
+                })
+            })
+        } else {
+            self.with_plain_env(|plain_env| {
+                apply(&mut |g| {
+                    g.checkpoint_persistent(plain_env, "graph.snap", "graph.wal")?;
+                    Ok(true)
+                })
+            })
+        }
+    }
+
+    fn discard_unreplicated_wal(&self, graph: &mut Graph) -> Result<(), axion::AxionError> {
+        self.checkpoint_graph(graph)
     }
 }
 
@@ -4772,6 +4902,69 @@ impl axion_pgwire::HaReplicationHook for HaPrimaryHook {
     }
 }
 
+struct ServeGraphAux {
+    service: Arc<GraphSqlService>,
+}
+
+impl axion_ha::HaAuxState for ServeGraphAux {
+    fn export_aux_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.service
+            .export_replication_snapshot()
+            .map_err(|e| e.to_string())
+    }
+
+    fn install_aux_snapshot(&self, bytes: &[u8]) -> Result<(), String> {
+        self.service
+            .install_replication_snapshot(bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn apply_aux_frame(&self, payload: &[u8]) -> Result<(), String> {
+        let batch = axion::graph::GraphWalBatch::decode(payload).map_err(|e| e.to_string())?;
+        self.service
+            .apply_replication_batch(&batch)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct GraphPrimaryReplicationHook {
+    primary: Arc<HaPrimary>,
+}
+
+impl axion::graph::GraphReplicationHook for GraphPrimaryReplicationHook {
+    fn check_write_allowed(&self) -> Result<(), String> {
+        self.primary.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, batch: &axion::graph::GraphWalBatch) -> Result<(), String> {
+        let bytes = batch.encode().map_err(|e| e.to_string())?;
+        self.primary
+            .replicate_aux_frame(&bytes)
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct GraphStandbyReplicationHook {
+    standby: Arc<HaStandby>,
+}
+
+impl axion::graph::GraphReplicationHook for GraphStandbyReplicationHook {
+    fn check_write_allowed(&self) -> Result<(), String> {
+        if self.standby.is_read_only() {
+            return Err("HA standby is read-only; graph writes are rejected".to_string());
+        }
+        self.standby.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, batch: &axion::graph::GraphWalBatch) -> Result<(), String> {
+        let bytes = batch.encode().map_err(|e| e.to_string())?;
+        self.standby
+            .replicate_aux_frame(&bytes)
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn placeholder_scratch_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -4849,13 +5042,22 @@ where
             Arc::clone(graph) as Arc<dyn axion_pgwire::GraphSqlHook>,
         );
     }
+    let graph_aux: Option<Arc<dyn axion_ha::HaAuxState>> = graph_service.as_ref().map(|service| {
+        Arc::new(ServeGraphAux {
+            service: Arc::clone(service),
+        }) as Arc<dyn axion_ha::HaAuxState>
+    });
     let mut ha_primary: Option<Arc<HaPrimary>> = None;
     let mut ha_standby: Option<Arc<HaStandby>> = None;
     let mut ha_description = String::new();
     if let Some(ha_cfg) = ha {
         match &ha_cfg.role {
             HaRole::Primary { .. } => {
-                match HaPrimary::start(Arc::clone(&engine), ha_cfg.clone()) {
+                match HaPrimary::start_with_aux(
+                    Arc::clone(&engine),
+                    ha_cfg.clone(),
+                    graph_aux.clone(),
+                ) {
                     Ok(primary) => {
                         let primary = Arc::new(primary);
                         ha_description = format!(
@@ -4884,7 +5086,11 @@ where
                         let mut standby_cfg = ha_cfg.clone();
                         standby_cfg.role = HaRole::Standby;
                         let standby = Arc::new(
-                            HaStandby::start(Arc::clone(&engine), standby_cfg)
+                            HaStandby::start_with_aux(
+                                Arc::clone(&engine),
+                                standby_cfg,
+                                graph_aux.clone(),
+                            )
                                 .map_err(|e| format!("failed to start HA standby: {e}"))?,
                         );
                         ha_description = format!(
@@ -4907,7 +5113,11 @@ where
             }
             HaRole::Standby => {
                 let standby = Arc::new(
-                    HaStandby::start(Arc::clone(&engine), ha_cfg.clone())
+                    HaStandby::start_with_aux(
+                        Arc::clone(&engine),
+                        ha_cfg.clone(),
+                        graph_aux.clone(),
+                    )
                         .map_err(|e| format!("failed to start HA standby: {e}"))?,
                 );
                 ha_description = format!(
@@ -4928,6 +5138,17 @@ where
                 }
                 ha_standby = Some(standby);
             }
+        }
+    }
+    if let Some(graph) = &graph_service {
+        if let Some(primary) = &ha_primary {
+            graph.set_replication_hook(Arc::new(GraphPrimaryReplicationHook {
+                primary: Arc::clone(primary),
+            }));
+        } else if let Some(standby) = &ha_standby {
+            graph.set_replication_hook(Arc::new(GraphStandbyReplicationHook {
+                standby: Arc::clone(standby),
+            }));
         }
     }
     let pg_router: Option<Arc<dyn axion_pgwire::SqlRoutingHook<E>>> = hybrid_router

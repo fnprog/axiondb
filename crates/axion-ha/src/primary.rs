@@ -79,10 +79,16 @@ pub struct PrimaryShared {
     leader_lease: Duration,
     encryption: Option<crate::HaEncryption>,
     snapshot_engine: Arc<dyn SnapshotEngine>,
+    aux_state: Mutex<Option<Arc<dyn crate::HaAuxState>>>,
     reconfig_lock: Mutex<()>,
     inner: Mutex<PrimaryInner>,
     cv: Condvar,
     shutdown: Arc<AtomicBool>,
+}
+
+fn is_non_lsn_payload(payload: &[u8]) -> Result<bool, HaError> {
+    Ok(decode_membership_log_payload(payload)?.is_some()
+        || crate::decode_aux_payload(payload)?.is_some())
 }
 
 impl PrimaryShared {
@@ -351,7 +357,14 @@ impl PrimaryShared {
         inner.local_lsn = frames.last().unwrap().lsn;
         self.cv.notify_all();
 
-        let target_index = next_index;
+        self.wait_quorum_locked(inner, next_index)
+    }
+
+    fn wait_quorum_locked(
+        &self,
+        mut inner: MutexGuard<'_, PrimaryInner>,
+        target_index: u64,
+    ) -> Result<(), HaError> {
         let (old_q, new_q) = self.quorums_locked(&inner)?;
         let (old_ids, new_ids) = self.active_voter_sets(&inner)?;
         let required_old_standbys = if inner.state.force_single {
@@ -431,6 +444,66 @@ impl PrimaryShared {
                 .unwrap_or_else(|p| p.into_inner());
             inner = guard;
         }
+    }
+
+    /// Durably appends an opaque auxiliary payload frame (no engine LSN advance),
+    /// streams it through the HA log, and waits for the configured quorum.
+    pub(crate) fn replicate_aux_frame(&self, payload: &[u8]) -> Result<(), HaError> {
+        let wrapped = crate::encode_aux_payload(payload);
+        if wrapped.is_empty() || wrapped.len() > MAX_FRAME_LEN {
+            return Err(HaError::InvalidArgument(
+                "auxiliary HA payload exceeds frame limit".to_string(),
+            ));
+        }
+        let mut inner = self.lock();
+        if let Some(reason) = &inner.fenced_reason {
+            return Err(HaError::Fenced(reason.clone()));
+        }
+        if inner.state.fenced_primary {
+            let reason = "primary is fenced".to_string();
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Fenced(reason));
+        }
+        if let Some(target) = &inner.transferring {
+            return Err(HaError::Rejected(format!(
+                "primary is transferring leadership to {target}; retry on the new leader"
+            )));
+        }
+        if inner.membership_changing {
+            return Err(HaError::Rejected(
+                "membership change is in progress; retry the write after it completes".to_string(),
+            ));
+        }
+        if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+            let reason = "leader lease expired (quorum lost); refusing write".to_string();
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Quorum(reason));
+        }
+        let epoch = inner.state.epoch;
+        let next_index = inner
+            .state
+            .last_index
+            .checked_add(1)
+            .ok_or_else(|| HaError::InvalidArgument("HA log index overflow".to_string()))?;
+        let entry = LogEntry {
+            index: next_index,
+            epoch,
+            primary_lsn: inner.local_lsn,
+            payload: wrapped,
+        };
+        let new_entries = vec![entry];
+        if let Err(err) =
+            append_log_with_encryption(&self.log_path, &new_entries, self.encryption.as_ref())
+        {
+            let reason = format!("failed to persist HA aux log: {err}");
+            self.fence_primary_locked(&mut inner, &reason);
+            return Err(HaError::Io(reason));
+        }
+        inner.entries.extend(new_entries);
+        inner.state.last_index = next_index;
+        inner.state.last_log_epoch = epoch;
+        self.cv.notify_all();
+        self.wait_quorum_locked(inner, next_index)
     }
 
     fn vote(&self, req: &VoteRequest) -> VoteReply {
@@ -1978,6 +2051,53 @@ fn send_snapshot(
     Ok(())
 }
 
+fn send_aux_snapshot(shared: &PrimaryShared, stream: &mut HaStream) -> Result<(), HaError> {
+    let aux = shared
+        .aux_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(aux) = aux else {
+        return Ok(());
+    };
+    let payload = aux
+        .export_aux_snapshot()
+        .map_err(|e| HaError::Io(format!("export auxiliary snapshot: {e}")))?;
+    if payload.len() as u64 > MAX_AUX_SNAPSHOT_BYTES {
+        return Err(HaError::Corrupt(format!(
+            "auxiliary snapshot {} exceeds limit {}",
+            payload.len(),
+            MAX_AUX_SNAPSHOT_BYTES
+        )));
+    }
+    let crc = crc32c(&payload);
+    let start = AuxStart {
+        total_len: payload.len() as u64,
+        crc32c: crc,
+    };
+    write_frame(stream, MSG_AUX_START, &encode_aux_start(&start))
+        .map_err(|e| HaError::Io(format!("send aux snapshot start: {e}")))?;
+    for (idx, chunk) in payload.chunks(SNAPSHOT_CHUNK_LEN).enumerate() {
+        let frame = SnapshotChunk {
+            offset: (idx * SNAPSHOT_CHUNK_LEN) as u64,
+            crc32c: crc32c(chunk),
+            data: chunk.to_vec(),
+        };
+        write_frame(stream, MSG_AUX_CHUNK, &encode_snapshot_chunk(&frame))
+            .map_err(|e| HaError::Io(format!("send aux snapshot chunk: {e}")))?;
+    }
+    write_frame(
+        stream,
+        MSG_AUX_END,
+        &encode_aux_end(&AuxEnd {
+            total_len: start.total_len,
+            crc32c: crc,
+        }),
+    )
+    .map_err(|e| HaError::Io(format!("send aux snapshot end: {e}")))?;
+    Ok(())
+}
+
 fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) {
     let req = match decode_join(&body) {
         Ok(r) => r,
@@ -2033,8 +2153,13 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             .last()
             .map(|e| e.index)
             .unwrap_or(inner.state.base_index);
+        let has_aux = shared
+            .aux_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
         let baseline = if req.last_index == 0 {
-            if req.local_lsn == inner.state.base_lsn {
+            if req.local_lsn == inner.state.base_lsn && !(has_aux && inner.state.base_index > 0) {
                 Some((
                     inner.state.base_index,
                     inner.state.base_log_epoch,
@@ -2149,6 +2274,14 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             drop(inner);
             match snapshot {
                 JoinAction::Snapshot(start, payload) => {
+                    if let Err(err) = send_aux_snapshot(&shared, &mut stream) {
+                        eprintln!(
+                            "axion-ha primary: auxiliary snapshot send to {} failed: {err}",
+                            req.node_id
+                        );
+                        send_error(&mut stream, ERR_INTERNAL, &err.to_string());
+                        return;
+                    }
                     if let Err(err) = send_snapshot(&mut stream, &start, &payload) {
                         eprintln!(
                             "axion-ha primary: snapshot send to {} failed: {err}",
@@ -2614,6 +2747,19 @@ impl HaPrimary {
         E: Environment + Send + 'static,
         E::File: Send,
     {
+        Self::start_with_aux(engine, cfg, None)
+    }
+
+    /// Starts a primary registering optional opaque auxiliary state for snapshot bootstrap.
+    pub fn start_with_aux<E>(
+        engine: Arc<Mutex<TableEngine<E>>>,
+        cfg: HaConfig,
+        aux: Option<Arc<dyn crate::HaAuxState>>,
+    ) -> Result<Self, HaError>
+    where
+        E: Environment + Send + 'static,
+        E::File: Send,
+    {
         let _static_quorum = crate::validate_quorum(&cfg)?;
         let tls = cfg.tls_settings().build()?;
         let (promote, force_promote) = match &cfg.role {
@@ -2868,7 +3014,7 @@ impl HaPrimary {
                     first.index
                 )));
             }
-            let first_is_membership = decode_membership_log_payload(&first.payload)?.is_some();
+            let first_is_membership = is_non_lsn_payload(&first.payload)?;
             let expected_lsn = if first_is_membership {
                 base_lsn
             } else {
@@ -2894,7 +3040,7 @@ impl HaPrimary {
             let store_lsn = guard.store().latest_lsn();
             if store_lsn < log_last_lsn {
                 for entry in entries.iter().filter(|e| e.primary_lsn > store_lsn) {
-                    if decode_membership_log_payload(&entry.payload)?.is_some() {
+                    if is_non_lsn_payload(&entry.payload)? {
                         continue;
                     }
                     let current = guard.store().latest_lsn();
@@ -3001,6 +3147,7 @@ impl HaPrimary {
             snapshot_engine: Arc::new(EngineSnapshot {
                 engine: Arc::clone(&engine),
             }),
+            aux_state: Mutex::new(aux),
             reconfig_lock: Mutex::new(()),
             inner: Mutex::new(PrimaryInner {
                 state,
@@ -3339,6 +3486,20 @@ impl HaPrimary {
 
     pub fn replicate_frames(&self, frames: &[WalFrame]) -> Result<(), HaError> {
         self.shared.replicate_frames(frames)
+    }
+
+    /// Registers the auxiliary state used for snapshot bootstrap before serving joins.
+    pub fn set_aux_state(&self, aux: Arc<dyn crate::HaAuxState>) {
+        *self
+            .shared
+            .aux_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(aux);
+    }
+
+    /// Replicates one opaque auxiliary payload frame quorum-synchronously.
+    pub fn replicate_aux_frame(&self, payload: &[u8]) -> Result<(), HaError> {
+        self.shared.replicate_aux_frame(payload)
     }
 
     pub fn applied_index(&self) -> u64 {

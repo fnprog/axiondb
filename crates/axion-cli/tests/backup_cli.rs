@@ -389,6 +389,24 @@ fn cli_encrypted_data_dir_backup_restore_verify_repair_workflow() {
             .execute_sql("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');")
             .unwrap();
         engine.checkpoint(&mut env).unwrap();
+        let mut graph = axion::graph::Graph::new();
+        graph
+            .add_node(
+                1i64,
+                "Person",
+                std::collections::BTreeMap::from([(
+                    "name".to_string(),
+                    Value::Text("GraphSecret".to_string()),
+                )]),
+            )
+            .unwrap();
+        graph
+            .checkpoint_persistent(&mut env, "graph.snap", "graph.wal")
+            .unwrap();
+        graph.add_node(2i64, "Person", std::collections::BTreeMap::new()).unwrap();
+        graph
+            .append_wal(&mut env, "graph.snap", "graph.wal")
+            .unwrap();
     }
 
     // Backup the encrypted data directory into a separately encrypted repository.
@@ -498,6 +516,13 @@ fn cli_encrypted_data_dir_backup_restore_verify_repair_workflow() {
             query_items(&mut env),
             vec![(1, "alpha".to_string()), (2, "beta".to_string())]
         );
+        let graph = axion::graph::Graph::load_persistent(
+            &mut env,
+            "graph.snap",
+            "graph.wal",
+        )
+        .unwrap();
+        assert_eq!(graph.node_count(), 2);
     }
 
     // Verify works with the data key (env and file), and fails without/wrong key.
@@ -891,4 +916,66 @@ fn cli_aes_cipher_data_dir_backup_restore_and_fips_fail_closed() {
     ]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("aes-256-gcm"));
+}
+
+
+#[test]
+fn cli_backup_restore_captures_graph_snapshot_and_wal_sidecars() {
+    let base = unique_base("graph");
+    let _guard = TempDirGuard(base.clone());
+    let data = base.join("data");
+    let repo = base.join("repo");
+    let restored = base.join("restored");
+
+    {
+        let mut db = axion::Axion::open_with_profile(&data, "graph").unwrap();
+        db.execute_graph_sql(
+            "CREATE NODE 1 :Person {name: 'Alice'}; CREATE NODE 2 :Person {name: 'Bob'}; CREATE EDGE 10 :KNOWS FROM 1 TO 2",
+        )
+        .unwrap();
+    }
+    let out = run_cli(&[
+        "backup",
+        "create",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--prefix",
+        "axion",
+    ]);
+    assert!(
+        out.status.success(),
+        "graph backup create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Post-backup graph mutations must not be in the restored backup.
+    {
+        let mut db = axion::Axion::open_with_profile(&data, "graph").unwrap();
+        db.execute_graph_sql("CREATE NODE 3 :Person {name: 'Cara'}")
+            .unwrap();
+    }
+    let out = run_cli(&[
+        "restore",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--data-dir",
+        restored.to_str().unwrap(),
+        "--prefix",
+        "axion",
+    ]);
+    assert!(
+        out.status.success(),
+        "graph restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(restored.join("graph.snap").is_file());
+    assert!(restored.join("graph.wal").is_file());
+    let db = axion::Axion::open_with_profile(&restored, "graph").unwrap();
+    assert_eq!(db.graph().unwrap().node_count(), 2);
+    assert_eq!(db.graph().unwrap().edge_count(), 1);
+    assert!(!db
+        .graph()
+        .unwrap()
+        .contains_node(&axion::graph::GraphId::Int(3)));
 }
