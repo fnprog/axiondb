@@ -3,7 +3,7 @@ mod support;
 use std::collections::BTreeMap;
 
 use axion_hal::{DeterministicRng, SimEnv};
-use axion_schema::{SchemaError, TableEngine, Value};
+use axion_schema::{QueryResult, SchemaError, TableEngine, Value};
 use support::*;
 
 fn fixed_single_table_queries() -> Vec<Query> {
@@ -2915,4 +2915,120 @@ fn views_oracle_replace_and_persistence_crash() {
     assert!(matches!(err, SchemaError::TableNotFound(_)));
     reopened.execute_sql("DROP VIEW top_depts;").unwrap_err();
     reopened.execute_sql("DROP VIEW IF EXISTS top_depts;").unwrap();
+}
+
+
+#[test]
+fn expression_gap_conformance_against_independent_dataset_oracle() {
+    let mut env = lossless_env(7311);
+    let ds = generate_dataset(7311, 12, 24);
+    let mut engine = open_seeded_engine(&mut env, "conformance_expr_gaps", &ds);
+
+    let mut ages: Vec<i64> = Vec::new();
+    for user in &ds.users {
+        if let Some(age) = user[3].as_i64() {
+            ages.push(age);
+        }
+    }
+    let sum_age: i64 = ages.iter().sum();
+    let min_age = *ages.iter().min().unwrap();
+    let max_age = *ages.iter().max().unwrap();
+    let avg_x2 = (sum_age as f64 / ages.len() as f64) * 2.0;
+    let max_amount = ds
+        .orders
+        .iter()
+        .filter_map(|row| row[2].as_i64())
+        .max();
+
+    let agg = engine
+        .execute_sql(
+            "SELECT COUNT(*) + 1, COUNT(age) * 2, COALESCE(SUM(age), 0), \
+             MIN(age) + MAX(age), AVG(age) * 2 FROM users;",
+        )
+        .unwrap();
+    let QueryResult::Rows { rows: agg_rows, .. } = &agg[0] else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        agg_rows[0],
+        vec![
+            Value::Int(ds.users.len() as i64 + 1),
+            Value::Int(ages.len() as i64 * 2),
+            Value::Int(sum_age),
+            Value::Int(min_age + max_age),
+            Value::Float(avg_x2),
+        ]
+    );
+
+    let mut expected = Vec::new();
+    for user in &ds.users {
+        let uid = user[0].as_i64().unwrap();
+        let user_orders: Vec<&Vec<OVal>> = ds
+            .orders
+            .iter()
+            .filter(|o| o[1].as_i64() == Some(uid))
+            .collect();
+        let total: i64 = user_orders
+            .iter()
+            .filter_map(|o| o[2].as_i64())
+            .sum();
+        expected.push(vec![
+            Value::Int(uid),
+            max_amount.map_or(Value::Null, Value::Int),
+            Value::Int(user_orders.len() as i64),
+            Value::Int(total),
+        ]);
+    }
+    let correlated = engine
+        .execute_sql(
+            "SELECT u.id, \
+                    (SELECT MAX(o.amount) FROM orders o) AS max_amount, \
+                    (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS n_orders, \
+                    COALESCE((SELECT SUM(o.amount) FROM orders o \
+                              WHERE o.user_id = u.id), 0) AS total \
+             FROM users u ORDER BY u.id;",
+        )
+        .unwrap();
+    let QueryResult::Rows { rows: correlated_rows, .. } = &correlated[0] else {
+        panic!("expected rows");
+    };
+    assert_eq!(correlated_rows, &expected);
+
+    // UPDATE SET expression conformance against a direct row oracle.
+    let mut t1_expected: Vec<Vec<Value>> = ds
+        .t1
+        .iter()
+        .map(|r| {
+            let id = r[0].as_i64().unwrap();
+            let tag = if id <= 2 {
+                match &r[1] {
+                    OVal::Null => Value::Text("x".into()),
+                    OVal::Text(s) => Value::Text(s.to_uppercase()),
+                    other => panic!("unexpected tag {other:?}"),
+                }
+            } else {
+                match &r[1] {
+                    OVal::Null => Value::Null,
+                    OVal::Text(s) => Value::Text(s.clone()),
+                    other => panic!("unexpected tag {other:?}"),
+                }
+            };
+            let id = if id <= 2 { id + 100 } else { id };
+            vec![Value::Int(id), tag]
+        })
+        .collect();
+    t1_expected.sort_by(|a, b| match (&a[0], &b[0]) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        _ => unreachable!(),
+    });
+    engine
+        .execute_sql(
+            "UPDATE t1 SET id = id + 100, tag = COALESCE(UPPER(tag), 'x') WHERE id <= 2;",
+        )
+        .unwrap();
+    let after = engine.execute_sql("SELECT id, tag FROM t1 ORDER BY id;").unwrap();
+    let QueryResult::Rows { rows: after_rows, .. } = &after[0] else {
+        panic!("expected rows");
+    };
+    assert_eq!(after_rows, &t1_expected);
 }

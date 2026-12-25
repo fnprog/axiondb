@@ -100,8 +100,9 @@ cargo run -p axion-cli -- sim --cycles 100000 --seed 42
   `BEGIN; UPDATE accounts SET balance = <new debit balance> WHERE id = 1;
   UPDATE accounts SET balance = <new credit balance> WHERE id = 2;
   INSERT INTO transfers (id, debit, credit, amount) VALUES (<id>, 1, 2, 1); COMMIT`.
-  Axion's SQL `UPDATE ... SET` currently accepts literal values (no `balance = balance - 1`
-  expression), so the client supplies the deterministic new balances.
+  Axion now supports `UPDATE ... SET balance = balance - 1` expressions, but this benchmark
+  keeps client-supplied deterministic new balances so the workload matches the other engines
+  exactly.
 - **Timing**: sequential single client/process, no concurrency. TigerBeetle latency is
   write-to-JSON-response per `create_transfers` command (up to 5 transfers), including the
   REPL/PTY/JSON-printing overhead; prompt/handshake drain between commands is excluded from
