@@ -811,6 +811,47 @@ are documented as a versioned persistence/time-travel/rebuild tier, not a hot-la
 Correctness/limitations apply as in [docs/hybrid-table.md](hybrid-table.md); cold p50 is measured
 on tmpfs with all data hot in page cache and should be treated as a prototype baseline.
 
+### 4.3.2 `feat/coldopt` cold-tier cache, pruning, and pushdown run
+
+Release runs on the shared host with `--features lakehouse`, `--seed 42`, using the extended
+`hybrid_bench` cold comparison section (same 5-column dataset + 1,000 appended rows as the SQL
+cold case; every cold workload asserted identical columns/rows/checksums against row/columnar
+before timing; cold cache warmed with 2 warmup queries). Commands:
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/dev/shm/axion-t-coldopt cargo run --release -p axion-hybrid \
+  --features lakehouse --example hybrid_bench -- --rows 100000 --repeat 5 --seed 42
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+CARGO_TARGET_DIR=/dev/shm/axion-t-coldopt cargo run --release -p axion-hybrid \
+  --features lakehouse --example hybrid_bench -- --rows 1000000 --repeat 3 --seed 42
+```
+
+Before (`feat/hybrid3`, 101k-row cold snapshot): cold-routed HAVING SQL p50 46,749 us vs row
+SQL 16,186 us (0.35x) because every query decoded every lakehouse segment and materialized
+rows. After (same host shape, shared load varied between runs; 101k rows): cold HAVING SQL p50
+6,400 us vs row SQL 14,073 us (2.20x); warm row/columnar/cold analytical workloads (p50 us):
+
+| Rows | Cold workload | Result rows | Row p50 | Columnar p50 | Cold p50 | Cold vs row | Cold vs col |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100k | filter_projection | 793 | 22,495 | 5,652 | 6,334 | 3.55x | 0.89x |
+| 100k | group_by_aggregate | 64 | 32,313 | 8,070 | 7,845 | 4.12x | 1.03x |
+| 100k | global_filtered_aggregate | 1 | 20,934 | 4,474 | 7,089 | 2.95x | 0.63x |
+| 100k | top_k_100 | 100 | 56,155 | 8,752 | 7,040 | 7.98x | 1.24x |
+| 1M | filter_projection | 7,868 | 209,429 | 47,907 | 62,405 | 3.36x | 0.77x |
+| 1M | group_by_aggregate | 64 | 285,267 | 70,082 | 78,320 | 3.64x | 0.89x |
+| 1M | global_filtered_aggregate | 1 | 210,084 | 42,017 | 47,665 | 4.41x | 0.88x |
+| 1M | top_k_100 | 100 | 870,728 | 88,648 | 81,797 | 10.64x | 1.08x |
+
+Cold SQL HAVING at 1M: row SQL 383,578 us vs cold 74,893 us (5.12x). `refresh_cold` measured
+94.97 ms at 100k (101k rows, snapshot 2) and 955.33 ms at 1M (1,001,000 rows, snapshot 2);
+`verify_cold()` passed both. Cache usage for single-segment snapshots: 1 entry/6.83 MB (100k,
+hits 8–32, misses 1) and 1 entry/32.53–51.43 MB (1M, hits 5–22, misses 2–3); cold reads are
+bounded by the default 64 MiB/256-entry cache and still verify segment payload checksum each
+hit. Absolute timings are noisy on the shared host; treat ratios and cache/pruning counters as
+the signal. Results match row SQL checksums; caveats/limits are in
+[docs/hybrid-table.md](hybrid-table.md).
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

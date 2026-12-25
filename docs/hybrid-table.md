@@ -1,6 +1,6 @@
 # HybridTable — Row/Columnar HTAP Table with Optional Lakehouse Cold Tier
 
-Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`). Default builds
+Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`; cold-tier cached decode/zone-map pruning/aggregate pushdown in `feat/coldopt`). Default builds
 remain std-only, deterministic, and external-dependency-free over path crates `axion-hal`,
 `axion-schema`, and `axion-columnar`. Off-by-default feature `lakehouse` adds the std-only path
 dependency `axion-lakehouse` for a versioned cold snapshot tier; off-by-default feature
@@ -41,6 +41,11 @@ ht.cold_create_tag("v1")?;
 ht.cold_create_branch("frozen", &ColdSnapshotRef::tag("v1"))?;
 let old = ht.cold_scan_rows_at(&ColdSnapshotRef::tag("v1"))?;
 let all_hist = ht.cold_history(&ColdSnapshotRef::main())?;
+let cache_cfg = ht.cold_cache_config();        // ColdCacheConfig { max_bytes, max_entries }
+ht.set_cold_cache_config(ColdCacheConfig::new(64 * 1024 * 1024, 256));
+let cstats = ht.cold_cache_stats();            // hits, misses, evictions, decoded/pruned, entries/bytes
+let cm = ht.cold_stats();                      // refresh/rebuild/compact/stale checks+cache
+ht.clear_cold_cache();
 ```
 
 Key API pieces:
@@ -80,7 +85,11 @@ Key API pieces:
 - `HybridStats` from `stats()` exposes row/history counts, `ProjectionStatus`, manifest segment
   count/bytes/history seq/row count/built-at ticks, maintenance counters
   (`full_refreshes`, `incremental_refreshes`, `compactions`, `auto_write_refreshes`,
-  `auto_compactions`), and (with `lakehouse`) `cold_status`.
+  `auto_compactions`), and (with `lakehouse`) `cold_status`, `cold_stats`, and `cold_cache`.
+  `cold_stats()` reports `refreshes`, `rebuilds`, `compactions`, `stale_checks`,
+  `stale_detections`, last snapshot/segment count/bytes/row count/ticks, and cache counters;
+  `cold_cache_stats()` reports current bounded entries/bytes, limits, hits/misses/evictions,
+  decoded segments/columns, and pruned segments.
 
 ## SQL routing (`query_sql`)
 
@@ -234,18 +243,46 @@ maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
     leaves the old sidecar stale while older snapshots stay valid, and the next `refresh_cold`
     reconciles. Stale cold temp files and manifest temps are cleaned on reopen.
 - `cold_status()` checks table existence, table id, schema CRC/columns, history sequence, row
-  count, lakehouse snapshot manifest existence/schema/primary key, and that every referenced
-  segment object exists. `Fresh` means cold metadata matches current hot state; otherwise
+  count, lakehouse snapshot manifest existence/schema/primary key, that main branch head equals
+  the sidecar snapshot id, and that every referenced segment object exists. `Fresh` means cold
+  metadata matches current hot state; otherwise
   `Stale(ColdStaleReason::{ManifestCorrupt, TableMissing, TableIdChanged, SchemaChanged,
-  HistorySeq, RowCount, SnapshotMissing, Corrupt})` or `Missing`.
+  HistorySeq, RowCount, SnapshotMissing, SnapshotHead, Corrupt})` or `Missing`. Stale checks
+  and detections are counted in `cold_stats()`.
 - Cold reads (`ReadConsistency::Cold`, or `Auto` when warm is unavailable and cold is fresh)
-  verify the cold manifest + lakehouse manifest schema/primary key, decode all lakehouse
-  segments, validate CRC, apply the query filter/projection/aggregate/having/top-K, and compare
-  against hot state only via the freshness metadata (full row comparison is `verify_cold()`).
-  Cold read never mutates rows or sidecar state. Row filters/transactions are never served
-  cold; stale/missing/corrupt cold never serves a result in `Auto` (falls back to rows) and is
-  an explicit error in strict `Cold`. `refresh_cold` is explicit—there is no automatic cold
-  refresh/thread.
+  verify the cold manifest + lakehouse manifest schema/primary key, use the bounded cold
+  segment cache, apply projection/filter/average/count/min/max/sum pushdown where safe, and
+  compare against hot state only via the freshness metadata (full row comparison is
+  `verify_cold()`). Cold read never mutates rows or sidecar state. Row filters/transactions are
+  never served cold; stale/missing/corrupt cold never serves a result in `Auto` (falls back to
+  rows) and is an explicit error in strict `Cold`. `refresh_cold` is explicit—there is no
+  automatic cold refresh/thread.
+- Cold cache/pruning/pushdown (`feat/coldopt`):
+  - `ColdCacheConfig { max_bytes, max_entries }` (defaults 64 MiB / 256 entries) bounds a
+    deterministic in-memory segment cache keyed by cold snapshot id, manifest/segment epoch,
+    segment key/row count/kind, and segment payload CRC32C checksum. Cache entries lazily hold
+    only previously decoded columns (`decode_segment_projected` reads just requested columns
+    from a CRC-verified lakehouse segment) plus per-column min/max/null zone maps. Entries are
+    invalidated on `refresh_cold`, `rebuild_cold`, `compact_cold`, tag/branch creation, manifest
+    reload, and explicit `clear_cold_cache`; overflow evicts deterministically by LRU update
+    sequence then key. Hits are checksum-verified: tampering with a cached segment invalidates
+    the entry and returns `ColdCorrupt` (Auto falls back to rows); missing/truncated objects do
+    the same.
+  - Per-segment zone maps are computed from decoded columns (with manifest default/NULL zone
+    maps for columns absent from older segments), cached, and used to prune non-matching
+    segments for simple filters before segment decode. Because lakehouse mutations are
+    last-write-wins Insert/Upsert/Delete by primary key, pruning is conservative: Delete
+    segments and mutations whose key range overlaps an earlier kept segment are always
+    processed; only non-matching segments whose key range cannot shadow an earlier kept segment
+    are skipped. Multi-segment scans merge by key with tombstones/upserts; a single Insert
+    segment takes a sorted-PK fast path without key-map materialization.
+  - Global no-filter aggregates over all-Insert snapshots push down to segment stats/cached
+    columnar data: `COUNT(*)` from row counts, `MIN`/`MAX` from zone maps, `SUM`/`AVG` from the
+    cached decoded numeric columns (falling back to `axion-columnar` evaluation when filters,
+    grouping, or non-Insert mutation segments are present).
+  - `refresh_cold`/rebuild/compact metrics and last snapshot segment count/bytes/ticks, cache
+    hits/misses/evictions/decoded/pruned counters, and stale checks/detections are exposed via
+    `cold_stats()`/`cold_cache_stats()` and `HybridStats`.
 - Branch/tag/time travel: `cold_create_tag` (current sidecar snapshot) or
   `cold_create_tag_snapshot(tag, ref)`, `cold_create_branch(branch, from)` (from branch/tag/
   snapshot), `cold_list_branches`, `cold_list_tags`, `cold_history(ref)`, `cold_scan_rows_at(ref)`,
@@ -297,10 +334,14 @@ Prototype limits (intentional):
 - SQL routing is a conservative textual parser subset (no cached prepared plans, joins, aliases,
   expressions/functions, unselected HAVING aggregates, subqueries, `COUNT(col)`, NULL comparison
   literals, or set operations); ineligible SQL always falls back to the row engine.
-- Cold reads currently decode all lakehouse segments and materialize rows per query (no cold
-  cache/zone-map pruning/aggregate pushdown into lakehouse), so cold p50 is slower than warm
-  columnar or row scans on small hot data; the cold tier is for versioned persistence,
-  time-travel, and rebuildable archive snapshots. Incompatible cold schema changes/rebuild reset
-  cold lineage; there is no cold retention/GC policy yet.
+- Cold reads use a bounded in-memory segment cache; cache hits still read/verify segment bytes
+  to detect tampering, and multi-segment snapshots merge key maps per query. Cache bounds are
+  configured per table in memory (no shared/process-global cache), and cold p50 can remain
+  slower than warm columnar scans on very small data or filters requiring full-row decoding.
+  Zone maps are computed lazily on decode/cache, not persisted as lakehouse manifest stats, and
+  no row-group/page-level pruning or late materialization exists. Global aggregate pushdown is
+  limited to no-filter all-Insert snapshots; filtered/grouped aggregates use cached columnar
+  batches. Incompatible cold schema changes/rebuild reset cold lineage; there is no cold
+  retention/GC policy yet.
 - Single-threaded ownership assumes `Environment`/`TableEngine` synchronization is handled by
   the caller; sidecar and cold I/O go only through `Environment` (deterministic SimEnv/OsEnv).

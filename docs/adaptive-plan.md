@@ -275,7 +275,7 @@ Availability must be designed into the table/catalog/log contracts from day one,
   stays dependency-free and within latency/memory budgets; no regressions in existing tests.
 
 ### Phase 2 — Unified HTAP table + analytics tier
-- **Status (2026-12-25, `feat/hybrid3`)**: prototype `HybridTable` in `crates/axion-hybrid`
+- **Status (2026-12-25, `feat/hybrid3`; cold cache/pruning/pushdown `feat/coldopt`)**: prototype `HybridTable` in `crates/axion-hybrid`
   (default std-only/deterministic; off-by-default `lakehouse`/`parquet` features): row
   `TableEngine` + checksummed `.axcol` segments/manifests (v2 multi-segment with per-column zone
   maps, v1 read compatibility), all seven column types/NULLs, history-sequence/schema/row-count
@@ -289,13 +289,16 @@ Availability must be designed into the table/catalog/log contracts from day one,
   fallback reason semantics, feature-gated versioned lakehouse cold tier (`refresh_cold` diff
   append/upsert/delete, schema evolution `add_column`, incompatible-schema/corrupt rebuild,
   `cold_status`/`verify_cold`, branch/tag/time-travel snapshot reads, `ReadConsistency::Cold`,
-  optional Parquet snapshot export), independent row oracle verification, and an extended
-  release benchmark (10k/100k rows, warm row/columnar + SQL routing wins, incremental append
-  vs full compaction, cold export/read; see [hybrid-table.md](hybrid-table.md) and
+  optional Parquet snapshot export), bounded deterministic cold segment cache with
+  checksum/tamper verification, lazy projected segment decode, cold zone-map/key-range segment
+  pruning, global COUNT/SUM/MIN/MAX/AVG pushdown over cached columnar stats, cold
+  refresh/compact/stale/cache metrics, independent row oracle verification, and an extended
+  release benchmark (10k/100k/1M rows, warm row/columnar + SQL routing wins, incremental append
+  vs full compaction, cold export/read/cache; see [hybrid-table.md](hybrid-table.md) and
   [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-and-sql-routing-axion-hybrid)).
-  Remaining for this phase: broad SQL planner/DataFusion integration, row-group/late
-  materialization and cold zone-map/aggregate pushdown, background/async materializer, cold
-  retention/GC, hybrid planner wiring into normal SQL, and search/vector transactional
+  Remaining for this phase: broad SQL planner/DataFusion integration, row-group/page-level
+  pruning and late materialization, persisted manifest stats, background/async materializer,
+  cold retention/GC, hybrid planner wiring into normal SQL, and search/vector transactional
   maintenance.
 - Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
   segments; row→columnar projections/materialization via commit LSN; SQL planner chooses

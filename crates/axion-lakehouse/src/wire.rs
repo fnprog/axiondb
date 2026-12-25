@@ -99,6 +99,12 @@ impl<'a> Reader<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    pub(crate) fn skip_bytes(&mut self) -> Result<(), LakehouseError> {
+        let len = self.u32()? as usize;
+        let _ = self.take(len)?;
+        Ok(())
+    }
+
     pub(crate) fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>, LakehouseError> {
         match self.u8()? {
             0 => Ok(None),

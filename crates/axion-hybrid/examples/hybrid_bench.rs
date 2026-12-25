@@ -430,6 +430,114 @@ fn main() {
         let cold_manifest = hybrid.refresh_cold().expect("cold refresh");
         let cold_refresh_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
         let cold_verify_ok = hybrid.verify_cold().expect("verify cold").matches;
+        let mut cold_workloads = Vec::new();
+        for workload in &workloads {
+            let row_check = hybrid
+                .analytical_scan(&workload.query, ReadConsistency::Row)
+                .expect("cold row check");
+            let col_check = hybrid
+                .analytical_scan(&workload.query, ReadConsistency::Columnar)
+                .expect("cold col check");
+            let cold_check = hybrid
+                .analytical_scan(&workload.query, ReadConsistency::Cold)
+                .expect("cold check");
+            if cold_check.path != ReadPath::Cold
+                || row_check.rows != col_check.rows
+                || cold_check.rows != row_check.rows
+            {
+                eprintln!(
+                    "COLD ANALYTICAL MISMATCH in {}: path={:?}",
+                    workload.name, cold_check.path
+                );
+                ok = false;
+            }
+            let expected_checksum = rows_checksum(&row_check.rows);
+            let result_rows = row_check.rows.len();
+            let mut row_samples = Vec::with_capacity(repeat);
+            let mut col_samples = Vec::with_capacity(repeat);
+            let mut cold_samples = Vec::with_capacity(repeat);
+            for _ in 0..2 {
+                black_box(
+                    hybrid
+                        .analytical_scan(&workload.query, ReadConsistency::Row)
+                        .expect("cold row warmup"),
+                );
+                black_box(
+                    hybrid
+                        .analytical_scan(&workload.query, ReadConsistency::Columnar)
+                        .expect("cold col warmup"),
+                );
+                black_box(
+                    hybrid
+                        .analytical_scan(&workload.query, ReadConsistency::Cold)
+                        .expect("cold warmup"),
+                );
+            }
+            for _ in 0..repeat {
+                let t = Instant::now();
+                let res = hybrid
+                    .analytical_scan(&workload.query, ReadConsistency::Row)
+                    .expect("cold row timed");
+                let elapsed = t.elapsed().as_secs_f64() * 1e6;
+                black_box(res);
+                row_samples.push(elapsed as u64);
+            }
+            for _ in 0..repeat {
+                let t = Instant::now();
+                let res = hybrid
+                    .analytical_scan(&workload.query, ReadConsistency::Columnar)
+                    .expect("cold col timed");
+                let elapsed = t.elapsed().as_secs_f64() * 1e6;
+                black_box(res);
+                col_samples.push(elapsed as u64);
+            }
+            for _ in 0..repeat {
+                let t = Instant::now();
+                let res = hybrid
+                    .analytical_scan(&workload.query, ReadConsistency::Cold)
+                    .expect("cold timed");
+                let elapsed = t.elapsed().as_secs_f64() * 1e6;
+                black_box(res);
+                cold_samples.push(elapsed as u64);
+            }
+            row_samples.sort_unstable();
+            col_samples.sort_unstable();
+            cold_samples.sort_unstable();
+            let row_p50 = percentile(&row_samples, 50.0);
+            let col_p50 = percentile(&col_samples, 50.0);
+            let cold_p50 = percentile(&cold_samples, 50.0);
+            let cache = hybrid.cold_cache_stats();
+            println!(
+                "cold_workload | {} | rows={} | checksum={:016x} | row p50={:.1} us | col p50={:.1} us | cold p50={:.1} us | cold/row={:.2}x | cold/col={:.2}x | cache_hits={} misses={} pruned={} entries={} bytes={}",
+                workload.name,
+                result_rows,
+                expected_checksum,
+                row_p50,
+                col_p50,
+                cold_p50,
+                if cold_p50 > 0.0 { row_p50 / cold_p50 } else { 0.0 },
+                if cold_p50 > 0.0 { col_p50 / cold_p50 } else { 0.0 },
+                cache.hits,
+                cache.misses,
+                cache.segments_pruned,
+                cache.entries,
+                cache.bytes
+            );
+            cold_workloads.push((
+                workload.name,
+                result_rows,
+                expected_checksum,
+                row_p50,
+                percentile(&row_samples, 95.0),
+                percentile(&row_samples, 99.0),
+                col_p50,
+                percentile(&col_samples, 95.0),
+                percentile(&col_samples, 99.0),
+                cold_p50,
+                percentile(&cold_samples, 95.0),
+                percentile(&cold_samples, 99.0),
+            ));
+        }
         let (row_columns, row_rows) = sql_rows(&mut hybrid, cold_sql);
         let cold_check = hybrid
             .query_sql_with_consistency(cold_sql, ReadConsistency::Cold)
@@ -495,6 +603,7 @@ fn main() {
             cold_p50,
             row_p50,
             cold_verify_ok,
+            cold_workloads,
         )
     };
 
@@ -576,9 +685,32 @@ fn main() {
         #[cfg(feature = "lakehouse")]
         {
             json.push_str(&format!(
-                "],\"cold_refresh_ms\":{:.3},\"cold_snapshot_id\":{},\"cold_sql_p50_us\":{:.1},\"cold_row_p50_us\":{:.1},\"cold_verify_ok\":{}}}",
+                "],\"cold_refresh_ms\":{:.3},\"cold_snapshot_id\":{},\"cold_sql_p50_us\":{:.1},\"cold_row_p50_us\":{:.1},\"cold_verify_ok\":{},\"cold_workloads\":[",
                 cold_summary.0, cold_summary.1, cold_summary.2, cold_summary.3, cold_summary.4
             ));
+            for (idx, (name, result_rows, checksum, rp50, rp95, rp99, cp50, cp95, cp99, cold50, cold95, cold99)) in
+                cold_summary.5.iter().enumerate()
+            {
+                if idx > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"name\":\"{name}\",\"result_rows\":{},\"checksum\":\"{checksum:016x}\",\"row_p50_us\":{:.1},\"row_p95_us\":{:.1},\"row_p99_us\":{:.1},\"col_p50_us\":{:.1},\"col_p95_us\":{:.1},\"col_p99_us\":{:.1},\"cold_p50_us\":{:.1},\"cold_p95_us\":{:.1},\"cold_p99_us\":{:.1},\"cold_vs_row_p50\":{:.3},\"cold_vs_col_p50\":{:.3}}}",
+                    result_rows,
+                    rp50,
+                    rp95,
+                    rp99,
+                    cp50,
+                    cp95,
+                    cp99,
+                    cold50,
+                    cold95,
+                    cold99,
+                    if *cold50 > 0.0 { *rp50 / *cold50 } else { 0.0 },
+                    if *cold50 > 0.0 { *cp50 / *cold50 } else { 0.0 }
+                ));
+            }
+            json.push_str("]}");
         }
         #[cfg(not(feature = "lakehouse"))]
         json.push_str("]}");

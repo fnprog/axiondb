@@ -30,8 +30,9 @@ pub mod sql;
 
 #[cfg(feature = "lakehouse")]
 pub use cold::{
-    ColdHistoryEntry, ColdManifest, ColdScan, ColdSnapshotRef, ColdStaleReason, ColdStatus,
-    ColdVerification,
+    ColdCacheConfig, ColdCacheStats, ColdHistoryEntry, ColdManifest, ColdScan, ColdSnapshotRef,
+    ColdStaleReason, ColdStats, ColdStatus, ColdVerification, DEFAULT_COLD_CACHE_MAX_BYTES,
+    DEFAULT_COLD_CACHE_MAX_ENTRIES,
 };
 pub use error::{HybridError, HybridResult};
 pub use manifest::{ColumnZoneMap, ProjectionManifest, SegmentMeta};
@@ -127,6 +128,10 @@ pub struct HybridStats {
     pub auto_compactions: u64,
     #[cfg(feature = "lakehouse")]
     pub cold_status: Option<cold::ColdStatus>,
+    #[cfg(feature = "lakehouse")]
+    pub cold_stats: Option<cold::ColdStats>,
+    #[cfg(feature = "lakehouse")]
+    pub cold_cache: Option<cold::ColdCacheStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1466,6 +1471,10 @@ impl<E: Environment> HybridTable<E> {
             };
         #[cfg(feature = "lakehouse")]
         let cold_status = Some(self.cold_status()?);
+        #[cfg(feature = "lakehouse")]
+        let cold_stats = Some(self.cold_stats());
+        #[cfg(feature = "lakehouse")]
+        let cold_cache = Some(self.cold_cache_stats());
         Ok(HybridStats {
             table: self.table.clone(),
             rows,
@@ -1483,6 +1492,10 @@ impl<E: Environment> HybridTable<E> {
             auto_compactions: self.counters.auto_compactions,
             #[cfg(feature = "lakehouse")]
             cold_status,
+            #[cfg(feature = "lakehouse")]
+            cold_stats,
+            #[cfg(feature = "lakehouse")]
+            cold_cache,
         })
     }
 

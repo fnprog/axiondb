@@ -1,5 +1,7 @@
 //! Deterministic CRC32C-framed columnar segment bytes built on `axion-columnar` primitives.
 
+use std::collections::BTreeSet;
+
 use axion_columnar::{ColumnArray, ColumnBatch, NullBitmap};
 use axion_schema::{ColumnType, Value};
 
@@ -313,8 +315,13 @@ pub fn encode_segment(
     Ok(out)
 }
 
-/// Decodes and verifies a columnar segment back into a `ColumnBatch`.
-pub fn decode_segment(bytes: &[u8]) -> Result<ColumnBatch, LakehouseError> {
+struct SegmentHeader<'a> {
+    num_rows: usize,
+    schema: Vec<(String, ColumnType)>,
+    reader: Reader<'a>,
+}
+
+fn open_segment<'a>(bytes: &'a [u8]) -> Result<SegmentHeader<'a>, LakehouseError> {
     let body = split_crc(bytes, "segment")?;
     let mut reader = Reader::new(body);
     if reader.take(4)? != SEGMENT_MAGIC {
@@ -349,11 +356,62 @@ pub fn decode_segment(bytes: &[u8]) -> Result<ColumnBatch, LakehouseError> {
             "segment row count exceeds object size".to_string(),
         ));
     }
-    let mut columns = Vec::with_capacity(schema.len());
-    for (_, ty) in &schema {
-        let payload = reader.bytes()?;
-        columns.push(decode_column(*ty, num_rows, &payload)?);
+    Ok(SegmentHeader {
+        num_rows,
+        schema,
+        reader,
+    })
+}
+
+/// Decodes and verifies a columnar segment back into a `ColumnBatch`.
+pub fn decode_segment(bytes: &[u8]) -> Result<ColumnBatch, LakehouseError> {
+    let mut header = open_segment(bytes)?;
+    let mut columns = Vec::with_capacity(header.schema.len());
+    for (_, ty) in &header.schema {
+        let len = header.reader.u32()? as usize;
+        let payload = header.reader.take(len)?;
+        columns.push(decode_column(*ty, header.num_rows, payload)?);
     }
-    reader.finish()?;
-    Ok(ColumnBatch::new(schema, columns, num_rows))
+    header.reader.finish()?;
+    Ok(ColumnBatch::new(header.schema, columns, header.num_rows))
+}
+
+/// Decodes only the requested columns from a CRC-verified segment; missing columns are skipped.
+/// The returned batch contains requested columns in segment schema order.
+pub fn decode_segment_projected(
+    bytes: &[u8],
+    wanted: &[String],
+) -> Result<ColumnBatch, LakehouseError> {
+    let wanted: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut header = open_segment(bytes)?;
+    let mut schema = Vec::new();
+    let mut columns = Vec::new();
+    for (name, ty) in &header.schema {
+        if wanted.contains(name.as_str()) {
+            let len = header.reader.u32()? as usize;
+            let payload = header.reader.take(len)?;
+            schema.push((name.clone(), *ty));
+            columns.push(decode_column(*ty, header.num_rows, payload)?);
+        } else {
+            header.reader.skip_bytes()?;
+        }
+    }
+    header.reader.finish()?;
+    Ok(ColumnBatch::new(schema, columns, header.num_rows))
+}
+
+/// Validates segment framing/checksum and returns `(row_count, schema)` without decoding columns.
+pub fn segment_info(bytes: &[u8]) -> Result<(usize, Vec<(String, ColumnType)>), LakehouseError> {
+    let mut header = open_segment(bytes)?;
+    let num_rows = header.num_rows;
+    for _ in 0..header.schema.len() {
+        header.reader.skip_bytes()?;
+    }
+    header.reader.finish()?;
+    Ok((num_rows, header.schema))
+}
+
+/// Validates segment framing/checksum and returns its full schema without decoding columns.
+pub fn segment_schema(bytes: &[u8]) -> Result<Vec<(String, ColumnType)>, LakehouseError> {
+    Ok(segment_info(bytes)?.1)
 }
