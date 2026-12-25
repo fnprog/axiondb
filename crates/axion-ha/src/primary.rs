@@ -2,7 +2,7 @@
 //! streams entries to standbys, and waits for quorum acknowledgements before
 //! allowing SQL results to reach clients.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,13 +40,32 @@ struct PrimaryInner {
     lease_epoch: u64,
     lease_persisted_ms: u64,
     lease_renewals: u64,
+    transferring: Option<String>,
+}
+
+pub(crate) trait SnapshotEngine: Send + Sync {
+    fn compact(&self, shared: &PrimaryShared) -> Result<Option<SnapshotMeta>, HaError>;
+}
+
+struct EngineSnapshot<E: Environment> {
+    engine: Arc<Mutex<TableEngine<E>>>,
+}
+
+impl<E> SnapshotEngine for EngineSnapshot<E>
+where
+    E: Environment + Send + 'static,
+    E::File: Send,
+{
+    fn compact(&self, shared: &PrimaryShared) -> Result<Option<SnapshotMeta>, HaError> {
+        compact_with_engine(shared, &self.engine)
+    }
 }
 
 pub struct PrimaryShared {
     pub(crate) node_id: String,
     pub(crate) token: String,
     pub(crate) peers: Vec<crate::HaPeer>,
-    pub(crate) quorum: QuorumConfig,
+    sync_replicas: Option<usize>,
     pub(crate) quorum_timeout: Duration,
     pub(crate) io_timeout: Duration,
     pub(crate) state_dir: PathBuf,
@@ -58,6 +77,8 @@ pub struct PrimaryShared {
     heartbeat_interval: Duration,
     leader_lease: Duration,
     encryption: Option<crate::HaEncryption>,
+    snapshot_engine: Arc<dyn SnapshotEngine>,
+    reconfig_lock: Mutex<()>,
     inner: Mutex<PrimaryInner>,
     cv: Condvar,
     shutdown: Arc<AtomicBool>,
@@ -76,6 +97,28 @@ impl PrimaryShared {
             &inner.state,
             self.encryption.as_ref(),
         )
+    }
+
+    fn members_locked(&self, inner: &PrimaryInner) -> Vec<crate::HaMember> {
+        crate::effective_members(&self.peers, &inner.state)
+    }
+
+    fn quorum_locked(&self, inner: &PrimaryInner) -> Result<QuorumConfig, HaError> {
+        let members = self.members_locked(inner);
+        let q = crate::quorum_from_members(&members, self.sync_replicas)?;
+        if self.auto_election && q.voters < 3 {
+            return Err(HaError::InvalidArgument(
+                "auto_election requires at least 3 voter members".to_string(),
+            ));
+        }
+        Ok(q)
+    }
+
+    fn membership_locked(&self, inner: &PrimaryInner) -> crate::HaMembership {
+        crate::HaMembership {
+            version: inner.state.membership_version,
+            members: self.members_locked(inner),
+        }
     }
 
     fn lease_valid_locked(&self, inner: &PrimaryInner, now: Instant) -> bool {
@@ -176,6 +219,8 @@ impl PrimaryShared {
             lease_expires_in_ms,
             elections_started: 0,
             failovers: 0,
+            membership_version: inner.state.membership_version,
+            members: self.members_locked(&inner),
         }
     }
 
@@ -204,6 +249,11 @@ impl PrimaryShared {
             let reason = "primary is fenced".to_string();
             self.fence_primary_locked(&mut inner, &reason);
             return Err(HaError::Fenced(reason));
+        }
+        if let Some(target) = &inner.transferring {
+            return Err(HaError::Rejected(format!(
+                "primary is transferring leadership to {target}; retry on the new leader"
+            )));
         }
         if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
             let reason = "leader lease expired (quorum lost); refusing write".to_string();
@@ -254,10 +304,17 @@ impl PrimaryShared {
         self.cv.notify_all();
 
         let target_index = next_index;
+        let active_quorum = self.quorum_locked(&inner)?;
+        let active_members = self.members_locked(&inner);
+        let voter_ids: BTreeSet<&str> = active_members
+            .iter()
+            .filter(|m| m.voter)
+            .map(|m| m.id.as_str())
+            .collect();
         let required_standbys = if inner.state.force_single {
             0
         } else {
-            self.quorum.required_total.saturating_sub(1)
+            active_quorum.required_total.saturating_sub(1)
         };
         let deadline = Instant::now() + self.quorum_timeout;
         loop {
@@ -271,9 +328,10 @@ impl PrimaryShared {
             }
             let acks = inner
                 .sessions
-                .values()
-                .filter(|s| {
+                .iter()
+                .filter(|(id, s)| {
                     s.alive
+                        && voter_ids.contains(id.as_str())
                         && s.epoch == inner.state.epoch
                         && s.acked_index >= target_index
                 })
@@ -308,10 +366,16 @@ impl PrimaryShared {
         let mut persist = false;
         let mut grant = false;
         let mut reason = String::new();
+        let members = self.members_locked(&inner);
         if inner.fenced_reason.is_some() || inner.state.fenced_primary {
             reason = "fenced primary refuses votes".to_string();
         } else if req.candidate_id == self.node_id {
             reason = "cannot vote for self".to_string();
+        } else if !crate::member_is_voter(&members, &req.candidate_id) {
+            reason = format!(
+                "candidate {} is not a voter in current membership",
+                req.candidate_id
+            );
         } else if req.target_epoch < inner.state.epoch {
             reason = format!(
                 "stale epoch {} < current {}",
@@ -382,6 +446,56 @@ impl PrimaryShared {
         }
     }
 
+    fn pre_vote(&self, req: &VoteRequest) -> VoteReply {
+        let inner = self.lock();
+        let mut reason = String::new();
+        let members = self.members_locked(&inner);
+        let granted = if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+            reason = "fenced primary refuses pre-votes".to_string();
+            false
+        } else if inner.state.role == ROLE_PRIMARY {
+            reason = "node is an active primary".to_string();
+            false
+        } else if req.candidate_id == self.node_id {
+            reason = "cannot pre-vote for self".to_string();
+            false
+        } else if !crate::member_is_voter(&members, &req.candidate_id) {
+            reason = format!(
+                "candidate {} is not a voter in current membership",
+                req.candidate_id
+            );
+            false
+        } else if req.target_epoch < inner.state.epoch {
+            reason = format!(
+                "stale pre-vote epoch {} < current {}",
+                req.target_epoch, inner.state.epoch
+            );
+            false
+        } else if (req.last_index, req.last_log_epoch)
+            < (inner.state.last_index, inner.state.last_log_epoch)
+        {
+            reason = format!(
+                "candidate log ({}, {}) behind local ({}, {})",
+                req.last_index,
+                req.last_log_epoch,
+                inner.state.last_index,
+                inner.state.last_log_epoch
+            );
+            false
+        } else {
+            true
+        };
+        VoteReply {
+            granted,
+            epoch: inner.state.epoch,
+            last_index: inner.state.last_index,
+            last_log_epoch: inner.state.last_log_epoch,
+            local_lsn: inner.local_lsn,
+            voter_id: self.node_id.clone(),
+            reason,
+        }
+    }
+
     fn check_auth(&self, token: &str) -> Result<(), RemoteError> {
         if constant_time_eq(token.as_bytes(), self.token.as_bytes()) {
             Ok(())
@@ -392,10 +506,624 @@ impl PrimaryShared {
             })
         }
     }
+
+    fn ensure_reconfig_allowed(&self) -> Result<(u64, Vec<crate::HaMember>), HaError> {
+        let inner = self.lock();
+        if let Some(reason) = &inner.fenced_reason {
+            return Err(HaError::Fenced(reason.clone()));
+        }
+        if inner.state.fenced_primary {
+            return Err(HaError::Fenced("primary is fenced".to_string()));
+        }
+        if inner.state.role != ROLE_PRIMARY {
+            return Err(HaError::Rejected(
+                "membership changes require a primary".to_string(),
+            ));
+        }
+        if self.auto_election && !self.lease_valid_locked(&inner, Instant::now()) {
+            return Err(HaError::Quorum(
+                "leader lease is not valid; refusing membership change".to_string(),
+            ));
+        }
+        Ok((inner.state.membership_version, self.members_locked(&inner)))
+    }
+
+    fn prepare_membership(
+        &self,
+        version: u64,
+        members: &[crate::HaMember],
+    ) -> Result<MembershipReply, HaError> {
+        crate::validate_membership_config(members, self.auto_election, self.sync_replicas)?;
+        let mut inner = self.lock();
+        let current = inner.state.membership_version;
+        if version <= current {
+            let accepted = version == current && self.members_locked(&inner) == members;
+            return Ok(MembershipReply {
+                accepted,
+                version: current,
+                reason: if accepted {
+                    "already committed".to_string()
+                } else {
+                    format!("stale membership version {version} <= committed {current}")
+                },
+            });
+        }
+        if version != current.saturating_add(1) {
+            return Ok(MembershipReply {
+                accepted: false,
+                version: current,
+                reason: format!(
+                    "membership version {version} is not next after committed {current}"
+                ),
+            });
+        }
+        let mut next = inner.state.clone();
+        next.pending_membership = Some((version, members.to_vec()));
+        save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+        inner.state = next;
+        Ok(MembershipReply {
+            accepted: true,
+            version: current,
+            reason: "prepared".to_string(),
+        })
+    }
+
+    fn commit_membership(
+        &self,
+        version: u64,
+        members: &[crate::HaMember],
+    ) -> Result<MembershipReply, HaError> {
+        crate::validate_membership_config(members, self.auto_election, self.sync_replicas)?;
+        let mut inner = self.lock();
+        let current = inner.state.membership_version;
+        if version <= current {
+            let accepted = version == current && self.members_locked(&inner) == members;
+            return Ok(MembershipReply {
+                accepted,
+                version: current,
+                reason: if accepted {
+                    "already committed".to_string()
+                } else {
+                    format!("stale membership version {version} <= committed {current}")
+                },
+            });
+        }
+        if version != current.saturating_add(1) {
+            return Ok(MembershipReply {
+                accepted: false,
+                version: current,
+                reason: format!(
+                    "membership version {version} is not next after committed {current}"
+                ),
+            });
+        }
+        if let Some((pending_version, pending_members)) = &inner.state.pending_membership {
+            if *pending_version == version && pending_members != members {
+                return Ok(MembershipReply {
+                    accepted: false,
+                    version: current,
+                    reason: format!(
+                        "membership version {version} conflicts with durable prepared configuration"
+                    ),
+                });
+            }
+        }
+        let mut next = inner.state.clone();
+        next.membership_version = version;
+        next.members = members.to_vec();
+        next.pending_membership = None;
+        save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+        inner.state = next;
+        let new_ids: BTreeSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
+        for (id, session) in inner.sessions.iter_mut() {
+            if !new_ids.contains(id.as_str()) {
+                session.alive = false;
+                session.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        self.cv.notify_all();
+        Ok(MembershipReply {
+            accepted: true,
+            version,
+            reason: "committed".to_string(),
+        })
+    }
+
+    fn clear_pending_membership(&self) -> Result<(), HaError> {
+        let mut inner = self.lock();
+        if inner.state.pending_membership.is_none() {
+            return Ok(());
+        }
+        let mut next = inner.state.clone();
+        next.pending_membership = None;
+        save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+        inner.state = next;
+        Ok(())
+    }
+
+    fn execute_membership_change(
+        &self,
+        old_version: u64,
+        old_members: Vec<crate::HaMember>,
+        new_members: Vec<crate::HaMember>,
+        required_prepare_id: Option<&str>,
+        description: &str,
+    ) -> Result<crate::HaMembership, HaError> {
+        let version = old_version
+            .checked_add(1)
+            .ok_or_else(|| HaError::InvalidArgument("membership version overflow".to_string()))?;
+        let old_quorum = crate::quorum_from_members(&old_members, self.sync_replicas)
+            .map_err(|e| HaError::Corrupt(format!("current membership invalid: {e}")))?;
+        let new_quorum = crate::validate_membership_config(
+            &new_members,
+            self.auto_election,
+            self.sync_replicas,
+        )?;
+        {
+            let mut inner = self.lock();
+            if inner.state.epoch == 0 || inner.state.role != ROLE_PRIMARY {
+                return Err(HaError::Rejected(
+                    "membership changes require a primary".to_string(),
+                ));
+            }
+            let mut next = inner.state.clone();
+            next.pending_membership = Some((version, new_members.clone()));
+            save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+            inner.state = next;
+        }
+        let mut recipients: BTreeMap<String, String> = BTreeMap::new();
+        for m in old_members.iter().chain(new_members.iter()) {
+            recipients.insert(m.id.clone(), m.addr.clone());
+        }
+        let mut ack_ids: BTreeSet<String> = BTreeSet::new();
+        ack_ids.insert(self.node_id.clone());
+        let mut denials = Vec::new();
+        for (id, addr) in &recipients {
+            if id == &self.node_id {
+                continue;
+            }
+            let frame = MembershipFrame {
+                token: self.token.clone(),
+                version,
+                primary_id: self.node_id.clone(),
+                members: new_members.clone(),
+            };
+            match crate::send_membership_prepare(addr, &frame, self.io_timeout, self.tls.as_ref())
+            {
+                Ok(reply) if reply.accepted => {
+                    ack_ids.insert(id.clone());
+                }
+                Ok(reply) => denials.push(format!("{id}: {}", reply.reason)),
+                Err(err) => denials.push(format!("{id}: {err}")),
+            }
+        }
+        let old_acks = old_members
+            .iter()
+            .filter(|m| m.voter && ack_ids.contains(&m.id))
+            .count();
+        let new_acks = new_members
+            .iter()
+            .filter(|m| m.voter && ack_ids.contains(&m.id))
+            .count();
+        let required_ack_ok = required_prepare_id
+            .map(|id| ack_ids.contains(id))
+            .unwrap_or(true);
+        if old_acks < old_quorum.majority
+            || new_acks < new_quorum.majority
+            || !required_ack_ok
+        {
+            let _ = self.clear_pending_membership();
+            return Err(HaError::Quorum(format!(
+                "membership change {description} failed at version {version}: old config votes {old_acks}/{} new config votes {new_acks}/{}{}; {}",
+                old_quorum.majority,
+                new_quorum.majority,
+                if required_prepare_id.is_some() && !required_ack_ok {
+                    " (changed member did not prepare)"
+                } else {
+                    ""
+                },
+                denials.join("; ")
+            )));
+        }
+        {
+            let mut inner = self.lock();
+            if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                if inner.state.pending_membership.is_some() {
+                    let mut cleared = inner.state.clone();
+                    cleared.pending_membership = None;
+                    if save_state_with_encryption(&self.state_dir, &cleared, self.encryption.as_ref()).is_ok() {
+                        inner.state = cleared;
+                    }
+                }
+                return Err(HaError::Fenced(
+                    "primary was fenced during membership change".to_string(),
+                ));
+            }
+            if inner.state.epoch == 0 || inner.state.role != ROLE_PRIMARY {
+                if inner.state.pending_membership.is_some() {
+                    let mut cleared = inner.state.clone();
+                    cleared.pending_membership = None;
+                    if save_state_with_encryption(&self.state_dir, &cleared, self.encryption.as_ref()).is_ok() {
+                        inner.state = cleared;
+                    }
+                }
+                return Err(HaError::Fenced(
+                    "primary role changed during membership change".to_string(),
+                ));
+            }
+            let mut next = inner.state.clone();
+            next.membership_version = version;
+            next.members = new_members.clone();
+            next.pending_membership = None;
+            save_state_with_encryption(&self.state_dir, &next, self.encryption.as_ref())?;
+            inner.state = next;
+            let new_ids: BTreeSet<&str> = new_members.iter().map(|m| m.id.as_str()).collect();
+            for (id, session) in inner.sessions.iter_mut() {
+                if !new_ids.contains(id.as_str()) {
+                    session.alive = false;
+                    session.stop.store(true, Ordering::SeqCst);
+                }
+            }
+            self.cv.notify_all();
+        }
+        for (id, addr) in &recipients {
+            if id == &self.node_id {
+                continue;
+            }
+            let frame = MembershipFrame {
+                token: self.token.clone(),
+                version,
+                primary_id: self.node_id.clone(),
+                members: new_members.clone(),
+            };
+            let _ = crate::send_membership_commit(addr, &frame, self.io_timeout, self.tls.as_ref());
+        }
+        Ok(crate::HaMembership {
+            version,
+            members: new_members,
+        })
+    }
+
+    fn add_member(
+        &self,
+        id: &str,
+        addr: &str,
+        voter: bool,
+    ) -> Result<crate::HaMembership, HaError> {
+        let _guard = self.reconfig_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if id.is_empty() || id.len() > 128 || id == self.node_id {
+            return Err(HaError::InvalidArgument(format!(
+                "invalid member id {id:?} (must be non-empty, <=128 bytes, and not this node)"
+            )));
+        }
+        if addr.is_empty() {
+            return Err(HaError::InvalidArgument(
+                "member address must not be empty".to_string(),
+            ));
+        }
+        let (old_version, old_members) = self.ensure_reconfig_allowed()?;
+        let existing = old_members.iter().find(|m| m.id == id).cloned();
+        let mut new_members = old_members.clone();
+        let mut required_prepare_id: Option<&str> = None;
+        let mut became_voter = false;
+        match existing {
+            Some(mut m) => {
+                if m.addr != addr {
+                    return Err(HaError::InvalidArgument(format!(
+                        "member {id} already exists at {}; remove it before changing its address",
+                        m.addr
+                    )));
+                }
+                if m.voter == voter {
+                    return Ok(crate::HaMembership {
+                        version: old_version,
+                        members: old_members,
+                    });
+                }
+                let was_voter = m.voter;
+                m.voter = voter;
+                for slot in new_members.iter_mut() {
+                    if slot.id == id {
+                        *slot = m.clone();
+                    }
+                }
+                if voter && !was_voter {
+                    became_voter = true;
+                    required_prepare_id = Some(id);
+                }
+            }
+            None => {
+                new_members.push(crate::HaMember {
+                    id: id.to_string(),
+                    addr: addr.to_string(),
+                    voter,
+                });
+                new_members.sort_by(|a, b| a.id.cmp(&b.id));
+                if voter {
+                    became_voter = true;
+                    required_prepare_id = Some(id);
+                }
+            }
+        }
+        crate::validate_membership_config(&new_members, self.auto_election, self.sync_replicas)?;
+        if became_voter {
+            let (expected_index, expected_lsn) = {
+                let inner = self.lock();
+                (inner.state.last_index, inner.local_lsn)
+            };
+            self.require_caught_up_voter(id, addr, expected_index, expected_lsn)?;
+        }
+        self.execute_membership_change(
+            old_version,
+            old_members,
+            new_members,
+            required_prepare_id,
+            &format!("add {} {} ({})", id, addr, if voter { "voter" } else { "standby" }),
+        )
+    }
+
+    fn remove_member(&self, id: &str) -> Result<crate::HaMembership, HaError> {
+        let _guard = self.reconfig_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if id == self.node_id {
+            return Err(HaError::InvalidArgument(
+                "cannot remove the current primary; transfer leadership or drain it first".to_string(),
+            ));
+        }
+        let (old_version, old_members) = self.ensure_reconfig_allowed()?;
+        if !old_members.iter().any(|m| m.id == id) {
+            return Err(HaError::InvalidArgument(format!(
+                "member {id} is not part of the current membership"
+            )));
+        }
+        let new_members: Vec<crate::HaMember> = old_members
+            .iter()
+            .filter(|m| m.id != id)
+            .cloned()
+            .collect();
+        crate::validate_membership_config(&new_members, self.auto_election, self.sync_replicas)?;
+        if !crate::member_is_voter(&new_members, &self.node_id) {
+            return Err(HaError::InvalidArgument(
+                "membership change would remove the current primary's vote".to_string(),
+            ));
+        }
+        self.execute_membership_change(
+            old_version,
+            old_members,
+            new_members,
+            None,
+            &format!("remove {id}"),
+        )
+    }
+
+    fn require_caught_up_voter(
+        &self,
+        id: &str,
+        addr: &str,
+        expected_index: u64,
+        expected_lsn: u64,
+    ) -> Result<(), HaError> {
+        let timeout = self.io_timeout.min(Duration::from_millis(500)).max(Duration::from_millis(50));
+        let status = crate::query_status_tls(addr, &self.token, timeout, self.tls.as_ref())
+            .map_err(|e| HaError::Rejected(format!("new voter {id} is unreachable at {addr}: {e}")))?;
+        if status.node_id != id {
+            return Err(HaError::Rejected(format!(
+                "new voter {id} address {addr} answered as node {}",
+                status.node_id
+            )));
+        }
+        if status.fenced || status.role == ROLE_PRIMARY {
+            return Err(HaError::Rejected(format!(
+                "new voter {id} must be a live unfenced standby before becoming a voter"
+            )));
+        }
+        if status.last_index < expected_index || status.local_lsn < expected_lsn {
+            return Err(HaError::Rejected(format!(
+                "new voter {id} is behind primary: standby index {} lsn {} < primary index {} lsn {}; let it catch up first",
+                status.last_index, status.local_lsn, expected_index, expected_lsn
+            )));
+        }
+        Ok(())
+    }
+
+    fn drain(&self) -> Result<NodeStatus, HaError> {
+        {
+            let mut inner = self.lock();
+            if inner.state.role != ROLE_PRIMARY {
+                return Err(HaError::Rejected("node is not a primary".to_string()));
+            }
+            if inner.fenced_reason.is_none() && !inner.state.fenced_primary {
+                let reason = "primary drained by operator; leadership handoff".to_string();
+                self.fence_primary_locked(&mut inner, &reason);
+            } else if inner.fenced_reason.is_none() {
+                inner.fenced_reason = Some("primary is fenced".to_string());
+            }
+        }
+        Ok(self.status())
+    }
+
+    fn promote_other(&self, target_id: &str) -> Result<NodeStatus, HaError> {
+        if target_id.is_empty() || target_id == self.node_id {
+            return Err(HaError::InvalidArgument(
+                "transfer target must be another member id".to_string(),
+            ));
+        }
+        let (target_addr, old_epoch, old_index, old_lsn) = {
+            let mut inner = self.lock();
+            if let Some(reason) = &inner.fenced_reason {
+                return Err(HaError::Fenced(reason.clone()));
+            }
+            if inner.state.fenced_primary {
+                return Err(HaError::Fenced("primary is fenced".to_string()));
+            }
+            if inner.state.role != ROLE_PRIMARY {
+                return Err(HaError::Rejected("node is not a primary".to_string()));
+            }
+            if let Some(other) = &inner.transferring {
+                return Err(HaError::Rejected(format!(
+                    "leadership transfer to {other} already in progress"
+                )));
+            }
+            let members = self.members_locked(&inner);
+            let Some(target) = members
+                .iter()
+                .find(|m| m.id == target_id && m.voter)
+                .cloned()
+            else {
+                return Err(HaError::InvalidArgument(format!(
+                    "transfer target {target_id} is not a voter member"
+                )));
+            };
+            inner.transferring = Some(target.id.clone());
+            (
+                target.addr,
+                inner.state.epoch,
+                inner.state.last_index,
+                inner.local_lsn,
+            )
+        };
+        let timeout = self
+            .quorum_timeout
+            .max(self.io_timeout)
+            .max(Duration::from_millis(500));
+        let deadline = Instant::now() + timeout;
+        let probe_timeout = self
+            .io_timeout
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(30));
+        let mut target_ready = false;
+        let mut last_reason = String::new();
+        while Instant::now() < deadline {
+            {
+                let inner = self.lock();
+                if inner.fenced_reason.is_some() || inner.state.fenced_primary {
+                    drop(inner);
+                    self.clear_transferring();
+                    return Err(HaError::Fenced(
+                        "primary was fenced during leadership transfer".to_string(),
+                    ));
+                }
+            }
+            match crate::query_status_tls(
+                &target_addr,
+                &self.token,
+                probe_timeout,
+                self.tls.as_ref(),
+            ) {
+                Ok(status)
+                    if status.node_id == target_id
+                        && status.role == ROLE_STANDBY
+                        && !status.fenced
+                        && status.auto_election
+                        && status.last_index >= old_index
+                        && status.local_lsn >= old_lsn =>
+                {
+                    target_ready = true;
+                    break;
+                }
+                Ok(status) => {
+                    last_reason = format!(
+                        "target {target_id} role={} auto_election={} index={} lsn={} (need index={old_index} lsn={old_lsn})",
+                        status.role_str(),
+                        status.auto_election,
+                        status.last_index,
+                        status.local_lsn
+                    );
+                }
+                Err(err) => last_reason = format!("target {target_id} unreachable: {err}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !target_ready {
+            self.clear_transferring();
+            return Err(HaError::Timeout(format!(
+                "leadership transfer to {target_id} aborted before promotion: {last_reason}"
+            )));
+        }
+        let req = TransferRequest {
+            token: self.token.clone(),
+            leader_id: self.node_id.clone(),
+        };
+        let reply = match crate::send_transfer(&target_addr, &req, self.io_timeout, self.tls.as_ref())
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                self.fence_for_failed_transfer(
+                    target_id,
+                    &format!("send transfer failed: {err}"),
+                );
+                return Err(err);
+            }
+        };
+        if !reply.accepted {
+            self.clear_transferring();
+            return Err(HaError::Rejected(format!(
+                "target {target_id} rejected leadership transfer: {}",
+                reply.message
+            )));
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(status) = crate::query_status_tls(
+                &target_addr,
+                &self.token,
+                probe_timeout,
+                self.tls.as_ref(),
+            ) {
+                if status.node_id == target_id
+                    && status.role == ROLE_PRIMARY
+                    && !status.fenced
+                    && status.epoch > old_epoch
+                {
+                    let mut inner = self.lock();
+                    inner.transferring = None;
+                    let reason = format!(
+                        "leadership transferred to {target_id} at epoch {}; old primary fenced",
+                        status.epoch
+                    );
+                    self.fence_primary_locked(&mut inner, &reason);
+                    return Ok(status);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.fence_for_failed_transfer(
+            target_id,
+            &format!("target did not become primary at higher epoch within {} ms", timeout.as_millis()),
+        );
+        Err(HaError::Timeout(format!(
+            "leadership transfer to {target_id} timed out; old primary fenced"
+        )))
+    }
+
+    fn clear_transferring(&self) {
+        let mut inner = self.lock();
+        inner.transferring = None;
+    }
+
+    fn fence_for_failed_transfer(&self, target_id: &str, detail: &str) {
+        let mut inner = self.lock();
+        inner.transferring = None;
+        let reason = format!("leadership transfer to {target_id} failed: {detail}");
+        self.fence_primary_locked(&mut inner, &reason);
+    }
 }
 
 fn send_error(stream: &mut HaStream, code: u16, msg: &str) {
     let _ = write_frame(stream, MSG_ERROR, &encode_error(code, msg));
+}
+
+pub(crate) fn ha_error_code(err: &HaError) -> u16 {
+    match err {
+        HaError::Fenced(_) => ERR_FENCED,
+        HaError::Quorum(_) => ERR_QUORUM,
+        HaError::Timeout(_) => ERR_QUORUM,
+        HaError::Rejected(msg) if msg.contains("not a member") || msg.contains("not part of") => {
+            ERR_NOT_MEMBER
+        }
+        HaError::Rejected(_) => ERR_BAD_REQUEST,
+        HaError::InvalidArgument(_) | HaError::Protocol(_) => ERR_BAD_REQUEST,
+        HaError::Io(_) | HaError::Corrupt(_) => ERR_INTERNAL,
+    }
 }
 
 fn handle_connection(shared: Arc<PrimaryShared>, stream: TcpStream) {
@@ -433,6 +1161,21 @@ fn handle_connection(shared: Arc<PrimaryShared>, stream: TcpStream) {
             let reply = shared.vote(&req);
             let _ = write_frame(&mut stream, MSG_VOTE_OK, &encode_vote_reply(&reply));
         }
+        MSG_PREVOTE => {
+            let req = match decode_vote(&body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&req.token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let reply = shared.pre_vote(&req);
+            let _ = write_frame(&mut stream, MSG_VOTE_OK, &encode_vote_reply(&reply));
+        }
         MSG_STATUS => {
             let mut dec = Dec::new(&body);
             let token = match dec.str() {
@@ -448,6 +1191,84 @@ fn handle_connection(shared: Arc<PrimaryShared>, stream: TcpStream) {
             }
             let status = shared.status();
             let _ = write_frame(&mut stream, MSG_STATUS_OK, &encode_status_reply(&status));
+        }
+        MSG_MEMBERSHIP_PREPARE | MSG_MEMBERSHIP_COMMIT => {
+            let frame = match decode_membership_frame(&body) {
+                Ok(f) => f,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&frame.token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let reply = if tag == MSG_MEMBERSHIP_PREPARE {
+                shared.prepare_membership(frame.version, &frame.members)
+            } else {
+                shared.commit_membership(frame.version, &frame.members)
+            };
+            match reply {
+                Ok(reply) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        MSG_MEMBERSHIP_OK,
+                        &encode_membership_reply(&reply),
+                    );
+                }
+                Err(err) => send_error(&mut stream, ha_error_code(&err), &err.to_string()),
+            }
+        }
+        MSG_RECONFIG => {
+            let req = match decode_reconfig(&body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&req.token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let result = match req.op {
+                RECONFIG_ADD => shared.add_member(&req.id, &req.addr, req.voter).map(|_| shared.status()),
+                RECONFIG_REMOVE => shared.remove_member(&req.id).map(|_| shared.status()),
+                RECONFIG_DRAIN => shared.drain(),
+                RECONFIG_TRANSFER => shared.promote_other(&req.id),
+                other => Err(HaError::InvalidArgument(format!(
+                    "unknown reconfiguration operation {other}"
+                ))),
+            };
+            match result {
+                Ok(status) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        MSG_RECONFIG_OK,
+                        &encode_status_reply(&status),
+                    );
+                }
+                Err(err) => send_error(&mut stream, ha_error_code(&err), &err.to_string()),
+            }
+        }
+        MSG_TRANSFER => {
+            let req = match decode_transfer(&body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    send_error(&mut stream, ERR_BAD_REQUEST, &msg);
+                    return;
+                }
+            };
+            if let Err(err) = shared.check_auth(&req.token) {
+                send_error(&mut stream, err.code, &err.message);
+                return;
+            }
+            let reply = TransferReply {
+                accepted: false,
+                message: "node is already a primary".to_string(),
+            };
+            let _ = write_frame(&mut stream, MSG_TRANSFER_OK, &encode_transfer_reply(&reply));
         }
         _ => send_error(&mut stream, ERR_BAD_REQUEST, "unknown HA message type"),
     }
@@ -500,20 +1321,13 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
         send_error(&mut stream, err.code, &err.message);
         return;
     }
-    if req.node_id == shared.node_id || !shared.peers.iter().any(|p| p.id == req.node_id) {
-        send_error(
-            &mut stream,
-            ERR_UNKNOWN_NODE,
-            &format!("unknown or invalid replication node id {}", req.node_id),
-        );
-        return;
-    }
     enum JoinAction {
         Resume(JoinReply, u64, Arc<AtomicBool>),
         Snapshot(SnapshotStart, Vec<u8>),
         Error(u16, String),
     }
-    let action = {
+    let mut tried_create = false;
+    let action = loop {
         let mut inner = shared.lock();
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
@@ -534,6 +1348,15 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             inner.state.epoch = req.epoch;
             shared.fence_primary_locked(&mut inner, &reason);
             send_error(&mut stream, ERR_HIGHER_EPOCH, &reason);
+            return;
+        }
+        let members = shared.members_locked(&inner);
+        if req.node_id == shared.node_id || !members.iter().any(|m| m.id == req.node_id) {
+            send_error(
+                &mut stream,
+                ERR_UNKNOWN_NODE,
+                &format!("unknown or non-member replication node id {}", req.node_id),
+            );
             return;
         }
         let current_last_index = inner
@@ -596,7 +1419,10 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             );
             inner.last_error = msg.clone();
             let snapshot = if let Some(snap_meta) = inner.state.snapshot {
-                match read_snapshot_file_with_encryption(&shared.state_dir, shared.encryption.as_ref()) {
+                match read_snapshot_file_with_encryption(
+                    &shared.state_dir,
+                    shared.encryption.as_ref(),
+                ) {
                     Ok(Some((meta, payload)))
                         if meta == snap_meta
                             && meta.index == inner.state.base_index
@@ -626,6 +1452,28 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
                         format!("HA snapshot unreadable: {err}"),
                     ),
                 }
+            } else if !tried_create {
+                drop(inner);
+                tried_create = true;
+                match shared.snapshot_engine.compact(&shared) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {
+                        let mut inner = shared.lock();
+                        inner.last_error = msg.clone();
+                        break JoinAction::Error(
+                            ERR_RESNAPSHOT,
+                            format!("{msg}; snapshot creation deferred (state changed)"),
+                        );
+                    }
+                    Err(err) => {
+                        let mut inner = shared.lock();
+                        inner.last_error = format!("snapshot creation failed: {err}");
+                        break JoinAction::Error(
+                            ERR_INTERNAL,
+                            format!("automatic snapshot creation failed: {err}"),
+                        );
+                    }
+                }
             } else {
                 JoinAction::Error(ERR_RESNAPSHOT, msg)
             };
@@ -633,7 +1481,10 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             match snapshot {
                 JoinAction::Snapshot(start, payload) => {
                     if let Err(err) = send_snapshot(&mut stream, &start, &payload) {
-                        eprintln!("axion-ha primary: snapshot send to {} failed: {err}", req.node_id);
+                        eprintln!(
+                            "axion-ha primary: snapshot send to {} failed: {err}",
+                            req.node_id
+                        );
                     }
                     return;
                 }
@@ -673,7 +1524,7 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             baseline_lsn,
             primary_id: shared.node_id.clone(),
         };
-        JoinAction::Resume(reply, conn_id, stop)
+        break JoinAction::Resume(reply, conn_id, stop);
     };
     let JoinAction::Resume(reply, conn_id, stop) = action else {
         return;
@@ -765,6 +1616,8 @@ fn joined_session(
                     last_index: inner.state.last_index,
                     last_log_epoch: inner.state.last_log_epoch,
                     local_lsn: inner.local_lsn,
+                    membership_version: inner.state.membership_version,
+                    members: shared.members_locked(&inner),
                 }
             };
             if write_frame(&mut stream, MSG_HEARTBEAT, &encode_heartbeat(&hb)).is_err() {
@@ -978,7 +1831,7 @@ impl HaPrimary {
         E: Environment + Send + 'static,
         E::File: Send,
     {
-        let quorum = crate::validate_quorum(&cfg)?;
+        let _static_quorum = crate::validate_quorum(&cfg)?;
         let tls = cfg.tls_settings().build()?;
         let (promote, force_promote) = match &cfg.role {
             HaRole::Primary {
@@ -1032,6 +1885,19 @@ impl HaPrimary {
                 "data directory is already a primary; --promote is only for a standby".to_string(),
             ));
         }
+        let effective_members = crate::effective_members(&cfg.peers, &state);
+        let quorum = crate::validate_membership_config(
+            &effective_members,
+            cfg.auto_election,
+            cfg.sync_replicas,
+        )?;
+        if !crate::member_is_voter(&effective_members, &cfg.node_id) {
+            return Err(HaError::Corrupt(format!(
+                "node {} is not a voter in persisted membership version {}",
+                cfg.node_id, state.membership_version
+            )));
+        }
+        state.pending_membership = None;
         let is_promotion = state.role == ROLE_STANDBY;
         if is_promotion {
             if let Some(p) = state.pending.clone() {
@@ -1065,7 +1931,10 @@ impl HaPrimary {
                 let mut grants = 1usize;
                 let mut max_observed_epoch = state.epoch;
                 let mut denied_reasons = Vec::new();
-                for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
+                for peer in effective_members
+                    .iter()
+                    .filter(|m| m.voter && m.id != cfg.node_id)
+                {
                     let req = VoteRequest {
                         token: token.clone(),
                         candidate_id: cfg.node_id.clone(),
@@ -1317,7 +2186,7 @@ impl HaPrimary {
             node_id: cfg.node_id.clone(),
             token: token.clone(),
             peers: cfg.peers.clone(),
-            quorum,
+            sync_replicas: cfg.sync_replicas,
             quorum_timeout: cfg.quorum_timeout,
             io_timeout: cfg.io_timeout,
             state_dir: cfg.state_dir.clone(),
@@ -1329,6 +2198,10 @@ impl HaPrimary {
             heartbeat_interval: cfg.heartbeat_interval.max(Duration::from_millis(10)),
             leader_lease: cfg.leader_lease,
             encryption: cfg.encryption.clone(),
+            snapshot_engine: Arc::new(EngineSnapshot {
+                engine: Arc::clone(&engine),
+            }),
+            reconfig_lock: Mutex::new(()),
             inner: Mutex::new(PrimaryInner {
                 state,
                 entries,
@@ -1343,10 +2216,18 @@ impl HaPrimary {
                 lease_epoch: 0,
                 lease_persisted_ms: state_lease_expires,
                 lease_renewals: 0,
+                transferring: None,
             }),
             cv: Condvar::new(),
             shutdown: Arc::clone(&shutdown),
         });
+
+        if is_promotion {
+            shared
+                .snapshot_engine
+                .compact(&shared)
+                .map_err(|e| HaError::Io(format!("post-promotion snapshot failed: {e}")))?;
+        }
 
         let local_epoch = {
             let mut inner = shared.lock();
@@ -1357,7 +2238,11 @@ impl HaPrimary {
             epoch
         };
         let probe_timeout = cfg.io_timeout.min(Duration::from_millis(250));
-        for peer in cfg.peers.iter().filter(|p| p.id != cfg.node_id) {
+        let startup_members = {
+            let inner = shared.lock();
+            shared.members_locked(&inner)
+        };
+        for peer in startup_members.iter().filter(|m| m.id != cfg.node_id) {
             if let Ok(status) = crate::query_status_tls(
                 &peer.addr,
                 &token,
@@ -1437,8 +2322,15 @@ impl HaPrimary {
             if probe_shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            let local_epoch = probe_shared.lock().state.epoch;
-            let peer_count = probe_shared.peers.len().saturating_sub(1).max(1);
+            let (local_epoch, members) = {
+                let inner = probe_shared.lock();
+                (
+                    inner.state.epoch,
+                    probe_shared.members_locked(&inner),
+                )
+            };
+            let voter_count = members.iter().filter(|m| m.voter).count().max(1);
+            let peer_count = voter_count.saturating_sub(1).max(1);
             let timeout = if probe_shared.auto_election {
                 (probe_shared.leader_lease / (2 * peer_count as u32))
                     .max(Duration::from_millis(15))
@@ -1446,15 +2338,18 @@ impl HaPrimary {
             } else {
                 Duration::from_millis(250).min(probe_shared.io_timeout)
             };
-            let mut reachable = 1usize;
-            let mut competing_reason: Option<String> = None;
-            for peer in probe_shared
-                .peers
+            let mut reachable = if members
                 .iter()
-                .filter(|p| p.id != probe_shared.node_id)
+                .any(|m| m.id == probe_shared.node_id && m.voter)
             {
+                1usize
+            } else {
+                0
+            };
+            let mut competing_reason: Option<String> = None;
+            for member in members.iter().filter(|m| m.id != probe_shared.node_id) {
                 if let Ok(status) = crate::query_status_tls(
-                    &peer.addr,
+                    &member.addr,
                     &probe_token,
                     timeout,
                     probe_shared.tls.as_ref(),
@@ -1467,14 +2362,14 @@ impl HaPrimary {
                     if competing {
                         competing_reason = Some(format!(
                             "observed peer {} at epoch {} role {}; fencing stale primary epoch {}",
-                            peer.id,
+                            member.id,
                             status.epoch,
                             status.role_str(),
                             local_epoch
                         ));
                         break;
                     }
-                    if status.epoch >= local_epoch {
+                    if member.voter && status.epoch >= local_epoch {
                         reachable += 1;
                     }
                 }
@@ -1491,7 +2386,15 @@ impl HaPrimary {
                 && !inner.state.fenced_primary
             {
                 let now = Instant::now();
-                if reachable >= probe_shared.quorum.majority {
+                let active_quorum = match probe_shared.quorum_locked(&inner) {
+                    Ok(q) => q,
+                    Err(err) => {
+                        let reason = format!("invalid active membership quorum: {err}");
+                        probe_shared.fence_primary_locked(&mut inner, &reason);
+                        continue;
+                    }
+                };
+                if reachable >= active_quorum.majority {
                     let expiry = now + probe_shared.leader_lease;
                     inner.lease_until = Some(expiry);
                     inner.lease_epoch = inner.state.epoch;
@@ -1516,7 +2419,7 @@ impl HaPrimary {
                 } else if !probe_shared.lease_valid_locked(&inner, now) {
                     let reason = format!(
                         "leader lease expired: quorum unreachable ({reachable}/{} voters) after {} ms (primary fenced)",
-                        probe_shared.peers.len(),
+                        active_quorum.voters,
                         probe_shared.leader_lease.as_millis()
                     );
                     probe_shared.fence_primary_locked(&mut inner, &reason);
@@ -1596,6 +2499,40 @@ impl HaPrimary {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Returns the active committed membership (static config when version 0).
+    pub fn membership(&self) -> crate::HaMembership {
+        let inner = self.shared.lock();
+        self.shared.membership_locked(&inner)
+    }
+
+    /// Adds a voter or standby member via a quorum-approved membership change.
+    /// New voters must already be running, caught up, and prepared before commit.
+    pub fn add_member(
+        &self,
+        id: &str,
+        addr: &str,
+        voter: bool,
+    ) -> Result<crate::HaMembership, HaError> {
+        self.shared.add_member(id, addr, voter)
+    }
+
+    /// Removes a member via a quorum-approved membership change. The current
+    /// primary cannot remove itself; transfer leadership or drain first.
+    pub fn remove_member(&self, id: &str) -> Result<crate::HaMembership, HaError> {
+        self.shared.remove_member(id)
+    }
+
+    /// Gracefully drains the primary: persists fencing, rejects new writes, and
+    /// closes replication sessions so auto standbys can elect a successor.
+    pub fn drain(&self) -> Result<NodeStatus, HaError> {
+        self.shared.drain()
+    }
+
+    /// Transfers leadership to a caught-up auto standby and fences the old primary.
+    pub fn promote_other(&self, target_id: &str) -> Result<NodeStatus, HaError> {
+        self.shared.promote_other(target_id)
     }
 
     /// Checkpoints the current committed engine state into a durable HA snapshot,
