@@ -8786,7 +8786,17 @@ impl<E: Environment> TableEngine<E> {
                 }
                 with_source_depth(name, || {
                     let schema = materialized_view_table_schema(&def);
-                    let rows = self.load_materialized_view_rows(&def)?;
+                    // With active row-level filters, evaluate the defining query
+                    // under those filters instead of returning stored rows that may
+                    // have been materialized without them (or for another tenant).
+                    let rows = if filters.is_empty() {
+                        self.load_materialized_view_rows(&def)?
+                    } else {
+                        let stmt = parse_single_query(&def.query_sql)?;
+                        let (_, rows) =
+                            self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+                        rows
+                    };
                     let mut filtered = Vec::with_capacity(rows.len());
                     for row in rows {
                         if row_satisfies_filters(name, &schema, &row, filters)? {
@@ -12663,30 +12673,49 @@ impl<E: Environment> TableEngine<E> {
                 limit,
             } => {
                 let batch = self.changes_since(table.as_deref(), since, limit)?;
-                let rows = batch
-                    .events
-                    .iter()
-                    .map(|event| {
-                        vec![
-                            Value::Int(event.seq as i64),
-                            Value::Text(event.table.clone()),
-                            Value::Text(event.op.as_str().to_string()),
-                            Value::Text(crate::cdc::hex_bytes(&event.row_key)),
-                            event
-                                .old_row
-                                .as_ref()
-                                .map(|row| Value::Text(crate::cdc::json_row(row)))
-                                .unwrap_or(Value::Null),
-                            event
-                                .new_row
-                                .as_ref()
-                                .map(|row| Value::Text(crate::cdc::json_row(row)))
-                                .unwrap_or(Value::Null),
-                            Value::Text(crate::cdc::json_values(&event.old_values)),
-                            Value::Text(crate::cdc::json_values(&event.new_values)),
-                        ]
-                    })
-                    .collect();
+                let mut rows = Vec::with_capacity(batch.events.len());
+                for event in &batch.events {
+                    if !filters.is_empty()
+                        && filters.iter().any(|filter| filter.table == event.table)
+                    {
+                        let schema = self.get_table(&event.table)?;
+                        let mut checked_any = false;
+                        let mut visible = true;
+                        if let Some(row) = &event.old_row {
+                            checked_any = true;
+                            if !row_satisfies_filters(&event.table, &schema, row, filters)? {
+                                visible = false;
+                            }
+                        }
+                        if let Some(row) = &event.new_row {
+                            checked_any = true;
+                            if !row_satisfies_filters(&event.table, &schema, row, filters)? {
+                                visible = false;
+                            }
+                        }
+                        if !checked_any || !visible {
+                            continue;
+                        }
+                    }
+                    rows.push(vec![
+                        Value::Int(event.seq as i64),
+                        Value::Text(event.table.clone()),
+                        Value::Text(event.op.as_str().to_string()),
+                        Value::Text(crate::cdc::hex_bytes(&event.row_key)),
+                        event
+                            .old_row
+                            .as_ref()
+                            .map(|row| Value::Text(crate::cdc::json_row(row)))
+                            .unwrap_or(Value::Null),
+                        event
+                            .new_row
+                            .as_ref()
+                            .map(|row| Value::Text(crate::cdc::json_row(row)))
+                            .unwrap_or(Value::Null),
+                        Value::Text(crate::cdc::json_values(&event.old_values)),
+                        Value::Text(crate::cdc::json_values(&event.new_values)),
+                    ]);
+                }
                 Ok(QueryResult::Rows {
                     columns: vec![
                         ("seq".to_string(), ColumnType::Int),

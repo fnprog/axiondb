@@ -251,6 +251,7 @@ fn statement_kinds(sql: &str) -> Result<Vec<SqlStatementKind>, String> {
                 let keyword = sql[start..i].to_ascii_uppercase();
                 kinds.push(match keyword.as_str() {
                     "SELECT"
+                    | "WITH"
                     | "BEGIN"
                     | "START"
                     | "COMMIT"
@@ -547,8 +548,8 @@ impl PgServerConfig {
             .entry(user.into())
             .or_default()
             .push(RowFilter {
-                table: table.into(),
-                column: column.into(),
+                table: table.into().to_ascii_lowercase(),
+                column: column.into().to_ascii_lowercase(),
                 value,
             });
     }
@@ -564,8 +565,8 @@ impl PgServerConfig {
             .entry(claim.into())
             .or_default()
             .push(ClaimRowPolicy {
-                table: table.into(),
-                column: column.into(),
+                table: table.into().to_ascii_lowercase(),
+                column: column.into().to_ascii_lowercase(),
             });
         self
     }
@@ -577,7 +578,9 @@ impl PgServerConfig {
         table: impl Into<String>,
         column: impl Into<String>,
     ) -> Self {
-        self.tenant_policies.insert(table.into(), column.into());
+        let table = table.into().to_ascii_lowercase();
+        let column = column.into().to_ascii_lowercase();
+        self.tenant_policies.insert(table, column);
         self
     }
 
@@ -772,19 +775,28 @@ impl PgServerConfig {
         {
             return Ok(Vec::new());
         }
-        let mut filters = self
+        // SQL identifiers are normalized to ASCII lowercase; normalize configured
+        // policy table/column names the same way so filters can never be silently missed.
+        let mut filters: Vec<RowFilter> = self
             .row_policies
             .get(&session.user)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut filter| {
+                filter.table = filter.table.to_ascii_lowercase();
+                filter.column = filter.column.to_ascii_lowercase();
+                filter
+            })
+            .collect();
         for (claim, policies) in &self.claim_policies {
             let Some(value) = session.claims.get(claim) else {
                 continue;
             };
             for policy in policies {
                 let filter = RowFilter {
-                    table: policy.table.clone(),
-                    column: policy.column.clone(),
+                    table: policy.table.to_ascii_lowercase(),
+                    column: policy.column.to_ascii_lowercase(),
                     value: Value::Text(value.clone()),
                 };
                 if !filters.contains(&filter) {
@@ -800,22 +812,47 @@ impl PgServerConfig {
             // Tenantless admin sessions manage schema and bypass tenant row filters.
             let bypass = session.role == PgRole::Admin && tenant.is_none();
             if !bypass {
+                let tokens = tokenize_sql(sql)?;
+                let search_query = ident_at(&tokens, 0) == Some("search");
                 let tables = extract_table_refs(sql)?;
-                for referenced in &tables {
-                    let policy = self
-                        .tenant_policies
-                        .iter()
-                        .find(|(table, _)| table.eq_ignore_ascii_case(referenced));
-                    if let Some((table, column)) = policy {
-                        let Some(tenant) = &tenant else {
+                if let Some(tenant) = &tenant {
+                    // Install tenant filters for every protected table so indirect
+                    // SQL (views, materialized views, SEARCH indexes) cannot miss one.
+                    for (table, column) in &self.tenant_policies {
+                        let filter = RowFilter {
+                            table: table.to_ascii_lowercase(),
+                            column: column.to_ascii_lowercase(),
+                            value: Value::Text(tenant.clone()),
+                        };
+                        if !filters.contains(&filter) {
+                            filters.push(filter);
+                        }
+                    }
+                } else {
+                    for referenced in &tables {
+                        if let Some((table, _)) = self
+                            .tenant_policies
+                            .iter()
+                            .find(|(table, _)| table.eq_ignore_ascii_case(referenced))
+                        {
                             return Err(format!(
                                 "permission denied: tenant claim required for table \"{table}\""
                             ));
-                        };
+                        }
+                    }
+                    if search_query {
+                        return Err(
+                            "permission denied: tenant claim required for search queries"
+                                .to_string(),
+                        );
+                    }
+                    // Fail closed for indirect reads (views and SHOW CHANGES): a Null
+                    // equality filter denies every non-null row for protected tables.
+                    for (table, column) in &self.tenant_policies {
                         let filter = RowFilter {
-                            table: table.clone(),
-                            column: column.clone(),
-                            value: Value::Text(tenant.clone()),
+                            table: table.to_ascii_lowercase(),
+                            column: column.to_ascii_lowercase(),
+                            value: Value::Null,
                         };
                         if !filters.contains(&filter) {
                             filters.push(filter);
@@ -1858,7 +1895,9 @@ impl ApiKeyStore {
                 id
             }
             None => loop {
-                state.next_id += 1;
+                state.next_id = state.next_id.checked_add(1).ok_or_else(|| {
+                    ApiKeyError::Storage("API key id space exhausted".to_string())
+                })?;
                 let candidate = format!("key-{:06}", state.next_id);
                 if !state.keys.contains_key(&candidate) {
                     break candidate;
@@ -2077,7 +2116,8 @@ impl ApiKeyStore {
             return Ok(());
         };
         let bytes = serialize_api_key_state(&state, self.iterations);
-        drop(state);
+        // Keep the state lock until the snapshot is durable so an older snapshot cannot
+        // overwrite a newer concurrent create/revoke mutation.
         persist::write_atomic(&path, bytes.as_bytes())
             .map_err(|err| ApiKeyError::Storage(format!("persist {}: {err}", path.display())))
     }
@@ -2304,6 +2344,19 @@ pub fn check_session_sql_permission(session: &PgSession, sql: &str) -> Result<()
     }
     check_sql_permission(session.role, sql)?;
     if !session.table_scopes.is_empty() {
+        let tokens = tokenize_sql(sql)?;
+        if is_unscoped_show_changes(&tokens) {
+            return Err(
+                "permission denied: table-scoped API keys must filter SHOW CHANGES with ON/FROM <table>"
+                    .to_string(),
+            );
+        }
+        if is_unscoped_create_changefeed(&tokens) {
+            return Err(
+                "permission denied: table-scoped API keys must create changefeeds with ON <table>"
+                    .to_string(),
+            );
+        }
         for table in extract_table_refs(sql)? {
             if !scope_allows(&session.table_scopes, &table) {
                 return Err(format!(
@@ -2322,6 +2375,66 @@ pub fn check_session_sql_permission(session: &PgSession, sql: &str) -> Result<()
         }
     }
     Ok(())
+}
+
+fn is_unscoped_show_changes(tokens: &[SqlToken]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if i > 0 && tokens[i - 1] != SqlToken::Punct(';') {
+            i += 1;
+            continue;
+        }
+        if ident_at(tokens, i) == Some("show") && ident_at(tokens, i + 1) == Some("changes") {
+            let stmt_end = tokens[i..]
+                .iter()
+                .position(|token| token == &SqlToken::Punct(';'))
+                .map(|offset| i + offset)
+                .unwrap_or(tokens.len());
+            let mut j = i + 2;
+            let mut has_table = false;
+            while j + 1 < stmt_end {
+                if matches!(ident_at(tokens, j), Some("on") | Some("from"))
+                    && ident_at(tokens, j + 1).is_some()
+                {
+                    has_table = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !has_table {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_unscoped_create_changefeed(tokens: &[SqlToken]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if i > 0 && tokens[i - 1] != SqlToken::Punct(';') {
+            i += 1;
+            continue;
+        }
+        if ident_at(tokens, i) == Some("create") {
+            let mut j = i + 1;
+            if ident_at(tokens, j) == Some("or") && ident_at(tokens, j + 1) == Some("replace") {
+                j += 2;
+            }
+            if ident_at(tokens, j) == Some("changefeed") {
+                let mut k = skip_if_not_exists(tokens, j + 1);
+                if ident_at(tokens, k).is_some() {
+                    k += 1;
+                }
+                if ident_at(tokens, k) != Some("on") || ident_at(tokens, k + 1).is_none() {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2448,7 +2561,7 @@ fn ident_at(tokens: &[SqlToken], idx: usize) -> Option<&str> {
 
 fn parse_table_name(tokens: &[SqlToken], idx: usize) -> Option<(String, usize)> {
     let first = ident_at(tokens, idx)?;
-    if first.is_empty() || is_clause_keyword(first) {
+    if first.is_empty() {
         return None;
     }
     if tokens.get(idx + 1) == Some(&SqlToken::Punct('.')) {
@@ -2539,8 +2652,19 @@ fn skip_balanced(tokens: &[SqlToken], mut idx: usize) -> usize {
     idx
 }
 
-fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+struct CteDef {
+    name: String,
+    /// Index just after the CTE query's closing `)`: references at or after this
+    /// index and before `stmt_end` resolve to the CTE.
+    scope_start: usize,
+    stmt_end: usize,
+}
+
+/// Collects top-level CTE names together with the token range in which each name
+/// is actually in scope. A CTE's own definition is outside its scope (non-recursive
+/// CTEs resolve a self-named table to the base table), and the scope ends at `;`.
+fn collect_cte_defs(tokens: &[SqlToken]) -> Vec<CteDef> {
+    let mut defs = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         if ident_at(tokens, i) != Some("with") {
@@ -2551,6 +2675,11 @@ fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
             i += 1;
             continue;
         }
+        let stmt_end = tokens[i..]
+            .iter()
+            .position(|token| token == &SqlToken::Punct(';'))
+            .map(|offset| i + offset)
+            .unwrap_or(tokens.len());
         let mut j = i + 1;
         if ident_at(tokens, j) == Some("recursive") {
             j += 1;
@@ -2559,7 +2688,7 @@ fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
             let Some(name) = ident_at(tokens, j) else {
                 break;
             };
-            names.insert(name.to_string());
+            let name = name.to_string();
             j += 1;
             if tokens.get(j) == Some(&SqlToken::Punct('(')) {
                 j = skip_balanced(tokens, j);
@@ -2572,22 +2701,27 @@ fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
                 break;
             }
             j = skip_balanced(tokens, j);
+            defs.push(CteDef {
+                name,
+                scope_start: j,
+                stmt_end,
+            });
             if tokens.get(j) == Some(&SqlToken::Punct(',')) {
                 j += 1;
                 continue;
             }
             break;
         }
-        i = j.max(i + 1);
+        i = stmt_end.max(i + 1);
     }
-    names
+    defs
 }
 
 /// Extracts table names referenced by a SQL statement (fail-closed on lex errors).
 pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
     let tokens = tokenize_sql(sql)?;
-    let ctes = collect_cte_names(&tokens);
-    let mut refs = BTreeSet::new();
+    let ctes = collect_cte_defs(&tokens);
+    let mut refs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut create_index = false;
     let mut i = 0usize;
     while i < tokens.len() {
@@ -2603,10 +2737,65 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
         match word {
             "create" => {
                 let mut j = i + 1;
+                if ident_at(&tokens, j) == Some("or") && ident_at(&tokens, j + 1) == Some("replace") {
+                    j += 2;
+                }
                 if ident_at(&tokens, j) == Some("unique") {
                     j += 1;
                 }
+                if ident_at(&tokens, j) == Some("search") && ident_at(&tokens, j + 1) == Some("index") {
+                    let mut k = skip_if_not_exists(&tokens, j + 2);
+                    if ident_at(&tokens, k).is_some() {
+                        k += 1;
+                    }
+                    let mut next_i = k;
+                    while k < tokens.len() && tokens[k] != SqlToken::Punct(';') {
+                        if ident_at(&tokens, k) == Some("on") {
+                            if let Some((table, next)) = parse_table_name(&tokens, k + 1) {
+                                refs.entry(table).or_default().push(k + 1);
+                                next_i = next;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    i = next_i.max(i + 1);
+                    continue;
+                }
                 match ident_at(&tokens, j) {
+                    Some("trigger") => {
+                        let mut k = skip_if_not_exists(&tokens, j + 1);
+                        if ident_at(&tokens, k).is_some() {
+                            k += 1;
+                        }
+                        while k < tokens.len() && tokens[k] != SqlToken::Punct(';') {
+                            if ident_at(&tokens, k) == Some("on") {
+                                if let Some((table, next)) = parse_table_name(&tokens, k + 1) {
+                                    refs.entry(table).or_default().push(k + 1);
+                                    i = next;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if k >= tokens.len() || tokens[k] == SqlToken::Punct(';') {
+                            i = k;
+                        }
+                        continue;
+                    }
+                    Some("changefeed") => {
+                        let mut k = skip_if_not_exists(&tokens, j + 1);
+                        if ident_at(&tokens, k).is_some() {
+                            k += 1;
+                        }
+                        if ident_at(&tokens, k) == Some("on") {
+                            if let Some((table, next)) = parse_table_name(&tokens, k + 1) {
+                                refs.entry(table).or_default().push(k + 1);
+                                i = next;
+                                continue;
+                            }
+                        }
+                    }
                     Some("index") => {
                         create_index = true;
                         j += 1;
@@ -2622,7 +2811,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                         }
                         if ident_at(&tokens, j) == Some("on") {
                             if let Some((table, next)) = parse_table_name(&tokens, j + 1) {
-                                refs.insert(table);
+                                refs.entry(table).or_default().push(j + 1);
                                 i = next;
                                 continue;
                             }
@@ -2632,7 +2821,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                         j += 1;
                         j = skip_if_not_exists(&tokens, j);
                         if let Some((table, next)) = parse_table_name(&tokens, j) {
-                            refs.insert(table);
+                            refs.entry(table).or_default().push(j);
                             i = next;
                             continue;
                         }
@@ -2646,7 +2835,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                     Some("table") => {
                         let k = skip_if_not_exists(&tokens, j + 1);
                         if let Some((table, next)) = parse_table_name(&tokens, k) {
-                            refs.insert(table);
+                            refs.entry(table).or_default().push(k);
                             i = next;
                             continue;
                         }
@@ -2664,7 +2853,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                 }
                 let k = skip_if_not_exists(&tokens, j);
                 if let Some((table, next)) = parse_table_name(&tokens, k) {
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(k);
                     i = next;
                     continue;
                 }
@@ -2675,7 +2864,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                     continue;
                 }
                 if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(i + 1);
                     let mut j = next;
                     if tokens.get(j) == Some(&SqlToken::Punct('(')) {
                         j = skip_balanced(&tokens, j);
@@ -2696,7 +2885,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
             "insert" => {
                 if ident_at(&tokens, i + 1) == Some("into") {
                     if let Some((table, next)) = parse_table_name(&tokens, i + 2) {
-                        refs.insert(table);
+                        refs.entry(table).or_default().push(i + 2);
                         i = next;
                         continue;
                     }
@@ -2704,7 +2893,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
             }
             "update" => {
                 if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(i + 1);
                     i = next;
                     continue;
                 }
@@ -2712,7 +2901,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
             "delete" => {
                 if ident_at(&tokens, i + 1) == Some("from") {
                     if let Some((table, next)) = parse_table_name(&tokens, i + 2) {
-                        refs.insert(table);
+                        refs.entry(table).or_default().push(i + 2);
                         i = next;
                         continue;
                     }
@@ -2727,7 +2916,7 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                     let Some((table, next)) = parse_table_name(&tokens, j) else {
                         break;
                     };
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(j);
                     j = next;
                     if ident_at(&tokens, j) == Some("as") && ident_at(&tokens, j + 1).is_some() {
                         j += 2;
@@ -2747,14 +2936,14 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
             }
             "join" => {
                 if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(i + 1);
                     i = next;
                     continue;
                 }
             }
             "on" if create_index => {
                 if let Some((table, next)) = parse_table_name(&tokens, i + 1) {
-                    refs.insert(table);
+                    refs.entry(table).or_default().push(i + 1);
                     i = next;
                     create_index = false;
                     continue;
@@ -2765,21 +2954,46 @@ pub fn extract_table_refs(sql: &str) -> Result<Vec<String>, String> {
                     let j = i + 2;
                     if matches!(ident_at(&tokens, j), Some("from") | Some("on")) {
                         if let Some((table, next)) = parse_table_name(&tokens, j + 1) {
-                            refs.insert(table);
+                            refs.entry(table).or_default().push(j + 1);
                             i = next;
                             continue;
                         }
                     }
+                } else if ident_at(&tokens, i + 1) == Some("changes") {
+                    let mut j = i + 2;
+                    while j < tokens.len() && tokens[j] != SqlToken::Punct(';') {
+                        if matches!(ident_at(&tokens, j), Some("on") | Some("from")) {
+                            if let Some((table, next)) = parse_table_name(&tokens, j + 1) {
+                                refs.entry(table).or_default().push(j + 1);
+                                j = next;
+                                continue;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    Ok(refs
-        .into_iter()
-        .filter(|name| !ctes.contains(name) && !name.is_empty())
-        .collect())
+    let mut out = BTreeSet::new();
+    for (name, positions) in refs {
+        if name.is_empty() {
+            continue;
+        }
+        let is_cte_only = positions.iter().all(|&pos| {
+            ctes.iter().any(|cte| {
+                cte.name == name && pos >= cte.scope_start && pos < cte.stmt_end
+            })
+        });
+        if !is_cte_only {
+            out.insert(name);
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// Extracts index names referenced by CREATE/DROP INDEX statements.
@@ -2791,10 +3005,18 @@ pub fn extract_index_refs(sql: &str) -> Result<Vec<String>, String> {
         match ident_at(&tokens, i) {
             Some("create") => {
                 let mut j = i + 1;
+                if ident_at(&tokens, j) == Some("or") && ident_at(&tokens, j + 1) == Some("replace") {
+                    j += 2;
+                }
                 if ident_at(&tokens, j) == Some("unique") {
                     j += 1;
                 }
-                if ident_at(&tokens, j) == Some("index") {
+                if ident_at(&tokens, j) == Some("search") && ident_at(&tokens, j + 1) == Some("index") {
+                    let j = skip_if_not_exists(&tokens, j + 2);
+                    if let Some((name, _)) = parse_table_name(&tokens, j) {
+                        refs.insert(name);
+                    }
+                } else if ident_at(&tokens, j) == Some("index") {
                     j += 1;
                     j = skip_if_not_exists(&tokens, j);
                     if let Some((name, _)) = parse_table_name(&tokens, j) {
@@ -2803,8 +3025,34 @@ pub fn extract_index_refs(sql: &str) -> Result<Vec<String>, String> {
                 }
             }
             Some("drop") => {
-                if ident_at(&tokens, i + 1) == Some("index") {
-                    let j = skip_if_not_exists(&tokens, i + 2);
+                let j = i + 1;
+                if ident_at(&tokens, j) == Some("search") && ident_at(&tokens, j + 1) == Some("index") {
+                    let k = skip_if_not_exists(&tokens, j + 2);
+                    if let Some((name, _)) = parse_table_name(&tokens, k) {
+                        refs.insert(name);
+                    }
+                } else if ident_at(&tokens, j) == Some("index") {
+                    let k = skip_if_not_exists(&tokens, j + 1);
+                    if let Some((name, _)) = parse_table_name(&tokens, k) {
+                        refs.insert(name);
+                    }
+                }
+            }
+            Some("search") => {
+                if i > 0
+                    && matches!(ident_at(&tokens, i - 1), Some("create") | Some("drop"))
+                {
+                    // CREATE/DROP SEARCH INDEX handled on the leading keyword.
+                    i += 1;
+                    continue;
+                }
+                if ident_at(&tokens, i + 1) == Some("refresh") {
+                    let j = i + 2;
+                    if let Some((name, _)) = parse_table_name(&tokens, j) {
+                        refs.insert(name);
+                    }
+                } else {
+                    let j = i + 1;
                     if let Some((name, _)) = parse_table_name(&tokens, j) {
                         refs.insert(name);
                     }
@@ -2824,6 +3072,11 @@ mod tests {
     #[test]
     fn test_rbac_statement_classifier_and_denials() {
         assert!(check_sql_permission(PgRole::ReadOnly, "SELECT 1;").is_ok());
+        assert!(check_sql_permission(
+            PgRole::ReadOnly,
+            "WITH x AS (SELECT 1) SELECT * FROM x;"
+        )
+        .is_ok());
         assert!(check_sql_permission(PgRole::ReadOnly, "/* note ; */ SELECT ';' AS s;").is_ok());
         assert!(check_sql_permission(PgRole::ReadOnly, "INSERT INTO t VALUES (1);").is_err());
         assert!(
@@ -3261,6 +3514,27 @@ mod tests {
         assert!(ApiKeyStore::load_or_create_file(&path, 64).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_key_auto_id_overflow_fails_closed_without_panic() {
+        let mut env = axion_hal::SimEnv::new(99, axion_hal::FaultConfig::lossless());
+        let json = format!(
+            "{{\"version\":1,\"next_id\":{},\"iterations\":1,\"keys\":[]}}",
+            u64::MAX
+        );
+        {
+            use axion_hal::StorageFile;
+            let mut file = env.open_file("keys.json").unwrap();
+            file.write_all_at(0, json.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let store = ApiKeyStore::load(&mut env, "keys.json").unwrap();
+        let err = store
+            .create(ApiKeySpec::new("u", PgRole::ReadOnly))
+            .unwrap_err();
+        assert!(matches!(err, ApiKeyError::Storage(_)), "{err:?}");
+        assert!(store.is_empty());
     }
 
 }
