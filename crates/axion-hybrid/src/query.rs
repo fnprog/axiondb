@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_schema::{cmp_value, ColumnType, TableSchema, Value};
+use axion_schema::{cmp_value, ColumnDef, ColumnType, TableSchema, Value};
 
 pub use axion_columnar::{AggFunc, ColumnBatch, ColumnPredicate, FilterExpr, SortKey};
 
@@ -12,18 +12,22 @@ use crate::error::{HybridError, HybridResult};
 /// Read-path selection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadConsistency {
-    /// Use the columnar projection when fresh and valid; otherwise transparently scan rows.
+    /// Use the fresh warm columnar projection, else a fresh cold lakehouse snapshot, else scan rows.
     Auto,
     /// Always scan the hot row store through `TableEngine`.
     Row,
-    /// Require a fresh columnar projection; return an error instead of falling back.
+    /// Require a fresh warm columnar projection; return an error instead of falling back.
     Columnar,
+    /// Require a fresh cold lakehouse snapshot (feature `lakehouse`); never falls back.
+    Cold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadPath {
     Row,
     Columnar,
+    /// Feature-gated versioned lakehouse cold tier (`lakehouse` feature).
+    Cold,
 }
 
 /// Deterministic analytical query over a table.
@@ -40,6 +44,12 @@ pub struct AnalyticalQuery {
     pub aggregates: Vec<AggFunc>,
     pub order_by: Vec<SortKey>,
     pub limit: Option<usize>,
+    /// SQL `OFFSET n` applied after ordering/dedup and before `LIMIT`.
+    pub offset: usize,
+    /// SQL `SELECT DISTINCT` over output rows (applied after ordering and before offset/limit).
+    pub distinct: bool,
+    /// SQL `HAVING` over aggregate output columns `[group_by..., aggregates...]`.
+    pub having: Option<FilterExpr>,
 }
 
 impl AnalyticalQuery {
@@ -92,6 +102,10 @@ pub enum RouteReason {
     SqlIneligible,
     /// Row-level security / row filters require authoritative row execution.
     RowFilters,
+    /// A fresh cold lakehouse snapshot served the read.
+    ColdFresh,
+    /// The cold lakehouse snapshot failed verification/read and Auto fell back.
+    ColdCorrupt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +305,23 @@ pub(crate) fn validate_query(
         projection = selected;
     }
 
+    if let Some(having) = &query.having {
+        if !aggregation {
+            return Err(HybridError::InvalidQuery(
+                "having is only valid for aggregate queries".to_string(),
+            ));
+        }
+        let mut cols = BTreeSet::new();
+        filter_columns(having, &mut cols)?;
+        for col in cols {
+            if col >= output_columns.len() {
+                return Err(HybridError::InvalidQuery(format!(
+                    "having column index {col} out of bounds for {} output columns",
+                    output_columns.len()
+                )));
+            }
+        }
+    }
     for key in &query.order_by {
         if key.col >= output_columns.len() {
             return Err(HybridError::InvalidQuery(format!(
@@ -497,10 +528,60 @@ pub(crate) fn sort_rows(rows: &mut [Vec<Value>], keys: &[SortKey]) {
     }
 }
 
-pub(crate) fn apply_limit(rows: &mut Vec<Vec<Value>>, limit: Option<usize>) {
+pub(crate) fn dedup_rows_preserve(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut seen: BTreeSet<Vec<Value>> = BTreeSet::new();
+    rows.into_iter()
+        .filter(|row| seen.insert(row.clone()))
+        .collect()
+}
+
+pub(crate) fn apply_offset_limit(
+    rows: &mut Vec<Vec<Value>>,
+    offset: usize,
+    limit: Option<usize>,
+) {
+    if offset >= rows.len() {
+        rows.clear();
+    } else if offset > 0 {
+        rows.drain(..offset);
+    }
     if let Some(k) = limit {
         rows.truncate(k);
     }
+}
+
+/// Synthetic schema for evaluating `HAVING` filters over output columns.
+pub(crate) fn output_table_schema(columns: &[(String, ColumnType)]) -> TableSchema {
+    TableSchema {
+        id: 0,
+        name: "having".to_string(),
+        columns: columns
+            .iter()
+            .map(|(name, col_type)| ColumnDef {
+                name: name.clone(),
+                col_type: *col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+            })
+            .collect(),
+        pk_idx: 0,
+        indexes: Vec::new(),
+        next_index_id: 0,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        valid_time: None,
+    }
+}
+
+pub(crate) fn filter_output_row(
+    schema: &TableSchema,
+    row: &[Value],
+    expr: &FilterExpr,
+) -> bool {
+    row_matches_filter(schema, row, expr)
 }
 
 #[derive(Debug, Clone)]
@@ -666,9 +747,6 @@ pub(crate) fn row_eval_aggregate(
             }
         }
         out_rows.push(states.into_iter().map(AggState::finish).collect());
-        if query.limit == Some(0) {
-            out_rows.clear();
-        }
     } else {
         let mut groups: BTreeMap<Vec<Value>, Vec<AggState>> = BTreeMap::new();
         for row in selected {
@@ -691,8 +769,15 @@ pub(crate) fn row_eval_aggregate(
             out_rows.push(row);
         }
     }
+    if let Some(having) = &query.having {
+        let output_schema = output_table_schema(&meta.output_columns);
+        out_rows.retain(|row| filter_output_row(&output_schema, row, having));
+    }
+    if query.distinct {
+        out_rows = dedup_rows_preserve(out_rows);
+    }
     sort_rows(&mut out_rows, &meta.order_by);
-    apply_limit(&mut out_rows, query.limit);
+    apply_offset_limit(&mut out_rows, query.offset, query.limit);
     out_rows
 }
 
@@ -717,7 +802,10 @@ pub(crate) fn row_eval_rows(
         );
     }
     sort_rows(&mut out, &meta.order_by);
-    apply_limit(&mut out, query.limit);
+    if query.distinct {
+        out = dedup_rows_preserve(out);
+    }
+    apply_offset_limit(&mut out, query.offset, query.limit);
     out
 }
 

@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2021"
 description = "HybridTable: row TableEngine plus materialized .axcol columnar projections for AxionDB"
 
+[features]
+default = []
+lakehouse = ["dep:axion-lakehouse"]
+parquet = ["lakehouse", "dep:axion-arrow", "axion-arrow/parquet"]
+
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-columnar = { path = "../axion-columnar" }
+axion-lakehouse = { path = "../axion-lakehouse", optional = true }
+axion-arrow = { path = "../axion-arrow", optional = true }

@@ -780,6 +780,37 @@ SQL routing is a conservative parser subset that falls back to row SQL for anyth
 caching, concurrency, joins, row-group pruning, or Parquet/lakehouse cold tier is included.
 Treat numbers as a prototype baseline, not a DuckDB/DataFusion envelope claim.
 
+### 4.3.1 `feat/hybrid3` extension run (SQL routing gains + lakehouse cold tier)
+
+Additional release run on the same host/command shape with `--features lakehouse` and
+`--seed 42`, `--rows 10000 --repeat 10` and `--rows 100000 --repeat 5`, extending the benchmark
+with `sql_or_not_filter`, `sql_distinct_offset`, `sql_group_having`, and a cold-tier
+`refresh_cold`/verify/`ReadConsistency::Cold` SQL case (every SQL shape asserted to return
+`ReadPath::Columnar`/`ReadPath::Cold` and identical columns/rows/checksums against row SQL; all
+lakehouse cold snapshots passed `verify_cold()`). New SQL rows (p50 microsecond timings):
+
+| Rows | SQL workload | Result rows | Row SQL p50 | Hybrid SQL p50 | p50 speedup |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | `sql_or_not_filter` (`(grp=7 OR grp=8) AND NOT (val<100000)`) | 100 | 823 | 336 | 2.45x |
+| 10,000 | `sql_distinct_offset` (`SELECT DISTINCT grp ... LIMIT 10 OFFSET 5`) | 10 | 2,411 | 2,011 | 1.20x |
+| 10,000 | `sql_group_having` (`GROUP BY grp HAVING COUNT(*)>100 ... LIMIT 10`) | 10 | 794 | 503 | 1.58x |
+| 100,000 | `sql_or_not_filter` | 100 | 15,431 | 5,208 | 2.96x |
+| 100,000 | `sql_distinct_offset` | 10 | 42,708 | 24,413 | 1.75x |
+| 100,000 | `sql_group_having` | 10 | 12,989 | 6,806 | 1.91x |
+
+Original warm workloads in this run retained the same shape of separation (10k p50 row vs col:
+`filter_projection` 1,007/397 us, `group_by_aggregate` 1,693/587, `global_filtered_aggregate`
+929/297, `top_k_100` 2,806/593; 100k: 21,431/5,659, 23,981/7,473, 17,638/4,506, 48,582/8,549).
+Incremental append of 1,000 ordered rows: 10k `refresh_incremental` 0.72 ms with a 67,799-byte
+delta vs 3.88 ms full compaction (5.43x); 100k 0.84 ms vs 50.01 ms (59.21x). Cold tier on the
+same 11k/101k-row snapshots: `refresh_cold` 8.53 ms / 88.73 ms; cold-routed HAVING aggregate
+query p50 3,327 us vs row SQL 1,001 us at 10k and 41,317 us vs 13,388 us at 100k (0.30x/0.32x)
+because the prototype cold reader decodes every lakehouse segment and materializes rows per
+query without cold caching or zone-map pushdown. Cold results are checksum-equal to row SQL and
+are documented as a versioned persistence/time-travel/rebuild tier, not a hot-latency win yet.
+Correctness/limitations apply as in [docs/hybrid-table.md](hybrid-table.md); cold p50 is measured
+on tmpfs with all data hot in page cache and should be treated as a prototype baseline.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

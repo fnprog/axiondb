@@ -1,6 +1,6 @@
 # AxionDB Adaptive / Compiled Database Plan
 
-Status: Phase 0/1 embedded facade + manifest core, unified server/profile surface, hybrid row/columnar `HybridTable` prototype (including conservative SQL routing/incremental segments), and schema/workload compiler (`axion-compiler`, optional `axion` `compiler` facade feature, `axion compile --manifest-*`/`axion manifest validate`/`axion schema apply` CLI integration) are implemented (2026-12-25; see `docs/facade.md`, `docs/hybrid-table.md`, `docs/compiler.md`). `axion::AxionServer` shares one disk `TableEngine<OsEnv>` across PGWire, optional SQL HTTP, and admin; `axion serve` accepts strict `profile`/`sql_http_*` config. Optional analytics/search/sync/HA crates remain feature-gated adapters; planner/executor wiring for HybridTable into normal SQL, online advisor execution, lakehouse serving integration, and cluster phases remain planned.
+Status: Phase 0/1 embedded facade + manifest core, unified server/profile surface, hybrid row/columnar `HybridTable` prototype (conservative SQL routing/incremental segments, feature-gated lakehouse cold tier/Parquet export, auto-refresh/compaction, extended SQL predicates/DISTINCT/OFFSET/HAVING), and schema/workload compiler (`axion-compiler`, optional `axion` `compiler` facade feature, `axion compile --manifest-*`/`manifest validate`/`schema apply` CLI integration) are implemented (2026-12-25; see `docs/facade.md`, `docs/hybrid-table.md`, `docs/compiler.md`). `axion::AxionServer` shares one disk `TableEngine<OsEnv>` across PGWire, optional SQL HTTP, and admin; `axion serve` accepts strict `profile`/`sql_http_*` config. Optional analytics/search/sync/HA crates remain feature-gated adapters; planner/executor wiring for HybridTable into normal SQL, online advisor execution, lakehouse serving integration, and cluster phases remain planned.
 Inputs: `GOAL.md`, `TOGET.md`, `docs/architecture.md`, benchmark and durability reports in `docs/`.
 
 ## 1. North Star
@@ -275,23 +275,28 @@ Availability must be designed into the table/catalog/log contracts from day one,
   stays dependency-free and within latency/memory budgets; no regressions in existing tests.
 
 ### Phase 2 — Unified HTAP table + analytics tier
-- **Status (2026-12-25)**: prototype `HybridTable` in `crates/axion-hybrid` (std-only,
-  deterministic): row `TableEngine` + checksummed `.axcol` segments/manifests (v2 multi-segment
-  with per-column zone maps, v1 read compatibility), all seven column types/NULLs,
-  history-sequence/schema/row-count staleness with corrupt/stale row fallback, explicit/auto
-  `after_changes`/`interval_ticks` refresh (`refresh_adaptive`), incremental ordered-append
-  delta segments via `TableEngine::history_after` + compaction, projection pushdown, zone-map
-  segment pruning, vectorized filter/aggregate/top-K, conservative SQL `SELECT` routing
-  (`plan_sql`/`query_sql` with explicit `Row`/`Columnar` path, reason, fallback reason,
-  row-filter/RLS and strict error semantics), `prepare_select` routing helper, independent row
-  oracle verification, and a release row-vs-columnar + row-SQL-vs-hybrid-SQL benchmark
-  (10k/100k rows, 2.5x–4.9x analytical p50 wins, 2.0x–6.7x SQL routed p50 wins, incremental
-  append refresh vs full compaction measured; see [hybrid-table.md](hybrid-table.md) and
+- **Status (2026-12-25, `feat/hybrid3`)**: prototype `HybridTable` in `crates/axion-hybrid`
+  (default std-only/deterministic; off-by-default `lakehouse`/`parquet` features): row
+  `TableEngine` + checksummed `.axcol` segments/manifests (v2 multi-segment with per-column zone
+  maps, v1 read compatibility), all seven column types/NULLs, history-sequence/schema/row-count
+  staleness with corrupt/stale row fallback, explicit/auto `after_changes`/`interval_ticks`
+  refresh + `auto_refresh` write-time incremental maintenance/repair and compaction heuristics
+  (`RefreshPolicy::auto`, `compact_if_needed`, `stats()`), incremental ordered-append delta
+  segments via `TableEngine::history_after` + compaction, projection pushdown, zone-map segment
+  pruning, vectorized filter/aggregate/top-K, conservative SQL `SELECT` routing now supporting
+  `OR`/`NOT`/parentheses, `DISTINCT`, `OFFSET`, `HAVING` (selected aggregates), multi-column
+  `GROUP BY`, and `LIMIT`/`OFFSET` ordering with explicit `Row`/`Columnar`/`Cold` path and
+  fallback reason semantics, feature-gated versioned lakehouse cold tier (`refresh_cold` diff
+  append/upsert/delete, schema evolution `add_column`, incompatible-schema/corrupt rebuild,
+  `cold_status`/`verify_cold`, branch/tag/time-travel snapshot reads, `ReadConsistency::Cold`,
+  optional Parquet snapshot export), independent row oracle verification, and an extended
+  release benchmark (10k/100k rows, warm row/columnar + SQL routing wins, incremental append
+  vs full compaction, cold export/read; see [hybrid-table.md](hybrid-table.md) and
   [benchmarks-and-status.md](benchmarks-and-status.md#43-hybridtable-row-vs-columnar-projection-and-sql-routing-axion-hybrid)).
   Remaining for this phase: broad SQL planner/DataFusion integration, row-group/late
-  materialization pruning, lakehouse/Parquet cold-tier wiring (exact hook in
-  `docs/hybrid-table.md`), background/async materializer, hybrid time-travel/snapshot semantics
-  across tiers, and search/vector transactional maintenance.
+  materialization and cold zone-map/aggregate pushdown, background/async materializer, cold
+  retention/GC, hybrid planner wiring into normal SQL, and search/vector transactional
+  maintenance.
 - Implement `HybridTable` over `TableEngine` hot row + `.axcol`/Columnar/Lakehouse cold/warm
   segments; row→columnar projections/materialization via commit LSN; SQL planner chooses
   columnar/DataFusion/row paths with projection/predicate pushdown, zone maps, late
@@ -412,19 +417,8 @@ all queues/caches/retention bounded and observable; large sorts/joins spill or s
    `ReplicationLog`, `Capability`; add manifest encode/decode/versioning skeleton.
 3. Add `profile` resolution in `axion serve`/library (compile-time feature check + runtime config
    JSON) and unify config schema with docs/generated help.
-4. **Done (prototype):** `HybridTable` row + `.axcol` columnar scan/filter/aggregate/top-K
-   behind one query path with manifest freshness/fallback, oracle, and benchmark
-   (`crates/axion-hybrid`, [docs/hybrid-table.md](hybrid-table.md)); lakehouse batch path and
-   SQL planner routing remain.
-5. **Done (prototype + facade/CLI integration):** `axion-compiler` emits deterministic
-   `AxionManifest` from `.axion` (and SQL DDL) with PK/unique/secondary/specialized index
-   descriptors, layout/projection/policy/replication/tiering/retention metadata, defaults,
-   generated Rust, capability checks, manifest application to `TableEngine`, and a
-   deterministic advisor heuristic; facade `compiler` feature (`open_with_manifest`,
-   `apply_manifest`, `validate_manifest`) and CLI `compile --manifest-out/--manifest-stdout`,
-   `manifest validate`, `schema apply` are wired (`crates/axion-compiler`, `crates/axion`,
-   `crates/axion-cli`, [docs/compiler.md](compiler.md)); planner wiring and online advisor
-   execution remain.
+4. **Done (prototype + cold tier/SQL extensions):** `HybridTable` row + `.axcol` columnar scan/filter/aggregate/top-K/distinct/offset/having behind one SQL/analytical path with manifest freshness/fallback, auto-refresh/compaction/stats, oracle, extended benchmark, and feature-gated versioned lakehouse cold tier/time-travel/Parquet export (`crates/axion-hybrid`, [docs/hybrid-table.md](hybrid-table.md)); planner/executor wiring into normal SQL and lakehouse serving integration remain.
+5. **Done (prototype + facade/CLI integration):** `axion-compiler` emits deterministic `AxionManifest` from `.axion` (and SQL DDL) with PK/unique/secondary/specialized index descriptors, layout/projection/policy/replication/tiering/retention metadata, defaults, generated Rust, capability checks, manifest application to `TableEngine`, and a deterministic advisor heuristic; facade `compiler` feature (`open_with_manifest`, `apply_manifest`, `validate_manifest`) and CLI `compile --manifest-out/--manifest-stdout`, `manifest validate`, `schema apply` are wired (`crates/axion-compiler`, `crates/axion`, `crates/axion-cli`, [docs/compiler.md](compiler.md)); planner wiring and online advisor execution remain.
 6. Availability contract PR: wrap `axion-ha` behind `ReplicationLog`/`AvailabilityFabric`,
    list concrete gap issues (TLS, snapshot streaming/log compaction, auto election, encrypted
    dir HA, read consistency) with tests-first plan.

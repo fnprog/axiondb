@@ -337,6 +337,7 @@ fn auto_refresh_after_changes_and_interval() {
     let policy = RefreshPolicy {
         after_changes: Some(2),
         interval_ticks: None,
+        ..RefreshPolicy::default()
     };
     let mut hybrid = HybridTable::open_with_policy(env, "db", "t", policy).unwrap();
     hybrid
@@ -371,6 +372,7 @@ fn auto_refresh_after_changes_and_interval() {
     hybrid.set_policy(RefreshPolicy {
         after_changes: None,
         interval_ticks: Some(50),
+        ..RefreshPolicy::default()
     });
     hybrid
         .execute_sql("UPDATE t SET v = 33 WHERE id = 3;")
@@ -385,6 +387,7 @@ fn auto_refresh_after_changes_and_interval() {
     let policy = RefreshPolicy {
         after_changes: None,
         interval_ticks: Some(50),
+        ..RefreshPolicy::default()
     };
     let mut hybrid = HybridTable::open_with_policy(env, "db", "t2", policy).unwrap();
     hybrid
@@ -409,6 +412,7 @@ fn auto_refresh_after_changes_and_interval() {
         RefreshPolicy {
             after_changes: None,
             interval_ticks: Some(50),
+            ..RefreshPolicy::default()
         },
     )
     .unwrap();
@@ -877,6 +881,44 @@ fn analytical_oracle_matrix_filters_aggregates_topk_and_sql() {
             },
         ),
         (
+            "distinct_offset_nonalias",
+            AnalyticalQuery {
+                projection: Some(vec!["grp".into(), "grp2".into(), "label".into()]),
+                filter: Some(FilterExpr::Pred(ColumnPredicate::IsNotNull(label_col))),
+                order_by: vec![SortKey::asc(0), SortKey::desc(2)],
+                distinct: true,
+                offset: 2,
+                limit: Some(9),
+                ..AnalyticalQuery::default()
+            },
+        ),
+        (
+            "grouped_having_distinct_offset",
+            AnalyticalQuery {
+                group_by: vec![grp_col],
+                aggregates: vec![AggFunc::Count, AggFunc::Sum(val_col), AggFunc::Avg(score_col)],
+                having: Some(FilterExpr::And(vec![
+                    FilterExpr::Pred(ColumnPredicate::Gt(1, Value::Int(1))),
+                    FilterExpr::Pred(ColumnPredicate::IsNotNull(2)),
+                ])),
+                order_by: vec![SortKey::asc(0)],
+                distinct: true,
+                offset: 1,
+                limit: Some(3),
+                ..AnalyticalQuery::default()
+            },
+        ),
+        (
+            "global_having_false_and_true",
+            AnalyticalQuery {
+                aggregates: vec![AggFunc::Count, AggFunc::Sum(score_col)],
+                distinct: true,
+                offset: 0,
+                limit: Some(1),
+                ..AnalyticalQuery::default()
+            },
+        ),
+        (
             "limit_zero",
             AnalyticalQuery {
                 limit: Some(0),
@@ -1309,6 +1351,24 @@ fn sql_routing_parity_across_types_nulls_filters_aggregates_and_limits() {
         "SELECT COUNT(*) FROM mix LIMIT 0;",
         "SELECT grp FROM mix WHERE grp IS NOT NULL GROUP BY grp ORDER BY grp DESC;",
         "SELECT COUNT(*) FROM mix WHERE b IS NOT NULL;",
+        "SELECT DISTINCT grp FROM mix ORDER BY grp;",
+        "SELECT id FROM mix WHERE grp = 1 OR i = 2 ORDER BY id;",
+        "SELECT id FROM mix WHERE NOT (grp = 1) ORDER BY id;",
+        "SELECT id FROM mix LIMIT 4 OFFSET 2;",
+        "SELECT id, i FROM mix ORDER BY id LIMIT 5 OFFSET 3;",
+        "SELECT id FROM mix ORDER BY id OFFSET 20;",
+        "SELECT DISTINCT grp, i FROM mix WHERE i IS NOT NULL ORDER BY grp DESC, i ASC LIMIT 10 OFFSET 2;",
+        "SELECT DISTINCT grp, COUNT(*) FROM mix GROUP BY grp ORDER BY grp;",
+        "SELECT grp, b, COUNT(*), SUM(i) FROM mix WHERE b IS NOT NULL GROUP BY grp, b ORDER BY grp, b;",
+        "SELECT grp, COUNT(*), SUM(i) FROM mix GROUP BY grp HAVING COUNT(*) > 2 ORDER BY grp;",
+        "SELECT grp, COUNT(*), SUM(i), AVG(f) FROM mix WHERE i IS NOT NULL GROUP BY grp HAVING SUM(i) > 0 AND AVG(f) IS NOT NULL ORDER BY grp;",
+        "SELECT COUNT(*) FROM mix HAVING COUNT(*) >= 10;",
+        "SELECT COUNT(*) FROM mix HAVING COUNT(*) > 1000;",
+        "SELECT grp, COUNT(*), SUM(i) FROM mix GROUP BY grp HAVING grp IS NOT NULL AND (COUNT(*) >= 2 OR SUM(i) < 0) ORDER BY grp;",
+        "SELECT id, grp, i FROM mix WHERE (grp = 1 OR i = 2) AND NOT (t IS NULL) ORDER BY id;",
+        "SELECT id, grp FROM mix WHERE NOT (grp = 1) OR grp IS NULL ORDER BY id LIMIT 12 OFFSET 1;",
+        "SELECT id, i FROM mix WHERE NOT (i > 0 AND grp = 2) ORDER BY id;",
+        "SELECT grp, COUNT(*) FROM mix GROUP BY grp ORDER BY grp LIMIT 2 OFFSET 1;",
     ];
     let mut columnar_count = 0;
     for sql in &sqls {
@@ -1339,13 +1399,14 @@ fn sql_routing_parity_across_types_nulls_filters_aggregates_and_limits() {
 
     // Ineligible shapes fall back to the authoritative row SQL engine with explicit reasons.
     let fallback_sqls = vec![
-        "SELECT DISTINCT grp FROM mix ORDER BY grp;",
-        "SELECT id FROM mix WHERE grp = 1 OR i = 2 ORDER BY id;",
-        "SELECT id FROM mix WHERE NOT (grp = 1) ORDER BY id;",
         "SELECT COUNT(grp) FROM mix;",
         "SELECT id FROM mix ORDER BY grp, id LIMIT 5;",
-        "SELECT id FROM mix LIMIT 4 OFFSET 2;",
         "SELECT id + 1 FROM mix ORDER BY id LIMIT 3;",
+        "SELECT id AS x FROM mix ORDER BY id LIMIT 3;",
+        "SELECT id FROM mix m ORDER BY id LIMIT 3;",
+        "SELECT id FROM mix WHERE id IN (1, 2) ORDER BY id;",
+        "SELECT grp, COUNT(*) FROM mix GROUP BY grp HAVING SUM(i) > 0;",
+        "SELECT id FROM mix WHERE id = 1 OR id BETWEEN 2 AND 3;",
     ];
     for sql in &fallback_sqls {
         let plan = hybrid.plan_sql(sql).unwrap();
@@ -1675,4 +1736,111 @@ fn zone_map_pruning_skips_non_matching_corrupt_segment_and_tamper_repairs() {
     assert_eq!(auto.rows, query_rows(&mut hybrid, overlap_sql));
     hybrid.refresh().unwrap();
     assert!(hybrid.verify_projection().unwrap().matches);
+}
+
+#[test]
+fn auto_refresh_incremental_writes_compaction_heuristic_and_stats() {
+    let env = sim_env(707);
+    let policy = RefreshPolicy {
+        auto_refresh: true,
+        compact_after_segments: Some(3),
+        ..RefreshPolicy::default()
+    };
+    let mut hybrid = HybridTable::open_with_policy(env, "db", "log", policy).unwrap();
+    hybrid
+        .execute_sql("CREATE TABLE log (id INT PRIMARY KEY, v INT);")
+        .unwrap();
+    hybrid
+        .execute_sql("INSERT INTO log VALUES (1, 10), (2, 20), (3, 30);")
+        .unwrap();
+    hybrid.refresh().unwrap();
+    let stats0 = hybrid.stats().unwrap();
+    assert_eq!(stats0.rows, 3);
+    assert_eq!(stats0.full_refreshes, 1);
+    assert_eq!(stats0.manifest_segments, 1);
+    assert_eq!(stats0.incremental_refreshes, 0);
+    assert_eq!(stats0.auto_write_refreshes, 0);
+
+    // Ordered pure insert: execute_sql itself performs incremental maintenance.
+    hybrid
+        .execute_sql("INSERT INTO log VALUES (4, 40), (5, 50);")
+        .unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Fresh { row_count: 5, .. }
+    ));
+    let stats1 = hybrid.stats().unwrap();
+    assert_eq!(stats1.incremental_refreshes, 1);
+    assert_eq!(stats1.auto_write_refreshes, 1);
+    assert_eq!(stats1.manifest_segments, 2);
+    assert!(stats1.manifest_segment_bytes > 0);
+    assert_eq!(stats1.manifest_history_seq, Some(stats1.history_seq));
+    assert_eq!(stats1.manifest_row_count, Some(5));
+    assert!(hybrid.verify_projection().unwrap().matches);
+
+    // One more incremental append reaches the segment threshold and compacts to one segment.
+    hybrid
+        .execute_sql("INSERT INTO log VALUES (6, 60), (7, 70);")
+        .unwrap();
+    let stats2 = hybrid.stats().unwrap();
+    assert_eq!(stats2.auto_write_refreshes, 2);
+    assert_eq!(stats2.manifest_segments, 1);
+    assert!(stats2.compactions >= 1);
+    assert!(stats2.auto_compactions >= 1);
+    assert_eq!(stats2.manifest_row_count, Some(7));
+    assert!(hybrid.verify_projection().unwrap().matches);
+
+    // Update is not incrementally appendable: the write leaves the projection stale.
+    hybrid
+        .execute_sql("UPDATE log SET v = 99 WHERE id = 1;")
+        .unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Stale(StaleReason::HistorySeq { .. })
+    ));
+    let before_auto = hybrid.stats().unwrap();
+    // Auto reads with auto_refresh enabled repair via refresh_adaptive before serving columnar.
+    let query = AnalyticalQuery::all();
+    let auto = hybrid
+        .analytical_scan(&query, ReadConsistency::Auto)
+        .unwrap();
+    assert_eq!(auto.path, ReadPath::Columnar);
+    assert_eq!(auto.rows[0][1], Value::Int(99));
+    let after_auto = hybrid.stats().unwrap();
+    assert!(after_auto.full_refreshes > before_auto.full_refreshes);
+    assert!(matches!(
+        after_auto.projection,
+        axion_hybrid::ProjectionStatus::Fresh { row_count: 7, .. }
+    ));
+
+    // Explicit BEGIN/COMMIT append is auto-maintained after COMMIT.
+    hybrid.execute_sql("BEGIN").unwrap();
+    hybrid
+        .execute_sql("INSERT INTO log VALUES (8, 80);")
+        .unwrap();
+    // Inside an explicit transaction no auto maintenance runs.
+    let during = hybrid.stats().unwrap();
+    assert!(matches!(
+        during.projection,
+        axion_hybrid::ProjectionStatus::Stale(StaleReason::HistorySeq { .. })
+    ));
+    hybrid.execute_sql("COMMIT").unwrap();
+    assert!(matches!(
+        hybrid.projection_status().unwrap(),
+        axion_hybrid::ProjectionStatus::Fresh { row_count: 8, .. }
+    ));
+
+    // Compact heuristic can also be requested explicitly with a threshold.
+    hybrid.set_policy(RefreshPolicy {
+        compact_after_segments: Some(2),
+        ..RefreshPolicy::default()
+    });
+    let had_multiple = hybrid.manifest().unwrap().segments.len() >= 2;
+    assert_eq!(hybrid.compact_if_needed().unwrap(), had_multiple);
+    assert!(!hybrid.compact_if_needed().unwrap());
+    assert_eq!(hybrid.manifest().unwrap().segments.len(), 1);
+    assert!(matches!(
+        hybrid.stats().unwrap().projection,
+        axion_hybrid::ProjectionStatus::Fresh { row_count: 8, .. }
+    ));
 }

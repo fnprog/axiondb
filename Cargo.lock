@@ -504,8 +504,10 @@ version = "0.1.0"
 name = "axion-hybrid"
 version = "0.1.0"
 dependencies = [
+ "axion-arrow",
  "axion-columnar",
  "axion-hal",
+ "axion-lakehouse",
  "axion-schema",
 ]
 

@@ -316,6 +316,18 @@ fn main() {
             name: "sql_top_k_100",
             sql: "SELECT id, val, name FROM events ORDER BY val DESC, id ASC LIMIT 100;",
         },
+        SqlWorkload {
+            name: "sql_or_not_filter",
+            sql: "SELECT id, val FROM events WHERE (grp = 7 OR grp = 8) AND NOT (val < 100000) ORDER BY id LIMIT 100;",
+        },
+        SqlWorkload {
+            name: "sql_distinct_offset",
+            sql: "SELECT DISTINCT grp FROM events ORDER BY grp LIMIT 10 OFFSET 5;",
+        },
+        SqlWorkload {
+            name: "sql_group_having",
+            sql: "SELECT grp, COUNT(*), SUM(val), AVG(score) FROM events GROUP BY grp HAVING COUNT(*) > 100 ORDER BY grp LIMIT 10;",
+        },
     ];
     let mut sql_results = Vec::new();
     for workload in &sql_workloads {
@@ -411,6 +423,81 @@ fn main() {
         ok = false;
     }
 
+    #[cfg(feature = "lakehouse")]
+    let cold_summary = {
+        let cold_sql = "SELECT grp, COUNT(*), SUM(val) FROM events GROUP BY grp HAVING COUNT(*) > 100 ORDER BY grp;";
+        let cold_start = Instant::now();
+        let cold_manifest = hybrid.refresh_cold().expect("cold refresh");
+        let cold_refresh_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        let cold_verify_ok = hybrid.verify_cold().expect("verify cold").matches;
+        let (row_columns, row_rows) = sql_rows(&mut hybrid, cold_sql);
+        let cold_check = hybrid
+            .query_sql_with_consistency(cold_sql, ReadConsistency::Cold)
+            .expect("cold sql check");
+        if cold_check.path != ReadPath::Cold
+            || cold_check.columns != row_columns
+            || cold_check.rows != row_rows
+        {
+            eprintln!("COLD SQL MISMATCH: path={:?}", cold_check.path);
+            ok = false;
+        }
+        let mut row_samples = Vec::with_capacity(repeat);
+        let mut cold_samples = Vec::with_capacity(repeat);
+        for _ in 0..2 {
+            black_box(sql_rows(&mut hybrid, cold_sql));
+            black_box(
+                hybrid
+                    .query_sql_with_consistency(cold_sql, ReadConsistency::Cold)
+                    .expect("cold warmup"),
+            );
+        }
+        for _ in 0..repeat {
+            let t = Instant::now();
+            let res = sql_rows(&mut hybrid, cold_sql);
+            let elapsed = t.elapsed().as_secs_f64() * 1e6;
+            black_box(res);
+            row_samples.push(elapsed as u64);
+        }
+        for _ in 0..repeat {
+            let t = Instant::now();
+            let res = hybrid
+                .query_sql_with_consistency(cold_sql, ReadConsistency::Cold)
+                .expect("cold timed");
+            let elapsed = t.elapsed().as_secs_f64() * 1e6;
+            black_box(res);
+            cold_samples.push(elapsed as u64);
+        }
+        row_samples.sort_unstable();
+        cold_samples.sort_unstable();
+        let row_p50 = percentile(&row_samples, 50.0);
+        let cold_p50 = percentile(&cold_samples, 50.0);
+        if !cold_verify_ok {
+            ok = false;
+        }
+        println!(
+            "cold_sql | result_rows={} | checksum={:016x} | row_sql p50={:.1} us | cold p50={:.1} us | speedup={:.2}x",
+            row_rows.len(),
+            rows_checksum(&row_rows),
+            row_p50,
+            cold_p50,
+            if cold_p50 > 0.0 { row_p50 / cold_p50 } else { 0.0 }
+        );
+        println!(
+            "cold_refresh_ms={:.2} cold_snapshot_id={} cold_rows={} cold_verify_ok={}",
+            cold_refresh_ms,
+            cold_manifest.snapshot_id,
+            cold_manifest.row_count,
+            cold_verify_ok
+        );
+        (
+            cold_refresh_ms,
+            cold_manifest.snapshot_id,
+            cold_p50,
+            row_p50,
+            cold_verify_ok,
+        )
+    };
+
     println!(
         "rows={} repeat={} seed={} insert_ms={:.2} refresh_ms={:.2} segment_bytes={}",
         rows, repeat, seed, insert_ms, refresh_ms, manifest.total_segment_bytes()
@@ -486,7 +573,16 @@ fn main() {
                 if *cp50 > 0.0 { *rp50 / *cp50 } else { 0.0 }
             ));
         }
-        json.push_str("]}\n");
+        #[cfg(feature = "lakehouse")]
+        {
+            json.push_str(&format!(
+                "],\"cold_refresh_ms\":{:.3},\"cold_snapshot_id\":{},\"cold_sql_p50_us\":{:.1},\"cold_row_p50_us\":{:.1},\"cold_verify_ok\":{}}}",
+                cold_summary.0, cold_summary.1, cold_summary.2, cold_summary.3, cold_summary.4
+            ));
+        }
+        #[cfg(not(feature = "lakehouse"))]
+        json.push_str("]}");
+        json.push('\n');
         std::fs::write(&path, json).expect("write json");
     }
 
