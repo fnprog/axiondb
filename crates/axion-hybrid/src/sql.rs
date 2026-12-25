@@ -261,13 +261,44 @@ struct RawPred {
 }
 
 #[derive(Debug, Clone)]
+enum RawFilterExpr {
+    Pred(RawPred),
+    And(Vec<RawFilterExpr>),
+    Or(Vec<RawFilterExpr>),
+    Not(Box<RawFilterExpr>),
+}
+
+#[derive(Debug, Clone)]
+enum RawHavingTerm {
+    Column(String),
+    Aggregate { func: &'static str, arg: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+struct RawHavingPred {
+    term: RawHavingTerm,
+    kind: RawPredKind,
+}
+
+#[derive(Debug, Clone)]
+enum RawHavingExpr {
+    Pred(RawHavingPred),
+    And(Vec<RawHavingExpr>),
+    Or(Vec<RawHavingExpr>),
+    Not(Box<RawHavingExpr>),
+}
+
+#[derive(Debug, Clone)]
 struct RawSelect {
+    distinct: bool,
     items: Vec<SelectItem>,
     table: String,
-    predicates: Vec<RawPred>,
+    where_expr: Option<RawFilterExpr>,
     group_by: Vec<String>,
+    having: Option<RawHavingExpr>,
     order_by: Vec<(OrderTerm, bool)>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 struct Parser {
@@ -323,9 +354,7 @@ impl Parser {
 
     fn parse_select(&mut self) -> Result<RawSelect, String> {
         self.expect_kw("select")?;
-        if matches!(self.peek(), Some(Token::Ident(s)) if s == "distinct") {
-            return Err("DISTINCT is not eligible".to_string());
-        }
+        let distinct = self.eat_ident("distinct");
         let mut items = Vec::new();
         loop {
             if self.eat(&Token::Star) {
@@ -390,19 +419,11 @@ impl Parser {
                 return Err("table aliases are not eligible".to_string());
             }
         }
-        let mut predicates = Vec::new();
-        if self.eat_ident("where") {
-            loop {
-                predicates.push(self.parse_predicate()?);
-                if self.eat_ident("and") {
-                    continue;
-                }
-                if matches!(self.peek(), Some(Token::Ident(s)) if matches!(s.as_str(), "or" | "not")) {
-                    return Err("OR/NOT predicates are not eligible".to_string());
-                }
-                break;
-            }
-        }
+        let where_expr = if self.eat_ident("where") {
+            Some(self.parse_filter_or()?)
+        } else {
+            None
+        };
         let mut group_by = Vec::new();
         if self.eat_ident("group") {
             self.expect_kw("by")?;
@@ -414,9 +435,11 @@ impl Parser {
                 break;
             }
         }
-        if matches!(self.peek(), Some(Token::Ident(s)) if s == "having") {
-            return Err("HAVING is not eligible".to_string());
-        }
+        let having = if self.eat_ident("having") {
+            Some(self.parse_having_or()?)
+        } else {
+            None
+        };
         let mut order_by = Vec::new();
         if self.eat_ident("order") {
             self.expect_kw("by")?;
@@ -445,35 +468,89 @@ impl Parser {
                 break;
             }
         }
-        let limit = if self.eat_ident("limit") {
-            match self.next() {
-                Some(Token::Int(n)) if n >= 0 => Some(n as usize),
-                other => return Err(format!("unsupported LIMIT {other:?}")),
+        let mut limit = None;
+        let mut offset = None;
+        let mut seen_limit = false;
+        let mut seen_offset = false;
+        loop {
+            if self.eat_ident("limit") {
+                if seen_limit {
+                    return Err("duplicate LIMIT clause".to_string());
+                }
+                seen_limit = true;
+                limit = match self.next() {
+                    Some(Token::Int(n)) if n >= 0 => Some(n as usize),
+                    other => return Err(format!("unsupported LIMIT {other:?}")),
+                };
+            } else if self.eat_ident("offset") {
+                if seen_offset {
+                    return Err("duplicate OFFSET clause".to_string());
+                }
+                seen_offset = true;
+                offset = match self.next() {
+                    Some(Token::Int(n)) if n >= 0 => Some(n as usize),
+                    other => return Err(format!("unsupported OFFSET {other:?}")),
+                };
+            } else {
+                break;
             }
-        } else {
-            None
-        };
-        if matches!(self.peek(), Some(Token::Ident(s)) if s == "offset") {
-            return Err("OFFSET is not eligible".to_string());
         }
         let _ = self.eat(&Token::Semi);
         if self.pos != self.tokens.len() {
             return Err(format!("trailing SQL token {:?}", self.peek()));
         }
         Ok(RawSelect {
+            distinct,
             items,
             table,
-            predicates,
+            where_expr,
             group_by,
+            having,
             order_by,
             limit,
+            offset,
         })
     }
 
-    fn parse_predicate(&mut self) -> Result<RawPred, String> {
-        if matches!(self.peek(), Some(Token::LParen)) {
-            return Err("parenthesized predicates are not eligible".to_string());
+    fn parse_filter_or(&mut self) -> Result<RawFilterExpr, String> {
+        let mut items = vec![self.parse_filter_and()?];
+        while self.eat_ident("or") {
+            items.push(self.parse_filter_and()?);
         }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            RawFilterExpr::Or(items)
+        })
+    }
+
+    fn parse_filter_and(&mut self) -> Result<RawFilterExpr, String> {
+        let mut items = vec![self.parse_filter_not()?];
+        while self.eat_ident("and") {
+            items.push(self.parse_filter_not()?);
+        }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            RawFilterExpr::And(items)
+        })
+    }
+
+    fn parse_filter_not(&mut self) -> Result<RawFilterExpr, String> {
+        if self.eat_ident("not") {
+            return Ok(RawFilterExpr::Not(Box::new(self.parse_filter_not()?)));
+        }
+        if self.eat(&Token::LParen) {
+            let inner = self.parse_filter_or()?;
+            if !self.eat(&Token::RParen) {
+                return Err("expected ')' in WHERE expression".to_string());
+            }
+            return Ok(inner);
+        }
+        Ok(RawFilterExpr::Pred(self.parse_predicate()?))
+    }
+
+    fn parse_predicate(&mut self) -> Result<RawPred, String> {
         let col = self.expect_ident("predicate column")?;
         if self.eat_ident("is") {
             let negated = self.eat_ident("not");
@@ -498,6 +575,94 @@ impl Parser {
         }
         Ok(RawPred {
             col,
+            kind: RawPredKind::Cmp(op, value),
+        })
+    }
+
+    fn parse_having_or(&mut self) -> Result<RawHavingExpr, String> {
+        let mut items = vec![self.parse_having_and()?];
+        while self.eat_ident("or") {
+            items.push(self.parse_having_and()?);
+        }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            RawHavingExpr::Or(items)
+        })
+    }
+
+    fn parse_having_and(&mut self) -> Result<RawHavingExpr, String> {
+        let mut items = vec![self.parse_having_not()?];
+        while self.eat_ident("and") {
+            items.push(self.parse_having_not()?);
+        }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            RawHavingExpr::And(items)
+        })
+    }
+
+    fn parse_having_not(&mut self) -> Result<RawHavingExpr, String> {
+        if self.eat_ident("not") {
+            return Ok(RawHavingExpr::Not(Box::new(self.parse_having_not()?)));
+        }
+        if self.eat(&Token::LParen) {
+            let inner = self.parse_having_or()?;
+            if !self.eat(&Token::RParen) {
+                return Err("expected ')' in HAVING expression".to_string());
+            }
+            return Ok(inner);
+        }
+        Ok(RawHavingExpr::Pred(self.parse_having_leaf()?))
+    }
+
+    fn parse_having_leaf(&mut self) -> Result<RawHavingPred, String> {
+        let name = self.expect_ident("HAVING term")?;
+        let term = if self.eat(&Token::LParen) {
+            let func: &'static str = match name.as_str() {
+                "count" => "count",
+                "sum" => "sum",
+                "min" => "min",
+                "max" => "max",
+                "avg" => "avg",
+                _ => return Err(format!("unsupported HAVING function {name}")),
+            };
+            let arg = if func == "count" && self.eat(&Token::Star) {
+                None
+            } else {
+                Some(self.expect_ident("aggregate column")?)
+            };
+            if !self.eat(&Token::RParen) {
+                return Err("HAVING aggregate argument must be a single column or *".to_string());
+            }
+            RawHavingTerm::Aggregate { func, arg }
+        } else {
+            RawHavingTerm::Column(name)
+        };
+        if self.eat_ident("is") {
+            let negated = self.eat_ident("not");
+            self.expect_kw("null")?;
+            return Ok(RawHavingPred {
+                term,
+                kind: RawPredKind::IsNull(negated),
+            });
+        }
+        let op = match self.next() {
+            Some(Token::Eq) => ColumnPredicateOp::Eq,
+            Some(Token::Neq) => ColumnPredicateOp::Neq,
+            Some(Token::Lt) => ColumnPredicateOp::Lt,
+            Some(Token::Le) => ColumnPredicateOp::Le,
+            Some(Token::Gt) => ColumnPredicateOp::Gt,
+            Some(Token::Ge) => ColumnPredicateOp::Ge,
+            other => return Err(format!("unsupported HAVING operator {other:?}")),
+        };
+        let value = self.parse_literal()?;
+        if value.is_null() {
+            return Err("NULL comparisons are not eligible".to_string());
+        }
+        Ok(RawHavingPred {
+            term,
             kind: RawPredKind::Cmp(op, value),
         })
     }
@@ -555,6 +720,149 @@ fn fallback(reason: impl Into<String>) -> SqlPlan {
     }
 }
 
+fn convert_filter(schema: &TableSchema, raw: &RawFilterExpr) -> Result<FilterExpr, String> {
+    match raw {
+        RawFilterExpr::And(children) => {
+            let mut out = Vec::with_capacity(children.len());
+            for child in children {
+                out.push(convert_filter(schema, child)?);
+            }
+            Ok(FilterExpr::And(out))
+        }
+        RawFilterExpr::Or(children) => {
+            let mut out = Vec::with_capacity(children.len());
+            for child in children {
+                out.push(convert_filter(schema, child)?);
+            }
+            Ok(FilterExpr::Or(out))
+        }
+        RawFilterExpr::Not(inner) => Ok(FilterExpr::Not(Box::new(convert_filter(schema, inner)?))),
+        RawFilterExpr::Pred(pred) => {
+            let Some(col_idx) = schema.column_index(&pred.col) else {
+                return Err(format!("unknown predicate column {}", pred.col));
+            };
+            let col_type = schema.columns[col_idx].col_type;
+            let cp = match &pred.kind {
+                RawPredKind::IsNull(false) => ColumnPredicate::IsNull(col_idx),
+                RawPredKind::IsNull(true) => ColumnPredicate::IsNotNull(col_idx),
+                RawPredKind::Cmp(op, value) => {
+                    let coerced = value
+                        .coerce_for_column(col_type)
+                        .map_err(|err| format!("predicate literal: {err}"))?;
+                    match op {
+                        ColumnPredicateOp::Eq => ColumnPredicate::Eq(col_idx, coerced),
+                        ColumnPredicateOp::Neq => ColumnPredicate::Neq(col_idx, coerced),
+                        ColumnPredicateOp::Lt => ColumnPredicate::Lt(col_idx, coerced),
+                        ColumnPredicateOp::Le => ColumnPredicate::Le(col_idx, coerced),
+                        ColumnPredicateOp::Gt => ColumnPredicate::Gt(col_idx, coerced),
+                        ColumnPredicateOp::Ge => ColumnPredicate::Ge(col_idx, coerced),
+                    }
+                }
+            };
+            Ok(FilterExpr::Pred(cp))
+        }
+    }
+}
+
+fn parse_agg_func(
+    schema: &TableSchema,
+    func: &str,
+    arg: &Option<String>,
+) -> Result<AggFunc, String> {
+    if func == "count" {
+        if arg.is_some() {
+            return Err("COUNT(column) is not eligible; use COUNT(*)".to_string());
+        }
+        return Ok(AggFunc::Count);
+    }
+    let Some(arg) = arg else {
+        return Err("aggregate requires a column".to_string());
+    };
+    let Some(col_idx) = schema.column_index(arg) else {
+        return Err(format!("unknown aggregate column {arg}"));
+    };
+    Ok(match func {
+        "sum" => AggFunc::Sum(col_idx),
+        "min" => AggFunc::Min(col_idx),
+        "max" => AggFunc::Max(col_idx),
+        "avg" => AggFunc::Avg(col_idx),
+        _ => return Err("unsupported aggregate".to_string()),
+    })
+}
+
+fn convert_having(
+    schema: &TableSchema,
+    raw: &RawHavingExpr,
+    query: &AnalyticalQuery,
+    output_columns: &[(String, ColumnType)],
+) -> Result<FilterExpr, String> {
+    match raw {
+        RawHavingExpr::And(children) => {
+            let mut out = Vec::with_capacity(children.len());
+            for child in children {
+                out.push(convert_having(schema, child, query, output_columns)?);
+            }
+            Ok(FilterExpr::And(out))
+        }
+        RawHavingExpr::Or(children) => {
+            let mut out = Vec::with_capacity(children.len());
+            for child in children {
+                out.push(convert_having(schema, child, query, output_columns)?);
+            }
+            Ok(FilterExpr::Or(out))
+        }
+        RawHavingExpr::Not(inner) => Ok(FilterExpr::Not(Box::new(convert_having(
+            schema,
+            inner,
+            query,
+            output_columns,
+        )?))),
+        RawHavingExpr::Pred(pred) => {
+            let out_idx = match &pred.term {
+                RawHavingTerm::Column(name) => {
+                    let Some(col_idx) = schema.column_index(name) else {
+                        return Err(format!("unknown HAVING column {name}"));
+                    };
+                    let Some(pos) = query.group_by.iter().position(|&c| c == col_idx) else {
+                        return Err(format!(
+                            "HAVING column {name} must appear in GROUP BY"
+                        ));
+                    };
+                    pos
+                }
+                RawHavingTerm::Aggregate { func, arg } => {
+                    let agg = parse_agg_func(schema, func, arg)?;
+                    let Some(pos) = query.aggregates.iter().position(|&a| a == agg) else {
+                        return Err(
+                            "HAVING aggregate must also appear in the SELECT list".to_string()
+                        );
+                    };
+                    query.group_by.len() + pos
+                }
+            };
+            let col_type = output_columns[out_idx].1;
+            let cp = match &pred.kind {
+                RawPredKind::IsNull(false) => ColumnPredicate::IsNull(out_idx),
+                RawPredKind::IsNull(true) => ColumnPredicate::IsNotNull(out_idx),
+                RawPredKind::Cmp(op, value) => {
+                    let coerced = value
+                        .coerce_for_column(col_type)
+                        .map_err(|err| format!("HAVING literal: {err}"))?;
+                    match op {
+                        ColumnPredicateOp::Eq => ColumnPredicate::Eq(out_idx, coerced),
+                        ColumnPredicateOp::Neq => ColumnPredicate::Neq(out_idx, coerced),
+                        ColumnPredicateOp::Lt => ColumnPredicate::Lt(out_idx, coerced),
+                        ColumnPredicateOp::Le => ColumnPredicate::Le(out_idx, coerced),
+                        ColumnPredicateOp::Gt => ColumnPredicate::Gt(out_idx, coerced),
+                        ColumnPredicateOp::Ge => ColumnPredicate::Ge(out_idx, coerced),
+                    }
+                }
+            };
+            Ok(FilterExpr::Pred(cp))
+        }
+    }
+}
+
 /// Plans SQL against `(schema, table)`. Any unsupported syntax, name/shape mismatch, or
 /// semantic validation failure is reported as `RowFallback` rather than an error so the row
 /// SQL engine remains the single source of truth for errors and edge semantics.
@@ -575,36 +883,12 @@ pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
             raw.table, table
         ));
     }
-    let mut predicates = Vec::with_capacity(raw.predicates.len());
-    for pred in &raw.predicates {
-        let Some(col_idx) = schema.column_index(&pred.col) else {
-            return fallback(format!("unknown predicate column {}", pred.col));
-        };
-        let col_type = schema.columns[col_idx].col_type;
-        let cp = match &pred.kind {
-            RawPredKind::IsNull(false) => ColumnPredicate::IsNull(col_idx),
-            RawPredKind::IsNull(true) => ColumnPredicate::IsNotNull(col_idx),
-            RawPredKind::Cmp(op, value) => {
-                let coerced = match value.coerce_for_column(col_type) {
-                    Ok(v) => v,
-                    Err(err) => return fallback(format!("predicate literal: {err}")),
-                };
-                match op {
-                    ColumnPredicateOp::Eq => ColumnPredicate::Eq(col_idx, coerced),
-                    ColumnPredicateOp::Neq => ColumnPredicate::Neq(col_idx, coerced),
-                    ColumnPredicateOp::Lt => ColumnPredicate::Lt(col_idx, coerced),
-                    ColumnPredicateOp::Le => ColumnPredicate::Le(col_idx, coerced),
-                    ColumnPredicateOp::Gt => ColumnPredicate::Gt(col_idx, coerced),
-                    ColumnPredicateOp::Ge => ColumnPredicate::Ge(col_idx, coerced),
-                }
-            }
-        };
-        predicates.push(FilterExpr::Pred(cp));
-    }
-    let filter = match predicates.len() {
-        0 => None,
-        1 => predicates.into_iter().next(),
-        _ => Some(FilterExpr::And(predicates)),
+    let filter = match &raw.where_expr {
+        Some(expr) => match convert_filter(schema, expr) {
+            Ok(expr) => Some(expr),
+            Err(reason) => return fallback(reason),
+        },
+        None => None,
     };
 
     let has_agg = raw
@@ -615,6 +899,8 @@ pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
     let mut query = AnalyticalQuery {
         filter,
         limit: raw.limit,
+        offset: raw.offset.unwrap_or(0),
+        distinct: raw.distinct,
         ..AnalyticalQuery::default()
     };
     let output_columns: Vec<(String, ColumnType)>;
@@ -640,28 +926,10 @@ pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
                 }
                 SelectItem::Aggregate { func, arg } => {
                     seen_agg = true;
-                    if *func == "count" {
-                        if arg.is_some() {
-                            // COUNT(col) skips NULLs in row SQL; AnalyticalQuery::Count counts rows.
-                            return fallback("COUNT(column) is not eligible; use COUNT(*)");
-                        }
-                        aggs.push(AggFunc::Count);
-                        continue;
+                    match parse_agg_func(schema, func, arg) {
+                        Ok(agg) => aggs.push(agg),
+                        Err(reason) => return fallback(reason),
                     }
-                    let Some(arg) = arg else {
-                        return fallback("aggregate requires a column");
-                    };
-                    let Some(col_idx) = schema.column_index(arg) else {
-                        return fallback(format!("unknown aggregate column {arg}"));
-                    };
-                    let agg = match *func {
-                        "sum" => AggFunc::Sum(col_idx),
-                        "min" => AggFunc::Min(col_idx),
-                        "max" => AggFunc::Max(col_idx),
-                        "avg" => AggFunc::Avg(col_idx),
-                        _ => return fallback("unsupported aggregate"),
-                    };
-                    aggs.push(agg);
                 }
                 SelectItem::Star => unreachable!(),
             }
@@ -689,23 +957,30 @@ pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
         for &agg in &query.aggregates {
             match agg {
                 AggFunc::Count => columns.push(("count".to_string(), ColumnType::Int)),
-                AggFunc::Sum(c) => {
+                AggFunc::Sum(c) | AggFunc::Min(c) | AggFunc::Max(c) => {
                     let def = &schema.columns[c];
-                    columns.push(("sum".to_string(), def.col_type));
-                }
-                AggFunc::Min(c) => {
-                    let def = &schema.columns[c];
-                    columns.push(("min".to_string(), def.col_type));
-                }
-                AggFunc::Max(c) => {
-                    let def = &schema.columns[c];
-                    columns.push(("max".to_string(), def.col_type));
+                    let label = match agg {
+                        AggFunc::Sum(_) => "sum",
+                        AggFunc::Min(_) => "min",
+                        AggFunc::Max(_) => "max",
+                        _ => unreachable!(),
+                    };
+                    columns.push((label.to_string(), def.col_type));
                 }
                 AggFunc::Avg(_) => columns.push(("avg".to_string(), ColumnType::Float)),
             }
         }
+        if let Some(raw_having) = &raw.having {
+            match convert_having(schema, raw_having, &query, &columns) {
+                Ok(expr) => query.having = Some(expr),
+                Err(reason) => return fallback(reason),
+            }
+        }
         output_columns = columns;
     } else {
+        if raw.having.is_some() {
+            return fallback("HAVING is only eligible with aggregation/GROUP BY");
+        }
         let mut projection: Option<Vec<String>> = None;
         if raw.items.len() == 1 && matches!(raw.items[0], SelectItem::Star) {
             output_columns = schema

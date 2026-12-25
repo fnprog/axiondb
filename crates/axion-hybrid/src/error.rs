@@ -14,6 +14,9 @@ pub enum HybridError {
     StaleProjection(String),
     CorruptProjection(String),
     TransactionActive,
+    ColdMissing,
+    ColdStale(String),
+    ColdCorrupt(String),
     Unsupported(String),
     InvalidQuery(String),
 }
@@ -27,6 +30,9 @@ impl HybridError {
                 | HybridError::MissingProjection
                 | HybridError::StaleProjection(_)
                 | HybridError::CorruptProjection(_)
+                | HybridError::ColdMissing
+                | HybridError::ColdStale(_)
+                | HybridError::ColdCorrupt(_)
         )
     }
 }
@@ -46,6 +52,13 @@ impl fmt::Display for HybridError {
             }
             HybridError::TransactionActive => {
                 write!(f, "operation is not allowed while a transaction is active")
+            }
+            HybridError::ColdMissing => write!(f, "hybrid cold lakehouse snapshot is missing"),
+            HybridError::ColdStale(msg) => {
+                write!(f, "hybrid cold lakehouse snapshot is stale: {msg}")
+            }
+            HybridError::ColdCorrupt(msg) => {
+                write!(f, "hybrid cold lakehouse snapshot is corrupt: {msg}")
             }
             HybridError::Unsupported(msg) => write!(f, "unsupported hybrid operation: {msg}"),
             HybridError::InvalidQuery(msg) => write!(f, "invalid hybrid analytical query: {msg}"),

@@ -1,15 +1,17 @@
-# HybridTable — Row/Columnar HTAP Prototype
+# HybridTable — Row/Columnar HTAP Table with Optional Lakehouse Cold Tier
 
-Status: prototype advanced in `crates/axion-hybrid` (std-only, deterministic, no external
-dependencies). It is the Phase 2 `HybridTable` building block from
-[adaptive-plan.md](adaptive-plan.md); it now includes conservative SQL `SELECT` routing,
-segmented/incremental append materialization, compaction, and per-segment column zone maps.
+Status: prototype advanced in `crates/axion-hybrid` (2026-12-25, `feat/hybrid3`). Default builds
+remain std-only, deterministic, and external-dependency-free over path crates `axion-hal`,
+`axion-schema`, and `axion-columnar`. Off-by-default feature `lakehouse` adds the std-only path
+dependency `axion-lakehouse` for a versioned cold snapshot tier; off-by-default feature
+`parquet` (implies `lakehouse`) additionally links `axion-arrow/parquet` for optional cold
+Parquet export. Kernel crates remain dependency-free and deterministic.
 
 ## API and layout
 
 `HybridTable<E: Environment>` owns a `TableEngine<E>` (opened with `open_owned`) plus immutable
-`.axcol` segments for a single table. The hot row engine is authoritative; the columnar sidecar
-is derived state.
+`.axcol` segments for a single table. The hot row engine is authoritative; warm columnar
+segments and the cold lakehouse snapshot are derived state.
 
 ```rust
 let mut ht = HybridTable::open(env, "db", "events")?;
@@ -21,20 +23,33 @@ let rows = ht.scan_rows()?;                    // authoritative row path
 let batch = ht.scan_batches(Some(&["id", "val"]), Some(&filter), ReadConsistency::Auto)?;
 let result = ht.analytical_scan(&query, ReadConsistency::Auto)?;
 let route = ht.prepare_select(&query, ReadConsistency::Auto)?; // routing hint (not SQL text)
-let plan = ht.plan_sql("SELECT id, val FROM events WHERE val >= 10 ORDER BY val DESC LIMIT 5")?;
+let plan = ht.plan_sql("SELECT id, val FROM events WHERE (val >= 10 OR id = 1) ORDER BY val DESC LIMIT 5 OFFSET 1;")?;
 let sql_res = ht.query_sql("SELECT id, val FROM events WHERE val >= 10 ORDER BY val DESC LIMIT 5")?;
-// sql_res.path = Row | Columnar, sql_res.reason, sql_res.snapshot_seq,
-// sql_res.fallback_reason (Some(..) when planner chose row fallback)
+// sql_res.path = Row | Columnar | Cold, reason, snapshot_seq, fallback_reason
 let ok = ht.verify_query_oracle(&query)?;      // columnar vs independent row oracle
 let report = ht.verify_projection()?;          // full segment/row/seq/fingerprint audit
 let inc = ht.refresh_incremental()?;           // Some(delta manifest) or None => full refresh
 let compacted = ht.compact()?;                 // merge segments into one full segment
+let stats = ht.stats()?;                       // counters + projection/manifest metrics
+
+// feature = "lakehouse"
+let cold = ht.refresh_cold()?;                 // export/diff-apply to versioned lakehouse snapshot
+let cs = ht.cold_status()?;                    // Missing | Fresh { .. } | Stale(reason)
+let verify = ht.verify_cold()?;                // cold rows/fingerprint vs hot row store
+let cold_sql = ht.query_sql_with_consistency(sql, ReadConsistency::Cold)?;
+ht.cold_create_tag("v1")?;
+ht.cold_create_branch("frozen", &ColdSnapshotRef::tag("v1"))?;
+let old = ht.cold_scan_rows_at(&ColdSnapshotRef::tag("v1"))?;
+let all_hist = ht.cold_history(&ColdSnapshotRef::main())?;
 ```
 
 Key API pieces:
 
 - `execute_sql`/`begin_transaction`/`commit_transaction`/`rollback_transaction` forward to
-  `TableEngine`; `engine()`/`engine_mut()` expose the underlying row engine.
+  `TableEngine`; `engine()`/`engine_mut()` expose the underlying row engine. With
+  `RefreshPolicy::auto_refresh`, successful non-transactional `execute_sql` and
+  `commit_transaction` calls run best-effort incremental maintenance after the write (see
+  maintenance section).
 - `refresh()` scans the committed row state, writes one new zone-mapped `.axcol` segment with
   `write_segment` (temp + `sync_all` + rename), atomically swaps the sidecar manifest, and
   cleans unreferenced old segments/temp files. `compact()` is the explicit merge/full-refresh
@@ -46,17 +61,26 @@ Key API pieces:
   manifest; manifest row/zone metadata and the chainable row fingerprint are updated without
   rescanning the full table. Updates/deletes, interleaving keys, schema/table changes, legacy
   manifests, or structurally invalid projections return `Ok(None)`/fall back to full refresh.
-- `RefreshPolicy { after_changes, interval_ticks }` optionally triggers refresh during `Auto`
-  analytical/SQL reads or via `refresh_if_due()`; it uses `refresh_adaptive()`. `after_changes`
-  compares `history_seq` delta; `interval_ticks` compares `Environment::now()` against
-  `built_at_ticks`. Structural staleness (schema change, missing/truncated segment, corrupt
-  manifest) and corruption self-heal while a policy is enabled. A missing projection is never
-  built implicitly.
-- `AnalyticalQuery` supports projection, `FilterExpr` predicates with SQL three-valued NULL logic,
-  global/grouped `Count`/`Sum`/`Min`/`Max`/`Avg`, multi-key `SortKey` ordering/top-K, and `limit`.
-  Filter/group/aggregate indices refer to source schema columns; `order_by` refers to output
-  columns. All seven `ColumnType`s and `Value` variants (including NULLs) are materialized.
-  Unsupported aggregate/query shapes return `HybridError::Unsupported`/`InvalidQuery`.
+- `RefreshPolicy { after_changes, interval_ticks, auto_refresh, compact_after_segments }`
+  optionally triggers refresh during `Auto` analytical/SQL reads or via `refresh_if_due()`;
+  `RefreshPolicy::auto()` enables `after_changes = 1` + `auto_refresh` +
+  `compact_after_segments = Some(8)`. `after_changes` compares `history_seq` delta;
+  `interval_ticks` compares `Environment::now()` against `built_at_ticks`. Structural staleness
+  (schema change, missing/truncated segment, corrupt manifest) and (with `auto_refresh` or
+  explicit thresholds) history staleness self-heal while a policy is enabled. A missing
+  projection is never built implicitly.
+- `AnalyticalQuery` supports projection, `FilterExpr` predicates with SQL three-valued NULL logic
+  (`AND`/`OR`/`NOT`), global/grouped `Count`/`Sum`/`Min`/`Max`/`Avg`, multi-column
+  `group_by`, multi-key `SortKey` ordering/top-K, `distinct`, `offset`, `limit`, and `having`
+  (a `FilterExpr` over aggregate output columns `[group_by..., aggregates...]`). Filter/group/
+  aggregate indices refer to source schema columns; `order_by`/`having` refer to output columns
+  (`order_by` indices refer to `[group_by..., aggregates...]` for aggregates). All seven
+  `ColumnType`s and `Value` variants (including NULLs) are materialized. Unsupported
+  aggregate/query shapes return `HybridError::Unsupported`/`InvalidQuery`.
+- `HybridStats` from `stats()` exposes row/history counts, `ProjectionStatus`, manifest segment
+  count/bytes/history seq/row count/built-at ticks, maintenance counters
+  (`full_refreshes`, `incremental_refreshes`, `compactions`, `auto_write_refreshes`,
+  `auto_compactions`), and (with `lakehouse`) `cold_status`.
 
 ## SQL routing (`query_sql`)
 
@@ -69,45 +93,59 @@ The conservative planner (`plan_sql` / `plan_analytical_sql`) maps only this sin
 to an `AnalyticalQuery`:
 
 ```
-SELECT * | <column list> | <aggregates>
+SELECT [DISTINCT] (* | <column list> | <aggregates>)
 FROM <table>
-[WHERE <col> (=|!=|<>|<|<=|>|>=) <literal> (AND ...) | <col> IS [NOT] NULL]
-[GROUP BY <columns>]
+[WHERE <bool-expr>]
+[GROUP BY <column>, ...]
+[HAVING <having-bool-expr>]
 [ORDER BY <output-column | ordinal> [ASC|DESC], ...]
-[LIMIT <n>]
+[LIMIT <n>] [OFFSET <n>]      -- LIMIT/OFFSET accepted in either order; either may be omitted
 ```
 
-- Aggregates: `COUNT(*)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, `AVG(col)`.
-  `COUNT(col)` is intentionally ineligible because it skips NULLs (unlike `AnalyticalQuery::Count`).
-- Aggregate select lists must be exactly `[GROUP BY columns in order..., aggregates...]`.
-- Literals: signed ints/floats, single-quoted strings, `TRUE`/`FALSE`, `DATE '...'`,
-  `TIMESTAMP '...'`; predicate literals are coerced to the column type (e.g. `INT` to `FLOAT`,
-  date/timestamp text) and predicates with NULL comparison literals are ineligible.
-- ORDER BY follows row SQL's `cmp_value` ordering: ASC puts NULLs first, DESC puts NULLs last.
-  ORDER BY may reference output column names (first match) or positive ordinals.
-- Everything else is ineligible and runs through the row SQL engine: joins, aliases, DISTINCT,
-  HAVING, OFFSET, OR/NOT, parenthesized predicates, expressions/functions, subqueries, `COUNT(col)`,
-  INSERT/UPDATE/DDL, multi-statement text, unknown tables/columns, incompatible literals, etc.
-  `plan_sql` returns `SqlPlan::RowFallback { reason }`; `query_sql` reports
-  `RouteReason::SqlIneligible` plus `fallback_reason` and returns the row result (including any
-  `SchemaError`, e.g. `ParseError`/`TableNotFound`/`ColumnNotFound`).
+Supported exact shapes:
+
+| Shape | Supported | Notes / parity |
+| --- | --- | --- |
+| Projection | `*`, plain source columns | duplicates/order preserved; no expressions/aliases |
+| WHERE boolean | comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `AND`/`OR`/`NOT`, parentheses | arbitrary nesting; SQL three-valued NULL logic; literals coerced to column type |
+| Aggregate functions | `COUNT(*)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, `AVG(col)` | `COUNT(col)` intentionally fallback (skips NULLs); `SUM`/`AVG` only numeric columns |
+| GROUP BY | one or more source columns | multi-column keys, NULL groups; SELECT plain columns must match GROUP BY list in order |
+| HAVING | boolean `AND`/`OR`/`NOT`/parentheses over comparisons/`IS [NOT] NULL` on GROUP BY columns and **selected** aggregate calls | aggregate referenced by HAVING must also appear in SELECT (otherwise fallback); no alias refs |
+| DISTINCT | SELECT-level distinct output rows | applied after ordering/projection, before OFFSET/LIMIT; works with GROUP BY/aggregates |
+| ORDER BY | output column name (first match) or positive ordinal, `ASC`/`DESC` | `cmp_value` order: ASC NULLs first, DESC NULLs last; no expressions/NULLS/COLLATE |
+| LIMIT / OFFSET | non-negative integer literals; either order | OFFSET applied after distinct/order, then LIMIT; OFFSET without LIMIT supported |
+
+Deliberately ineligible shapes fall back to the row SQL engine (planner returns
+`RowFallback { reason }`): joins, table/column aliases (`AS`), arithmetic/scalar expressions or
+functions in SELECT/WHERE/ORDER BY/HAVING, subqueries/IN/BETWEEN/LIKE, `HAVING` aggregates not
+selected, `COUNT(col)`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), `ORDER BY` source columns
+not in output, `NULL` comparison literals, multi-statement text, INSERT/UPDATE/DDL, unknown
+tables/columns, incompatible literals, and syntax errors. Ineligible SQL always falls back to
+the authoritative row engine with `RouteReason::SqlIneligible` + `fallback_reason` (including row
+SQL errors/semantics); strict `Columnar`/`Cold` return `Unsupported`.
 
 Routing/consistency semantics:
 
-- `ReadConsistency::Auto` (used by `query_sql`): eligible SELECT runs over fresh columnar
-  segments (`path: Columnar`, `reason: ProjectionFresh`). Stale/missing/corrupt projections,
-  active transactions, and row filters run through row SQL with their reason
-  (`ProjectionStale`/`ProjectionMissing`/`ProjectionCorrupt`/`TransactionActive`/`RowFilters`).
-  A projection read failure during evaluation also falls back to row SQL. Results always match
-  the row SQL oracle (columns, rows, NULL/order/limit semantics).
+- `ReadConsistency::Auto` (used by `query_sql`): eligible SELECT runs over fresh warm segments
+  (`path: Columnar`, `reason: ProjectionFresh`). If the warm projection is stale/missing/corrupt
+  (and `lakehouse` is enabled) a fresh cold snapshot is used (`path: Cold`,
+  `reason: ColdFresh`); otherwise it falls back to row SQL with the warm reason
+  (`ProjectionStale`/`ProjectionMissing`/`ProjectionCorrupt`). If a cold read fails verification
+  in `Auto`, row SQL fallback reports `reason: ColdCorrupt` and `fallback_reason`. Results always
+  match the row SQL oracle (columns, rows, NULL/order/limit/distinct/having semantics).
 - `ReadConsistency::Row`: always row SQL. `ReadConsistency::Columnar`: requires an eligible
-  shape, no row filters, fresh projection, and no active transaction; otherwise returns explicit
-  errors (`Unsupported`, `MissingProjection`, `StaleProjection`, `CorruptProjection`,
-  `ManifestCorrupt`, `TransactionActive`) instead of falling back.
+  shape, no row filters, fresh warm projection, and no active transaction; otherwise returns
+  explicit errors (`Unsupported`, `MissingProjection`, `StaleProjection`, `CorruptProjection`,
+  `ManifestCorrupt`, `TransactionActive`) instead of falling back. Never reads cold.
+- `ReadConsistency::Cold` (feature `lakehouse`): requires an eligible shape, no row filters, no
+  active transaction, and a fresh/verified cold snapshot; otherwise returns `Unsupported`,
+  `TransactionActive`, `ColdMissing`, `ColdStale(..)`, or `ColdCorrupt(..)`. Never falls back.
 - Row filters (`RowFilter` lists from RLS/auth paths) always force row execution and are never
-  evaluated columnar-only.
+  evaluated warm- or cold-only; strict modes reject them with `Unsupported`.
+- While any transaction is active `Auto`/`Row` use the row path so uncommitted overlays are
+  respected; strict modes return `TransactionActive`.
 
-## Sidecar layout, segments, and manifest
+## Sidecar layout, segments, and warm manifest
 
 Files live in the prefix namespace:
 
@@ -137,7 +175,7 @@ when the segment is non-NULL and constant equal to the literal; `AND` requires a
 potentially matching, `OR` any, and `NOT` is never pruned. A corrupted segment excluded by zone
 maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
 
-## Incremental materialization and compaction
+## Incremental materialization, auto-refresh, and compaction heuristics
 
 - `refresh_incremental()` appends a delta segment for ordered pure-insert history since the
   manifest sequence, updates manifest history/fingerprints/zone maps, and leaves base segments
@@ -146,43 +184,91 @@ maps is not read; a filter overlapping it falls back to row SQL in `Auto`.
   corrupt segment bytes, missing segments, and zone-map-pruned corrupt segments.
 - Fingerprint v2 hashes canonical rows in scan order and appends the row count suffix so append
   deltas can chain `row_hash_state`; v1 manifests use the legacy fingerprint layout for verify.
-- Incremental append is O(delta rows) for historical inserts plus segment write; full refresh is
-  O(table rows) plus pivot/segment write. Measure with the bench's `incremental_refresh_ms` vs
-  `full_refresh_ms`.
+- `auto_refresh` (no background thread/runtime): after each successful non-transactional
+  `execute_sql`/`commit_transaction`, if a warm manifest exists and the projection is stale only
+  by `HistorySeq`, the table attempts `refresh_incremental()`. Ordered pure inserts update the
+  sidecar immediately (`auto_write_refreshes`); non-appendable updates/deletes leave the
+  projection stale (row reads stay authoritative; the next `Auto` analytical/SQL read or
+  `refresh_if_due` performs `refresh_adaptive()` full repair because `auto_refresh` makes
+  history staleness due). Missing projections are never built by writes/reads implicitly.
+- Compaction heuristic: `compact_after_segments` (or default 8 when `auto_refresh` is true)
+  triggers `compact()` after incremental maintenance when the manifest reaches that segment
+  count (`auto_compactions`); `compact_if_needed()` is also exposed for explicit/manual policy
+  control. Explicit `refresh()`/`compact()` still work regardless of policy.
+- Maintenance counters and manifest metrics are available via `stats()`. Direct mutations via
+  `engine_mut()` bypass write-time hooks and are reconciled on the next `Auto` read /
+  `refresh_if_due` when the policy is enabled.
 
-## Cold tier / Parquet-lakehouse next step
+## Cold lakehouse tier (`lakehouse` / `parquet` features)
 
-The hybrid crate stays a std-only deterministic dependency of `axion-hal`, `axion-schema`, and
-`axion-columnar` per the repository crate-boundary decision, so Parquet/lakehouse export is not
-linked into `axion-hybrid` directly. The exact hook using existing crates is:
+### Exact semantics
 
-1. Export a point-in-time snapshot with `axion-arrow` (feature `parquet`):
-   `axion_arrow::export_table_engine_parquet(hybrid.engine(), "events", None, &ParquetExportOptions::default())`
-   — or load the fresh combined batch/rows and call `export_column_batch_parquet`; persist the
-   bytes via `axion-lakehouse` (`Lakehouse::create_table` + `append_rows`, or the lakehouse
-   object store) or write them as an object-store cold object with a checksummed manifest.
-2. Add a feature-gated `cold`/`parquet` adapter in an edge crate (or a future optional feature
-   on `axion-hybrid` if the crate-boundary decision is amended) that records the cold snapshot's
-   manifest history sequence/checksum. Read-only cold fallback should be used only in
-   `Auto` when the warm projection is unavailable and the row engine is not required for
-   transaction/RLS semantics; strict `Columnar` should report the tier explicitly, and a warm
-   refresh/compaction should leave cold snapshots immutable until retention/GC.
-3. Keep row engine authoritative: cold export never mutates rows, and reopening/tamper checks
-   verify the cold object checksum before scanning. Do not use cold Parquet to satisfy
-   transaction visibility or RLS row filters.
+- Feature flags: `lakehouse` enables the path dependency `axion-lakehouse` (std-only); `parquet`
+  implies `lakehouse` and links `axion-arrow/parquet`. Default builds do not compile or link any
+  external dependency and reject `ReadConsistency::Cold` with `ColdMissing`.
+- Layout: cold sidecar `{prefix}.hybridcold.{hex(table)}.manifest` (magic `AXHC`, version 1,
+  CRC32C). Records table/id/schema CRC, history sequence, row count, row fingerprint, build ticks,
+  lakehouse snapshot id, and columns. Cold lakehouse objects live under
+  `{prefix}.hybridcold.{hex(table)}/tables/cold/...` in the same `Environment` via a borrowed
+  `ObjectStore` adapter (`EnvColdStore`), using lakehouse's versioned CRC32C-framed manifests,
+  immutable data/index segments, branch/tag refs, and CAS branch heads.
+- `refresh_cold()` requires no active transaction and scans committed hot rows:
+  - Missing cold table: `create_table` + `append_rows` on cold `main` (empty table stays at
+    manifest snapshot id 1).
+  - Same schema: reconciles by primary key. Deleted keys become lakehouse tombstones
+    (`delete_keys`); new keys use `append_rows` when no existing key changed; updates (and
+    mixed new+updated rows) use `upsert_rows`. Unchanged rows are not rewritten. Every change
+    commits a new immutable lakehouse snapshot; no change still refreshes sidecar metadata
+    against the current head.
+  - Append-only schema evolution (`ALTER TABLE ADD COLUMN`): lakehouse `add_column` adds each
+    new column (historical segments read the SQL default/NULL) and the row diff upserts rows
+    whose values differ. Incompatible schema changes (drop/reorder/type/nullability change,
+    missing default for a required new column), a cold table whose id no longer matches the
+    reopened/recreated hot table, missing/corrupt lakehouse objects, or any reconcile error
+    trigger a deterministic full rebuild (wipe this table's cold namespace, create table,
+    append all hot rows). Rebuild resets cold branch/tag/snapshot lineage; compatible refreshes
+    preserve lineage.
+  - `rebuild_cold()`/`compact_cold()` force that full rebuild from authoritative hot rows and
+    write a single insert snapshot.
+  - Sidecar commit is temp + `sync_all` + rename after lakehouse commit; a crash between them
+    leaves the old sidecar stale while older snapshots stay valid, and the next `refresh_cold`
+    reconciles. Stale cold temp files and manifest temps are cleaned on reopen.
+- `cold_status()` checks table existence, table id, schema CRC/columns, history sequence, row
+  count, lakehouse snapshot manifest existence/schema/primary key, and that every referenced
+  segment object exists. `Fresh` means cold metadata matches current hot state; otherwise
+  `Stale(ColdStaleReason::{ManifestCorrupt, TableMissing, TableIdChanged, SchemaChanged,
+  HistorySeq, RowCount, SnapshotMissing, Corrupt})` or `Missing`.
+- Cold reads (`ReadConsistency::Cold`, or `Auto` when warm is unavailable and cold is fresh)
+  verify the cold manifest + lakehouse manifest schema/primary key, decode all lakehouse
+  segments, validate CRC, apply the query filter/projection/aggregate/having/top-K, and compare
+  against hot state only via the freshness metadata (full row comparison is `verify_cold()`).
+  Cold read never mutates rows or sidecar state. Row filters/transactions are never served
+  cold; stale/missing/corrupt cold never serves a result in `Auto` (falls back to rows) and is
+  an explicit error in strict `Cold`. `refresh_cold` is explicit—there is no automatic cold
+  refresh/thread.
+- Branch/tag/time travel: `cold_create_tag` (current sidecar snapshot) or
+  `cold_create_tag_snapshot(tag, ref)`, `cold_create_branch(branch, from)` (from branch/tag/
+  snapshot), `cold_list_branches`, `cold_list_tags`, `cold_history(ref)`, `cold_scan_rows_at(ref)`,
+  `cold_scan_batch_at(ref, filter, projection)` use `ColdSnapshotRef::{main,branch,tag,snapshot}`.
+  Cold writes from `refresh_cold` always target `main`; branches/tags are immutable views.
+  `export_cold_parquet(ref)` (feature `parquet`) exports a cold snapshot via
+  `axion_arrow::export_lakehouse_parquet` preserving `axion.primary_key` metadata.
+- Cold verification: `verify_cold()` checks sidecar table/id/schema/sequence/row count/
+  fingerprint and scans every lakehouse row, comparing exact rows and recomputed fingerprint
+  against the hot row store.
 
-## Consistency and fallback semantics
+## Consistency and fallback semantics (warm)
 
 - `ReadConsistency::Row` always scans `TableEngine` rows.
-- `ReadConsistency::Auto` uses the columnar projection only when fresh and readable; stale,
+- `ReadConsistency::Auto` uses the columnar projection when fresh and readable; stale,
   missing, corrupt-manifest, or corrupt-segment state falls back deterministically to the row
-  path (and row fallback still returns a result if auto-refresh fails). Results report
-  `path: Row | Columnar` and `snapshot_seq`.
-- `ReadConsistency::Columnar` requires a fresh, valid projection and returns
+  path (or to a fresh cold snapshot when `lakehouse` is enabled). Results report
+  `path` and `snapshot_seq`.
+- `ReadConsistency::Columnar` requires a fresh, valid warm projection and returns
   `MissingProjection`/`StaleProjection`/`CorruptProjection`/`ManifestCorrupt` instead of falling
   back. It never triggers side effects.
-- While any transaction is active, `Auto`/`Row` use the row path (so uncommitted transaction
-  overlays are respected); strict `Columnar` returns `TransactionActive`.
+- While any transaction is active, `Auto`/`Row` use the row path; strict modes return
+  `TransactionActive`.
 - `scan_batches` projection/filter requests load only the needed segment columns across
   segments (predicate columns are pushed into the projected read even when not output).
   Columnar evaluation uses `filter_batch_expr`, `aggregate`, `hash_group_by_aggregate`,
@@ -191,26 +277,30 @@ linked into `axion-hybrid` directly. The exact hook using existing crates is:
 
 ## Measured results and limits
 
-Measured with `cargo run --release -p axion-hybrid --example hybrid_bench`; see
-[benchmarks-and-status.md](benchmarks-and-status.md) section 4.3 for the release tables,
-including row SQL vs hybrid routed SQL and incremental vs full refresh.
+Measured with `cargo run --release -p axion-hybrid --features lakehouse --example hybrid_bench`;
+see [benchmarks-and-status.md](benchmarks-and-status.md) section 4.3 for warm row/columnar,
+SQL routing (including OR/NOT, DISTINCT+OFFSET, HAVING), incremental vs full refresh, and
+lakehouse cold export/read results.
 
-Prototype limits (intentional for Phase 2/next increment):
+Prototype limits (intentional):
 
-- Incremental append only supports ordered pure inserts (strictly increasing primary key) since
-  the last manifest sequence; updates/deletes, interleaving keys, and schema changes require
-  full `refresh()`/`compact()`. Segments are immutable and never overwritten; compaction
-  rewrites one full segment from the row store.
-- Zone maps prune whole segments only (no row-group/page-level pruning, Bloom filters, or
-  late materialization); `OR`/`NOT` and unsupported predicate shapes are not pruned. Segment
-  reads still decode selected columns and verify the full segment CRC.
+- Incremental warm append only supports ordered pure inserts (strictly increasing primary key)
+  since the last manifest sequence; updates/deletes, interleaving keys, and schema changes
+  require full `refresh()`/`compact()` or auto-refresh repair. Segments are immutable and never
+  overwritten; compaction rewrites one full segment from the row store.
+- Zone maps prune whole segments only (no row-group/page-level pruning, Bloom filters, late
+  materialization); `OR`/`NOT` and unsupported predicate shapes are not pruned. Segment reads
+  still decode selected columns and verify the full segment CRC. HAVING/distinct/offset are
+  evaluated after materializing grouped/projected rows.
 - Refresh/row scans/verification materialize the whole table in memory; no background
-  materializer/thread or bounded memory/spill path. Auto-refresh policies are synchronous.
-- SQL routing is a conservative textual parser subset (no cached prepared plans, joins,
-  expressions/functions, HAVING, DISTINCT, OFFSET, OR/NOT, aliases, subqueries, NULL comparison
-  literals, or `COUNT(col)`); ineligible SQL always falls back to the row engine. SQL aggregate
-  output column names follow row SQL (`count`, `sum`, ...), while `AnalyticalQuery` uses
-  `sum(col)` style names.
-- No Parquet/lakehouse cold tier is linked in; see the exact next step above.
+  materializer/thread or bounded memory/spill path. Auto-refresh maintenance is synchronous.
+- SQL routing is a conservative textual parser subset (no cached prepared plans, joins, aliases,
+  expressions/functions, unselected HAVING aggregates, subqueries, `COUNT(col)`, NULL comparison
+  literals, or set operations); ineligible SQL always falls back to the row engine.
+- Cold reads currently decode all lakehouse segments and materialize rows per query (no cold
+  cache/zone-map pruning/aggregate pushdown into lakehouse), so cold p50 is slower than warm
+  columnar or row scans on small hot data; the cold tier is for versioned persistence,
+  time-travel, and rebuildable archive snapshots. Incompatible cold schema changes/rebuild reset
+  cold lineage; there is no cold retention/GC policy yet.
 - Single-threaded ownership assumes `Environment`/`TableEngine` synchronization is handled by
-  the caller; sidecar I/O goes only through `Environment` (deterministic SimEnv/OsEnv).
+  the caller; sidecar and cold I/O go only through `Environment` (deterministic SimEnv/OsEnv).

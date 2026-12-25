@@ -7,6 +7,8 @@
 //! freshness before using the columnar path and deterministically fall back to the row
 //! path when stale/corrupt unless strict columnar consistency is requested.
 
+#[cfg(feature = "lakehouse")]
+pub mod cold;
 pub mod error;
 pub mod manifest;
 pub mod query;
@@ -26,6 +28,11 @@ use axion_schema::{
 
 pub mod sql;
 
+#[cfg(feature = "lakehouse")]
+pub use cold::{
+    ColdHistoryEntry, ColdManifest, ColdScan, ColdSnapshotRef, ColdStaleReason, ColdStatus,
+    ColdVerification,
+};
 pub use error::{HybridError, HybridResult};
 pub use manifest::{ColumnZoneMap, ProjectionManifest, SegmentMeta};
 pub use query::{
@@ -41,8 +48,9 @@ use manifest::{
     segment_prefix, validate_rows_materializable, validate_segment_path,
 };
 use query::{
-    apply_limit, batch_to_rows, remap_agg, remap_filter, row_eval_aggregate, row_eval_rows,
-    row_matches_filter, sort_rows, validate_filter_indices, validate_query, QueryMeta,
+    apply_offset_limit, batch_to_rows, dedup_rows_preserve, filter_output_row, output_table_schema,
+    remap_agg, remap_filter, row_eval_aggregate, row_eval_rows, row_matches_filter, sort_rows,
+    validate_filter_indices, validate_query, QueryMeta,
 };
 use sql::plan_sql as build_sql_plan;
 
@@ -54,10 +62,18 @@ use sql::plan_sql as build_sql_plan;
 /// advanced by at least `interval_ticks`; structural staleness (schema/segment/corrupt
 /// manifest) is repaired immediately while a policy is enabled. A missing projection is
 /// never built implicitly.
+pub const DEFAULT_COMPACT_AFTER_SEGMENTS: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RefreshPolicy {
     pub after_changes: Option<u64>,
     pub interval_ticks: Option<u64>,
+    /// Attempt synchronous incremental maintenance after eligible SQL writes/commits and
+    /// enable automatic stale-repair on `Auto` reads. No background thread is used.
+    pub auto_refresh: bool,
+    /// Compact when the manifest reaches this many segments. `None` means the default
+    /// heuristic (`DEFAULT_COMPACT_AFTER_SEGMENTS`) applies only when `auto_refresh` is on.
+    pub compact_after_segments: Option<usize>,
 }
 
 impl RefreshPolicy {
@@ -65,9 +81,52 @@ impl RefreshPolicy {
         Self::default()
     }
 
-    pub fn enabled(&self) -> bool {
-        self.after_changes.is_some() || self.interval_ticks.is_some()
+    /// Convenience policy: auto-refresh on eligible maintenance plus 8-segment compaction.
+    pub fn auto() -> Self {
+        Self {
+            after_changes: Some(1),
+            interval_ticks: None,
+            auto_refresh: true,
+            compact_after_segments: Some(DEFAULT_COMPACT_AFTER_SEGMENTS),
+        }
     }
+
+    pub fn enabled(&self) -> bool {
+        self.auto_refresh
+            || self.after_changes.is_some()
+            || self.interval_ticks.is_some()
+    }
+
+    pub fn with_auto_refresh(mut self) -> Self {
+        self.auto_refresh = true;
+        self
+    }
+
+    pub fn with_compact_after_segments(mut self, segments: usize) -> Self {
+        self.compact_after_segments = Some(segments.max(2));
+        self
+    }
+}
+
+/// Runtime maintenance counters and manifest metrics for a hybrid table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridStats {
+    pub table: String,
+    pub rows: u64,
+    pub history_seq: u64,
+    pub projection: ProjectionStatus,
+    pub manifest_segments: usize,
+    pub manifest_segment_bytes: u64,
+    pub manifest_history_seq: Option<u64>,
+    pub manifest_row_count: Option<u64>,
+    pub manifest_built_at_ticks: Option<u64>,
+    pub full_refreshes: u64,
+    pub incremental_refreshes: u64,
+    pub compactions: u64,
+    pub auto_write_refreshes: u64,
+    pub auto_compactions: u64,
+    #[cfg(feature = "lakehouse")]
+    pub cold_status: Option<cold::ColdStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +169,15 @@ pub struct ProjectionVerification {
     pub total_segment_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct MaintenanceCounters {
+    full_refreshes: u64,
+    incremental_refreshes: u64,
+    compactions: u64,
+    auto_write_refreshes: u64,
+    auto_compactions: u64,
+}
+
 pub struct HybridTable<E: Environment> {
     engine: TableEngine<E>,
     prefix: String,
@@ -117,6 +185,9 @@ pub struct HybridTable<E: Environment> {
     policy: RefreshPolicy,
     manifest: Option<ProjectionManifest>,
     manifest_error: Option<String>,
+    counters: MaintenanceCounters,
+    #[cfg(feature = "lakehouse")]
+    cold: cold::ColdState,
 }
 
 impl<E: Environment> HybridTable<E> {
@@ -138,9 +209,14 @@ impl<E: Environment> HybridTable<E> {
             policy,
             manifest: None,
             manifest_error: None,
+            counters: MaintenanceCounters::default(),
+            #[cfg(feature = "lakehouse")]
+            cold: cold::ColdState::default(),
         };
         hybrid.cleanup_stale_temps();
         hybrid.reload_manifest()?;
+        #[cfg(feature = "lakehouse")]
+        hybrid.reload_cold_manifest()?;
         Ok(hybrid)
     }
 
@@ -180,9 +256,12 @@ impl<E: Environment> HybridTable<E> {
         self.policy = policy;
     }
 
-    /// Forwards SQL (DML, transactions, SELECT, DDL) directly to the hot row engine.
+    /// Forwards SQL (DML, transactions, SELECT, DDL) directly to the hot row engine, then
+    /// best-effort incrementally maintains an existing projection when `auto_refresh` is on.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, SchemaError> {
-        self.engine.execute_sql(sql)
+        let results = self.engine.execute_sql(sql)?;
+        self.maintain_after_write();
+        Ok(results)
     }
 
     pub fn begin_transaction(&mut self) -> Result<(), SchemaError> {
@@ -190,7 +269,33 @@ impl<E: Environment> HybridTable<E> {
     }
 
     pub fn commit_transaction(&mut self) -> Result<(), SchemaError> {
-        self.engine.commit_transaction()
+        self.engine.commit_transaction()?;
+        self.maintain_after_write();
+        Ok(())
+    }
+
+    fn maintain_after_write(&mut self) {
+        if !self.policy.auto_refresh || self.engine.any_transaction_active() {
+            return;
+        }
+        if self.manifest.is_none() {
+            return;
+        }
+        match self.projection_status() {
+            Ok(ProjectionStatus::Fresh { .. }) => {
+                let _ = self.compact_if_needed();
+            }
+            Ok(ProjectionStatus::Stale(StaleReason::HistorySeq { .. })) => {
+                match self.refresh_incremental() {
+                    Ok(Some(_)) => {
+                        self.counters.auto_write_refreshes += 1;
+                        let _ = self.compact_if_needed();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn rollback_transaction(&mut self) -> Result<(), SchemaError> {
@@ -215,12 +320,21 @@ impl<E: Environment> HybridTable<E> {
             let m_path = manifest_path(&prefix, &table);
             let manifest_tmp = format!("{m_path}.tmp");
             let paths: Vec<String> = env.list_files();
+            let cold_manifest_tmp = format!(
+                "{}.hybridcold.{}.manifest.tmp",
+                prefix,
+                manifest::hex_encode(table.as_bytes())
+            );
             for path in paths {
-                if path == manifest_tmp || (path.starts_with(&seg_prefix) && path.ends_with(".tmp"))
+                if path == manifest_tmp
+                    || path == cold_manifest_tmp
+                    || (path.starts_with(&seg_prefix) && path.ends_with(".tmp"))
                 {
                     let _ = env.remove_file(&path);
                 }
             }
+            #[cfg(feature = "lakehouse")]
+            cold::cleanup_cold_temps(env, &prefix, &table);
         });
     }
 
@@ -368,6 +482,12 @@ impl<E: Environment> HybridTable<E> {
     /// `.axcol` segment (with zone maps), atomically swaps the sidecar manifest, then removes
     /// unreferenced old segments and stale temp files.
     pub fn refresh(&mut self) -> HybridResult<ProjectionManifest> {
+        let manifest = self.do_refresh()?;
+        self.counters.full_refreshes += 1;
+        Ok(manifest)
+    }
+
+    fn do_refresh(&mut self) -> HybridResult<ProjectionManifest> {
         if self.engine.any_transaction_active() {
             return Err(HybridError::TransactionActive);
         }
@@ -420,7 +540,9 @@ impl<E: Environment> HybridTable<E> {
     /// Compaction: rewrite all segments as one full segment (same as `refresh` on the
     /// authoritative row store).
     pub fn compact(&mut self) -> HybridResult<ProjectionManifest> {
-        self.refresh()
+        let manifest = self.do_refresh()?;
+        self.counters.compactions += 1;
+        Ok(manifest)
     }
 
     /// Incremental append refresh: when the committed history since the manifest contains only
@@ -522,16 +644,43 @@ impl<E: Environment> HybridTable<E> {
             zone_maps,
         });
         self.commit_manifest(&new_manifest)?;
+        self.counters.incremental_refreshes += 1;
         Ok(Some(new_manifest))
     }
 
-    /// Tries incremental refresh and falls back to full refresh/compaction.
+    /// Tries incremental refresh and falls back to full refresh/compaction. When
+    /// `auto_refresh` is enabled, also applies the segment-count compaction heuristic.
     pub fn refresh_adaptive(&mut self) -> HybridResult<ProjectionManifest> {
-        if let Some(manifest) = self.refresh_incremental()? {
-            Ok(manifest)
+        let mut manifest = if let Some(manifest) = self.refresh_incremental()? {
+            manifest
         } else {
-            self.refresh()
+            self.refresh()?
+        };
+        if self.policy.auto_refresh && self.compact_if_needed()? {
+            manifest = self.manifest.clone().ok_or(HybridError::MissingProjection)?;
         }
+        Ok(manifest)
+    }
+
+    /// Compacts when the manifest has at least the configured/default segment threshold.
+    pub fn compact_if_needed(&mut self) -> HybridResult<bool> {
+        let threshold = match self.policy.compact_after_segments {
+            Some(n) => n.max(2),
+            None if self.policy.auto_refresh => DEFAULT_COMPACT_AFTER_SEGMENTS,
+            None => return Ok(false),
+        };
+        let Some(manifest) = &self.manifest else {
+            return Ok(false);
+        };
+        if manifest.segments.len() < threshold {
+            return Ok(false);
+        }
+        if self.engine.any_transaction_active() {
+            return Ok(false);
+        }
+        self.compact()?;
+        self.counters.auto_compactions += 1;
+        Ok(true)
     }
 
     fn write_batch_segment(
@@ -642,7 +791,7 @@ impl<E: Environment> HybridTable<E> {
                 manifest: m_seq,
                 current: c_seq,
             }) => {
-                let mut due = false;
+                let mut due = self.policy.auto_refresh;
                 if let Some(n) = self.policy.after_changes {
                     due |= c_seq.saturating_sub(*m_seq) >= n.max(1);
                 }
@@ -684,7 +833,7 @@ impl<E: Environment> HybridTable<E> {
             });
         }
         if self.engine.any_transaction_active() {
-            if consistency == ReadConsistency::Columnar {
+            if matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold) {
                 return Err(HybridError::TransactionActive);
             }
             let snapshot_seq = self.engine.current_history_seq()?;
@@ -694,27 +843,42 @@ impl<E: Environment> HybridTable<E> {
                 snapshot_seq,
             });
         }
+        if consistency == ReadConsistency::Cold {
+            #[cfg(feature = "lakehouse")]
+            {
+                let (_snapshot_id, history_seq) = self.require_cold_fresh()?;
+                return Ok(SelectRoute {
+                    path: ReadPath::Cold,
+                    reason: RouteReason::ColdFresh,
+                    snapshot_seq: history_seq,
+                });
+            }
+            #[cfg(not(feature = "lakehouse"))]
+            {
+                return Err(HybridError::ColdMissing);
+            }
+        }
         if consistency == ReadConsistency::Auto && allow_refresh {
             // Auto reads never fail solely because maintenance failed; fall back below.
             let _ = self.refresh_if_due();
         }
         let status = self.projection_status()?;
-        match status {
-            ProjectionStatus::Fresh { history_seq, .. } => Ok(SelectRoute {
+        let warm_route = match status {
+            ProjectionStatus::Fresh { history_seq, .. } => SelectRoute {
                 path: ReadPath::Columnar,
                 reason: RouteReason::ProjectionFresh,
                 snapshot_seq: history_seq,
-            }),
+            },
             ProjectionStatus::Missing => {
                 if consistency == ReadConsistency::Columnar {
                     return Err(HybridError::MissingProjection);
                 }
                 let snapshot_seq = self.engine.current_history_seq()?;
-                Ok(SelectRoute {
+                SelectRoute {
                     path: ReadPath::Row,
                     reason: RouteReason::ProjectionMissing,
                     snapshot_seq,
-                })
+                }
             }
             ProjectionStatus::Stale(reason) => {
                 if consistency == ReadConsistency::Columnar {
@@ -728,13 +892,26 @@ impl<E: Environment> HybridTable<E> {
                     StaleReason::ManifestCorrupt(_) => RouteReason::ProjectionCorrupt,
                     _ => RouteReason::ProjectionStale,
                 };
-                Ok(SelectRoute {
+                SelectRoute {
                     path: ReadPath::Row,
                     reason: route_reason,
                     snapshot_seq,
-                })
+                }
+            }
+        };
+        if warm_route.path == ReadPath::Row && consistency == ReadConsistency::Auto {
+            #[cfg(feature = "lakehouse")]
+            {
+                if let Some((_snapshot_id, history_seq)) = self.cold_fresh_snapshot()? {
+                    return Ok(SelectRoute {
+                        path: ReadPath::Cold,
+                        reason: RouteReason::ColdFresh,
+                        snapshot_seq: history_seq,
+                    });
+                }
             }
         }
+        Ok(warm_route)
     }
 
     /// Advisory routing decision for a query: `Columnar` when the projection is fresh and
@@ -784,7 +961,7 @@ impl<E: Environment> HybridTable<E> {
     ) -> HybridResult<SqlQueryResult> {
         let schema = self.engine.get_table(&self.table)?;
         if !row_filters.is_empty() {
-            if consistency == ReadConsistency::Columnar {
+            if matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold) {
                 return Err(HybridError::Unsupported(
                     "row filters require row SQL execution".to_string(),
                 ));
@@ -800,9 +977,9 @@ impl<E: Environment> HybridTable<E> {
         let plan = build_sql_plan(&schema, &self.table, sql);
         match plan {
             SqlPlan::RowFallback { reason } => {
-                if consistency == ReadConsistency::Columnar {
+                if matches!(consistency, ReadConsistency::Columnar | ReadConsistency::Cold) {
                     return Err(HybridError::Unsupported(format!(
-                        "SQL shape is not eligible for columnar execution: {reason}"
+                        "SQL shape is not eligible for analytical execution: {reason}"
                     )));
                 }
                 let route_reason = if consistency == ReadConsistency::Row {
@@ -824,11 +1001,24 @@ impl<E: Environment> HybridTable<E> {
                 if route.path == ReadPath::Row {
                     return self.row_query(sql, &[], route.reason, None, None);
                 }
-                match self.columnar_eval(&schema, &meta, &query) {
+                let eval = match route.path {
+                    ReadPath::Cold => {
+                        #[cfg(feature = "lakehouse")]
+                        {
+                            self.cold_eval(&schema, &meta, &query)
+                        }
+                        #[cfg(not(feature = "lakehouse"))]
+                        {
+                            Err(HybridError::ColdMissing)
+                        }
+                    }
+                    _ => self.columnar_eval(&schema, &meta, &query),
+                };
+                match eval {
                     Ok(rows) => Ok(SqlQueryResult {
                         columns: output_columns,
                         rows,
-                        path: ReadPath::Columnar,
+                        path: route.path,
                         reason: route.reason,
                         snapshot_seq: route.snapshot_seq,
                         fallback_reason: None,
@@ -837,13 +1027,12 @@ impl<E: Environment> HybridTable<E> {
                         if consistency == ReadConsistency::Auto
                             && err.is_projection_error() =>
                     {
-                        self.row_query(
-                            sql,
-                            &[],
-                            RouteReason::ProjectionCorrupt,
-                            None,
-                            Some(err.to_string()),
-                        )
+                        let reason = if route.path == ReadPath::Cold {
+                            RouteReason::ColdCorrupt
+                        } else {
+                            RouteReason::ProjectionCorrupt
+                        };
+                        self.row_query(sql, &[], reason, None, Some(err.to_string()))
                     }
                     Err(err) => Err(err),
                 }
@@ -913,10 +1102,23 @@ impl<E: Environment> HybridTable<E> {
         if route.path == ReadPath::Row {
             return self.row_scan_batch(&schema, &proj_idx, filter);
         }
-        match self.columnar_scan_batch(&schema, &proj_idx, &filter_cols, filter) {
+        let eval = match route.path {
+            ReadPath::Cold => {
+                #[cfg(feature = "lakehouse")]
+                {
+                    self.cold_scan_batch(&schema, &proj_idx, &filter_cols, filter)
+                }
+                #[cfg(not(feature = "lakehouse"))]
+                {
+                    Err(HybridError::ColdMissing)
+                }
+            }
+            _ => self.columnar_scan_batch(&schema, &proj_idx, &filter_cols, filter),
+        };
+        match eval {
             Ok(batch) => Ok(BatchScanResult {
                 batch,
-                path: ReadPath::Columnar,
+                path: route.path,
                 snapshot_seq: route.snapshot_seq,
             }),
             Err(err) if consistency == ReadConsistency::Auto && err.is_projection_error() => {
@@ -984,11 +1186,24 @@ impl<E: Environment> HybridTable<E> {
         if route.path == ReadPath::Row {
             return self.row_eval_result(schema, meta, query);
         }
-        match self.columnar_eval(&schema, &meta, query) {
+        let eval = match route.path {
+            ReadPath::Cold => {
+                #[cfg(feature = "lakehouse")]
+                {
+                    self.cold_eval(&schema, &meta, query)
+                }
+                #[cfg(not(feature = "lakehouse"))]
+                {
+                    Err(HybridError::ColdMissing)
+                }
+            }
+            _ => self.columnar_eval(&schema, &meta, query),
+        };
+        match eval {
             Ok(rows) => Ok(AnalyticalResult {
                 columns: meta.output_columns,
                 rows,
-                path: ReadPath::Columnar,
+                path: route.path,
                 snapshot_seq: route.snapshot_seq,
             }),
             Err(err) if consistency == ReadConsistency::Auto && err.is_projection_error() => {
@@ -1050,19 +1265,28 @@ impl<E: Environment> HybridTable<E> {
         let load_cols: Vec<usize> = needed.into_iter().collect();
         let map = source_to_loaded(schema.columns.len(), &load_cols);
         let batch = self.load_combined_filtered(&manifest, schema, &load_cols, query.filter.as_ref())?;
+        self.eval_loaded_batch(meta, query, &batch, &map)
+    }
 
+    pub(crate) fn eval_loaded_batch(
+        &self,
+        meta: &QueryMeta,
+        query: &AnalyticalQuery,
+        batch: &ColumnBatch,
+        map: &[usize],
+    ) -> HybridResult<Vec<Vec<Value>>> {
         if meta.aggregation {
             let mapped_aggs: Vec<AggFunc> = query
                 .aggregates
                 .iter()
-                .map(|&agg| remap_agg(agg, &map))
+                .map(|&agg| remap_agg(agg, map))
                 .collect();
             let mut rows: Vec<Vec<Value>> = if query.group_by.is_empty() {
-                let values = aggregate(&batch, None, &mapped_aggs);
+                let values = aggregate(batch, None, &mapped_aggs);
                 vec![values]
             } else {
                 let group_loaded: Vec<usize> = query.group_by.iter().map(|&c| map[c]).collect();
-                let pairs = hash_group_by_aggregate(&batch, &group_loaded, None, &mapped_aggs);
+                let pairs = hash_group_by_aggregate(batch, &group_loaded, None, &mapped_aggs);
                 pairs
                     .into_iter()
                     .map(|(mut key, values)| {
@@ -1071,30 +1295,49 @@ impl<E: Environment> HybridTable<E> {
                     })
                     .collect()
             };
+            if let Some(having) = &query.having {
+                let output_schema = output_table_schema(&meta.output_columns);
+                rows.retain(|row| filter_output_row(&output_schema, row, having));
+            }
+            if query.distinct {
+                rows = dedup_rows_preserve(rows);
+            }
             sort_rows(&mut rows, &meta.order_by);
-            apply_limit(&mut rows, query.limit);
+            apply_offset_limit(&mut rows, query.offset, query.limit);
             return Ok(rows);
         }
 
         let proj_loaded: Vec<usize> = meta.projection.iter().map(|&c| map[c]).collect();
-        let projected = select_batch_columns(&batch, &proj_loaded);
+        let projected = select_batch_columns(batch, &proj_loaded);
         let final_batch = if !meta.order_by.is_empty() {
-            if let Some(k) = query.limit {
-                top_k_batch(&projected, &meta.order_by, k)?
+            if query.limit.is_some()
+                && query.offset == 0
+                && !query.distinct
+            {
+                top_k_batch(&projected, &meta.order_by, query.limit.unwrap())?
             } else {
                 sort_batch(&projected, &meta.order_by)?
             }
-        } else if let Some(k) = query.limit {
-            if k < projected.num_rows {
-                let selection: Vec<usize> = (0..k).collect();
-                take_batch(&projected, &selection)?
+        } else if !query.distinct && query.offset == 0 {
+            if let Some(k) = query.limit {
+                if k < projected.num_rows {
+                    let selection: Vec<usize> = (0..k).collect();
+                    take_batch(&projected, &selection)?
+                } else {
+                    projected
+                }
             } else {
                 projected
             }
         } else {
             projected
         };
-        Ok(batch_to_rows(&final_batch))
+        let mut rows = batch_to_rows(&final_batch);
+        if query.distinct {
+            rows = dedup_rows_preserve(rows);
+        }
+        apply_offset_limit(&mut rows, query.offset, query.limit);
+        Ok(rows)
     }
 
     /// Loads and filters requested source columns across all manifest segments in order.
@@ -1203,6 +1446,44 @@ impl<E: Environment> HybridTable<E> {
         let columnar = self.analytical_scan(query, ReadConsistency::Columnar)?;
         let row = self.analytical_scan(query, ReadConsistency::Row)?;
         Ok(columnar.columns == row.columns && columnar.rows == row.rows)
+    }
+
+    /// Runtime maintenance counters plus manifest/projection metrics.
+    pub fn stats(&mut self) -> HybridResult<HybridStats> {
+        let rows = self.engine.table_row_count(&self.table)?;
+        let history_seq = self.engine.current_history_seq()?;
+        let projection = self.projection_status()?;
+        let (manifest_segments, manifest_segment_bytes, manifest_history_seq, manifest_row_count, manifest_built_at_ticks) =
+            match &self.manifest {
+                Some(m) => (
+                    m.segments.len(),
+                    m.total_segment_bytes(),
+                    Some(m.history_seq),
+                    Some(m.row_count),
+                    Some(m.built_at_ticks),
+                ),
+                None => (0, 0, None, None, None),
+            };
+        #[cfg(feature = "lakehouse")]
+        let cold_status = Some(self.cold_status()?);
+        Ok(HybridStats {
+            table: self.table.clone(),
+            rows,
+            history_seq,
+            projection,
+            manifest_segments,
+            manifest_segment_bytes,
+            manifest_history_seq,
+            manifest_row_count,
+            manifest_built_at_ticks,
+            full_refreshes: self.counters.full_refreshes,
+            incremental_refreshes: self.counters.incremental_refreshes,
+            compactions: self.counters.compactions,
+            auto_write_refreshes: self.counters.auto_write_refreshes,
+            auto_compactions: self.counters.auto_compactions,
+            #[cfg(feature = "lakehouse")]
+            cold_status,
+        })
     }
 
     /// Full row/columnar verification oracle: reloads every segment, checks manifest checksums
@@ -1587,7 +1868,7 @@ fn resolve_projection(
     Ok(indices)
 }
 
-fn source_to_loaded(num_source_cols: usize, load_cols: &[usize]) -> Vec<usize> {
+pub(crate) fn source_to_loaded(num_source_cols: usize, load_cols: &[usize]) -> Vec<usize> {
     let mut map = vec![0usize; num_source_cols];
     for (loaded_idx, &source_idx) in load_cols.iter().enumerate() {
         map[source_idx] = loaded_idx;
@@ -1595,7 +1876,7 @@ fn source_to_loaded(num_source_cols: usize, load_cols: &[usize]) -> Vec<usize> {
     map
 }
 
-fn select_batch_columns(batch: &ColumnBatch, indices: &[usize]) -> ColumnBatch {
+pub(crate) fn select_batch_columns(batch: &ColumnBatch, indices: &[usize]) -> ColumnBatch {
     let schema: Vec<(String, ColumnType)> = indices
         .iter()
         .map(|&idx| batch.schema[idx].clone())
@@ -1607,7 +1888,7 @@ fn select_batch_columns(batch: &ColumnBatch, indices: &[usize]) -> ColumnBatch {
     ColumnBatch::new(schema, columns, batch.num_rows)
 }
 
-fn agg_column(agg: AggFunc) -> Option<usize> {
+pub(crate) fn agg_column(agg: AggFunc) -> Option<usize> {
     match agg {
         AggFunc::Count => None,
         AggFunc::Sum(c) | AggFunc::Min(c) | AggFunc::Max(c) | AggFunc::Avg(c) => Some(c),
