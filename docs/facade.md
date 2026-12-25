@@ -179,23 +179,42 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   (`<data_dir>/sync` by default for `Axion::serve`, or `sync_data_dir`), but the
   facade attaches `axion_sync_server::bridge::SqlSyncMirror` over the shared
   `TableEngine`: accepted sync row post-images and authority seq are mirrored
-  into deterministic SQL tables `axion_sync_rows` and `axion_sync_meta` using
-  typed declarative row writes (never SQL/client-mutator replay), so they are
-  included in SQL checkpoints, online backup/restore, and HA WAL replication
-  when the primary mirror captures frames. Startup reconciles a lagging mirror
-  from the authority, restores an empty authority from the SQL mirror, and fails
-  closed on corruption, divergence, or a SQL mirror seq ahead of the authority.
-  Rows written directly through SQL/PGWire/SQL HTTP are still separate tables;
-  sync history/query metadata/policies/schemas are not mirrored, only current
-  post-images and seq. `sync_static_root` defaults to `sync_data_dir` (no
+  into deterministic SQL tables `axion_sync_rows`/`axion_sync_meta`; complete
+  durable authority state (immutable history, accepted commit dedupe log,
+  query/subscription/CVR metadata, maintained views, policies, schemas/lenses/
+  strategies, parked/prepared commits) into `axion_sync_state`; search snapshots
+  into `axion_sync_search`; and a CRC32C/format-versioned `axion_sync_bridge_meta`
+  digest, all using typed declarative row writes (never SQL/client-mutator
+  replay), so they are included in SQL checkpoints, online backup/restore, and
+  HA WAL replication when the primary mirror captures frames. Startup verifies
+  checksums/format, reconciles a lagging mirror from the authority, restores an
+  empty authority + missing search snapshots from the SQL mirror (including
+  history/dedupe/query metadata/policies/schemas), rejects partial/tampered
+  mirror tables, and fails closed on corruption, divergence, or a SQL mirror seq
+  ahead of the authority. A mirror apply failure after authority acceptance
+  records durable pending retry state (`.axion-sync-mirror.pending`) and fails
+  closed; the next request/health check automatically reconciles from the
+  durable authority/search state without restart (or stays degraded closed),
+  and rows written directly through SQL/PGWire/SQL HTTP are still separate
+  tables. `sync_static_root` defaults to `sync_data_dir` (no
   implicit repo-root static serving in the facade/CLI; use it explicitly to
   serve the example web client). The sync server preserves `/sync`,
   `/sync/chunked`, `/ws`, `/sync/sse`, `/health`, `/search/*`, and safe static
   file serving; with `sync_auth_token` set every endpoint except `GET /health`
   requires `Authorization: Bearer <token>` (constant-time SHA-256 compare);
   `sync_tls_cert`/`sync_tls_key` make the listener rustls TLS-only with no
-  plaintext fallback; `sync_data_key` encrypts the authority store and search
-  snapshots via `axion-crypto::EncryptedEnv` with a fail-closed mode marker.
+  plaintext fallback; `sync_tls_ca` plus `sync_tls_require_client_auth` add
+  client-certificate verification/mTLS (require fails closed without CA);
+  `sync_auth_max_failures`/`sync_auth_failure_window_secs`/`sync_auth_lockout_secs`
+  (default 10/300/30, max-failures 0 disables) bound per-peer failed-auth state
+  and return 429 on lockout; `sync_data_key` encrypts the authority store and
+  search snapshots via `axion-crypto::EncryptedEnv` with a fail-closed mode
+  marker. Sync TLS cert/key/CA/require can be swapped on `SyncServer::reload_tls`
+  and through `axion serve` SIGHUP for new connections; existing connections
+  keep their session. Builders include `with_sync_tls_client_ca(ca, require)`
+  and `with_sync_auth_rate_limit(max, window, lockout)`; CLI JSON/flag names are
+  `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`,
+  `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`.
 - Limits of the facade server: one single-writer SQL engine mutex shared by
   PGWire/SQL HTTP/admin; `sync` starts the local-first authority (feature
   `sync`, profile capability `sync`) with optional bearer auth, rustls TLS,

@@ -646,3 +646,248 @@ fn rekey_reencrypts_ha_metadata_with_separate_ha_keys() {
     );
     assert!(!bad_out.exists());
 }
+
+
+fn sync_batch(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+fn sync_request(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: &[u8],
+) -> (String, Vec<u8>) {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(response.len());
+    (
+        String::from_utf8_lossy(&response[..split]).into_owned(),
+        response[split..].to_vec(),
+    )
+}
+
+fn write_sync_tree(sync_dir: &Path, key: Option<[u8; 32]>) {
+    use axion_sync::{
+        encode_message, CommitUnit, NodeId, RowKey, RowPatch, SchemaVersion, SyncMessage, TxId,
+        TxTime,
+    };
+    let config = axion_sync_server::SyncServerConfig {
+        addr: "127.0.0.1:0".to_string(),
+        data_dir: sync_dir.to_path_buf(),
+        static_root: sync_dir.parent().unwrap().to_path_buf(),
+        data_key: key,
+        ..axion_sync_server::SyncServerConfig::default()
+    };
+    let mut server = axion_sync_server::SyncServer::bind(config).unwrap();
+    let addr = server.local_addr();
+    let commit = encode_message(&SyncMessage::Commit(CommitUnit {
+        tx_id: TxId {
+            time: TxTime::pack(1, 0),
+            node: NodeId([7; 16]),
+        },
+        schema_version: SchemaVersion(1),
+        patches: vec![RowPatch::new(RowKey::new("todos", b"1".to_vec()))
+            .set("title", Value::Text("sync-rekey-secret".into()))],
+        read_proofs: Vec::new(),
+    }));
+    let (head, _) = sync_request(addr, "/sync", &sync_batch(&[commit]));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let (head, _) = sync_request(addr, "/search/index", br#"{"index":"notes"}"#);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let (head, _) = sync_request(
+        addr,
+        "/search/upsert",
+        br#"{"index":"notes","id":"d1","text":"search secret"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    server.stop().unwrap();
+}
+
+fn sync_health_and_indexes(sync_dir: &Path, key: Option<[u8; 32]>) -> Result<(String, String), String> {
+    use std::io::{Read as _, Write as _};
+    let config = axion_sync_server::SyncServerConfig {
+        addr: "127.0.0.1:0".to_string(),
+        data_dir: sync_dir.to_path_buf(),
+        static_root: sync_dir.parent().unwrap().to_path_buf(),
+        data_key: key,
+        ..axion_sync_server::SyncServerConfig::default()
+    };
+    let mut server = axion_sync_server::SyncServer::bind(config).map_err(|e| e.to_string())?;
+    let addr = server.local_addr();
+    let get = |path: &str| -> (String, Vec<u8>) {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(response.len());
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            response[split..].to_vec(),
+        )
+    };
+    let (head, body) = get("/health");
+    if !head.starts_with("HTTP/1.1 200 OK") {
+        let _ = server.stop();
+        return Err(format!("health failed: {head}"));
+    }
+    let (head, indexes) = get("/search/indexes");
+    if !head.starts_with("HTTP/1.1 200 OK") {
+        let _ = server.stop();
+        return Err(format!("search indexes failed: {head}"));
+    }
+    let _ = server.stop();
+    Ok((
+        String::from_utf8_lossy(&body).into_owned(),
+        String::from_utf8_lossy(&indexes).into_owned(),
+    ))
+}
+
+#[test]
+fn rekey_migrates_encrypted_sync_subtree_and_rejects_wrong_key_or_downgrade() {
+    let base = unique_base("sync_rekey");
+    let _guard = TempDirGuard(base.clone());
+    let src = base.join("src");
+    let out = base.join("out");
+    let old_key = [0xa1u8; 32];
+    let new_key = [0xb2u8; 32];
+    let wrong_key = [0xc3u8; 32];
+    make_encrypted_data(&src, old_key);
+    write_sync_tree(&src.join("sync"), Some(old_key));
+    assert!(src.join("sync").join(".axion-sync-encrypted").exists());
+    let marker_before = fs::read(src.join("sync").join(".axion-sync-encrypted")).unwrap();
+
+    let old_file = write_key(&base, "old.key", &old_key);
+    let new_file = write_key(&base, "new.key", &new_key);
+    let result = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_file.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "sync rekey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!out.join(".axion-rekey.state").exists());
+    let marker_after = fs::read(out.join("sync").join(".axion-sync-encrypted")).unwrap();
+    assert_eq!(marker_after, marker_before);
+    for entry in fs::read_dir(out.join("sync")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let bytes = fs::read(entry.path()).unwrap();
+        if name == ".axion-sync-encrypted" {
+            continue;
+        }
+        assert_eq!(
+            &bytes[..4],
+            &axion_crypto::ENCRYPTED_FILE_MAGIC.to_le_bytes(),
+            "{name}"
+        );
+        assert!(
+            !bytes.windows(17).any(|w| w == b"sync-rekey-secret"),
+            "plaintext leaked in {name}"
+        );
+    }
+    let (health, indexes) = sync_health_and_indexes(&out.join("sync"), Some(new_key)).unwrap();
+    assert_eq!(health, r#"{"ok":true,"seq":1}"#);
+    assert!(indexes.contains("notes"), "{indexes}");
+    // Wrong key and missing-key downgrade both fail closed on the rekeyed tree.
+    assert!(sync_health_and_indexes(&out.join("sync"), Some(wrong_key)).is_err());
+    assert!(sync_health_and_indexes(&out.join("sync"), None).is_err());
+
+    // Wrong old key must fail before creating output.
+    let wrong_out = base.join("wrong-out");
+    let bad = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        wrong_out.to_str().unwrap(),
+        "--old-data-key-file",
+        write_key(&base, "wrong.key", &wrong_key).to_str().unwrap(),
+        "--new-data-key-file",
+        new_file.to_str().unwrap(),
+    ]);
+    assert!(!bad.status.success());
+    assert!(!wrong_out.exists());
+
+    // Source root uses old_key but sync subtree uses a different key: fails sync preflight.
+    let mixed = base.join("mixed");
+    make_encrypted_data(&mixed, old_key);
+    write_sync_tree(&mixed.join("sync"), Some(wrong_key));
+    let mixed_out = base.join("mixed-out");
+    let bad = run_cli(&[
+        "rekey",
+        "--data-dir",
+        mixed.to_str().unwrap(),
+        "--out",
+        mixed_out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_file.to_str().unwrap(),
+    ]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("old data key") || stderr.contains("sync/"),
+        "{stderr}"
+    );
+    assert!(!mixed_out.exists());
+
+    // Plaintext/unmarked sync subtree is rejected (no silent encryption/downgrade).
+    let plain = base.join("plain");
+    make_encrypted_data(&plain, old_key);
+    write_sync_tree(&plain.join("sync"), None);
+    assert!(!plain.join("sync").join(".axion-sync-encrypted").exists());
+    let plain_out = base.join("plain-out");
+    let bad = run_cli(&[
+        "rekey",
+        "--data-dir",
+        plain.to_str().unwrap(),
+        "--out",
+        plain_out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_file.to_str().unwrap(),
+    ]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains(".axion-sync-encrypted"), "{stderr}");
+    assert!(!plain_out.exists());
+}

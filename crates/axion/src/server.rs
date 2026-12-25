@@ -65,9 +65,22 @@ pub struct ServeConfig {
     pub sync_tls_cert: Option<PathBuf>,
     #[cfg(feature = "sync")]
     pub sync_tls_key: Option<PathBuf>,
+    /// Optional client CA for sync mTLS verification.
+    #[cfg(feature = "sync")]
+    pub sync_tls_ca: Option<PathBuf>,
+    /// Require verified sync client certificates (requires `sync_tls_ca`).
+    #[cfg(feature = "sync")]
+    pub sync_tls_require_client_auth: bool,
     /// Optional at-rest encryption key for the sync authority/search store.
     #[cfg(feature = "sync")]
     pub sync_data_key: Option<[u8; 32]>,
+    /// Failed sync bearer-auth attempts before lockout (`0` disables).
+    #[cfg(feature = "sync")]
+    pub sync_auth_max_failures: usize,
+    #[cfg(feature = "sync")]
+    pub sync_auth_failure_window_secs: u64,
+    #[cfg(feature = "sync")]
+    pub sync_auth_lockout_secs: u64,
 }
 
 impl Default for ServeConfig {
@@ -95,7 +108,17 @@ impl Default for ServeConfig {
             #[cfg(feature = "sync")]
             sync_tls_key: None,
             #[cfg(feature = "sync")]
+            sync_tls_ca: None,
+            #[cfg(feature = "sync")]
+            sync_tls_require_client_auth: false,
+            #[cfg(feature = "sync")]
             sync_data_key: None,
+            #[cfg(feature = "sync")]
+            sync_auth_max_failures: 10,
+            #[cfg(feature = "sync")]
+            sync_auth_failure_window_secs: 300,
+            #[cfg(feature = "sync")]
+            sync_auth_lockout_secs: 30,
         }
     }
 }
@@ -117,7 +140,18 @@ impl std::fmt::Debug for ServeConfig {
             .field("sync_static_root", &self.sync_static_root)
             .field("sync_auth_configured", &self.sync_auth_token.is_some())
             .field("sync_tls_configured", &self.sync_tls_cert.is_some())
-            .field("sync_data_key_configured", &self.sync_data_key.is_some());
+            .field("sync_mtls_ca_configured", &self.sync_tls_ca.is_some())
+            .field(
+                "sync_mtls_required",
+                &self.sync_tls_require_client_auth,
+            )
+            .field("sync_data_key_configured", &self.sync_data_key.is_some())
+            .field("sync_auth_max_failures", &self.sync_auth_max_failures)
+            .field(
+                "sync_auth_failure_window_secs",
+                &self.sync_auth_failure_window_secs,
+            )
+            .field("sync_auth_lockout_secs", &self.sync_auth_lockout_secs);
         out.finish_non_exhaustive()
     }
 }
@@ -189,6 +223,26 @@ impl ServeConfig {
         self.sync_data_key = Some(key);
         self
     }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_tls_client_ca(mut self, ca: impl Into<PathBuf>, require: bool) -> Self {
+        self.sync_tls_ca = Some(ca.into());
+        self.sync_tls_require_client_auth = require;
+        self
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_auth_rate_limit(
+        mut self,
+        max_failures: usize,
+        window_secs: u64,
+        lockout_secs: u64,
+    ) -> Self {
+        self.sync_auth_max_failures = max_failures;
+        self.sync_auth_failure_window_secs = window_secs;
+        self.sync_auth_lockout_secs = lockout_secs;
+        self
+    }
 }
 
 fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
@@ -225,7 +279,12 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
             || config.sync_auth_token.is_some()
             || config.sync_tls_cert.is_some()
             || config.sync_tls_key.is_some()
-            || config.sync_data_key.is_some())
+            || config.sync_tls_ca.is_some()
+            || config.sync_tls_require_client_auth
+            || config.sync_data_key.is_some()
+            || config.sync_auth_max_failures != 10
+            || config.sync_auth_failure_window_secs != 300
+            || config.sync_auth_lockout_secs != 30)
     {
         return Err(AxionError::ServerConfig(
             "sync_* options require sync_addr".to_string(),
@@ -243,6 +302,27 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
         if config.sync_tls_cert.is_some() != config.sync_tls_key.is_some() {
             return Err(AxionError::ServerConfig(
                 "sync_tls_cert and sync_tls_key must be configured together".to_string(),
+            ));
+        }
+        if (config.sync_tls_ca.is_some() || config.sync_tls_require_client_auth)
+            && config.sync_tls_cert.is_none()
+        {
+            return Err(AxionError::ServerConfig(
+                "sync_tls_ca/sync_tls_require_client_auth require sync_tls_cert and sync_tls_key"
+                    .to_string(),
+            ));
+        }
+        if config.sync_tls_require_client_auth && config.sync_tls_ca.is_none() {
+            return Err(AxionError::ServerConfig(
+                "sync_tls_require_client_auth requires sync_tls_ca".to_string(),
+            ));
+        }
+        if config.sync_auth_max_failures > 0
+            && (config.sync_auth_failure_window_secs == 0 || config.sync_auth_lockout_secs == 0)
+        {
+            return Err(AxionError::ServerConfig(
+                "sync_auth_failure_window_secs and sync_auth_lockout_secs must be > 0"
+                    .to_string(),
             ));
         }
     }
@@ -352,7 +432,13 @@ impl AxionServer {
                 .unwrap_or_else(|| data_dir.clone());
             let tls = match (&config.sync_tls_cert, &config.sync_tls_key) {
                 (Some(cert), Some(key)) => Some(
-                    axion_sync_server::SyncTls::from_files(cert, key).map_err(io_err)?,
+                    axion_sync_server::SyncTls::from_files_with_client_auth(
+                        cert,
+                        key,
+                        config.sync_tls_ca.as_deref(),
+                        config.sync_tls_require_client_auth,
+                    )
+                    .map_err(io_err)?,
                 ),
                 (None, None) => None,
                 _ => {
@@ -386,6 +472,9 @@ impl AxionServer {
                 data_key: config.sync_data_key,
                 data_algorithm: axion_sync_server::CryptoAlgorithm::XChaCha20Poly1305,
                 mirror: Some(mirror),
+                auth_max_failures: config.sync_auth_max_failures,
+                auth_failure_window_secs: config.sync_auth_failure_window_secs,
+                auth_lockout_secs: config.sync_auth_lockout_secs,
             };
             match SyncServer::bind_shared(sync_config, Arc::clone(&shutdown)) {
                 Ok(server) => {

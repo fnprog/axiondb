@@ -5,7 +5,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use axion_crypto::{CryptoAlgorithm, CryptoKey};
 use axion_sync_server::{SyncServer, SyncServerConfig, SyncTls};
@@ -102,13 +105,33 @@ fn load_token(
     Ok(None)
 }
 
-fn parse_args() -> Result<SyncServerConfig, String> {
+#[derive(Clone)]
+struct TlsFiles {
+    cert: PathBuf,
+    key: PathBuf,
+    ca: Option<PathBuf>,
+    require: bool,
+}
+
+impl TlsFiles {
+    fn load(&self) -> Result<SyncTls, String> {
+        SyncTls::from_files_with_client_auth(&self.cert, &self.key, self.ca.as_deref(), self.require)
+            .map_err(|e| format!("invalid sync TLS configuration: {e}"))
+    }
+}
+
+fn parse_args() -> Result<(SyncServerConfig, Option<TlsFiles>), String> {
     let mut config = SyncServerConfig::default();
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut token_env: Option<String> = None;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_require = false;
+    let mut auth_max_failures: Option<u64> = None;
+    let mut auth_failure_window_secs: Option<u64> = None;
+    let mut auth_lockout_secs: Option<u64> = None;
     let mut data_key_file: Option<PathBuf> = None;
     let mut data_key_env: Option<String> = None;
     let mut data_cipher: Option<String> = None;
@@ -150,6 +173,38 @@ fn parse_args() -> Result<SyncServerConfig, String> {
                 i += 1;
                 tls_key = Some(PathBuf::from(args.get(i).ok_or("missing --tls-key value")?));
             }
+            "--tls-ca" => {
+                i += 1;
+                tls_ca = Some(PathBuf::from(args.get(i).ok_or("missing --tls-ca value")?));
+            }
+            "--tls-require" => tls_require = true,
+            "--auth-max-failures" => {
+                i += 1;
+                auth_max_failures = Some(
+                    args.get(i)
+                        .ok_or("missing --auth-max-failures value")?
+                        .parse()
+                        .map_err(|_| "invalid --auth-max-failures value".to_string())?,
+                );
+            }
+            "--auth-failure-window-secs" => {
+                i += 1;
+                auth_failure_window_secs = Some(
+                    args.get(i)
+                        .ok_or("missing --auth-failure-window-secs value")?
+                        .parse()
+                        .map_err(|_| "invalid --auth-failure-window-secs value".to_string())?,
+                );
+            }
+            "--auth-lockout-secs" => {
+                i += 1;
+                auth_lockout_secs = Some(
+                    args.get(i)
+                        .ok_or("missing --auth-lockout-secs value")?
+                        .parse()
+                        .map_err(|_| "invalid --auth-lockout-secs value".to_string())?,
+                );
+            }
             "--data-key-file" => {
                 i += 1;
                 data_key_file = Some(PathBuf::from(
@@ -168,8 +223,9 @@ fn parse_args() -> Result<SyncServerConfig, String> {
                 println!(
                     "axion-sync-server [--addr <host:port>] [--data-dir <path>] [--static-root <path>]\n\
                      \x20 [--auth-token <token>|--auth-token-file <path>|--auth-token-env <var>]\n\
-                     \x20 [--tls-cert <pem> --tls-key <pem>] [--data-key-file <path>|--data-key-env <var>]\n\
-                     \x20 [--data-cipher xchacha20-poly1305|aes-256-gcm]\n\
+                     \x20 [--tls-cert <pem> --tls-key <pem> [--tls-ca <pem> --tls-require]]\n\
+                     \x20 [--auth-max-failures <n>] [--auth-failure-window-secs <n>] [--auth-lockout-secs <n>]\n\
+                     \x20 [--data-key-file <path>|--data-key-env <var>] [--data-cipher xchacha20-poly1305|aes-256-gcm]\n\
                      defaults: addr=127.0.0.1:8787 data-dir=./axion_sync_data static-root=."
                 );
                 std::process::exit(0);
@@ -179,24 +235,86 @@ fn parse_args() -> Result<SyncServerConfig, String> {
         i += 1;
     }
     config.auth_token = load_token(token, token_file, token_env)?;
-    config.tls = match (tls_cert, tls_key) {
+    if (tls_ca.is_some() || tls_require) && (tls_cert.is_none() || tls_key.is_none()) {
+        return Err("--tls-ca/--tls-require require --tls-cert and --tls-key".into());
+    }
+    if tls_require && tls_ca.is_none() {
+        return Err("--tls-require requires --tls-ca".into());
+    }
+    let tls_files = match (tls_cert, tls_key) {
         (None, None) => None,
-        (Some(cert), Some(key)) => Some(
-            SyncTls::from_files(&cert, &key)
-                .map_err(|e| format!("invalid sync TLS configuration: {e}"))?,
-        ),
+        (Some(cert), Some(key)) => Some(TlsFiles {
+            cert,
+            key,
+            ca: tls_ca,
+            require: tls_require,
+        }),
         _ => return Err("--tls-cert and --tls-key must be provided together".into()),
     };
+    config.tls = match &tls_files {
+        Some(files) => Some(files.load()?),
+        None => None,
+    };
+    config.auth_max_failures = auth_max_failures.unwrap_or(10) as usize;
+    config.auth_failure_window_secs = auth_failure_window_secs.unwrap_or(300);
+    config.auth_lockout_secs = auth_lockout_secs.unwrap_or(30);
+    if config.auth_max_failures > 0
+        && (config.auth_failure_window_secs == 0 || config.auth_lockout_secs == 0)
+    {
+        return Err("--auth-failure-window-secs and --auth-lockout-secs must be > 0".into());
+    }
     config.data_key = load_data_key(data_key_file.as_deref(), data_key_env.as_deref())?;
     if let Some(cipher) = data_cipher {
         config.data_algorithm =
             CryptoAlgorithm::parse(&cipher).map_err(|e| format!("invalid --data-cipher: {e}"))?;
     }
-    Ok(config)
+    Ok((config, tls_files))
+}
+
+#[cfg(unix)]
+mod reload_signal {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicPtr;
+
+    static SLOT: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" {
+        fn signal(signum: i32, handler: *mut c_void) -> *mut c_void;
+    }
+
+    extern "C" fn handle(_signum: i32) {
+        let ptr = SLOT.load(Ordering::SeqCst);
+        if !ptr.is_null() {
+            unsafe {
+                (*ptr).store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn install(flag: Arc<AtomicBool>) {
+        const SIGHUP: i32 = 1;
+        let raw = Arc::into_raw(flag) as *mut AtomicBool;
+        let old = SLOT.swap(raw, Ordering::SeqCst);
+        if !old.is_null() {
+            unsafe {
+                drop(Arc::from_raw(old as *const AtomicBool));
+            }
+        }
+        unsafe {
+            signal(SIGHUP, handle as *const () as *mut c_void);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod reload_signal {
+    use super::*;
+    pub fn install(_flag: Arc<AtomicBool>) {}
 }
 
 fn main() {
-    let config = match parse_args() {
+    let (config, tls_files) = match parse_args() {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -219,7 +337,24 @@ fn main() {
         if config.auth_token.is_some() { ", auth=bearer" } else { "" },
         if config.tls.is_some() { ", tls=rustls" } else { "" },
     );
+    let reload_flag = Arc::new(AtomicBool::new(false));
+    reload_signal::install(Arc::clone(&reload_flag));
     loop {
-        thread::park();
+        if reload_flag.swap(false, Ordering::SeqCst) {
+            if let Some(files) = &tls_files {
+                match files.load() {
+                    Ok(tls) => match server.reload_tls(Some(tls)) {
+                        Ok(()) => eprintln!("axion-sync-server: reloaded TLS configuration"),
+                        Err(err) => eprintln!(
+                            "axion-sync-server: TLS reload failed: {err}; keeping previous configuration"
+                        ),
+                    },
+                    Err(err) => eprintln!(
+                        "axion-sync-server: TLS reload failed: {err}; keeping previous configuration"
+                    ),
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }

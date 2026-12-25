@@ -68,9 +68,7 @@ pub struct SyncAuthority<E: Environment> {
     views: BTreeMap<(NodeId, QueryKey), QuerySpec>,
 }
 
-impl<E: Environment> SyncAuthority<E> {
-    pub fn open(env: &mut E, prefix: &str) -> Result<Self, SyncError> {
-        let store = RowStore::open(env, prefix)?;
+fn load_state<E: Environment>(store: &RowStore<E>) -> Result<LoadedState, SyncError> {
         let seq = match store.get(META_SEQ)? {
             Some(bytes) => parse_u64(&bytes)
                 .ok_or_else(|| SyncError::Codec("corrupt authority seq metadata".to_string()))?,
@@ -157,8 +155,7 @@ impl<E: Environment> SyncAuthority<E> {
             }
             views.insert((group_id, query), spec);
         }
-        Ok(Self {
-            store,
+        Ok(LoadedState {
             seq,
             strategies,
             schemas,
@@ -167,6 +164,94 @@ impl<E: Environment> SyncAuthority<E> {
             policy_version,
             views,
         })
+    }
+
+
+struct LoadedState {
+    seq: u64,
+    strategies: BTreeMap<(String, String), MergeStrategy>,
+    schemas: BTreeMap<SchemaVersion, SchemaDef>,
+    lenses: BTreeMap<(SchemaVersion, SchemaVersion), MigrationLens>,
+    policies: BTreeMap<String, RlsPolicy>,
+    policy_version: u64,
+    views: BTreeMap<(NodeId, QueryKey), QuerySpec>,
+}
+
+impl<E: Environment> SyncAuthority<E> {
+    pub fn open(env: &mut E, prefix: &str) -> Result<Self, SyncError> {
+        let store = RowStore::open(env, prefix)?;
+        let loaded = load_state(&store)?;
+        Ok(Self {
+            store,
+            seq: loaded.seq,
+            strategies: loaded.strategies,
+            schemas: loaded.schemas,
+            lenses: loaded.lenses,
+            policies: loaded.policies,
+            policy_version: loaded.policy_version,
+            views: loaded.views,
+        })
+    }
+
+    /// Complete live authority durable state (all RowStore keys: current rows,
+    /// immutable history, accepted commit dedupe log, CVR/query/subscription
+    /// metadata, maintained views, policies, schemas/lenses/strategies, parked
+    /// and prepared commits). Used by the SQL mirror bridge for full restore.
+    pub fn export_state(&self) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, SyncError> {
+        let (start, end) = prefix_bounds(b"a:");
+        let mut out = BTreeMap::new();
+        for (key, value) in self.store.scan(&start, &end)? {
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+
+    /// Replaces an empty authority with a complete durable state export.
+    /// Fails closed on non-empty authority or corrupt/inconsistent state.
+    pub fn import_state(
+        &mut self,
+        state: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<(), SyncError> {
+        let (start, end) = prefix_bounds(b"a:");
+        if self.seq != 0 || !self.store.scan(&start, &end)?.is_empty() {
+            return Err(SyncError::InvalidCommit(
+                "import_state requires an empty authority".to_string(),
+            ));
+        }
+        for key in state.keys() {
+            if !key.starts_with(b"a:") {
+                return Err(SyncError::Codec(
+                    "authority state key is outside the authority namespace".to_string(),
+                ));
+            }
+        }
+        let mut batch = WriteBatch::new();
+        for (key, value) in state {
+            batch.put(key.clone(), value.clone());
+        }
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        match load_state(&self.store) {
+            Ok(loaded) => {
+                self.seq = loaded.seq;
+                self.strategies = loaded.strategies;
+                self.schemas = loaded.schemas;
+                self.lenses = loaded.lenses;
+                self.policies = loaded.policies;
+                self.policy_version = loaded.policy_version;
+                self.views = loaded.views;
+                Ok(())
+            }
+            Err(err) => {
+                let mut rollback = WriteBatch::new();
+                for key in state.keys() {
+                    rollback.delete(key.clone());
+                }
+                let _ = self.store.apply_batch(&rollback);
+                let _ = self.store.flush();
+                Err(err)
+            }
+        }
     }
 
     pub fn seq(&self) -> u64 {
@@ -254,7 +339,6 @@ impl<E: Environment> SyncAuthority<E> {
         self.seq = seq;
         Ok(())
     }
-
     /// Declares a column merge strategy durably. This is the lightweight
     /// pre-catalogue registry; schema versions will own this declaration later.
     pub fn set_merge_strategy(

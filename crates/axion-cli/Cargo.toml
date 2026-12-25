@@ -32,3 +32,6 @@ axion-storage = { path = "../axion-storage" }
 axion-wal = { path = "../axion-wal" }
 axion-lakehouse = { path = "../axion-lakehouse", optional = true }
 axion-arrow = { path = "../axion-arrow", optional = true, default-features = false }
+
+[dev-dependencies]
+axion-sync = { path = "../axion-sync" }

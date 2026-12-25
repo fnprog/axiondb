@@ -406,6 +406,7 @@ dependencies = [
  "axion-search",
  "axion-sql-http",
  "axion-storage",
+ "axion-sync",
  "axion-sync-server",
  "axion-wal",
 ]

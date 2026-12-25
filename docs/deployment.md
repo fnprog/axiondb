@@ -21,12 +21,14 @@ document.
 > dirs with HA. Raft, `axion-db` replicas, and sharding are library/simulator components.
 > The local-first sync authority (`axion-sync-server` library/binary) can also run alongside
 > PGWire/SQL HTTP via `axion serve --profile server,sync --sync-addr ...`: separate `RowStore`
-> (`<data_dir>/sync` or `sync_data_dir`) with optional bearer auth, rustls TLS, and encrypted
-> at-rest store/search snapshots (`data_key_*`), plus a declarative SQL mirror
-> (`axion_sync_rows`/`axion_sync_meta`) so current sync rows+seq are covered by online backup
-> and HA primary WAL replication; non-loopback requires token or TLS unless `--allow-insecure`.
-> Sync history/query metadata/policies/schemas remain sync-store only; sync relays remain
-> separate crates. Remote
+> (`<data_dir>/sync` or `sync_data_dir`) with optional bearer auth/failed-auth rate limiting,
+> rustls TLS/mTLS, TLS SIGHUP hot reload, and encrypted at-rest store/search snapshots
+> (`data_key_*`), plus the declarative full SQL mirror (`axion_sync_rows`/`axion_sync_meta` plus
+> `axion_sync_state`/`axion_sync_search`/`axion_sync_bridge_meta` for complete durable sync
+> state/history/dedupe/query metadata/policies/schemas/search snapshots) covered by online
+> backup and HA primary WAL replication; non-loopback requires token or TLS unless
+> `--allow-insecure`. Mirror apply failures recover automatically on the next request/startup
+> and offline `axion rekey` migrates the encrypted sync subtree; sync relays remain separate crates. Remote
 > backup DR is also available as `axion-dr-agent` (asynchronous backup-repository replication over optional
 > TLS/mTLS, epoch/fence metadata, optional advisory `flock` lease-gated auto-promotion, and
 > offline promotion; not quorum fencing). Do not run two writable `axion serve` processes
@@ -490,18 +492,29 @@ Example config shape:
   no implicit repo-root static serving in `axion serve`, unlike the standalone binary),
   `sync_token`/`sync_token_file`/`sync_token_env` (mutually exclusive bearer auth; all
   endpoints except `GET /health` require `Authorization: Bearer`), and paired
-  `sync_tls_cert`/`sync_tls_key` (rustls TLS-only; no plaintext fallback; key mode 0600).
+  `sync_tls_cert`/`sync_tls_key` (rustls TLS-only; no plaintext fallback; key mode 0600),
+  optional `sync_tls_ca`/`sync_tls_require` (mTLS client-cert verification; require needs CA),
+  and bounded failed-auth lockout `sync_auth_max_failures`/`sync_auth_failure_window_secs`/
+  `sync_auth_lockout_secs` (defaults 10/300/30; 0 max-failures disables; 429 + Retry-After).
   Non-loopback `sync_addr` is rejected unless a token or TLS is configured or CLI-only
   `--allow-insecure` is passed. With `data_key_*` configured the sync authority and
   search snapshots are encrypted via `EncryptedEnv` (marker file fails closed on missing
-  key or plaintext/encrypted mix). Accepted sync rows+seq are mirrored into SQL
-  `axion_sync_rows`/`axion_sync_meta` tables (typed declarative rows) and covered by
-  checkpoints/online backups/HA primary WAL replication; startup reconciles/restores and
-  fails closed on corruption/divergence; HA standby mirror is read-only. `sync_addr`,
-  `sync_data_dir`, `sync_static_root`, `sync_token*`, and `sync_tls_*` are immutable across
-  SIGHUP; sync `/health` is its readiness endpoint. Limits: sync history/query
-  metadata/policies/schemas/search snapshots are not mirrored; sync handlers drain up to
-  2 s on stop then detach, static serving is optional and path-confined.
+  key or plaintext/encrypted mix) and `axion rekey` migrates `<data_dir>/sync` with
+  preflight key/marker checks and new-key verification. Accepted sync rows+seq and full
+  durable authority state (history, commit dedupe, query/subscription metadata, policies,
+  schemas, views) plus search snapshots are mirrored into SQL `axion_sync_rows`/
+  `axion_sync_meta`/`axion_sync_state`/`axion_sync_search`/`axion_sync_bridge_meta` tables
+  (typed declarative rows, CRC32C/versioned) and covered by checkpoints/online backups/HA
+  primary WAL replication; startup verifies/restores and fails closed on corruption/
+  divergence/partial states; mirror apply failures leave a durable pending marker and
+  auto-reconcile on the next request/startup; HA standby mirror is read-only. `sync_addr`,
+  `sync_data_dir`, `sync_static_root`, `sync_token*`, and `sync_auth_*` rate-limit keys are
+  immutable across SIGHUP; sync TLS cert/key/CA/require hot-reload on SIGHUP for new
+  connections (invalid reload keeps previous TLS); sync `/health` is its readiness endpoint.
+  Limits: sync failed-auth lockout is per peer IP/in-memory/per-process (not shared across
+  nodes, resets on restart), single shared bearer role, mTLS has no OCSP/CRL/identity mapping,
+  standalone `axion-sync-server` has no SQL mirror, sync handlers drain up to 2 s on stop
+  then detach, static serving is optional and path-confined.
 - `maintenance_interval_ms` drives background WAL checkpoint/maintenance; `0` disables
   it. Keep it enabled in production.
 - `state_flush_interval_ms` controls periodic dirty quota/metrics flush while serving
@@ -798,11 +811,14 @@ create/verify/prune plus restart on both success and failure.
   containers, publish only `127.0.0.1:5432:5432` (or a private interface) and keep admin
   on an internal/unpublished port.
 - **Certificate renewal**: replace `fullchain.pem`/`privkey.pem` (or the Kubernetes TLS
-  Secret, and `admin_tls_cert`/`admin_tls_key` files if configured), then send
-  `SIGHUP` (`systemctl reload axion` with the provided unit, or `kill -HUP <pid>`) to
-  atomically reload TLS for new connections. Existing connections keep their old TLS
+  Secret, and `admin_tls_cert`/`admin_tls_key` and `sync_tls_cert`/`sync_tls_key`/
+  `sync_tls_ca` files if configured), then send `SIGHUP` (`systemctl reload axion` with
+  the provided unit, or `kill -HUP <pid>`; standalone `axion-sync-server` also reloads
+  its `--tls-cert`/`--tls-key`/`--tls-ca` files on SIGHUP) to atomically reload
+  PGWire/admin/sync TLS for new connections. Existing connections keep their old TLS
   session until closed; restart if you need to force-terminate them. If renewal files
-  are invalid, the reload logs an error and keeps the previous certificates.
+  or CA/require settings are invalid, the reload logs an error and keeps the previous
+  certificates/config.
 
 ## Data Directory and PVC Sizing
 
@@ -1000,7 +1016,13 @@ keys; pass `--old-ha-key-file`/`--old-ha-key-env` and `--new-ha-key-file`/
 `--new-ha-key-env` when `ha_key_*` differs, with `--data-cipher` selecting the new HA
 cipher). It then reopens the output with the new key, runs structural `verify_store`, and
 opens `TableEngine` for `--prefix` (default `axion`) before printing the file/byte
-summary. The source files are never modified. For an encrypted HA node the HA key files
+summary. An encrypted `<data_dir>/sync` subtree is migrated too: preflight requires its
+`.axion-sync-encrypted` marker (rejecting plaintext/unmarked or mismatched-key sync trees
+and encryption downgrades), copies the marker verbatim, re-encrypts `sync_auth.*` and
+`search_*.snap` files with the new data key/cipher, and re-verifies the output sync store
+and search snapshots with the new key before success. Nested files are recorded in the
+rollback `.axion-rekey.state` list for `--force` cleanup. The source files are never
+modified. For an encrypted HA node the HA key files
 must also be updated to the new key before restart (or kept the same if only rotating the
 data key); HA at-rest files are local per node so rotate each node's directory offline.
 

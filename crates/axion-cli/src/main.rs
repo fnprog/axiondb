@@ -88,6 +88,7 @@ pub(crate) fn print_usage() {
          \t--new-data-key-env <var>    Environment variable holding the new 64-hex data key for offline rekey\n\
          \t--old-ha-key-file <path> / --old-ha-key-env <var>  Optional old HA at-rest key for .axion-ha-* files (defaults to old data key)\n\
          \t--new-ha-key-file <path> / --new-ha-key-env <var>  Optional new HA at-rest key for .axion-ha-* files (defaults to new data key)\n\
+         \t                     Rekey also migrates an encrypted <data_dir>/sync subtree (authority/search + marker), verifies it with the new key, and rejects unmarked/plaintext or mismatched-key sync trees.\n\
          \t--force              With restore, allow a non-empty target (only target-prefix files are cleaned); with rekey, clean only files recorded by a prior marked rekey run\n\
          \t--backup-id <id>     Explicit backup id to restore/verify\n\
          \t--target-lsn <lsn>   Point-in-time WAL LSN for restore\n\
@@ -122,7 +123,10 @@ pub(crate) fn print_usage() {
          \t--sync-token <token>      Bearer token for sync endpoints (or --sync-token-file / --sync-token-env; GET /health stays public)\n\
          \t--sync-tls-cert <pem>     Sync listener TLS certificate chain (with --sync-tls-key; TLS-only, no plaintext fallback)\n\
          \t--sync-tls-key <pem>      Sync listener TLS private key (0600 or stricter)\n\
-         \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`.\n\
+         \t--sync-tls-ca <pem>       Sync mTLS client CA certificate (with --sync-tls-require for mandatory client certs)\n\
+         \t--sync-tls-require        Require verified sync client certificates (mTLS; requires --sync-tls-ca)\n\
+         \t--sync-auth-max-failures <n> --sync-auth-failure-window-secs <n> --sync-auth-lockout-secs <n>  Sync bearer-auth failure lockout (defaults 10/300/30; max-failures 0 disables)\n\
+         \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`, `sync_tls_ca`, `sync_tls_require`, `sync_auth_max_failures`, `sync_auth_failure_window_secs`, `sync_auth_lockout_secs`.\n\
          \t\tProfiles validate compiled capabilities only: this binary includes server, search, sync, ha, analytics, graph, compiler, hybrid, and hybrid-lakehouse; cluster is the compiled server+ha composition gate (SQL shard router not wired into serve yet). Profiles containing ha/cluster require complete --ha-* configuration and start HA; server with explicit --ha-* flags remains supported; analytics is compiled and exposed via the facade analytics API but serve has no separate analytics listener; sync starts when sync_addr is set (encrypted store via data_key_*); graph SQL/PGQ is available through the embedded facade and `axion graph query|plan`, while PGWire/HTTP graph routing is not started.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
