@@ -506,3 +506,185 @@ fn graph_sql_service_save_failure_rolls_back_in_memory_graph() {
     assert!(matches!(err, axion::schema::SchemaError::Io(_)), "{err:?}");
     assert_eq!(service.graph_clone().unwrap().node_count(), 0);
 }
+
+#[test]
+fn graph_sql_wave7_features_params_ddl_merge_and_reopen() {
+    let dir = TempDir::new("wave7");
+    let mut db = Axion::open_with_profile(&dir.path, "graph").expect("open disk graph");
+
+    // DDL + MERGE + pattern-level SET/DELETE + advanced query clauses through the facade.
+    let script = db
+        .execute_graph_sql_script(
+            "CREATE NODE TABLE Person (name TEXT NOT NULL, age INT); \
+             CREATE EDGE TYPE KNOWS (since INT); \
+             MERGE NODE 1 :Person {name: 'Alice', age: 30}; \
+             MERGE NODE 1 :Person {name: 'Alice'}; \
+             CREATE NODE 2 :Person {name: 'Bob', age: 25}; \
+             CREATE NODE 3 :Person {name: 'Cara', age: 30}; \
+             MERGE EDGE 10 :KNOWS FROM 1 TO 2 {since: 2020}; \
+             MATCH (p:Person {name: 'Bob'}) SET p.age = p.age + 1, p:VIP; \
+             MATCH (p:Person) WHERE p.name LIKE 'C%' DETACH DELETE p",
+        )
+        .expect("execute wave7 script");
+    assert_eq!(script.len(), 9);
+    assert!(db.graph().unwrap().node_label_schema("Person").is_some());
+    assert_eq!(
+        db.execute_graph_sql("MATCH (p) WHERE p.age IS NOT NULL RETURN p.name AS n, p.age AS a ORDER BY n")
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::Text("Alice".into()), Value::Int(30)],
+            vec![Value::Text("Bob".into()), Value::Int(26)],
+        ]
+    );
+    assert_eq!(db.graph().unwrap().node(&GraphId::Int(2)).unwrap().label, "VIP");
+    assert!(!db.graph().unwrap().contains_node(&GraphId::Int(3)));
+
+    // Advanced expressions/grouping/EXISTS/parameter binding.
+    let mut params = BTreeMap::new();
+    params.insert("min".to_string(), Value::Int(26));
+    let result = db
+        .execute_graph_sql_with_params(
+            "MATCH (p:Person) WHERE p.age >= $min AND EXISTS { (p)-[:KNOWS]->(f) } \
+             RETURN CASE WHEN p.age > 26 THEN 'senior' ELSE 'adult' END AS band, \
+                    count(*) AS n, count(DISTINCT p.age) AS ages \
+             GROUP BY CASE WHEN p.age > 26 THEN 'senior' ELSE 'adult' END \
+             HAVING count(*) >= 1 ORDER BY band",
+            &params,
+        )
+        .expect("parameterized query");
+    assert_eq!(result.columns, vec!["band", "n", "ages"]);
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Text("senior".into()), Value::Int(1), Value::Int(1)]]
+    );
+
+    // Prepared plans expose parameters and execute with bindings.
+    let prepared = db
+        .prepare_graph_sql("MATCH (p) WHERE p.name IN $names RETURN p.name AS n ORDER BY n")
+        .expect("prepare");
+    assert_eq!(prepared.parameters(), &["names".to_string()]);
+    let mut names = BTreeMap::new();
+    names.insert(
+        "names".to_string(),
+        Value::Array(vec![Value::Text("Alice".into()), Value::Text("Bob".into())]),
+    );
+    // IN uses parse-time list or runtime array expression; `$names IN` RHS must be array value.
+    let direct = db
+        .execute_prepared_graph_sql_with_params(&prepared, &names)
+        .expect("execute prepared with params");
+    assert_eq!(direct.rows.len(), 2);
+
+    // Disk sidecar auto-persists DDL catalog + data; fresh handle sees both.
+    drop(db);
+    let mut reopened = Axion::open_with_profile(&dir.path, "graph").expect("reopen");
+    assert!(reopened.graph().unwrap().node_label_schema("Person").is_some());
+    assert!(reopened.graph().unwrap().node_label_schema("VIP").is_none());
+    assert_eq!(
+        reopened
+            .execute_graph_sql("MATCH (p:Person) RETURN p.name AS n ORDER BY n")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text("Alice".into())]]
+    );
+    // Schema is enforced after reopen.
+    assert!(reopened
+        .execute_graph_sql("CREATE NODE 9 :Person {age: 1}")
+        .is_err());
+}
+
+#[test]
+fn graph_sql_service_wave7_read_only_params_and_save_failure() {
+    use axion::{GraphSqlService, OsGraphSidecar};
+
+    let dir = TempDir::new("wave7svc");
+    std::fs::create_dir_all(&dir.path).unwrap();
+    let sidecar = std::sync::Arc::new(OsGraphSidecar::new(&dir.path));
+    let service = GraphSqlService::from_sidecar(sidecar.clone()).unwrap();
+
+    // New mutating forms are denied under read-only policy before touching the graph.
+    for sql in [
+        "CREATE NODE TABLE Person (name TEXT)",
+        "MERGE NODE 1 :Person {name: 'A'}",
+        "MATCH (p) SET p.x = 1",
+        "MATCH (p) DELETE p",
+    ] {
+        let err = service.execute(sql, true).unwrap_err();
+        assert!(
+            matches!(err, axion::schema::SchemaError::PermissionDenied(_)),
+            "{sql}: {err:?}"
+        );
+    }
+
+    service
+        .execute(
+            "CREATE NODE TABLE Person (name TEXT, seen BOOL); CREATE NODE 1 :Person {name: 'A'}",
+            false,
+        )
+        .unwrap();
+    let mut params = BTreeMap::new();
+    params.insert("name".to_string(), Value::Text("B".into()));
+    service
+        .execute_with_params(
+            "CREATE NODE 2 :Person {name: $name}",
+            false,
+            &params,
+        )
+        .unwrap();
+    let missing = service
+        .execute_with_params("CREATE NODE 3 :Person {name: $missing}", false, &params)
+        .unwrap_err();
+    assert!(matches!(missing, axion::schema::SchemaError::ParseError(_)));
+    assert_eq!(service.graph_clone().unwrap().node_count(), 2);
+
+    // Prepared service execution with params persists and enforces read-only.
+    let prepared = axion::graph::prepare_graph_sql(
+        "MATCH (p:Person) WHERE p.name = $name SET p.seen = TRUE RETURN p.name AS n",
+    )
+    .unwrap();
+    let denied = service
+        .execute_prepared_with_params(&prepared, true, &params)
+        .unwrap_err();
+    assert!(matches!(denied, axion::schema::SchemaError::PermissionDenied(_)));
+    let ok = service
+        .execute_prepared_with_params(&prepared, false, &params)
+        .unwrap();
+    assert!(ok.mutated);
+    assert_eq!(
+        ok.results[0].rows,
+        vec![vec![Value::Text("B".into())]]
+    );
+
+    let reloaded = GraphSqlService::from_sidecar(sidecar).unwrap();
+    let graph = reloaded.graph_clone().unwrap();
+    assert!(graph.node_label_schema("Person").is_some());
+    assert_eq!(
+        graph.node(&GraphId::Int(2)).unwrap().properties["seen"],
+        Value::Bool(true)
+    );
+
+    // Query-mutation save failure restores in-memory state.
+    struct FailingSidecar;
+    impl axion::GraphSidecar for FailingSidecar {
+        fn load_graph(
+            &self,
+        ) -> Result<Option<axion::graph::Graph>, axion::AxionError> {
+            Ok(None)
+        }
+        fn save_graph(&self, _graph: &axion::graph::Graph) -> Result<(), axion::AxionError> {
+            Err(axion::AxionError::Server("disk full".into()))
+        }
+    }
+    let failing = GraphSqlService::new(
+        axion::graph::Graph::new(),
+        Some(std::sync::Arc::new(FailingSidecar)),
+    );
+    failing
+        .execute("CREATE NODE 1 :A", false)
+        .unwrap_err();
+    assert_eq!(failing.graph_clone().unwrap().node_count(), 0);
+    let err = failing
+        .execute("CREATE NODE 1 :A", false)
+        .unwrap_err();
+    assert!(matches!(err, axion::schema::SchemaError::Io(_)));
+}

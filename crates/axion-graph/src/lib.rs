@@ -25,15 +25,38 @@ pub use capability::{
 pub use error::{GraphError, GraphResult};
 pub use graph::{Graph, GraphStats};
 pub use pgq::{
-    execute_sql as execute_graph_sql, execute_sql_script as execute_graph_sql_script,
-    graph_sql_is_write, is_graph_sql, is_transaction_control, plan_graph_sql,
-    plan_prepared_graph_sql, prepare_graph_sql, GraphSqlPlan, GraphSqlPlanStatement,
-    GraphSqlResult, GraphSqlRoute, GraphSqlScriptResult, PreparedGraphSql,
+    execute_sql as execute_graph_sql,
+    execute_sql_script as execute_graph_sql_script,
+    execute_sql_script_with_params as execute_graph_sql_script_with_params,
+    execute_sql_with_params as execute_graph_sql_with_params,
+    graph_sql_is_write,
+    is_graph_sql,
+    is_transaction_control,
+    plan_graph_sql,
+    plan_prepared_graph_sql,
+    prepare_graph_sql,
+    GraphSqlPlan,
+    GraphSqlPlanStatement,
+    GraphSqlResult,
+    GraphSqlRoute,
+    GraphSqlScriptResult,
+    PreparedGraphSql,
+    MAX_EXPR_DEPTH,
+    MAX_PATTERN_HOPS,
+    MAX_RESULT_ROWS,
+    MAX_SQL_BYTES,
+    MAX_STATEMENTS,
+    MAX_TOKENS,
+    MAX_VARLEN_EXPANSIONS,
+    MAX_VARLEN_HOPS,
 };
-pub use snapshot::{GraphSnapshotMeta, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V1};
+pub use snapshot::{
+    GraphSnapshotMeta, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V1,
+};
 pub use types::{
-    value_eq, Direction, Edge, GraphId, Node, NodeFilter, PageRankConfig, PropPredicate,
-    ShortestPath, TraversalOptions, TraversalResult, VisitedNode, WeightSpec,
+    value_eq, Direction, Edge, GraphId, LabelField, LabelFieldType, LabelSchema, Node, NodeFilter,
+    PageRankConfig, PropPredicate, ShortestPath, TraversalOptions, TraversalResult, VisitedNode,
+    WeightSpec,
 };
 pub use wal::{
     export_persistent_snapshot, export_wal_frames, GraphReplicationHook, GraphWalBatch,

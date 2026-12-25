@@ -10,7 +10,11 @@ use crate::graph::Graph;
 use crate::types::GraphId;
 
 pub const SNAPSHOT_MAGIC: u32 = 0x4158_4752; // "AXGR"
+/// Current snapshot version. Version 2 embeds persistence seq/epoch metadata plus the
+/// optional node/edge label schema catalog; version 1 snapshots (nodes/edges only) still
+/// decode with seq/epoch 0 and an empty catalog.
 pub const SNAPSHOT_VERSION: u8 = 2;
+/// Legacy version accepted on decode for backward compatibility.
 pub const SNAPSHOT_VERSION_V1: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 3 + 8 + 4;
 
@@ -103,8 +107,27 @@ pub(crate) fn push_properties(buf: &mut Vec<u8>, properties: &BTreeMap<String, V
     }
 }
 
-fn encode_payload_v1(graph: &Graph) -> Vec<u8> {
+fn push_label_catalog(
+    buf: &mut Vec<u8>,
+    catalog: &BTreeMap<String, crate::types::LabelSchema>,
+) {
+    push_u64(buf, catalog.len() as u64);
+    for (label, schema) in catalog {
+        push_str(buf, label);
+        buf.push(u8::from(schema.constrained));
+        push_u64(buf, schema.fields.len() as u64);
+        for (name, field) in &schema.fields {
+            push_str(buf, name);
+            buf.push(field.ty.tag());
+            buf.push(u8::from(field.not_null));
+        }
+    }
+}
+
+fn encode_payload(graph: &Graph) -> Vec<u8> {
     let mut buf = Vec::new();
+    push_u64(&mut buf, graph.persist_seq);
+    push_u64(&mut buf, graph.persist_epoch);
     push_u64(&mut buf, graph.node_count() as u64);
     for node in graph.nodes() {
         push_id(&mut buf, &node.id);
@@ -119,6 +142,8 @@ fn encode_payload_v1(graph: &Graph) -> Vec<u8> {
         push_id(&mut buf, &edge.to);
         push_properties(&mut buf, &edge.properties);
     }
+    push_label_catalog(&mut buf, &graph.node_label_catalog);
+    push_label_catalog(&mut buf, &graph.edge_label_catalog);
     buf
 }
 
@@ -266,6 +291,64 @@ impl<'a> Reader<'a> {
         }
         Ok(properties)
     }
+
+    fn read_bool(&mut self, what: &str) -> GraphResult<bool> {
+        match self.read_u8(what)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(GraphError::CorruptSnapshot(format!(
+                "invalid {what} boolean {other}"
+            ))),
+        }
+    }
+
+    fn read_label_catalog(
+        &mut self,
+        edge: bool,
+        graph: &mut Graph,
+    ) -> GraphResult<()> {
+        let what = if edge { "edge label catalog" } else { "node label catalog" };
+        let count = self.read_count(what)?;
+        for _ in 0..count {
+            let label = self.read_str("label name")?;
+            let constrained = self.read_bool("label constrained flag")?;
+            let field_count = self.read_count("label fields")?;
+            let mut fields = BTreeMap::new();
+            for _ in 0..field_count {
+                let name = self.read_str("label field name")?;
+                if name.is_empty() {
+                    return Err(GraphError::CorruptSnapshot(
+                        "label field name must not be empty".to_string(),
+                    ));
+                }
+                let tag = self.read_u8("label field type")?;
+                let ty = crate::types::LabelFieldType::from_tag(tag).ok_or_else(|| {
+                    GraphError::CorruptSnapshot(format!("unknown label field type tag {tag}"))
+                })?;
+                let not_null = self.read_bool("label field not-null flag")?;
+                if fields
+                    .insert(
+                        name.clone(),
+                        crate::types::LabelField { ty, not_null },
+                    )
+                    .is_some()
+                {
+                    return Err(GraphError::CorruptSnapshot(format!(
+                        "duplicate label field {name:?}"
+                    )));
+                }
+            }
+            graph.insert_decoded_label(
+                edge,
+                label,
+                crate::types::LabelSchema {
+                    constrained,
+                    fields,
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Decoded snapshot metadata stored inside v2 snapshots (v1 decodes as
@@ -279,18 +362,10 @@ pub struct GraphSnapshotMeta {
     pub bytes_crc: u32,
 }
 
-fn encode_payload(graph: &Graph) -> Vec<u8> {
-    let mut buf = Vec::new();
-    push_u64(&mut buf, graph.persist_seq);
-    push_u64(&mut buf, graph.persist_epoch);
-    buf.extend_from_slice(&encode_payload_v1(graph));
-    buf
-}
-
 impl Graph {
     /// Deterministic canonical snapshot encoding: magic + version + payload length +
     /// CRC32C(payload) + payload. Nodes/edges/properties are emitted in ascending id/key order.
-    /// Version 2 embeds stable persistence sequence/epoch metadata ahead of the v1 payload.
+    /// Version 2 embeds persistence sequence/epoch metadata plus optional label schemas.
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let payload = encode_payload(self);
         let crc = crc32c(&payload);
@@ -329,11 +404,35 @@ impl Graph {
             let from = reader.read_id()?;
             let to = reader.read_id()?;
             let properties = reader.read_properties()?;
-            graph
-                .add_edge(id, label, from, to, properties)
-                .map_err(|err| {
-                    GraphError::CorruptSnapshot(format!("invalid edge in snapshot: {err}"))
-                })?;
+            graph.add_edge(id, label, from, to, properties).map_err(|err| {
+                GraphError::CorruptSnapshot(format!("invalid edge in snapshot: {err}"))
+            })?;
+        }
+        if version >= SNAPSHOT_VERSION {
+            reader.read_label_catalog(false, &mut *graph)?;
+            reader.read_label_catalog(true, &mut *graph)?;
+            for node in graph.nodes() {
+                if let Some(schema) = graph.node_label_catalog.get(&node.label) {
+                    schema
+                        .validate_properties("node", &node.label, &node.properties)
+                        .map_err(|err| {
+                            GraphError::CorruptSnapshot(format!(
+                                "inconsistent node label schema in snapshot: {err}"
+                            ))
+                        })?;
+                }
+            }
+            for edge in graph.edges() {
+                if let Some(schema) = graph.edge_label_catalog.get(&edge.label) {
+                    schema
+                        .validate_properties("edge", &edge.label, &edge.properties)
+                        .map_err(|err| {
+                            GraphError::CorruptSnapshot(format!(
+                                "inconsistent edge label schema in snapshot: {err}"
+                            ))
+                        })?;
+                }
+            }
         }
         if reader.remaining() != 0 {
             return Err(GraphError::CorruptSnapshot(format!(

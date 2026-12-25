@@ -823,9 +823,17 @@ fn planner_routes_graph_and_non_graph_statements_with_diagnostics() {
         assert!(!plan.diagnostics.is_empty());
     }
 
+    let delete_plan = plan_graph_sql("MATCH (a) DELETE a");
+    assert_eq!(delete_plan.route, GraphSqlRoute::Graph);
+    assert!(delete_plan.mutating);
+    assert_eq!(delete_plan.columns, vec!["operation", "id"]);
+    assert_eq!(
+        delete_plan.hint.expect("mutation hint").algorithm,
+        "pgq-pattern-mutation"
+    );
+
     for sql in [
         "MATCH (a) RETURN",
-        "MATCH (a) DELETE a",
         "MATCH (a:Person:Other) RETURN a",
         "CALL GRAPH.NOPE()",
     ] {

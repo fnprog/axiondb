@@ -399,3 +399,245 @@ fn sql_http_graph_auth_read_only_and_disabled_fail_closed() {
     drop(pg);
     server.stop().expect("stop no-graph server");
 }
+
+#[test]
+fn pgwire_http_wave7_ddl_merge_mutations_auth_rbac_rls_and_reopen() {
+    let dir = TempDir::new("wave7server");
+    let mut db = Axion::open_with_profile(&dir.0, "server,graph").expect("open");
+    db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    db.execute_sql("INSERT INTO items VALUES (1, 'alpha')").unwrap();
+
+    let mut config = ServeConfig::default()
+        .with_pg_addr("127.0.0.1:0")
+        .with_sql_http_addr("127.0.0.1:0");
+    config.pg.shutdown_grace = Some(Duration::from_millis(100));
+    config.pg.auth = Some(
+        PgAuthConfig::new()
+            .with_user_role("reader", "pw", PgRole::ReadOnly)
+            .with_user_role("writer", "pw", PgRole::ReadWrite)
+            .with_user_role("rlsuser", "pw", PgRole::ReadWrite),
+    );
+    config
+        .pg
+        .add_row_policy("rlsuser", "items", "tenant", Value::Text("t1".into()));
+    config.sql_http.auth_token = Some("tok".into());
+    config.sql_http.read_only = true;
+    let mut server = db.serve(config).expect("start server");
+    let pg_addr = server.pg_addr().unwrap();
+    let http_addr = server.sql_http_addr().unwrap();
+
+    let mut writer = PgClient::connect_with_password(
+        TcpStream::connect(pg_addr).unwrap(),
+        "writer",
+        "axion",
+        Some("pw"),
+        false,
+    )
+    .expect("writer connect");
+    let ddl = writer
+        .query("CREATE NODE TABLE Person (name TEXT NOT NULL, age INT)")
+        .unwrap();
+    assert!(ddl.error.is_none(), "{:?}", ddl.error);
+    assert_eq!(
+        ddl.rows,
+        vec![vec![
+            Some("CREATE_NODE_LABEL".to_string()),
+            Some("Person".to_string())
+        ]]
+    );
+    let merged = writer
+        .query("MERGE NODE 1 :Person {name: 'Alice', age: 30}")
+        .unwrap();
+    assert!(merged.error.is_none(), "{:?}", merged.error);
+    assert_eq!(
+        merged.rows,
+        vec![vec![
+            Some("MERGE_NODE".to_string()),
+            Some("1".to_string()),
+            Some("t".to_string())
+        ]]
+    );
+    assert!(writer
+        .query("CREATE NODE 2 :Person {name: 'Bob', age: 25}")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(writer
+        .query("CREATE EDGE 10 :KNOWS FROM 1 TO 2")
+        .unwrap()
+        .error
+        .is_none());
+    let schema_violation = writer
+        .query("CREATE NODE 3 :Person {age: 1}")
+        .unwrap();
+    assert!(schema_violation.error.is_some());
+
+    let advanced = writer
+        .query(
+            "MATCH (p:Person) WHERE p.name LIKE 'A%' OR p.name IN ('Bob', NULL) \
+             RETURN CASE WHEN p.age >= 30 THEN 'senior' ELSE 'junior' END AS band, \
+                    p.name AS n, p.age AS a ORDER BY n",
+        )
+        .unwrap();
+    assert!(advanced.error.is_none(), "{:?}", advanced.error);
+    assert_eq!(advanced.rows.len(), 2);
+    assert_eq!(
+        advanced.rows[0],
+        vec![
+            Some("senior".to_string()),
+            Some("Alice".to_string()),
+            Some("30".to_string())
+        ]
+    );
+
+    let set_rows = writer
+        .query("MATCH (p:Person) SET p.age = p.age + 1 RETURN p.name AS n, p.age AS a ORDER BY n")
+        .unwrap();
+    assert!(set_rows.error.is_none(), "{:?}", set_rows.error);
+    assert_eq!(
+        set_rows.rows,
+        vec![
+            vec![Some("Alice".to_string()), Some("31".to_string())],
+            vec![Some("Bob".to_string()), Some("26".to_string())],
+        ]
+    );
+    // Without DETACH the incident edge blocks DELETE and rolls back that statement.
+    assert!(writer
+        .query("MATCH (p:Person {name: 'Bob'}) DELETE p")
+        .unwrap()
+        .error
+        .is_some());
+    let detached = writer
+        .query("MATCH (p:Person {name: 'Bob'}) DETACH DELETE p")
+        .unwrap();
+    assert!(detached.error.is_none(), "{:?}", detached.error);
+    let grouped = writer
+        .query("MATCH (p:Person) RETURN p.age AS age, count(*) AS c GROUP BY p.age HAVING count(*) = 1")
+        .unwrap();
+    assert!(grouped.error.is_none(), "{:?}", grouped.error);
+    assert_eq!(
+        grouped.rows,
+        vec![vec![Some("31".to_string()), Some("1".to_string())]]
+    );
+
+    // Reader RBAC allows advanced reads but denies all new mutating forms.
+    let mut reader = PgClient::connect_with_password(
+        TcpStream::connect(pg_addr).unwrap(),
+        "reader",
+        "axion",
+        Some("pw"),
+        false,
+    )
+    .expect("reader connect");
+    let read = reader
+        .query("MATCH (p:Person) WHERE EXISTS { (p)-[:KNOWS]->(f) } RETURN p")
+        .unwrap();
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(read.rows.is_empty());
+    for sql in [
+        "CREATE NODE TABLE Denied (v INT)",
+        "MERGE NODE 9 :Person {name: 'Eve'}",
+        "MATCH (p:Person) SET p.age = 1",
+        "MATCH (p:Person) DETACH DELETE p",
+    ] {
+        let denied = reader.query(sql).unwrap();
+        assert!(denied.error.is_some(), "reader must be denied: {sql}");
+        let msg = format!("{:?}", denied.error);
+        assert!(msg.contains("permission denied"), "{sql}: {msg}");
+    }
+
+    // RLS/tenant policy user fails closed for advanced graph reads and mutations.
+    let mut rls = PgClient::connect_with_password(
+        TcpStream::connect(pg_addr).unwrap(),
+        "rlsuser",
+        "axion",
+        Some("pw"),
+        false,
+    )
+    .expect("rls connect");
+    for sql in [
+        "MATCH (p:Person) RETURN count(*) AS c",
+        "CREATE NODE TABLE RlsDenied (v INT)",
+        "MATCH (p:Person) SET p.age = 1",
+    ] {
+        let denied = rls.query(sql).unwrap();
+        assert!(denied.error.is_some(), "RLS user must be denied: {sql}");
+        let msg = format!("{:?}", denied.error);
+        assert!(msg.contains("permission denied"), "{sql}: {msg}");
+    }
+
+    // SQL HTTP: token required; read-only denies DDL/MERGE/query mutation; reads work.
+    let (status, _) = http_request(
+        http_addr,
+        "POST",
+        "/graph/query",
+        None,
+        r#"{"sql":"MATCH (p:Person) RETURN p"}"#,
+    );
+    assert_eq!(status, 401);
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/graph/query",
+        Some("tok"),
+        r#"{"sql":"MATCH (p:Person) RETURN DISTINCT p.name AS n ORDER BY n"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Alice"), "{body}");
+    for sql in [
+        "CREATE NODE TABLE HttpDenied (v INT)",
+        "MERGE NODE 5 :Person {name: 'Eve'}",
+        "MATCH (p:Person) SET p.age = 99",
+        "MATCH (p:Person) DELETE p",
+    ] {
+        let payload = format!(r#"{{"sql":"{sql}"}}"#);
+        let (status, body) = http_request(
+            http_addr,
+            "POST",
+            "/graph/query",
+            Some("tok"),
+            &payload,
+        );
+        assert_eq!(status, 403, "{sql}: {body}");
+        assert!(body.contains("42501"), "{sql}: {body}");
+        let (status, body) =
+            http_request(http_addr, "POST", "/query", Some("tok"), &payload);
+        assert_eq!(status, 403, "{sql} /query: {body}");
+        assert!(body.contains("42501"), "{sql} /query: {body}");
+    }
+    // Non-graph SQL remains available on the same HTTP listener.
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        Some("tok"),
+        r#"{"sql":"SELECT name FROM items WHERE id = 1"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("alpha"), "{body}");
+
+    drop(writer);
+    drop(reader);
+    drop(rls);
+    server.stop().expect("stop server");
+    drop(server);
+
+    // Reopen: DDL catalog, remaining node and updated age persisted (Bob deleted).
+    let mut reopened = Axion::open_with_profile(&dir.0, "graph").expect("reopen");
+    assert!(reopened.graph().unwrap().node_label_schema("Person").is_some());
+    assert_eq!(reopened.graph().unwrap().node_count(), 1);
+    assert_eq!(
+        reopened
+            .execute_graph_sql("MATCH (p:Person) RETURN p.name AS n, p.age AS a")
+            .unwrap()
+            .rows,
+        vec![vec![
+            Value::Text("Alice".into()),
+            Value::Int(31)
+        ]]
+    );
+    assert!(reopened
+        .execute_graph_sql("CREATE NODE 9 :Person {age: 1}")
+        .is_err());
+}

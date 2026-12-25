@@ -19,6 +19,7 @@ pub fn print_graph_usage() {
          \t--data-dir <path>   Data directory containing graph.snap (default: ./axion_data)\n\
          \t--sql <sql>         Graph SQL/PGQ script (multiple statements separated by `;`)\n\
          \t--profile <list>    Capability profile (default: graph)\n\
+         \t--param <n>=<v>     Bind named SQL parameter `$n` (repeatable; INT/FLOAT/BOOL/NULL or text)\n\
          \n\
          OPTIONS (plan):\n\
          \t--sql <sql>         SQL statement/script to classify as Graph or RowFallback\n\
@@ -55,12 +56,23 @@ fn run_query(args: &[String]) -> Result<(), String> {
     let mut data_dir = PathBuf::from("./axion_data");
     let mut sql: Option<String> = None;
     let mut profile = "graph".to_string();
+    let mut params: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--data-dir" => data_dir = PathBuf::from(take_arg(args, &mut i, "--data-dir")?),
             "--sql" => sql = Some(take_arg(args, &mut i, "--sql")?),
             "--profile" => profile = take_arg(args, &mut i, "--profile")?,
+            "--param" => {
+                let raw = take_arg(args, &mut i, "--param")?;
+                let (name, value) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--param expects name=value, got `{raw}`"))?;
+                if name.is_empty() {
+                    return Err("--param name must not be empty".to_string());
+                }
+                params.insert(name.to_string(), parse_cli_param(value)?);
+            }
             "-h" | "--help" => {
                 print_graph_usage();
                 return Ok(());
@@ -72,7 +84,7 @@ fn run_query(args: &[String]) -> Result<(), String> {
     let sql = sql.ok_or_else(|| "missing required option --sql".to_string())?;
     let mut db = Axion::open_with_profile(&data_dir, &profile).map_err(|err| err.to_string())?;
     let results = db
-        .execute_graph_sql_script(&sql)
+        .execute_graph_sql_script_with_params(&sql, &params)
         .map_err(|err| err.to_string())?;
     for (idx, result) in results.iter().enumerate() {
         if idx > 0 {
@@ -117,6 +129,34 @@ fn run_plan(args: &[String]) -> Result<(), String> {
         println!("diagnostic: {diagnostic}");
     }
     Ok(())
+}
+
+fn parse_cli_param(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return Ok(Value::Null);
+    }
+    if trimmed.eq_ignore_ascii_case("TRUE") {
+        return Ok(Value::Bool(true));
+    }
+    if trimmed.eq_ignore_ascii_case("FALSE") {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Ok(Value::Int(value));
+    }
+    if let Ok(value) = trimmed.parse::<f64>() {
+        if value.is_finite() {
+            return Ok(Value::Float(value));
+        }
+        return Err(format!("non-finite float parameter value `{raw}`"));
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return Ok(Value::Text(
+            trimmed[1..trimmed.len() - 1].replace("''", "'"),
+        ));
+    }
+    Ok(Value::Text(raw.to_string()))
 }
 
 fn render_value(value: &Value) -> String {
