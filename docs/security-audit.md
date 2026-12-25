@@ -39,7 +39,7 @@ certification (see "Explicit non-certification and residual risk" below).
 | PGWire RLS/tenant scopes | `auth.rs` row filter resolution, CTE/view/materialized-view/search/COPY/SHOW CHANGES coverage | Existing tests + bug-hunt2 regression tests pass; no new bypass found |
 | Admin HTTP | `admin.rs`, `admin_auth.rs` auth/scopes/body/header parsing/headers/TLS/audit/metrics | Fixed token length timing leak; hardened malformed/duplicate header rejection; added security headers; existing route scopes + audit/metrics verified |
 | SQL HTTP | `axion-sql-http` auth, body/statement/row/response limits, read-only gate, headers | Fixed token length timing leak (std-only SHA-256); hardened duplicate/control headers; added security headers; `WITH` parser currently supports only SELECT CTE bodies (checked); wildcard CORS remains residual |
-| Sync server | `axion-sync-server` static file serving, sync/search endpoints | Fixed symlink/outside-root static file escape via canonical-path containment; example server remains unauthenticated/plaintext (documented residual) |
+| Sync server | `axion-sync-server` static file serving, sync/search endpoints, auth/TLS/encrypted store/SQL mirror | Fixed symlink/outside-root static file escape via canonical-path containment; added optional constant-time bearer auth (public `GET /health` only), rustls TLS-only listener with fail-closed key parsing/permissions, `EncryptedEnv` authority/search store with fail-closed marker and no plaintext downgrade, non-loopback bind guard, and fail-closed SQL mirror reconciliation (declarative typed rows, no client mutator replay); token/key redaction in Debug |
 | Settings/config | `serve.rs` strict JSON/CLI validation, SIGHUP/reload, secret file loading | Added secret/key file permission checks and new auth rate-limit/LDAP SASL fields validation; config debug redaction added |
 | Backup/restore & DR | `axion-backup`, `axion-storage`, `axion-cli`, `axion-dr-agent` | Fixed path traversal via storage/backup/restore prefixes; manifest suffix/blob already validated; added key/token file permission checks; DR token compare hashes before compare |
 | COPY/CSV | `copy.rs` parser/controller/literal encoding | No file paths in COPY (STDIN/STDOUT only); deterministic fuzz regression added, malformed input errors without panic |
@@ -184,9 +184,14 @@ This audit does **not** constitute or imply independent certification. In partic
   HSTS/browser session features.
 - **SQL HTTP / sync server:** SQL HTTP auth is a single shared bearer token/API-key header
   (no multi-user roles/scopes); CORS headers remain `Access-Control-Allow-Origin: *` and
-  plaintext HTTP is allowed when configured. `axion-sync-server` example server has no
-  authentication and no TLS; only use on trusted local networks. It writes search indexes
-  via `OsEnv` with validated names; no multi-tenant isolation.
+  plaintext HTTP is allowed when configured. `axion-sync-server` supports a single shared
+  bearer token, rustls TLS (no mTLS/client-cert option), and encrypted at-rest store/search
+  snapshots; it remains unauthenticated/plaintext when those options are not configured
+  (loopback default, non-loopback fails closed without token/TLS, `--allow-insecure` is the
+  explicit escape hatch), has no multi-user roles/tenant isolation, no failed-auth lockout,
+  and no TLS reload. The sync SQL mirror covers current rows+seq only (not history, query
+  metadata, policies, schemas, or search snapshots) and HA standby mirrors are read-only;
+  it does not replay client mutators or SQL.
 - **LDAP/OIDC limitations:** LDAP supports simple bind and SASL PLAIN only over
   StartTLS/LDAPS; SASL EXTERNAL (client-certificate identity mapping), other SASL
   mechanisms, password change, and recursive referrals are not implemented. OIDC supports

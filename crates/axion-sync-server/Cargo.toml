@@ -3,7 +3,7 @@ name = "axion-sync-server"
 version = "0.1.0"
 publish = false
 edition = "2021"
-description = "Example HTTP sync authority server for AxionDB local-first apps"
+description = "HTTP sync authority server for AxionDB local-first apps"
 
 [lib]
 name = "axion_sync_server"
@@ -13,9 +13,21 @@ path = "src/lib.rs"
 name = "axion-sync-server"
 path = "src/main.rs"
 
+[features]
+default = ["bridge"]
+bridge = ["dep:axion-storage"]
+
 [dependencies]
+axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
 axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-search = { path = "../axion-search" }
+axion-storage = { path = "../axion-storage", optional = true }
 axion-sync = { path = "../axion-sync" }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+
+[dev-dependencies]
+axion-backup = { path = "../axion-backup" }

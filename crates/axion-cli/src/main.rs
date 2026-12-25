@@ -110,11 +110,14 @@ pub(crate) fn print_usage() {
          \t--sql-http-read-only  Restrict SQL HTTP to read-only statements\n\
          \t--sql-http-max-request-bytes <n> --sql-http-max-sql-bytes <n> --sql-http-max-result-rows <n>\n\
          \t--sql-http-max-response-bytes <n> --sql-http-max-statements <n>  SQL HTTP request/result limits (> 0)\n\
-         	--sync-addr <host:port>  Optional local-first sync HTTP/WS/SSE authority listener (requires profile sync; loopback unless --allow-insecure; no TLS/auth; plaintext store only)
-         	--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; separate prefix/dir from TableEngine tables)
-         	--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)
-         		--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`.
-         		Profiles validate compiled capabilities only: this binary includes server, search, sync, ha, and graph; analytics/cluster fail closed. HA remains configured by --ha-* flags; sync starts only when sync_addr is set (and fails closed with encrypted data dirs); graph SQL/PGQ serving is not started.
+         \t--sync-addr <host:port>  Optional local-first sync HTTP/WS/SSE authority listener (requires profile sync; non-loopback requires sync token or sync TLS unless --allow-insecure)\n\
+         \t--sync-data-dir <path>   Sync authority RowStore directory (default: <data-dir>/sync; encrypted when data_key_* is set; mirrored into SQL tables for backup/HA)\n\
+         \t--sync-static-root <path> Static example file root for the sync server (default: sync_data_dir)\n\
+         \t--sync-token <token>      Bearer token for sync endpoints (or --sync-token-file / --sync-token-env; GET /health stays public)\n\
+         \t--sync-tls-cert <pem>     Sync listener TLS certificate chain (with --sync-tls-key; TLS-only, no plaintext fallback)\n\
+         \t--sync-tls-key <pem>      Sync listener TLS private key (0600 or stricter)\n\
+         \t\t--profile json key: `profile`; SQL HTTP json keys mirror the flags (`sql_http_addr`, `sql_http_token*`, `sql_http_read_only`, `sql_http_max_*`); sync json keys: `sync_addr`, `sync_data_dir`, `sync_static_root`, `sync_token*`, `sync_tls_cert`, `sync_tls_key`.\n\
+         \t\tProfiles validate compiled capabilities only: this binary includes server, search, sync, ha, and graph; analytics/cluster fail closed. HA remains configured by --ha-* flags; sync starts when sync_addr is set; graph SQL/PGQ serving is not started.\n\
          \t--maintenance-interval-ms <u64>  Background checkpoint/compaction interval (default: 1000, 0 disables)\n\
          \t--state-flush-interval-ms <ms>   Periodic flush of dirty quota/metrics state while serving (default: 5000, 0 disables; max 86400000)\n\
          \t--admin-addr <host:port>          Optional admin HTTP/JSON address (health/metrics/audit/config/keys/quotas)\n\

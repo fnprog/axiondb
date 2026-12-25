@@ -2,37 +2,37 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
 
-use axion_sync::{decode_message, encode_message};
+use axion_sync::decode_message;
 
-use super::{decode_batch, encode_batch, Server};
+use super::{decode_batch, Server};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD: usize = 16 * 1024 * 1024;
 
-pub fn handle_websocket(
-    stream: &mut TcpStream,
-    reader: &mut BufReader<TcpStream>,
+pub fn handle_websocket<S: Read + Write>(
+    reader: &mut BufReader<S>,
     server: &Server,
     headers: &BTreeMap<String, String>,
 ) {
     let Some(key) = headers.get("sec-websocket-key") else {
-        let _ = write_http_bad_request(stream, "missing Sec-WebSocket-Key");
+        let _ = write_http_bad_request(reader.get_mut(), "missing Sec-WebSocket-Key");
         return;
     };
     if !headers
         .get("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     {
-        let _ = write_http_bad_request(stream, "expected websocket upgrade");
+        let _ = write_http_bad_request(reader.get_mut(), "expected websocket upgrade");
         return;
     }
     let accept = base64_encode(&sha1(&format!("{key}{WS_GUID}").into_bytes()));
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    if stream.write_all(response.as_bytes()).is_err() || stream.flush().is_err() {
+    if reader.get_mut().write_all(response.as_bytes()).is_err()
+        || reader.get_mut().flush().is_err()
+    {
         return;
     }
     loop {
@@ -42,11 +42,11 @@ pub fn handle_websocket(
         };
         match frame.opcode {
             0x8 => {
-                let _ = write_ws_frame(stream, 0x8, &frame.payload);
+                let _ = write_ws_frame(reader.get_mut(), 0x8, &frame.payload);
                 return;
             }
             0x9 => {
-                if write_ws_frame(stream, 0xA, &frame.payload).is_err() {
+                if write_ws_frame(reader.get_mut(), 0xA, &frame.payload).is_err() {
                     return;
                 }
             }
@@ -55,16 +55,16 @@ pub fn handle_websocket(
                 let reply_payload = match process_batch(server, &frame.payload) {
                     Some(bytes) => bytes,
                     None => {
-                        let _ = write_ws_frame(stream, 0x8, &[0x03, 0xEB]);
+                        let _ = write_ws_frame(reader.get_mut(), 0x8, &[0x03, 0xEB]);
                         return;
                     }
                 };
-                if write_ws_frame(stream, 0x2, &reply_payload).is_err() {
+                if write_ws_frame(reader.get_mut(), 0x2, &reply_payload).is_err() {
                     return;
                 }
             }
             _ => {
-                let _ = write_ws_frame(stream, 0x8, &[0x03, 0xEB]);
+                let _ = write_ws_frame(reader.get_mut(), 0x8, &[0x03, 0xEB]);
                 return;
             }
         }
@@ -77,14 +77,8 @@ fn process_batch(server: &Server, payload: &[u8]) -> Option<Vec<u8>> {
     for frame in &frames {
         messages.push(decode_message(frame).ok()?);
     }
-    let mut replies = Vec::new();
-    let mut authority = server.authority.lock().ok()?;
-    for msg in messages {
-        for reply in authority.handle_message(msg).ok()? {
-            replies.push(encode_message(&reply));
-        }
-    }
-    Some(encode_batch(&replies))
+    let replies = super::process_sync_messages(server, messages).ok()?;
+    Some(super::encode_batch(&replies))
 }
 
 struct WsFrame {
@@ -147,7 +141,7 @@ fn write_ws_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::
     writer.flush()
 }
 
-fn write_http_bad_request(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
+fn write_http_bad_request<W: Write>(stream: &mut W, message: &str) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         message.len(),

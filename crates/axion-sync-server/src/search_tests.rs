@@ -17,7 +17,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn test_server(dir: &Path) -> Arc<Server> {
     fs::create_dir_all(dir).unwrap();
-    let mut env = OsEnv::new(dir.to_path_buf()).unwrap();
+    let mut env = ServerEnv::open(dir, None, CryptoAlgorithm::XChaCha20Poly1305).unwrap();
     let authority = SyncAuthority::open(&mut env, "search_test_auth").unwrap();
     Arc::new(Server {
         authority: Arc::new(Mutex::new(authority)),
@@ -29,6 +29,12 @@ fn test_server(dir: &Path) -> Arc<Server> {
         shutdown: Arc::new(AtomicBool::new(false)),
         active: Mutex::new(0),
         active_cv: Condvar::new(),
+        tls: None,
+        auth_hash: None,
+        data_key: None,
+        data_algorithm: CryptoAlgorithm::XChaCha20Poly1305,
+        mirror: None,
+        mirror_error: Mutex::new(None),
     })
 }
 

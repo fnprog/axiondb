@@ -173,6 +173,88 @@ impl<E: Environment> SyncAuthority<E> {
         self.seq
     }
 
+    /// Replaces an empty authority with a snapshot produced by `all_rows`.
+    /// Used by the SQL mirror bridge to restore after authority-store loss.
+    /// Refuses non-empty authority stores; `history`, commit dedupe, schemas,
+    /// policies, and query metadata are not reconstructed.
+    pub fn import_snapshot(
+        &mut self,
+        seq: u64,
+        rows: Vec<RowImage>,
+    ) -> Result<(), SyncError> {
+        if self.seq != 0 {
+            return Err(SyncError::InvalidCommit(
+                "import_snapshot requires an empty authority".to_string(),
+            ));
+        }
+        let (start, end) = prefix_bounds(CURRENT_PREFIX);
+        if !self.store.scan(&start, &end)?.is_empty() {
+            return Err(SyncError::InvalidCommit(
+                "import_snapshot requires an empty authority".to_string(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            if row.key.table.is_empty() {
+                return Err(SyncError::InvalidCommit(
+                    "snapshot row table must not be empty".to_string(),
+                ));
+            }
+            if row.seq > seq {
+                return Err(SyncError::InvalidCommit(
+                    "snapshot row seq exceeds snapshot seq".to_string(),
+                ));
+            }
+            if !seen.insert(row.key.clone()) {
+                return Err(SyncError::InvalidCommit(
+                    "snapshot contains duplicate row keys".to_string(),
+                ));
+            }
+        }
+        let mut batch = WriteBatch::new();
+        for row in &rows {
+            let content = RowImage {
+                key: row.key.clone(),
+                seq: row.seq,
+                tx_id: row.tx_id,
+                schema_version: row.schema_version,
+                cells: row.cells.clone(),
+                deleted: false,
+            };
+            let deletion = RowImage {
+                key: row.key.clone(),
+                seq: row.seq,
+                tx_id: row.tx_id,
+                schema_version: row.schema_version,
+                cells: BTreeMap::new(),
+                deleted: row.deleted,
+            };
+            batch.put(
+                prefixed_row_key(CONTENT_PREFIX, &row.key),
+                encode_stored_image(&content),
+            );
+            batch.put(
+                prefixed_row_key(DELETION_PREFIX, &row.key),
+                encode_stored_image(&deletion),
+            );
+            batch.put(
+                prefixed_row_key(CURRENT_PREFIX, &row.key),
+                encode_stored_image(row),
+            );
+            if row.seq > 0 {
+                let mut history_key = HISTORY_PREFIX.to_vec();
+                history_key.extend_from_slice(&row_key_suffix(&row.key));
+                history_key.extend_from_slice(&row.seq.to_be_bytes());
+                batch.put(history_key, encode_stored_image(row));
+            }
+        }
+        batch.put(META_SEQ, seq.to_le_bytes());
+        self.store.apply_batch(&batch)?;
+        self.store.flush()?;
+        self.seq = seq;
+        Ok(())
+    }
+
     /// Declares a column merge strategy durably. This is the lightweight
     /// pre-catalogue registry; schema versions will own this declaration later.
     pub fn set_merge_strategy(

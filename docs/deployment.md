@@ -20,10 +20,13 @@ document.
 > and optional bounded-staleness guard (asynchronous, not linearizable), and encrypted data
 > dirs with HA. Raft, `axion-db` replicas, and sharding are library/simulator components.
 > The local-first sync authority (`axion-sync-server` library/binary) can also run alongside
-> PGWire/SQL HTTP via `axion serve --profile server,sync --sync-addr ...`: separate plaintext
-> `RowStore` (`<data_dir>/sync` or `sync_data_dir`, not SQL tables), no auth/TLS (CLI requires
-> loopback unless `--allow-insecure`), fails closed with encrypted data dirs, and is not
-> covered by online backup or HA replication; sync relays remain separate crates. Remote
+> PGWire/SQL HTTP via `axion serve --profile server,sync --sync-addr ...`: separate `RowStore`
+> (`<data_dir>/sync` or `sync_data_dir`) with optional bearer auth, rustls TLS, and encrypted
+> at-rest store/search snapshots (`data_key_*`), plus a declarative SQL mirror
+> (`axion_sync_rows`/`axion_sync_meta`) so current sync rows+seq are covered by online backup
+> and HA primary WAL replication; non-loopback requires token or TLS unless `--allow-insecure`.
+> Sync history/query metadata/policies/schemas remain sync-store only; sync relays remain
+> separate crates. Remote
 > backup DR is also available as `axion-dr-agent` (asynchronous backup-repository replication over optional
 > TLS/mTLS, epoch/fence metadata, optional advisory `flock` lease-gated auto-promotion, and
 > offline promotion; not quorum fencing). Do not run two writable `axion serve` processes
@@ -483,16 +486,22 @@ Example config shape:
   `/sync/chunked`, `/ws`, `/sync/sse`, `/health`, `/search/*`, static files) in the same
   process with the shared SIGINT/SIGTERM shutdown flag. `profile` must include `sync`,
   and other sync keys require `sync_addr`: `sync_data_dir` (default `<data_dir>/sync`,
-  separate `RowStore` prefix `sync_auth`; **not** the same tables as `TableEngine`,
-  not included in online backups/HA), `sync_static_root` (default `sync_data_dir`; no
-  implicit repo-root static serving in `axion serve`, unlike the standalone binary).
-  The sync server has no authentication or TLS, so non-loopback `sync_addr` is rejected
-  unless CLI-only `--allow-insecure` is passed, and configuration fails closed when
-  `data_key_*` encrypted data dirs are enabled (the sync store is plaintext `OsEnv`).
-  `sync_addr`, `sync_data_dir`, and `sync_static_root` are immutable across SIGHUP; sync
-  `/health` is its readiness endpoint. Limits: `sync` and `sql_http` stores are
-  independent, sync writes are not SQL-visible, sync handlers drain up to 2 s on stop
-  then detach, static serving is optional and path-confined.
+  separate `RowStore` prefix `sync_auth`), `sync_static_root` (default `sync_data_dir`;
+  no implicit repo-root static serving in `axion serve`, unlike the standalone binary),
+  `sync_token`/`sync_token_file`/`sync_token_env` (mutually exclusive bearer auth; all
+  endpoints except `GET /health` require `Authorization: Bearer`), and paired
+  `sync_tls_cert`/`sync_tls_key` (rustls TLS-only; no plaintext fallback; key mode 0600).
+  Non-loopback `sync_addr` is rejected unless a token or TLS is configured or CLI-only
+  `--allow-insecure` is passed. With `data_key_*` configured the sync authority and
+  search snapshots are encrypted via `EncryptedEnv` (marker file fails closed on missing
+  key or plaintext/encrypted mix). Accepted sync rows+seq are mirrored into SQL
+  `axion_sync_rows`/`axion_sync_meta` tables (typed declarative rows) and covered by
+  checkpoints/online backups/HA primary WAL replication; startup reconciles/restores and
+  fails closed on corruption/divergence; HA standby mirror is read-only. `sync_addr`,
+  `sync_data_dir`, `sync_static_root`, `sync_token*`, and `sync_tls_*` are immutable across
+  SIGHUP; sync `/health` is its readiness endpoint. Limits: sync history/query
+  metadata/policies/schemas/search snapshots are not mirrored; sync handlers drain up to
+  2 s on stop then detach, static serving is optional and path-confined.
 - `maintenance_interval_ms` drives background WAL checkpoint/maintenance; `0` disables
   it. Keep it enabled in production.
 - `state_flush_interval_ms` controls periodic dirty quota/metrics flush while serving

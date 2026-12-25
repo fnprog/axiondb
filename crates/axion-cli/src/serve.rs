@@ -76,6 +76,11 @@ pub struct ServeConfig {
     pub sync_data_dir: Option<PathBuf>,
     /// Static file root for the sync server (default: `sync_data_dir`; no repo-root exposure).
     pub sync_static_root: Option<PathBuf>,
+    pub sync_token: Option<String>,
+    pub sync_token_file: Option<PathBuf>,
+    pub sync_token_env: Option<String>,
+    pub sync_tls_cert: Option<PathBuf>,
+    pub sync_tls_key: Option<PathBuf>,
     pub maintenance_interval_ms: u64,
     pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
@@ -221,6 +226,11 @@ impl Default for ServeConfig {
             sync_addr: None,
             sync_data_dir: None,
             sync_static_root: None,
+            sync_token: None,
+            sync_token_file: None,
+            sync_token_env: None,
+            sync_tls_cert: None,
+            sync_tls_key: None,
             maintenance_interval_ms: 1_000,
             state_flush_interval_ms: 5_000,
             admin_addr: None,
@@ -362,6 +372,13 @@ impl std::fmt::Debug for ServeConfig {
             .field("sync_addr", &self.sync_addr)
             .field("sync_data_dir", &self.sync_data_dir)
             .field("sync_static_root", &self.sync_static_root)
+            .field(
+                "sync_auth_configured",
+                &(self.sync_token.is_some()
+                    || self.sync_token_file.is_some()
+                    || self.sync_token_env.is_some()),
+            )
+            .field("sync_tls_configured", &self.sync_tls_cert.is_some())
             .field("admin_addr", &self.admin_addr)
             .field("admin_auth_configured", &(self.admin_token.is_some() || self.admin_token_file.is_some() || self.admin_token_env.is_some() || !self.admin_tokens.is_empty() || self.admin_tokens_file.is_some()))
             .field("admin_tokens_inline", &self.admin_tokens.len())
@@ -912,6 +929,17 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "sync_static_root" => {
                 cfg.sync_static_root = Some(PathBuf::from(json_string(&value, &key)?))
             }
+            "sync_token" => cfg.sync_token = Some(json_string(&value, &key)?),
+            "sync_token_file" => {
+                cfg.sync_token_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "sync_token_env" => cfg.sync_token_env = Some(json_string(&value, &key)?),
+            "sync_tls_cert" => {
+                cfg.sync_tls_cert = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "sync_tls_key" => {
+                cfg.sync_tls_key = Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "maintenance_interval_ms" => {
                 cfg.maintenance_interval_ms = json_u64(&value, &key)?;
             }
@@ -1294,6 +1322,33 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     args,
                     &mut i,
                     "--sync-static-root",
+                )?))
+            }
+            "--sync-token" => {
+                cfg.sync_token = Some(require_value(args, &mut i, "--sync-token")?)
+            }
+            "--sync-token-file" => {
+                cfg.sync_token_file = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-token-file",
+                )?))
+            }
+            "--sync-token-env" => {
+                cfg.sync_token_env = Some(require_value(args, &mut i, "--sync-token-env")?)
+            }
+            "--sync-tls-cert" => {
+                cfg.sync_tls_cert = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-tls-cert",
+                )?))
+            }
+            "--sync-tls-key" => {
+                cfg.sync_tls_key = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-tls-key",
                 )?))
             }
             "--maintenance-interval-ms" => {
@@ -3449,16 +3504,72 @@ fn prepare_sql_http(
     }))
 }
 
+fn load_sync_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
+    let mut sources = Vec::new();
+    if cfg.sync_token.is_some() {
+        sources.push("sync_token");
+    }
+    if cfg.sync_token_file.is_some() {
+        sources.push("sync_token_file");
+    }
+    if cfg.sync_token_env.is_some() {
+        sources.push("sync_token_env");
+    }
+    if sources.len() > 1 {
+        return Err(format!(
+            "specify only one of sync_token, sync_token_file, or sync_token_env (got {})",
+            sources.join(", ")
+        ));
+    }
+    if let Some(token) = &cfg.sync_token {
+        if token.is_empty() {
+            return Err("sync_token must not be empty".to_string());
+        }
+        return Ok(Some(token.clone()));
+    }
+    if let Some(path) = &cfg.sync_token_file {
+        check_secret_file_permissions(path, "sync_token_file")?;
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read sync_token_file {}: {e}", path.display()))?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() {
+            return Err(format!("sync_token_file {} is empty", path.display()));
+        }
+        return Ok(Some(token));
+    }
+    if let Some(var) = &cfg.sync_token_env {
+        if var.is_empty() {
+            return Err("sync_token_env must not be empty".to_string());
+        }
+        let token = std::env::var(var)
+            .map_err(|_| format!("environment variable {var} for sync_token_env is not set"))?;
+        if token.is_empty() {
+            return Err(format!(
+                "environment variable {var} for sync_token_env is empty"
+            ));
+        }
+        return Ok(Some(token));
+    }
+    Ok(None)
+}
+
 fn prepare_sync(
     cfg: &ServeConfig,
     profile: &axion::Profile,
     data_key: Option<&CryptoKey>,
+    data_algorithm: CryptoAlgorithm,
 ) -> Result<Option<PreparedSync>, String> {
-    let has_options = cfg.sync_data_dir.is_some() || cfg.sync_static_root.is_some();
+    let has_options = cfg.sync_data_dir.is_some()
+        || cfg.sync_static_root.is_some()
+        || cfg.sync_token.is_some()
+        || cfg.sync_token_file.is_some()
+        || cfg.sync_token_env.is_some()
+        || cfg.sync_tls_cert.is_some()
+        || cfg.sync_tls_key.is_some();
     let Some(addr) = &cfg.sync_addr else {
         if has_options {
             return Err(
-                "sync_addr is required when sync_data_dir or sync_static_root is configured"
+                "sync_addr is required when sync_data_dir, sync_static_root, sync_token*, or sync_tls_* options are configured"
                     .to_string(),
             );
         }
@@ -3470,17 +3581,25 @@ fn prepare_sync(
             profile.source()
         ));
     }
+    let token = load_sync_token(cfg)?;
+    let tls = match (&cfg.sync_tls_cert, &cfg.sync_tls_key) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("sync_tls_cert is set without sync_tls_key; both are required".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("sync_tls_key is set without sync_tls_cert; both are required".to_string())
+        }
+        (Some(cert), Some(key)) => Some(
+            axion_sync_server::SyncTls::from_files(cert, key)
+                .map_err(|e| format!("invalid sync TLS cert/key configuration: {e}"))?,
+        ),
+    };
     let loopback = is_loopback_addr(addr, "sync_addr")?;
-    if !loopback && !cfg.allow_insecure {
+    if !loopback && token.is_none() && tls.is_none() && !cfg.allow_insecure {
         return Err(format!(
-            "refusing to bind non-loopback sync_addr {addr} without --allow-insecure (sync server has no TLS/auth)"
+            "refusing to bind non-loopback sync_addr {addr} without sync_token or sync TLS (or --allow-insecure)"
         ));
-    }
-    if data_key.is_some() {
-        return Err(
-            "sync_addr is not supported with encrypted data directories yet (the sync authority store uses plaintext OsEnv)"
-                .to_string(),
-        );
     }
     let data_dir = cfg
         .sync_data_dir
@@ -3497,6 +3616,11 @@ fn prepare_sync(
         addr: addr.clone(),
         data_dir,
         static_root,
+        auth_token: token,
+        tls,
+        data_key: data_key.copied(),
+        data_algorithm,
+        mirror: None,
     };
     Ok(Some(PreparedSync {
         addr: addr.clone(),
@@ -3625,8 +3749,8 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
-    let sync = prepare_sync(cfg, &profile, data_key.as_ref())?;
     let data_algorithm = parse_cipher_option(cfg.data_cipher.as_deref(), "data_cipher")?;
+    let sync = prepare_sync(cfg, &profile, data_key.as_ref(), data_algorithm)?;
     let ha = prepare_ha_config_with_cipher(cfg, data_key.as_ref(), data_algorithm)?;
     if cfg.fips_mode {
         return Err(
@@ -3679,6 +3803,11 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(sync_addr);
     check_immutable!(sync_data_dir);
     check_immutable!(sync_static_root);
+    check_immutable!(sync_token);
+    check_immutable!(sync_token_file);
+    check_immutable!(sync_token_env);
+    check_immutable!(sync_tls_cert);
+    check_immutable!(sync_tls_key);
     check_immutable!(maintenance_interval_ms);
     check_immutable!(state_flush_interval_ms);
     check_immutable!(admin_addr);
@@ -3909,6 +4038,18 @@ impl axion_pgwire::HaReplicationHook for HaStandbyHook {
     }
 }
 
+struct HaWalReplicator {
+    primary: Arc<HaPrimary>,
+}
+
+impl axion_sync_server::bridge::WalReplicator for HaWalReplicator {
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String> {
+        self.primary
+            .replicate_frames(frames)
+            .map_err(|e| e.to_string())
+    }
+}
+
 struct HaPrimaryHook {
     primary: Arc<HaPrimary>,
 }
@@ -4076,7 +4217,20 @@ where
     } else {
         None
     };
-    let sync_server = if let Some(prepared_sync) = sync {
+    let sync_server = if let Some(mut prepared_sync) = sync {
+        let replicator: Option<Arc<dyn axion_sync_server::bridge::WalReplicator>> =
+            ha_primary.as_ref().map(|primary| {
+                Arc::new(HaWalReplicator {
+                    primary: Arc::clone(primary),
+                }) as Arc<dyn axion_sync_server::bridge::WalReplicator>
+            });
+        let read_only = ha_standby.is_some();
+        let mirror = Arc::new(axion_sync_server::bridge::SqlSyncMirror::new(
+            Arc::clone(&engine),
+            replicator,
+            read_only,
+        ));
+        prepared_sync.config.mirror = Some(mirror);
         let sync = axion_sync_server::SyncServer::bind_shared(
             prepared_sync.config,
             Arc::clone(&shutdown),
@@ -4277,6 +4431,11 @@ mod tests {
             "sync_addr":"127.0.0.1:8788",
             "sync_data_dir":"/tmp/axion-sync",
             "sync_static_root":"/tmp/static",
+            "sync_token":"sync-tok",
+            "sync_token_file":"/tmp/sync.token",
+            "sync_token_env":"AXION_SYNC_TOKEN",
+            "sync_tls_cert":"/tmp/sync-cert.pem",
+            "sync_tls_key":"/tmp/sync-key.pem",
             "maintenance_interval_ms":250,
             "state_flush_interval_ms":7500,
             "admin_addr":"127.0.0.1:9090",
@@ -4363,6 +4522,11 @@ mod tests {
         assert_eq!(cfg.sync_addr.as_deref(), Some("127.0.0.1:8788"));
         assert_eq!(cfg.sync_data_dir, Some(PathBuf::from("/tmp/axion-sync")));
         assert_eq!(cfg.sync_static_root, Some(PathBuf::from("/tmp/static")));
+        assert_eq!(cfg.sync_token.as_deref(), Some("sync-tok"));
+        assert_eq!(cfg.sync_token_file, Some(PathBuf::from("/tmp/sync.token")));
+        assert_eq!(cfg.sync_token_env.as_deref(), Some("AXION_SYNC_TOKEN"));
+        assert_eq!(cfg.sync_tls_cert, Some(PathBuf::from("/tmp/sync-cert.pem")));
+        assert_eq!(cfg.sync_tls_key, Some(PathBuf::from("/tmp/sync-key.pem")));
         assert_eq!(cfg.maintenance_interval_ms, 250);
         assert_eq!(cfg.state_flush_interval_ms, 7500);
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
@@ -4514,6 +4678,8 @@ mod tests {
             (r#"{"sync_addr":1}"#, "must be a string"),
             (r#"{"sync_data_dir":null}"#, "must be a string"),
             (r#"{"sync_static_root":[]}"#, "must be a string"),
+            (r#"{"sync_token":1}"#, "must be a string"),
+            (r#"{"sync_tls_cert":[]}"#, "must be a string"),
         ] {
             let err = parse_config_json(json).unwrap_err();
             assert!(err.contains(needle), "json={json} err={err}");
@@ -4775,14 +4941,41 @@ mod tests {
         bad.allow_insecure = true;
         assert!(prepare_serve(&bad).is_ok());
 
-        let mut bad = cfg_with_dir(&dir);
-        bad.addr = "127.0.0.1:0".into();
-        bad.profile = Some("server,sync".into());
-        bad.sync_addr = Some("127.0.0.1:0".into());
-        bad.data_key_file = Some(write_file(&dir, "sync-data.key", "33".repeat(32).as_bytes()));
-        assert!(prepare_serve(&bad)
-            .unwrap_err()
-            .contains("encrypted data directories"));
+        let mut encrypted_cfg = cfg_with_dir(&dir);
+        encrypted_cfg.addr = "127.0.0.1:0".into();
+        encrypted_cfg.profile = Some("server,sync".into());
+        encrypted_cfg.sync_addr = Some("127.0.0.1:0".into());
+        encrypted_cfg.data_key_file =
+            Some(write_file(&dir, "sync-data.key", "33".repeat(32).as_bytes()));
+        let prepared = prepare_serve(&encrypted_cfg).expect("encrypted sync prepared");
+        let sync = prepared.sync.expect("sync prepared");
+        assert_eq!(sync.config.data_key, Some([0x33; 32]));
+
+        let mut token_cfg = cfg_with_dir(&dir);
+        token_cfg.addr = "127.0.0.1:0".into();
+        token_cfg.profile = Some("server,sync".into());
+        token_cfg.sync_addr = Some("127.0.0.1:0".into());
+        token_cfg.sync_token = Some("sync-secret".into());
+        let prepared = prepare_serve(&token_cfg).expect("sync token prepared");
+        assert_eq!(
+            prepared.sync.unwrap().config.auth_token.as_deref(),
+            Some("sync-secret")
+        );
+        assert!(!format!("{token_cfg:?}").contains("sync-secret"));
+        token_cfg.sync_token_env = Some("AXION_TEST_SYNC_TOKEN".into());
+        assert!(prepare_serve(&token_cfg).unwrap_err().contains("only one"));
+
+        // Non-loopback sync with token is allowed without --allow-insecure.
+        let mut remote = cfg_with_dir(&dir);
+        remote.addr = "127.0.0.1:0".into();
+        remote.profile = Some("server,sync".into());
+        remote.sync_addr = Some("0.0.0.0:8788".into());
+        remote.sync_token = Some("tok".into());
+        assert!(prepare_serve(&remote).is_ok());
+        remote.sync_tls_cert = Some(dir.path().join("missing-cert.pem"));
+        assert!(prepare_serve(&remote).unwrap_err().contains("sync_tls_key"));
+        remote.sync_tls_key = Some(dir.path().join("missing-key.pem"));
+        assert!(prepare_serve(&remote).unwrap_err().contains("sync TLS"));
 
         let mut smoke_cfg = cfg_with_dir(&dir);
         smoke_cfg.addr = "127.0.0.1:0".into();

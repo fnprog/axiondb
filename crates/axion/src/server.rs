@@ -57,6 +57,17 @@ pub struct ServeConfig {
     /// Static example root for the sync server; defaults to `sync_data_dir`.
     #[cfg(feature = "sync")]
     pub sync_static_root: Option<PathBuf>,
+    /// Optional bearer token for sync endpoints (GET /health stays public).
+    #[cfg(feature = "sync")]
+    pub sync_auth_token: Option<String>,
+    /// Optional sync TLS certificate/key files (TLS-only when configured).
+    #[cfg(feature = "sync")]
+    pub sync_tls_cert: Option<PathBuf>,
+    #[cfg(feature = "sync")]
+    pub sync_tls_key: Option<PathBuf>,
+    /// Optional at-rest encryption key for the sync authority/search store.
+    #[cfg(feature = "sync")]
+    pub sync_data_key: Option<[u8; 32]>,
 }
 
 impl Default for ServeConfig {
@@ -77,6 +88,14 @@ impl Default for ServeConfig {
             sync_data_dir: None,
             #[cfg(feature = "sync")]
             sync_static_root: None,
+            #[cfg(feature = "sync")]
+            sync_auth_token: None,
+            #[cfg(feature = "sync")]
+            sync_tls_cert: None,
+            #[cfg(feature = "sync")]
+            sync_tls_key: None,
+            #[cfg(feature = "sync")]
+            sync_data_key: None,
         }
     }
 }
@@ -95,7 +114,10 @@ impl std::fmt::Debug for ServeConfig {
         #[cfg(feature = "sync")]
         out.field("sync_addr", &self.sync_addr)
             .field("sync_data_dir", &self.sync_data_dir)
-            .field("sync_static_root", &self.sync_static_root);
+            .field("sync_static_root", &self.sync_static_root)
+            .field("sync_auth_configured", &self.sync_auth_token.is_some())
+            .field("sync_tls_configured", &self.sync_tls_cert.is_some())
+            .field("sync_data_key_configured", &self.sync_data_key.is_some());
         out.finish_non_exhaustive()
     }
 }
@@ -144,6 +166,29 @@ impl ServeConfig {
         self.sync_static_root = Some(dir.into());
         self
     }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.sync_auth_token = Some(token.into());
+        self
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_tls(
+        mut self,
+        cert: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+    ) -> Self {
+        self.sync_tls_cert = Some(cert.into());
+        self.sync_tls_key = Some(key.into());
+        self
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_data_key(mut self, key: [u8; 32]) -> Self {
+        self.sync_data_key = Some(key);
+        self
+    }
 }
 
 fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
@@ -174,10 +219,32 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
         return Err(AxionError::CapabilityNotEnabled("sync".to_string()));
     }
     #[cfg(feature = "sync")]
-    if !wants_sync && (config.sync_data_dir.is_some() || config.sync_static_root.is_some()) {
+    if !wants_sync
+        && (config.sync_data_dir.is_some()
+            || config.sync_static_root.is_some()
+            || config.sync_auth_token.is_some()
+            || config.sync_tls_cert.is_some()
+            || config.sync_tls_key.is_some()
+            || config.sync_data_key.is_some())
+    {
         return Err(AxionError::ServerConfig(
-            "sync_data_dir/sync_static_root require sync_addr".to_string(),
+            "sync_* options require sync_addr".to_string(),
         ));
+    }
+    #[cfg(feature = "sync")]
+    if wants_sync {
+        if let Some(token) = &config.sync_auth_token {
+            if token.is_empty() {
+                return Err(AxionError::ServerConfig(
+                    "sync_auth_token must not be empty".to_string(),
+                ));
+            }
+        }
+        if config.sync_tls_cert.is_some() != config.sync_tls_key.is_some() {
+            return Err(AxionError::ServerConfig(
+                "sync_tls_cert and sync_tls_key must be configured together".to_string(),
+            ));
+        }
     }
     if wants_admin && config.pg_addr.is_none() {
         return Err(AxionError::ServerConfig(
@@ -283,10 +350,42 @@ impl AxionServer {
                 .sync_static_root
                 .clone()
                 .unwrap_or_else(|| data_dir.clone());
+            let tls = match (&config.sync_tls_cert, &config.sync_tls_key) {
+                (Some(cert), Some(key)) => Some(
+                    axion_sync_server::SyncTls::from_files(cert, key).map_err(io_err)?,
+                ),
+                (None, None) => None,
+                _ => {
+                    return Err(AxionError::ServerConfig(
+                        "sync_tls_cert and sync_tls_key must be configured together".to_string(),
+                    ))
+                }
+            };
+            let addr_host = addr.split(':').next().unwrap_or("");
+            let loopback = addr_host.eq_ignore_ascii_case("localhost")
+                || addr_host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if !loopback && config.sync_auth_token.is_none() && tls.is_none() {
+                return Err(AxionError::ServerConfig(format!(
+                    "refusing non-loopback sync_addr {addr} without sync_auth_token or sync TLS"
+                )));
+            }
+            let mirror = Arc::new(axion_sync_server::bridge::SqlSyncMirror::new(
+                Arc::clone(&engine),
+                None,
+                false,
+            ));
             let sync_config = SyncServerConfig {
                 addr: addr.clone(),
                 data_dir,
                 static_root,
+                auth_token: config.sync_auth_token.clone(),
+                tls,
+                data_key: config.sync_data_key,
+                data_algorithm: axion_sync_server::CryptoAlgorithm::XChaCha20Poly1305,
+                mirror: Some(mirror),
             };
             match SyncServer::bind_shared(sync_config, Arc::clone(&shutdown)) {
                 Ok(server) => {

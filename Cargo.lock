@@ -698,11 +698,17 @@ version = "0.1.0"
 name = "axion-sync-server"
 version = "0.1.0"
 dependencies = [
+ "axion-backup",
+ "axion-crypto",
  "axion-hal",
  "axion-json",
  "axion-schema",
  "axion-search",
+ "axion-storage",
  "axion-sync",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
 ]
 
 [[package]]

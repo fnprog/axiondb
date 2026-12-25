@@ -139,21 +139,34 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   flag). SQL HTTP uses `SqlHttpServer::bind_shared` /
   `bind_shared_with_shutdown` from `axion-sql-http` so existing
   `SqlHttpServer::bind` callers are unchanged.
-- Sync storage relationship (important): the sync authority uses
+- Sync storage relationship and SQL bridge: the sync authority still uses
   `SyncAuthority`/`RowStore` with prefix `sync_auth` under its own data dir
-  (`<data_dir>/sync` by default for `Axion::serve`, or `sync_data_dir`). It is
-  **not** automatically the same `TableEngine` tables/catalog: rows written
-  through SQL/PGWire/SQL HTTP are not sync tables, and sync commits are not SQL
-  rows. Sync data is not included in `TableEngine` checkpoints, online backups,
-  or HA WAL replication. `sync_static_root` defaults to `sync_data_dir` (no
+  (`<data_dir>/sync` by default for `Axion::serve`, or `sync_data_dir`), but the
+  facade attaches `axion_sync_server::bridge::SqlSyncMirror` over the shared
+  `TableEngine`: accepted sync row post-images and authority seq are mirrored
+  into deterministic SQL tables `axion_sync_rows` and `axion_sync_meta` using
+  typed declarative row writes (never SQL/client-mutator replay), so they are
+  included in SQL checkpoints, online backup/restore, and HA WAL replication
+  when the primary mirror captures frames. Startup reconciles a lagging mirror
+  from the authority, restores an empty authority from the SQL mirror, and fails
+  closed on corruption, divergence, or a SQL mirror seq ahead of the authority.
+  Rows written directly through SQL/PGWire/SQL HTTP are still separate tables;
+  sync history/query metadata/policies/schemas are not mirrored, only current
+  post-images and seq. `sync_static_root` defaults to `sync_data_dir` (no
   implicit repo-root static serving in the facade/CLI; use it explicitly to
   serve the example web client). The sync server preserves `/sync`,
   `/sync/chunked`, `/ws`, `/sync/sse`, `/health`, `/search/*`, and safe static
-  file serving.
+  file serving; with `sync_auth_token` set every endpoint except `GET /health`
+  requires `Authorization: Bearer <token>` (constant-time SHA-256 compare);
+  `sync_tls_cert`/`sync_tls_key` make the listener rustls TLS-only with no
+  plaintext fallback; `sync_data_key` encrypts the authority store and search
+  snapshots via `axion-crypto::EncryptedEnv` with a fail-closed mode marker.
 - Limits of the facade server: one single-writer SQL engine mutex shared by
   PGWire/SQL HTTP/admin; `sync` starts the local-first authority (feature
-  `sync`, profile capability `sync`) with a separate plaintext `RowStore`, no
-  TLS/auth, and no encrypted-data-dir support yet; `analytics` and `ha` are
+  `sync`, profile capability `sync`) with optional bearer auth, rustls TLS,
+  encrypted store, and the SQL mirror bridge (default XChaCha20-Poly1305 for
+  `sync_data_key`; facade does not start HA itself, so mirrored writes are only
+  WAL-replicated when CLI `--ha-*` attaches the primary replicator); `analytics` and `ha` are
   accepted only when their Cargo feature is compiled and profile-enabled, but
   this surface does not start analytics/HA services (HA remains `axion serve
   --ha-*` until later phases); `search` is validated as a
@@ -205,7 +218,7 @@ let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
 binary enables `axion` features `server`, `search`, `sync`, `ha`, `graph`, and `compiler`;
 requesting uncompiled capabilities (`analytics`) fails closed before bind.
-Sync starts only when `sync_addr` is set (plaintext RowStore, no TLS/auth); graph serving
+Sync starts only when `sync_addr` is set (plaintext by default; bearer token/TLS/encrypted store via `sync_token*`/`sync_tls_*`/`data_key_*`; SQL mirror enabled); graph serving
 over SQL/PGQ is not started by the profile yet (facade graph API only).
 `cluster` resolves only as the compiled `server`+`ha` composition gate; no
 sharded router or HA service is started by the profile. The `server` profile
@@ -213,9 +226,11 @@ remains required because `axion serve` always starts PGWire; `--profile
 embedded`/`sql-http` are rejected. SQL HTTP starts only when `sql_http_addr`
 is configured (profile `server` resolves `sql-http` automatically). Sync
 starts only when `sync_addr` is set and `profile` includes `sync`; the CLI
-additionally rejects non-loopback `sync_addr` unless `--allow-insecure` and
-fails closed when `data_key_*` encrypted storage is configured (the sync
-store is plaintext `OsEnv`). HA still requires `--ha-*` flags (profile
+additionally rejects non-loopback `sync_addr` unless a sync bearer token or
+sync TLS is configured (or `--allow-insecure`), encrypts the sync store/search
+snapshots when `data_key_file`/`data_key_env` is set (same key/cipher as the
+engine; fails closed without the key on an encrypted store), and mirrors sync
+rows into SQL tables for backup/HA. HA still requires `--ha-*` flags (profile
 validation does not start HA); analytics/lakehouse remain separate
 features/services until later phases.
 
