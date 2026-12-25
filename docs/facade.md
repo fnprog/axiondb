@@ -74,17 +74,23 @@ Key APIs:
 - With Cargo feature `analytics` (optional path deps `axion-columnar`, `axion-arrow`,
   `axion-lakehouse`): `analytics_query(&mut self, sql)` executes strictly
   validated single-statement read-only `SELECT`/`WITH`/`SHOW`/`EXPLAIN` SQL and
-  returns `AnalyticsQueryResult { columns, rows, ipc_stream }` with a
-  deterministic std-only Arrow IPC stream. The validator tokenizes SQL with
-  comment/string/quoted-identifier awareness, rejects multi-statement text,
+  returns `AnalyticsQueryResult { columns, rows, ipc_stream, route_path, route_reason,
+  fallback_reason }` with a deterministic std-only Arrow IPC stream. The validator tokenizes
+  SQL with comment/string/quoted-identifier awareness, rejects multi-statement text,
   unterminated literals/comments, and mutating/transaction/DDL keywords anywhere
   (including CTE write smuggling and `SELECT INTO`), while allowing keywords
-  inside string literals. `analytics_table_batch(table, projection)` exports
+  inside string literals and `CASE ... END`; with profile `hybrid` eligible single-table
+  SELECTs execute through the warm/cold routed path and report route/fallback metadata
+  (`columnar`/`cold`/`row`). `analytics_table_batch(table, projection)` exports
   current rows as a projected `axion_columnar::ColumnBatch` plus IPC stream.
   Both APIs fail closed with `CapabilityNotEnabled("analytics")` unless the handle
-  profile includes `analytics`; with profile `hybrid` the normal facade
-  `execute_sql` path used by `analytics_query` routes eligible SELECTs across
-  Row/Columnar/Cold. The separate HTTP listener below is opt-in (`analytics_addr`).
+  profile includes `analytics`. Optional Cargo feature `analytics-parquet` (off-by-default,
+  implies `analytics`) adds `analytics_table_parquet(table, projection)` and the HTTP
+  `POST /export-parquet` endpoint (`{"table":"t","projection":["id",...]}` → Parquet bytes
+  preserving `axion.primary_key`; `axion-cli` exposes `analytics-parquet` and
+  `lakehouse-parquet` enables it). The separate HTTP listener below is opt-in
+  (`analytics_addr`); responses include `route` JSON and `X-Axion-Route` Arrow headers, and
+  `/metadata` advertises `parquet-export`/`/export-parquet` only when compiled in.
 - With Cargo feature `hybrid` (optional path dep `axion-hybrid`; `hybrid-lakehouse`
   also enables its cold lakehouse tier): capability/profile `hybrid`, normal
   `execute_sql`/`query` routing for eligible single-table SELECTs, `execute_sql_routed`,
@@ -347,7 +353,7 @@ build.
 | `embedded` | — | always compiled | Stable | Row SQL engine, transactions, WAL/LSM |
 | `sql-http` | `embedded` | `sql-http` → `axion-sql-http` | Stable | JSON-over-HTTP SQL frontend |
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
-| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Strict read-only SQL validation + facade `analytics_query`/`analytics_table_batch` Arrow IPC APIs and opt-in `analytics_addr` HTTP listener (JSON rows + Arrow IPC stream, bearer token, loopback/token fail-closed; routes hybrid warm/cold when profile also has `hybrid`; no TLS/params/multi-statement) |
+| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse`; `analytics-parquet` also enables Parquet | Experimental | Strict read-only SQL validation + facade `analytics_query`/`analytics_table_batch` Arrow IPC APIs (with hybrid route metadata), optional `analytics-parquet` facade/HTTP Parquet export, and opt-in `analytics_addr` HTTP listener (JSON rows + Arrow IPC stream + optional `/export-parquet`, bearer token, loopback/token fail-closed; routes hybrid warm/cold when profile also has `hybrid`; no TLS/params/multi-statement) |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |

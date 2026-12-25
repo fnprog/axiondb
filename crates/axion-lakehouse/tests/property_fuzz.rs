@@ -119,6 +119,7 @@ fn oracle_pred(pred: &ColumnPredicate, row: &[Value]) -> Option<bool> {
         ColumnPredicate::Ge(c, _) => (*c, "ge"),
         ColumnPredicate::IsNull(c) => return Some(row[*c].is_null()),
         ColumnPredicate::IsNotNull(c) => return Some(!row[*c].is_null()),
+        _ => return None,
     };
     let rhs = match pred {
         ColumnPredicate::Eq(_, v)
@@ -170,6 +171,7 @@ fn oracle_filter(expr: &FilterExpr, row: &[Value]) -> Option<bool> {
             }
             acc
         }
+        _ => None,
     }
 }
 

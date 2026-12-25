@@ -1,12 +1,14 @@
 //! Deterministic aggregate accumulators shared by row and columnar helpers.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use axion_columnar::AggFunc;
-use axion_schema::{cmp_value, Value};
+use axion_schema::{cmp_value, codec, Value};
 
 pub(crate) enum AggAccum {
     Count(i64),
+    CountDistinct(BTreeSet<Vec<u8>>),
     Sum {
         int_sum: i64,
         float_sum: f64,
@@ -28,7 +30,8 @@ pub(crate) fn new_accums(aggs: &[AggFunc]) -> Vec<AggAccum> {
 impl AggAccum {
     pub(crate) fn new(func: AggFunc) -> Self {
         match func {
-            AggFunc::Count => AggAccum::Count(0),
+            AggFunc::Count | AggFunc::CountCol(_) => AggAccum::Count(0),
+            AggFunc::CountDistinct(_) => AggAccum::CountDistinct(BTreeSet::new()),
             AggFunc::Sum(_) => AggAccum::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
@@ -45,6 +48,16 @@ impl AggAccum {
         match (self, func) {
             (AggAccum::Count(count), AggFunc::Count) => {
                 *count += 1;
+            }
+            (AggAccum::Count(count), AggFunc::CountCol(_)) => {
+                if !value.is_null() {
+                    *count += 1;
+                }
+            }
+            (AggAccum::CountDistinct(seen), AggFunc::CountDistinct(_)) => {
+                if !value.is_null() {
+                    seen.insert(codec::encode_key_value(value));
+                }
             }
             (
                 AggAccum::Sum {
@@ -110,6 +123,9 @@ impl AggAccum {
     pub(crate) fn merge(&mut self, other: AggAccum) {
         match (self, other) {
             (AggAccum::Count(a), AggAccum::Count(b)) => *a += b,
+            (AggAccum::CountDistinct(a), AggAccum::CountDistinct(b)) => {
+                a.extend(b);
+            }
             (
                 AggAccum::Sum {
                     int_sum,
@@ -164,6 +180,7 @@ impl AggAccum {
     pub(crate) fn finish(self) -> Value {
         match self {
             AggAccum::Count(count) => Value::Int(count),
+            AggAccum::CountDistinct(seen) => Value::Int(seen.len() as i64),
             AggAccum::Sum {
                 int_sum,
                 float_sum,

@@ -19,6 +19,12 @@ pub struct AnalyticsQueryResult {
     pub rows: Vec<Vec<Value>>,
     /// Deterministic Arrow IPC stream for the result batch (std-only writer).
     pub ipc_stream: Vec<u8>,
+    /// Hybrid route path when the profile includes `hybrid` and the query was eligible/routed.
+    pub route_path: Option<String>,
+    /// Hybrid route reason when routed.
+    pub route_reason: Option<String>,
+    /// Planner row-fallback reason when applicable.
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,7 +52,37 @@ impl Axion {
     pub fn analytics_query(&mut self, sql: &str) -> Result<AnalyticsQueryResult, AxionError> {
         self.require_analytics_capability()?;
         validate_read_only_sql(sql)?;
-        let results = self.execute_sql(sql)?;
+        let mut route_path = None;
+        let mut route_reason = None;
+        let mut fallback_reason = None;
+        let results: Vec<QueryResult> = {
+            #[cfg(feature = "hybrid")]
+            let routed = if self.profile.capabilities().contains(CapabilityId::Hybrid)
+                && axion_hybrid::sql::single_select_table(sql).is_some()
+            {
+                let routed = self.query_routed(sql)?;
+                route_path = Some(match routed.path {
+                    axion_hybrid::ReadPath::Row => "row".to_string(),
+                    axion_hybrid::ReadPath::Columnar => "columnar".to_string(),
+                    axion_hybrid::ReadPath::Cold => "cold".to_string(),
+                });
+                route_reason = Some(route_reason_name(routed.reason).to_string());
+                fallback_reason = routed.fallback_reason;
+                Some(vec![QueryResult::Rows {
+                    columns: routed.columns,
+                    rows: routed.rows,
+                    plan: axion_schema::ScanPlan::FullTableScan,
+                }])
+            } else {
+                None
+            };
+            #[cfg(not(feature = "hybrid"))]
+            let routed: Option<Vec<QueryResult>> = None;
+            match routed {
+                Some(results) => results,
+                None => self.execute_sql(sql)?,
+            }
+        };
         let mut columns = Vec::new();
         let mut rows = Vec::new();
         for result in results {
@@ -70,7 +106,54 @@ impl Axion {
             columns,
             rows,
             ipc_stream,
+            route_path,
+            route_reason,
+            fallback_reason,
         })
+    }
+
+    /// Exports an authority `TableEngine` table (optionally projected) as Parquet bytes
+    /// through the analytics serving surface (requires Cargo feature `analytics-parquet`).
+    #[cfg(feature = "analytics-parquet")]
+    pub fn analytics_table_parquet(
+        &mut self,
+        table: &str,
+        projection: Option<&[String]>,
+    ) -> Result<Vec<u8>, AxionError> {
+        self.require_analytics_capability()?;
+        let engine = self.engine.as_ref().ok_or(AxionError::Closed)?;
+        let projected_refs: Option<Vec<&str>> =
+            projection.map(|cols| cols.iter().map(String::as_str).collect());
+        let bytes = match engine {
+            crate::Engine::Disk(e) => axion_arrow::export_table_engine_parquet(
+                e,
+                table,
+                projected_refs.as_deref(),
+                &axion_arrow::ParquetExportOptions::default(),
+            ),
+            crate::Engine::Memory(e) => axion_arrow::export_table_engine_parquet(
+                e,
+                table,
+                projected_refs.as_deref(),
+                &axion_arrow::ParquetExportOptions::default(),
+            ),
+            #[cfg(feature = "hybrid")]
+            crate::Engine::HybridDisk(e) => axion_arrow::export_table_engine_parquet(
+                e.engine(),
+                table,
+                projected_refs.as_deref(),
+                &axion_arrow::ParquetExportOptions::default(),
+            ),
+            #[cfg(feature = "hybrid")]
+            crate::Engine::HybridMemory(e) => axion_arrow::export_table_engine_parquet(
+                e.engine(),
+                table,
+                projected_refs.as_deref(),
+                &axion_arrow::ParquetExportOptions::default(),
+            ),
+        }
+        .map_err(|e| AxionError::Analytics(format!("parquet export failed: {e}")))?;
+        Ok(bytes)
     }
 
     /// Exports the current rows of `table` (optionally projected by column
@@ -99,6 +182,24 @@ impl Axion {
         };
         let ipc_stream = axion_arrow::rows_to_ipc_stream(&batch.schema, &batch_rows(&batch))?;
         Ok(AnalyticsTableBatch { batch, ipc_stream })
+    }
+}
+
+#[cfg(feature = "hybrid")]
+fn route_reason_name(reason: axion_hybrid::RouteReason) -> &'static str {
+    use axion_hybrid::RouteReason as R;
+    match reason {
+        R::ProjectionFresh => "projection_fresh",
+        R::ForcedRow => "forced_row",
+        R::ForcedColumnar => "forced_columnar",
+        R::ProjectionStale => "projection_stale",
+        R::ProjectionMissing => "projection_missing",
+        R::ProjectionCorrupt => "projection_corrupt",
+        R::TransactionActive => "transaction_active",
+        R::SqlIneligible => "sql_ineligible",
+        R::RowFilters => "row_filters",
+        R::ColdFresh => "cold_fresh",
+        R::ColdCorrupt => "cold_corrupt",
     }
 }
 
@@ -158,7 +259,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), AxionError> {
         "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate",
         "replace", "upsert", "call", "do", "copy", "grant", "revoke", "attach", "detach",
         "pragma", "vacuum", "analyze", "reindex", "comment", "lock", "unlock", "set",
-        "reset", "begin", "commit", "rollback", "savepoint", "release", "start", "end",
+        "reset", "begin", "commit", "rollback", "savepoint", "release", "start",
         "exec", "execute", "prepare", "deallocate", "load", "import", "export", "into",
         "returning", "outfile", "dumpfile", "checkpoint",
     ];
@@ -265,6 +366,11 @@ pub trait AnalyticsSqlRouter<E: axion_hal::Environment>: Send + Sync {
         engine: &mut axion_schema::TableEngine<E>,
         sql: &str,
     ) -> Result<Option<Vec<axion_schema::QueryResult>>, axion_schema::SchemaError>;
+
+    /// Last hybrid route path/reason summary for response diagnostics.
+    fn last_route(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
@@ -745,6 +851,124 @@ mod http_server {
         Ok((sql, max_rows))
     }
 
+    #[cfg(feature = "analytics-parquet")]
+    struct ExportRequest {
+        table: String,
+        projection: Option<Vec<String>>,
+    }
+
+    #[cfg(feature = "analytics-parquet")]
+    fn parse_export_request(body: &[u8]) -> Result<ExportRequest, ApiError> {
+        let text = std::str::from_utf8(body).map_err(|_| {
+            ApiError::new("400 Bad Request", "22P02", "request body is not valid UTF-8")
+        })?;
+        let mut parser = JsonParser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        parser.skip_ws();
+        parser.expect(b'{')?;
+        let mut table: Option<String> = None;
+        let mut projection: Option<Vec<String>> = None;
+        parser.skip_ws();
+        if parser.peek() == Some(b'}') {
+            parser.pos += 1;
+        } else {
+            loop {
+                parser.skip_ws();
+                let key = parser.parse_string()?;
+                parser.skip_ws();
+                parser.expect(b':')?;
+                parser.skip_ws();
+                match key.as_str() {
+                    "table" => {
+                        if table.is_some() {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "duplicate 'table' field",
+                            ));
+                        }
+                        table = Some(parser.parse_string()?);
+                    }
+                    "projection" => {
+                        if projection.is_some() {
+                            return Err(ApiError::new(
+                                "400 Bad Request",
+                                "22P02",
+                                "duplicate 'projection' field",
+                            ));
+                        }
+                        parser.expect(b'[')?;
+                        let mut cols = Vec::new();
+                        parser.skip_ws();
+                        if parser.peek() != Some(b']') {
+                            loop {
+                                parser.skip_ws();
+                                cols.push(parser.parse_string()?);
+                                parser.skip_ws();
+                                match parser.peek() {
+                                    Some(b',') => parser.pos += 1,
+                                    Some(b']') => break,
+                                    _ => {
+                                        return Err(ApiError::new(
+                                            "400 Bad Request",
+                                            "22P02",
+                                            "malformed projection array",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        parser.expect(b']')?;
+                        projection = Some(cols);
+                    }
+                    other => {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            format!("unknown request field '{other}'"),
+                        ))
+                    }
+                }
+                parser.skip_ws();
+                match parser.peek() {
+                    Some(b',') => parser.pos += 1,
+                    Some(b'}') => {
+                        parser.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            "400 Bad Request",
+                            "22P02",
+                            "malformed JSON object",
+                        ))
+                    }
+                }
+            }
+        }
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(ApiError::new(
+                "400 Bad Request",
+                "22P02",
+                "trailing data after JSON request body",
+            ));
+        }
+        let table = table.ok_or_else(|| {
+            ApiError::new("400 Bad Request", "22P02", "missing required 'table' field")
+        })?;
+        if table.is_empty() {
+            return Err(ApiError::new(
+                "400 Bad Request",
+                "22P02",
+                "'table' must not be empty",
+            ));
+        }
+        Ok(ExportRequest { table, projection })
+    }
+
     struct JsonParser<'a> {
         bytes: &'a [u8],
         pos: usize,
@@ -939,7 +1163,7 @@ mod http_server {
     fn execute_analytics<E: Environment>(
         state: &ServerState<E>,
         sql: &str,
-    ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>), ApiError> {
+    ) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Value>>, Option<String>), ApiError> {
         validate_read_only_sql(sql).map_err(|err| {
             ApiError::new("403 Forbidden", "42501", err.to_string())
         })?;
@@ -955,6 +1179,7 @@ mod http_server {
         } else {
             engine.execute_sql(sql).map_err(map_schema_error)?
         };
+        let route = state.router.as_ref().and_then(|r| r.last_route());
         drop(engine);
         let mut found_rows = None;
         for result in results {
@@ -965,13 +1190,15 @@ mod http_server {
                 found_rows = Some((columns, rows));
             }
         }
-        found_rows.ok_or_else(|| {
-            ApiError::new(
-                "400 Bad Request",
-                "0A000",
-                "analytics query did not produce a row set",
-            )
-        })
+        found_rows
+            .map(|(columns, rows)| (columns, rows, route))
+            .ok_or_else(|| {
+                ApiError::new(
+                    "400 Bad Request",
+                    "0A000",
+                    "analytics query did not produce a row set",
+                )
+            })
     }
 
     fn map_schema_error(err: SchemaError) -> ApiError {
@@ -999,7 +1226,7 @@ mod http_server {
         let known = matches!(
             request.path.as_str(),
             "/query" | "/query-arrow" | "/adbc" | "/health" | "/metadata"
-        );
+        ) || (cfg!(feature = "analytics-parquet") && request.path == "/export-parquet");
         if !known {
             respond_error(
                 &mut stream,
@@ -1029,8 +1256,20 @@ mod http_server {
             }
             ("GET", "/metadata") => {
                 let cfg = &state.config;
+                let extra_endpoint = if cfg!(feature = "analytics-parquet") {
+                    ",\"/export-parquet\""
+                } else {
+                    ""
+                };
+                let extra_mode = if cfg!(feature = "analytics-parquet") {
+                    ",\"parquet-export\""
+                } else {
+                    ""
+                };
                 let body = format!(
-                    "{{\"ok\":true,\"service\":\"axion-analytics\",\"endpoints\":[\"/query\",\"/query-arrow\",\"/adbc\",\"/health\",\"/metadata\"],\"modes\":[\"http-json\",\"arrow-ipc-stream\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{}}},\"auth_required\":{},\"read_only\":true}}",
+                    "{{\"ok\":true,\"service\":\"axion-analytics\",\"endpoints\":[\"/query\",\"/query-arrow\",\"/adbc\",\"/health\",\"/metadata\"{}],\"modes\":[\"http-json\",\"arrow-ipc-stream\"{}],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{}}},\"auth_required\":{},\"read_only\":true}}",
+                    extra_endpoint,
+                    extra_mode,
                     cfg.max_request_bytes,
                     cfg.max_sql_bytes,
                     cfg.max_result_rows,
@@ -1065,7 +1304,7 @@ mod http_server {
                     );
                     return;
                 }
-                let (columns, rows) = match execute_analytics(&state, &sql) {
+                let (columns, rows, route) = match execute_analytics(&state, &sql) {
                     Ok(result) => result,
                     Err(err) => {
                         respond_error(&mut stream, err.status, err.sqlstate, &err.message);
@@ -1107,6 +1346,10 @@ mod http_server {
                     body.push_str(&returned.to_string());
                     body.push_str(",\"truncated\":");
                     body.push_str(if truncated { "true" } else { "false" });
+                    if let Some(route) = &route {
+                        body.push_str(",\"route\":");
+                        json_escape_into(&mut body, route);
+                    }
                     body.push('}');
                     if body.len() > state.config.max_response_bytes {
                         respond_error(
@@ -1151,19 +1394,87 @@ mod http_server {
                     }
                     let count = returned.to_string();
                     let trunc = if truncated { "true" } else { "false" };
+                    let mut extra = vec![
+                        ("X-Axion-IPC-Format", "stream"),
+                        ("X-Axion-Row-Count", count.as_str()),
+                        ("X-Axion-Truncated", trunc),
+                        ("X-Axion-Analytics", "read-only"),
+                    ];
+                    if let Some(route) = &route {
+                        extra.push(("X-Axion-Route", route.as_str()));
+                    }
                     respond(
                         &mut stream,
                         "200 OK",
                         "application/vnd.apache.arrow.stream",
                         &payload,
-                        &[
-                            ("X-Axion-IPC-Format", "stream"),
-                            ("X-Axion-Row-Count", &count),
-                            ("X-Axion-Truncated", trunc),
-                            ("X-Axion-Analytics", "read-only"),
-                        ],
+                        &extra,
                     );
                 }
+            }
+            #[cfg(feature = "analytics-parquet")]
+            ("POST", "/export-parquet") => {
+                let export = match parse_export_request(&request.body) {
+                    Ok(export) => export,
+                    Err(err) => {
+                        respond_error(&mut stream, err.status, err.sqlstate, &err.message);
+                        return;
+                    }
+                };
+                let engine = match state.engine.lock() {
+                    Ok(engine) => engine,
+                    Err(_) => {
+                        respond_error(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "XX000",
+                            "engine lock poisoned",
+                        );
+                        return;
+                    }
+                };
+                let projected: Option<Vec<&str>> = export
+                    .projection
+                    .as_ref()
+                    .map(|p| p.iter().map(String::as_str).collect());
+                let options = axion_arrow::ParquetExportOptions::default();
+                let bytes = match axion_arrow::export_table_engine_parquet(
+                    &engine,
+                    &export.table,
+                    projected.as_deref(),
+                    &options,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let api_err = ApiError::new(
+                            "400 Bad Request",
+                            "0A000",
+                            format!("parquet export failed: {err}"),
+                        );
+                        respond_error(&mut stream, api_err.status, api_err.sqlstate, &api_err.message);
+                        return;
+                    }
+                };
+                drop(engine);
+                if bytes.len() > state.config.max_response_bytes {
+                    respond_error(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "54000",
+                        "response exceeds maximum size",
+                    );
+                    return;
+                }
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/vnd.apache.parquet",
+                    &bytes,
+                    &[
+                        ("X-Axion-Format", "parquet"),
+                        ("X-Axion-Analytics", "read-only"),
+                    ],
+                );
             }
             _ => respond(
                 &mut stream,

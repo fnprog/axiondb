@@ -902,6 +902,72 @@ row SQL 17,935 us (1.37x), and small-data cold random scans still slower than wa
 (`filter_projection` 0.53x, `group_by_aggregate` 0.93x) because the whole segment object is still
 read and CRC-verified. See [hybrid-table.md](hybrid-table.md) and [lakehouse.md](lakehouse.md).
 
+
+### 4.3.4 `feat/w7-lakepush` broadened expressions/predicates and lakehouse scan pushdown run
+
+Measured on the same shared host (debug=0 release, no incremental) with deterministic datasets.
+These are prototype edge-benchmarks; shared-host absolute timings are noisy, so use ratios and
+counters. Commands:
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_TARGET_DIR=/tmp/opencode/axion-t-w7-lakepush \
+  cargo run --release -p axion-lakehouse --example pushdown_bench -- --rows 20000 --repeat 10
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_TARGET_DIR=/tmp/opencode/axion-t-w7-lakepush \
+  cargo run --release -p axion-hybrid --features lakehouse --example hybrid_bench -- --rows 20000 --repeat 5 --seed 42
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_TARGET_DIR=/tmp/opencode/axion-t-w7-lakepush \
+  cargo run --release -p axion --features analytics,hybrid --example analytics_bench -- --rows 20000 --repeat 5
+```
+
+`axion-lakehouse` pushdown benchmark (20k rows, 4 columns, 20 row groups; baseline column is the
+former full-row `scan_rows` + materialize + filter path, verified row-equal before timing):
+
+| Workload | Baseline full-scan p50 us | Pushdown p50 us | Speedup | Counters (pushdown) |
+| --- | ---: | ---: | ---: | --- |
+| `filter_in_between` (id range 18500..20000, projection id/note) | 21,414 | 727 | 29.46x | rg_pruned=18, rg_scanned=2, cols_decoded=4 |
+| `filter_like_projection` (note LIKE `note-00001%`, id/val/note) | 25,950 | 6,059 | 4.28x | rg_pruned=0, rg_scanned=20, cols_decoded=60 |
+| `group_aggregate_filtered` (id >= 15000, SUM/MIN/MAX/COUNT decode) | 29,331 | 1,662 | 17.65x | rg_pruned=14, rg_scanned=6, cols_decoded=24 |
+| `limit_10` (projection id/note, LIMIT 10) | 15,001 | 214 | 70.10x | rg_scanned=1, cols_decoded=2 |
+| `stats_aggregate` (COUNT/MIN/MAX no filter) | 11,484 | 151 | 76.05x | cols_decoded=0, rg_scanned=20 |
+| `top_k_5` (filter id>=100, projection id/val, sort+offset/limit) | 54,939 | 6,050 | 9.08x | rg_pruned=0, rg_scanned=20, cols_decoded=40 |
+
+Honest limits: LIKE over a random-like text distribution does not prune groups (prefix stats span
+all groups) and still decodes whole text chunks for every scanned group; segment-level pruning
+reduces bytes only when a whole segment is excluded (multi-segment `seg` test verifies
+`segments_pruned=2`, 1 segment read); `limit` early-stop applies to the sorted single-Insert fast
+path, while general key-merge scans merge all segments; stats-only aggregate requires v2 stats
+summaries and still opens/CRC-checks segment headers.
+
+`axion-hybrid` SQL routing benchmark (20k rows, warm `.axcol`; new shapes added to `hybrid_bench`
+and asserted row-oracle equal with `ReadPath::Columnar` before timing). New workloads vs earlier
+shapes in the same run: `sql_expression_projection` (arithmetic/lower/CASE/CAST) row 5,104 us vs
+columnar 3,839 us (1.33x); `sql_in_between_like` row 4,761 us vs columnar 8,825 us (0.54x, honest
+regression: dynamic scalar/K/LIKE predicate evaluation over 20k rows is slower than native row SQL
+LIKE for this shape); `sql_group_expr_distinct` (expression GROUP BY + COUNT(col) +
+COUNT(DISTINCT) + SUM) row 8,188 us vs columnar 9,254 us (0.88x); earlier `sql_filter_projection`
+1.31x, `sql_group_by_aggregate` 1.55x, `sql_top_k_100` 2.77x, `sql_or_not_filter` 1.72x,
+`sql_distinct_offset` 1.49x, `sql_group_having` 1.19x. Cold 20k-row snapshot `row_group_prune`
+workload pruned 152 row groups over cumulative queries and measured cold 939 us vs columnar
+650 us / row 3,793 us; cold `filter_projection` was faster than warm in this noisy small run
+(1,797 us vs 2,459 us), and effective combining counter is 40 cache hits after one miss. Overall
+warm stats printed `seg_pruned=0 rg_pruned=0 rg_scanned=2260 cols_decoded=5860` across timed
+queries. Warm/cold reads still decode whole row-group column chunks; expression filters are not
+zone-pruned; a materialized segment is all-or-nothing for whole-segment pruning.
+
+`axion` analytics facade benchmark (20k rows, profile `analytics,hybrid`, warm projection; each
+`analytics_query` verified against `query_routed_with_consistency(Row)` columns/rows):
+
+| Query shape | Rows | Route | Row p50 us | Analytics p50 us | Speedup |
+| --- | ---: | --- | ---: | ---: | ---: |
+| expression projection + CASE/CAST-ish filter LIMIT 10 | 10 | columnar | 5,316 | 1,964 | 2.71x |
+| IN/BETWEEN/LIKE filter LIMIT 20 | 20 | columnar | 3,689 | 3,096 | 1.19x |
+| expression GROUP BY + COUNT(DISTINCT) | 2 | columnar | 7,107 | 3,942 | 1.80x |
+| id >= 99990 (empty at 20k rows) | 0 | columnar | 6 | 14 | 0.43x (fixed per-query overhead) |
+| GROUP BY HAVING LIMIT 10 | 10 | columnar | 1,502 | 824 | 1.82x |
+
+These measurements cover only the small deterministic in-memory/disk examples above; they are not
+a full TPC-H/DataFusion comparison. Kernel crates remain std-only and deterministic; Arrow,
+Parquet, DataFusion, and `analytics-parquet` remain off-by-default features.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,

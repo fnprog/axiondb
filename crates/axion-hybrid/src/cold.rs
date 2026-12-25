@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use axion_columnar::{filter_batch_expr, ColumnArray, ColumnBatch, NullBitmap};
+use axion_columnar::{try_filter_batch_expr, ColumnArray, ColumnBatch, NullBitmap};
 use axion_hal::{crc32c, Environment, StorageFile};
 use axion_lakehouse::{
     batch_from_rows, ColumnSpec, Lakehouse, LakehouseError, Manifest, MutationKind, ObjectMeta,
@@ -1791,7 +1791,7 @@ fn scan_single_insert_segment<S: ObjectStore>(
         let selection: Vec<usize> = if let Some(expr) = filter {
             let stage_batch = cache.cached_group_batch(&id, group_idx, &stage_pairs)?;
             let remapped = crate::query::remap_filter(expr, &stage_map);
-            filter_batch_expr(&stage_batch, &remapped)
+            try_filter_batch_expr(&stage_batch, &remapped)?
         } else {
             (0..row_count).collect()
         };
@@ -1932,7 +1932,7 @@ fn scan_general_merge<S: ObjectStore>(
             let matched: Option<Vec<bool>> = match filter {
                 Some(expr) => {
                     let remapped = crate::query::remap_filter(expr, &stage_map);
-                    let selection = filter_batch_expr(&stage_batch, &remapped);
+                    let selection = try_filter_batch_expr(&stage_batch, &remapped)?;
                     let mut matched = vec![false; stage_batch.num_rows];
                     for row in selection {
                         matched[row] = true;
@@ -2065,6 +2065,7 @@ impl ColdAggState {
     fn new(agg: AggFunc) -> Self {
         match agg {
             AggFunc::Count => Self::Count(0),
+            AggFunc::CountCol(_) | AggFunc::CountDistinct(_) => Self::Count(0),
             AggFunc::Sum(_) => Self::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
@@ -2203,7 +2204,18 @@ fn cold_aggregate_pushdown<S: ObjectStore>(
     meta: &crate::query::QueryMeta,
     query: &AnalyticalQuery,
 ) -> HybridResult<Option<Vec<Vec<Value>>>> {
-    if !meta.aggregation || !query.group_by.is_empty() || query.filter.is_some() {
+    if !meta.aggregation
+        || !query.group_by.is_empty()
+        || !query.group_by_exprs.is_empty()
+        || query.filter.is_some()
+    {
+        return Ok(None);
+    }
+    if query
+        .aggregates
+        .iter()
+        .any(|agg| matches!(agg, AggFunc::CountCol(_) | AggFunc::CountDistinct(_)))
+    {
         return Ok(None);
     }
     if manifest
@@ -2260,7 +2272,9 @@ fn cold_aggregate_pushdown<S: ObjectStore>(
                         decode_set.insert(name.clone());
                     }
                 }
-                AggFunc::Count => {}
+                AggFunc::Count
+                | AggFunc::CountCol(_)
+                | AggFunc::CountDistinct(_) => {}
             }
         }
         let decode_names: Vec<String> = decode_set.into_iter().collect();
@@ -2290,7 +2304,9 @@ fn cold_aggregate_pushdown<S: ObjectStore>(
             })?;
             for (state, &agg) in states.iter_mut().zip(&query.aggregates) {
                 match agg {
-                    AggFunc::Count => {}
+                    AggFunc::Count
+                    | AggFunc::CountCol(_)
+                    | AggFunc::CountDistinct(_) => {}
                     AggFunc::Sum(col) | AggFunc::Avg(col) => {
                         let name = &columns[col].0;
                         let array = group.columns.get(name).ok_or_else(|| {
@@ -3052,15 +3068,25 @@ impl<E: Environment> HybridTable<E> {
             for &c in &query.group_by {
                 needed.insert(c);
             }
+            for (_, expr) in &meta.group_by_exprs {
+                crate::query::scalar_columns(expr, &mut needed);
+            }
             for &agg in &query.aggregates {
                 if let Some(c) = crate::agg_column(agg) {
                     needed.insert(c);
                 }
             }
+        } else if !meta.select_exprs.is_empty() {
+            for (_, expr) in &meta.select_exprs {
+                crate::query::scalar_columns(expr, &mut needed);
+            }
         } else {
             for &c in &meta.projection {
                 needed.insert(c);
             }
+        }
+        for (expr, _) in &meta.order_by_exprs {
+            crate::query::scalar_columns(expr, &mut needed);
         }
         for &c in &meta.filter_cols {
             needed.insert(c);

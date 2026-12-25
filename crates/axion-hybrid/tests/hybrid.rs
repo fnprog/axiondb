@@ -1369,6 +1369,20 @@ fn sql_routing_parity_across_types_nulls_filters_aggregates_and_limits() {
         "SELECT id, grp FROM mix WHERE NOT (grp = 1) OR grp IS NULL ORDER BY id LIMIT 12 OFFSET 1;",
         "SELECT id, i FROM mix WHERE NOT (i > 0 AND grp = 2) ORDER BY id;",
         "SELECT grp, COUNT(*) FROM mix GROUP BY grp ORDER BY grp LIMIT 2 OFFSET 1;",
+        "SELECT COUNT(grp) FROM mix;",
+        "SELECT id FROM mix ORDER BY grp, id LIMIT 5;",
+        "SELECT id + 1 AS plus FROM mix ORDER BY id LIMIT 3;",
+        "SELECT id AS x FROM mix ORDER BY id LIMIT 3;",
+        "SELECT id FROM mix WHERE id IN (1, 2, 3) ORDER BY id;",
+        "SELECT id FROM mix WHERE id = 1 OR id BETWEEN 2 AND 3 ORDER BY id;",
+        "SELECT id, CASE WHEN grp = 1 THEN 'g1' WHEN grp IS NULL THEN 'g?' ELSE 'g2' END AS g FROM mix ORDER BY id LIMIT 8;",
+        "SELECT id, CAST(i AS TEXT) AS it, abs(i) AS a, lower(t) AS lt FROM mix WHERE t LIKE 'a%' OR t LIKE 'row-1%' ORDER BY id LIMIT 10;",
+        "SELECT lower(t) AS lt, COUNT(*), COUNT(DISTINCT grp), SUM(i) FROM mix WHERE i IS NOT NULL GROUP BY lower(t) HAVING COUNT(*) >= 1 ORDER BY lt;",
+        "SELECT id FROM mix WHERE b IS TRUE ORDER BY id;",
+        "SELECT id FROM mix WHERE b IS NOT FALSE ORDER BY id;",
+        "SELECT id FROM mix WHERE t NOT LIKE '%a%' AND t IS NOT NULL ORDER BY id;",
+        "SELECT DISTINCT b, lower(t) AS lt FROM mix ORDER BY b, lt;",
+        "SELECT lower(t) AS lt FROM mix ORDER BY lower(t) ASC, id DESC LIMIT 8;",
     ];
     let mut columnar_count = 0;
     for sql in &sqls {
@@ -1398,15 +1412,12 @@ fn sql_routing_parity_across_types_nulls_filters_aggregates_and_limits() {
     assert_eq!(columnar_count, sqls.len());
 
     // Ineligible shapes fall back to the authoritative row SQL engine with explicit reasons.
+    // (COUNT(col), expressions, IN/BETWEEN, aliases and source-column ORDER BY are now pushed.)
     let fallback_sqls = vec![
-        "SELECT COUNT(grp) FROM mix;",
-        "SELECT id FROM mix ORDER BY grp, id LIMIT 5;",
-        "SELECT id + 1 FROM mix ORDER BY id LIMIT 3;",
-        "SELECT id AS x FROM mix ORDER BY id LIMIT 3;",
         "SELECT id FROM mix m ORDER BY id LIMIT 3;",
-        "SELECT id FROM mix WHERE id IN (1, 2) ORDER BY id;",
         "SELECT grp, COUNT(*) FROM mix GROUP BY grp HAVING SUM(i) > 0;",
-        "SELECT id FROM mix WHERE id = 1 OR id BETWEEN 2 AND 3;",
+        "SELECT id FROM mix WHERE id IN (SELECT id FROM mix) ORDER BY id;",
+        "SELECT id FROM mix WHERE EXISTS (SELECT 1 FROM mix) ORDER BY id;",
     ];
     for sql in &fallback_sqls {
         let plan = hybrid.plan_sql(sql).unwrap();

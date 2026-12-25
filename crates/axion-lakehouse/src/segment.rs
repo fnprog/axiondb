@@ -1059,6 +1059,35 @@ impl<'a> SegmentReader<'a> {
         Ok(ColumnBatch::new(schema, columns, row_count))
     }
 
+    /// Decodes requested columns from one row group and cross-checks decoded values against
+    /// the persisted v2 row-group statistics (fails closed on mismatch).
+    pub fn decode_row_group_projected_checked(
+        &self,
+        group_idx: usize,
+        wanted: &[String],
+    ) -> Result<ColumnBatch, LakehouseError> {
+        let batch = self.decode_row_group_projected(group_idx, wanted)?;
+        if let Some(groups) = &self.row_group_stats {
+            let group = groups.get(group_idx).ok_or_else(|| {
+                LakehouseError::Corrupt("row group stats index out of bounds".to_string())
+            })?;
+            for (out_idx, (name, ty)) in batch.schema.iter().enumerate() {
+                let Some(seg_idx) = self.schema.iter().position(|(n, _)| n == name) else {
+                    return Err(LakehouseError::Corrupt(format!(
+                        "decoded column {name} missing from segment schema"
+                    )));
+                };
+                let stat = group.columns.get(seg_idx).ok_or_else(|| {
+                    LakehouseError::Corrupt(format!(
+                        "row group stats missing column {name}"
+                    ))
+                })?;
+                validate_decoded_stats(stat, &batch.columns[out_idx], *ty, name)?;
+            }
+        }
+        Ok(batch)
+    }
+
     /// Decodes one row group (all columns).
     pub fn decode_row_group(&self, group_idx: usize) -> Result<ColumnBatch, LakehouseError> {
         let wanted: BTreeSet<&str> = self.schema.iter().map(|(n, _)| n.as_str()).collect();

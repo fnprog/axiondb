@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
-use axion_columnar::{AggFunc, ColumnArray, ColumnBatch, ColumnPredicate};
+use axion_columnar::{like_match, AggFunc, ColumnArray, ColumnBatch, ColumnPredicate};
 use axion_schema::{cmp_value, Value};
 
 use crate::agg::{merge_partials, new_accums, AggAccum};
@@ -22,7 +22,7 @@ fn eval_cmp(ord: Ordering, pred: &ColumnPredicate) -> bool {
         ColumnPredicate::Le(_, _) => ord != Ordering::Greater,
         ColumnPredicate::Gt(_, _) => ord == Ordering::Greater,
         ColumnPredicate::Ge(_, _) => ord != Ordering::Less,
-        ColumnPredicate::IsNotNull(_) | ColumnPredicate::IsNull(_) => true,
+        _ => true,
     }
 }
 
@@ -35,7 +35,11 @@ fn predicate_col(pred: &ColumnPredicate) -> usize {
         | ColumnPredicate::Gt(col, _)
         | ColumnPredicate::Ge(col, _)
         | ColumnPredicate::IsNotNull(col)
-        | ColumnPredicate::IsNull(col) => *col,
+        | ColumnPredicate::IsNull(col)
+        | ColumnPredicate::In { col, .. }
+        | ColumnPredicate::Between { col, .. }
+        | ColumnPredicate::Like { col, .. }
+        | ColumnPredicate::IsBool { col, .. } => *col,
     }
 }
 
@@ -46,6 +50,76 @@ fn eval_predicate_row(batch: &ColumnBatch, row: usize, pred: &ColumnPredicate) -
     match pred {
         ColumnPredicate::IsNotNull(_) => !arr.is_null(row),
         ColumnPredicate::IsNull(_) => arr.is_null(row),
+        ColumnPredicate::IsBool {
+            value, negated, ..
+        } => {
+            let matched = matches!(arr.get_value(row), Value::Bool(b) if b == *value);
+            matched ^ *negated
+        }
+        ColumnPredicate::Like {
+            pattern,
+            case_insensitive,
+            negated,
+            ..
+        } => match arr.get_value(row) {
+            Value::Text(text) => like_match(&text, pattern, *case_insensitive) ^ *negated,
+            _ => false,
+        },
+        ColumnPredicate::In {
+            values, negated, ..
+        } => {
+            let value = arr.get_value(row);
+            if value.is_null() {
+                return false;
+            }
+            let mut has_null = false;
+            let mut found = false;
+            for item in values {
+                if item.is_null() {
+                    has_null = true;
+                } else if cmp_value(&value, item) == Ordering::Equal {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                !*negated
+            } else if has_null {
+                false
+            } else {
+                *negated
+            }
+        }
+        ColumnPredicate::Between {
+            low,
+            high,
+            negated,
+            ..
+        } => {
+            let value = arr.get_value(row);
+            if value.is_null() {
+                return false;
+            }
+            let ge = if low.is_null() {
+                None
+            } else {
+                Some(cmp_value(&value, low) != Ordering::Less)
+            };
+            let le = if high.is_null() {
+                None
+            } else {
+                Some(cmp_value(&value, high) != Ordering::Greater)
+            };
+            let tri = match (ge, le) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            match tri {
+                Some(v) => v ^ *negated,
+                None => false,
+            }
+        }
         ColumnPredicate::Eq(_, rhs)
         | ColumnPredicate::Neq(_, rhs)
         | ColumnPredicate::Lt(_, rhs)
@@ -159,7 +233,12 @@ fn feed_batch_row(accums: &mut [AggAccum], aggs: &[AggFunc], batch: &ColumnBatch
     for (acc, &func) in accums.iter_mut().zip(aggs) {
         match func {
             AggFunc::Count => acc.feed_value(func, &null),
-            AggFunc::Sum(col) | AggFunc::Min(col) | AggFunc::Max(col) | AggFunc::Avg(col) => {
+            AggFunc::CountCol(col)
+            | AggFunc::CountDistinct(col)
+            | AggFunc::Sum(col)
+            | AggFunc::Min(col)
+            | AggFunc::Max(col)
+            | AggFunc::Avg(col) => {
                 let value = batch.get_value(col, row);
                 acc.feed_value(func, &value);
             }

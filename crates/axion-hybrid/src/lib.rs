@@ -16,9 +16,9 @@ pub mod query;
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_columnar::{
-    aggregate, decode_segment_stats, filter_batch_expr, hash_group_by_aggregate,
-    pivot_rows_to_batch, sort_batch, take_batch, top_k_batch, write_segment, ColumnArray,
-    ColumnBatch, NullBitmap, SegmentReader as AxcolSegmentReader,
+    aggregate, decode_segment_stats, eval_expr, hash_group_by_aggregate, pivot_rows_to_batch,
+    project_batch_named, sort_batch, take_batch, top_k_batch, try_filter_batch_expr,
+    write_segment, ColumnArray, ColumnBatch, NullBitmap, SegmentReader as AxcolSegmentReader,
 };
 use axion_hal::{crc32c, Environment, StorageFile};
 use axion_schema::{
@@ -52,8 +52,9 @@ use manifest::{
 };
 use query::{
     apply_offset_limit, batch_to_rows, dedup_rows_preserve, filter_output_row, output_table_schema,
-    remap_agg, remap_filter, row_eval_aggregate, row_eval_rows, row_matches_filter, sort_rows,
-    validate_filter_indices, validate_query, QueryMeta,
+    remap_agg, remap_filter, remap_scalar_expr, row_eval_aggregate, row_eval_rows,
+    row_matches_filter, scalar_columns, sort_rows, validate_filter_indices, validate_query,
+    QueryMeta,
 };
 use sql::plan_sql as build_sql_plan;
 
@@ -1533,15 +1534,25 @@ impl<E: Environment> HybridTable<E> {
             for &c in &query.group_by {
                 needed.insert(c);
             }
+            for (_, expr) in &meta.group_by_exprs {
+                scalar_columns(expr, &mut needed);
+            }
             for &agg in &query.aggregates {
                 if let Some(c) = agg_column(agg) {
                     needed.insert(c);
                 }
             }
+        } else if !meta.select_exprs.is_empty() {
+            for (_, expr) in &meta.select_exprs {
+                scalar_columns(expr, &mut needed);
+            }
         } else {
             for &c in &meta.projection {
                 needed.insert(c);
             }
+        }
+        for (expr, _) in &meta.order_by_exprs {
+            scalar_columns(expr, &mut needed);
         }
         for &c in &meta.filter_cols {
             needed.insert(c);
@@ -1566,7 +1577,48 @@ impl<E: Environment> HybridTable<E> {
                 .iter()
                 .map(|&agg| remap_agg(agg, map))
                 .collect();
-            let mut rows: Vec<Vec<Value>> = if query.group_by.is_empty() {
+            let mut rows: Vec<Vec<Value>> = if !meta.group_by_exprs.is_empty() {
+                let group_pairs: Vec<(String, axion_columnar::ColumnArray)> = meta
+                    .group_by_exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (name, expr))| {
+                        let remapped = remap_scalar_expr(expr, map);
+                        let arr = eval_expr(batch, None, &remapped)?;
+                        Ok((format!("__grp_{idx}_{name}"), arr))
+                    })
+                    .collect::<HybridResult<_>>()?;
+                let n_groups = group_pairs.len();
+                let mut schema: Vec<(String, ColumnType)> = group_pairs
+                    .iter()
+                    .map(|(name, arr)| (name.clone(), arr.col_type()))
+                    .collect();
+                schema.extend(batch.schema.iter().cloned());
+                let mut columns: Vec<ColumnArray> =
+                    group_pairs.into_iter().map(|(_, arr)| arr).collect();
+                columns.extend(batch.columns.iter().cloned());
+                let derived = ColumnBatch::new(schema, columns, batch.num_rows);
+                let group_cols: Vec<usize> = (0..n_groups).collect();
+                let offset_aggs: Vec<AggFunc> = mapped_aggs
+                    .into_iter()
+                    .map(|agg| match agg {
+                        AggFunc::Count => AggFunc::Count,
+                        AggFunc::CountCol(c) => AggFunc::CountCol(n_groups + c),
+                        AggFunc::CountDistinct(c) => AggFunc::CountDistinct(n_groups + c),
+                        AggFunc::Sum(c) => AggFunc::Sum(n_groups + c),
+                        AggFunc::Min(c) => AggFunc::Min(n_groups + c),
+                        AggFunc::Max(c) => AggFunc::Max(n_groups + c),
+                        AggFunc::Avg(c) => AggFunc::Avg(n_groups + c),
+                    })
+                    .collect();
+                hash_group_by_aggregate(&derived, &group_cols, None, &offset_aggs)
+                    .into_iter()
+                    .map(|(mut key, values)| {
+                        key.extend(values);
+                        key
+                    })
+                    .collect()
+            } else if query.group_by.is_empty() {
                 let values = aggregate(batch, None, &mapped_aggs);
                 vec![values]
             } else {
@@ -1592,8 +1644,53 @@ impl<E: Environment> HybridTable<E> {
             return Ok(rows);
         }
 
-        let proj_loaded: Vec<usize> = meta.projection.iter().map(|&c| map[c]).collect();
-        let projected = select_batch_columns(batch, &proj_loaded);
+        let projected = if !meta.select_exprs.is_empty() {
+            let projections: Vec<(String, axion_columnar::ScalarExpr)> = meta
+                .select_exprs
+                .iter()
+                .map(|(name, expr)| (name.clone(), remap_scalar_expr(expr, map)))
+                .collect();
+            project_batch_named(batch, None, &projections)?
+        } else {
+            let proj_loaded: Vec<usize> = meta.projection.iter().map(|&c| map[c]).collect();
+            select_batch_columns(batch, &proj_loaded)
+        };
+        if !meta.order_by_exprs.is_empty() {
+            let mut order_arrays = Vec::with_capacity(meta.order_by_exprs.len());
+            for (expr, _) in &meta.order_by_exprs {
+                let remapped = remap_scalar_expr(expr, map);
+                order_arrays.push(eval_expr(batch, None, &remapped)?);
+            }
+            let out_len = projected.columns.len();
+            let mut schema = projected.schema.clone();
+            let mut columns = projected.columns.clone();
+            let mut keys = Vec::with_capacity(meta.order_by_exprs.len());
+            for (idx, ((_, asc), arr)) in
+                meta.order_by_exprs.iter().zip(order_arrays).enumerate()
+            {
+                schema.push((format!("__order_{idx}"), arr.col_type()));
+                columns.push(arr);
+                keys.push(SortKey {
+                    col: out_len + idx,
+                    ascending: *asc,
+                    nulls_first: *asc,
+                });
+            }
+            let combined = ColumnBatch::new(schema, columns, batch.num_rows);
+            let sorted = sort_batch(&combined, &keys)?;
+            let mut rows: Vec<Vec<Value>> = batch_to_rows(&sorted)
+                .into_iter()
+                .map(|mut row| {
+                    row.truncate(out_len);
+                    row
+                })
+                .collect();
+            if query.distinct {
+                rows = dedup_rows_preserve(rows);
+            }
+            apply_offset_limit(&mut rows, query.offset, query.limit);
+            return Ok(rows);
+        }
         let final_batch = if !meta.order_by.is_empty() {
             if query.limit.is_some() && query.offset == 0 && !query.distinct {
                 top_k_batch(&projected, &meta.order_by, query.limit.unwrap())?
@@ -1723,7 +1820,7 @@ impl<E: Environment> HybridTable<E> {
                     self.counters.warm_columns_decoded += stage_names.len() as u64;
                     let stage_map = source_to_loaded(schema.columns.len(), &filter_cols);
                     let remapped = remap_filter(expr, &stage_map);
-                    let selection = filter_batch_expr(&stage_batch, &remapped);
+                    let selection = try_filter_batch_expr(&stage_batch, &remapped)?;
                     if selection.is_empty() {
                         // Late materialization: projection-only columns stay undecoded.
                         continue;
@@ -2070,10 +2167,44 @@ fn segment_may_match(seg: &SegmentMeta, expr: &FilterExpr, schema: &TableSchema)
 fn expr_may_match(expr: &FilterExpr, zones: &[ColumnZoneMap], row_count: u64) -> bool {
     match expr {
         FilterExpr::Pred(pred) => zone_pred_may_match(pred, zones, row_count),
+        FilterExpr::ScalarCompare { .. }
+        | FilterExpr::ScalarIsNull { .. }
+        | FilterExpr::ScalarIsBool { .. }
+        | FilterExpr::ScalarLike { .. } => true,
         FilterExpr::And(children) => children.iter().all(|c| expr_may_match(c, zones, row_count)),
         FilterExpr::Or(children) => children.iter().any(|c| expr_may_match(c, zones, row_count)),
         FilterExpr::Not(_) => true,
     }
+}
+
+fn like_literal_prefix(pattern: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                }
+            }
+            '%' | '_' => return (out, true),
+            other => out.push(other),
+        }
+    }
+    (out, false)
+}
+
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 fn zone_pred_may_match(pred: &ColumnPredicate, zones: &[ColumnZoneMap], row_count: u64) -> bool {
@@ -2085,14 +2216,141 @@ fn zone_pred_may_match(pred: &ColumnPredicate, zones: &[ColumnZoneMap], row_coun
         | ColumnPredicate::Gt(c, _)
         | ColumnPredicate::Ge(c, _)
         | ColumnPredicate::IsNull(c)
-        | ColumnPredicate::IsNotNull(c) => *c,
+        | ColumnPredicate::IsNotNull(c)
+        | ColumnPredicate::In { col: c, .. }
+        | ColumnPredicate::Between { col: c, .. }
+        | ColumnPredicate::Like { col: c, .. }
+        | ColumnPredicate::IsBool { col: c, .. } => *c,
     };
     let Some(zone) = zones.get(col) else {
         return true;
     };
+    if row_count == 0 {
+        return false;
+    }
     match pred {
         ColumnPredicate::IsNull(_) => zone.null_count > 0,
         ColumnPredicate::IsNotNull(_) => zone.null_count < row_count,
+        ColumnPredicate::IsBool {
+            value, negated, ..
+        } => {
+            if zone.null_count == row_count {
+                return *negated;
+            }
+            let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+                return true;
+            };
+            let has_true = matches!(max, Value::Bool(true)) && matches!(min, Value::Bool(_));
+            let has_false = matches!(min, Value::Bool(false)) && matches!(max, Value::Bool(_));
+            if *negated {
+                zone.null_count > 0 || if *value { has_false } else { has_true }
+            } else if *value {
+                has_true
+            } else {
+                has_false
+            }
+        }
+        ColumnPredicate::In {
+            values, negated, ..
+        } => {
+            if zone.null_count == row_count {
+                return false;
+            }
+            let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+                return true;
+            };
+            if *negated {
+                if counts_equal_zone(min, max) {
+                    let only = min;
+                    if values
+                        .iter()
+                        .any(|v| !v.is_null() && cmp_value(v, only) == std::cmp::Ordering::Equal)
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                return true;
+            }
+            values.iter().any(|v| {
+                !v.is_null()
+                    && cmp_value(v, min) != std::cmp::Ordering::Less
+                    && cmp_value(v, max) != std::cmp::Ordering::Greater
+            })
+        }
+        ColumnPredicate::Between {
+            low,
+            high,
+            negated,
+            ..
+        } => {
+            if zone.null_count == row_count {
+                return false;
+            }
+            if low.is_null() && high.is_null() {
+                return false;
+            }
+            if low.is_null() {
+                return *negated
+                    && zone
+                        .max
+                        .as_ref()
+                        .is_some_and(|max| cmp_value(max, high) == std::cmp::Ordering::Greater);
+            }
+            if high.is_null() {
+                return *negated
+                    && zone
+                        .min
+                        .as_ref()
+                        .is_some_and(|min| cmp_value(min, low) == std::cmp::Ordering::Less);
+            }
+            let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+                return true;
+            };
+            if *negated {
+                cmp_value(min, low) == std::cmp::Ordering::Less
+                    || cmp_value(max, high) == std::cmp::Ordering::Greater
+            } else {
+                cmp_value(max, low) != std::cmp::Ordering::Less
+                    && cmp_value(min, high) != std::cmp::Ordering::Greater
+            }
+        }
+        ColumnPredicate::Like {
+            pattern, negated, ..
+        } => {
+            if zone.null_count == row_count {
+                return false;
+            }
+            if *negated {
+                return true;
+            }
+            let (prefix, has_wildcard) = like_literal_prefix(pattern);
+            if prefix.is_empty() {
+                return true;
+            }
+            let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+                return true;
+            };
+            let (Value::Text(min), Value::Text(max)) = (min, max) else {
+                return true;
+            };
+            if has_wildcard {
+                if max.as_str() < prefix.as_str() {
+                    return false;
+                }
+                if let Some(succ) = prefix_successor(&prefix) {
+                    if min.as_str() >= succ.as_str() {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                if max.as_str() < prefix.as_str() || min.as_str() > prefix.as_str() {
+                    return false;
+                }
+                true
+            }
+        }
         ColumnPredicate::Eq(_, rhs)
         | ColumnPredicate::Neq(_, rhs)
         | ColumnPredicate::Lt(_, rhs)
@@ -2115,7 +2373,7 @@ fn zone_pred_may_match(pred: &ColumnPredicate, zones: &[ColumnZoneMap], row_coun
                 }
                 ColumnPredicate::Neq(_, _) => {
                     !(zone.null_count == 0
-                        && cmp_value(min, max) == std::cmp::Ordering::Equal
+                        && counts_equal_zone(min, max)
                         && cmp_value(min, rhs) == std::cmp::Ordering::Equal)
                 }
                 ColumnPredicate::Lt(_, _) => cmp_value(min, rhs) == std::cmp::Ordering::Less,
@@ -2126,6 +2384,10 @@ fn zone_pred_may_match(pred: &ColumnPredicate, zones: &[ColumnZoneMap], row_coun
             }
         }
     }
+}
+
+fn counts_equal_zone(min: &Value, max: &Value) -> bool {
+    cmp_value(min, max) == std::cmp::Ordering::Equal
 }
 
 fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<ColumnArray> {
@@ -2360,7 +2622,12 @@ pub(crate) fn select_batch_columns(batch: &ColumnBatch, indices: &[usize]) -> Co
 pub(crate) fn agg_column(agg: AggFunc) -> Option<usize> {
     match agg {
         AggFunc::Count => None,
-        AggFunc::Sum(c) | AggFunc::Min(c) | AggFunc::Max(c) | AggFunc::Avg(c) => Some(c),
+        AggFunc::CountCol(c)
+        | AggFunc::CountDistinct(c)
+        | AggFunc::Sum(c)
+        | AggFunc::Min(c)
+        | AggFunc::Max(c)
+        | AggFunc::Avg(c) => Some(c),
     }
 }
 

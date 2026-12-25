@@ -247,7 +247,7 @@ fn analytics_listener_routes_hybrid_warm_and_cold_tiers() {
     let mut server = db.serve(config).expect("start hybrid analytics");
     let addr = server.analytics_addr().unwrap();
 
-    let (status, _, body) = raw_http(
+    let (status, head, body) = raw_http(
         addr,
         "POST",
         "/query",
@@ -257,9 +257,26 @@ fn analytics_listener_routes_hybrid_warm_and_cold_tiers() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let text = String::from_utf8(body).unwrap();
     assert!(text.contains("12"), "{text}");
+    assert!(text.contains("\"route\":\"columnar:ProjectionFresh\""), "{text}");
+    let _ = head;
     let stats = server.hybrid_route_stats().unwrap();
     assert_eq!(stats.columnar, 1, "{stats:?}");
     assert_eq!(stats.last_path, Some(axion::ReadPath::Columnar));
+    let (status, head, body) = raw_http(
+        addr,
+        "POST",
+        "/query-arrow",
+        None,
+        r#"{"sql":"SELECT id, qty FROM warm ORDER BY id"}"#,
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        head.contains("X-Axion-Route: columnar:ProjectionFresh"),
+        "{head}"
+    );
+    assert!(!body.is_empty());
+    let stats = server.hybrid_route_stats().unwrap();
+    assert_eq!(stats.columnar, 2, "{stats:?}");
 
     #[cfg(feature = "hybrid-lakehouse")]
     {
@@ -284,4 +301,78 @@ fn analytics_listener_routes_hybrid_warm_and_cold_tiers() {
         oracle.query("SELECT SUM(qty) FROM warm").unwrap(),
         vec![vec![Value::Int(12)]]
     );
+}
+
+
+#[cfg(all(feature = "analytics-parquet", feature = "server"))]
+#[test]
+fn analytics_http_parquet_export_endpoint_is_gated_and_roundtrips() {
+    let dir = TempDir::new("parquet");
+    let mut db = Axion::open_with_profile(&dir.0, "analytics").expect("open analytics");
+    db.execute_sql(
+        "CREATE TABLE sales (id INT PRIMARY KEY, region TEXT NOT NULL, qty INT NOT NULL)",
+    )
+    .unwrap();
+    db.execute_sql(
+        "INSERT INTO sales VALUES (1, 'east', 10), (2, 'west', 20), (3, 'east', 30)",
+    )
+    .unwrap();
+    let config = ServeConfig::default()
+        .without_pg()
+        .with_analytics_addr("127.0.0.1:0")
+        .with_analytics_auth_token("parquet-secret");
+    let mut server = db.serve(config).expect("start analytics listener");
+    let addr = server.analytics_addr().unwrap();
+
+    let (status, _, body) = raw_http(
+        addr,
+        "GET",
+        "/metadata",
+        Some("parquet-secret"),
+        "",
+    );
+    assert_eq!(status, 200);
+    let meta = String::from_utf8(body).unwrap();
+    assert!(meta.contains("/export-parquet"), "{meta}");
+    assert!(meta.contains("parquet-export"), "{meta}");
+
+    let (status, _, _) = raw_http(
+        addr,
+        "POST",
+        "/export-parquet",
+        None,
+        r#"{"table":"sales"}"#,
+    );
+    assert_eq!(status, 401);
+
+    let (status, head, body) = raw_http(
+        addr,
+        "POST",
+        "/export-parquet",
+        Some("parquet-secret"),
+        r#"{"table":"sales","projection":["id","qty"]}"#,
+    );
+    assert_eq!(status, 200, "{head} {}", String::from_utf8_lossy(&body));
+    assert!(head.contains("application/vnd.apache.parquet"), "{head}");
+    assert!(head.contains("X-Axion-Format: parquet"), "{head}");
+    let data = axion_arrow::read_parquet_table(&body).unwrap();
+    assert_eq!(data.schema.len(), 2);
+    assert_eq!(data.rows.len(), 3);
+    let (status, _, _) = raw_http(
+        addr,
+        "POST",
+        "/export-parquet",
+        Some("parquet-secret"),
+        r#"{"table":"missing"}"#,
+    );
+    assert_eq!(status, 400);
+    let (status, _, _) = raw_http(
+        addr,
+        "POST",
+        "/export-parquet",
+        Some("parquet-secret"),
+        r#"{"table":"sales","bogus":1}"#,
+    );
+    assert_eq!(status, 400);
+    server.stop().expect("stop");
 }

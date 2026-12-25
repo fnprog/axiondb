@@ -61,13 +61,46 @@ contiguous/in-bounds with no trailing bytes. Full decoded columns are also cross
 persisted stats and return `Corrupt` on mismatch. Legacy v1 segments remain readable and return
 `row_groups: None`; no existing v1 bytes are rewritten unless the table is rebuilt/compacted.
 
-## Query and evolution
+## Query, pushdown, and evolution
 
 `scan_rows` merges segments in order: insert/upsert replaces by encoded primary key, delete removes
-it; output is primary-key sorted. `scan_batch` builds a `ColumnBatch` and applies
-`axion_columnar::FilterExpr` plus optional projection; `aggregate` runs `axion_columnar::AggFunc`
-over the filtered batch. `add_column` extends manifest schema; older segments fill missing columns
-with the column default or `NULL`.
+it; output is primary-key sorted. `scan_batch` now executes the **pushdown scan** rather than
+materializing all rows:
+
+- `scan_batch_with_stats(table, ref, filter, projection, limit) -> (ColumnBatch, ScanStats)`
+  returns counters: `segments_total/scanned/pruned`, `row_groups_scanned/pruned`,
+  `columns_decoded`, `bytes_read`, `rows_scanned`. `scan_batch`/`scan_batch_limit` wrap it.
+- `scan_top_k_with_stats(..., order_by, limit, offset)` applies filter/projection pushdown then
+  sorts the projected batch (indices refer to the projected schema).
+- `aggregate_with_stats(table, ref, filter, aggs)` pushes no-filter all-Insert
+  `COUNT(*)`/`MIN`/`MAX` down to persisted row-group stats with **zero columns decoded** (segments
+  are still read and header stats cross-checked; stats-only path requires v2 stats summaries,
+  otherwise falls back to decoded scan). Filtered/other aggregates decode only operand columns
+  plus filter/PK columns.
+- Supported filter shapes: `= != < <= > >=`, `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`,
+  `[NOT] IN (values...)`, `[NOT] BETWEEN low AND high` (NULL 3VL), `LIKE`/`ILIKE` with `\`
+  escapes, `AND`/`OR`/`NOT`, and scalar-expression predicates (`Compare`, `IsNull`, `IsBool`,
+  `Like`). Zone-map pruning covers column comparisons plus `IN`/`BETWEEN`/literal-prefix `LIKE`/
+  `IS TRUE/FALSE`; scalar-expression predicates are evaluated after staged decode and are not
+  zone-pruned.
+- Pruning/late materialization: whole segments are pruned from manifest `SegmentStatsSummary`
+  only when their key range cannot shadow an earlier kept segment (or the single-Insert fast path);
+  row groups are pruned from authoritative v2 segment-header stats (manifest summaries are
+  cross-checked against segment headers whenever the segment is opened). Stage decode reads PK +
+  filter columns first; projection-only columns decode only for row groups with at least one
+  matching row. Limit truncates the single-Insert fast path early (stops decoding later groups);
+  general key-merge scans still merge all segments and apply limit at the end. Unsorted single
+  Insert segments fall back to the general key-merge path.
+- Shadowing semantics: an `Upsert` segment may contain duplicate keys within one batch (last
+  row wins); filtered pushdown disables group pruning for non-Insert segments and processes all
+  rows in order so non-matching later rows still shadow/remove earlier matching rows. Insert
+  segments reject duplicate keys and keep the late-materialization fast path.
+- `add_column` extends manifest schema; older segments fill missing columns with the column
+  default or `NULL`. Pushdown scan synthesizes default columns for pruning/decoding (default zone
+  maps) and handles schema evolution across branches/tags/snapshots. Corrupt manifests/segment
+  CRCs and header-stat mismatches fail closed (`Corrupt`); a valid-CRC forged manifest summary
+  could still prune an unopened segment (same documented limit as warm hybrid zone maps), while
+  decoded groups are cross-checked against persisted header stats.
 
 ## Retention and safe GC
 
@@ -164,10 +197,17 @@ supports:
 - Projection pushdown: only projected columns are materialized through
   `Lakehouse::scan_batch`.
 - Filter pushdown (classified as `Inexact` so DataFusion always re-checks): comparisons
-  (`=`, `!=`, `<`, `<=`, `>`, `>=`) between a column and a scalar literal, `IS NULL` /
-  `IS NOT NULL`, and `AND` / `OR` / `NOT` trees over those predicates. Unsupported expressions
-  are left to DataFusion.
-- Limit pushdown (applied after filters) and snapshot time travel via `TableRef::{Branch,Tag,Snapshot}`.
+  (`=`, `!=`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`, `IN`/`NOT IN`,
+  `BETWEEN`/`NOT BETWEEN`, `LIKE`/`ILIKE` literal patterns, and `AND` / `OR` / `NOT` trees over
+  those predicates. Scalar-expression/unsupported filters are left to DataFusion.
+- Projection and limit pushdown: provider `scan` passes projection + `limit` into
+  `scan_batch_with_stats`, and `LakehouseTableProvider::last_scan_stats()` exposes the latest
+  `ScanStats` for pruning/decoding diagnostics. Snapshot time travel uses
+  `TableRef::{Branch,Tag,Snapshot}`; schema evolution defaults and Parquet roundtrip paths are
+  covered by tests (`parquet_roundtrip_after_schema_evolution_queries_through_datafusion`).
+- Limit pushdown at the provider only narrows scans when DataFusion sends `fetch` to the table
+  scan (unordered top-level `LIMIT`); ordered queries still sort above the provider (top-K uses
+  `scan_top_k_with_stats` explicitly).
 
 `query_lakehouse_sql` / `query_lakehouse_sql_sync` register one table and return typed columns
 and rows (`LakehouseQueryResult`). The provider holds the lakehouse behind a mutex; scans are

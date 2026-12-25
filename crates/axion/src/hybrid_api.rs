@@ -519,6 +519,20 @@ mod server_router {
         ) -> Result<Option<Vec<QueryResult>>, SchemaError> {
             self.execute_routed(engine, sql, &[])
         }
+
+        fn last_route(&self) -> Option<String> {
+            let stats = self.route_stats();
+            let path = stats.last_path?;
+            let path = match path {
+                ReadPath::Row => "row",
+                ReadPath::Columnar => "columnar",
+                ReadPath::Cold => "cold",
+            };
+            Some(match stats.last_reason {
+                Some(reason) => format!("{path}:{reason:?}"),
+                None => path.to_string(),
+            })
+        }
     }
 }
 

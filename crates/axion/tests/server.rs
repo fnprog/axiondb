@@ -751,7 +751,7 @@ fn pgwire_and_sql_http_route_hybrid_selects_and_fallback_row() {
 
     // Ineligible SQL shape falls back to the authoritative row engine.
     let out = pg
-        .query("SELECT id, qty + 1 FROM items ORDER BY id")
+        .query("SELECT id, qty + 1 FROM items AS it ORDER BY id")
         .expect("pg ineligible select");
     assert!(out.error.is_none(), "{:?}", out.error);
     assert_eq!(out.rows.len(), 3);

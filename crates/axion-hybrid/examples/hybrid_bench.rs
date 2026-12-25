@@ -360,6 +360,18 @@ fn main() {
             name: "sql_group_having",
             sql: "SELECT grp, COUNT(*), SUM(val), AVG(score) FROM events GROUP BY grp HAVING COUNT(*) > 100 ORDER BY grp LIMIT 10;",
         },
+        SqlWorkload {
+            name: "sql_expression_projection",
+            sql: "SELECT id, val + 1 AS bumped, lower(name) AS lname, CASE WHEN grp = 1 THEN 'one' ELSE 'other' END AS tag, CAST(val AS TEXT) AS vtext FROM events WHERE val >= 900000 ORDER BY id LIMIT 10;",
+        },
+        SqlWorkload {
+            name: "sql_in_between_like",
+            sql: "SELECT id, grp FROM events WHERE (grp BETWEEN 1 AND 3 OR grp IN (7, 8)) AND name LIKE 'event-000%' ORDER BY id LIMIT 20;",
+        },
+        SqlWorkload {
+            name: "sql_group_expr_distinct",
+            sql: "SELECT CASE WHEN grp < 32 THEN 'low' ELSE 'high' END AS bucket, COUNT(*), COUNT(val), COUNT(DISTINCT grp), SUM(val) FROM events GROUP BY CASE WHEN grp < 32 THEN 'low' ELSE 'high' END ORDER BY bucket;",
+        },
     ];
     let mut sql_results = Vec::new();
     for workload in &sql_workloads {
@@ -415,6 +427,16 @@ fn main() {
             percentile(&col_samples, 95.0),
             percentile(&col_samples, 99.0),
         ));
+    }
+
+    if let Ok(stats) = hybrid.stats() {
+        println!(
+            "warm_stats | seg_pruned={} rg_pruned={} rg_scanned={} cols_decoded={}",
+            stats.warm_segments_pruned,
+            stats.warm_row_groups_pruned,
+            stats.warm_row_groups_scanned,
+            stats.warm_columns_decoded
+        );
     }
 
     // Incremental append refresh vs full compaction on 1,000 appended rows.
