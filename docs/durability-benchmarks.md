@@ -1,5 +1,7 @@
 # Durability, Crash-Recovery & Multi-Client Soak Benchmarks
 
+> Real-filesystem measurements, SIGKILL/torn-WAL recovery, adversarial SimEnv faults, and a bounded QEMU power-cut test are documented in [durability-physical.md](durability-physical.md).
+
 This document records a reproducible std-only durability benchmark crate, SQLite/PostgreSQL
 durability-mode comparisons, an `axion serve` SIGKILL recovery loop, and a bounded multi-client
 soak matrix. All generated JSON/Markdown reports stay outside the repository under `/tmp`.

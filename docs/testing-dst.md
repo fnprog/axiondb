@@ -17,6 +17,12 @@ Real filesystems buffer writes in the OS page cache until `fsync` (`sync_all`) c
 - `sync_error_prob_pct`: `sync_all` may fail with `IoError::Interrupted` without advancing `durable`.
 - `torn_write_prob_pct`: On `SimEnv::crash()`, dirty files can either drop all uncommitted bytes (`staged = durable`) or persist a random torn prefix between `durable.len()` and `staged.len()`.
 - `corrupt_torn_tail_prob_pct`: When a torn write occurs, the last 1..=8 bytes of the torn tail may be mutated to simulate sector/tail corruption.
+- `out_of_order_dirty_prob_pct`: when > 0, each dirty write/truncate op queued since the last successful sync is persisted independently (in shuffled order) on `crash()`, modeling out-of-order power-loss persistence and holes.
+- `enospc_prob_pct`: `write_at` persists a partial prefix and returns `IoError::NoSpace`.
+- `short_write_prob_pct`: `write_at` returns `Ok(n < len)` for a short write without error.
+- `partial_sync_prob_pct`: `sync_all` persists a random subset of pending ops and returns `IoError::Interrupted`.
+- `rename_error_prob_pct`: `rename_file` fails with `IoError::Interrupted` without mutating the directory.
+- `IoError::NoSpace`: modeled by ENOSPC/short-write faults and mapped from OS errno 28 in `OsEnv`.
 - `SimEnv::corrupt_byte(path, offset)`: Explicitly flips a bit in both `durable` and `staged` to test mid-log CRC32C detection.
 - **Async buffer ownership**: `AsyncStorageFile` submissions track in-flight `BufferId`s across all files in a `SimEnv`. Reusing a buffer id before its completion is reaped returns `IoError::BufferInUse`, mirroring the io_uring rule that a buffer must not be touched while the kernel still owns it.
 
@@ -50,8 +56,8 @@ cargo run --release -p axion-cli -- cluster-sim --nodes 5 --ticks 5000 --seed 42
 ## Adversarial DST Roadmap
 
 ### Single-Node Storage Hardening (Phase 1.5)
-- **Out-of-order dirty writes on crash**: Buffer pending `write_at` regions in `SimEnv` and persist a random out-of-order subset on `crash()` to expose any missing `sync_all()` barriers.
-- **Disk-full (`ENOSPC`) spikes**: Inject transient out-of-space errors mid-WAL append or mid-checkpoint, then clear the fault and verify clean recovery with no leaked temporary state.
+- **Out-of-order dirty writes on crash**: Implemented in `SimEnv` (`out_of_order_dirty_prob_pct`) and covered by `fault_model.rs`, `power_loss_wal.rs`, and `dst_power_loss.rs`.
+- **Disk-full (`ENOSPC`) spikes**: Implemented as partial-prefix `IoError::NoSpace` plus short-write/partial-fsync/rename faults; covered by multi-seed `dst_power_loss.rs` and focused regressions (see docs/durability-physical.md).
 - **Mutation-testing sanity checks**: Periodically verify test suite sensitivity by disabling CRC32C checks or torn-tail truncation locally and confirming the DST harness panics immediately.
 - **Multi-seed CI sweeps**: Run multi-hundred-seed sweeps in `--release` mode to surface rare crash-during-recovery interleavings.
 
