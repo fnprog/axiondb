@@ -44,6 +44,11 @@ Usage:
       --rows 32 --seed 42 --json-out sql-diff.json
 
   python3 scripts/sql_diff_sqlite.py --self-check
+
+  # Deterministic randomized differential fuzz over generated queries and
+  # stateful DML/transaction scenarios (seed controls the generators):
+  python3 scripts/sql_diff_sqlite.py --axion-bin target/debug/axion \
+      --seed 42 --fuzz 500 --json-out sql-fuzz.json
 """
 
 from __future__ import annotations
@@ -780,6 +785,10 @@ def build_cases() -> list[Case]:
         query_case("between_null_bound", cat,
                    "SELECT id FROM employees WHERE bonus BETWEEN NULL AND 1500 ORDER BY id",
                    ordered=True),
+        query_case("between_null_bound_not_between", cat,
+                   "SELECT id FROM employees WHERE bonus NOT BETWEEN NULL AND 1500 ORDER BY id",
+                   ordered=True,
+                   notes="3VL: x NOT BETWEEN NULL AND 1500 is true when x > 1500."),
     ]
 
     # -- Joins -------------------------------------------------------------
@@ -1142,6 +1151,26 @@ def build_cases() -> list[Case]:
         ],
         ordered=True,
     ))
+    cases.append(Case(
+        name="update_delete_column_comparison_predicates",
+        category=cat,
+        notes="UPDATE/DELETE WHERE may compare two columns, matching SELECT semantics.",
+        steps=[
+            exec_step("CREATE TABLE cs_colcmp (id INT PRIMARY KEY, a INT, b INT, tag TEXT)"),
+            exec_step(
+                "INSERT INTO cs_colcmp VALUES "
+                "(1, 5, 3, 'keep'), (2, 2, 9, 'drop'), "
+                "(3, 4, 4, 'tie'), (4, NULL, 1, 'null')"
+            ),
+            exec_step("UPDATE cs_colcmp SET tag = 'gt' WHERE a > b"),
+            Step(sql="SELECT id, a, b, tag FROM cs_colcmp ORDER BY id"),
+            exec_step("UPDATE cs_colcmp SET tag = 'lt' WHERE a < b"),
+            Step(sql="SELECT id, a, b, tag FROM cs_colcmp ORDER BY id"),
+            exec_step("DELETE FROM cs_colcmp WHERE id > 1 AND a <= b"),
+            Step(sql="SELECT id, a, b, tag FROM cs_colcmp ORDER BY id"),
+        ],
+        ordered=True,
+    ))
 
     # -- Date / timestamp basic comparisons --------------------------------
     cat = "dates"
@@ -1285,6 +1314,458 @@ def build_cases() -> list[Case]:
         ),
     ]
 
+    return cases
+
+
+# ---------------------------------------------------------------------------
+# Deterministic randomized query + stateful DML generators (--fuzz)
+# ---------------------------------------------------------------------------
+
+_FUZZ_INTC = ["id", "salary", "bonus", "dept_id"]
+_FUZZ_TEXTC = ["grade", "name"]
+_FUZZ_INT_LITS = [
+    "-10", "-1", "0", "1", "2", "3", "5", "7", "10", "100", "1000", "5000",
+    "30000", "45000", "50000", "100000",
+]
+_FUZZ_TEXT_LITS = ["'A'", "'B'", "'C'", "'D'", "'a'", "'alice'", "'x'", "'Bob'", "''"]
+_FUZZ_TEXTS = ["'a'", "'b'", "'c'", "'x'", "'y'", "'z'", "NULL", "''", "'aa'", "'ab'"]
+
+
+def _fuzz_int_lit(rng: random.Random) -> str:
+    return rng.choice(_FUZZ_INT_LITS)
+
+
+def _fuzz_text_lit(rng: random.Random) -> str:
+    return rng.choice(_FUZZ_TEXT_LITS)
+
+
+def _fuzz_int_expr(rng: random.Random, depth: int = 0, qual: str = "") -> str:
+    if depth > 2 or rng.random() < 0.45:
+        r = rng.random()
+        if r < 0.7:
+            return qual + rng.choice(_FUZZ_INTC)
+        if r < 0.85:
+            return _fuzz_int_lit(rng)
+        return "NULL"
+    op = rng.choice(["+", "-", "*"])
+    left = _fuzz_int_expr(rng, depth + 1, qual)
+    right = _fuzz_int_expr(rng, depth + 1, qual)
+    expr = f"({left} {op} {right})"
+    if rng.random() < 0.12:
+        expr = f"(-{expr})"
+    return expr
+
+
+def _fuzz_text_expr(rng: random.Random, depth: int = 0, qual: str = "") -> str:
+    r = rng.random()
+    if depth <= 1 and r < 0.25:
+        return rng.choice([
+            f"UPPER({qual}{rng.choice(_FUZZ_TEXTC)})",
+            f"LOWER({qual}{rng.choice(_FUZZ_TEXTC)})",
+            f"SUBSTR({qual}name, {rng.randint(1, 4)}, {rng.randint(0, 5)})",
+            f"COALESCE({qual}{rng.choice(_FUZZ_TEXTC)}, 'none')",
+            f"CAST({qual}{rng.choice(_FUZZ_INTC[:3])} AS TEXT)",
+        ])
+    if depth <= 1 and r < 0.40:
+        pred = _fuzz_pred(rng, 1, qual)
+        a = _fuzz_text_expr(rng, 2, qual)
+        b = _fuzz_text_expr(rng, 2, qual)
+        return f"(CASE WHEN {pred} THEN {a} ELSE {b} END)"
+    if r < 0.75:
+        return qual + rng.choice(_FUZZ_TEXTC)
+    return _fuzz_text_lit(rng) if rng.random() < 0.8 else "NULL"
+
+
+def _fuzz_pred(rng: random.Random, depth: int = 0, qual: str = "") -> str:
+    if depth > 2 or rng.random() < 0.4:
+        kind = rng.choice([
+            "cmp_int", "cmp_text", "isnull", "in_int", "between", "like",
+            "in_text", "bool", "litbool",
+        ])
+        if kind == "cmp_int":
+            c = qual + rng.choice(_FUZZ_INTC)
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            rhs = rng.choice([
+                _fuzz_int_lit(rng), "NULL", f"({_fuzz_int_expr(rng, 2, qual)})",
+            ])
+            return f"({c} {op} {rhs})"
+        if kind == "cmp_text":
+            c = qual + rng.choice(_FUZZ_TEXTC)
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            rhs = rng.choice([
+                _fuzz_text_lit(rng), "NULL", qual + rng.choice(_FUZZ_TEXTC),
+            ])
+            return f"({c} {op} {rhs})"
+        if kind == "isnull":
+            c = qual + rng.choice(_FUZZ_INTC + _FUZZ_TEXTC + ["active"])
+            return f"({c} IS {'NOT ' if rng.random() < 0.5 else ''}NULL)"
+        if kind == "in_int":
+            c = qual + rng.choice(_FUZZ_INTC)
+            vals = [
+                _fuzz_int_lit(rng) if rng.random() < 0.8 else "NULL"
+                for _ in range(rng.randint(1, 4))
+            ]
+            return f"({c} {'NOT ' if rng.random() < 0.4 else ''}IN ({', '.join(vals)}))"
+        if kind == "in_text":
+            c = qual + rng.choice(_FUZZ_TEXTC)
+            vals = [_fuzz_text_lit(rng) for _ in range(rng.randint(1, 3))]
+            return f"({c} {'NOT ' if rng.random() < 0.4 else ''}IN ({', '.join(vals)}))"
+        if kind == "between":
+            if rng.random() < 0.25:
+                c = qual + rng.choice(_FUZZ_TEXTC)
+                a = rng.choice([_fuzz_text_lit(rng), "NULL"])
+                b = rng.choice([_fuzz_text_lit(rng), "NULL"])
+            else:
+                c = qual + rng.choice(_FUZZ_INTC)
+                a = rng.choice([_fuzz_int_lit(rng), "NULL"])
+                b = rng.choice([_fuzz_int_lit(rng), "NULL"])
+            return f"({c} {'NOT ' if rng.random() < 0.4 else ''}BETWEEN {a} AND {b})"
+        if kind == "like":
+            c = qual + rng.choice(_FUZZ_TEXTC)
+            pat = rng.choice([
+                "'A%'", "'a%'", "'%a%'", "'____%'", "'%0%'", "'%z%'", "'%e%'",
+                "'_____%'", "'% 0%'", "'A____'", "'__%'",
+            ])
+            return f"({c} {'NOT ' if rng.random() < 0.4 else ''}LIKE {pat})"
+        if kind == "litbool":
+            return rng.choice(["TRUE", "FALSE"])
+        return f"({qual}active = {'TRUE' if rng.random() < 0.5 else 'FALSE'})"
+    op = rng.choice(["AND", "OR"])
+    a = _fuzz_pred(rng, depth + 1, qual)
+    b = _fuzz_pred(rng, depth + 1, qual)
+    if rng.random() < 0.25:
+        return f"(NOT {a})"
+    return f"({a} {op} {b})"
+
+
+def _fuzz_bool_expr(rng: random.Random, depth: int = 0, qual: str = "") -> str:
+    if rng.random() < 0.65:
+        return _fuzz_pred(rng, depth, qual)
+    p = _fuzz_pred(rng, 1, qual)
+    a = rng.choice(["TRUE", "FALSE", f"{qual}active", "NULL"])
+    b = rng.choice(["TRUE", "FALSE", f"{qual}active", "NULL"])
+    return f"(CASE WHEN {p} THEN {a} ELSE {b} END)"
+
+
+def _fuzz_int_case(rng: random.Random, qual: str = "") -> str:
+    p = _fuzz_pred(rng, 1, qual)
+    a = _fuzz_int_expr(rng, 1, qual)
+    b = _fuzz_int_expr(rng, 1, qual)
+    return f"(CASE WHEN {p} THEN {a} ELSE {b} END)"
+
+
+def _fuzz_scalar_agg(rng: random.Random) -> str:
+    return rng.choice([
+        "COUNT(*) AS val", "COUNT(bonus) AS val", "SUM(salary) AS val",
+        "MIN(salary) AS val", "MAX(salary) AS val", "SUM(bonus) AS val",
+        "AVG(salary) AS val", "MIN(name) AS val", "MAX(grade) AS val",
+        "MIN(bonus) AS val", "MAX(bonus) AS val",
+    ])
+
+
+def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
+    kind = rng.choice([
+        "project", "project", "filter", "filter", "filter", "group", "agg",
+        "join", "leftjoin", "distinct", "order", "in_subq", "cte", "setop",
+    ])
+    if kind == "project":
+        parts = []
+        for j in range(rng.randint(1, 4)):
+            expr_kind = rng.choice(["int", "int", "text", "bool"])
+            if expr_kind == "int":
+                expr = _fuzz_int_expr(rng) if rng.random() < 0.7 else _fuzz_int_case(rng)
+            elif expr_kind == "text":
+                expr = _fuzz_text_expr(rng)
+            else:
+                expr = _fuzz_bool_expr(rng)
+            parts.append(f"{expr} AS c{j}")
+        sql = f"SELECT id, {', '.join(parts)} FROM employees ORDER BY id"
+    elif kind == "filter":
+        pred = _fuzz_pred(rng)
+        if rng.random() < 0.75:
+            sql = (
+                "SELECT id, salary, bonus, grade, active FROM employees "
+                f"WHERE {pred} ORDER BY id"
+            )
+        else:
+            sql = f"SELECT {_fuzz_scalar_agg(rng)} FROM employees WHERE {pred}"
+    elif kind == "group":
+        group = rng.choice(["dept_id", "grade", "active", "dept_id, grade", "grade, active"])
+        agg = rng.choice([
+            "COUNT(*) AS c, COUNT(bonus) AS cb",
+            "SUM(salary) AS s, MIN(salary) AS mn, MAX(salary) AS mx",
+            "SUM(bonus) AS sb, AVG(salary) AS av",
+            "COUNT(bonus) AS cb, SUM(salary) AS s, MIN(bonus) AS mnb",
+        ])
+        having = rng.choice([
+            "",
+            f" HAVING COUNT(*) {rng.choice(['>=', '>', '<', '='])} {rng.randint(0, 4)}",
+            f" HAVING SUM(salary) {rng.choice(['>=', '>', '<'])} {rng.randint(0, 120000)}",
+            f" HAVING MIN(salary) {rng.choice(['>=', '<'])} {rng.randint(30000, 70000)}",
+            f" HAVING COUNT(bonus) {rng.choice(['>=', '>', '<', '='])} {rng.randint(0, 4)}",
+        ])
+        sql = (
+            f"SELECT {group}, {agg} FROM employees WHERE {_fuzz_pred(rng)} "
+            f"GROUP BY {group}{having} ORDER BY {group}"
+        )
+    elif kind == "agg":
+        sql = f"SELECT {_fuzz_scalar_agg(rng)} FROM employees WHERE {_fuzz_pred(rng)}"
+    elif kind in ("join", "leftjoin"):
+        jt = "JOIN" if kind == "join" else "LEFT JOIN"
+        cond = rng.choice(["e.dept_id = d.id", "e.dept_id = d.id AND e.dept_id = d.id"])
+        pred = _fuzz_pred(rng, 0, "e.")
+        value_kind = rng.choice(["int", "text", "bool"])
+        if value_kind == "int":
+            val = _fuzz_int_expr(rng, 0, "e.") if rng.random() < 0.7 else _fuzz_int_case(rng, "e.")
+        elif value_kind == "text":
+            val = _fuzz_text_expr(rng, 0, "e.")
+        else:
+            val = _fuzz_bool_expr(rng, 0, "e.")
+        # Departments has only id and name; keep references type-correct.
+        sql = (
+            f"SELECT e.id, d.name AS dn, {val} AS x FROM employees e {jt} departments d "
+            f"ON {cond} WHERE {pred} ORDER BY e.id, d.name"
+        )
+    elif kind == "distinct":
+        cols = rng.choice([
+            "dept_id", "grade", "active", "dept_id, grade", "dept_id, active",
+            "grade, active",
+        ])
+        sql = (
+            f"SELECT DISTINCT {cols} FROM employees WHERE {_fuzz_pred(rng)} "
+            f"ORDER BY {cols}"
+        )
+    elif kind == "order":
+        expr = _fuzz_int_expr(rng) if rng.random() < 0.7 else _fuzz_int_case(rng)
+        order = rng.choice(["id", "c0", "c0 DESC, id ASC", "bonus DESC, id ASC", "grade ASC, id DESC"])
+        sql = (
+            f"SELECT id, {expr} AS c0, bonus, grade FROM employees ORDER BY {order} "
+            f"LIMIT {rng.randint(0, 20)} OFFSET {rng.randint(0, 6)}"
+        )
+    elif kind == "in_subq":
+        pred = _fuzz_pred(rng)
+        op = rng.choice([">=", ">", "<=", "<>", "="])
+        sql = (
+            f"SELECT id FROM employees WHERE {pred} AND dept_id IN "
+            f"(SELECT id FROM departments WHERE id {op} {rng.randint(1, 5)}) ORDER BY id"
+        )
+    elif kind == "cte":
+        pred1 = _fuzz_pred(rng)
+        pred2 = _fuzz_pred(rng)
+        # CTE projects every referenced column (including name) to stay portable.
+        sql = (
+            "WITH f AS (SELECT id, dept_id, name, salary, bonus, grade, active "
+            f"FROM employees WHERE {pred1}) "
+            f"SELECT id, salary, bonus, grade FROM f WHERE {pred2} ORDER BY id"
+        )
+    else:
+        op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])
+        pred = _fuzz_pred(rng)
+        left = f"SELECT dept_id AS x FROM employees WHERE {pred} AND dept_id IS NOT NULL"
+        right = (
+            "SELECT id AS x FROM departments WHERE id "
+            f"{rng.choice(['>=', '<=', '<>'])} {rng.randint(1, 5)}"
+        )
+        if rng.random() < 0.5:
+            right = (
+                "SELECT dept_id AS x FROM employees WHERE "
+                f"{_fuzz_pred(rng)} AND dept_id IS NOT NULL"
+            )
+        sql = f"{left} {op} {right} ORDER BY x"
+    return kind, sql
+
+
+def fuzz_query_cases(seed: int, count: int) -> list[Case]:
+    rng = random.Random(f"fuzz-query:{seed}")
+    cases: list[Case] = []
+    for i in range(count):
+        kind, sql = _fuzz_query_sql(rng)
+        cases.append(query_case(f"fuzz_query_{i:04d}_{kind}", "fuzz_query", sql, ordered=True))
+    return cases
+
+
+def _fuzz_state_pred(rng: random.Random) -> str:
+    def leaf() -> str:
+        kind = rng.choice(["id", "a", "b", "isnull", "text", "flag", "lit"])
+        if kind == "id":
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            return f"id {op} {rng.randint(-2, 30)}"
+        if kind == "a":
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            return f"a {op} {rng.choice(['NULL', str(rng.randint(-30, 30))])}"
+        if kind == "b":
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            rhs = rng.choice(["NULL", str(rng.randint(-30, 30)), "a", "id"])
+            return f"b {op} {rhs}"
+        if kind == "isnull":
+            c = rng.choice(["a", "b", "c"])
+            return f"{c} IS {'NOT ' if rng.random() < 0.5 else ''}NULL"
+        if kind == "text":
+            op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+            return f"c {op} {rng.choice(_FUZZ_TEXTS)}"
+        if kind == "flag":
+            return f"flag = {'TRUE' if rng.random() < 0.5 else 'FALSE'}"
+        return rng.choice(["TRUE", "FALSE"])
+
+    if rng.random() < 0.6:
+        return leaf()
+    expr = f"({leaf()} {rng.choice(['AND', 'OR'])} {leaf()})"
+    if rng.random() < 0.25:
+        expr = f"(NOT {expr})"
+    return expr
+
+
+def _fuzz_state_row(rng: random.Random, rid: int) -> str:
+    a = "NULL" if rng.random() < 0.25 else str(rng.randint(-20, 20))
+    b = "NULL" if rng.random() < 0.25 else str(rng.randint(-20, 20))
+    c = rng.choice(_FUZZ_TEXTS)
+    flag = rng.choice(["TRUE", "FALSE"])
+    return f"({rid}, {a}, {b}, {c}, {flag})"
+
+
+def _fuzz_state_set(rng: random.Random) -> str:
+    col = rng.choice(["a", "b", "c", "flag"])
+    if col in ("a", "b"):
+        val = rng.choice(["NULL", str(rng.randint(-20, 20))])
+    elif col == "c":
+        val = rng.choice(_FUZZ_TEXTS)
+    else:
+        val = rng.choice(["TRUE", "FALSE"])
+    return f"{col} = {val}"
+
+
+def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
+    rng = random.Random(f"fuzz-stateful:{seed}")
+    cases: list[Case] = []
+    for idx in range(count):
+        table = f"fz_st_{abs(seed)}_{idx}"
+        steps: list[Step] = [
+            exec_step(
+                f"CREATE TABLE {table} "
+                "(id INT PRIMARY KEY, a INT, b INT, c TEXT, flag BOOL)"
+            )
+        ]
+        used: set[int] = set()
+        rows: list[str] = []
+        for _ in range(rng.randint(4, 12)):
+            rid = rng.randint(1, 25)
+            if rid in used:
+                continue
+            used.add(rid)
+            rows.append(_fuzz_state_row(rng, rid))
+        if not rows:
+            rows = ["(1, 1, 2, 'a', TRUE)"]
+            used.add(1)
+        steps.append(exec_step(f"INSERT INTO {table} VALUES {', '.join(rows)}"))
+        next_id = max(used) + 1
+        in_tx = False
+        sp_counter = 0
+        last_sp = ""
+        for j in range(rng.randint(5, 12)):
+            ch = rng.choice([
+                "insert", "insert", "update", "update", "delete", "upsert_update",
+                "upsert_nothing", "tx_begin", "tx_commit", "tx_rollback",
+                "savepoint", "rollback_to",
+            ])
+            if ch == "insert":
+                sql = f"INSERT INTO {table} VALUES {_fuzz_state_row(rng, next_id)}"
+                next_id += 1
+            elif ch == "update":
+                cols = rng.sample(["a", "b", "c", "flag"], rng.randint(1, 3))
+                sets = []
+                for col in cols:
+                    if col in ("a", "b"):
+                        val = rng.choice(["NULL", str(rng.randint(-20, 20))])
+                    elif col == "c":
+                        val = rng.choice(_FUZZ_TEXTS)
+                    else:
+                        val = rng.choice(["TRUE", "FALSE"])
+                    sets.append(f"{col} = {val}")
+                sql = (
+                    f"UPDATE {table} SET {', '.join(sets)} WHERE {_fuzz_state_pred(rng)}"
+                )
+            elif ch == "delete":
+                sql = f"DELETE FROM {table} WHERE {_fuzz_state_pred(rng)}"
+            elif ch == "upsert_update":
+                if used and rng.random() < 0.7:
+                    rid = rng.choice(sorted(used))
+                else:
+                    rid = next_id
+                    next_id += 1
+                    used.add(rid)
+                sql = (
+                    f"INSERT INTO {table} VALUES {_fuzz_state_row(rng, rid)} "
+                    f"ON CONFLICT (id) DO UPDATE SET {_fuzz_state_set(rng)}"
+                )
+            elif ch == "upsert_nothing":
+                if used and rng.random() < 0.7:
+                    rid = rng.choice(sorted(used))
+                else:
+                    rid = next_id
+                    next_id += 1
+                    used.add(rid)
+                sql = (
+                    f"INSERT INTO {table} VALUES {_fuzz_state_row(rng, rid)} "
+                    "ON CONFLICT (id) DO NOTHING"
+                )
+            elif ch == "tx_begin":
+                if in_tx:
+                    sql = f"INSERT INTO {table} VALUES {_fuzz_state_row(rng, next_id)}"
+                    next_id += 1
+                else:
+                    sql = "BEGIN"
+                    in_tx = True
+                    sp_counter = 0
+            elif ch == "tx_commit":
+                if in_tx:
+                    sql = "COMMIT"
+                    in_tx = False
+                    sp_counter = 0
+                else:
+                    sql = (
+                        f"UPDATE {table} SET {_fuzz_state_set(rng)} "
+                        f"WHERE {_fuzz_state_pred(rng)}"
+                    )
+            elif ch == "tx_rollback":
+                if in_tx:
+                    sql = "ROLLBACK"
+                    in_tx = False
+                    sp_counter = 0
+                else:
+                    sql = f"DELETE FROM {table} WHERE {_fuzz_state_pred(rng)}"
+            elif ch == "savepoint":
+                if not in_tx:
+                    steps.append(exec_step("BEGIN"))
+                    in_tx = True
+                    sp_counter = 0
+                sp_counter += 1
+                last_sp = f"sp_{idx}_{j}"
+                sql = f"SAVEPOINT {last_sp}"
+            else:
+                if in_tx and sp_counter > 0:
+                    sql = f"ROLLBACK TO SAVEPOINT {last_sp}"
+                else:
+                    sql = (
+                        f"UPDATE {table} SET {_fuzz_state_set(rng)} "
+                        f"WHERE {_fuzz_state_pred(rng)}"
+                    )
+            steps.append(exec_step(sql))
+            steps.append(Step(
+                sql=f"SELECT id, a, b, c, flag FROM {table} ORDER BY id",
+                ordered=True,
+            ))
+        if in_tx:
+            steps.append(exec_step("COMMIT"))
+            steps.append(Step(
+                sql=f"SELECT id, a, b, c, flag FROM {table} ORDER BY id",
+                ordered=True,
+            ))
+        cases.append(Case(
+            name=f"fuzz_stateful_{idx:03d}",
+            category="fuzz_stateful",
+            steps=steps,
+            ordered=True,
+        ))
     return cases
 
 
@@ -1504,6 +1985,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="print machine-readable JSON result to stdout instead of text")
     parser.add_argument("--json-out", default=None,
                         help="write machine-readable JSON result to this path")
+    parser.add_argument("--fuzz", nargs="?", const=200, default=0, type=positive_int,
+                        metavar="N",
+                        help="generate N deterministic random query cases plus N/10 "
+                             "stateful DML/transaction scenarios (default N=200)")
     parser.add_argument("--self-check", action="store_true",
                         help="run stdlib-only normalization/determinism helper checks and exit")
     return parser
@@ -1561,6 +2046,27 @@ def self_check() -> int:
     for case in cases_a:
         if case.skip is None:
             assert case.steps, f"case {case.name} has no steps"
+
+    fuzz_a = fuzz_query_cases(seed=123, count=25)
+    fuzz_b = fuzz_query_cases(seed=123, count=25)
+    assert [(c.name, c.steps) for c in fuzz_a] == [
+        (c.name, c.steps) for c in fuzz_b
+    ], "query fuzz generation must be deterministic"
+    assert len(fuzz_a) == 25
+    assert all(c.category == "fuzz_query" and c.steps for c in fuzz_a)
+    assert any(c.steps[0].sql != fuzz_a[0].steps[0].sql for c in fuzz_a[1:])
+    fuzz_other = fuzz_query_cases(seed=124, count=25)
+    assert [c.steps[0].sql for c in fuzz_a] != [
+        c.steps[0].sql for c in fuzz_other
+    ], "different seeds should generate different query sequences"
+
+    state_a = fuzz_stateful_cases(seed=123, count=5)
+    state_b = fuzz_stateful_cases(seed=123, count=5)
+    assert [(c.name, c.steps) for c in state_a] == [
+        (c.name, c.steps) for c in state_b
+    ], "stateful fuzz generation must be deterministic"
+    assert len(state_a) == 5
+    assert all(c.category == "fuzz_stateful" and len(c.steps) >= 3 for c in state_a)
     print("self-check: OK")
     return 0
 
@@ -1583,9 +2089,15 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
         if case.skip is not None:
             entry["skipped"] += 1
 
+    fuzz_n = getattr(args, "fuzz", 0) or 0
     payload: dict[str, Any] = {
         "ok": not failures,
-        "config": {"seed": args.seed, "rows": args.rows},
+        "config": {
+            "seed": args.seed,
+            "rows": args.rows,
+            "fuzz_query_cases": fuzz_n,
+            "fuzz_stateful_cases": max(1, fuzz_n // 10) if fuzz_n else 0,
+        },
         "engines": {
             "axion": axion_info,
             "sqlite": {"python_module": "sqlite3", "sqlite_version": sqlite3.sqlite_version},
@@ -1614,6 +2126,9 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
             "plain SQLite VIEW queried after each Axion refresh.",
             "Not asserted: non-ASCII/locale collation, typed DATE/TIMESTAMP literal syntax, "
             "ILIKE, INTERSECT ALL/EXCEPT ALL, raw boolean literal output, scalar subquery projection.",
+            "With --fuzz the same normalization/dialect rules apply to deterministic generated "
+            "SQL expressions, joins, aggregates, CTE/set operations, and stateful DML/savepoint "
+            "sequences seeded by --seed.",
         ],
     }
     return payload
@@ -1676,6 +2191,9 @@ def main(argv: list[str] | None = None) -> int:
 
     departments, employees = generate_dataset(args.rows, args.seed)
     cases = build_cases()
+    if args.fuzz:
+        cases = cases + fuzz_query_cases(args.seed, args.fuzz)
+        cases = cases + fuzz_stateful_cases(args.seed, max(1, args.fuzz // 10))
 
     binary = args.axion_bin
     resolved = shutil.which(binary) if os.sep not in binary else binary
