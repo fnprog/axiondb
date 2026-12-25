@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Example HTTP sync authority server for AxionDB local-first apps"
 
+[lib]
+name = "axion_sync_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "axion-sync-server"
 path = "src/main.rs"

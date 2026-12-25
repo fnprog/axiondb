@@ -336,6 +336,7 @@ dependencies = [
  "axion-sql-http",
  "axion-storage",
  "axion-sync",
+ "axion-sync-server",
 ]
 
 [[package]]
@@ -401,6 +402,7 @@ dependencies = [
  "axion-search",
  "axion-sql-http",
  "axion-storage",
+ "axion-sync-server",
  "axion-wal",
 ]
 

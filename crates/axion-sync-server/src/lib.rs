@@ -1,0 +1,1636 @@
+//! Std-only HTTP/WebSocket/SSE sync authority server (library + binary).
+//!
+//! Endpoints:
+//! - `POST /sync`: length-prefixed binary batch of `axion_sync::SyncMessage`s.
+//! - `POST /sync/chunked`: chunked poke assembly for large sync batches.
+//! - `GET /ws`: WebSocket transport for sync message batches.
+//! - `GET /sync/sse`: Server-Sent Events stream of sync replies.
+//! - `GET /health`: JSON authority status (`{"ok":true,"seq":N}`).
+//! - `POST /search/index`, `POST /search/upsert`, `POST /search/delete`,
+//!   `POST /search/query`, `GET /search/indexes`: deterministic `axion-search`
+//!   index management with snapshot persistence under the configured data dir.
+//! - `GET /...`: static files under the configured static root,
+//!   with `/` redirecting to `/examples/sync-notes/`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+mod json;
+mod ws;
+#[cfg(test)]
+mod search_tests;
+
+use axion_hal::{Environment, OsEnv};
+use axion_schema::Value;
+use axion_search::sql::{parse_filter_expression, validate_index_name};
+use axion_search::{
+    DistanceMetric, Document, HybridMethod, SearchError, SearchIndex, SearchIndexConfig,
+    SearchQuery,
+};
+use axion_sync::{
+    decode_message, encode_message, ChunkAssembler, MergeStrategy, SyncAuthority,
+};
+use json::Json;
+
+/// Configuration for [`SyncServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncServerConfig {
+    /// Listen address (`host:port`, port 0 for ephemeral).
+    pub addr: String,
+    /// Directory for the sync authority `RowStore` and search snapshots.
+    pub data_dir: PathBuf,
+    /// Static file root for the example web client (`/` redirects to `/examples/sync-notes/`).
+    pub static_root: PathBuf,
+}
+
+impl Default for SyncServerConfig {
+    fn default() -> Self {
+        Self {
+            addr: "127.0.0.1:8787".to_string(),
+            data_dir: PathBuf::from("./axion_sync_data"),
+            static_root: PathBuf::from("."),
+        }
+    }
+}
+
+/// Running background sync server handle. Dropping it stops the accept loop.
+pub struct SyncServer {
+    addr: SocketAddr,
+    flag: Arc<AtomicBool>,
+    state: Arc<Server>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SyncServer {
+    /// Opens the sync authority store and search data dir, binds `config.addr`,
+    /// and starts the accept thread. Bind/open errors fail closed.
+    pub fn bind(config: SyncServerConfig) -> io::Result<Self> {
+        let flag = Arc::new(AtomicBool::new(false));
+        Self::bind_with_flag(config, flag)
+    }
+
+    /// Like [`bind`](Self::bind), but also stops accepting (and wakes SSE
+    /// streams) when the shared `shutdown` flag is set.
+    pub fn bind_shared(config: SyncServerConfig, shutdown: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::bind_with_flag(config, shutdown)
+    }
+
+    /// Alias for [`bind`](Self::bind).
+    pub fn start(config: SyncServerConfig) -> io::Result<Self> {
+        Self::bind(config)
+    }
+
+    fn bind_with_flag(config: SyncServerConfig, flag: Arc<AtomicBool>) -> io::Result<Self> {
+        let mut env = OsEnv::new(config.data_dir.clone())
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to open data dir: {err}")))?;
+        let mut authority = SyncAuthority::open(&mut env, "sync_auth")
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to open authority store: {err}")))?;
+        authority
+            .set_merge_strategy("notes", "likes", MergeStrategy::Counter)
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, format!("failed to configure merge strategy: {err}")))?;
+
+        let listener = TcpListener::bind(&config.addr)?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let state = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
+            static_root: config.static_root,
+            data_dir: config.data_dir,
+            search_lock: Mutex::new(()),
+            shutdown: Arc::clone(&flag),
+            active: Mutex::new(0),
+            active_cv: Condvar::new(),
+        });
+        let accept_state = Arc::clone(&state);
+        let accept_flag = Arc::clone(&flag);
+        let accept_thread = thread::Builder::new()
+            .name("axion-sync-server".to_string())
+            .spawn(move || accept_loop(listener, accept_state, accept_flag))?;
+
+        Ok(Self {
+            addr: local_addr,
+            flag,
+            state,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Shared shutdown/stop flag used by the accept loop and SSE handlers.
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    /// Requests shutdown without joining the accept thread or draining connections.
+    pub fn request_shutdown(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Ok(mut subscribers) = self.state.sse_subscribers.lock() {
+            subscribers.clear();
+        }
+    }
+
+    /// True while the accept loop has not been asked to stop.
+    pub fn is_ready(&self) -> bool {
+        !self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Requests shutdown, joins the accept thread, and waits up to `timeout`
+    /// for active connection handlers to finish. Idempotent.
+    pub fn drain(&mut self, timeout: Duration) -> io::Result<()> {
+        self.request_shutdown();
+        if let Some(handle) = self.accept_thread.take() {
+            if handle.join().is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "sync server accept thread panicked",
+                ));
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        let mut active = self
+            .state
+            .active
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "active guard poisoned"))?;
+        while *active > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .state
+                .active_cv
+                .wait_timeout(active, deadline - now)
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "active guard poisoned"))?;
+            active = guard;
+        }
+        Ok(())
+    }
+
+    /// Requests shutdown, joins the accept thread, and drains active handlers
+    /// for up to 2 seconds. Idempotent.
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.drain(Duration::from_secs(2))
+    }
+}
+
+impl Drop for SyncServer {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn accept_loop(listener: TcpListener, server: Arc<Server>, flag: Arc<AtomicBool>) {
+    while !flag.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let srv = Arc::clone(&server);
+                if let Err(err) = thread::Builder::new()
+                    .name("axion-sync-conn".to_string())
+                    .spawn(move || handle_connection(stream, srv))
+                {
+                    eprintln!("axion-sync-server: failed to spawn connection thread: {err}");
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn encode_batch(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+fn decode_batch(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    const MAX_FRAME: usize = 16 * 1024 * 1024;
+    let mut frames = Vec::new();
+    while !body.is_empty() {
+        if body.len() < 4 {
+            return Err("truncated frame length".to_string());
+        }
+        let len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        if len > MAX_FRAME {
+            return Err("frame exceeds size limit".to_string());
+        }
+        if body.len() < 4 + len {
+            return Err("truncated frame body".to_string());
+        }
+        frames.push(body[4..4 + len].to_vec());
+        body = &body[4 + len..];
+    }
+    Ok(frames)
+}
+
+struct Server {
+    authority: Arc<Mutex<SyncAuthority<OsEnv>>>,
+    chunks: Mutex<ChunkAssembler>,
+    sse_subscribers: Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
+    static_root: PathBuf,
+    data_dir: PathBuf,
+    search_lock: Mutex<()>,
+    shutdown: Arc<AtomicBool>,
+    active: Mutex<usize>,
+    active_cv: Condvar,
+}
+
+struct ActiveGuard<'a>(&'a Server);
+
+impl<'a> ActiveGuard<'a> {
+    fn new(server: &'a Server) -> Self {
+        if let Ok(mut active) = server.active.lock() {
+            *active += 1;
+        }
+        Self(server)
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            *active = active.saturating_sub(1);
+            self.0.active_cv.notify_all();
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, server: Arc<Server>) {
+    let _active = ActiveGuard::new(&server);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return,
+    };
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap_or(0);
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.insert(name, value);
+        }
+    }
+    let path = target.split('?').next().unwrap_or("/");
+    if method == "GET" && path == "/ws" {
+        ws::handle_websocket(&mut stream, &mut reader, &server, &headers);
+        return;
+    }
+    if content_length > 16 * 1024 * 1024 {
+        respond(&mut stream, "413 Payload Too Large", "text/plain", b"payload too large", &[]);
+        return;
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    if method == "OPTIONS" {
+        respond(&mut stream, "204 No Content", "text/plain", b"", &[]);
+        return;
+    }
+    match (method.as_str(), path) {
+        ("POST", "/sync") => handle_sync(&mut stream, &server, &body),
+        ("POST", "/sync/chunked") => handle_sync_chunked(&mut stream, &server, &body),
+        ("GET", "/sync/sse") => handle_sse(&mut stream, &server),
+        ("GET", "/health") => handle_health(&mut stream, &server),
+        ("POST", "/search/index") => handle_search_index(&mut stream, &server, &body),
+        ("POST", "/search/upsert") => handle_search_upsert(&mut stream, &server, &body),
+        ("POST", "/search/delete") => handle_search_delete(&mut stream, &server, &body),
+        ("POST", "/search/query") => handle_search_query(&mut stream, &server, &body),
+        ("GET", "/search/indexes") => handle_search_indexes(&mut stream, &server),
+        ("GET", "/") => {
+            respond(
+                &mut stream,
+                "302 Found",
+                "text/plain",
+                b"",
+                &[("Location", "/examples/sync-notes/")],
+            );
+        }
+        ("GET", _) => handle_static(&mut stream, &server.static_root, path),
+        _ => respond(&mut stream, "405 Method Not Allowed", "text/plain", b"method not allowed", &[]),
+    }
+}
+
+fn handle_sync(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let frames = match decode_batch(body) {
+        Ok(frames) => frames,
+        Err(err) => {
+            respond(stream, "400 Bad Request", "text/plain", err.as_bytes(), &[]);
+            return;
+        }
+    };
+    let mut messages = Vec::with_capacity(frames.len());
+    for frame in &frames {
+        match decode_message(frame) {
+            Ok(msg) => messages.push(msg),
+            Err(err) => {
+                respond(
+                    stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    format!("decode error: {err}").as_bytes(),
+                    &[],
+                );
+                return;
+            }
+        }
+    }
+    let mut replies = Vec::new();
+    {
+        let mut authority = match server.authority.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for msg in messages {
+            match authority.handle_message(msg) {
+                Ok(out) => {
+                    for reply in out {
+                        replies.push(encode_message(&reply));
+                    }
+                }
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("sync error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    let body = encode_batch(&replies);
+    broadcast_sse(server, &body);
+    respond(
+        stream,
+        "200 OK",
+        "application/octet-stream",
+        &body,
+        &[],
+    );
+}
+
+fn broadcast_sse(server: &Server, body: &[u8]) {
+    if body.is_empty() {
+        return;
+    }
+    let mut subscribers = match server.sse_subscribers.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    subscribers.retain(|tx| tx.send(body.to_vec()).is_ok());
+}
+
+fn handle_sse(stream: &mut TcpStream, server: &Server) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut subscribers = match server.sse_subscribers.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        subscribers.push(tx);
+    }
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    while !server.shutdown.load(Ordering::SeqCst) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(body) => {
+                let mut hex = String::with_capacity(body.len() * 2);
+                for byte in &body {
+                    hex.push_str(&format!("{byte:02x}"));
+                }
+                let event = format!("event: sync\ndata: {hex}\n\n");
+                if stream.write_all(event.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn handle_sync_chunked(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let frames = match decode_batch(body) {
+        Ok(frames) => frames,
+        Err(err) => {
+            respond(stream, "400 Bad Request", "text/plain", err.as_bytes(), &[]);
+            return;
+        }
+    };
+    let mut completed = Vec::new();
+    {
+        let mut assembler = match server.chunks.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for frame in frames {
+            match assembler.push(&frame) {
+                Ok(Some(message)) => completed.push(message),
+                Ok(None) => {}
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("chunk error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if completed.is_empty() {
+        respond(stream, "202 Accepted", "application/octet-stream", &[], &[]);
+        return;
+    }
+    let mut messages = Vec::with_capacity(completed.len());
+    for frame in &completed {
+        match decode_message(frame) {
+            Ok(msg) => messages.push(msg),
+            Err(err) => {
+                respond(
+                    stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    format!("decode error: {err}").as_bytes(),
+                    &[],
+                );
+                return;
+            }
+        }
+    }
+    let mut replies = Vec::new();
+    {
+        let mut authority = match server.authority.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                respond(stream, "500 Internal Server Error", "text/plain", b"lock poisoned", &[]);
+                return;
+            }
+        };
+        for msg in messages {
+            match authority.handle_message(msg) {
+                Ok(out) => {
+                    for reply in out {
+                        replies.push(encode_message(&reply));
+                    }
+                }
+                Err(err) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        format!("sync error: {err}").as_bytes(),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    let body = encode_batch(&replies);
+    broadcast_sse(server, &body);
+    respond(
+        stream,
+        "200 OK",
+        "application/octet-stream",
+        &body,
+        &[],
+    );
+}
+
+enum ApiError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl ApiError {
+    fn status(&self) -> &'static str {
+        match self {
+            ApiError::BadRequest(_) => "400 Bad Request",
+            ApiError::NotFound(_) => "404 Not Found",
+            ApiError::Conflict(_) => "409 Conflict",
+            ApiError::Internal(_) => "500 Internal Server Error",
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            ApiError::BadRequest(msg)
+            | ApiError::NotFound(msg)
+            | ApiError::Conflict(msg)
+            | ApiError::Internal(msg) => msg,
+        }
+    }
+}
+
+fn respond_api_error(stream: &mut TcpStream, err: ApiError) {
+    let mut map = BTreeMap::new();
+    map.insert("error".to_string(), Json::Str(err.message().to_string()));
+    let body = Json::Obj(map).render();
+    respond(
+        stream,
+        err.status(),
+        "application/json",
+        body.as_bytes(),
+        &[],
+    );
+}
+
+fn respond_json(stream: &mut TcpStream, value: Json) {
+    let body = value.render();
+    respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
+}
+
+fn parse_body_object(body: &[u8]) -> Result<BTreeMap<String, Json>, ApiError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| ApiError::BadRequest("request body is not valid UTF-8".to_string()))?;
+    let value = Json::parse(text).map_err(ApiError::BadRequest)?;
+    match value {
+        Json::Obj(map) => Ok(map),
+        _ => Err(ApiError::BadRequest(
+            "request body must be a JSON object".to_string(),
+        )),
+    }
+}
+
+fn request_index(map: &BTreeMap<String, Json>) -> Result<String, ApiError> {
+    let name = map
+        .get("index")
+        .and_then(Json::as_str)
+        .ok_or_else(|| ApiError::BadRequest("missing string field \"index\"".to_string()))?;
+    validate_index_name(name).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(name.to_string())
+}
+
+fn search_snapshot_path(name: &str) -> String {
+    format!("search_{name}.snap")
+}
+
+fn open_search_env(server: &Server) -> Result<OsEnv, ApiError> {
+    OsEnv::new(server.data_dir.clone())
+        .map_err(|e| ApiError::Internal(format!("failed to open data dir: {e}")))
+}
+
+fn load_search_index(env: &mut OsEnv, name: &str) -> Result<SearchIndex, ApiError> {
+    let path = search_snapshot_path(name);
+    if !env.file_exists(&path) {
+        return Err(ApiError::NotFound(format!(
+            "search index \"{name}\" does not exist"
+        )));
+    }
+    SearchIndex::load(env, &path).map_err(|e| match e {
+        SearchError::CorruptSnapshot(_) | SearchError::Io(_) => ApiError::Internal(e.to_string()),
+        other => ApiError::BadRequest(other.to_string()),
+    })
+}
+
+fn save_search_index(
+    env: &mut OsEnv,
+    name: &str,
+    index: &SearchIndex,
+) -> Result<(), ApiError> {
+    index
+        .save(env, &search_snapshot_path(name))
+        .map_err(|e| ApiError::Internal(format!("failed to save search index: {e}")))
+}
+
+fn require_document_id(map: &BTreeMap<String, Json>) -> Result<String, ApiError> {
+    let id = map
+        .get("id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| ApiError::BadRequest("missing string field \"id\"".to_string()))?;
+    if id.is_empty() {
+        return Err(ApiError::BadRequest(
+            "document id must not be empty".to_string(),
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn parse_json_vector(value: &Json, field: &str) -> Result<Vec<f32>, ApiError> {
+    let values = match value {
+        Json::Arr(values) => values,
+        _ => {
+            return Err(ApiError::BadRequest(format!(
+                "field \"{field}\" must be an array of numbers"
+            )))
+        }
+    };
+    if values.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "field \"{field}\" vector must not be empty"
+        )));
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        let Some(n) = v.as_f64() else {
+            return Err(ApiError::BadRequest(format!(
+                "field \"{field}\" must contain only numbers"
+            )));
+        };
+        if !n.is_finite() {
+            return Err(ApiError::BadRequest(format!(
+                "field \"{field}\" must contain only finite numbers"
+            )));
+        }
+        out.push(n as f32);
+    }
+    Ok(out)
+}
+
+fn parse_json_attribute(value: &Json) -> Result<Value, ApiError> {
+    match value {
+        Json::Null => Ok(Value::Null),
+        Json::Bool(v) => Ok(Value::Bool(*v)),
+        Json::Int(v) => Ok(Value::Int(*v)),
+        Json::Float(v) if v.is_finite() => Ok(Value::Float(*v)),
+        Json::Str(v) => Ok(Value::Text(v.clone())),
+        Json::Float(_) | Json::Arr(_) | Json::Obj(_) => Err(ApiError::BadRequest(
+            "attribute values must be JSON string, number, boolean, or null".to_string(),
+        )),
+    }
+}
+
+fn parse_metric_field(value: &Json) -> Result<DistanceMetric, ApiError> {
+    match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("cosine") => Ok(DistanceMetric::Cosine),
+        Some("dot") => Ok(DistanceMetric::Dot),
+        Some("l2") | Some("euclidean") => Ok(DistanceMetric::L2),
+        _ => Err(ApiError::BadRequest(
+            "field \"metric\" must be \"cosine\", \"dot\", or \"l2\"".to_string(),
+        )),
+    }
+}
+
+fn handle_search_index(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let result = (|| -> Result<Json, ApiError> {
+        let map = parse_body_object(body)?;
+        let name = request_index(&map)?;
+        let mut config = SearchIndexConfig::default();
+        if let Some(metric) = map.get("metric") {
+            config.metric = parse_metric_field(metric)?;
+        }
+        if let Some(k1) = map.get("k1") {
+            config.bm25.k1 = k1
+                .as_f64()
+                .ok_or_else(|| ApiError::BadRequest("field \"k1\" must be a number".to_string()))?;
+        }
+        if let Some(b) = map.get("b") {
+            config.bm25.b = b
+                .as_f64()
+                .ok_or_else(|| ApiError::BadRequest("field \"b\" must be a number".to_string()))?;
+        }
+        if let Some(clusters) = map.get("clusters") {
+            config.ivf.clusters = match clusters {
+                Json::Null => None,
+                other => Some(
+                    other
+                        .as_i64()
+                        .filter(|v| *v >= 0)
+                        .ok_or_else(|| {
+                            ApiError::BadRequest(
+                                "field \"clusters\" must be a non-negative integer or null"
+                                    .to_string(),
+                            )
+                        })? as usize,
+                ),
+            };
+        }
+        if let Some(nprobe) = map.get("nprobe") {
+            config.ivf.nprobe = nprobe
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "field \"nprobe\" must be a non-negative integer".to_string(),
+                    )
+                })? as usize;
+        }
+        if let Some(rerank) = map.get("rerank") {
+            config.ivf.rerank = match rerank {
+                Json::Null => None,
+                other => Some(
+                    other
+                        .as_i64()
+                        .filter(|v| *v >= 0)
+                        .ok_or_else(|| {
+                            ApiError::BadRequest(
+                                "field \"rerank\" must be a non-negative integer or null"
+                                    .to_string(),
+                            )
+                        })? as usize,
+                ),
+            };
+        }
+        let index = SearchIndex::new(config).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let _guard = server
+            .search_lock
+            .lock()
+            .map_err(|_| ApiError::Internal("search lock poisoned".to_string()))?;
+        let mut env = open_search_env(server)?;
+        let path = search_snapshot_path(&name);
+        if env.file_exists(&path) {
+            return Err(ApiError::Conflict(format!(
+                "search index \"{name}\" already exists"
+            )));
+        }
+        save_search_index(&mut env, &name, &index)?;
+        let mut response = BTreeMap::new();
+        response.insert("ok".to_string(), Json::Bool(true));
+        response.insert("index".to_string(), Json::Str(name));
+        Ok(Json::Obj(response))
+    })();
+    match result {
+        Ok(value) => respond_json(stream, value),
+        Err(err) => respond_api_error(stream, err),
+    }
+}
+
+fn handle_search_upsert(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let result = (|| -> Result<Json, ApiError> {
+        let map = parse_body_object(body)?;
+        let name = request_index(&map)?;
+        let id = require_document_id(&map)?;
+        let text = match map.get("text") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "field \"text\" must be a string or null".to_string(),
+                ))
+            }
+        };
+        let vector = match map.get("vector") {
+            None | Some(Json::Null) => None,
+            Some(value) => Some(parse_json_vector(value, "vector")?),
+        };
+        let mut attributes = BTreeMap::new();
+        match map.get("attributes") {
+            None | Some(Json::Null) => {}
+            Some(Json::Obj(attrs)) => {
+                for (key, value) in attrs {
+                    attributes.insert(key.clone(), parse_json_attribute(value)?);
+                }
+            }
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "field \"attributes\" must be an object".to_string(),
+                ))
+            }
+        }
+        let _guard = server
+            .search_lock
+            .lock()
+            .map_err(|_| ApiError::Internal("search lock poisoned".to_string()))?;
+        let mut env = open_search_env(server)?;
+        let mut index = load_search_index(&mut env, &name)?;
+        index
+            .upsert(Document {
+                id,
+                text,
+                vector,
+                attributes,
+            })
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        save_search_index(&mut env, &name, &index)?;
+        let mut response = BTreeMap::new();
+        response.insert("ok".to_string(), Json::Bool(true));
+        response.insert("documents".to_string(), Json::Int(index.len() as i64));
+        Ok(Json::Obj(response))
+    })();
+    match result {
+        Ok(value) => respond_json(stream, value),
+        Err(err) => respond_api_error(stream, err),
+    }
+}
+
+fn handle_search_delete(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let result = (|| -> Result<Json, ApiError> {
+        let map = parse_body_object(body)?;
+        let name = request_index(&map)?;
+        let id = require_document_id(&map)?;
+        let _guard = server
+            .search_lock
+            .lock()
+            .map_err(|_| ApiError::Internal("search lock poisoned".to_string()))?;
+        let mut env = open_search_env(server)?;
+        let mut index = load_search_index(&mut env, &name)?;
+        if !index.delete(&id) {
+            return Err(ApiError::NotFound(format!(
+                "document \"{id}\" not found in search index \"{name}\""
+            )));
+        }
+        save_search_index(&mut env, &name, &index)?;
+        let mut response = BTreeMap::new();
+        response.insert("ok".to_string(), Json::Bool(true));
+        response.insert("documents".to_string(), Json::Int(index.len() as i64));
+        Ok(Json::Obj(response))
+    })();
+    match result {
+        Ok(value) => respond_json(stream, value),
+        Err(err) => respond_api_error(stream, err),
+    }
+}
+
+fn handle_search_query(stream: &mut TcpStream, server: &Server, body: &[u8]) {
+    let result = (|| -> Result<Json, ApiError> {
+        let map = parse_body_object(body)?;
+        let name = request_index(&map)?;
+        let text = match map.get("text") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "field \"text\" must be a string or null".to_string(),
+                ))
+            }
+        };
+        let vector = match map.get("vector") {
+            None | Some(Json::Null) => None,
+            Some(value) => Some(parse_json_vector(value, "vector")?),
+        };
+        if text.is_none() && vector.is_none() {
+            return Err(ApiError::BadRequest(
+                "query requires a \"text\" or \"vector\" field".to_string(),
+            ));
+        }
+        let filter = match map.get("filter") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(expr)) => {
+                Some(parse_filter_expression(expr).map_err(|e| ApiError::BadRequest(e.to_string()))?)
+            }
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "field \"filter\" must be a string expression or null".to_string(),
+                ))
+            }
+        };
+        let limit = match map.get("limit") {
+            None | Some(Json::Null) => 10usize,
+            Some(value) => value
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "field \"limit\" must be a non-negative integer".to_string(),
+                    )
+                })? as usize,
+        };
+        let mut hybrid = HybridMethod::default();
+        if let Some(value) = map.get("hybrid") {
+            hybrid = match value {
+                Json::Str(method) => parse_hybrid_fields(&map, method, false)?,
+                Json::Obj(obj) => {
+                    let method = obj
+                        .get("method")
+                        .and_then(Json::as_str)
+                        .ok_or_else(|| {
+                            ApiError::BadRequest(
+                                "field \"hybrid\" object requires string \"method\"".to_string(),
+                            )
+                        })?;
+                    parse_hybrid_fields(obj, method, true)?
+                }
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "field \"hybrid\" must be a string or object".to_string(),
+                    ))
+                }
+            };
+        } else if map.contains_key("vector_weight") || map.contains_key("text_weight") {
+            hybrid = parse_hybrid_fields(&map, "weighted", false)?;
+        }
+        let _guard = server
+            .search_lock
+            .lock()
+            .map_err(|_| ApiError::Internal("search lock poisoned".to_string()))?;
+        let mut env = open_search_env(server)?;
+        let mut index = load_search_index(&mut env, &name)?;
+        let mut query = SearchQuery::new().limit(limit).hybrid(hybrid);
+        query.text = text;
+        query.vector = vector;
+        query.filter = filter;
+        let hits = index.search(&query).map_err(|e| match e {
+            SearchError::Io(_) | SearchError::CorruptSnapshot(_) => {
+                ApiError::Internal(e.to_string())
+            }
+            other => ApiError::BadRequest(other.to_string()),
+        })?;
+        let mut hit_values = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let mut obj = BTreeMap::new();
+            obj.insert("id".to_string(), Json::Str(hit.id.clone()));
+            obj.insert("score".to_string(), Json::Float(hit.score));
+            obj.insert(
+                "vector_score".to_string(),
+                hit.vector_score
+                    .map(Json::Float)
+                    .unwrap_or(Json::Null),
+            );
+            obj.insert(
+                "text_score".to_string(),
+                hit.text_score.map(Json::Float).unwrap_or(Json::Null),
+            );
+            let text = index
+                .document(&hit.id)
+                .and_then(|doc| doc.text.clone())
+                .map(Json::Str)
+                .unwrap_or(Json::Null);
+            obj.insert("text".to_string(), text);
+            hit_values.push(Json::Obj(obj));
+        }
+        let mut response = BTreeMap::new();
+        response.insert("hits".to_string(), Json::Arr(hit_values));
+        Ok(Json::Obj(response))
+    })();
+    match result {
+        Ok(value) => respond_json(stream, value),
+        Err(err) => respond_api_error(stream, err),
+    }
+}
+
+fn parse_hybrid_fields(
+    map: &BTreeMap<String, Json>,
+    method: &str,
+    _nested: bool,
+) -> Result<HybridMethod, ApiError> {
+    match method.to_ascii_lowercase().as_str() {
+        "rrf" => {
+            let k = map
+                .get("k")
+                .or_else(|| map.get("rrf_k"))
+                .map(|v| {
+                    v.as_f64().ok_or_else(|| {
+                        ApiError::BadRequest("RRF \"k\" must be a number".to_string())
+                    })
+                })
+                .transpose()?
+                .unwrap_or(60.0);
+            Ok(HybridMethod::Rrf { k })
+        }
+        "weighted" => {
+            let vector_weight = map
+                .get("vector_weight")
+                .map(|v| {
+                    v.as_f64().ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "\"vector_weight\" must be a number".to_string(),
+                        )
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0.5);
+            let text_weight = map
+                .get("text_weight")
+                .map(|v| {
+                    v.as_f64().ok_or_else(|| {
+                        ApiError::BadRequest("\"text_weight\" must be a number".to_string())
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0.5);
+            Ok(HybridMethod::Weighted {
+                vector_weight,
+                text_weight,
+            })
+        }
+        other => Err(ApiError::BadRequest(format!(
+            "unknown hybrid method \"{other}\" (expected rrf or weighted)"
+        ))),
+    }
+}
+
+fn handle_search_indexes(stream: &mut TcpStream, server: &Server) {
+    let result = (|| -> Result<Json, ApiError> {
+        let entries = match fs::read_dir(&server.data_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut response = BTreeMap::new();
+                response.insert("indexes".to_string(), Json::Arr(Vec::new()));
+                return Ok(Json::Obj(response));
+            }
+            Err(err) => {
+                return Err(ApiError::Internal(format!(
+                    "failed to list data dir: {err}"
+                )))
+            }
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix("search_") {
+                if let Some(index_name) = rest.strip_suffix(".snap") {
+                    if validate_index_name(index_name).is_ok() {
+                        names.push(index_name.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        let mut response = BTreeMap::new();
+        response.insert(
+            "indexes".to_string(),
+            Json::Arr(names.into_iter().map(Json::Str).collect()),
+        );
+        Ok(Json::Obj(response))
+    })();
+    match result {
+        Ok(value) => respond_json(stream, value),
+        Err(err) => respond_api_error(stream, err),
+    }
+}
+
+fn handle_health(stream: &mut TcpStream, server: &Server) {
+    let seq = server
+        .authority
+        .lock()
+        .map(|auth| auth.seq())
+        .unwrap_or(0);
+    let body = format!("{{\"ok\":true,\"seq\":{seq}}}");
+    respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
+}
+
+fn handle_static(stream: &mut TcpStream, root: &Path, url_path: &str) {
+    let decoded = percent_decode(url_path);
+    let mut relative = decoded.trim_start_matches('/').to_string();
+    if relative.is_empty() || relative.ends_with('/') {
+        relative.push_str("index.html");
+    }
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains('\\') {
+            respond(stream, "400 Bad Request", "text/plain", b"bad path", &[]);
+            return;
+        }
+        path.push(segment);
+    }
+    let Ok(root_canon) = fs::canonicalize(root) else {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    };
+    let Ok(resolved) = fs::canonicalize(&path) else {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    };
+    // Reject symlinks or other resolution escapes outside the static root.
+    if !resolved.starts_with(&root_canon) || !resolved.is_file() {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    }
+    match fs::read(&resolved) {
+        Ok(bytes) => {
+            let content_type = content_type_for(&resolved);
+            respond(stream, "200 OK", content_type, &bytes, &[]);
+        }
+        Err(_) => respond(stream, "404 Not Found", "text/plain", b"not found", &[]),
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_batch_roundtrip_and_errors() {
+        let batch = encode_batch(&[b"hello".to_vec(), vec![0, 1, 2, 255]]);
+        assert_eq!(
+            decode_batch(&batch).unwrap(),
+            vec![b"hello".to_vec(), vec![0, 1, 2, 255]]
+        );
+        assert!(decode_batch(&[1, 2]).is_err());
+        assert!(decode_batch(&[5, 0, 0, 0, 1]).is_err());
+        assert!(decode_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunked_endpoint_streams_partial_and_reassembles() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_chunk_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "chunk_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
+            static_root: PathBuf::from("."),
+            data_dir: dir.clone(),
+            search_lock: Mutex::new(()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(0),
+            active_cv: Condvar::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                if let Ok(stream) = stream {
+                    let srv = Arc::clone(&srv);
+                    thread::spawn(move || handle_connection(stream, srv));
+                }
+            }
+        });
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let chunks = axion_sync::encode_chunked_pokes(42, &wire, 3).unwrap();
+        assert!(chunks.len() > 2);
+        let post = |body: &[u8]| -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /sync/chunked HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let split = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            (text[..split].to_string(), response[split..].to_vec())
+        };
+        let first = encode_batch(&chunks[..2]);
+        let (headers, body) = post(&first);
+        assert!(headers.starts_with("HTTP/1.1 202 Accepted"), "{headers}");
+        assert!(body.is_empty());
+
+        let rest = encode_batch(&chunks[2..]);
+        let (headers, body) = post(&rest);
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        let replies = decode_batch(&body).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn websocket_transport_streams_sync_batches() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_ws_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "ws_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
+            static_root: PathBuf::from("."),
+            data_dir: dir.clone(),
+            search_lock: Mutex::new(()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(0),
+            active_cv: Condvar::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, srv);
+            }
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response_buf = [0u8; 512];
+        let n = stream.read(&mut response_buf).unwrap();
+        let response = String::from_utf8_lossy(&response_buf[..n]);
+        assert!(response.contains("101 Switching Protocols"), "{response}");
+        assert!(response.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{response}");
+
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let body = encode_batch(&[wire]);
+        let mask = [1u8, 2, 3, 4];
+        let mut frame = vec![0x82];
+        assert!(body.len() < 126);
+        frame.push(0x80 | body.len() as u8);
+        frame.extend_from_slice(&mask);
+        for (i, byte) in body.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x82);
+        let mut len = (hdr[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        let replies = decode_batch(&payload).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(stream);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sse_endpoint_streams_sync_reply_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_sse_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut env = OsEnv::new(dir.clone()).unwrap();
+        let authority = SyncAuthority::open(&mut env, "sse_auth").unwrap();
+        let server = Arc::new(Server {
+            authority: Arc::new(Mutex::new(authority)),
+            chunks: Mutex::new(ChunkAssembler::new()),
+            sse_subscribers: Mutex::new(Vec::new()),
+            static_root: PathBuf::from("."),
+            data_dir: dir.clone(),
+            search_lock: Mutex::new(()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(0),
+            active_cv: Condvar::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                if let Ok(stream) = stream {
+                    let srv = Arc::clone(&srv);
+                    thread::spawn(move || handle_connection(stream, srv));
+                }
+            }
+        });
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.write_all(b"GET /sync/sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0u8; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            sse.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&headers).contains("text/event-stream"));
+
+        let wire = axion_sync::encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let body = encode_batch(&[wire]);
+        let mut client = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        client.write_all(&body).unwrap();
+        let mut post_reply = Vec::new();
+        client.read_to_end(&mut post_reply).unwrap();
+        assert!(String::from_utf8_lossy(&post_reply).starts_with("HTTP/1.1 200 OK"));
+
+        let mut sse_buf = [0u8; 4096];
+        let n = sse.read(&mut sse_buf).unwrap();
+        let event = String::from_utf8_lossy(&sse_buf[..n]).into_owned();
+        assert!(event.contains("event: sync\ndata: "), "{event}");
+        let hex = event
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let decoded: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let replies = decode_batch(&decoded).unwrap();
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        drop(sse);
+        drop(client);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_decode_and_static_path_checks() {
+        assert_eq!(percent_decode("/a%20b/c.js"), "/a b/c.js");
+        assert_eq!(percent_decode("/bad%2"), "/bad%2");
+
+        let base = std::env::temp_dir().join(format!(
+            "axion_sync_static_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("ok.txt"), b"inside").unwrap();
+        fs::write(base.join("outside.txt"), b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("outside.txt"), root.join("link.txt")).unwrap();
+
+        let read_static = |url: &str| -> (String, Vec<u8>) {
+            let server = Arc::new(Server {
+                authority: Arc::new(Mutex::new(
+                    SyncAuthority::open(
+                        &mut OsEnv::new(base.join("data")).unwrap(),
+                        "static_auth",
+                    )
+                    .unwrap(),
+                )),
+                chunks: Mutex::new(ChunkAssembler::new()),
+                sse_subscribers: Mutex::new(Vec::new()),
+                static_root: root.clone(),
+                data_dir: base.join("data"),
+                search_lock: Mutex::new(()),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                active: Mutex::new(0),
+                active_cv: Condvar::new(),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = Arc::clone(&server);
+            let handle = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_connection(stream, srv);
+                }
+            });
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let req = format!("GET {url} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            handle.join().unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let split = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            (text[..split].to_string(), response[split..].to_vec())
+        };
+        let (head, body) = read_static("/ok.txt");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, b"inside");
+        let (head, body) = read_static("/../outside.txt");
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request"), "{head}");
+        assert!(body != b"secret");
+        #[cfg(unix)]
+        {
+            let (head, body) = read_static("/link.txt");
+            assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{head}");
+            assert!(body != b"secret");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn library_config(_tag: &str, dir: &Path) -> SyncServerConfig {
+        SyncServerConfig {
+            addr: "127.0.0.1:0".to_string(),
+            data_dir: dir.join("data"),
+            static_root: dir.to_path_buf(),
+        }
+    }
+
+    fn http_exchange(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            response[split..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn library_bind_serves_health_sync_and_stops() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_lib_bind_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut server = SyncServer::bind(library_config("bind", &dir)).unwrap();
+        let addr = server.local_addr();
+        assert!(addr.port() != 0);
+        assert!(server.is_ready());
+        let flag = server.shutdown_flag();
+        assert!(!flag.load(Ordering::SeqCst));
+
+        let (head, body) = http_exchange(addr, "GET", "/health", &[]);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, br#"{"ok":true,"seq":0}"#);
+
+        let wire = encode_message(&axion_sync::SyncMessage::GetPolicies);
+        let (head, body) = http_exchange(addr, "POST", "/sync", &encode_batch(&[wire]));
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let replies = decode_batch(&body).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            decode_message(&replies[0]).unwrap(),
+            axion_sync::SyncMessage::Policies { .. }
+        ));
+        assert!(dir.join("data").exists());
+
+        server.stop().unwrap();
+        assert!(!server.is_ready());
+        assert!(flag.load(Ordering::SeqCst));
+        server.stop().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "listener did not stop");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_shared_shutdown_flag_stops_accept_and_sse() {
+        let dir = std::env::temp_dir().join(format!(
+            "axion_sync_server_lib_shared_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server =
+            SyncServer::bind_shared(library_config("shared", &dir), Arc::clone(&shutdown)).unwrap();
+        let addr = server.local_addr();
+
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sse.write_all(b"GET /sync/sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0u8; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            sse.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&headers).contains("text/event-stream"));
+
+        shutdown.store(true, Ordering::SeqCst);
+        let mut rest = Vec::new();
+        sse.read_to_end(&mut rest).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "shared shutdown did not stop listener");
+            thread::sleep(Duration::from_millis(5));
+        }
+        server.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

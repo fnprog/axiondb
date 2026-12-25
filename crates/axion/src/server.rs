@@ -6,6 +6,8 @@
 //! the same shared engine mutex. A single shutdown flag stops every listener.
 
 use std::net::SocketAddr;
+#[cfg(feature = "sync")]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "server")]
@@ -18,6 +20,8 @@ use axion_schema::TableEngine;
 use axion_pgwire::{AdminHttpServer, PgServer, PgServerConfig};
 #[cfg(feature = "sql-http")]
 use axion_sql_http::{SqlHttpConfig, SqlHttpServer};
+#[cfg(feature = "sync")]
+use axion_sync_server::{SyncServer, SyncServerConfig};
 
 use crate::error::AxionError;
 use crate::profile::{CapabilityId, Profile};
@@ -43,6 +47,16 @@ pub struct ServeConfig {
     pub pg: PgServerConfig,
     #[cfg(feature = "sql-http")]
     pub sql_http: SqlHttpConfig,
+    /// Optional local-first sync authority HTTP/WS/SSE listener (`sync` feature).
+    #[cfg(feature = "sync")]
+    pub sync_addr: Option<String>,
+    /// Sync authority `RowStore` data dir; defaults to `<data_dir>/sync` for
+    /// `Axion::serve` and is required for `AxionServer::from_engine`.
+    #[cfg(feature = "sync")]
+    pub sync_data_dir: Option<PathBuf>,
+    /// Static example root for the sync server; defaults to `sync_data_dir`.
+    #[cfg(feature = "sync")]
+    pub sync_static_root: Option<PathBuf>,
 }
 
 impl Default for ServeConfig {
@@ -57,6 +71,12 @@ impl Default for ServeConfig {
             pg: PgServerConfig::default(),
             #[cfg(feature = "sql-http")]
             sql_http: SqlHttpConfig::default(),
+            #[cfg(feature = "sync")]
+            sync_addr: None,
+            #[cfg(feature = "sync")]
+            sync_data_dir: None,
+            #[cfg(feature = "sync")]
+            sync_static_root: None,
         }
     }
 }
@@ -72,6 +92,10 @@ impl std::fmt::Debug for ServeConfig {
             .field("sql_http", &self.sql_http);
         #[cfg(feature = "server")]
         out.field("pg", &self.pg);
+        #[cfg(feature = "sync")]
+        out.field("sync_addr", &self.sync_addr)
+            .field("sync_data_dir", &self.sync_data_dir)
+            .field("sync_static_root", &self.sync_static_root);
         out.finish_non_exhaustive()
     }
 }
@@ -102,6 +126,24 @@ impl ServeConfig {
         self.admin_addr = Some(addr.into());
         self
     }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_addr(mut self, addr: impl Into<String>) -> Self {
+        self.sync_addr = Some(addr.into());
+        self
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sync_data_dir = Some(dir.into());
+        self
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn with_sync_static_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sync_static_root = Some(dir.into());
+        self
+    }
 }
 
 fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
@@ -115,6 +157,10 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
     let wants_sql_http = config.sql_http_addr.is_some();
     #[cfg(not(feature = "sql-http"))]
     let wants_sql_http = false;
+    #[cfg(feature = "sync")]
+    let wants_sync = config.sync_addr.is_some();
+    #[cfg(not(feature = "sync"))]
+    let wants_sync = false;
 
     if (wants_pg || wants_admin) && !caps.contains(CapabilityId::Server) {
         return Err(AxionError::CapabilityNotEnabled("server".to_string()));
@@ -122,6 +168,16 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
     #[cfg(feature = "sql-http")]
     if wants_sql_http && !caps.contains(CapabilityId::SqlHttp) {
         return Err(AxionError::CapabilityNotEnabled("sql-http".to_string()));
+    }
+    #[cfg(feature = "sync")]
+    if wants_sync && !caps.contains(CapabilityId::Sync) {
+        return Err(AxionError::CapabilityNotEnabled("sync".to_string()));
+    }
+    #[cfg(feature = "sync")]
+    if !wants_sync && (config.sync_data_dir.is_some() || config.sync_static_root.is_some()) {
+        return Err(AxionError::ServerConfig(
+            "sync_data_dir/sync_static_root require sync_addr".to_string(),
+        ));
     }
     if wants_admin && config.pg_addr.is_none() {
         return Err(AxionError::ServerConfig(
@@ -135,9 +191,10 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
             feature_gate: Some("server"),
         });
     }
-    if !wants_pg && !wants_sql_http && !wants_admin {
+    if !wants_pg && !wants_sql_http && !wants_admin && !wants_sync {
         return Err(AxionError::ServerConfig(
-            "no server endpoints configured (set pg_addr and/or sql_http_addr)".to_string(),
+            "no server endpoints configured (set pg_addr, sql_http_addr, and/or sync_addr)"
+                .to_string(),
         ));
     }
     Ok(profile)
@@ -163,6 +220,10 @@ pub struct AxionServer {
     sql_http: Option<SqlHttpServer>,
     #[cfg(feature = "sql-http")]
     sql_http_addr: Option<SocketAddr>,
+    #[cfg(feature = "sync")]
+    sync: Option<SyncServer>,
+    #[cfg(feature = "sync")]
+    sync_addr: Option<SocketAddr>,
     stopped: bool,
 }
 
@@ -206,16 +267,67 @@ impl AxionServer {
             sql_http_server = Some(server);
         }
 
+        #[cfg(feature = "sync")]
+        let mut sync_server: Option<SyncServer> = None;
+        #[cfg(feature = "sync")]
+        let mut sync_addr: Option<SocketAddr> = None;
+        #[cfg(feature = "sync")]
+        if let Some(addr) = &config.sync_addr {
+            let Some(data_dir) = config.sync_data_dir.clone() else {
+                return Err(AxionError::ServerConfig(
+                    "sync_addr requires sync_data_dir for AxionServer::from_engine (Axion::serve defaults to <data_dir>/sync)"
+                        .to_string(),
+                ));
+            };
+            let static_root = config
+                .sync_static_root
+                .clone()
+                .unwrap_or_else(|| data_dir.clone());
+            let sync_config = SyncServerConfig {
+                addr: addr.clone(),
+                data_dir,
+                static_root,
+            };
+            match SyncServer::bind_shared(sync_config, Arc::clone(&shutdown)) {
+                Ok(server) => {
+                    sync_addr = Some(server.local_addr());
+                    sync_server = Some(server);
+                }
+                Err(err) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    #[cfg(feature = "sql-http")]
+                    if let Some(http) = sql_http_server.take() {
+                        http.shutdown();
+                    }
+                    return Err(io_err(err));
+                }
+            }
+        }
+
         #[cfg(feature = "server")]
         let mut pg_thread: Option<JoinHandle<std::io::Result<()>>> = None;
         #[cfg(feature = "server")]
         if let Some(server) = &pg_server {
             let run = Arc::clone(server);
             let flag = Arc::clone(&shutdown);
-            let handle = thread::Builder::new()
+            let handle = match thread::Builder::new()
                 .name("axion-server-pgwire".to_string())
                 .spawn(move || run.serve_with_shutdown(flag))
-                .map_err(io_err)?;
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    #[cfg(feature = "sql-http")]
+                    if let Some(http) = sql_http_server.take() {
+                        http.shutdown();
+                    }
+                    #[cfg(feature = "sync")]
+                    if let Some(mut sync) = sync_server.take() {
+                        let _ = sync.stop();
+                    }
+                    return Err(io_err(err));
+                }
+            };
             pg_thread = Some(handle);
         }
 
@@ -238,7 +350,13 @@ impl AxionServer {
                 Err(err) => {
                     shutdown.store(true, Ordering::SeqCst);
                     #[cfg(feature = "sql-http")]
-                    drop(sql_http_server.take());
+                    if let Some(http) = sql_http_server.take() {
+                        http.shutdown();
+                    }
+                    #[cfg(feature = "sync")]
+                    if let Some(mut sync) = sync_server.take() {
+                        let _ = sync.stop();
+                    }
                     if let Some(handle) = pg_thread.take() {
                         let _ = handle.join();
                     }
@@ -265,6 +383,10 @@ impl AxionServer {
             sql_http: sql_http_server,
             #[cfg(feature = "sql-http")]
             sql_http_addr,
+            #[cfg(feature = "sync")]
+            sync: sync_server,
+            #[cfg(feature = "sync")]
+            sync_addr,
             stopped: false,
         })
     }
@@ -274,6 +396,12 @@ impl AxionServer {
     pub fn from_axion(db: Axion, mut config: ServeConfig) -> Result<Self, AxionError> {
         if config.profile.is_none() {
             config.profile = Some(db.profile().source().to_string());
+        }
+        #[cfg(feature = "sync")]
+        if config.sync_addr.is_some() && config.sync_data_dir.is_none() {
+            if let Some(path) = db.path() {
+                config.sync_data_dir = Some(path.join("sync"));
+            }
         }
         let engine = db.into_engine()?;
         Self::from_engine(Arc::new(Mutex::new(engine)), config)
@@ -310,6 +438,16 @@ impl AxionServer {
 
     #[cfg(not(feature = "server"))]
     pub fn admin_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn sync_addr(&self) -> Option<SocketAddr> {
+        self.sync_addr
+    }
+
+    #[cfg(not(feature = "sync"))]
+    pub fn sync_addr(&self) -> Option<SocketAddr> {
         None
     }
 
@@ -359,6 +497,10 @@ impl AxionServer {
             http.shutdown();
             drop(http);
         }
+        #[cfg(feature = "sync")]
+        if let Some(mut sync) = self.sync.take() {
+            sync.stop().map_err(io_err)?;
+        }
         #[cfg(feature = "server")]
         if let Some(handle) = self.pg_thread.take() {
             match handle.join() {
@@ -388,6 +530,7 @@ impl std::fmt::Debug for AxionServer {
             .field("pg_addr", &self.pg_addr())
             .field("sql_http_addr", &self.sql_http_addr())
             .field("admin_addr", &self.admin_addr())
+            .field("sync_addr", &self.sync_addr())
             .field("ready", &self.is_ready())
             .finish()
     }

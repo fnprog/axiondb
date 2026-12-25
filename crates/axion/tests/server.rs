@@ -1,4 +1,4 @@
-#![cfg(any(feature = "server", feature = "sql-http"))]
+#![cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -334,4 +334,308 @@ fn sql_http_only_profile_serves_without_pgwire() {
     assert!(body.contains("one"), "{body}");
     server.stop().expect("stop");
     assert!(TcpStream::connect(addr).is_err());
+}
+
+#[cfg(all(feature = "server", feature = "sync"))]
+fn raw_http(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect HTTP");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("write HTTP");
+    stream.write_all(body).expect("write HTTP body");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read HTTP");
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response split")
+        + 4;
+    (
+        String::from_utf8_lossy(&response[..split]).into_owned(),
+        response[split..].to_vec(),
+    )
+}
+
+#[cfg(all(feature = "server", feature = "sync"))]
+fn sync_batch(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+#[cfg(all(feature = "server", feature = "sync"))]
+fn sync_decode_batch(body: &[u8]) -> Vec<axion_sync::SyncMessage> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        out.push(axion_sync::decode_message(&rest[4..4 + len]).unwrap());
+        rest = &rest[4 + len..];
+    }
+    out
+}
+
+#[cfg(all(feature = "server", feature = "sync"))]
+fn sync_commit_message() -> axion_sync::SyncMessage {
+    use axion_sync::{
+        CommitUnit, NodeId, RowKey, RowPatch, SchemaVersion, SyncMessage, TxId, TxTime,
+    };
+    SyncMessage::Commit(CommitUnit {
+        tx_id: TxId {
+            time: TxTime::pack(1, 0),
+            node: NodeId([7; 16]),
+        },
+        schema_version: SchemaVersion(1),
+        patches: vec![RowPatch::new(RowKey::new("todos", b"1".to_vec()))
+            .set("title", axion::Value::Text("hello-sync".into()))],
+        read_proofs: Vec::new(),
+    })
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_only_profile_serves_and_rejects_sync_without_capability() {
+    let dir = TempDir::new("sync-only");
+    let db = Axion::open_with_profile(&dir.0, "sync").expect("open sync profile");
+    let config = ServeConfig::default()
+        .with_profile("sync")
+        .without_pg()
+        .with_sync_addr("127.0.0.1:0");
+    let mut server = db.serve(config).expect("start sync-only server");
+    assert!(server.is_ready());
+    assert!(server.sync_addr().is_some());
+    assert!(server.pg_addr().is_none());
+    let sync_addr = server.sync_addr().unwrap();
+    let (status, body) = http_request(sync_addr, "GET", "/health", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, r#"{"ok":true,"seq":0}"#);
+    assert!(dir.0.join("sync").exists());
+    server.stop().expect("stop sync-only server");
+    assert!(!server.is_ready());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while TcpStream::connect(sync_addr).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sync listener did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let dir2 = TempDir::new("sync-gate");
+    let db = Axion::open_with_profile(&dir2.0, "embedded").expect("open embedded profile");
+    let err = db
+        .serve(
+            ServeConfig::default()
+                .with_profile("embedded")
+                .without_pg()
+                .with_sync_addr("127.0.0.1:0")
+                .with_sync_data_dir(dir2.0.join("sync")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AxionError::CapabilityNotEnabled(ref cap) if cap == "sync"),
+        "{err:?}"
+    );
+
+    let dir3 = TempDir::new("sync-gate-dir");
+    let db = Axion::open_with_profile(&dir3.0, "embedded").expect("open embedded");
+    let err = db
+        .serve(
+            ServeConfig::default()
+                .with_profile("embedded")
+                .without_pg()
+                .with_sync_data_dir(dir3.0.join("sync")),
+        )
+        .unwrap_err();
+    assert!(matches!(err, AxionError::ServerConfig(_)), "{err:?}");
+}
+
+#[cfg(all(feature = "server", feature = "sync"))]
+#[test]
+fn pgwire_sql_http_and_sync_serve_together_and_share_shutdown() {
+    use axion::Value;
+    use axion_sync::{encode_message, Binding, NodeId, QueryShape, QuerySpec, SchemaVersion, SyncMessage};
+
+    let dir = TempDir::new("sync-combined");
+    let mut db = Axion::open_with_profile(&dir.0, "server,sync").expect("open server,sync");
+    db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    db.execute_sql("INSERT INTO items VALUES (1, 'alpha')")
+        .unwrap();
+    let mut config = ServeConfig::default()
+        .with_pg_addr("127.0.0.1:0")
+        .with_sql_http_addr("127.0.0.1:0")
+        .with_sync_addr("127.0.0.1:0");
+    config.pg.shutdown_grace = Some(Duration::from_millis(100));
+    let mut server = db.serve(config).expect("start unified server");
+    let pg_addr = server.pg_addr().unwrap();
+    let http_addr = server.sql_http_addr().unwrap();
+    let sync_addr = server.sync_addr().unwrap();
+    assert_eq!(server.profile().source(), "server,sync");
+    assert!(server.is_ready());
+
+    // SQL HTTP + PGWire still share one TableEngine.
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/query",
+        r#"{"sql":"SELECT name FROM items WHERE id = 1"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("alpha"), "{body}");
+    let mut pg = axion_pgwire::PgClient::connect(
+        TcpStream::connect(pg_addr).expect("connect PGWire"),
+        "axion",
+        "axion",
+        false,
+    )
+    .expect("PGWire startup");
+    let out = pg
+        .query("INSERT INTO items VALUES (2, 'beta')")
+        .expect("pg insert");
+    assert!(out.error.is_none(), "{:?}", out.error);
+
+    // Sync health + wire read/write/query over the separate sync store.
+    let (status, body) = http_request(sync_addr, "GET", "/health", "");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"ok\":true"), "{body}");
+    assert!(dir.0.join("sync").exists());
+    let commit = encode_message(&sync_commit_message());
+    let (head, body) = raw_http(sync_addr, "POST", "/sync", &sync_batch(&[commit]));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let replies = sync_decode_batch(&body);
+    assert!(replies.iter().any(|msg| matches!(
+        msg,
+        SyncMessage::Fate { fate: axion_sync::Fate::Accepted { seq: 1 }, .. }
+    )), "{replies:?}");
+
+    let read = encode_message(&SyncMessage::Read { since: None });
+    let (head, body) = raw_http(sync_addr, "POST", "/sync", &sync_batch(&[read]));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let replies = sync_decode_batch(&body);
+    let mut saw_row = false;
+    for msg in &replies {
+        if let SyncMessage::Rows { rows, through } = msg {
+            assert_eq!(*through, Some(1));
+            if let Some(row) = rows.iter().find(|r| r.key.table == "todos") {
+                assert_eq!(
+                    row.cells.get("title"),
+                    Some(&Value::Text("hello-sync".into()))
+                );
+                saw_row = true;
+            }
+        }
+    }
+    assert!(saw_row, "missing committed row: {replies:?}");
+    assert!(replies
+        .iter()
+        .any(|msg| matches!(msg, SyncMessage::Settled { through: 1 })));
+
+    let subscribe = encode_message(&SyncMessage::Subscribe {
+        group_id: NodeId([9; 16]),
+        query: QuerySpec::new(QueryShape::new("todos", SchemaVersion(1)), Binding::new()),
+        since: None,
+    });
+    let (head, body) = raw_http(sync_addr, "POST", "/sync", &sync_batch(&[subscribe]));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let replies = sync_decode_batch(&body);
+    assert!(
+        replies.iter().any(|msg| matches!(msg, SyncMessage::QueryRows { rows, through: 1, .. } if rows.len() == 1)),
+        "{replies:?}"
+    );
+
+    // WebSocket transport smoke.
+    let mut ws = TcpStream::connect(sync_addr).expect("connect WS");
+    ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    ws.write_all(
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut hs = [0u8; 512];
+    let n = ws.read(&mut hs).unwrap();
+    assert!(String::from_utf8_lossy(&hs[..n]).contains("101 Switching Protocols"));
+    let wire = encode_message(&SyncMessage::GetPolicies);
+    let payload = sync_batch(&[wire]);
+    let mask = [1u8, 2, 3, 4];
+    let mut frame = vec![0x82, 0x80 | payload.len() as u8];
+    frame.extend_from_slice(&mask);
+    for (i, byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[i % 4]);
+    }
+    ws.write_all(&frame).unwrap();
+    ws.flush().unwrap();
+    let mut hdr = [0u8; 2];
+    ws.read_exact(&mut hdr).unwrap();
+    assert_eq!(hdr[0], 0x82);
+    let mut len = (hdr[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        ws.read_exact(&mut ext).unwrap();
+        len = u16::from_be_bytes(ext) as usize;
+    }
+    let mut ws_payload = vec![0u8; len];
+    ws.read_exact(&mut ws_payload).unwrap();
+    let replies = sync_decode_batch(&ws_payload);
+    assert!(replies
+        .iter()
+        .any(|msg| matches!(msg, SyncMessage::Policies { .. })));
+    drop(ws);
+
+    // SSE transport smoke.
+    let mut sse = TcpStream::connect(sync_addr).expect("connect SSE");
+    sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sse.write_all(b"GET /sync/sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut headers = Vec::new();
+    let mut byte = [0u8; 1];
+    while !headers.ends_with(b"\r\n\r\n") {
+        sse.read_exact(&mut byte).unwrap();
+        headers.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&headers).contains("text/event-stream"));
+    let policies = encode_message(&SyncMessage::GetPolicies);
+    let (head, _) = raw_http(sync_addr, "POST", "/sync", &sync_batch(&[policies]));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let mut sse_buf = [0u8; 4096];
+    let n = sse.read(&mut sse_buf).unwrap();
+    let event = String::from_utf8_lossy(&sse_buf[..n]).into_owned();
+    assert!(event.contains("event: sync\ndata: "), "{event}");
+    drop(sse);
+
+    // Shared graceful shutdown closes every listener and persists sync data.
+    server.request_shutdown();
+    assert!(server.is_shutting_down());
+    server.stop().expect("stop server");
+    assert!(!server.is_ready());
+    server.stop().expect("idempotent stop");
+    drop(pg);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for addr in [pg_addr, http_addr, sync_addr] {
+        while TcpStream::connect(addr).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener {addr} did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut env = axion_hal::OsEnv::new(dir.0.join("sync")).unwrap();
+    let authority = axion_sync::SyncAuthority::open(&mut env, "sync_auth").unwrap();
+    assert_eq!(authority.seq(), 1);
+    assert!(authority
+        .row(&axion_sync::RowKey::new("todos", b"1".to_vec()))
+        .unwrap()
+        .is_some());
 }
