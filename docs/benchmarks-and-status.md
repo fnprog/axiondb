@@ -852,3 +852,47 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
   SQLite, does not cross-validate query results between engines, and skips PostgreSQL unless
   `--postgres-url` is supplied (there is no `--skip-postgres` flag). Generated local reports
   should not be committed as baselines.
+
+## 7. Durability, Crash-Recovery & Multi-Client Soak Matrix
+
+Temporary data directories are under `/tmp` (tmpfs on this host), so `fsync` timings are not
+physical-disk/power-loss durability numbers. The shared host had concurrent Rust compilation/test
+load during the runs; treat single-sample tails as indicative and rerun on quiet hardware for
+authoritative baselines.
+
+- **`axion-durability-bench`** (std-only edge crate): compares `LsmStore`/`TableEngine<OsEnv>` with
+  `SyncPolicy::OnFlush`, `Always`, `EveryN{8}`, and periodic `auto_checkpoint_25`, plaintext vs
+  `EncryptedEnv` (`axion-crypto`), over single-row inserts, atomic batches, transactions, explicit
+  checkpoints, cold reopen + checksum scan, verify/repair with injected stale `.tmp`, and
+  `TableEngine` online full/incremental backup + restore (plaintext and encrypted). All 8 configs
+  passed count/FNV checksum, reopen, verify/repair, and backup/restore invariants. On tmpfs,
+  `Always`/`EveryN` did not clearly beat `OnFlush` (e.g. plaintext single 883k OnFlush vs 694k
+  Always vs 942k EveryN8 ops/s; encrypted 46.6k OnFlush); `EncryptedEnv` is the largest cost
+  (checkpoint p99 ~2.2 ms vs ~0.57 ms plaintext; encrypted cold reopen ~51–73 ms vs ~2–3 ms);
+  periodic checkpoints show up in p99 (`auto_checkpoint_25` plaintext single p99 180.5 us vs p50
+  0.9 us). Full backup/restore round-tripped 501/501 rows, incremental reused 2 blobs, and all
+  verify/repair checks removed 1 injected tmp with 0 issues left and intact rows.
+- **`scripts/bench_durability.py`**: SQLite 3.54.1 `wal`/`delete` × `OFF`/`NORMAL`/`FULL`,
+  PostgreSQL 17 container on tmpfs with session `synchronous_commit=off/local/on` (`fsync=on`,
+  `full_page_writes=on`), plus an `axion serve` SIGKILL crash/restart loop. On tmpfs SQLite/PG sync
+  mode differences are small/noisy (WAL single-row 95k/199k/157k ops/s for OFF/NORMAL/FULL; PG
+  single-row 21.4k/14.8k/17.2k ops/s for off/local/on; WAL single-row clearly faster than
+  delete-journal 27k–67k ops/s); all SQLite integrity/VACUUM/backup checks and PG full-scan/
+  `VACUUM ANALYZE` checks passed. The `axion serve` default-`OnFlush` SIGKILL loop survived
+  **75/75 committed rows over 3 rounds** with offline `axion verify` OK and ~103.5–103.9 ms
+  restarts (process-crash recovery, not power-loss durability).
+- **`scripts/soak_matrix.py`** (`axion-loadtest` release, 2000 ops/client, clients 1/4/8/16,
+  workloads mixed/read-only/aggregate/transaction-contention/insert-only; load average 8.77 at
+  start): all 20 runs passed invariants, 0 failed/transport errors. Insert-only scaled
+  33.2k→83.9k→104.6k→103.3k ops/s (saturating at 8 clients), RSS 7.5→28.6 MiB. Mixed throughput
+  34.5k→33.3k→20.8k→15.9k ops/s with worst-op p99.9 0.251→11.010 ms and RSS 6.9→24.3 MiB.
+  Transaction-contention retried `40001` conflicts grew 0/4,339/15,538/42,798 for
+  2k/8k/16k/32k successful ops with throughput 10.6k/13.2k/11.4k/10.3k ops/s, worst-op p99.9
+  0.385→14.942 ms, and RSS 8.5→87.3 MiB (all txns succeeded; retry-storm memory growth is a
+  watch item). Two short `scripts/soak.sh` mixed runs were also OK (800/800 ops each, invariants
+  rows=1147/1147, sum_id/sum_val match; 5,640/6,769 ops/s under shared-host load).
+- No kernel correctness bug was found; no kernel fixes were required. New crate tests:
+  `cargo test -p axion-durability-bench` (self-check + tiny matrix/backup invariant test).
+
+Full methodology, commands, result tables, per-op measurements, and limitations:
+[docs/durability-benchmarks.md](durability-benchmarks.md).

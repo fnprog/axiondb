@@ -35,6 +35,7 @@ A modular, deterministically tested Rust database engine built from the simulato
 | `axion-parallel` | Optional std-only deterministic parallel query helpers: bounded scoped-thread work splitting, ordered row/columnar filter/map/aggregate, hash/index join probes, top-K, and an Environment-backed row table helper. |
 | `axion-tpch-bench` | Deterministic TPC-H-style benchmark and validation harness with generated datasets, adapted analytical queries, checksums, timings, and a CLI. |
 | `axion-loadtest` | Std-only PGWire load/soak/benchmark edge crate: embedded (`TableEngine<OsEnv>` + `PgServer`) or remote client modes, deterministic per-client key ranges, mixed/insert/read/aggregate/contention workloads, bounded latency histograms, SQLSTATE counters, checksum invariants, JSON reports, and `scripts/soak.sh`. |
+| `axion-durability-bench` | Std-only LSM/TableEngine durability edge benchmark: `SyncPolicy::OnFlush`/`Always`/`EveryN`/periodic-checkpoint modes, plaintext vs `EncryptedEnv` data, single/batch/transaction/checkpoint/cold-reopen/verify-repair workloads, and online full/incremental backup+restore with checksum invariants, JSON/Markdown reports, and `--self-check`. |
 | `axion-search` | Optional deterministic search module: BM25 with phrase/prefix/trigram boosts, deterministic HNSW vector index with quantization/incremental persistence, bitset filter planner, exact/IVF vectors with residual prefilters and rerank, metadata filters, hybrid RRF/weighted fusion, checksummed snapshots, and SQL/CLI/HTTP integration (`__cat:search:*` persisted catalog keys). |
 | `axion-arrow` | Feature-gated external Apache Arrow / Parquet / DataFusion bridge plus std-only deterministic Arrow IPC stream writer (`rows_to_ipc_stream`); `--features arrow` adds Arrow `RecordBatch` and IPC stream helpers, `--features parquet` adds flat-scalar SNAPPY/uncompressed Parquet export/import, `--features datafusion` adds `LakehouseTableProvider` with projection/filter/limit pushdown. |
 | `axion-crypto` | XChaCha20-Poly1305 authenticated encryption at rest: file/snapshot envelopes, transparent `EncryptedEnv` block encryption, and KMS-style key providers (`KeyProvider`, in-memory/env/file, rotation, envelope seal/open/rewrap, FIPS fail-closed policy), with deterministic Environment-sourced nonces. |
@@ -255,6 +256,29 @@ Remote runs require a fresh empty table (`CREATE TABLE IF NOT EXISTS` is run, th
 non-empty tables) so end-of-run checksums are verifiable. See
 [docs/benchmarks-and-status.md](docs/benchmarks-and-status.md) for flags, report fields, and Linux
 soak examples.
+
+Durability, crash-recovery, SQLite/PostgreSQL durability modes, and a bounded multi-client soak
+matrix are documented in [docs/durability-benchmarks.md](docs/durability-benchmarks.md):
+
+```sh
+# LSM/TableEngine sync-policy, encryption, checkpoint, reopen/verify/repair, online backup matrix
+cargo run --release -p axion-durability-bench -- --json-out /tmp/durability.json
+
+# SQLite WAL/delete x synchronous OFF/NORMAL/FULL, PostgreSQL 17 synchronous_commit,
+# and axion serve SIGKILL recovery loop (uses local postgres:17-alpine if present)
+python3 scripts/bench_durability.py --axion-bin target/release/axion \
+  --json-out /tmp/durability-py.json --markdown-out /tmp/durability-py.md
+
+# bounded sequential 1/4/8/16-client soak matrix with per-op p99.9, RSS, errors, invariants
+python3 scripts/soak_matrix.py --bin target/release/axion-loadtest \
+  --clients 1,4,8,16 --ops-per-client 2000 \
+  --json-out /tmp/soak-matrix.json --markdown-out /tmp/soak-matrix.md
+```
+
+Limitations: benchmark data is written under `/tmp` (tmpfs on this host), so `fsync` timings are
+not physical-disk/power-loss durability numbers; SQLite is embedded while AxionDB/PostgreSQL use
+loopback TCP PGWire; and the shared-host soak results are wall-clock/load dependent. See the doc
+for methodology, exact commands, full result tables, contention observations, and caveats.
 
 Compare relational SQL against PostgreSQL, SQLite, Turso, and DuckDB with the deterministic
 cross-engine harness (`psycopg`/`turso`/`duckdb` modules are optional; missing engines skip cleanly):
