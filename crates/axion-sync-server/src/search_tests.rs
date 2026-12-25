@@ -26,6 +26,9 @@ fn test_server(dir: &Path) -> Arc<Server> {
         static_root: PathBuf::from("."),
         data_dir: dir.to_path_buf(),
         search_lock: Mutex::new(()),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        active: Mutex::new(0),
+        active_cv: Condvar::new(),
     })
 }
 

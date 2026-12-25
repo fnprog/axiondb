@@ -8,7 +8,7 @@
 pub mod contracts;
 pub mod error;
 pub mod profile;
-#[cfg(any(feature = "server", feature = "sql-http"))]
+#[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub use profile::{
     capability, capability_registry, resolve_capabilities, resolve_profile, Capabilities,
     CapabilityDescriptor, CapabilityId, CapabilityStatus, Profile,
 };
-#[cfg(any(feature = "server", feature = "sql-http"))]
+#[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub use server::{AxionServer, ServeConfig};
 
 const ENGINE_PREFIX: &str = "axion";
@@ -271,7 +271,7 @@ impl Axion {
 
     /// Consumes the facade handle and starts the unified server surface for the
     /// effective profile (this handle's profile unless `config.profile` overrides it).
-    #[cfg(any(feature = "server", feature = "sql-http"))]
+    #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
     pub fn serve(self, config: ServeConfig) -> Result<AxionServer, AxionError> {
         AxionServer::from_axion(self, config)
     }

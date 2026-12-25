@@ -77,6 +77,9 @@ fn help_documents_serve_flags_and_config_schema() {
         "--sql-http-max-result-rows",
         "--sql-http-max-response-bytes",
         "--sql-http-max-statements",
+        "--sync-addr",
+        "--sync-data-dir",
+        "--sync-static-root",
         "--state-flush-interval-ms",
         "--admin-token-file",
         "--admin-token-env",
@@ -198,7 +201,7 @@ fn invalid_config_exits_nonzero_before_binding_or_creating_data_dir() {
 fn profile_and_sql_http_validation_fail_closed_before_bind() {
     let dir = TempDir::new("profile_invalid");
     for (extra, needle) in [
-        (r#""profile":"server,sync""#, "not compiled"),
+        (r#""profile":"server,analytics""#, "not compiled"),
         (r#""profile":"embedded""#, "requires the `server` capability"),
         (r#""profile":"server,nope""#, "invalid serve profile"),
         (r#""sql_http_addr":"0.0.0.0:0""#, "non-loopback sql_http_addr"),
@@ -210,6 +213,15 @@ fn profile_and_sql_http_validation_fail_closed_before_bind() {
         (
             r#""sql_http_addr":"127.0.0.1:0","sql_http_token":"a","sql_http_token_env":"AXION_TEST_TOKEN""#,
             "specify only one",
+        ),
+        (r#""sync_addr":"127.0.0.1:0""#, "requires the `sync` capability"),
+        (
+            r#""profile":"server,sync","sync_addr":"0.0.0.0:8788""#,
+            "non-loopback sync_addr",
+        ),
+        (
+            r#""profile":"server,sync","sync_data_dir":"/tmp/sync-only-dir""#,
+            "sync_addr is required",
         ),
     ] {
         let data_dir = dir.path().join(format!(
@@ -1413,4 +1425,95 @@ fn encrypted_ha_primary_loopback_serve_smoke_writes_encrypted_ha_state() {
     assert!(line.contains("ha=primary"), "line: {line}");
     let state = fs::read(data_dir.join(".axion-ha-state")).expect("encrypted HA state file");
     assert!(state.len() >= 8 && state[..4] == *b"AXHE", "HA state not AXHE encrypted");
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_server_sync_serves_sync_and_sigterm_stops_all_listeners() {
+    let dir = TempDir::new("profile_sync");
+    let data_dir = dir.path().join("data");
+    let config = write_config(
+        &dir,
+        &format!(
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"server,sync","sql_http_addr":"127.0.0.1:0","sync_addr":"127.0.0.1:0","shutdown_grace_ms":1000}}"#,
+            serde_string(data_dir.to_str().unwrap())
+        ),
+    );
+    let mut child = axion()
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut pg_line = String::new();
+    stdout.read_line(&mut pg_line).unwrap();
+    assert!(
+        pg_line.starts_with("AxionDB PGWire v3 listening on 127.0.0.1:"),
+        "unexpected startup line: {pg_line:?}"
+    );
+    let mut http_line = String::new();
+    stdout.read_line(&mut http_line).unwrap();
+    assert!(
+        http_line.starts_with("AxionDB SQL HTTP listening on 127.0.0.1:"),
+        "unexpected SQL HTTP line: {http_line:?}"
+    );
+    let http_addr = http_line
+        .trim()
+        .strip_prefix("AxionDB SQL HTTP listening on ")
+        .unwrap()
+        .to_string();
+    let mut sync_line = String::new();
+    stdout.read_line(&mut sync_line).unwrap();
+    assert!(
+        sync_line.starts_with("AxionDB sync HTTP listening on 127.0.0.1:"),
+        "unexpected sync line: {sync_line:?}"
+    );
+    let sync_addr = sync_line
+        .trim()
+        .strip_prefix("AxionDB sync HTTP listening on ")
+        .unwrap()
+        .to_string();
+
+    let health = tcp_http(&sync_addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+    assert!(health.contains("\"ok\":true"), "{health}");
+    let sql_body = r#"{"sql":"CREATE TABLE smoke (id INT PRIMARY KEY, name TEXT)"}"#;
+    let sql = tcp_http(
+        &http_addr,
+        &format!(
+            "POST /query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql_body}",
+            sql_body.len()
+        ),
+    );
+    assert!(sql.starts_with("HTTP/1.1 200 OK"), "{sql}");
+    assert!(sql.contains("\"ok\":true"), "{sql}");
+    assert!(data_dir.join("sync").is_dir(), "sync data dir not created");
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send SIGTERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("server did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for addr in [&http_addr, &sync_addr] {
+        assert!(
+            TcpStream::connect(addr.as_str()).is_err(),
+            "listener {addr} still open after SIGTERM"
+        );
+    }
 }

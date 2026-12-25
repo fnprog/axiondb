@@ -15,10 +15,14 @@ document.
 > leases/self-fencing (3+ voters; 2-node auto rejected), bounded HA log compaction with
 > durable snapshots and chunked online snapshot bootstrap, optional fail-closed TLS/mTLS HA
 > RPCs, backup-restore bootstrap, read-only follower consistency diagnostics/wait_for_index
-> and optional bounded-staleness guard (asynchronous, not linearizable), and no encrypted
-> data dirs with HA. Raft, `axion-db` replicas, sharding, and
-> sync authorities/relays are library/simulator components. Remote backup DR is also
-> available as `axion-dr-agent` (asynchronous backup-repository replication over optional
+> and optional bounded-staleness guard (asynchronous, not linearizable), and encrypted data
+> dirs with HA. Raft, `axion-db` replicas, and sharding are library/simulator components.
+> The local-first sync authority (`axion-sync-server` library/binary) can also run alongside
+> PGWire/SQL HTTP via `axion serve --profile server,sync --sync-addr ...`: separate plaintext
+> `RowStore` (`<data_dir>/sync` or `sync_data_dir`, not SQL tables), no auth/TLS (CLI requires
+> loopback unless `--allow-insecure`), fails closed with encrypted data dirs, and is not
+> covered by online backup or HA replication; sync relays remain separate crates. Remote
+> backup DR is also available as `axion-dr-agent` (asynchronous backup-repository replication over optional
 > TLS/mTLS, epoch/fence metadata, optional advisory `flock` lease-gated auto-promotion, and
 > offline promotion; not quorum fencing). Do not run two writable `axion serve` processes
 > against the same data directory.
@@ -449,12 +453,12 @@ Example config shape:
 - `addr` is the PGWire listener; `data_dir` must be dedicated to this process.
 - `profile` (JSON) / `--profile` selects compiled capabilities through `axion::Profile`
   (precedence CLI/config > `AXION_PROFILE` > default `server`). The CLI enables `server`,
-  `search`, and `ha`; uncompiled capabilities (`sync`, `analytics`) and profiles without
+  `search`, `sync`, and `ha`; uncompiled capabilities (`analytics`) and profiles without
   `server` fail closed before binding/opening `data_dir`. `cluster` resolves only as the
   compiled `server`+`ha` composition gate (no sharded router is started). The default
-  remains `server` for compatibility. Profile validation is compile-time capability gating
-  only: HA still requires `--ha-*` flags, and sync/analytics/lakehouse serving remain
-  separate crates/features until later phases.
+  remains `server` for compatibility. Profile validation is compile-time capability gating:
+  HA still requires `--ha-*` flags, sync starts only when `sync_addr` is configured, and
+  analytics/lakehouse serving remain separate crates/features until later phases.
 - `sql_http_addr` optionally starts `axion-sql-http` in the same process over the same
   `TableEngine` as PGWire (profile `server` resolves `sql-http`; compiled `sql-http` is
   required). It uses the strict `sql_http_token` / `sql_http_token_file` /
@@ -473,6 +477,20 @@ Example config shape:
   `"sql_http_addr": "127.0.0.1:8080", "sql_http_read_only": true,
   "sql_http_max_result_rows": 1000`. See the facade server section of
   [docs/facade.md](facade.md) for the library API and limits.
+- `sync_addr` optionally starts `axion-sync-server` (HTTP/WS/SSE authority: `/sync`,
+  `/sync/chunked`, `/ws`, `/sync/sse`, `/health`, `/search/*`, static files) in the same
+  process with the shared SIGINT/SIGTERM shutdown flag. `profile` must include `sync`,
+  and other sync keys require `sync_addr`: `sync_data_dir` (default `<data_dir>/sync`,
+  separate `RowStore` prefix `sync_auth`; **not** the same tables as `TableEngine`,
+  not included in online backups/HA), `sync_static_root` (default `sync_data_dir`; no
+  implicit repo-root static serving in `axion serve`, unlike the standalone binary).
+  The sync server has no authentication or TLS, so non-loopback `sync_addr` is rejected
+  unless CLI-only `--allow-insecure` is passed, and configuration fails closed when
+  `data_key_*` encrypted data dirs are enabled (the sync store is plaintext `OsEnv`).
+  `sync_addr`, `sync_data_dir`, and `sync_static_root` are immutable across SIGHUP; sync
+  `/health` is its readiness endpoint. Limits: `sync` and `sql_http` stores are
+  independent, sync writes are not SQL-visible, sync handlers drain up to 2 s on stop
+  then detach, static serving is optional and path-confined.
 - `maintenance_interval_ms` drives background WAL checkpoint/maintenance; `0` disables
   it. Keep it enabled in production.
 - `state_flush_interval_ms` controls periodic dirty quota/metrics flush while serving

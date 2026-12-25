@@ -28,6 +28,7 @@ use axion_pgwire::{
 };
 use axion_schema::TableEngine;
 use axion_sql_http::SqlHttpConfig;
+use axion_sync_server::SyncServerConfig;
 
 const MAX_STATE_FLUSH_INTERVAL_MS: u64 = 86_400_000;
 
@@ -69,6 +70,12 @@ pub struct ServeConfig {
     pub sql_http_max_result_rows: Option<u64>,
     pub sql_http_max_response_bytes: Option<u64>,
     pub sql_http_max_statements: Option<u64>,
+    /// Optional local-first sync HTTP/WS/SSE authority listener (requires profile `sync`).
+    pub sync_addr: Option<String>,
+    /// Sync authority RowStore data dir (default: `<data_dir>/sync`).
+    pub sync_data_dir: Option<PathBuf>,
+    /// Static file root for the sync server (default: `sync_data_dir`; no repo-root exposure).
+    pub sync_static_root: Option<PathBuf>,
     pub maintenance_interval_ms: u64,
     pub state_flush_interval_ms: u64,
     pub admin_addr: Option<String>,
@@ -211,6 +218,9 @@ impl Default for ServeConfig {
             sql_http_max_result_rows: None,
             sql_http_max_response_bytes: None,
             sql_http_max_statements: None,
+            sync_addr: None,
+            sync_data_dir: None,
+            sync_static_root: None,
             maintenance_interval_ms: 1_000,
             state_flush_interval_ms: 5_000,
             admin_addr: None,
@@ -349,6 +359,9 @@ impl std::fmt::Debug for ServeConfig {
                     || self.sql_http_token_env.is_some()),
             )
             .field("sql_http_read_only", &self.sql_http_read_only)
+            .field("sync_addr", &self.sync_addr)
+            .field("sync_data_dir", &self.sync_data_dir)
+            .field("sync_static_root", &self.sync_static_root)
             .field("admin_addr", &self.admin_addr)
             .field("admin_auth_configured", &(self.admin_token.is_some() || self.admin_token_file.is_some() || self.admin_token_env.is_some() || !self.admin_tokens.is_empty() || self.admin_tokens_file.is_some()))
             .field("admin_tokens_inline", &self.admin_tokens.len())
@@ -391,6 +404,21 @@ impl std::fmt::Debug for PreparedSqlHttp {
     }
 }
 
+#[derive(Clone)]
+pub struct PreparedSync {
+    pub addr: String,
+    pub config: SyncServerConfig,
+}
+
+impl std::fmt::Debug for PreparedSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSync")
+            .field("addr", &self.addr)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
 pub struct PreparedServe {
     pub profile: axion::Profile,
     pub pg_config: PgServerConfig,
@@ -398,6 +426,7 @@ pub struct PreparedServe {
     pub ha: Option<HaConfig>,
     pub data_algorithm: CryptoAlgorithm,
     pub sql_http: Option<PreparedSqlHttp>,
+    pub sync: Option<PreparedSync>,
 }
 
 impl std::fmt::Debug for PreparedServe {
@@ -409,6 +438,7 @@ impl std::fmt::Debug for PreparedServe {
             .field("ha", &self.ha)
             .field("data_algorithm", &self.data_algorithm)
             .field("sql_http", &self.sql_http)
+            .field("sync", &self.sync)
             .finish()
     }
 }
@@ -875,6 +905,13 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "sql_http_max_statements" => {
                 cfg.sql_http_max_statements = Some(json_u64(&value, &key)?)
             }
+            "sync_addr" => cfg.sync_addr = Some(json_string(&value, &key)?),
+            "sync_data_dir" => {
+                cfg.sync_data_dir = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "sync_static_root" => {
+                cfg.sync_static_root = Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "maintenance_interval_ms" => {
                 cfg.maintenance_interval_ms = json_u64(&value, &key)?;
             }
@@ -1243,6 +1280,21 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.sql_http_max_statements = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --sql-http-max-statements value: {val}")
                 })?);
+            }
+            "--sync-addr" => cfg.sync_addr = Some(require_value(args, &mut i, "--sync-addr")?),
+            "--sync-data-dir" => {
+                cfg.sync_data_dir = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-data-dir",
+                )?))
+            }
+            "--sync-static-root" => {
+                cfg.sync_static_root = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--sync-static-root",
+                )?))
             }
             "--maintenance-interval-ms" => {
                 let val = require_value(args, &mut i, "--maintenance-interval-ms")?;
@@ -3397,6 +3449,61 @@ fn prepare_sql_http(
     }))
 }
 
+fn prepare_sync(
+    cfg: &ServeConfig,
+    profile: &axion::Profile,
+    data_key: Option<&CryptoKey>,
+) -> Result<Option<PreparedSync>, String> {
+    let has_options = cfg.sync_data_dir.is_some() || cfg.sync_static_root.is_some();
+    let Some(addr) = &cfg.sync_addr else {
+        if has_options {
+            return Err(
+                "sync_addr is required when sync_data_dir or sync_static_root is configured"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    if !profile.capabilities().contains(axion::CapabilityId::Sync) {
+        return Err(format!(
+            "sync_addr requires the `sync` capability (profile `{}` does not enable it)",
+            profile.source()
+        ));
+    }
+    let loopback = is_loopback_addr(addr, "sync_addr")?;
+    if !loopback && !cfg.allow_insecure {
+        return Err(format!(
+            "refusing to bind non-loopback sync_addr {addr} without --allow-insecure (sync server has no TLS/auth)"
+        ));
+    }
+    if data_key.is_some() {
+        return Err(
+            "sync_addr is not supported with encrypted data directories yet (the sync authority store uses plaintext OsEnv)"
+                .to_string(),
+        );
+    }
+    let data_dir = cfg
+        .sync_data_dir
+        .clone()
+        .unwrap_or_else(|| cfg.data_dir.join("sync"));
+    if data_dir.as_os_str().is_empty() {
+        return Err("sync_data_dir must not be empty".to_string());
+    }
+    let static_root = cfg
+        .sync_static_root
+        .clone()
+        .unwrap_or_else(|| data_dir.clone());
+    let config = SyncServerConfig {
+        addr: addr.clone(),
+        data_dir,
+        static_root,
+    };
+    Ok(Some(PreparedSync {
+        addr: addr.clone(),
+        config,
+    }))
+}
+
 pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     if cfg.state_flush_interval_ms > MAX_STATE_FLUSH_INTERVAL_MS {
         return Err(format!(
@@ -3518,6 +3625,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
+    let sync = prepare_sync(cfg, &profile, data_key.as_ref())?;
     let data_algorithm = parse_cipher_option(cfg.data_cipher.as_deref(), "data_cipher")?;
     let ha = prepare_ha_config_with_cipher(cfg, data_key.as_ref(), data_algorithm)?;
     if cfg.fips_mode {
@@ -3538,6 +3646,7 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
         ha,
         data_algorithm,
         sql_http,
+        sync,
     })
 }
 
@@ -3567,6 +3676,9 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(sql_http_max_result_rows);
     check_immutable!(sql_http_max_response_bytes);
     check_immutable!(sql_http_max_statements);
+    check_immutable!(sync_addr);
+    check_immutable!(sync_data_dir);
+    check_immutable!(sync_static_root);
     check_immutable!(maintenance_interval_ms);
     check_immutable!(state_flush_interval_ms);
     check_immutable!(admin_addr);
@@ -3671,6 +3783,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
         .map_err(|e| format!("cannot start server: {e}"))?;
     let expected_data_key = prepared.data_key;
     let sql_http = prepared.sql_http;
+    let sync = prepared.sync;
     match expected_data_key {
         Some(key) => {
             let env = OsEnv::new(cfg.data_dir.clone())
@@ -3683,6 +3796,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 prepared.pg_config,
                 prepared.ha,
                 sql_http,
+                sync,
                 "encrypted",
                 expected_data_key,
             )
@@ -3696,6 +3810,7 @@ pub fn run_serve(cfg: &ServeConfig, prepared: PreparedServe) -> Result<(), Strin
                 prepared.pg_config,
                 prepared.ha,
                 sql_http,
+                sync,
                 "plaintext",
                 None,
             )
@@ -3814,6 +3929,7 @@ fn serve_with_env<E: Environment + Send + Sync + 'static>(
     mut pg_config: PgServerConfig,
     ha: Option<HaConfig>,
     sql_http: Option<PreparedSqlHttp>,
+    sync: Option<PreparedSync>,
     storage_mode: &str,
     expected_data_key: Option<CryptoKey>,
 ) -> Result<(), String>
@@ -3960,6 +4076,22 @@ where
     } else {
         None
     };
+    let sync_server = if let Some(prepared_sync) = sync {
+        let sync = axion_sync_server::SyncServer::bind_shared(
+            prepared_sync.config,
+            Arc::clone(&shutdown),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to bind sync HTTP/WS/SSE server at {}: {e}",
+                prepared_sync.addr
+            )
+        })?;
+        println!("AxionDB sync HTTP listening on {}", sync.local_addr());
+        Some(sync)
+    } else {
+        None
+    };
     let reload_server = Arc::clone(&server);
     let reload_cfg = cfg.clone();
     let reload_flag = Arc::clone(&reload_requested);
@@ -3995,6 +4127,9 @@ where
         .map_err(|e| format!("server error: {e}"));
     shutdown.store(true, Ordering::SeqCst);
     drop(sql_http_server);
+    if let Some(mut sync) = sync_server {
+        let _ = sync.stop();
+    }
     let _ = reload_thread.join();
     if let Some(primary) = &ha_primary {
         primary.signal_shutdown();
@@ -4139,6 +4274,9 @@ mod tests {
             "sql_http_max_result_rows":200,
             "sql_http_max_response_bytes":1048576,
             "sql_http_max_statements":8,
+            "sync_addr":"127.0.0.1:8788",
+            "sync_data_dir":"/tmp/axion-sync",
+            "sync_static_root":"/tmp/static",
             "maintenance_interval_ms":250,
             "state_flush_interval_ms":7500,
             "admin_addr":"127.0.0.1:9090",
@@ -4222,6 +4360,9 @@ mod tests {
         assert_eq!(cfg.sql_http_max_result_rows, Some(200));
         assert_eq!(cfg.sql_http_max_response_bytes, Some(1048576));
         assert_eq!(cfg.sql_http_max_statements, Some(8));
+        assert_eq!(cfg.sync_addr.as_deref(), Some("127.0.0.1:8788"));
+        assert_eq!(cfg.sync_data_dir, Some(PathBuf::from("/tmp/axion-sync")));
+        assert_eq!(cfg.sync_static_root, Some(PathBuf::from("/tmp/static")));
         assert_eq!(cfg.maintenance_interval_ms, 250);
         assert_eq!(cfg.state_flush_interval_ms, 7500);
         assert_eq!(cfg.admin_addr.as_deref(), Some("127.0.0.1:9090"));
@@ -4370,6 +4511,9 @@ mod tests {
             (r#"{"sql_http_max_result_rows":1.5}"#, "unsigned integer"),
             (r#"{"sql_http_max_response_bytes":null}"#, "unsigned integer"),
             (r#"{"sql_http_max_statements":true}"#, "unsigned integer"),
+            (r#"{"sync_addr":1}"#, "must be a string"),
+            (r#"{"sync_data_dir":null}"#, "must be a string"),
+            (r#"{"sync_static_root":[]}"#, "must be a string"),
         ] {
             let err = parse_config_json(json).unwrap_err();
             assert!(err.contains(needle), "json={json} err={err}");
@@ -4414,6 +4558,12 @@ mod tests {
             "4096".into(),
             "--sql-http-max-statements".into(),
             "4".into(),
+            "--sync-addr".into(),
+            "127.0.0.1:8788".into(),
+            "--sync-data-dir".into(),
+            "/tmp/override-sync".into(),
+            "--sync-static-root".into(),
+            "/tmp/override-static".into(),
             "--maintenance-interval-ms".into(),
             "25".into(),
             "--state-flush-interval-ms".into(),
@@ -4458,6 +4608,9 @@ mod tests {
         assert_eq!(cfg.sql_http_max_result_rows, Some(50));
         assert_eq!(cfg.sql_http_max_response_bytes, Some(4096));
         assert_eq!(cfg.sql_http_max_statements, Some(4));
+        assert_eq!(cfg.sync_addr.as_deref(), Some("127.0.0.1:8788"));
+        assert_eq!(cfg.sync_data_dir, Some(PathBuf::from("/tmp/override-sync")));
+        assert_eq!(cfg.sync_static_root, Some(PathBuf::from("/tmp/override-static")));
         assert_eq!(cfg.maintenance_interval_ms, 25);
         assert_eq!(cfg.state_flush_interval_ms, 1500);
         assert_eq!(cfg.users, vec!["bob:admin:newpw"]);
@@ -4543,7 +4696,7 @@ mod tests {
         for (profile, needle) in [
             ("embedded", "requires the `server` capability"),
             ("sql-http", "requires the `server` capability"),
-            ("server,sync", "not compiled"),
+            ("server,analytics", "not compiled"),
             ("server,nope", "invalid serve profile"),
         ] {
             let mut bad = cfg_with_dir(&dir);
@@ -4588,6 +4741,48 @@ mod tests {
             prepared.sql_http.as_ref().unwrap().config.auth_token.as_deref(),
             Some("file-token")
         );
+
+        let mut sync_cfg = cfg_with_dir(&dir);
+        sync_cfg.addr = "127.0.0.1:0".into();
+        sync_cfg.sync_addr = Some("127.0.0.1:0".into());
+        assert!(prepare_serve(&sync_cfg)
+            .unwrap_err()
+            .contains("requires the `sync` capability"));
+        sync_cfg.profile = Some("server,sync".into());
+        let prepared = prepare_serve(&sync_cfg).expect("prepare sync");
+        let sync = prepared.sync.expect("sync prepared");
+        assert_eq!(sync.addr, "127.0.0.1:0");
+        assert_eq!(sync.config.data_dir, dir.path().join("data").join("sync"));
+        assert_eq!(sync.config.static_root, dir.path().join("data").join("sync"));
+        let expected_data_dir = sync_cfg.data_dir.join("sync");
+        assert_eq!(sync.config.data_dir, expected_data_dir);
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.profile = Some("server,sync".into());
+        bad.sync_data_dir = Some(dir.path().join("sync-custom"));
+        assert!(prepare_serve(&bad)
+            .unwrap_err()
+            .contains("sync_addr is required"));
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.profile = Some("server,sync".into());
+        bad.sync_addr = Some("0.0.0.0:8788".into());
+        assert!(prepare_serve(&bad)
+            .unwrap_err()
+            .contains("non-loopback sync_addr"));
+        bad.allow_insecure = true;
+        assert!(prepare_serve(&bad).is_ok());
+
+        let mut bad = cfg_with_dir(&dir);
+        bad.addr = "127.0.0.1:0".into();
+        bad.profile = Some("server,sync".into());
+        bad.sync_addr = Some("127.0.0.1:0".into());
+        bad.data_key_file = Some(write_file(&dir, "sync-data.key", "33".repeat(32).as_bytes()));
+        assert!(prepare_serve(&bad)
+            .unwrap_err()
+            .contains("encrypted data directories"));
 
         let mut smoke_cfg = cfg_with_dir(&dir);
         smoke_cfg.addr = "127.0.0.1:0".into();

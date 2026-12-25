@@ -80,21 +80,28 @@ db.execute_sql("INSERT INTO items VALUES (1, 'widget')")?;
 let config = ServeConfig::default()
     .with_pg_addr("127.0.0.1:0")          // ephemeral port; default 127.0.0.1:5432
     .with_sql_http_addr("127.0.0.1:0")    // optional SQL HTTP on the same engine
-    .with_admin_addr("127.0.0.1:0");      // optional admin surface via PgServer
+    .with_admin_addr("127.0.0.1:0")       // optional admin surface via PgServer
+    .with_sync_addr("127.0.0.1:0");       // optional sync HTTP/WS/SSE (sync feature)
 let mut server = db.serve(config)?;       // AxionServer::from_axion / from_engine
 let pg_addr = server.pg_addr().unwrap();
 let http_addr = server.sql_http_addr().unwrap();
+let sync_addr = server.sync_addr().unwrap();
 server.flush()?;                          // flush ops state + checkpoint engine
-server.stop()?;                           // shared shutdown flag, join, flush, checkpoint
+server.stop()?;                           // shared shutdown flag, join/drain, flush, checkpoint
 ```
 
 - `ServeConfig` fields: `profile: Option<String>`, `pg_addr: Option<String>`,
   `sql_http_addr: Option<String>` (`sql-http` feature), `admin_addr:
-  Option<String>`, `pg: PgServerConfig` (`server` feature), and `sql_http:
-  SqlHttpConfig` (`sql-http` feature). Builders: `with_profile`, `with_pg_addr`,
-  `without_pg`, `with_sql_http_addr`, `with_admin_addr`. For
-  `AxionServer::from_axion`, `profile = None` uses the facade handle's profile;
-  for `from_engine`, it defaults to `server`.
+  Option<String>`, `pg: PgServerConfig` (`server` feature), `sql_http:
+  SqlHttpConfig` (`sql-http` feature), and (`sync` feature) `sync_addr:
+  Option<String>`, `sync_data_dir: Option<PathBuf>`, `sync_static_root:
+  Option<PathBuf>`. Builders: `with_profile`, `with_pg_addr`, `without_pg`,
+  `with_sql_http_addr`, `with_admin_addr`, and (`sync` feature)
+  `with_sync_addr`, `with_sync_data_dir`, `with_sync_static_root`. For
+  `AxionServer::from_axion`, `profile = None` uses the facade handle's profile
+  and `sync_data_dir = None` defaults to `<db data_dir>/sync`; for `from_engine`,
+  the profile defaults to `server` and `sync_addr` requires an explicit
+  `sync_data_dir` (the engine handle does not carry its directory path).
 - Validation runs before any listener is bound and fails closed:
   `Profile::parse_validated` rejects unknown and uncompiled capabilities
   (`UnsupportedCapability`); endpoints not enabled by the profile return
@@ -106,32 +113,51 @@ server.stop()?;                           // shared shutdown flag, join, flush, 
   endpoint addresses are immediately usable (including ephemeral `:0`), bind
   errors propagate, and there is no background startup race. `profile()`
   exposes the validated profile.
-- Shared lifecycle: all frontends use the same engine
-  `Arc<Mutex<TableEngine<OsEnv>>>` and one `shutdown: Arc<AtomicBool>`
+- Shared lifecycle: all frontends use one `shutdown: Arc<AtomicBool>`
   (`shutdown_flag()` returns a clone for external signal handlers;
-  `request_shutdown()` sets it without blocking). `is_ready()` is true while
-  listeners are bound and not stopping; `is_shutting_down()` reports the flag.
-  SQL HTTP `/health` and admin `/health` are the readiness HTTP endpoints.
+  `request_shutdown()` sets it without blocking). PGWire, SQL HTTP, and admin
+  share the same engine `Arc<Mutex<TableEngine<OsEnv>>>`; the sync authority
+  runs its own `SyncAuthority<OsEnv>` over its separate `RowStore`/data dir in
+  the same process and shares the shutdown flag, not the SQL engine mutex.
+  `is_ready()` is true while listeners are bound and not stopping;
+  `is_shutting_down()` reports the flag. SQL HTTP `/health`, sync `/health`
+  (`{"ok":true,"seq":N}`), and admin `/health` are readiness HTTP endpoints.
 - `stop()` (also called by `Drop`) sets the shutdown flag, stops SQL HTTP and
-  admin accept loops, joins the PGWire loop (draining within
-  `shutdown_grace`), flushes PGWire operational state, checkpoints the engine,
-  and drops listeners; `flush()` flushes ops state and checkpoints without
-  stopping. Both are idempotent. `stop()` returns an error if a listener loop
-  failed/panicked or flush/checkpoint fails.
+  admin accept loops, stops/drains the sync server (joins its accept thread and
+  wakes SSE streams), joins the PGWire loop (draining within
+  `shutdown_grace`), flushes PGWire operational state, checkpoints the SQL
+  engine, and drops listeners; `flush()` flushes ops state and checkpoints
+  without stopping. Both are idempotent. `stop()` returns an error if a
+  listener loop failed/panicked or flush/checkpoint fails.
 - Admin uses `PgServer::spawn_admin_http_server_with_shutdown` (same shared
   flag). SQL HTTP uses `SqlHttpServer::bind_shared` /
   `bind_shared_with_shutdown` from `axion-sql-http` so existing
   `SqlHttpServer::bind` callers are unchanged.
-- Limits of the facade server: one single-writer engine mutex shared by both
-  frontends; `sync`, `analytics`, and `ha` are accepted only when their Cargo
-  feature is compiled and profile-enabled, but this surface does not start
-  sync/HA/analytics services (HA remains `axion serve --ha-*` until later
-  phases); `search` is validated as a compiled/profile capability and works
-  through PGWire's existing `SEARCH` SQL routing; SQL HTTP has no TLS (use
-  loopback or a token, and the CLI enforces a token for non-loopback
+- Sync storage relationship (important): the sync authority uses
+  `SyncAuthority`/`RowStore` with prefix `sync_auth` under its own data dir
+  (`<data_dir>/sync` by default for `Axion::serve`, or `sync_data_dir`). It is
+  **not** automatically the same `TableEngine` tables/catalog: rows written
+  through SQL/PGWire/SQL HTTP are not sync tables, and sync commits are not SQL
+  rows. Sync data is not included in `TableEngine` checkpoints, online backups,
+  or HA WAL replication. `sync_static_root` defaults to `sync_data_dir` (no
+  implicit repo-root static serving in the facade/CLI; use it explicitly to
+  serve the example web client). The sync server preserves `/sync`,
+  `/sync/chunked`, `/ws`, `/sync/sse`, `/health`, `/search/*`, and safe static
+  file serving.
+- Limits of the facade server: one single-writer SQL engine mutex shared by
+  PGWire/SQL HTTP/admin; `sync` starts the local-first authority (feature
+  `sync`, profile capability `sync`) with a separate plaintext `RowStore`, no
+  TLS/auth, and no encrypted-data-dir support yet; `analytics` and `ha` are
+  accepted only when their Cargo feature is compiled and profile-enabled, but
+  this surface does not start analytics/HA services (HA remains `axion serve
+  --ha-*` until later phases); `search` is validated as a
+  compiled/profile capability and works through PGWire's existing `SEARCH` SQL
+  routing (and sync `/search/*` uses its own snapshot dir); SQL HTTP has no
+  TLS (use loopback or a token, and the CLI enforces a token for non-loopback
   `sql_http_addr`); SQL HTTP connection handler threads are detached, so
   `stop()` joins the accept loop but does not drain in-flight HTTP requests;
-  admin accepts stop via the shared flag without a join handle.
+  admin accepts stop via the shared flag without a join handle; sync `stop()`
+  drains active connections up to 2 s then detaches long-lived handlers.
 
 ## Capability profiles and Cargo features
 
@@ -147,7 +173,7 @@ build.
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
 | `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse` | Experimental | Planning hooks/crates compiled; hybrid planner is Phase 2 |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
-| `sync` | `embedded` | `sync` → `axion-sync` | Stable | Sync state machines compiled |
+| `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled |
 | `cluster` | `server`, `ha` | `server` + `ha` | Planned | Composition gate only; no sharded SQL router yet |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
@@ -170,15 +196,19 @@ let profile = axion::resolve_profile(cli_flag, config_profile, env_profile)?;
 `axion serve --profile ...` uses this helper with precedence CLI/config >
 `AXION_PROFILE` > `server` (the existing serve default, preserving behavior),
 and `prepare_serve` calls `Profile::validate` before binding/opening. The CLI
-binary enables `axion` features `server`, `search`, and `ha`; requesting
-uncompiled capabilities (`sync` or `analytics`) fails closed before bind.
+binary enables `axion` features `server`, `search`, `sync`, and `ha`;
+requesting uncompiled capabilities (`analytics`) fails closed before bind.
 `cluster` resolves only as the compiled `server`+`ha` composition gate; no
 sharded router or HA service is started by the profile. The `server` profile
 remains required because `axion serve` always starts PGWire; `--profile
 embedded`/`sql-http` are rejected. SQL HTTP starts only when `sql_http_addr`
-is configured (profile `server` resolves `sql-http` automatically). HA still
-requires `--ha-*` flags (profile validation does not start HA);
-sync/analytics/lakehouse remain separate features/services until later phases.
+is configured (profile `server` resolves `sql-http` automatically). Sync
+starts only when `sync_addr` is set and `profile` includes `sync`; the CLI
+additionally rejects non-loopback `sync_addr` unless `--allow-insecure` and
+fails closed when `data_key_*` encrypted storage is configured (the sync
+store is plaintext `OsEnv`). HA still requires `--ha-*` flags (profile
+validation does not start HA); analytics/lakehouse remain separate
+features/services until later phases.
 
 ## AxionManifest v1 (`crates/axion-manifest`)
 
