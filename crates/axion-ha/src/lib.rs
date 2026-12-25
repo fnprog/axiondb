@@ -71,6 +71,96 @@ pub struct HaPeer {
     pub addr: String,
 }
 
+/// A cluster member: voter members count toward quorum/election; standby
+/// members replicate read-only data but never grant votes or count toward
+/// write quorum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaMember {
+    pub id: String,
+    pub addr: String,
+    pub voter: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HaMembership {
+    pub version: u64,
+    pub members: Vec<HaMember>,
+}
+
+/// Returns the committed membership from state, falling back to the static
+/// `ha_peers` config for legacy state files (membership_version == 0).
+pub fn effective_members(peers: &[HaPeer], state: &crate::state::NodeState) -> Vec<HaMember> {
+    if state.membership_version == 0 && state.members.is_empty() {
+        peers
+            .iter()
+            .map(|p| HaMember {
+                id: p.id.clone(),
+                addr: p.addr.clone(),
+                voter: true,
+            })
+            .collect()
+    } else {
+        state.members.clone()
+    }
+}
+
+/// Computes quorum requirements from a membership list and optional explicit
+/// standby ACK count. At least 2 voters are required; `sync_replicas` may raise
+/// but never lower the majority requirement.
+pub fn quorum_from_members(
+    members: &[HaMember],
+    sync_replicas: Option<usize>,
+) -> Result<QuorumConfig, HaError> {
+    let mut ids = BTreeSet::new();
+    let mut addrs = BTreeSet::new();
+    for m in members {
+        if m.id.is_empty() || m.id.len() > 128 || m.addr.is_empty() {
+            return Err(HaError::InvalidArgument(
+                "HA member id (1..=128 bytes) and addr must not be empty".to_string(),
+            ));
+        }
+        if !ids.insert(m.id.clone()) {
+            return Err(HaError::InvalidArgument(format!(
+                "duplicate HA member id {}",
+                m.id
+            )));
+        }
+        if !addrs.insert(m.addr.clone()) {
+            return Err(HaError::InvalidArgument(format!(
+                "duplicate HA member addr {}",
+                m.addr
+            )));
+        }
+    }
+    let voters = members.iter().filter(|m| m.voter).count();
+    if voters < 2 {
+        return Err(HaError::InvalidArgument(
+            "HA membership requires at least 2 voter members".to_string(),
+        ));
+    }
+    let majority = voters / 2 + 1;
+    let voter_standbys = voters - 1;
+    let sync = sync_replicas.unwrap_or(majority - 1);
+    let required_total = 1usize
+        .checked_add(sync)
+        .ok_or_else(|| HaError::InvalidArgument("too many sync replicas".to_string()))?;
+    if sync > voter_standbys {
+        return Err(HaError::InvalidArgument(format!(
+            "sync_replicas {sync} exceeds voter standby count {voter_standbys}"
+        )));
+    }
+    if required_total < majority {
+        return Err(HaError::InvalidArgument(format!(
+            "required acknowledgements {required_total} is below majority {majority}; refusing unsafe sync_replicas {sync}"
+        )));
+    }
+    Ok(QuorumConfig {
+        voters,
+        majority,
+        required_total,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaRole {
     Primary { promote: bool, force_promote: bool },
@@ -512,6 +602,250 @@ pub(crate) fn send_vote(
         }
         other => Err(HaError::Protocol(format!(
             "unexpected vote reply tag {other:#x}"
+        ))),
+    }
+}
+
+pub(crate) fn validate_membership_config(
+    members: &[HaMember],
+    auto_election: bool,
+    sync_replicas: Option<usize>,
+) -> Result<QuorumConfig, HaError> {
+    let q = quorum_from_members(members, sync_replicas)?;
+    if auto_election && q.voters < 3 {
+        return Err(HaError::InvalidArgument(
+            "auto_election requires at least 3 voter members".to_string(),
+        ));
+    }
+    Ok(q)
+}
+
+pub(crate) fn member_is_voter(members: &[HaMember], id: &str) -> bool {
+    members.iter().any(|m| m.id == id && m.voter)
+}
+
+fn send_membership_rpc(
+    addr: &str,
+    tag: u8,
+    frame: &proto::MembershipFrame,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<proto::MembershipReply, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    proto::write_frame(&mut stream, tag, &proto::encode_membership_frame(frame))
+        .map_err(|e| HaError::Io(format!("send membership rpc to {addr}: {e}")))?;
+    let (reply_tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read membership rpc from {addr}: {e}")))?;
+    match reply_tag {
+        proto::MSG_MEMBERSHIP_OK => {
+            proto::decode_membership_reply(&reply).map_err(HaError::Protocol)
+        }
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("membership error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected membership reply tag {other:#x}"
+        ))),
+    }
+}
+
+pub(crate) fn send_membership_prepare(
+    addr: &str,
+    frame: &proto::MembershipFrame,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<proto::MembershipReply, HaError> {
+    send_membership_rpc(addr, proto::MSG_MEMBERSHIP_PREPARE, frame, timeout, tls)
+}
+
+pub(crate) fn send_membership_commit(
+    addr: &str,
+    frame: &proto::MembershipFrame,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<proto::MembershipReply, HaError> {
+    send_membership_rpc(addr, proto::MSG_MEMBERSHIP_COMMIT, frame, timeout, tls)
+}
+
+pub(crate) fn send_transfer(
+    addr: &str,
+    req: &proto::TransferRequest,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<proto::TransferReply, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    proto::write_frame(&mut stream, proto::MSG_TRANSFER, &proto::encode_transfer(req))
+        .map_err(|e| HaError::Io(format!("send transfer to {addr}: {e}")))?;
+    let (tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read transfer from {addr}: {e}")))?;
+    match tag {
+        proto::MSG_TRANSFER_OK => proto::decode_transfer_reply(&reply).map_err(HaError::Protocol),
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("transfer error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected transfer reply tag {other:#x}"
+        ))),
+    }
+}
+
+fn send_reconfig(
+    addr: &str,
+    req: &proto::ReconfigRequest,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<NodeStatus, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
+    stream
+        .set_read_timeout(Some(timeout.max(Duration::from_secs(10))))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    proto::write_frame(&mut stream, proto::MSG_RECONFIG, &proto::encode_reconfig(req))
+        .map_err(|e| HaError::Io(format!("send reconfig to {addr}: {e}")))?;
+    let (tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read reconfig from {addr}: {e}")))?;
+    match tag {
+        proto::MSG_RECONFIG_OK => proto::decode_status_reply(&reply).map_err(HaError::Protocol),
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("reconfig error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected reconfig reply tag {other:#x}"
+        ))),
+    }
+}
+
+/// Sends an authenticated add-member reconfiguration RPC to a running primary.
+pub fn reconfig_add_member(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+    member_id: &str,
+    member_addr: &str,
+    voter: bool,
+) -> Result<NodeStatus, HaError> {
+    send_reconfig(
+        addr,
+        &proto::ReconfigRequest {
+            token: token.to_string(),
+            op: proto::RECONFIG_ADD,
+            id: member_id.to_string(),
+            addr: member_addr.to_string(),
+            voter,
+        },
+        timeout,
+        tls,
+    )
+}
+
+/// Sends an authenticated remove-member reconfiguration RPC to a running primary.
+pub fn reconfig_remove_member(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+    member_id: &str,
+) -> Result<NodeStatus, HaError> {
+    send_reconfig(
+        addr,
+        &proto::ReconfigRequest {
+            token: token.to_string(),
+            op: proto::RECONFIG_REMOVE,
+            id: member_id.to_string(),
+            addr: String::new(),
+            voter: false,
+        },
+        timeout,
+        tls,
+    )
+}
+
+/// Sends an authenticated drain request (quiesce/fence primary so standbys can elect).
+pub fn reconfig_drain(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<NodeStatus, HaError> {
+    send_reconfig(
+        addr,
+        &proto::ReconfigRequest {
+            token: token.to_string(),
+            op: proto::RECONFIG_DRAIN,
+            id: String::new(),
+            addr: String::new(),
+            voter: false,
+        },
+        timeout,
+        tls,
+    )
+}
+
+/// Sends an authenticated targeted leadership transfer request to a primary.
+pub fn reconfig_promote_other(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+    target_id: &str,
+) -> Result<NodeStatus, HaError> {
+    send_reconfig(
+        addr,
+        &proto::ReconfigRequest {
+            token: token.to_string(),
+            op: proto::RECONFIG_TRANSFER,
+            id: target_id.to_string(),
+            addr: String::new(),
+            voter: false,
+        },
+        timeout,
+        tls,
+    )
+}
+
+pub(crate) fn send_prevote(
+    addr: &str,
+    req: &proto::VoteRequest,
+    timeout: Duration,
+    tls: Option<&HaTls>,
+) -> Result<VoteReply, HaError> {
+    let mut stream = connect_stream(addr, timeout, tls)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HaError::Io(e.to_string()))?;
+    proto::write_frame(&mut stream, proto::MSG_PREVOTE, &proto::encode_vote(req))
+        .map_err(|e| HaError::Io(format!("send pre-vote to {addr}: {e}")))?;
+    let (tag, reply) = proto::read_frame(&mut stream)
+        .map_err(|e| HaError::Io(format!("read pre-vote from {addr}: {e}")))?;
+    match tag {
+        proto::MSG_VOTE_OK => proto::decode_vote_reply(&reply).map_err(HaError::Protocol),
+        proto::MSG_ERROR => {
+            let (code, msg) = proto::decode_error(&reply).map_err(HaError::Protocol)?;
+            Err(HaError::Rejected(format!("pre-vote error {code}: {msg}")))
+        }
+        other => Err(HaError::Protocol(format!(
+            "unexpected pre-vote reply tag {other:#x}"
         ))),
     }
 }

@@ -3,7 +3,9 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+use crate::HaMember;
+
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
 
 pub const MSG_JOIN: u8 = 0x01;
@@ -11,6 +13,11 @@ pub const MSG_VOTE: u8 = 0x02;
 pub const MSG_STATUS: u8 = 0x03;
 pub const MSG_ACK: u8 = 0x04;
 pub const MSG_HEARTBEAT: u8 = 0x05;
+pub const MSG_RECONFIG: u8 = 0x06;
+pub const MSG_MEMBERSHIP_PREPARE: u8 = 0x07;
+pub const MSG_MEMBERSHIP_COMMIT: u8 = 0x08;
+pub const MSG_TRANSFER: u8 = 0x09;
+pub const MSG_PREVOTE: u8 = 0x0a;
 pub const MSG_HELLO_OK: u8 = 0x81;
 pub const MSG_ENTRY: u8 = 0x82;
 pub const MSG_VOTE_OK: u8 = 0x83;
@@ -18,6 +25,9 @@ pub const MSG_STATUS_OK: u8 = 0x84;
 pub const MSG_SNAPSHOT_START: u8 = 0x85;
 pub const MSG_SNAPSHOT_CHUNK: u8 = 0x86;
 pub const MSG_SNAPSHOT_END: u8 = 0x87;
+pub const MSG_RECONFIG_OK: u8 = 0x88;
+pub const MSG_MEMBERSHIP_OK: u8 = 0x89;
+pub const MSG_TRANSFER_OK: u8 = 0x8a;
 pub const MSG_ERROR: u8 = 0x7f;
 pub const SNAPSHOT_CHUNK_LEN: usize = 64 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
@@ -31,6 +41,13 @@ pub const ERR_RESNAPSHOT: u16 = 6;
 pub const ERR_NOT_PRIMARY: u16 = 7;
 pub const ERR_UNKNOWN_NODE: u16 = 8;
 pub const ERR_INTERNAL: u16 = 9;
+pub const ERR_NOT_MEMBER: u16 = 10;
+pub const ERR_QUORUM: u16 = 11;
+
+pub const RECONFIG_ADD: u8 = 1;
+pub const RECONFIG_REMOVE: u8 = 2;
+pub const RECONFIG_DRAIN: u8 = 3;
+pub const RECONFIG_TRANSFER: u8 = 4;
 
 pub fn write_frame<W: Write>(w: &mut W, tag: u8, body: &[u8]) -> io::Result<()> {
     let len = body
@@ -142,6 +159,31 @@ impl<'a> Dec<'a> {
         }
         Ok(())
     }
+}
+
+pub fn encode_members(e: &mut Enc, members: &[HaMember]) {
+    e.u32(members.len() as u32);
+    for m in members {
+        e.str(&m.id);
+        e.str(&m.addr);
+        e.u8(if m.voter { 1 } else { 0 });
+    }
+}
+
+pub fn decode_members(d: &mut Dec) -> Result<Vec<HaMember>, String> {
+    let count = d.u32()? as usize;
+    if count > 4096 {
+        return Err("HA membership list too large".to_string());
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(HaMember {
+            id: d.str()?,
+            addr: d.str()?,
+            voter: d.u8()? != 0,
+        });
+    }
+    Ok(out)
 }
 
 pub fn encode_error(code: u16, msg: &str) -> Vec<u8> {
@@ -381,6 +423,8 @@ pub struct HeartbeatFrame {
     pub last_index: u64,
     pub last_log_epoch: u64,
     pub local_lsn: u64,
+    pub membership_version: u64,
+    pub members: Vec<HaMember>,
 }
 
 pub fn encode_heartbeat(h: &HeartbeatFrame) -> Vec<u8> {
@@ -392,6 +436,8 @@ pub fn encode_heartbeat(h: &HeartbeatFrame) -> Vec<u8> {
     e.u64(h.last_index);
     e.u64(h.last_log_epoch);
     e.u64(h.local_lsn);
+    e.u64(h.membership_version);
+    encode_members(&mut e, &h.members);
     b
 }
 
@@ -407,6 +453,8 @@ pub fn decode_heartbeat(body: &[u8]) -> Result<HeartbeatFrame, String> {
         last_index: d.u64()?,
         last_log_epoch: d.u64()?,
         local_lsn: d.u64()?,
+        membership_version: d.u64()?,
+        members: decode_members(&mut d)?,
     };
     d.finish()?;
     Ok(h)
@@ -444,6 +492,8 @@ pub struct NodeStatus {
     pub lease_expires_in_ms: u64,
     pub elections_started: u64,
     pub failovers: u64,
+    pub membership_version: u64,
+    pub members: Vec<HaMember>,
 }
 
 impl NodeStatus {
@@ -497,6 +547,8 @@ pub fn encode_status_reply(s: &NodeStatus) -> Vec<u8> {
     e.u64(s.lease_expires_in_ms);
     e.u64(s.elections_started);
     e.u64(s.failovers);
+    e.u64(s.membership_version);
+    encode_members(&mut e, &s.members);
     b
 }
 
@@ -537,6 +589,8 @@ pub fn decode_status_reply(body: &[u8]) -> Result<NodeStatus, String> {
         lease_expires_in_ms: d.u64()?,
         elections_started: d.u64()?,
         failovers: d.u64()?,
+        membership_version: d.u64()?,
+        members: decode_members(&mut d)?,
     };
     d.finish()?;
     Ok(s)
@@ -641,6 +695,159 @@ pub fn decode_snapshot_end(body: &[u8]) -> Result<SnapshotEnd, String> {
     };
     d.finish()?;
     Ok(e)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconfigRequest {
+    pub token: String,
+    pub op: u8,
+    pub id: String,
+    pub addr: String,
+    pub voter: bool,
+}
+
+pub fn encode_reconfig(req: &ReconfigRequest) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u16(PROTOCOL_VERSION);
+    e.str(&req.token);
+    e.u8(req.op);
+    e.str(&req.id);
+    e.str(&req.addr);
+    e.u8(if req.voter { 1 } else { 0 });
+    b
+}
+
+pub fn decode_reconfig(body: &[u8]) -> Result<ReconfigRequest, String> {
+    let mut d = Dec::new(body);
+    let ver = d.u16()?;
+    if ver != PROTOCOL_VERSION {
+        return Err(format!("unsupported HA protocol version {ver}"));
+    }
+    let req = ReconfigRequest {
+        token: d.str()?,
+        op: d.u8()?,
+        id: d.str()?,
+        addr: d.str()?,
+        voter: d.u8()? != 0,
+    };
+    d.finish()?;
+    Ok(req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipFrame {
+    pub token: String,
+    pub version: u64,
+    pub primary_id: String,
+    pub members: Vec<HaMember>,
+}
+
+pub fn encode_membership_frame(req: &MembershipFrame) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u16(PROTOCOL_VERSION);
+    e.str(&req.token);
+    e.u64(req.version);
+    e.str(&req.primary_id);
+    encode_members(&mut e, &req.members);
+    b
+}
+
+pub fn decode_membership_frame(body: &[u8]) -> Result<MembershipFrame, String> {
+    let mut d = Dec::new(body);
+    let ver = d.u16()?;
+    if ver != PROTOCOL_VERSION {
+        return Err(format!("unsupported HA protocol version {ver}"));
+    }
+    let req = MembershipFrame {
+        token: d.str()?,
+        version: d.u64()?,
+        primary_id: d.str()?,
+        members: decode_members(&mut d)?,
+    };
+    d.finish()?;
+    Ok(req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipReply {
+    pub accepted: bool,
+    pub version: u64,
+    pub reason: String,
+}
+
+pub fn encode_membership_reply(r: &MembershipReply) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u8(if r.accepted { 1 } else { 0 });
+    e.u64(r.version);
+    e.str(&r.reason);
+    b
+}
+
+pub fn decode_membership_reply(body: &[u8]) -> Result<MembershipReply, String> {
+    let mut d = Dec::new(body);
+    let r = MembershipReply {
+        accepted: d.u8()? != 0,
+        version: d.u64()?,
+        reason: d.str()?,
+    };
+    d.finish()?;
+    Ok(r)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRequest {
+    pub token: String,
+    pub leader_id: String,
+}
+
+pub fn encode_transfer(req: &TransferRequest) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u16(PROTOCOL_VERSION);
+    e.str(&req.token);
+    e.str(&req.leader_id);
+    b
+}
+
+pub fn decode_transfer(body: &[u8]) -> Result<TransferRequest, String> {
+    let mut d = Dec::new(body);
+    let ver = d.u16()?;
+    if ver != PROTOCOL_VERSION {
+        return Err(format!("unsupported HA protocol version {ver}"));
+    }
+    let r = TransferRequest {
+        token: d.str()?,
+        leader_id: d.str()?,
+    };
+    d.finish()?;
+    Ok(r)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReply {
+    pub accepted: bool,
+    pub message: String,
+}
+
+pub fn encode_transfer_reply(r: &TransferReply) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u8(if r.accepted { 1 } else { 0 });
+    e.str(&r.message);
+    b
+}
+
+pub fn decode_transfer_reply(body: &[u8]) -> Result<TransferReply, String> {
+    let mut d = Dec::new(body);
+    let r = TransferReply {
+        accepted: d.u8()? != 0,
+        message: d.str()?,
+    };
+    d.finish()?;
+    Ok(r)
 }
 
 pub fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<std::net::TcpStream> {
