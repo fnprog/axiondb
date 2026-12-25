@@ -1,8 +1,10 @@
 //! Disk-spilling LSM storage engine: WAL-backed memtable flushed into checksummed,
 //! Bloom-filtered sorted SSTables, with full compaction on checkpoint.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use axion_hal::{crc32c, Crc32c, Environment, IoError, IoResult, StorageFile};
 use axion_wal::{inspect_wal, Wal};
@@ -30,7 +32,8 @@ const SST_ENTRY_TOMBSTONE: u8 = 0x02;
 const BLOCK_TARGET_BYTES: usize = 4096;
 const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
 const DEFAULT_AUTO_FLUSH_BYTES: usize = 4 * 1024 * 1024;
-
+const DEFAULT_SST_BLOCK_CACHE_BLOCKS: usize = 1024;
+const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deterministic compaction policy for `LsmStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,15 @@ pub struct LsmConfig {
     /// Verify every SST block checksum when opening (default loads metadata only,
     /// checking block CRCs lazily on read).
     pub verify_blocks_on_open: bool,
+    /// Maximum number of decoded SST blocks retained in the per-store block cache
+    /// (0 disables the cache). Cached blocks are immutable: each block is CRC-checked
+    /// and structurally validated once on first read, then reused until eviction,
+    /// checkpoint/compaction clear, or store reopen. External mutation of an SST file
+    /// behind an open store may be masked by already-cached blocks.
+    pub cache_blocks: usize,
+    /// Maximum total raw bytes of decoded SST blocks retained in the block cache
+    /// (0 disables the cache).
+    pub cache_bytes: usize,
 }
 
 impl Default for LsmConfig {
@@ -88,6 +100,8 @@ impl Default for LsmConfig {
             manifest_backup: false,
             sync_policy: SyncPolicy::OnFlush,
             verify_blocks_on_open: false,
+            cache_blocks: DEFAULT_SST_BLOCK_CACHE_BLOCKS,
+            cache_bytes: DEFAULT_SST_BLOCK_CACHE_BYTES,
         }
     }
 }
@@ -386,6 +400,212 @@ struct BlockMeta {
     crc: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BlockEntry {
+    key_start: u32,
+    key_len: u32,
+    val_len: u32,
+    tombstone: bool,
+}
+
+/// Immutable, CRC-validated and structurally validated SST block retained by the
+/// block cache together with its entry offset directory.
+struct CachedBlock {
+    data: Vec<u8>,
+    entries: Vec<BlockEntry>,
+}
+
+impl CachedBlock {
+    fn new(table_id: u64, data: Vec<u8>) -> IoResult<Self> {
+        let entries = parse_block_spans(table_id, &data)?;
+        Ok(Self { data, entries })
+    }
+
+    fn key(&self, entry: &BlockEntry) -> &[u8] {
+        let start = entry.key_start as usize;
+        let end = start + entry.key_len as usize;
+        &self.data[start..end]
+    }
+
+    fn value(&self, entry: &BlockEntry) -> Option<&[u8]> {
+        if entry.tombstone {
+            return None;
+        }
+        let start = entry.key_start as usize + entry.key_len as usize;
+        let end = start + entry.val_len as usize;
+        Some(&self.data[start..end])
+    }
+}
+
+fn parse_block_spans(table_id: u64, buf: &[u8]) -> IoResult<Vec<BlockEntry>> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let mut prev_key: Option<&[u8]> = None;
+    while pos < buf.len() {
+        if pos + 9 > buf.len() {
+            return Err(IoError::InvalidInput(format!(
+                "truncated SST entry header in table {table_id}"
+            )));
+        }
+        let kind = buf[pos];
+        let key_len = u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap());
+        let val_len = u32::from_le_bytes(buf[pos + 5..pos + 9].try_into().unwrap());
+        let key_start = pos + 9;
+        let key_end = key_start
+            .checked_add(key_len as usize)
+            .ok_or_else(|| IoError::InvalidInput("SST key length overflow".to_string()))?;
+        let val_end = key_end
+            .checked_add(val_len as usize)
+            .ok_or_else(|| IoError::InvalidInput("SST value length overflow".to_string()))?;
+        if val_end > buf.len() {
+            return Err(IoError::InvalidInput(format!(
+                "truncated SST entry body in table {table_id}"
+            )));
+        }
+        let key = &buf[key_start..key_end];
+        let tombstone = match kind {
+            SST_ENTRY_PUT => false,
+            SST_ENTRY_TOMBSTONE => {
+                if val_len != 0 {
+                    return Err(IoError::InvalidInput(format!(
+                        "tombstone entry has non-empty value in table {table_id}"
+                    )));
+                }
+                true
+            }
+            other => {
+                return Err(IoError::InvalidInput(format!(
+                    "unknown SST entry kind {other} in table {table_id}"
+                )))
+            }
+        };
+        if let Some(prev) = prev_key {
+            if key <= prev {
+                return Err(IoError::InvalidInput(format!(
+                    "unsorted SST entries in table {table_id}"
+                )));
+            }
+        }
+        prev_key = Some(key);
+        entries.push(BlockEntry {
+            key_start: u32::try_from(key_start)
+                .map_err(|_| IoError::InvalidInput("SST block too large".to_string()))?,
+            key_len,
+            val_len,
+            tombstone,
+        });
+        pos = val_end;
+    }
+    Ok(entries)
+}
+
+struct CacheEntry {
+    block: Arc<CachedBlock>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SstBlockCacheInner {
+    bytes: usize,
+    tick: u64,
+    entries: BTreeMap<(u64, usize), CacheEntry>,
+    lru: BTreeSet<(u64, (u64, usize))>,
+}
+
+struct SstBlockCache {
+    max_blocks: usize,
+    max_bytes: usize,
+    inner: RefCell<SstBlockCacheInner>,
+}
+
+impl SstBlockCache {
+    fn new(max_blocks: usize, max_bytes: usize) -> Self {
+        Self {
+            max_blocks,
+            max_bytes,
+            inner: RefCell::new(SstBlockCacheInner::default()),
+        }
+    }
+
+    fn disabled() -> Self {
+        Self::new(0, 0)
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_blocks > 0 && self.max_bytes > 0
+    }
+
+    fn clear(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.entries.clear();
+        inner.lru.clear();
+        inner.bytes = 0;
+        inner.tick = 0;
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize) {
+        let inner = self.inner.borrow();
+        (inner.entries.len(), inner.bytes)
+    }
+
+    fn get_block<E: Environment>(
+        &self,
+        table: &SstTable<E>,
+        idx: usize,
+    ) -> IoResult<Arc<CachedBlock>> {
+        let key = (table.id, idx);
+        if !self.enabled() {
+            let data = table.read_block_buf(idx)?;
+            return Ok(Arc::new(CachedBlock::new(table.id, data)?));
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(old_tick) = inner.entries.get(&key).map(|entry| entry.last_used) {
+                inner.tick = inner.tick.wrapping_add(1);
+                let tick = inner.tick;
+                inner.lru.remove(&(old_tick, key));
+                inner.lru.insert((tick, key));
+                let entry = inner.entries.get_mut(&key).expect("cache entry present");
+                entry.last_used = tick;
+                return Ok(entry.block.clone());
+            }
+        }
+        let data = table.read_block_buf(idx)?;
+        let block = Arc::new(CachedBlock::new(table.id, data)?);
+        let block_len = block.data.len();
+        if block_len > self.max_bytes {
+            return Ok(block);
+        }
+        let mut inner = self.inner.borrow_mut();
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.bytes -= old.block.data.len();
+            inner.lru.remove(&(old.last_used, key));
+        }
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
+        inner.bytes += block_len;
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                block: block.clone(),
+                last_used: tick,
+            },
+        );
+        inner.lru.insert((tick, key));
+        while inner.bytes > self.max_bytes || inner.entries.len() > self.max_blocks {
+            let Some(&(evict_tick, evict_key)) = inner.lru.iter().next() else {
+                break;
+            };
+            inner.lru.remove(&(evict_tick, evict_key));
+            if let Some(evicted) = inner.entries.remove(&evict_key) {
+                inner.bytes -= evicted.block.data.len();
+            }
+        }
+        Ok(block)
+    }
+}
+
 struct SstTable<E: Environment> {
     id: u64,
     path: String,
@@ -596,60 +816,17 @@ impl<E: Environment> SstTable<E> {
         buf: &[u8],
         mut on_entry: F,
     ) -> IoResult<()> {
-        let mut pos = 0usize;
-        let mut prev_key: Option<&[u8]> = None;
-        while pos < buf.len() {
-            if pos + 9 > buf.len() {
-                return Err(IoError::InvalidInput(format!(
-                    "truncated SST entry header in table {}",
-                    self.id
-                )));
-            }
-            let kind = buf[pos];
-            let key_len = u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap()) as usize;
-            let val_len = u32::from_le_bytes(buf[pos + 5..pos + 9].try_into().unwrap()) as usize;
-            pos += 9;
-            let key_end = pos
-                .checked_add(key_len)
-                .ok_or_else(|| IoError::InvalidInput("SST key length overflow".to_string()))?;
-            let val_end = key_end
-                .checked_add(val_len)
-                .ok_or_else(|| IoError::InvalidInput("SST value length overflow".to_string()))?;
-            if val_end > buf.len() {
-                return Err(IoError::InvalidInput(format!(
-                    "truncated SST entry body in table {}",
-                    self.id
-                )));
-            }
-            let key = &buf[pos..key_end];
-            let value = match kind {
-                SST_ENTRY_PUT => Some(&buf[key_end..val_end]),
-                SST_ENTRY_TOMBSTONE => {
-                    if val_len != 0 {
-                        return Err(IoError::InvalidInput(format!(
-                            "tombstone entry has non-empty value in table {}",
-                            self.id
-                        )));
-                    }
-                    None
-                }
-                other => {
-                    return Err(IoError::InvalidInput(format!(
-                        "unknown SST entry kind {other} in table {}",
-                        self.id
-                    )))
-                }
+        let entries = parse_block_spans(self.id, buf)?;
+        for entry in entries {
+            let key_start = entry.key_start as usize;
+            let key_end = key_start + entry.key_len as usize;
+            let val_end = key_end + entry.val_len as usize;
+            let key = &buf[key_start..key_end];
+            let value = if entry.tombstone {
+                None
+            } else {
+                Some(&buf[key_end..val_end])
             };
-            pos = val_end;
-            if let Some(prev_key) = prev_key {
-                if key <= prev_key {
-                    return Err(IoError::InvalidInput(format!(
-                        "unsorted SST entries in table {}",
-                        self.id
-                    )));
-                }
-            }
-            prev_key = Some(key);
             on_entry(key, value);
         }
         Ok(())
@@ -679,7 +856,17 @@ impl<E: Environment> SstTable<E> {
 
     /// Returns `None` when the key is absent from this table, or `Some(option)` where
     /// `option` is `None` for a tombstone and `Some(value)` for a live value.
+    #[cfg(test)]
     fn get_entry(&self, key: &[u8]) -> IoResult<Option<Option<Vec<u8>>>> {
+        let cache = SstBlockCache::disabled();
+        self.get_entry_cached(key, &cache)
+    }
+
+    fn get_entry_cached(
+        &self,
+        key: &[u8],
+        cache: &SstBlockCache,
+    ) -> IoResult<Option<Option<Vec<u8>>>> {
         if !bloom_may_contain(&self.bloom, key) || self.blocks.is_empty() {
             return Ok(None);
         }
@@ -693,14 +880,15 @@ impl<E: Environment> SstTable<E> {
         if key > meta.last_key.as_slice() {
             return Ok(None);
         }
-        let buf = self.read_block_buf(idx - 1)?;
-        let mut found = None;
-        self.parse_block_entries(&buf, |entry_key, value| {
-            if entry_key == key {
-                found = Some(value.map(|v| v.to_vec()));
-            }
-        })?;
-        Ok(found)
+        let block = cache.get_block(self, idx - 1)?;
+        let pos = block
+            .entries
+            .partition_point(|entry| block.key(entry) < key);
+        let entry = block
+            .entries
+            .get(pos)
+            .filter(|entry| block.key(entry) == key);
+        Ok(entry.map(|entry| block.value(entry).map(|v| v.to_vec())))
     }
 
     fn scan_range(
@@ -708,11 +896,20 @@ impl<E: Environment> SstTable<E> {
         start: &[u8],
         end: &[u8],
     ) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        let cache = SstBlockCache::disabled();
+        self.scan_range_cached(start, end, &cache)
+    }
+
+    fn scan_range_cached(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        cache: &SstBlockCache,
+    ) -> IoResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
         if start >= end {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let mut buf = Vec::new();
         for (idx, meta) in self.blocks.iter().enumerate() {
             if meta.last_key.as_slice() < start {
                 continue;
@@ -720,12 +917,17 @@ impl<E: Environment> SstTable<E> {
             if meta.first_key.as_slice() >= end {
                 break;
             }
-            self.read_block_into(idx, &mut buf)?;
-            self.parse_block_entries(&buf, |key, value| {
-                if key >= start && key < end {
-                    out.push((key.to_vec(), value.map(|v| v.to_vec())));
+            let block = cache.get_block(self, idx)?;
+            let first = block
+                .entries
+                .partition_point(|entry| block.key(entry) < start);
+            for entry in &block.entries[first..] {
+                let key = block.key(entry);
+                if key >= end {
+                    break;
                 }
-            })?;
+                out.push((key.to_vec(), block.value(entry).map(|v| v.to_vec())));
+            }
         }
         Ok(out)
     }
@@ -1170,6 +1372,7 @@ pub struct LsmStore<E: Environment> {
     memtable_bytes: usize,
     memtable: BTreeMap<MemKey, Option<Vec<u8>>>,
     tables: Vec<SstTable<E>>, // oldest -> newest
+    block_cache: SstBlockCache,
     wal: Option<Wal<E>>,
     txns: BTreeMap<u64, StoreTxn>,
     active_session: u64,
@@ -1488,55 +1691,58 @@ fn visible_range_keys<E: Environment>(
 }
 
 /// One sorted block-streaming cursor over an SST table's entries in `[start, end)`.
+/// Blocks stay owned by the shared cache as immutable `Arc`s; no per-entry copies
+/// are made while merging.
 struct SstRangeCursor<'a, E: Environment> {
     table: &'a SstTable<E>,
+    cache: &'a SstBlockCache,
     start: &'a [u8],
     end: &'a [u8],
     next_block: usize,
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    block: Option<Arc<CachedBlock>>,
     pos: usize,
-    block_buf: Vec<u8>,
 }
 
 impl<'a, E: Environment> SstRangeCursor<'a, E> {
-    fn new(table: &'a SstTable<E>, start: &'a [u8], end: &'a [u8]) -> Self {
+    fn new(
+        table: &'a SstTable<E>,
+        cache: &'a SstBlockCache,
+        start: &'a [u8],
+        end: &'a [u8],
+    ) -> Self {
         let next_block = table
             .blocks
             .partition_point(|meta| meta.last_key.as_slice() < start);
         Self {
             table,
+            cache,
             start,
             end,
             next_block,
-            entries: Vec::new(),
+            block: None,
             pos: 0,
-            block_buf: Vec::new(),
         }
     }
 
     fn refill(&mut self) -> IoResult<bool> {
-        self.entries.clear();
+        self.block = None;
         self.pos = 0;
-        while self.next_block < self.table.blocks.len() {
+        let block_count = self.table.blocks.len();
+        while self.next_block < block_count {
             let idx = self.next_block;
             let meta = &self.table.blocks[idx];
             if meta.first_key.as_slice() >= self.end {
-                self.next_block = self.table.blocks.len();
+                self.next_block = block_count;
                 return Ok(false);
             }
             self.next_block += 1;
-            self.table.read_block_into(idx, &mut self.block_buf)?;
-            let mut entries = std::mem::take(&mut self.entries);
-            entries.clear();
-            let (start, end) = (self.start, self.end);
-            let table = self.table;
-            table.parse_block_entries(&self.block_buf, |key, value| {
-                if key >= start && key < end {
-                    entries.push((key.to_vec(), value.map(|v| v.to_vec())));
-                }
-            })?;
-            self.entries = entries;
-            if !self.entries.is_empty() {
+            let block = self.cache.get_block(self.table, idx)?;
+            let first = block
+                .entries
+                .partition_point(|entry| block.key(entry) < self.start);
+            if first < block.entries.len() && block.key(&block.entries[first]) < self.end {
+                self.block = Some(block);
+                self.pos = first;
                 return Ok(true);
             }
         }
@@ -1544,20 +1750,25 @@ impl<'a, E: Environment> SstRangeCursor<'a, E> {
     }
 
     fn is_active(&self) -> bool {
-        self.pos < self.entries.len()
+        self.block.is_some()
     }
 
     fn current_key(&self) -> &[u8] {
-        self.entries[self.pos].0.as_slice()
+        let block = self.block.as_ref().expect("active cursor block");
+        block.key(&block.entries[self.pos])
     }
 
     fn current_value(&self) -> Option<&[u8]> {
-        self.entries[self.pos].1.as_deref()
+        let block = self.block.as_ref().expect("active cursor block");
+        block.value(&block.entries[self.pos])
     }
 
     fn advance(&mut self) -> IoResult<bool> {
         self.pos += 1;
-        if self.pos < self.entries.len() {
+        let has_next = self.block.as_ref().is_some_and(|block| {
+            self.pos < block.entries.len() && block.key(&block.entries[self.pos]) < self.end
+        });
+        if has_next {
             Ok(true)
         } else {
             self.refill()
@@ -1688,6 +1899,7 @@ impl<E: Environment> LsmStore<E> {
             memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k.as_slice(), v)).sum(),
             memtable,
             tables,
+            block_cache: SstBlockCache::new(config.cache_blocks, config.cache_bytes),
             wal: Some(wal),
             txns: BTreeMap::new(),
             active_session: 0,
@@ -1713,7 +1925,7 @@ impl<E: Environment> LsmStore<E> {
             return Ok(value.clone());
         }
         for table in self.tables.iter().rev() {
-            if let Some(entry) = table.get_entry(key)? {
+            if let Some(entry) = table.get_entry_cached(key, &self.block_cache)? {
                 return Ok(entry);
             }
         }
@@ -1756,7 +1968,10 @@ impl<E: Environment> LsmStore<E> {
             };
         }
         for table in self.tables.iter().rev() {
-            if let Some(entry) = table.get_entry(key).map_err(ErrT::from)? {
+            if let Some(entry) = table
+                .get_entry_cached(key, &self.block_cache)
+                .map_err(ErrT::from)?
+            {
                 return match entry {
                     Some(value) => f(&value).map(Some),
                     None => Ok(None),
@@ -1806,7 +2021,7 @@ impl<E: Environment> LsmStore<E> {
                 if !table.overlaps(start, end) {
                     continue;
                 }
-                let mut cursor = SstRangeCursor::new(table, start, end);
+                let mut cursor = SstRangeCursor::new(table, &self.block_cache, start, end);
                 if cursor.refill().map_err(ErrT::from)? {
                     cursors.push(cursor);
                 }
@@ -1818,6 +2033,18 @@ impl<E: Environment> LsmStore<E> {
                     Bound::Excluded(MemKey::from_slice(end)),
                 ))
                 .peekable();
+            if cursors.len() == 1 && mem_iter.peek().is_none() {
+                let cursor = &mut cursors[0];
+                while cursor.is_active() {
+                    if let Some(value) = cursor.current_value() {
+                        visit(cursor.current_key(), value)?;
+                    }
+                    if !cursor.advance().map_err(ErrT::from)? {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
             let mut key_buf = Vec::with_capacity(32);
             loop {
                 let has_mem = mem_iter.peek().is_some();
@@ -1936,7 +2163,7 @@ impl<E: Environment> LsmStore<E> {
             if !table.overlaps(start, end) {
                 continue;
             }
-            for (key, value) in table.scan_range(start, end)? {
+            for (key, value) in table.scan_range_cached(start, end, &self.block_cache)? {
                 merged.insert(key, value);
             }
         }
@@ -1968,7 +2195,7 @@ impl<E: Environment> LsmStore<E> {
             if !table.overlaps(start, end) {
                 continue;
             }
-            for (key, value) in table.scan_range(start, end)? {
+            for (key, value) in table.scan_range_cached(start, end, &self.block_cache)? {
                 merged.insert(key, value);
             }
         }
@@ -3272,6 +3499,9 @@ impl<E: Environment> LsmStore<E> {
         }
         self.memtable.clear();
         self.memtable_bytes = 0;
+        // SST files are immutable, but compaction/flush replaced table ids and
+        // may have removed files; drop all cached blocks to avoid stale entries.
+        self.block_cache.clear();
 
         let active_paths: std::collections::BTreeSet<String> = self
             .tables
@@ -4043,6 +4273,228 @@ mod tests {
                 let _ = table.get_entry(b"missing");
                 let _ = table.scan_range(b"", b"\xff");
             }
+        }
+    }
+
+    fn cache_test_config(cache_blocks: usize, cache_bytes: usize) -> LsmConfig {
+        LsmConfig {
+            compaction: CompactionStrategy::SizeTiered { max_tables: 16 },
+            cache_blocks,
+            cache_bytes,
+            ..LsmConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_lsm_block_cache_blocks_eviction_and_shadowing() {
+        let mut env = SimEnv::new(9401, FaultConfig::lossless());
+        let config = cache_test_config(3, 64 * 1024);
+        let mut store = LsmStore::open_with_config(&mut env, "cache_multi", config).unwrap();
+        let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        let mut batch = WriteBatch::new();
+        for i in 0..120u32 {
+            let key = format!("k:{i:04}").into_bytes();
+            let value = vec![b'a' + (i % 26) as u8; 300];
+            batch.put(key.clone(), value.clone());
+            expected.insert(key, value);
+        }
+        store.apply_batch(&batch).unwrap();
+        store.checkpoint(&mut env).unwrap();
+
+        let mut batch = WriteBatch::new();
+        for i in (0..120u32).filter(|i| i % 3 == 0) {
+            let key = format!("k:{i:04}").into_bytes();
+            let value = vec![b'z'; 280];
+            batch.put(key.clone(), value.clone());
+            expected.insert(key, value);
+        }
+        for i in (0..120u32).filter(|i| i % 7 == 0) {
+            let key = format!("k:{i:04}").into_bytes();
+            batch.delete(key.clone());
+            expected.remove(&key);
+        }
+        for i in 120..180u32 {
+            let key = format!("k:{i:04}").into_bytes();
+            let value = vec![b'q'; 260];
+            batch.put(key.clone(), value.clone());
+            expected.insert(key, value);
+        }
+        store.apply_batch(&batch).unwrap();
+        store.checkpoint(&mut env).unwrap();
+        assert_eq!(store.active_sstable_count(), 2);
+
+        let expected_rows: Vec<(Vec<u8>, Vec<u8>)> = expected
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        assert_eq!(store.scan(b"k:", b"k;").unwrap(), expected_rows);
+        assert_eq!(store.scan_committed(b"k:", b"k;").unwrap(), expected_rows);
+        let mut visited = Vec::new();
+        store
+            .scan_visit::<IoError, _>(b"k:", b"k;", |key, value| {
+                visited.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, expected_rows);
+        let (entries, bytes) = store.block_cache.stats();
+        assert!(entries > 0 && entries <= 3, "entries={entries}");
+        assert!(bytes > 0 && bytes <= 64 * 1024, "bytes={bytes}");
+
+        // Evicted blocks reload cleanly and newer SST tombstones/updates shadow older ones.
+        assert_eq!(store.scan(b"k:", b"k;").unwrap(), expected_rows);
+        assert_eq!(store.get(b"k:0000").unwrap(), None);
+        for i in (0..180u32).step_by(5) {
+            let key = format!("k:{i:04}").into_bytes();
+            assert_eq!(store.get(&key).unwrap(), expected.get(&key).cloned());
+        }
+        let (entries, bytes) = store.block_cache.stats();
+        assert!(entries > 0 && entries <= 3, "entries={entries}");
+        assert!(bytes > 0 && bytes <= 64 * 1024, "bytes={bytes}");
+    }
+
+    #[test]
+    fn test_lsm_block_cache_cleared_on_compaction_and_reopen() {
+        let mut env = SimEnv::new(9402, FaultConfig::lossless());
+        let config = LsmConfig {
+            compaction: CompactionStrategy::SizeTiered { max_tables: 2 },
+            cache_blocks: 64,
+            ..LsmConfig::default()
+        };
+        let mut store = LsmStore::open_with_config(&mut env, "cache_compact", config).unwrap();
+        let mut expected = BTreeMap::new();
+        for round in 0..2u32 {
+            let mut batch = WriteBatch::new();
+            for i in 0..50u32 {
+                let key = format!("k:{:04}:{:04}", round, i).into_bytes();
+                let value = vec![b'a' + round as u8; 200];
+                batch.put(key.clone(), value.clone());
+                expected.insert(key, value);
+            }
+            store.apply_batch(&batch).unwrap();
+            store.checkpoint(&mut env).unwrap();
+        }
+        assert_eq!(store.active_sstable_count(), 2);
+        let before_ids = store.active_sst_ids();
+        let expected_rows: Vec<(Vec<u8>, Vec<u8>)> = expected
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        assert_eq!(store.scan(b"k:", b"k;").unwrap(), expected_rows);
+        assert!(store.block_cache.stats().0 > 0);
+
+        let mut batch = WriteBatch::new();
+        for i in 0..50u32 {
+            let key = format!("k:{:04}:{:04}", 2, i).into_bytes();
+            let value = vec![b'c'; 200];
+            batch.put(key.clone(), value.clone());
+            expected.insert(key, value);
+        }
+        store.apply_batch(&batch).unwrap();
+        store.checkpoint(&mut env).unwrap();
+        let after_ids = store.active_sst_ids();
+        assert_ne!(before_ids, after_ids);
+        assert_eq!(store.block_cache.stats(), (0, 0));
+        let expected_rows: Vec<(Vec<u8>, Vec<u8>)> = expected
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        assert_eq!(store.scan(b"k:", b"k;").unwrap(), expected_rows);
+        assert!(store.block_cache.stats().0 > 0);
+        drop(store);
+
+        let reopened = LsmStore::open_with_config(&mut env, "cache_compact", config).unwrap();
+        assert_eq!(reopened.block_cache.stats(), (0, 0));
+        assert_eq!(reopened.scan(b"k:", b"k;").unwrap(), expected_rows);
+        assert!(reopened.block_cache.stats().0 > 0);
+    }
+
+    #[test]
+    fn test_lsm_block_cache_corruption_detected_on_first_read_and_verify_open() {
+        let mut env = SimEnv::new(9403, FaultConfig::lossless());
+        let config = cache_test_config(16, 64 * 1024);
+        let mut store = LsmStore::open_with_config(&mut env, "cache_corrupt", config).unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0..40u32 {
+            let key = format!("k:{i:04}").into_bytes();
+            batch.put(key, vec![b'x'; 200]);
+        }
+        store.apply_batch(&batch).unwrap();
+        store.checkpoint(&mut env).unwrap();
+
+        let path = store.tables[0].path.clone();
+        let offset = store.tables[0].blocks[0].offset;
+        let len = store.tables[0].blocks[0].len as usize;
+        let mut file = env.open_file(&path).unwrap();
+        let mut original = vec![0u8; len];
+        file.read_exact_at(offset, &mut original).unwrap();
+        let mut corrupted = original.clone();
+        corrupted[len / 2] ^= 0xff;
+        file.write_all_at(offset, &corrupted).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        assert!(store.scan(b"k:", b"k;").is_err());
+        assert_eq!(store.block_cache.stats(), (0, 0));
+        let first_key = store.tables[0].blocks[0].first_key.clone();
+        assert!(store.get(&first_key).is_err());
+        drop(store);
+
+        let verify_config = LsmConfig {
+            verify_blocks_on_open: true,
+            ..config
+        };
+        assert!(LsmStore::open_with_config(&mut env, "cache_corrupt", verify_config).is_err());
+
+        let reopened = LsmStore::open_with_config(&mut env, "cache_corrupt", config).unwrap();
+        assert_eq!(reopened.block_cache.stats(), (0, 0));
+        assert!(reopened.scan(b"k:", b"k;").is_err());
+        drop(reopened);
+
+        let mut file = env.open_file(&path).unwrap();
+        file.write_all_at(offset, &original).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let restored = LsmStore::open_with_config(&mut env, "cache_corrupt", config).unwrap();
+        assert_eq!(restored.scan(b"k:", b"k;").unwrap().len(), 40);
+    }
+
+    #[test]
+    fn test_lsm_block_cache_config_disable_and_oversized_blocks() {
+        for (case, (blocks, bytes)) in [
+            (0usize, 64 * 1024usize),
+            (64, 0),
+            (64, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut env = SimEnv::new(9410 + case as u64, FaultConfig::lossless());
+            let prefix = format!("cache_disabled_{case}");
+            let config = cache_test_config(blocks, bytes);
+            let mut store = LsmStore::open_with_config(&mut env, &prefix, config).unwrap();
+            let mut expected = Vec::new();
+            let mut batch = WriteBatch::new();
+            for i in 0..30u32 {
+                let key = format!("k:{i:04}").into_bytes();
+                let value = vec![b'v'; 180];
+                batch.put(key.clone(), value.clone());
+                expected.push((key, value));
+            }
+            store.apply_batch(&batch).unwrap();
+            store.checkpoint(&mut env).unwrap();
+            assert_eq!(store.scan(b"k:", b"k;").unwrap(), expected);
+            assert_eq!(store.get(b"k:0000").unwrap(), Some(vec![b'v'; 180]));
+            let mut visited = Vec::new();
+            store
+                .scan_visit::<IoError, _>(b"k:", b"k;", |key, value| {
+                    visited.push((key.to_vec(), value.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(visited, expected);
+            assert_eq!(store.block_cache.stats(), (0, 0));
         }
     }
 }
