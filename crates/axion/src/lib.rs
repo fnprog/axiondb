@@ -6,6 +6,8 @@
 //! profile fails closed if it requests a capability that was not compiled in.
 
 pub mod contracts;
+#[cfg(feature = "doc")]
+pub use axion_doc;
 pub mod error;
 #[cfg(feature = "graph")]
 pub mod graph_api;

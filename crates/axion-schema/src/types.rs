@@ -317,8 +317,8 @@ pub enum PartitionStrategy {
 /// Bound of one partition child table.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartitionBound {
-    Range { from: Option<Value>, to: Option<Value> },
-    List(Vec<Value>),
+    Range { from: Option<Vec<Value>>, to: Option<Vec<Value>> },
+    List(Vec<Vec<Value>>),
     Hash { modulus: u32, remainder: u32 },
 }
 

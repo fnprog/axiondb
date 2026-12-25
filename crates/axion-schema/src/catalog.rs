@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axion_hal::{crc32c, Environment};
 use axion_storage::{
+    KeyLockTable, LockMode,
     CheckpointStats, EncodedBatch, IsolationLevel, LsmConfig, LsmStore, StorageEngine,
     TransactionOverlay, WriteBatch,
 };
@@ -866,6 +867,7 @@ pub struct TableEngine<E: Environment> {
     txn_meta_cache: Option<TxnMetaCache>,
     pub(crate) sql_now_micros: i64,
     pub(crate) sql_seed_seq: u64,
+    key_locks: KeyLockTable,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -896,6 +898,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -935,6 +938,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -970,6 +974,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -1518,6 +1523,7 @@ impl<E: Environment> TableEngine<E> {
         }
         if self.store.transaction_aborted_for(session) {
             self.store.rollback_transaction_for(session);
+            self.key_locks.release_session(session);
             return Ok(());
         }
         let Some((mut overlay, bases)) = self.store.take_transaction_overlay_with_bases_for(
@@ -1557,16 +1563,21 @@ impl<E: Environment> TableEngine<E> {
         }
         match self.store.commit_transaction_with_overlay(session, overlay) {
             Ok(()) => {
+                self.key_locks.release_session(session);
                 self.finish_write()?;
                 Ok(())
             }
-            Err(err) => Err(SchemaError::Io(err)),
+            Err(err) => {
+                self.key_locks.release_session(session);
+                Err(SchemaError::Io(err))
+            }
         }
     }
 
     pub fn rollback_transaction(&mut self) -> Result<(), SchemaError> {
         let session = self.current_session;
         self.store.rollback_transaction_for(session);
+        self.key_locks.release_session(session);
         Ok(())
     }
 
@@ -2323,6 +2334,42 @@ impl<E: Environment> TableEngine<E> {
         Ok(names)
     }
 
+    /// Acquires an exclusive row-key lock for the active transaction session.
+    fn lock_transaction_row(&mut self, table_id: u32, pk: &Value) -> Result<(), SchemaError> {
+        let session = self.current_session;
+        if !self.store.transaction_active_for(session) {
+            return Ok(());
+        }
+        // Snapshot-isolated transactions keep commit-time first-committer-wins
+        // detection; eager row locks guard READ COMMITTED (last-committer-wins) writers.
+        if self.store.transaction_isolation_for(session) != IsolationLevel::ReadCommitted {
+            return Ok(());
+        }
+        let mut key = Vec::with_capacity(6);
+        key.push(b'k');
+        key.extend_from_slice(&table_id.to_be_bytes());
+        key.extend_from_slice(&encode_key_value(pk));
+        if !self.key_locks.try_acquire(session, &key, LockMode::Exclusive) {
+            return Err(SchemaError::SerializationFailure(format!(
+                "row locked by another transaction on table {table_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn lock_transaction_rows(
+        &mut self,
+        schema: &TableSchema,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        for row in rows {
+            if let Some(pk) = row.get(schema.pk_idx) {
+                self.lock_transaction_row(schema.id, pk)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_table(
         &mut self,
         name: &str,
@@ -3040,6 +3087,77 @@ impl<E: Environment> TableEngine<E> {
         result
     }
 
+    fn procedure_key(name: &str) -> Vec<u8> {
+        let mut key = b"__cat:proc:".to_vec();
+        key.extend_from_slice(name.as_bytes());
+        key
+    }
+
+    pub fn create_procedure(
+        &mut self,
+        name: &str,
+        body: &str,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), SchemaError> {
+        if body.trim().is_empty() {
+            return Err(SchemaError::ParseError(
+                "procedure body must not be empty".to_string(),
+            ));
+        }
+        let existed = self.store.get(&Self::procedure_key(name))?.is_some();
+        if existed && !replace {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ParseError(format!(
+                "procedure \"{name}\" already exists"
+            )));
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(Self::procedure_key(name), body.as_bytes().to_vec());
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn drop_procedure(&mut self, name: &str, if_exists: bool) -> Result<(), SchemaError> {
+        if self.store.get(&Self::procedure_key(name))?.is_none() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ParseError(format!(
+                "procedure \"{name}\" does not exist"
+            )));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(Self::procedure_key(name));
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn get_procedure(&self, name: &str) -> Result<Option<String>, SchemaError> {
+        let Some(bytes) = self.store.get(&Self::procedure_key(name))? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| SchemaError::CorruptCatalog("procedure body is not UTF-8".to_string()))
+    }
+
+    pub fn list_procedures(&self) -> Result<Vec<String>, SchemaError> {
+        let entries = self.store.scan(b"__cat:proc:", b"__cat:proc;")?;
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, _) in entries {
+            out.push(
+                String::from_utf8(key[b"__cat:proc:".len()..].to_vec())
+                    .map_err(|_| SchemaError::CorruptCatalog("procedure name is not UTF-8".to_string()))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn create_function(
         &mut self,
         def: FunctionDef,
@@ -3698,26 +3816,31 @@ impl<E: Environment> TableEngine<E> {
         match bound {
             PartitionBound::Range { from, to } => {
                 out.push(0);
-                for value in [from, to] {
-                    match value {
+                for tuple in [from, to] {
+                    match tuple {
                         None => out.push(0),
-                        Some(v) => {
+                        Some(values) => {
                             out.push(1);
-                            let encoded = crate::codec::encode_row(std::slice::from_ref(v));
-                            out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-                            out.extend_from_slice(&encoded);
+                            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                            for value in values {
+                                let encoded = crate::codec::encode_row(std::slice::from_ref(value));
+                                out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                                out.extend_from_slice(&encoded);
+                            }
                         }
                     }
                 }
             }
-            PartitionBound::List(values) => {
+            PartitionBound::List(rows) => {
                 out.push(1);
-                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
-                for value in values {
-                    out.push(1);
-                    let encoded = crate::codec::encode_row(std::slice::from_ref(value));
-                    out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&encoded);
+                out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for values in rows {
+                    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                    for value in values {
+                        let encoded = crate::codec::encode_row(std::slice::from_ref(value));
+                        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&encoded);
+                    }
                 }
             }
             PartitionBound::Hash { modulus, remainder } => {
@@ -3733,44 +3856,54 @@ impl<E: Environment> TableEngine<E> {
         let bad = || SchemaError::CorruptCatalog("corrupt partition bound".to_string());
         let tag = *bytes.first().ok_or_else(bad)?;
         let mut pos = 1usize;
-        let read_u32 = |bytes: &[u8], pos: &mut usize| -> Result<u32, SchemaError> {
+        fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, SchemaError> {
             if *pos + 4 > bytes.len() {
-                return Err(bad());
+                return Err(SchemaError::CorruptCatalog("corrupt partition bound".to_string()));
             }
             let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
             *pos += 4;
             Ok(v)
-        };
-        let read_value = |bytes: &[u8], pos: &mut usize| -> Result<Option<Value>, SchemaError> {
-            let present = *bytes.get(*pos).ok_or_else(bad)?;
-            *pos += 1;
-            if present == 0 {
-                return Ok(None);
+        }
+        fn read_tuple(bytes: &[u8], pos: &mut usize, opt: bool) -> Result<Option<Vec<Value>>, SchemaError> {
+            if opt {
+                let present = *bytes.get(*pos).ok_or_else(|| {
+                    SchemaError::CorruptCatalog("corrupt partition bound".to_string())
+                })?;
+                *pos += 1;
+                if present == 0 {
+                    return Ok(None);
+                }
             }
-            let len = read_u32(bytes, pos)? as usize;
-            if *pos + len > bytes.len() {
-                return Err(bad());
+            let count = read_u32(bytes, pos)? as usize;
+            let mut values = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                let len = read_u32(bytes, pos)? as usize;
+                if *pos + len > bytes.len() {
+                    return Err(SchemaError::CorruptCatalog("corrupt partition bound".to_string()));
+                }
+                let mut row = crate::codec::decode_row(&bytes[*pos..*pos + len])?;
+                *pos += len;
+                if let Some(v) = row.pop() {
+                    values.push(v);
+                }
             }
-            let mut values = crate::codec::decode_row(&bytes[*pos..*pos + len])?;
-            *pos += len;
-            Ok(values.pop())
-        };
+            Ok(Some(values))
+        }
         let bound = match tag {
             0 => {
-                let from = read_value(bytes, &mut pos)?;
-                let to = read_value(bytes, &mut pos)?;
+                let from = read_tuple(bytes, &mut pos, true)?;
+                let to = read_tuple(bytes, &mut pos, true)?;
                 PartitionBound::Range { from, to }
             }
             1 => {
                 let count = read_u32(bytes, &mut pos)? as usize;
-                let mut values = Vec::with_capacity(count.min(1024));
+                let mut rows = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    let present = read_value(bytes, &mut pos)?;
-                    if let Some(v) = present {
-                        values.push(v);
+                    if let Some(tuple) = read_tuple(bytes, &mut pos, false)? {
+                        rows.push(tuple);
                     }
                 }
-                PartitionBound::List(values)
+                PartitionBound::List(rows)
             }
             2 => {
                 let modulus = read_u32(bytes, &mut pos)?;
@@ -3786,11 +3919,18 @@ impl<E: Environment> TableEngine<E> {
         &mut self,
         table: &str,
         strategy: PartitionStrategy,
-        column: &str,
+        columns: &[String],
     ) -> Result<(), SchemaError> {
         let schema = self.get_table(table)?;
-        if schema.column_index(column).is_none() {
-            return Err(SchemaError::ColumnNotFound(column.to_string()));
+        if columns.is_empty() {
+            return Err(SchemaError::ParseError(
+                "partition key requires at least one column".to_string(),
+            ));
+        }
+        for column in columns {
+            if schema.column_index(column).is_none() {
+                return Err(SchemaError::ColumnNotFound(column.clone()));
+            }
         }
         let tag = match strategy {
             PartitionStrategy::Range => b'R',
@@ -3798,8 +3938,11 @@ impl<E: Environment> TableEngine<E> {
             PartitionStrategy::Hash => b'H',
         };
         let mut value = vec![tag];
-        value.extend_from_slice(&(column.len() as u32).to_le_bytes());
-        value.extend_from_slice(column.as_bytes());
+        value.extend_from_slice(&(columns.len() as u32).to_le_bytes());
+        for column in columns {
+            value.extend_from_slice(&(column.len() as u32).to_le_bytes());
+            value.extend_from_slice(column.as_bytes());
+        }
         let mut batch = WriteBatch::new();
         batch.put(Self::partition_parent_key(table), value);
         self.store.apply_batch_owned(batch)?;
@@ -3807,7 +3950,10 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
-    pub fn partition_parent(&self, table: &str) -> Result<Option<(PartitionStrategy, String)>, SchemaError> {
+    pub fn partition_parent(
+        &self,
+        table: &str,
+    ) -> Result<Option<(PartitionStrategy, Vec<String>)>, SchemaError> {
         let Some(bytes) = self.store.get(&Self::partition_parent_key(table))? else {
             return Ok(None);
         };
@@ -3820,15 +3966,25 @@ impl<E: Environment> TableEngine<E> {
             b'H' => PartitionStrategy::Hash,
             _ => return Err(SchemaError::CorruptCatalog("unknown partition strategy".to_string())),
         };
-        let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-        if bytes.len() < 5 + len {
-            return Err(SchemaError::CorruptCatalog("corrupt partition parent column".to_string()));
+        let count = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        let mut pos = 5usize;
+        let mut columns = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                return Err(SchemaError::CorruptCatalog("corrupt partition parent".to_string()));
+            }
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                return Err(SchemaError::CorruptCatalog("corrupt partition parent".to_string()));
+            }
+            columns.push(
+                String::from_utf8(bytes[pos..pos + len].to_vec())
+                    .map_err(|_| SchemaError::CorruptCatalog("corrupt partition column".to_string()))?,
+            );
+            pos += len;
         }
-        Ok(Some((
-            strategy,
-            String::from_utf8(bytes[5..5 + len].to_vec())
-                .map_err(|_| SchemaError::CorruptCatalog("corrupt partition column UTF-8".to_string()))?,
-        )))
+        Ok(Some((strategy, columns)))
     }
 
     pub fn create_partition(
@@ -3867,6 +4023,58 @@ impl<E: Environment> TableEngine<E> {
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(child_schema)
+    }
+
+    pub fn attach_partition(
+        &mut self,
+        parent: &str,
+        child: &str,
+        bound: PartitionBound,
+    ) -> Result<(), SchemaError> {
+        let Some((strategy, _)) = self.partition_parent(parent)? else {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{parent}\" is not partitioned"
+            )));
+        };
+        let parent_schema = self.get_table(parent)?;
+        let child_schema = self.get_table(child)?;
+        if parent_schema.columns.len() != child_schema.columns.len() {
+            return Err(SchemaError::ParseError(format!(
+                "partition \"{child}\" column count does not match parent \"{parent}\""
+            )));
+        }
+        let mut value = Vec::new();
+        value.extend_from_slice(&(parent.len() as u16).to_le_bytes());
+        value.extend_from_slice(parent.as_bytes());
+        value.push(match strategy {
+            PartitionStrategy::Range => b'R',
+            PartitionStrategy::List => b'L',
+            PartitionStrategy::Hash => b'H',
+        });
+        value.extend_from_slice(&Self::encode_partition_bound(&bound));
+        let mut batch = WriteBatch::new();
+        batch.put(Self::partition_child_key(child), value);
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn detach_partition(&mut self, parent: &str, child: &str) -> Result<(), SchemaError> {
+        let Some(attached_parent) = self.partition_child_of(child)? else {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{child}\" is not a partition"
+            )));
+        };
+        if attached_parent != parent {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{child}\" is not a partition of \"{parent}\""
+            )));
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(Self::partition_child_key(child));
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
     }
 
     pub fn partition_children(
@@ -4948,6 +5156,7 @@ impl<E: Environment> TableEngine<E> {
                 (&fallback_order, &fallback_names)
             }
         };
+        self.lock_transaction_rows(schema, &coerced_rows)?;
         if coerced_rows.len() == 1 && self.store.transaction_active_for(self.current_session) {
             self.stage_single_row_insert_in_txn(schema, &coerced_rows[0], value_order, value_names)?;
             self.finish_write()?;
@@ -5779,6 +5988,15 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
+        for ((planned_table, _), (old_row, new_row)) in &plan {
+            let schema = &schemas[planned_table];
+            if let Some(pk) = old_row.get(schema.pk_idx) {
+                self.lock_transaction_row(schema.id, pk)?;
+            }
+            if let Some(pk) = new_row.get(schema.pk_idx) {
+                self.lock_transaction_row(schema.id, pk)?;
+            }
+        }
         let mut batch = WriteBatch::new();
         let history_seq = self.allocate_history_seq(&mut batch)?;
         for schema in schemas.values() {
@@ -5898,6 +6116,7 @@ impl<E: Environment> TableEngine<E> {
         if rows.is_empty() {
             return Ok(0);
         }
+        self.lock_transaction_rows(schema, rows)?;
         let mut batch = WriteBatch::new();
         let history_seq = self.allocate_history_seq(&mut batch)?;
         for row in rows {

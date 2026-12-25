@@ -1371,7 +1371,7 @@ pub(crate) enum Stmt {
         unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         valid_time: Option<ValidTimeDef>,
-        partition_by: Option<(PartitionStrategy, String)>,
+        partition_by: Option<(PartitionStrategy, Vec<String>)>,
         partition_of: Option<(String, PartitionBound)>,
         if_not_exists: bool,
     },
@@ -1454,6 +1454,15 @@ pub(crate) enum Stmt {
         table: String,
         fk: ForeignKeyDef,
     },
+    AttachPartition {
+        table: String,
+        child: String,
+        bound: PartitionBound,
+    },
+    DetachPartition {
+        table: String,
+        child: String,
+    },
     TruncateTable {
         table: String,
     },
@@ -1495,6 +1504,19 @@ pub(crate) enum Stmt {
         body: String,
         replace: bool,
         if_not_exists: bool,
+    },
+    CreateProcedure {
+        name: String,
+        body: String,
+        replace: bool,
+        if_not_exists: bool,
+    },
+    DropProcedure {
+        name: String,
+        if_exists: bool,
+    },
+    Call {
+        name: String,
     },
     DropTrigger {
         name: String,
@@ -1707,6 +1729,13 @@ impl<'a> Parser<'a> {
         let kw = self.expect_ident()?;
         match kw.as_str() {
             "create" => self.parse_create(),
+            "call" => {
+                let name = self.expect_ident()?;
+                if self.eat(&Token::LParen) {
+                    self.expect(&Token::RParen)?;
+                }
+                Ok(Stmt::Call { name })
+            }
             "insert" => self.parse_insert(),
             "select" => self.parse_select(),
             "with" => self.parse_with(),
@@ -2086,9 +2115,28 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             });
         }
+        if self.eat_ident("procedure") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect_kw("as")?;
+            let body = match self.next() {
+                Some(Token::Str(body)) => body.clone(),
+                other => {
+                    return Err(SchemaError::ParseError(format!(
+                        "expected single-quoted procedure body after AS, got {other:?}"
+                    )))
+                }
+            };
+            return Ok(Stmt::CreateProcedure {
+                name,
+                body,
+                replace,
+                if_not_exists,
+            });
+        }
         if replace {
             return Err(SchemaError::ParseError(
-                "expected VIEW, TRIGGER, or FUNCTION after CREATE OR REPLACE".to_string(),
+                "expected VIEW, TRIGGER, FUNCTION, or PROCEDURE after CREATE OR REPLACE".to_string(),
             ));
         }
         if self.eat_ident("table") {
@@ -2099,55 +2147,7 @@ impl<'a> Parser<'a> {
                 let parent = self.expect_ident()?;
                 self.expect_kw("for")?;
                 self.expect_kw("values")?;
-                let bound = if self.eat_ident("from") {
-                    self.expect(&Token::LParen)?;
-                    let from = if self.eat_ident("minvalue") {
-                        None
-                    } else {
-                        Some(self.parse_value()?)
-                    };
-                    self.expect(&Token::RParen)?;
-                    self.expect_kw("to")?;
-                    self.expect(&Token::LParen)?;
-                    let to = if self.eat_ident("maxvalue") {
-                        None
-                    } else {
-                        Some(self.parse_value()?)
-                    };
-                    self.expect(&Token::RParen)?;
-                    PartitionBound::Range { from, to }
-                } else if self.eat_ident("in") {
-                    self.expect(&Token::LParen)?;
-                    let mut values = Vec::new();
-                    loop {
-                        values.push(self.parse_value()?);
-                        if self.eat(&Token::Comma) {
-                            continue;
-                        }
-                        break;
-                    }
-                    self.expect(&Token::RParen)?;
-                    PartitionBound::List(values)
-                } else if self.eat_ident("with") {
-                    self.expect(&Token::LParen)?;
-                    self.expect_kw("modulus")?;
-                    let modulus = match self.next().cloned() {
-                        Some(Token::Int(v)) if v > 0 => v as u32,
-                        _ => return Err(SchemaError::ParseError("MODULUS must be a positive integer".to_string())),
-                    };
-                    self.expect(&Token::Comma)?;
-                    self.expect_kw("remainder")?;
-                    let remainder = match self.next().cloned() {
-                        Some(Token::Int(v)) if v >= 0 => v as u32,
-                        _ => return Err(SchemaError::ParseError("REMAINDER must be a non-negative integer".to_string())),
-                    };
-                    self.expect(&Token::RParen)?;
-                    PartitionBound::Hash { modulus, remainder }
-                } else {
-                    return Err(SchemaError::ParseError(
-                        "expected FROM, IN, or WITH after PARTITION OF parent FOR VALUES".to_string(),
-                    ));
-                };
+                let bound = self.parse_partition_bound_values()?;
                 return Ok(Stmt::CreateTable {
                     name,
                     columns: Vec::new(),
@@ -2253,12 +2253,12 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let cols = self.parse_ident_list()?;
-                if cols.len() != 1 {
+                if cols.is_empty() {
                     return Err(SchemaError::ParseError(
-                        "partition by supports exactly one key column".to_string(),
+                        "partition by requires at least one key column".to_string(),
                     ));
                 }
-                Some((strategy, cols.into_iter().next().unwrap()))
+                Some((strategy, cols))
             } else {
                 None
             };
@@ -2512,6 +2512,77 @@ impl<'a> Parser<'a> {
         ordinal: usize,
     ) -> Result<CheckDef, SchemaError> {
         self.parse_check_clause_named(table, ordinal, None)
+    }
+
+    fn parse_partition_bound_values(&mut self) -> Result<PartitionBound, SchemaError> {
+        let parse_tuple = |parser: &mut Parser, allow_minmax: bool| -> Result<Option<Vec<Value>>, SchemaError> {
+            parser.expect(&Token::LParen)?;
+            if allow_minmax
+                && (parser.eat_ident("minvalue") || parser.eat_ident("maxvalue"))
+            {
+                parser.expect(&Token::RParen)?;
+                return Ok(None);
+            }
+            let mut values = Vec::new();
+            loop {
+                values.push(parser.parse_value()?);
+                if parser.eat(&Token::Comma) {
+                    continue;
+                }
+                break;
+            }
+            parser.expect(&Token::RParen)?;
+            Ok(Some(values))
+        };
+        if self.eat_ident("from") {
+            let from = parse_tuple(self, true)?;
+            self.expect_kw("to")?;
+            let to = parse_tuple(self, true)?;
+            return Ok(PartitionBound::Range { from, to });
+        }
+        if self.eat_ident("in") {
+            self.expect(&Token::LParen)?;
+            let mut rows = Vec::new();
+            if self.peek() == Some(&Token::LParen) {
+                loop {
+                    let tuple = parse_tuple(self, false)?.unwrap_or_default();
+                    rows.push(tuple);
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            } else {
+                loop {
+                    rows.push(vec![self.parse_value()?]);
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(PartitionBound::List(rows));
+        }
+        if self.eat_ident("with") {
+            self.expect(&Token::LParen)?;
+            self.expect_kw("modulus")?;
+            let modulus = match self.next().cloned() {
+                Some(Token::Int(v)) if v > 0 => v as u32,
+                _ => return Err(SchemaError::ParseError("MODULUS must be a positive integer".to_string())),
+            };
+            self.expect(&Token::Comma)?;
+            self.expect_kw("remainder")?;
+            let remainder = match self.next().cloned() {
+                Some(Token::Int(v)) if v >= 0 => v as u32,
+                _ => return Err(SchemaError::ParseError("REMAINDER must be a non-negative integer".to_string())),
+            };
+            self.expect(&Token::RParen)?;
+            return Ok(PartitionBound::Hash { modulus, remainder });
+        }
+        Err(SchemaError::ParseError(
+            "expected FROM, IN, or WITH after FOR VALUES".to_string(),
+        ))
     }
 
     fn parse_type_name(&mut self) -> Result<ColumnType, SchemaError> {
@@ -4096,6 +4167,19 @@ impl<'a> Parser<'a> {
             let column = self.expect_ident()?;
             return Ok(Stmt::AlterTableDropColumn { table, column });
         }
+        if self.eat_ident("attach") {
+            self.expect_kw("partition")?;
+            let child = self.expect_ident()?;
+            self.expect_kw("for")?;
+            self.expect_kw("values")?;
+            let bound = self.parse_partition_bound_values()?;
+            return Ok(Stmt::AttachPartition { table, child, bound });
+        }
+        if self.eat_ident("detach") {
+            self.expect_kw("partition")?;
+            let child = self.expect_ident()?;
+            return Ok(Stmt::DetachPartition { table, child });
+        }
         self.expect_kw("add")?;
         if self.eat_ident("constraint") {
             let name = self.expect_ident()?;
@@ -4142,21 +4226,29 @@ impl<'a> Parser<'a> {
         let is_trigger = !is_materialized_view && self.eat_ident("trigger");
         let is_view = !is_materialized_view && !is_trigger && self.eat_ident("view");
         let is_function = !is_materialized_view && !is_trigger && !is_view && self.eat_ident("function");
+        let is_procedure = !is_materialized_view
+            && !is_trigger
+            && !is_view
+            && !is_function
+            && self.eat_ident("procedure");
         let is_table = !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
+            && !is_procedure
             && self.eat_ident("table");
         let is_index = !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
+            && !is_procedure
             && !is_table
             && self.eat_ident("index");
         let is_changefeed = !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
+            && !is_procedure
             && !is_table
             && !is_index
             && self.eat_ident("changefeed");
@@ -4164,6 +4256,7 @@ impl<'a> Parser<'a> {
             && !is_trigger
             && !is_view
             && !is_function
+            && !is_procedure
             && !is_table
             && !is_index
             && !is_changefeed
@@ -4192,6 +4285,8 @@ impl<'a> Parser<'a> {
             Ok(Stmt::DropView { name, if_exists })
         } else if is_function {
             Ok(Stmt::DropFunction { name, if_exists })
+        } else if is_procedure {
+            Ok(Stmt::DropProcedure { name, if_exists })
         } else if is_table {
             Ok(Stmt::DropTable { name, if_exists })
         } else {
@@ -4964,19 +5059,30 @@ fn bind_predicates(
 }
 
 
-fn partition_hash_key(value: &Value, modulus: u32) -> u32 {
-    let bytes = crate::codec::encode_key_value(value);
+fn partition_hash_tuple(key: &[Value], modulus: u32) -> u32 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for value in key {
+        for byte in crate::codec::encode_key_value(value) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
     (hash % u64::from(modulus.max(1))) as u32
 }
 
+fn partition_tuple_cmp(a: &[Value], b: &[Value]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_value(x, y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 fn partition_child_for(
     strategy: PartitionStrategy,
-    key: &Value,
+    key: &[Value],
     children: &[(String, PartitionBound)],
 ) -> Option<String> {
     for (child, bound) in children {
@@ -4984,17 +5090,17 @@ fn partition_child_for(
             (PartitionStrategy::Range, PartitionBound::Range { from, to }) => {
                 let ge_from = from
                     .as_ref()
-                    .map_or(true, |f| cmp_value(key, f) != Ordering::Less);
+                    .map_or(true, |f| partition_tuple_cmp(key, f) != Ordering::Less);
                 let lt_to = to
                     .as_ref()
-                    .map_or(true, |t| cmp_value(key, t) == Ordering::Less);
+                    .map_or(true, |t| partition_tuple_cmp(key, t) == Ordering::Less);
                 ge_from && lt_to
             }
-            (PartitionStrategy::List, PartitionBound::List(values)) => values
+            (PartitionStrategy::List, PartitionBound::List(rows)) => rows
                 .iter()
-                .any(|v| cmp_value(key, v) == Ordering::Equal),
+                .any(|row| partition_tuple_cmp(key, row) == Ordering::Equal),
             (PartitionStrategy::Hash, PartitionBound::Hash { modulus, remainder }) => {
-                partition_hash_key(key, *modulus) == *remainder
+                partition_hash_tuple(key, *modulus) == *remainder
             }
             _ => false,
         };
@@ -5005,43 +5111,57 @@ fn partition_child_for(
     None
 }
 
-fn partition_predicate_bounds(
-    col: &str,
-    predicates: &[Predicate],
-) -> (Option<Value>, Option<(Value, bool)>, Option<(Value, bool)>) {
-    fn collect(
-        col: &str,
-        pred: &Predicate,
-        eq: &mut Option<Value>,
-        lower: &mut Option<(Value, bool)>,
-        upper: &mut Option<(Value, bool)>,
-    ) {
+#[derive(Default, Clone)]
+struct KeyBounds {
+    eq: Option<Value>,
+    lower: Option<(Value, bool)>,
+    upper: Option<(Value, bool)>,
+}
+
+fn partition_predicate_bounds(col: &str, predicates: &[Predicate]) -> KeyBounds {
+    fn collect(col: &str, pred: &Predicate, bounds: &mut KeyBounds) {
         match pred {
             Predicate::And(subs) => {
                 for sub in subs {
-                    collect(col, sub, eq, lower, upper);
+                    collect(col, sub, bounds);
                 }
             }
             Predicate::Cmp { col: c, op, val } if c == col && !val.is_null() => match op {
-                CmpOp::Eq => *eq = Some(val.clone()),
+                CmpOp::Eq => bounds.eq = Some(val.clone()),
                 CmpOp::Lt => {
-                    if upper.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less) {
-                        *upper = Some((val.clone(), false));
+                    if bounds
+                        .upper
+                        .as_ref()
+                        .map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less)
+                    {
+                        bounds.upper = Some((val.clone(), false));
                     }
                 }
                 CmpOp::Le => {
-                    if upper.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less) {
-                        *upper = Some((val.clone(), true));
+                    if bounds
+                        .upper
+                        .as_ref()
+                        .map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less)
+                    {
+                        bounds.upper = Some((val.clone(), true));
                     }
                 }
                 CmpOp::Gt => {
-                    if lower.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater) {
-                        *lower = Some((val.clone(), false));
+                    if bounds
+                        .lower
+                        .as_ref()
+                        .map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater)
+                    {
+                        bounds.lower = Some((val.clone(), false));
                     }
                 }
                 CmpOp::Ge => {
-                    if lower.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater) {
-                        *lower = Some((val.clone(), true));
+                    if bounds
+                        .lower
+                        .as_ref()
+                        .map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater)
+                    {
+                        bounds.lower = Some((val.clone(), true));
                     }
                 }
                 CmpOp::Neq => {}
@@ -5049,62 +5169,120 @@ fn partition_predicate_bounds(
             _ => {}
         }
     }
-    let mut eq = None;
-    let mut lower = None;
-    let mut upper = None;
+    let mut bounds = KeyBounds::default();
     for pred in predicates {
-        collect(col, pred, &mut eq, &mut lower, &mut upper);
+        collect(col, pred, &mut bounds);
     }
-    (eq, lower, upper)
+    bounds
+}
+
+fn value_satisfies_bounds(value: &Value, bounds: &KeyBounds) -> bool {
+    if let Some(eq) = &bounds.eq {
+        if cmp_value(value, eq) != Ordering::Equal {
+            return false;
+        }
+    }
+    if let Some((lo, inc)) = &bounds.lower {
+        let ord = cmp_value(value, lo);
+        if ord == Ordering::Less || (!*inc && ord == Ordering::Equal) {
+            return false;
+        }
+    }
+    if let Some((hi, inc)) = &bounds.upper {
+        let ord = cmp_value(value, hi);
+        if ord == Ordering::Greater || (!*inc && ord == Ordering::Equal) {
+            return false;
+        }
+    }
+    true
 }
 
 fn partition_child_may_match(
     strategy: PartitionStrategy,
-    col: &str,
+    columns: &[String],
     bound: &PartitionBound,
     predicates: &[Predicate],
 ) -> bool {
-    let (eq, lower, upper) = partition_predicate_bounds(col, predicates);
+    let key_bounds: Vec<KeyBounds> = columns
+        .iter()
+        .map(|col| partition_predicate_bounds(col, predicates))
+        .collect();
+    // Contradictory constraints on any key column can never match.
+    for bounds in &key_bounds {
+        if let Some(eq) = &bounds.eq {
+            if !value_satisfies_bounds(eq, bounds) {
+                return false;
+            }
+        }
+        if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (&bounds.lower, &bounds.upper) {
+            let ord = cmp_value(lo, hi);
+            if ord == Ordering::Greater || (ord == Ordering::Equal && !(*lo_inc && *hi_inc)) {
+                return false;
+            }
+        }
+    }
     match (strategy, bound) {
         (PartitionStrategy::Range, PartitionBound::Range { from, to }) => {
-            if let Some(val) = &eq {
-                let ge = from.as_ref().map_or(true, |f| cmp_value(val, f) != Ordering::Less);
-                let lt = to.as_ref().map_or(true, |t| cmp_value(val, t) == Ordering::Less);
+            if key_bounds.iter().all(|b| b.eq.is_some()) {
+                let tuple: Vec<Value> = key_bounds
+                    .iter()
+                    .map(|b| b.eq.clone().unwrap())
+                    .collect();
+                let ge = from
+                    .as_ref()
+                    .map_or(true, |f| partition_tuple_cmp(&tuple, f) != Ordering::Less);
+                let lt = to
+                    .as_ref()
+                    .map_or(true, |t| partition_tuple_cmp(&tuple, t) == Ordering::Less);
                 return ge && lt;
             }
-            if let (Some((lo, lo_inc)), Some(to)) = (&lower, to) {
-                let ord = cmp_value(lo, to);
-                if ord == Ordering::Greater || (ord == Ordering::Equal && !*lo_inc) {
-                    return false;
+            // Conservative single-column pruning on the leading key column.
+            if let (Some(f), Some(first)) = (from, key_bounds.first()) {
+                if let Some(from_first) = f.first() {
+                    if let Some(eq) = &first.eq {
+                        if cmp_value(eq, from_first) == Ordering::Less {
+                            return false;
+                        }
+                    }
+                    if let Some((hi, inc)) = &first.upper {
+                        let ord = cmp_value(hi, from_first);
+                        if ord == Ordering::Less || (ord == Ordering::Equal && !*inc) {
+                            return false;
+                        }
+                    }
                 }
             }
-            if let (Some((hi, hi_inc)), Some(from)) = (&upper, from) {
-                let ord = cmp_value(hi, from);
-                if ord == Ordering::Less || (ord == Ordering::Equal && !*hi_inc) {
-                    return false;
+            if let (Some(t), Some(first)) = (to, key_bounds.first()) {
+                if let Some(to_first) = t.first() {
+                    if let Some(eq) = &first.eq {
+                        if cmp_value(eq, to_first) == Ordering::Greater {
+                            return false;
+                        }
+                    }
+                    if let Some((lo, inc)) = &first.lower {
+                        let ord = cmp_value(lo, to_first);
+                        if ord == Ordering::Greater || (ord == Ordering::Equal && !*inc) {
+                            return false;
+                        }
+                    }
                 }
             }
             true
         }
-        (PartitionStrategy::List, PartitionBound::List(values)) => {
-            if let Some(val) = &eq {
-                return values.iter().any(|v| cmp_value(val, v) == Ordering::Equal);
-            }
-            values.iter().any(|v| {
-                let ge = lower.as_ref().map_or(true, |(lo, inc)| {
-                    let ord = cmp_value(v, lo);
-                    ord == Ordering::Greater || (*inc && ord == Ordering::Equal)
-                });
-                let le = upper.as_ref().map_or(true, |(hi, inc)| {
-                    let ord = cmp_value(v, hi);
-                    ord == Ordering::Less || (*inc && ord == Ordering::Equal)
-                });
-                ge && le
-            })
-        }
+        (PartitionStrategy::List, PartitionBound::List(rows)) => rows.iter().any(|row| {
+            row.len() == key_bounds.len()
+                && row
+                    .iter()
+                    .zip(&key_bounds)
+                    .all(|(value, bounds)| value_satisfies_bounds(value, bounds))
+        }),
         (PartitionStrategy::Hash, PartitionBound::Hash { modulus, remainder }) => {
-            if let Some(val) = &eq {
-                return partition_hash_key(val, *modulus) == *remainder;
+            if key_bounds.iter().all(|b| b.eq.is_some()) {
+                let tuple: Vec<Value> = key_bounds
+                    .iter()
+                    .map(|b| b.eq.clone().unwrap())
+                    .collect();
+                return partition_hash_tuple(&tuple, *modulus) == *remainder;
             }
             true
         }
@@ -8247,6 +8425,230 @@ fn bound_scalar_output_type(
 
 const MAX_UDF_DEPTH: usize = 32;
 
+#[derive(Debug, Clone)]
+enum ProcStmt {
+    Declare {
+        name: String,
+        col_type: ColumnType,
+        default: Option<ScalarArg>,
+    },
+    Assign {
+        name: String,
+        expr: ScalarArg,
+    },
+    If {
+        cond: ScalarArg,
+        then_body: Vec<ProcStmt>,
+        else_body: Vec<ProcStmt>,
+    },
+    While {
+        cond: ScalarArg,
+        body: Vec<ProcStmt>,
+    },
+    Return(ScalarArg),
+    Raise(String),
+}
+
+fn is_procedural_body(body: &str) -> bool {
+    body.trim_start()
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("begin"))
+}
+
+fn parse_proc_body(body: &str) -> Result<Vec<ProcStmt>, SchemaError> {
+    let tokens = tokenize(body)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    parser.expect_kw("begin")?;
+    let stmts = parse_proc_stmts(&mut parser, &["end"])?;
+    parser.expect_kw("end")?;
+    if parser.eat(&Token::Semicolon) {
+        // optional trailing semicolon after END
+    }
+    if parser.peek().is_some() {
+        return Err(SchemaError::ParseError(format!(
+            "unexpected token after procedural body END: {:?}",
+            parser.peek()
+        )));
+    }
+    Ok(stmts)
+}
+
+fn parse_proc_stmts(
+    parser: &mut Parser,
+    stops: &[&str],
+) -> Result<Vec<ProcStmt>, SchemaError> {
+    let mut out = Vec::new();
+    loop {
+        match parser.peek() {
+            None => break,
+            Some(Token::Semicolon) => {
+                parser.pos += 1;
+                continue;
+            }
+            Some(Token::Ident(word)) if stops.iter().any(|s| *s == word) => break,
+            _ => {}
+        }
+        out.push(parse_proc_stmt(parser)?);
+    }
+    Ok(out)
+}
+
+fn parse_proc_stmt(parser: &mut Parser) -> Result<ProcStmt, SchemaError> {
+    if parser.eat_ident("declare") {
+        let name = parser.expect_ident()?;
+        let col_type = parser.parse_type_name()?;
+        let default = if parser.eat_ident("default") || parser.eat(&Token::Eq) {
+            Some(parser.parse_scalar_arg()?)
+        } else {
+            None
+        };
+        parser.expect(&Token::Semicolon)?;
+        return Ok(ProcStmt::Declare {
+            name,
+            col_type,
+            default,
+        });
+    }
+    if parser.eat_ident("set") {
+        let name = parser.expect_ident()?;
+        parser.expect(&Token::Eq)?;
+        let expr = parser.parse_scalar_arg()?;
+        parser.expect(&Token::Semicolon)?;
+        return Ok(ProcStmt::Assign { name, expr });
+    }
+    if parser.eat_ident("if") {
+        let cond = parser.parse_scalar_arg()?;
+        parser.expect_kw("then")?;
+        let then_body = parse_proc_stmts(parser, &["else", "end"])?;
+        let else_body = if parser.eat_ident("else") {
+            parse_proc_stmts(parser, &["end"])?
+        } else {
+            Vec::new()
+        };
+        parser.expect_kw("end")?;
+        parser.expect_kw("if")?;
+        let _ = parser.eat(&Token::Semicolon);
+        return Ok(ProcStmt::If {
+            cond,
+            then_body,
+            else_body,
+        });
+    }
+    if parser.eat_ident("while") {
+        let cond = parser.parse_scalar_arg()?;
+        parser.expect_kw("do")?;
+        let body = parse_proc_stmts(parser, &["end"])?;
+        parser.expect_kw("end")?;
+        parser.expect_kw("while")?;
+        let _ = parser.eat(&Token::Semicolon);
+        return Ok(ProcStmt::While { cond, body });
+    }
+    if parser.eat_ident("return") {
+        let expr = parser.parse_scalar_arg()?;
+        parser.expect(&Token::Semicolon)?;
+        return Ok(ProcStmt::Return(expr));
+    }
+    if parser.eat_ident("raise") {
+        let _ = parser.eat_ident("exception");
+        let msg = match parser.next() {
+            Some(Token::Str(msg)) => msg.clone(),
+            other => {
+                return Err(SchemaError::ParseError(format!(
+                    "expected RAISE message string, got {other:?}"
+                )))
+            }
+        };
+        parser.expect(&Token::Semicolon)?;
+        return Ok(ProcStmt::Raise(msg));
+    }
+    Err(SchemaError::ParseError(format!(
+        "expected DECLARE, SET, IF, WHILE, RETURN, or RAISE in procedure body, got {:?}",
+        parser.peek()
+    )))
+}
+
+fn validate_proc_stmt(
+    stmt: &ProcStmt,
+    def: &FunctionDef,
+    locals: &mut Vec<(String, ColumnType)>,
+) -> Result<(), SchemaError> {
+    let allowed_def = FunctionDef {
+        name: def.name.clone(),
+        params: def
+            .params
+            .iter()
+            .cloned()
+            .chain(locals.iter().cloned())
+            .collect(),
+        return_type: def.return_type,
+        body: def.body.clone(),
+    };
+    match stmt {
+        ProcStmt::Declare {
+            name,
+            col_type,
+            default,
+        } => {
+            if let Some(expr) = default {
+                validate_body_params(expr, &allowed_def)?;
+            }
+            if locals.iter().any(|(n, _)| n == name) {
+                return Err(SchemaError::ParseError(format!(
+                    "duplicate local variable '{name}' in function '{}'",
+                    def.name
+                )));
+            }
+            locals.push((name.clone(), *col_type));
+        }
+        ProcStmt::Assign { name, expr } => {
+            if !locals.iter().any(|(n, _)| n == name) {
+                return Err(SchemaError::ParseError(format!(
+                    "SET references undeclared variable '{name}' in function '{}'",
+                    def.name
+                )));
+            }
+            validate_body_params(expr, &allowed_def)?;
+        }
+        ProcStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            validate_body_params(cond, &allowed_def)?;
+            let mut then_locals = locals.clone();
+            for s in then_body {
+                validate_proc_stmt(s, def, &mut then_locals)?;
+            }
+            let mut else_locals = locals.clone();
+            for s in else_body {
+                validate_proc_stmt(s, def, &mut else_locals)?;
+            }
+        }
+        ProcStmt::While { cond, body } => {
+            validate_body_params(cond, &allowed_def)?;
+            let mut body_locals = locals.clone();
+            for s in body {
+                validate_proc_stmt(s, def, &mut body_locals)?;
+            }
+        }
+        ProcStmt::Return(expr) => validate_body_params(expr, &allowed_def)?,
+        ProcStmt::Raise(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_proc_body(stmts: &[ProcStmt], def: &FunctionDef) -> Result<(), SchemaError> {
+    let mut locals = Vec::new();
+    for stmt in stmts {
+        validate_proc_stmt(stmt, def, &mut locals)?;
+    }
+    Ok(())
+}
+
 fn parse_body_expression(body: &str) -> Result<ScalarArg, SchemaError> {
     let tokens = tokenize(body)?;
     let mut parser = Parser {
@@ -8355,8 +8757,13 @@ fn validate_body_params(arg: &ScalarArg, def: &FunctionDef) -> Result<(), Schema
 /// built-in scalar function calls, arithmetic/CASE/CAST expressions, and calls
 /// to other registered UDFs. Bodies cannot reference table columns.
 pub(crate) fn validate_function_def(def: &FunctionDef) -> Result<(), SchemaError> {
-    let expr = parse_body_expression(&def.body)?;
-    validate_body_params(&expr, def)?;
+    if is_procedural_body(&def.body) {
+        let stmts = parse_proc_body(&def.body)?;
+        validate_proc_body(&stmts, def)?;
+    } else {
+        let expr = parse_body_expression(&def.body)?;
+        validate_body_params(&expr, def)?;
+    }
     Ok(())
 }
 
@@ -8388,6 +8795,147 @@ fn bind_body_expr(
         Ok(BoundScalarArg::Literal(values[n - 1].clone()))
     };
     bind_scalar_arg_with(arg, &mut bind_column, &mut bind_param)
+}
+
+fn eval_proc_expr(
+    expr: &ScalarArg,
+    def: &FunctionDef,
+    values: &[Value],
+    locals: &[(String, ColumnType, Value)],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+) -> Result<Value, SchemaError> {
+    let row: Vec<Value> = locals.iter().map(|(_, _, v)| v.clone()).collect();
+    let mut bind_column = |name: &str| {
+        if let Some(idx) = def.params.iter().position(|(p, _)| p == name) {
+            return Ok(BoundScalarArg::Literal(values[idx].clone()));
+        }
+        if let Some(pos) = locals.iter().position(|(n, _, _)| n == name) {
+            return Ok(BoundScalarArg::Column(pos));
+        }
+        Err(SchemaError::ParseError(format!(
+            "unknown parameter or variable '{name}' in function '{}'",
+            def.name
+        )))
+    };
+    let mut bind_param = |n: usize| {
+        if n == 0 || n > values.len() {
+            return Err(SchemaError::ParseError(format!(
+                "placeholder ${n} is out of range for function '{}'",
+                def.name
+            )));
+        }
+        Ok(BoundScalarArg::Literal(values[n - 1].clone()))
+    };
+    let bound = bind_scalar_arg_with(expr, &mut bind_column, &mut bind_param)?;
+    eval_scalar_expr(&bound, &row, funcs, depth)
+}
+
+fn proc_condition(
+    expr: &ScalarArg,
+    def: &FunctionDef,
+    values: &[Value],
+    locals: &[(String, ColumnType, Value)],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+) -> Result<Option<bool>, SchemaError> {
+    match eval_proc_expr(expr, def, values, locals, funcs, depth)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        other => Err(SchemaError::TypeMismatch {
+            expected: ColumnType::Bool,
+            got: format!("{other:?}"),
+        }),
+    }
+}
+
+fn eval_proc_stmts(
+    stmts: &[ProcStmt],
+    def: &FunctionDef,
+    values: &[Value],
+    locals: &mut Vec<(String, ColumnType, Value)>,
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+) -> Result<Option<Value>, SchemaError> {
+    for stmt in stmts {
+        match stmt {
+            ProcStmt::Declare {
+                name,
+                col_type,
+                default,
+            } => {
+                let init = match default {
+                    Some(expr) => eval_proc_expr(expr, def, values, locals, funcs, depth)?
+                        .coerce_for_column(*col_type)?,
+                    None => Value::Null,
+                };
+                locals.push((name.clone(), *col_type, init));
+            }
+            ProcStmt::Assign { name, expr } => {
+                let value = eval_proc_expr(expr, def, values, locals, funcs, depth)?;
+                let Some((_, col_type, slot)) = locals.iter_mut().find(|(n, _, _)| n == name)
+                else {
+                    return Err(SchemaError::ParseError(format!(
+                        "assignment to undeclared variable '{name}'"
+                    )));
+                };
+                *slot = value.coerce_for_column(*col_type)?;
+            }
+            ProcStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let branch = if proc_condition(cond, def, values, locals, funcs, depth)? == Some(true)
+                {
+                    then_body
+                } else {
+                    else_body
+                };
+                let mut branch_locals = locals.clone();
+                if let Some(value) =
+                    eval_proc_stmts(branch, def, values, &mut branch_locals, funcs, depth)?
+                {
+                    *locals = branch_locals;
+                    return Ok(Some(value));
+                }
+                // Propagate declarations/assignments from executed branch.
+                *locals = branch_locals;
+            }
+            ProcStmt::While { cond, body } => {
+                let mut iterations = 0usize;
+                loop {
+                    if proc_condition(cond, def, values, locals, funcs, depth)? != Some(true) {
+                        break;
+                    }
+                    iterations += 1;
+                    if iterations > 10_000 {
+                        return Err(SchemaError::ParseError(format!(
+                            "WHILE loop in function '{}' exceeded 10000 iterations",
+                            def.name
+                        )));
+                    }
+                    let mut loop_locals = locals.clone();
+                    if let Some(value) =
+                        eval_proc_stmts(body, def, values, &mut loop_locals, funcs, depth)?
+                    {
+                        *locals = loop_locals;
+                        return Ok(Some(value));
+                    }
+                    *locals = loop_locals;
+                }
+            }
+            ProcStmt::Return(expr) => {
+                return Ok(Some(eval_proc_expr(
+                    expr, def, values, locals, funcs, depth,
+                )?));
+            }
+            ProcStmt::Raise(msg) => {
+                return Err(SchemaError::ParseError(format!("RAISE: {msg}")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 trait ScalarSubqueryEvaluator {
@@ -8983,9 +9531,23 @@ fn eval_scalar_with_context(
         for arg in args {
             values.push(eval_scalar_expr_inner(arg, row, funcs, depth, aggs, subq)?);
         }
-        let body = parse_body_expression(&def.body)?;
-        let bound = bind_body_expr(&body, &def, &values)?;
-        let result = eval_scalar_expr(&bound, &[], funcs, depth + 1)?;
+        let result = if is_procedural_body(&def.body) {
+            let stmts = parse_proc_body(&def.body)?;
+            let mut locals = Vec::new();
+            match eval_proc_stmts(&stmts, &def, &values, &mut locals, funcs, depth + 1)? {
+                Some(value) => value,
+                None => {
+                    return Err(SchemaError::ParseError(format!(
+                        "function '{}' completed without RETURN",
+                        def.name
+                    )))
+                }
+            }
+        } else {
+            let body = parse_body_expression(&def.body)?;
+            let bound = bind_body_expr(&body, &def, &values)?;
+            eval_scalar_expr(&bound, &[], funcs, depth + 1)?
+        };
         return result
             .coerce_for_column(def.return_type)
             .map_err(|_| SchemaError::TypeMismatch {
@@ -10338,6 +10900,260 @@ impl<E: Environment> TableEngine<E> {
         }
         self.table_row_count_by_schema(schema)
             .unwrap_or(loaded_rows as u64)
+    }
+
+    fn exec_partition_aggregate(
+        &mut self,
+        schema: &TableSchema,
+        children: &[String],
+        predicates: &[Predicate],
+        projection: &Projection,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        filters: &[RowFilter],
+    ) -> Result<QueryResult, SchemaError> {
+        struct ParentAgg {
+            kind: AggKind,
+            args: Vec<ScalarArg>,
+            alias: Option<String>,
+        }
+        let mut specs: Vec<ParentAgg> = Vec::new();
+        let Projection::Items(items) = projection else {
+            return Err(SchemaError::ParseError(
+                "partitioned parent aggregate queries require explicit aggregate items".to_string(),
+            ));
+        };
+        for item in items {
+            match item {
+                SelectItem::Expr {
+                    expr: ScalarArg::Aggregate { func, args },
+                    alias,
+                } => specs.push(ParentAgg {
+                    kind: *func,
+                    args: args.clone(),
+                    alias: alias.clone(),
+                }),
+                SelectItem::Aggregate { func, alias } => {
+                    let (kind, args) = match func {
+                        WindowFunc::CountStar => (AggKind::CountStar, Vec::new()),
+                        WindowFunc::Count(c) => {
+                            (AggKind::Count, vec![ScalarArg::Column(c.clone())])
+                        }
+                        WindowFunc::Sum(c) => {
+                            (AggKind::Sum, vec![ScalarArg::Column(c.clone())])
+                        }
+                        WindowFunc::Min(c) => {
+                            (AggKind::Min, vec![ScalarArg::Column(c.clone())])
+                        }
+                        WindowFunc::Max(c) => {
+                            (AggKind::Max, vec![ScalarArg::Column(c.clone())])
+                        }
+                        WindowFunc::Avg(c) => {
+                            (AggKind::Avg, vec![ScalarArg::Column(c.clone())])
+                        }
+                        WindowFunc::RowNumber | WindowFunc::Rank => {
+                            return Err(SchemaError::ParseError(
+                                "window functions are not supported on partitioned parents"
+                                    .to_string(),
+                            ))
+                        }
+                    };
+                    specs.push(ParentAgg {
+                        kind,
+                        args,
+                        alias: alias.clone(),
+                    });
+                }
+                _ => {
+                    return Err(SchemaError::ParseError(
+                        "partitioned parent aggregate queries may only project aggregate items"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+        let mut all_rows: Vec<Vec<Value>> = Vec::new();
+        for child in children {
+            let stmt = Stmt::Select {
+                projection: Projection::All,
+                table: child.clone(),
+                alias: None,
+                as_of: None,
+                valid_time: None,
+                joins: Vec::new(),
+                predicates: predicates.to_vec(),
+                group_by: Vec::new(),
+                having: Vec::new(),
+                distinct: false,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+            match self.exec_stmt(stmt, filters)? {
+                QueryResult::Rows { rows, .. } => all_rows.extend(rows),
+                _ => {}
+            }
+        }
+        let funcs = self.all_functions_map()?;
+        let joined = join_columns_from_schema(schema, &schema.name);
+        let mut columns: Vec<(String, ColumnType)> = Vec::with_capacity(specs.len());
+        let mut row: Vec<Value> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let bound_args = if spec.args.is_empty() {
+                Vec::new()
+            } else {
+                bind_scalar_args(&spec.args, &joined)?
+            };
+            let eval_arg0 = |row: &[Value], funcs: &BTreeMap<String, FunctionDef>| -> Result<Value, SchemaError> {
+                if bound_args.is_empty() {
+                    return Ok(Value::Null);
+                }
+                eval_scalar_expr(&bound_args[0], row, funcs, 0)
+            };
+            let value = match spec.kind {
+                AggKind::CountStar => Value::Int(all_rows.len() as i64),
+                AggKind::Count => {
+                    let mut count = 0i64;
+                    for r in &all_rows {
+                        if !eval_arg0(r, &funcs)?.is_null() {
+                            count += 1;
+                        }
+                    }
+                    Value::Int(count)
+                }
+                AggKind::CountDistinct => {
+                    let mut seen = BTreeSet::new();
+                    for r in &all_rows {
+                        let v = eval_arg0(r, &funcs)?;
+                        if !v.is_null() {
+                            seen.insert(crate::codec::encode_key_value(&v));
+                        }
+                    }
+                    Value::Int(seen.len() as i64)
+                }
+                AggKind::Sum => {
+                    let mut acc: Option<Value> = None;
+                    for r in &all_rows {
+                        let v = eval_arg0(r, &funcs)?;
+                        if v.is_null() {
+                            continue;
+                        }
+                        acc = Some(match (acc, v) {
+                            (None, v) => v,
+                            (Some(Value::Int(a)), Value::Int(b)) => Value::Int(a + b),
+                            (Some(Value::Float(a)), Value::Float(b)) => Value::Float(a + b),
+                            (Some(Value::Int(a)), Value::Float(b)) => Value::Float(a as f64 + b),
+                            (Some(Value::Float(a)), Value::Int(b)) => Value::Float(a + b as f64),
+                            (Some(other), _) => {
+                                return Err(SchemaError::TypeMismatch {
+                                    expected: ColumnType::Float,
+                                    got: format!("{other:?}"),
+                                })
+                            }
+                        });
+                    }
+                    acc.unwrap_or(Value::Null)
+                }
+                AggKind::Min | AggKind::Max => {
+                    let mut best: Option<Value> = None;
+                    for r in &all_rows {
+                        let v = eval_arg0(r, &funcs)?;
+                        if v.is_null() {
+                            continue;
+                        }
+                        best = Some(match best {
+                            None => v,
+                            Some(cur) => {
+                                let ord = cmp_value(&v, &cur);
+                                let take = if matches!(spec.kind, AggKind::Min) {
+                                    ord == Ordering::Less
+                                } else {
+                                    ord == Ordering::Greater
+                                };
+                                if take { v } else { cur }
+                            }
+                        });
+                    }
+                    best.unwrap_or(Value::Null)
+                }
+                AggKind::Avg => {
+                    let mut sum = 0.0f64;
+                    let mut count = 0usize;
+                    for r in &all_rows {
+                        let v = eval_arg0(r, &funcs)?;
+                        if v.is_null() {
+                            continue;
+                        }
+                        let num = match v {
+                            Value::Int(i) => i as f64,
+                            Value::Float(f) => f,
+                            other => {
+                                return Err(SchemaError::TypeMismatch {
+                                    expected: ColumnType::Float,
+                                    got: format!("{other:?}"),
+                                })
+                            }
+                        };
+                        sum += num;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(sum / count as f64)
+                    }
+                }
+            };
+            let col_type = match &value {
+                Value::Int(_) => ColumnType::Int,
+                Value::Float(_) => ColumnType::Float,
+                Value::Bool(_) => ColumnType::Bool,
+                Value::Text(_) => ColumnType::Text,
+                Value::Blob(_) => ColumnType::Blob,
+                Value::Date(_) => ColumnType::Date,
+                Value::Timestamp(_) => ColumnType::Timestamp,
+                Value::TimestampTz(_) => ColumnType::TimestampTz,
+                Value::Uuid(_) => ColumnType::Uuid,
+                Value::Jsonb(_) => ColumnType::Jsonb,
+                Value::Array(_) => ColumnType::Array,
+                Value::Inet(_) => ColumnType::Inet,
+                Value::Null => match spec.kind {
+                    AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => ColumnType::Int,
+                    AggKind::Avg => ColumnType::Float,
+                    _ => match spec.args.first() {
+                        Some(ScalarArg::Column(name)) => schema
+                            .column_index(name)
+                            .map(|i| schema.columns[i].col_type)
+                            .unwrap_or(ColumnType::Text),
+                        _ => ColumnType::Text,
+                    },
+                },
+            };
+            let name = spec
+                .alias
+                .unwrap_or_else(|| spec.kind.name().to_string());
+            columns.push((name, col_type));
+            row.push(value);
+        }
+        let mut rows = vec![row];
+        let offset_n = offset.unwrap_or(0);
+        let rows = if offset_n >= rows.len() {
+            Vec::new()
+        } else if offset_n > 0 {
+            rows.split_off(offset_n)
+        } else {
+            rows
+        };
+        let rows = match limit {
+            Some(0) => Vec::new(),
+            Some(n) if n < rows.len() => rows.into_iter().take(n).collect(),
+            _ => rows,
+        };
+        Ok(QueryResult::Rows {
+            columns,
+            rows,
+            plan: ScanPlan::FullTableScan,
+        })
     }
 
     fn fetch_candidates(
@@ -14033,12 +14849,48 @@ impl<E: Environment> TableEngine<E> {
                         valid_time,
                         if_not_exists,
                     )?;
-                    if let Some((strategy, column)) = partition_by {
-                        self.mark_partitioned_table(&name, strategy, &column)?;
+                    if let Some((strategy, columns)) = partition_by {
+                        self.mark_partitioned_table(&name, strategy, &columns)?;
                     }
                 }
                 Ok(QueryResult::Command {
                     tag: "CREATE TABLE".to_string(),
+                })
+            }
+            Stmt::CreateProcedure {
+                name,
+                body,
+                replace,
+                if_not_exists,
+            } => {
+                self.create_procedure(&name, &body, replace, if_not_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "CREATE PROCEDURE".to_string(),
+                })
+            }
+            Stmt::DropProcedure { name, if_exists } => {
+                self.drop_procedure(&name, if_exists)?;
+                Ok(QueryResult::Command {
+                    tag: "DROP PROCEDURE".to_string(),
+                })
+            }
+            Stmt::Call { name } => {
+                let Some(body) = self.get_procedure(&name)? else {
+                    return Err(SchemaError::ParseError(format!(
+                        "procedure \"{name}\" does not exist"
+                    )));
+                };
+                if self.trigger_depth >= crate::catalog::MAX_TRIGGER_DEPTH {
+                    return Err(SchemaError::ParseError(
+                        "procedure recursion limit exceeded".to_string(),
+                    ));
+                }
+                self.trigger_depth += 1;
+                let result = self.execute_sql_with_row_filters(&body, filters);
+                self.trigger_depth -= 1;
+                result?;
+                Ok(QueryResult::Command {
+                    tag: "CALL".to_string(),
                 })
             }
             Stmt::CreateIndex {
@@ -14198,10 +15050,15 @@ impl<E: Environment> TableEngine<E> {
                         }
                     }
                 }
-                if let Some((strategy, part_col)) = self.partition_parent(&table)? {
-                    let key_idx = schema
-                        .column_index(&part_col)
-                        .ok_or_else(|| SchemaError::ColumnNotFound(part_col.clone()))?;
+                if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
+                    let mut key_idxs = Vec::with_capacity(part_cols.len());
+                    for col in &part_cols {
+                        key_idxs.push(
+                            schema
+                                .column_index(col)
+                                .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?,
+                        );
+                    }
                     let children = self.partition_children(&table)?;
                     if children.is_empty() {
                         return Err(SchemaError::ParseError(format!(
@@ -14210,8 +15067,8 @@ impl<E: Environment> TableEngine<E> {
                     }
                     let mut by_child: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
                     for row in mapped_rows {
-                        let key = &row[key_idx];
-                        let Some(child) = partition_child_for(strategy, key, &children) else {
+                        let key: Vec<Value> = key_idxs.iter().map(|&i| row[i].clone()).collect();
+                        let Some(child) = partition_child_for(strategy, &key, &children) else {
                             return Err(SchemaError::ParseError(format!(
                                 "no partition of \"{table}\" matches key {key:?}"
                             )));
@@ -14405,18 +15262,20 @@ impl<E: Environment> TableEngine<E> {
                 limit,
                 offset,
             } => {
-                if let Some((strategy, part_col)) = self.partition_parent(&table)? {
+                if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
+                    let has_aggregate = projection_has_aggregate(&projection);
                     if !joins.is_empty()
                         || !group_by.is_empty()
                         || !having.is_empty()
                         || distinct
                         || as_of.is_some()
                         || valid_time.is_some()
-                        || projection_has_aggregate(&projection)
-                        || order_by.iter().any(|(key, _)| key_expr_has_aggregate(key))
+                        || (!order_by.is_empty()
+                            && (has_aggregate
+                                || order_by.iter().any(|(key, _)| key_expr_has_aggregate(key))))
                     {
                         return Err(SchemaError::ParseError(
-                            "partitioned parent queries support simple scans without aggregates, joins, grouping, DISTINCT, or temporal clauses".to_string(),
+                            "partitioned parent queries support simple scans/global aggregates without joins, GROUP BY, HAVING, DISTINCT, or temporal clauses".to_string(),
                         ));
                     }
                     let children = self.partition_children(&table)?;
@@ -14425,10 +15284,29 @@ impl<E: Environment> TableEngine<E> {
                             "partitioned table \"{table}\" has no partitions"
                         )));
                     }
+                    if has_aggregate {
+                        let schema = self.get_table(&table)?;
+                        let chosen: Vec<String> = children
+                            .iter()
+                            .filter(|(_, bound)| {
+                                partition_child_may_match(strategy, &part_cols, bound, &predicates)
+                            })
+                            .map(|(child, _)| child.clone())
+                            .collect();
+                        return self.exec_partition_aggregate(
+                            &schema,
+                            &chosen,
+                            &predicates,
+                            &projection,
+                            limit,
+                            offset,
+                            filters,
+                        );
+                    }
                     let mut chosen: Vec<String> = children
                         .iter()
                         .filter(|(_, bound)| {
-                            partition_child_may_match(strategy, &part_col, bound, &predicates)
+                            partition_child_may_match(strategy, &part_cols, bound, &predicates)
                         })
                         .map(|(child, _)| child.clone())
                         .collect();
@@ -14845,6 +15723,36 @@ impl<E: Environment> TableEngine<E> {
                 assignments,
                 predicates,
             } => {
+                if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
+                    let children = self.partition_children(&table)?;
+                    if children.is_empty() {
+                        return Err(SchemaError::ParseError(format!(
+                            "partitioned table \"{table}\" has no partitions"
+                        )));
+                    }
+                    let mut updated = 0usize;
+                    for (child, bound) in &children {
+                        if !partition_child_may_match(strategy, &part_cols, bound, &predicates) {
+                            continue;
+                        }
+                        let result = self.exec_stmt(
+                            Stmt::Update {
+                                table: child.clone(),
+                                assignments: assignments.clone(),
+                                predicates: predicates.clone(),
+                            },
+                            filters,
+                        )?;
+                        if let QueryResult::Command { tag } = &result {
+                            if let Some(n) = tag.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok()) {
+                                updated += n;
+                            }
+                        }
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("UPDATE {updated}"),
+                    });
+                }
                 let schema = self.get_table(&table)?;
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
@@ -14926,6 +15834,35 @@ impl<E: Environment> TableEngine<E> {
                 })
             }
             Stmt::Delete { table, predicates } => {
+                if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
+                    let children = self.partition_children(&table)?;
+                    if children.is_empty() {
+                        return Err(SchemaError::ParseError(format!(
+                            "partitioned table \"{table}\" has no partitions"
+                        )));
+                    }
+                    let mut deleted = 0usize;
+                    for (child, bound) in &children {
+                        if !partition_child_may_match(strategy, &part_cols, bound, &predicates) {
+                            continue;
+                        }
+                        let result = self.exec_stmt(
+                            Stmt::Delete {
+                                table: child.clone(),
+                                predicates: predicates.clone(),
+                            },
+                            filters,
+                        )?;
+                        if let QueryResult::Command { tag } = &result {
+                            if let Some(n) = tag.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok()) {
+                                deleted += n;
+                            }
+                        }
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("DELETE {deleted}"),
+                    });
+                }
                 let schema = self.get_table(&table)?;
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
@@ -15012,6 +15949,18 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::AlterTableAddForeignKey { table, fk } => {
                 self.alter_table_add_foreign_key(&table, fk)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::AttachPartition { table, child, bound } => {
+                self.attach_partition(&table, &child, bound)?;
+                Ok(QueryResult::Command {
+                    tag: "ALTER TABLE".to_string(),
+                })
+            }
+            Stmt::DetachPartition { table, child } => {
+                self.detach_partition(&table, &child)?;
                 Ok(QueryResult::Command {
                     tag: "ALTER TABLE".to_string(),
                 })

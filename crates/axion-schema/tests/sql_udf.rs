@@ -197,6 +197,73 @@ fn udf_arity_type_and_body_validation() {
 }
 
 #[test]
+fn procedural_function_bodies_support_declare_set_if_while_return_and_raise() {
+    let mut env = SimEnv::new(4105, FaultConfig::lossless());
+    let mut engine = udf_engine(&mut env);
+    let bad = engine
+        .execute_sql("CREATE FUNCTION broken(x INT) RETURNS INT AS 'BEGIN DECLARE a INT DEFAULT 1; SET b = 2; RETURN x; END';")
+        .unwrap_err();
+    assert!(matches!(bad, SchemaError::ParseError(_)));
+    engine
+        .execute_sql(
+            "CREATE FUNCTION classify(x INT) RETURNS TEXT AS 'BEGIN
+                DECLARE label TEXT DEFAULT ''small'';
+                IF x > 10 THEN
+                    SET label = ''big'';
+                ELSE
+                    IF x < 0 THEN
+                        SET label = ''neg'';
+                    END IF;
+                END IF;
+                RETURN UPPER(label);
+             END';
+             CREATE FUNCTION sum_to(n INT) RETURNS INT AS 'BEGIN
+                DECLARE i INT DEFAULT 0;
+                DECLARE total INT DEFAULT 0;
+                WHILE i < n DO
+                    SET total = total + i;
+                    SET i = i + 1;
+                END WHILE;
+                RETURN total;
+             END';
+             CREATE FUNCTION fail(x INT) RETURNS INT AS 'BEGIN
+                IF x = 0 THEN
+                    RAISE ''zero not allowed'';
+                END IF;
+                RETURN x;
+             END';",
+        )
+        .unwrap();
+    let result = engine
+        .execute_sql("SELECT classify(5), classify(20), classify(-1) FROM t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(
+        rows(&result[0]),
+        &vec![vec![
+            Value::Text("SMALL".into()),
+            Value::Text("BIG".into()),
+            Value::Text("NEG".into()),
+        ]]
+    );
+    let result = engine
+        .execute_sql("SELECT sum_to(5) FROM t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(rows(&result[0]), &vec![vec![Value::Int(10)]]);
+    let err = engine
+        .execute_sql("SELECT fail(0) FROM t WHERE id = 1;")
+        .unwrap_err();
+    assert!(matches!(err, SchemaError::ParseError(_)));
+    let result = engine
+        .execute_sql("SELECT fail(7) FROM t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(rows(&result[0]), &vec![vec![Value::Int(7)]]);
+    let bad = engine
+        .execute_sql("CREATE FUNCTION bad(x INT) RETURNS INT AS 'BEGIN SET y = 1; RETURN x; END';")
+        .unwrap_err();
+    assert!(matches!(bad, SchemaError::ParseError(_)));
+}
+
+#[test]
 fn udf_recursion_guard_reports_error_and_recovers() {
     let mut env = SimEnv::new(4104, FaultConfig::lossless());
     let mut engine = udf_engine(&mut env);

@@ -72,6 +72,8 @@ fn validation_tracks_compiled_features() {
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
             CapabilityId::Graph => cfg!(feature = "graph"),
+            CapabilityId::Doc => cfg!(feature = "doc"),
+            CapabilityId::Lakehouse => cfg!(feature = "analytics"),
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
         };
         assert_eq!(id.compiled(), expected_compiled);

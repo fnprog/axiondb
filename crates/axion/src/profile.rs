@@ -21,6 +21,8 @@ pub enum CapabilityId {
     Sync,
     Ha,
     Graph,
+    Doc,
+    Lakehouse,
     Cluster,
 }
 
@@ -31,7 +33,7 @@ const DEPS_CLUSTER: &[CapabilityId] = &[CapabilityId::Server, CapabilityId::Ha];
 
 impl CapabilityId {
     /// Canonical registry order.
-    pub const ALL: [CapabilityId; 9] = [
+    pub const ALL: [CapabilityId; 11] = [
         CapabilityId::Embedded,
         CapabilityId::SqlHttp,
         CapabilityId::Server,
@@ -40,6 +42,8 @@ impl CapabilityId {
         CapabilityId::Sync,
         CapabilityId::Ha,
         CapabilityId::Graph,
+        CapabilityId::Doc,
+        CapabilityId::Lakehouse,
         CapabilityId::Cluster,
     ];
 
@@ -53,6 +57,8 @@ impl CapabilityId {
             CapabilityId::Sync => "sync",
             CapabilityId::Ha => "ha",
             CapabilityId::Graph => "graph",
+            CapabilityId::Doc => "doc",
+            CapabilityId::Lakehouse => "lakehouse",
             CapabilityId::Cluster => "cluster",
         }
     }
@@ -71,7 +77,9 @@ impl CapabilityId {
             | CapabilityId::Search
             | CapabilityId::Sync
             | CapabilityId::Ha
-            | CapabilityId::Graph => DEPS_EMBEDDED,
+            | CapabilityId::Graph
+            | CapabilityId::Doc
+            | CapabilityId::Lakehouse => DEPS_EMBEDDED,
             CapabilityId::Server => DEPS_SERVER,
             CapabilityId::Cluster => DEPS_CLUSTER,
         }
@@ -88,6 +96,8 @@ impl CapabilityId {
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
             CapabilityId::Graph => cfg!(feature = "graph"),
+            CapabilityId::Doc => cfg!(feature = "doc"),
+            CapabilityId::Lakehouse => cfg!(feature = "analytics"),
             // Cluster composes the server frontends with HA replication; there
             // is no separate enable-all feature.
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
@@ -109,6 +119,8 @@ impl CapabilityId {
                 CapabilityId::Sync => "Local-first sync authority/replica state machines",
                 CapabilityId::Ha => "Synchronous HA replication and fencing adapter",
                 CapabilityId::Graph => "Deterministic property graph, CSR adjacency, and graph algorithms",
+                CapabilityId::Doc => "Embedded JSONB document store with path indexes and auto IDs",
+                CapabilityId::Lakehouse => "Local/HTTP lakehouse branch/tag/time-travel capability",
                 CapabilityId::Cluster => "Scale-out cluster composition (server + HA, planned)",
             },
             dependencies: self.dependencies(),
@@ -121,6 +133,8 @@ impl CapabilityId {
                 CapabilityId::Sync => Some("sync"),
                 CapabilityId::Ha => Some("ha"),
                 CapabilityId::Graph => Some("graph"),
+                CapabilityId::Doc => Some("doc"),
+                CapabilityId::Lakehouse => Some("analytics"),
                 CapabilityId::Cluster => Some("server+ha"),
             },
             status: match self {
@@ -130,7 +144,10 @@ impl CapabilityId {
                 | CapabilityId::Search
                 | CapabilityId::Sync
                 | CapabilityId::Ha => CapabilityStatus::Stable,
-                CapabilityId::Analytics | CapabilityId::Graph => CapabilityStatus::Experimental,
+                CapabilityId::Analytics
+                | CapabilityId::Graph
+                | CapabilityId::Doc
+                | CapabilityId::Lakehouse => CapabilityStatus::Experimental,
                 CapabilityId::Cluster => CapabilityStatus::Planned,
             },
             compiled: self.compiled(),
