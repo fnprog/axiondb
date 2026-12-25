@@ -328,7 +328,7 @@ fn sql_kw_eq(word: &[u8], expected: &str) -> bool {
 /// Parses the literal/multi-row `INSERT INTO t VALUES (...)` shape directly
 /// from the SQL bytes, bypassing token/AST allocation. Returns `None` for any
 /// shape outside this fast path so the full tokenizer/parser handles it.
-fn parse_fast_insert_header(sql: &str, pos: &mut usize) -> Option<String> {
+fn parse_fast_insert_header<'a>(sql: &'a str, pos: &mut usize) -> Option<&'a str> {
     let bytes = sql.as_bytes();
     skip_sql_ws(bytes, pos);
     let kw = scan_sql_ident(bytes, pos)?;
@@ -342,13 +342,7 @@ fn parse_fast_insert_header(sql: &str, pos: &mut usize) -> Option<String> {
     }
     skip_sql_ws(bytes, pos);
     let table = scan_sql_ident(bytes, pos)?;
-    let table = std::str::from_utf8(table).ok()?.to_ascii_lowercase();
-    skip_sql_ws(bytes, pos);
-    let values = scan_sql_ident(bytes, pos)?;
-    if !sql_kw_eq(values, "values") {
-        return None;
-    }
-    Some(table)
+    std::str::from_utf8(table).ok()
 }
 
 fn parse_fast_text_literal(sql: &str, pos: &mut usize) -> Option<Value> {
@@ -458,6 +452,56 @@ fn parse_fast_value(sql: &str, pos: &mut usize) -> Option<Value> {
             }
         }
         _ => None,
+    }
+}
+
+fn parse_fast_column_list(
+    sql: &str,
+    pos: &mut usize,
+    schema: &TableSchema,
+) -> Option<Vec<usize>> {
+    let bytes = sql.as_bytes();
+    skip_sql_ws(bytes, pos);
+    if bytes.get(*pos) != Some(&b'(') {
+        return None;
+    }
+    *pos += 1;
+    let mut indices = Vec::with_capacity(schema.columns.len());
+    loop {
+        skip_sql_ws(bytes, pos);
+        let name = scan_sql_ident(bytes, pos)?;
+        let name = std::str::from_utf8(name).ok()?;
+        let idx = schema.column_index(name)?;
+        if schema.columns[idx].generated.is_some() || indices.contains(&idx) {
+            return None;
+        }
+        indices.push(idx);
+        skip_sql_ws(bytes, pos);
+        match bytes.get(*pos) {
+            Some(b',') => {
+                *pos += 1;
+            }
+            Some(b')') => {
+                *pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_sql_ws(bytes, pos);
+    let values = scan_sql_ident(bytes, pos)?;
+    if !sql_kw_eq(values, "values") {
+        return None;
+    }
+    Some(indices)
+}
+
+fn parse_fast_insert_values_keyword(sql: &str, pos: &mut usize) -> bool {
+    let bytes = sql.as_bytes();
+    skip_sql_ws(bytes, pos);
+    match scan_sql_ident(bytes, pos) {
+        Some(word) => sql_kw_eq(word, "values"),
+        None => false,
     }
 }
 
@@ -7599,15 +7643,62 @@ impl<E: Environment> TableEngine<E> {
 
     fn try_exec_fast_insert(&mut self, sql: &str) -> Option<Result<QueryResult, SchemaError>> {
         let mut pos = 0usize;
-        let table = parse_fast_insert_header(sql, &mut pos)?;
-        let schema = match self.table_schema(&table) {
+        let table_raw = parse_fast_insert_header(sql, &mut pos)?;
+        let mut lower_buf = [0u8; 64];
+        let table_lower = if table_raw.len() <= lower_buf.len() {
+            let dst = &mut lower_buf[..table_raw.len()];
+            dst.copy_from_slice(table_raw.as_bytes());
+            dst.make_ascii_lowercase();
+            std::str::from_utf8(dst).ok()?
+        } else {
+            return None;
+        };
+        let schema = match self.table_schema(table_lower) {
             Ok(Some(schema)) => schema,
             _ => return None,
         };
         if schema.columns.iter().any(|col| col.generated.is_some()) {
             return None;
         }
-        let rows = parse_fast_insert_rows(sql, &mut pos, schema.columns.len())?;
+        let bytes = sql.as_bytes();
+        skip_sql_ws(bytes, &mut pos);
+        let col_indices = if bytes.get(pos) == Some(&b'(') {
+            Some(parse_fast_column_list(sql, &mut pos, &schema)?)
+        } else {
+            if !parse_fast_insert_values_keyword(sql, &mut pos) {
+                return None;
+            }
+            None
+        };
+        let expected = col_indices
+            .as_ref()
+            .map_or(schema.columns.len(), |cols| cols.len());
+        let mut rows = parse_fast_insert_rows(sql, &mut pos, expected)?;
+        if let Some(col_indices) = col_indices {
+            let identity = col_indices.len() == schema.columns.len()
+                && col_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &col)| i == col);
+            if !identity {
+                let mut mapped = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if row.len() != col_indices.len() {
+                        return None;
+                    }
+                    let mut full: Vec<Value> = schema
+                        .columns
+                        .iter()
+                        .map(|col| col.default.clone().unwrap_or(Value::Null))
+                        .collect();
+                    for (val, &target) in row.into_iter().zip(&col_indices) {
+                        full[target] = val;
+                    }
+                    mapped.push(full);
+                }
+                rows = mapped;
+            }
+        }
         let count = rows.len();
         self.mark_transaction_work();
         match self.insert_rows_with_schema(&schema, rows) {

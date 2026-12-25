@@ -149,3 +149,47 @@ fn test_lsm_snapshot_history_skip_and_conflict_semantics() {
     store.set_active_session(0);
     assert_eq!(store.get(b"a").unwrap(), Some(b"30".to_vec()));
 }
+
+#[test]
+fn deferred_transaction_first_bases_survive_concurrent_commits_and_savepoints() {
+    let mut env = SimEnv::new(4_344, FaultConfig::lossless());
+    let mut store = LsmStore::open(&mut env, "lsm_deferred_base").unwrap();
+    store.put(b"a", b"1").unwrap();
+    store.put(b"z", b"0").unwrap();
+
+    store.begin_transaction_for(1, IsolationLevel::ReadCommitted).unwrap();
+    store.set_active_session(1);
+    store.put(b"a", b"txn-a").unwrap();
+    store.put(b"x", b"txn-x").unwrap();
+    assert_eq!(store.transaction_first_base_for(1, b"a"), Some(Some(b"1".to_vec())));
+    assert_eq!(store.transaction_first_base_for(1, b"x"), Some(None));
+
+    // A concurrent commit resolves deferred bases against the pre-commit state,
+    // including an inserted key that the concurrent commit also creates.
+    store.set_active_session(0);
+    store.put(b"z", b"1").unwrap();
+    store.put(b"x", b"committed-x").unwrap();
+    assert_eq!(store.transaction_first_base_for(1, b"a"), Some(Some(b"1".to_vec())));
+    assert_eq!(store.transaction_first_base_for(1, b"x"), Some(None));
+
+    store.set_active_session(1);
+    assert!(store.create_savepoint("s"));
+    store.put(b"y", b"txn-y").unwrap();
+    assert_eq!(store.transaction_first_base_for(1, b"y"), Some(None));
+    store.set_active_session(0);
+    store.put(b"z", b"2").unwrap();
+
+    store.set_active_session(1);
+    assert_eq!(store.transaction_first_base_for(1, b"y"), Some(None));
+    assert!(store.rollback_to_savepoint("s"));
+    assert_eq!(store.transaction_first_base_for(1, b"a"), Some(Some(b"1".to_vec())));
+    assert_eq!(store.transaction_first_base_for(1, b"y"), None);
+    assert_eq!(store.get(b"a").unwrap(), Some(b"txn-a".to_vec()));
+    assert!(store.rollback_to_savepoint("s")); // snapshot still has a/x; y stays absent
+    store.rollback_transaction_for(1);
+    store.set_active_session(0);
+
+    assert_eq!(store.get(b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(store.get(b"x").unwrap(), Some(b"committed-x".to_vec()));
+    assert_eq!(store.get(b"z").unwrap(), Some(b"2".to_vec()));
+}
