@@ -326,6 +326,7 @@ dependencies = [
  "axion-arrow",
  "axion-columnar",
  "axion-compiler",
+ "axion-doc",
  "axion-graph",
  "axion-ha",
  "axion-hal",

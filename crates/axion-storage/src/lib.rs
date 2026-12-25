@@ -8,7 +8,9 @@ use std::ops::Bound;
 use axion_hal::{crc32c, Environment, IoError, IoResult, StorageFile};
 use axion_wal::{inspect_wal, Wal};
 
+mod locks;
 mod lsm;
+pub use locks::{KeyLockTable, LockMode, LockWaiter};
 pub use lsm::{
     repair_lsm_store, verify_lsm_store, CompactionStrategy, IsolationLevel, LsmConfig, LsmStore,
     SyncPolicy, TransactionOverlay, TransactionStage,

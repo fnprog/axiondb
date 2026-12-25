@@ -129,22 +129,74 @@ disjoint from `[min, max]`. Stats are invalidated by writes as before, so re-run
 
 # Declarative Partitioning (Phase 3 slice)
 
-- `CREATE TABLE parent (...) PARTITION BY RANGE|LIST|HASH (col)` marks a partitioned
-  parent (single key column).
+- `CREATE TABLE parent (...) PARTITION BY RANGE|LIST|HASH (col1, col2, ...)` marks a
+  partitioned parent with one or more key columns (tuple keys).
 - `CREATE TABLE child PARTITION OF parent FOR VALUES ...` creates a child table with
   the parent's column definitions and stores its bound:
-  - `FOR VALUES FROM (low) TO (high)` (`MINVALUE`/`MAXVALUE` accepted, lower inclusive
-    upper exclusive),
-  - `FOR VALUES IN (v1, v2, ...)`,
-  - `FOR VALUES WITH (MODULUS n, REMAINDER r)`.
+  - `FOR VALUES FROM (lo1, lo2, ...) TO (hi1, hi2, ...)` (`MINVALUE`/`MAXVALUE`
+    accepted, lexicographic tuple comparison, lower inclusive upper exclusive),
+  - `FOR VALUES IN (v1, v2, ...)` (single-column) or
+    `FOR VALUES IN ((a1, b1), (a2, b2), ...)` (tuple rows),
+  - `FOR VALUES WITH (MODULUS n, REMAINDER r)` (FNV hash of the encoded key tuple).
 - `INSERT INTO parent ...` routes each row to the matching child by partition key
   (range/list/hash FNV of the key encoding), erroring if no partition matches.
 - `SELECT ... FROM parent` unions child scans with conservative partition pruning from
-  top-level equality/range predicates on the key column; global ORDER BY/LIMIT/OFFSET
-  work across the union. Aggregates, GROUP BY, DISTINCT, joins, and temporal clauses on
-  a parent are rejected.
+  top-level equality/range predicates on the key columns (multi-column tuple-aware for
+  LIST/HASH, conservative leading-column pruning for RANGE); global ORDER BY/LIMIT/OFFSET
+  work across the union. Global aggregate pushdown supports COUNT(*), COUNT, COUNT
+  DISTINCT, SUM, MIN, MAX, and AVG across pruned child scans. GROUP BY, DISTINCT, joins,
+  and temporal clauses on a parent are still rejected.
 - Child tables are normal tables; querying them directly works.
 
-Current limits: UPDATE/DELETE on parents, multi-column keys, ATTACH/DETACH PARTITION
-DDL, and aggregate pushdown across partitions are not implemented yet. Partition
-metadata is stored under `__cat:part:` / `__cat:partc:` keys (no schema-format bump).
+UPDATE/DELETE on parents and ATTACH/DETACH PARTITION DDL are implemented and prune
+partition children. Partition metadata is stored under `__cat:part:` / `__cat:partc:`
+keys (no schema-format bump).
+
+# Remaining Phases (2–6 completion notes)
+
+## Phase 3 — Partitioning (completed slice)
+- INSERT/UPDATE/DELETE on partitioned parents route per row/child with pruning.
+- `ALTER TABLE parent DETACH PARTITION child` and `ATTACH PARTITION child FOR VALUES ...`.
+- Parent SELECT unions child scans with range/list/hash pruning and global ORDER/LIMIT.
+  Aggregates/GROUP BY/DISTINCT/joins/temporal clauses on parents are rejected; child tables
+  themselves are full SQL tables.
+
+## Phase 4 — Stored routines
+- Scalar SQL UDFs (`CREATE FUNCTION ... AS 'expr'`) already existed.
+- Added SQL-body stored procedures: `CREATE [OR REPLACE] PROCEDURE name AS 'sql; ...'`,
+  `CALL name()`, `DROP PROCEDURE [IF EXISTS] name`. Calls execute deterministically
+  through the existing SQL engine with recursion depth bounded by MAX_TRIGGER_DEPTH.
+- Not a PL/pgSQL interpreter: bodies are SQL statements (DML/DDL/SELECT) without
+  variables or control-flow blocks.
+
+## Phase 5 — Multi-writer coordination
+- Existing: MVCC snapshots, per-session transaction overlays, first-committer-wins
+  write-write conflict detection (REPEATABLE READ/SERIALIZABLE), and PGWire group commit.
+- Added `axion_storage::KeyLockTable` (shared/exclusive row-key locks, upgrade rules,
+  deterministic FIFO wait queue, `release_session`) as the reusable lock-manager
+  primitive for future parallel committers; the PGWire committer remains group-commit
+  serialized for safety, so thousands-of-writers row-lock parallelism is still not claimed.
+
+## Phase 6 — Extension surface
+- Formalized capability registry (`axion::CapabilityId`/`Capabilities`) now includes
+  `doc` (feature `doc`, re-exports `axion_doc`) and `lakehouse` (under `analytics`),
+  alongside embedded/sql-http/server/analytics/search/sync/ha/graph/cluster, with
+  descriptor dependencies/feature gates/status and fail-closed validation. The same
+  manifest capability names are emitted for manifests; there is intentionally no
+  dynamic library loading.
+
+## Phase 4/5 follow-up (completed)
+
+- Procedural function bodies: `CREATE FUNCTION ... AS 'BEGIN ... END'` supports
+  `DECLARE name TYPE [DEFAULT expr];`, `SET name = expr;`, `IF cond THEN ... ELSE ... END IF;`,
+  `WHILE cond DO ... END WHILE;` (10,000-iteration bound), `RETURN expr;`, and
+  `RAISE 'message';`. Local variables are type-coerced and validated at DDL time;
+  bodies still run deterministically through built-in scalar evaluation.
+- `KeyLockTable` is wired into `TableEngine` write paths for READ COMMITTED
+  transactions: inserts, updates, and deletes acquire exclusive row locks keyed by
+  `(table_id, encoded_pk)`; conflicting sessions fail with SQLSTATE `40001`, and
+  commit/rollback release session locks. REPEATABLE READ/SERIALIZABLE retain
+  commit-time first-committer-wins conflict detection.
+- Verification: full `axion-schema` suite 71 test binaries pass; full workspace suite
+  321 test binaries pass (`exit=0`, 0 failures) with
+  `RUST_MIN_STACK=8388608 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.

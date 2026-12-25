@@ -14,6 +14,7 @@ analytics = ["dep:axion-columnar", "dep:axion-arrow", "dep:axion-lakehouse"]
 sync = ["dep:axion-sync", "dep:axion-sync-server"]
 ha = ["dep:axion-ha"]
 graph = ["dep:axion-graph"]
+doc = ["dep:axion-doc"]
 compiler = ["dep:axion-compiler"]
 hybrid = ["dep:axion-hybrid"]
 hybrid-lakehouse = ["hybrid", "axion-hybrid/lakehouse"]
@@ -33,6 +34,7 @@ axion-sync = { path = "../axion-sync", optional = true }
 axion-sync-server = { path = "../axion-sync-server", optional = true }
 axion-ha = { path = "../axion-ha", optional = true }
 axion-graph = { path = "../axion-graph", optional = true }
+axion-doc = { path = "../axion-doc", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
 axion-hybrid = { path = "../axion-hybrid", optional = true }
 

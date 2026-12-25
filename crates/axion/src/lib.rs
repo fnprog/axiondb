@@ -9,6 +9,8 @@
 #[cfg(feature = "analytics")]
 pub mod analytics;
 pub mod contracts;
+#[cfg(feature = "doc")]
+pub use axion_doc;
 pub mod error;
 #[cfg(feature = "graph")]
 pub mod graph_api;

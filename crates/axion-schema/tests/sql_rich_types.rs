@@ -317,6 +317,37 @@ fn zonemap_index_skips_disjoint_predicates_using_stats() {
 }
 
 #[test]
+fn stored_procedures_create_call_replace_and_drop() {
+    let mut env = SimEnv::new(4747, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "sql_procedures").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE log (id INT PRIMARY KEY, msg TEXT);
+             CREATE PROCEDURE seed AS 'INSERT INTO log VALUES (1, ''hello''); INSERT INTO log VALUES (2, ''world'')';
+             CALL seed();",
+        )
+        .unwrap();
+    let result = engine.execute_sql("SELECT COUNT(*) FROM log;").unwrap();
+    assert_eq!(rows(&result[0]), &vec![vec![Value::Int(2)]]);
+    assert!(engine
+        .execute_sql("CREATE PROCEDURE seed AS 'DELETE FROM log';")
+        .is_err());
+    engine
+        .execute_sql(
+            "CREATE OR REPLACE PROCEDURE seed AS 'DELETE FROM log WHERE id = 2';
+             CALL seed();",
+        )
+        .unwrap();
+    let result = engine.execute_sql("SELECT id FROM log;").unwrap();
+    assert_eq!(rows(&result[0]), &vec![vec![Value::Int(1)]]);
+    engine.execute_sql("DROP PROCEDURE seed;").unwrap();
+    assert!(engine.execute_sql("CALL seed();").is_err());
+    engine
+        .execute_sql("DROP PROCEDURE IF EXISTS seed;")
+        .unwrap();
+}
+
+#[test]
 fn uuid_and_timestamptz_reject_invalid_input() {
     let mut engine = engine();
     assert!(engine
