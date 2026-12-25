@@ -442,8 +442,16 @@ fn constant_column(spec: &ColumnSpec, rows: usize) -> HybridResult<ColumnArray> 
                 values: vec![0; rows],
                 validity,
             },
-            ColumnType::Timestamp => ColumnArray::Timestamp64 {
+            ColumnType::Timestamp | ColumnType::TimestampTz => ColumnArray::Timestamp64 {
                 values: vec![0; rows],
+                validity,
+            },
+            ColumnType::Uuid
+            | ColumnType::Jsonb
+            | ColumnType::Array
+            | ColumnType::Inet => ColumnArray::Utf8 {
+                offsets: vec![0; rows + 1],
+                data: Vec::new(),
                 validity,
             },
         });
@@ -551,6 +559,45 @@ fn constant_column(spec: &ColumnSpec, rows: usize) -> HybridResult<ColumnArray> 
             };
             ColumnArray::Timestamp64 {
                 values: vec![v; rows],
+                validity,
+            }
+        }
+        ColumnType::TimestampTz => {
+            let Value::TimestampTz(v) = value else {
+                return Err(mismatch(&value));
+            };
+            ColumnArray::Timestamp64 {
+                values: vec![v; rows],
+                validity,
+            }
+        }
+        ColumnType::Uuid | ColumnType::Jsonb | ColumnType::Array | ColumnType::Inet => {
+            if !value.matches_type(spec.col_type) {
+                return Err(mismatch(&value));
+            }
+            let text = value
+                .format_pg_text()
+                .ok_or_else(|| fault("cold default value has no text encoding".into()))?;
+            let bytes = text.as_bytes();
+            let mut offsets = Vec::with_capacity(rows + 1);
+            let mut data = Vec::new();
+            offsets.push(0);
+            let mut len = 0u32;
+            for _ in 0..rows {
+                len = len
+                    .checked_add(bytes.len() as u32)
+                    .ok_or_else(|| fault("cold default text exceeds u32 offsets".into()))?;
+                offsets.push(len);
+            }
+            if !bytes.is_empty() && rows > 0 {
+                data.reserve(bytes.len() * rows);
+                for _ in 0..rows {
+                    data.extend_from_slice(bytes);
+                }
+            }
+            ColumnArray::Utf8 {
+                offsets,
+                data,
                 validity,
             }
         }

@@ -21,6 +21,12 @@ pub(crate) fn arrow_datatype(ty: ColumnType) -> DataType {
         ColumnType::Blob => DataType::Binary,
         ColumnType::Date => DataType::Date32,
         ColumnType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
+        ColumnType::TimestampTz => {
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        }
+        ColumnType::Uuid | ColumnType::Jsonb | ColumnType::Array | ColumnType::Inet => {
+            DataType::Utf8
+        }
     }
 }
 
@@ -177,6 +183,7 @@ pub(crate) fn column_type_from_arrow(dt: &DataType) -> Result<ColumnType, String
         DataType::Binary => Ok(ColumnType::Blob),
         DataType::Date32 => Ok(ColumnType::Date),
         DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(ColumnType::Timestamp),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok(ColumnType::TimestampTz),
         other => Err(format!("unsupported Arrow data type {other}")),
     }
 }
@@ -242,7 +249,11 @@ pub(crate) fn record_batch_to_column_batch(
                     validity,
                 }
             }
-            ColumnType::Text => {
+            ColumnType::Text
+            | ColumnType::Jsonb
+            | ColumnType::Uuid
+            | ColumnType::Array
+            | ColumnType::Inet => {
                 let arr = array
                     .as_any()
                     .downcast_ref::<StringArray>()
@@ -294,7 +305,7 @@ pub(crate) fn record_batch_to_column_batch(
                     validity,
                 }
             }
-            ColumnType::Timestamp => {
+            ColumnType::Timestamp | ColumnType::TimestampTz => {
                 let arr = array
                     .as_any()
                     .downcast_ref::<TimestampMicrosecondArray>()

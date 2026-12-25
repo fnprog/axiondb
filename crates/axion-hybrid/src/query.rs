@@ -814,7 +814,16 @@ pub(crate) fn batch_to_rows(batch: &ColumnBatch) -> Vec<Vec<Value>> {
     for r in 0..batch.num_rows {
         let mut row = Vec::with_capacity(batch.columns.len());
         for c in 0..batch.columns.len() {
-            row.push(batch.get_value(c, r));
+            let ty = batch.schema[c].1;
+            let raw = batch.get_value(c, r);
+            row.push(match (ty, raw) {
+                (ColumnType::TimestampTz, Value::Timestamp(v)) => Value::TimestampTz(v),
+                (
+                    ColumnType::Uuid | ColumnType::Jsonb | ColumnType::Array | ColumnType::Inet,
+                    Value::Text(s),
+                ) => Value::Text(s).coerce_for_column(ty).unwrap_or(Value::Null),
+                (_, value) => value,
+            });
         }
         rows.push(row);
     }
