@@ -1,6 +1,7 @@
 //! Disk-spilling LSM storage engine: WAL-backed memtable flushed into checksummed,
 //! Bloom-filtered sorted SSTables, with full compaction on checkpoint.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -385,6 +386,47 @@ fn bloom_may_contain(bloom: &[u8], key: &[u8]) -> bool {
     for i in 0..7u64 {
         let bit = (h1.wrapping_add(i.wrapping_mul(h2)) % bits) as usize;
         if bloom[bit / 8] & (1u8 << (bit % 8)) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+const MEMTABLE_BLOOM_BYTES: usize = 64 * 1024;
+const MEMTABLE_BLOOM_MASK: u64 = (MEMTABLE_BLOOM_BYTES as u64) * 8 - 1;
+
+#[inline]
+fn memtable_bloom_bits(key: &[u8]) -> [usize; 2] {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (key.len() as u64);
+    let mut chunks = key.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h ^ word).rotate_left(27).wrapping_mul(0x3c79_ac49_2ba7_b653);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = (h ^ u64::from_le_bytes(tail))
+            .rotate_left(27)
+            .wrapping_mul(0x3c79_ac49_2ba7_b653);
+    }
+    let mask = MEMTABLE_BLOOM_MASK;
+    let h2 = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    [(h & mask) as usize, (h2 & mask) as usize]
+}
+
+#[inline]
+fn memtable_bloom_add(bloom: &mut [u8], key: &[u8]) {
+    for bit in memtable_bloom_bits(key) {
+        bloom[bit >> 3] |= 1u8 << (bit & 7);
+    }
+}
+
+#[inline]
+fn memtable_bloom_may_contain(bloom: &[u8], key: &[u8]) -> bool {
+    for bit in memtable_bloom_bits(key) {
+        if bloom[bit >> 3] & (1u8 << (bit & 7)) == 0 {
             return false;
         }
     }
@@ -1328,10 +1370,87 @@ struct TxnEntry {
     base_deferred: bool,
 }
 
+/// Transaction-local staged writes moved out for schema commit rebasing.
+/// Keys use the inline [`MemKey`] representation so commits can move them
+/// directly into the memtable without re-allocating or copying key bytes.
+#[derive(Debug, Default)]
+pub struct TransactionOverlay {
+    entries: BTreeMap<MemKey, TxnEntry>,
+}
+
+impl TransactionOverlay {
+    pub fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.keys().map(MemKey::as_slice)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Option<Vec<u8>>)> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| (key.as_slice(), &entry.value))
+    }
+
+    pub fn insert(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        match self.entries.entry(MemKey::from_vec(key)) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().value = value;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(TxnEntry {
+                    value,
+                    first_base: None,
+                    base_deferred: false,
+                });
+            }
+        }
+    }
+
+    fn into_map(self) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        self.entries
+            .into_iter()
+            .map(|(key, entry)| (key.to_vec(), entry.value))
+            .collect()
+    }
+}
+
+impl From<BTreeMap<Vec<u8>, Option<Vec<u8>>>> for TransactionOverlay {
+    fn from(overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Self {
+        let mut entries = BTreeMap::new();
+        for (key, value) in overlay {
+            entries.insert(
+                MemKey::from_vec(key),
+                TxnEntry {
+                    value,
+                    first_base: None,
+                    base_deferred: false,
+                },
+            );
+        }
+        Self { entries }
+    }
+}
+
 #[derive(Debug)]
 struct StoreTxn {
-    overlay: BTreeMap<Vec<u8>, TxnEntry>,
-    savepoints: Vec<(String, BTreeMap<Vec<u8>, TxnEntry>)>,
+    overlay: BTreeMap<MemKey, TxnEntry>,
+    savepoints: Vec<(String, BTreeMap<MemKey, TxnEntry>)>,
     isolation: IsolationLevel,
     snapshot_version: Option<u64>,
     aborted: bool,
@@ -1361,6 +1480,56 @@ struct CommitRecord {
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
+/// Batch staging handle for writes within one transaction overlay.
+pub struct TransactionStage<'a> {
+    txn: &'a mut StoreTxn,
+}
+
+impl TransactionStage<'_> {
+    fn set_value(entry: &mut TxnEntry, value: Option<&[u8]>) {
+        match (value, entry.value.as_mut()) {
+            (Some(value), Some(old)) => {
+                old.clear();
+                old.extend_from_slice(value);
+            }
+            (Some(value), None) => entry.value = Some(value.to_vec()),
+            (None, _) => entry.value = None,
+        }
+    }
+
+    /// Inserts or replaces a key, reusing the existing value buffer when present.
+    pub fn put(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if let Some(entry) = self.txn.overlay.get_mut(key) {
+            Self::set_value(entry, value);
+        } else {
+            self.txn.overlay.insert(
+                MemKey::from_slice(key),
+                TxnEntry {
+                    value: value.map(|v| v.to_vec()),
+                    first_base: None,
+                    base_deferred: true,
+                },
+            );
+        }
+    }
+
+    /// Inserts a key using a single tree lookup, updating in place if it exists.
+    pub fn insert(&mut self, key: &[u8], value: Option<&[u8]>) {
+        match self.txn.overlay.entry(MemKey::from_slice(key)) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                Self::set_value(entry.get_mut(), value);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(TxnEntry {
+                    value: value.map(|v| v.to_vec()),
+                    first_base: None,
+                    base_deferred: true,
+                });
+            }
+        }
+    }
+}
+
 pub struct LsmStore<E: Environment> {
     prefix: String,
     checkpoint_lsn: u64,
@@ -1371,6 +1540,7 @@ pub struct LsmStore<E: Environment> {
     auto_flush_threshold_bytes: Option<usize>,
     memtable_bytes: usize,
     memtable: BTreeMap<MemKey, Option<Vec<u8>>>,
+    memtable_bloom: Vec<u8>,
     tables: Vec<SstTable<E>>, // oldest -> newest
     block_cache: SstBlockCache,
     wal: Option<Wal<E>>,
@@ -1378,6 +1548,9 @@ pub struct LsmStore<E: Environment> {
     active_session: u64,
     commit_version: u64,
     commit_history: Vec<CommitRecord>,
+    /// Monotonic counter of visible key/overlay mutations, used by schema caches
+    /// to detect when a cached lookup may be stale.
+    mutation_epoch: u64,
 }
 
 impl<E: Environment> std::fmt::Debug for LsmStore<E> {
@@ -1441,14 +1614,22 @@ const MEMKEY_INLINE: usize = 28;
 
 /// Ordered memtable key with an inline copy of the first 28 bytes so the common
 /// short keys compare without per-comparison `memcmp` calls or pointer chasing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MemKey {
     bytes: [u8; MEMKEY_INLINE],
     len: u8,
     long: Option<Box<Vec<u8>>>,
 }
 
+impl Borrow<[u8]> for MemKey {
+    #[inline(always)]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 impl MemKey {
+    #[inline(always)]
     fn from_slice(bytes: &[u8]) -> Self {
         let mut inline = [0u8; MEMKEY_INLINE];
         let n = bytes.len().min(MEMKEY_INLINE);
@@ -1465,6 +1646,7 @@ impl MemKey {
         }
     }
 
+    #[inline]
     fn from_vec(bytes: Vec<u8>) -> Self {
         let mut inline = [0u8; MEMKEY_INLINE];
         let n = bytes.len().min(MEMKEY_INLINE);
@@ -1481,6 +1663,7 @@ impl MemKey {
         }
     }
 
+    #[inline(always)]
     fn as_slice(&self) -> &[u8] {
         match &self.long {
             Some(bytes) => bytes.as_slice(),
@@ -1488,6 +1671,7 @@ impl MemKey {
         }
     }
 
+    #[inline]
     fn to_vec(&self) -> Vec<u8> {
         self.as_slice().to_vec()
     }
@@ -1632,6 +1816,7 @@ fn entry_bytes(key: &[u8], value: &Option<Vec<u8>>) -> usize {
 fn memtable_set(
     memtable: &mut BTreeMap<MemKey, Option<Vec<u8>>>,
     memtable_bytes: &mut usize,
+    bloom: &mut [u8],
     key: MemKey,
     value: Option<Vec<u8>>,
 ) {
@@ -1642,19 +1827,25 @@ fn memtable_set(
             *entry.get_mut() = value;
         }
         std::collections::btree_map::Entry::Vacant(entry) => {
+            memtable_bloom_add(bloom, entry.key().as_slice());
             *memtable_bytes = memtable_bytes.saturating_add(entry_bytes(entry.key().as_slice(), &value));
             entry.insert(value);
         }
     }
 }
 
-fn apply_op(memtable: &mut BTreeMap<MemKey, Option<Vec<u8>>>, memtable_bytes: &mut usize, op: BatchOp) {
+fn apply_op(
+    memtable: &mut BTreeMap<MemKey, Option<Vec<u8>>>,
+    memtable_bytes: &mut usize,
+    bloom: &mut [u8],
+    op: BatchOp,
+) {
     match op {
         BatchOp::Put { key, value } => {
-            memtable_set(memtable, memtable_bytes, MemKey::from_vec(key), Some(value));
+            memtable_set(memtable, memtable_bytes, bloom, MemKey::from_vec(key), Some(value));
         }
         BatchOp::Delete { key } => {
-            memtable_set(memtable, memtable_bytes, MemKey::from_vec(key), None);
+            memtable_set(memtable, memtable_bytes, bloom, MemKey::from_vec(key), None);
         }
         BatchOp::DeleteRange { .. } => {
             unreachable!("range deletes are materialized by the caller")
@@ -1873,6 +2064,7 @@ impl<E: Environment> LsmStore<E> {
             .ok_or_else(|| IoError::InvalidInput("LSM checkpoint_lsn overflow".to_string()))?;
         let (wal, records, _stats) = Wal::open_from(env, &w_path, start_lsn)?;
         let mut memtable = BTreeMap::new();
+        let mut memtable_bloom = vec![0u8; MEMTABLE_BLOOM_BYTES];
         let mut replay_bytes = 0usize;
         for rec in records {
             for op in decode_wal_payload(&rec.payload)? {
@@ -1880,10 +2072,16 @@ impl<E: Environment> LsmStore<E> {
                     BatchOp::DeleteRange { start, end } => {
                         let keys = visible_range_keys(&tables, &memtable, &start, &end)?;
                         for key in keys {
-                            memtable_set(&mut memtable, &mut replay_bytes, MemKey::from_vec(key), None);
+                            memtable_set(
+                                &mut memtable,
+                                &mut replay_bytes,
+                                &mut memtable_bloom,
+                                MemKey::from_vec(key),
+                                None,
+                            );
                         }
                     }
-                    other => apply_op(&mut memtable, &mut replay_bytes, other),
+                    other => apply_op(&mut memtable, &mut replay_bytes, &mut memtable_bloom, other),
                 }
             }
         }
@@ -1898,6 +2096,7 @@ impl<E: Environment> LsmStore<E> {
             auto_flush_threshold_bytes: None,
             memtable_bytes: memtable.iter().map(|(k, v)| entry_bytes(k.as_slice(), v)).sum(),
             memtable,
+            memtable_bloom,
             tables,
             block_cache: SstBlockCache::new(config.cache_blocks, config.cache_bytes),
             wal: Some(wal),
@@ -1905,6 +2104,7 @@ impl<E: Environment> LsmStore<E> {
             active_session: 0,
             commit_version: 0,
             commit_history: Vec::new(),
+            mutation_epoch: 0,
         })
     }
 
@@ -1920,9 +2120,19 @@ impl<E: Environment> LsmStore<E> {
         self.active_session
     }
 
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    fn mark_mutated(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+
     fn base_get_current(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
-        if let Some(value) = memtable_get(&self.memtable, key) {
-            return Ok(value.clone());
+        if memtable_bloom_may_contain(&self.memtable_bloom, key) {
+            if let Some(value) = memtable_get(&self.memtable, key) {
+                return Ok(value.clone());
+            }
         }
         for table in self.tables.iter().rev() {
             if let Some(entry) = table.get_entry_cached(key, &self.block_cache)? {
@@ -1961,11 +2171,13 @@ impl<E: Environment> LsmStore<E> {
                 };
             }
         }
-        if let Some(value) = memtable_get(&self.memtable, key) {
-            return match value {
-                Some(value) => f(value).map(Some),
-                None => Ok(None),
-            };
+        if memtable_bloom_may_contain(&self.memtable_bloom, key) {
+            if let Some(value) = memtable_get(&self.memtable, key) {
+                return match value {
+                    Some(value) => f(value).map(Some),
+                    None => Ok(None),
+                };
+            }
         }
         for table in self.tables.iter().rev() {
             if let Some(entry) = table
@@ -2314,17 +2526,10 @@ impl<E: Environment> LsmStore<E> {
             .get_mut(&session)
             .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
         if let Some(entry) = txn.overlay.get_mut(key) {
-            match (value, entry.value.as_mut()) {
-                (Some(value), Some(old)) => {
-                    old.clear();
-                    old.extend_from_slice(value);
-                }
-                (Some(value), None) => entry.value = Some(value.to_vec()),
-                (None, _) => entry.value = None,
-            }
+            Self::stage_txn_value_into(entry, value);
         } else {
             txn.overlay.insert(
-                key.to_vec(),
+                MemKey::from_slice(key),
                 TxnEntry {
                     value: value.map(|v| v.to_vec()),
                     first_base: None,
@@ -2333,6 +2538,7 @@ impl<E: Environment> LsmStore<E> {
             );
         }
         txn.started = true;
+        self.mark_mutated();
         Ok(())
     }
 
@@ -2346,19 +2552,20 @@ impl<E: Environment> LsmStore<E> {
             .txns
             .get_mut(&session)
             .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
-        if let Some(entry) = txn.overlay.get_mut(key.as_slice()) {
-            entry.value = value;
-        } else {
-            txn.overlay.insert(
-                key,
-                TxnEntry {
+        match txn.overlay.entry(MemKey::from_vec(key)) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().value = value;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(TxnEntry {
                     value,
                     first_base: None,
                     base_deferred: true,
-                },
-            );
+                });
+            }
         }
         txn.started = true;
+        self.mark_mutated();
         Ok(())
     }
 
@@ -2372,23 +2579,48 @@ impl<E: Environment> LsmStore<E> {
         }
     }
 
+    /// Runs a closure with batched access to a transaction's overlay, avoiding
+    /// repeated session lookups when staging several related writes.
+    pub fn with_transaction_stage<R>(
+        &mut self,
+        session: u64,
+        f: impl FnOnce(&mut TransactionStage<'_>) -> R,
+    ) -> IoResult<R> {
+        let out = {
+            let txn = self
+                .txns
+                .get_mut(&session)
+                .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
+            let mut stage = TransactionStage { txn };
+            let out = f(&mut stage);
+            stage.txn.started = true;
+            out
+        };
+        self.mark_mutated();
+        Ok(out)
+    }
+
+    fn stage_txn_value_into(entry: &mut TxnEntry, value: Option<&[u8]>) {
+        match (value, entry.value.as_mut()) {
+            (Some(value), Some(old)) => {
+                old.clear();
+                old.extend_from_slice(value);
+            }
+            (Some(value), None) => entry.value = Some(value.to_vec()),
+            (None, _) => entry.value = None,
+        }
+    }
+
     fn stage_txn_put_into(
         txn: &mut StoreTxn,
         key: &[u8],
         value: Option<&[u8]>,
     ) {
         if let Some(entry) = txn.overlay.get_mut(key) {
-            match (value, entry.value.as_mut()) {
-                (Some(value), Some(old)) => {
-                    old.clear();
-                    old.extend_from_slice(value);
-                }
-                (Some(value), None) => entry.value = Some(value.to_vec()),
-                (None, _) => entry.value = None,
-            }
+            Self::stage_txn_value_into(entry, value);
         } else {
             txn.overlay.insert(
-                key.to_vec(),
+                MemKey::from_slice(key),
                 TxnEntry {
                     value: value.map(|v| v.to_vec()),
                     first_base: None,
@@ -2460,6 +2692,7 @@ impl<E: Environment> LsmStore<E> {
             Ok(())
         })();
         self.txns.insert(session, txn);
+        self.mark_mutated();
         result
     }
 
@@ -2475,14 +2708,14 @@ impl<E: Environment> LsmStore<E> {
             let result = (|| -> IoResult<()> {
                 for (key, entry) in txn.overlay.iter_mut() {
                     if entry.base_deferred {
-                        entry.first_base = self.base_get_current(key)?;
+                        entry.first_base = self.base_get_current(key.as_slice())?;
                         entry.base_deferred = false;
                     }
                 }
                 for (_, snapshot) in txn.savepoints.iter_mut() {
                     for (key, entry) in snapshot.iter_mut() {
                         if entry.base_deferred {
-                            entry.first_base = self.base_get_current(key)?;
+                            entry.first_base = self.base_get_current(key.as_slice())?;
                             entry.base_deferred = false;
                         }
                     }
@@ -2525,7 +2758,7 @@ impl<E: Environment> LsmStore<E> {
             Bound::Included(start),
             Bound::Excluded(end),
         )) {
-            visible.insert(key.clone(), entry.value.clone());
+            visible.insert(key.to_vec(), entry.value.clone());
         }
         Ok(visible
             .into_iter()
@@ -2606,6 +2839,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
                         MemKey::from_slice(key),
                         Some(value.clone()),
                     );
@@ -2614,6 +2848,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
                         MemKey::from_slice(key),
                         None,
                     );
@@ -2624,6 +2859,7 @@ impl<E: Environment> LsmStore<E> {
                         memtable_set(
                             &mut self.memtable,
                             &mut self.memtable_bytes,
+                            &mut self.memtable_bloom,
                             MemKey::from_vec(key),
                             None,
                         );
@@ -2662,17 +2898,30 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
                         MemKey::from_vec(key),
                         Some(value),
                     );
                 }
                 BatchOp::Delete { key } => {
-                    memtable_set(&mut self.memtable, &mut self.memtable_bytes, MemKey::from_vec(key), None);
+                    memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
+                        MemKey::from_vec(key),
+                        None,
+                    );
                 }
                 BatchOp::DeleteRange { start, end } => {
                     let keys = visible_range_keys(&self.tables, &self.memtable, &start, &end)?;
                     for key in keys {
-                        memtable_set(&mut self.memtable, &mut self.memtable_bytes, MemKey::from_vec(key), None);
+                        memtable_set(
+                        &mut self.memtable,
+                        &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
+                        MemKey::from_vec(key),
+                        None,
+                    );
                     }
                 }
             }
@@ -2736,6 +2985,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
                         MemKey::from_slice(key),
                         Some(value.to_vec()),
                     );
@@ -2748,6 +2998,7 @@ impl<E: Environment> LsmStore<E> {
                     memtable_set(
                         &mut self.memtable,
                         &mut self.memtable_bytes,
+                        &mut self.memtable_bloom,
                         MemKey::from_slice(key),
                         None,
                     );
@@ -2765,6 +3016,7 @@ impl<E: Environment> LsmStore<E> {
                         memtable_set(
                             &mut self.memtable,
                             &mut self.memtable_bytes,
+                            &mut self.memtable_bloom,
                             MemKey::from_vec(key),
                             None,
                         );
@@ -2885,7 +3137,7 @@ impl<E: Environment> LsmStore<E> {
         self.txns.get(&session).map(|txn| {
             txn.overlay
                 .iter()
-                .map(|(key, entry)| (key.clone(), entry.value.clone()))
+                .map(|(key, entry)| (key.to_vec(), entry.value.clone()))
                 .collect()
         })
     }
@@ -2900,7 +3152,7 @@ impl<E: Environment> LsmStore<E> {
         self.take_transaction_overlay_with_bases_for(session, |_| false)
             .ok()
             .flatten()
-            .map(|(overlay, _)| overlay)
+            .map(|(overlay, _)| overlay.into_map())
     }
 
     /// Like [`Self::take_transaction_overlay_for`], also retaining the pre-transaction
@@ -2911,7 +3163,7 @@ impl<E: Environment> LsmStore<E> {
         keep_base: F,
     ) -> IoResult<
         Option<(
-            BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+            TransactionOverlay,
             BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         )>,
     >
@@ -2927,14 +3179,15 @@ impl<E: Environment> LsmStore<E> {
             .map(|txn| {
                 txn.overlay
                     .iter()
-                    .filter(|(key, entry)| entry.base_deferred && keep_base(key))
-                    .map(|(key, _)| key.clone())
+                    .filter(|(key, entry)| entry.base_deferred && keep_base(key.as_slice()))
+                    .map(|(key, _)| key.to_vec())
                     .collect()
             })
             .unwrap_or_default();
         let mut resolved = Vec::with_capacity(deferred_keys.len());
         for key in deferred_keys {
-            resolved.push((key.clone(), self.base_get_current(&key)?));
+            let base = self.base_get_current(&key)?;
+            resolved.push((key, base));
         }
         if let Some(txn) = self.txns.get_mut(&session) {
             for (key, base) in resolved {
@@ -2945,19 +3198,15 @@ impl<E: Environment> LsmStore<E> {
             }
         }
         let txn = self.txns.get_mut(&session).unwrap();
-        let entries = std::mem::take(&mut txn.overlay);
+        let mut entries = std::mem::take(&mut txn.overlay);
         let mut bases = BTreeMap::new();
-        let overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = entries
-            .into_iter()
-            .map(|(key, entry)| {
-                if keep_base(&key) {
-                    bases.insert(key.clone(), entry.first_base);
-                }
-                (key, entry.value)
-            })
-            .collect();
+        for (key, entry) in entries.iter_mut() {
+            if keep_base(key.as_slice()) {
+                bases.insert(key.to_vec(), entry.first_base.take());
+            }
+        }
         txn.detached_bases = bases.clone();
-        Ok(Some((overlay, bases)))
+        Ok(Some((TransactionOverlay { entries }, bases)))
     }
 
     /// Restores an overlay previously moved out by [`Self::take_transaction_overlay_for`].
@@ -2970,25 +3219,26 @@ impl<E: Environment> LsmStore<E> {
     }
 
     /// Restores an overlay and any retained first bases after a failed commit.
-    pub fn restore_transaction_overlay_for(
+    pub fn restore_transaction_overlay_for<O: Into<TransactionOverlay>>(
         &mut self,
         session: u64,
-        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        overlay: O,
         mut bases: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> bool {
         if !self.txns.contains_key(&session) {
             return false;
         }
+        let overlay = overlay.into();
         let mut entries = BTreeMap::new();
-        for (key, value) in overlay {
-            let first_base = match bases.remove(&key) {
+        for (key, entry) in overlay.entries {
+            let first_base = match bases.remove(key.as_slice()) {
                 Some(base) => base,
-                None => self.base_get_current(&key).unwrap_or(None),
+                None => self.base_get_current(key.as_slice()).unwrap_or(None),
             };
             entries.insert(
                 key,
                 TxnEntry {
-                    value,
+                    value: entry.value,
                     first_base,
                     base_deferred: false,
                 },
@@ -2997,6 +3247,7 @@ impl<E: Environment> LsmStore<E> {
         if let Some(txn) = self.txns.get_mut(&session) {
             txn.overlay = entries;
             txn.detached_bases.clear();
+            self.mark_mutated();
             true
         } else {
             false
@@ -3066,7 +3317,11 @@ impl<E: Environment> LsmStore<E> {
 
     pub fn transaction_conflict_key(&self, session: u64) -> Option<Vec<u8>> {
         let txn = self.txns.get(&session)?;
-        let keys: std::collections::BTreeSet<Vec<u8>> = txn.overlay.keys().cloned().collect();
+        let keys: std::collections::BTreeSet<Vec<u8>> = txn
+            .overlay
+            .keys()
+            .map(|key| key.to_vec())
+            .collect();
         self.transaction_conflict_key_for(session, &keys)
     }
 
@@ -3077,7 +3332,9 @@ impl<E: Environment> LsmStore<E> {
     }
 
     pub fn commit_transaction_for(&mut self, session: u64) -> IoResult<()> {
-        let Some(overlay) = self.take_transaction_overlay_for(session) else {
+        let Some((overlay, _)) =
+            self.take_transaction_overlay_with_bases_for(session, |_| false)?
+        else {
             return Ok(());
         };
         if self.txns.get(&session).is_some_and(|txn| txn.aborted) {
@@ -3088,7 +3345,7 @@ impl<E: Environment> LsmStore<E> {
                 .keys()
                 .any(|key| self.transaction_key_conflicts(session, key));
             if conflict {
-                self.set_transaction_overlay_for(session, overlay);
+                self.restore_transaction_overlay_for(session, overlay, BTreeMap::new());
                 if let Some(txn) = self.txns.get_mut(&session) {
                     txn.aborted = true;
                 }
@@ -3102,15 +3359,15 @@ impl<E: Environment> LsmStore<E> {
 
     fn restore_overlay_entries(
         &self,
-        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    ) -> BTreeMap<Vec<u8>, TxnEntry> {
+        overlay: TransactionOverlay,
+    ) -> BTreeMap<MemKey, TxnEntry> {
         let mut entries = BTreeMap::new();
-        for (key, value) in overlay {
-            let first_base = self.base_get_current(&key).unwrap_or(None);
+        for (key, entry) in overlay.entries {
+            let first_base = self.base_get_current(key.as_slice()).unwrap_or(None);
             entries.insert(
                 key,
                 TxnEntry {
-                    value,
+                    value: entry.value,
                     first_base,
                     base_deferred: false,
                 },
@@ -3121,14 +3378,16 @@ impl<E: Environment> LsmStore<E> {
 
     /// Commits a session transaction after replacing its overlay with `overlay` (used to
     /// rebase transaction-local history/CDC sequences onto commit-ordered sequences).
-    pub fn commit_transaction_with_overlay(
+    pub fn commit_transaction_with_overlay<O: Into<TransactionOverlay>>(
         &mut self,
         session: u64,
-        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        overlay: O,
     ) -> IoResult<()> {
+        let overlay: TransactionOverlay = overlay.into();
         let Some(mut txn) = self.txns.remove(&session) else {
             return Ok(());
         };
+        self.mark_mutated();
         if txn.aborted || overlay.is_empty() {
             self.prune_commit_history();
             return Ok(());
@@ -3143,17 +3402,22 @@ impl<E: Environment> LsmStore<E> {
         let track_history = !self.txns.is_empty();
         let old_values = if track_history {
             let mut old = BTreeMap::new();
+            let mut failed = None;
             for key in overlay.keys() {
                 match self.base_get_current(key) {
                     Ok(value) => {
-                        old.insert(key.clone(), value);
+                        old.insert(key.to_vec(), value);
                     }
                     Err(err) => {
-                        txn.overlay = self.restore_overlay_entries(overlay);
-                        self.txns.insert(session, txn);
-                        return Err(err);
+                        failed = Some(err);
+                        break;
                     }
                 }
+            }
+            if let Some(err) = failed {
+                txn.overlay = self.restore_overlay_entries(overlay);
+                self.txns.insert(session, txn);
+                return Err(err);
             }
             Some(old)
         } else {
@@ -3181,10 +3445,10 @@ impl<E: Environment> LsmStore<E> {
         let append = self.append_wal_with(estimated, |buf| {
             buf.push(OP_BATCH);
             buf.extend_from_slice(&count.to_le_bytes());
-            for (key, value) in &overlay {
-                match value {
-                    Some(value) => encode_put_into(buf, key, value)?,
-                    None => encode_delete_into(buf, key)?,
+            for (key, entry) in &overlay.entries {
+                match &entry.value {
+                    Some(value) => encode_put_into(buf, key.as_slice(), value)?,
+                    None => encode_delete_into(buf, key.as_slice())?,
                 }
             }
             Ok(())
@@ -3194,12 +3458,13 @@ impl<E: Environment> LsmStore<E> {
             self.txns.insert(session, txn);
             return Err(err);
         }
-        for (key, value) in overlay {
+        for (key, entry) in overlay.entries {
             memtable_set(
                 &mut self.memtable,
                 &mut self.memtable_bytes,
-                MemKey::from_vec(key),
-                value,
+                &mut self.memtable_bloom,
+                key,
+                entry.value,
             );
         }
         if let Some(old_values) = old_values {
@@ -3218,7 +3483,9 @@ impl<E: Environment> LsmStore<E> {
     }
 
     pub fn rollback_transaction_for(&mut self, session: u64) {
-        self.txns.remove(&session);
+        if self.txns.remove(&session).is_some() {
+            self.mark_mutated();
+        }
         self.prune_commit_history();
     }
 
@@ -3251,6 +3518,7 @@ impl<E: Environment> LsmStore<E> {
         txn.overlay = txn.savepoints[pos].1.clone();
         txn.savepoints.truncate(pos + 1);
         txn.aborted = false;
+        self.mark_mutated();
         true
     }
 
@@ -3307,6 +3575,7 @@ impl<E: Environment> LsmStore<E> {
             self.wal_mut().sync()?;
             self.unsynced_frames = 0;
         }
+        self.mark_mutated();
         Ok(())
     }
 
@@ -3502,6 +3771,7 @@ impl<E: Environment> LsmStore<E> {
         // SST files are immutable, but compaction/flush replaced table ids and
         // may have removed files; drop all cached blocks to avoid stale entries.
         self.block_cache.clear();
+        self.memtable_bloom.fill(0);
 
         let active_paths: std::collections::BTreeSet<String> = self
             .tables
@@ -3581,6 +3851,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
+            &mut self.memtable_bloom,
             MemKey::from_slice(key),
             Some(value.to_vec()),
         );
@@ -3618,6 +3889,7 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         memtable_set(
             &mut self.memtable,
             &mut self.memtable_bytes,
+            &mut self.memtable_bloom,
             MemKey::from_slice(key),
             None,
         );
@@ -4213,6 +4485,58 @@ mod tests {
         assert_eq!(decoded.checkpoint_lsn, 50);
         assert_eq!(decoded.next_sst_id, 10);
         assert!(decode_manifest(&encode_v2(&[2, 1, 3])).is_err());
+    }
+
+    #[test]
+    fn test_memkey_order_matches_slice_order_for_long_keys() {
+        let mut keys: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0],
+            vec![0, 0],
+            b"a".to_vec(),
+            b"a\0".to_vec(),
+            vec![b'a'; 27],
+            vec![b'a'; 28],
+            vec![b'a'; 29],
+            {
+                let mut k = vec![b'a'; 28];
+                k.push(0);
+                k
+            },
+            {
+                let mut k = vec![b'b'; 40];
+                k.extend_from_slice(b"tail");
+                k
+            },
+            {
+                let mut k = vec![b'b'; 40];
+                k.extend_from_slice(b"tame");
+                k
+            },
+            b"__cat:hseq".to_vec(),
+            b"__cat:cdc:meta".to_vec(),
+        ];
+        for i in 0..200u32 {
+            keys.push(format!("prefix-{i:04}-{}", "x".repeat((i as usize) % 37)).into_bytes());
+            keys.push(format!("p{:04}tail{i:04}", i * 7919 % 1000).into_bytes());
+        }
+        let mut slice_sorted = keys.clone();
+        slice_sorted.sort();
+        let mut pair_sorted: Vec<(MemKey, Vec<u8>)> = keys
+            .iter()
+            .map(|key| (MemKey::from_slice(key), key.clone()))
+            .collect();
+        pair_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let from_mem: Vec<Vec<u8>> = pair_sorted.into_iter().map(|(_, key)| key).collect();
+        assert_eq!(from_mem, slice_sorted);
+
+        let mut vec_sorted: Vec<(MemKey, Vec<u8>)> = keys
+            .into_iter()
+            .map(|key| (MemKey::from_vec(key.clone()), key))
+            .collect();
+        vec_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let from_vec: Vec<Vec<u8>> = vec_sorted.into_iter().map(|(_, key)| key).collect();
+        assert_eq!(from_vec, slice_sorted);
     }
 
     #[test]

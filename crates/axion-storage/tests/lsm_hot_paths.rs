@@ -286,3 +286,57 @@ fn deferred_transaction_first_bases_survive_concurrent_commits_and_savepoints() 
     assert_eq!(store.get(b"x").unwrap(), Some(b"committed-x".to_vec()));
     assert_eq!(store.get(b"z").unwrap(), Some(b"2".to_vec()));
 }
+
+
+#[test]
+fn long_keys_survive_overlay_savepoints_commit_and_scan_order() {
+    let mut env = SimEnv::new(4_345, FaultConfig::lossless());
+    let mut store = LsmStore::open(&mut env, "lsm_long_txn").unwrap();
+    let long_key = |tag: &str, n: usize| -> Vec<u8> {
+        format!("prefix:{}:{}", tag, "z".repeat(n)).into_bytes()
+    };
+    let k1 = long_key("a", 40);
+    let k2 = long_key("b", 60);
+    let k3 = long_key("c", 80);
+    let k4 = long_key("d", 12);
+
+    store.put(&k1, b"committed").unwrap();
+    store.set_active_session(1);
+    store.begin_transaction_for(1, IsolationLevel::ReadCommitted).unwrap();
+    store.put(&k2, b"in-tx").unwrap();
+    assert!(store.create_savepoint("s"));
+    store.put(&k3, b"after-savepoint").unwrap();
+    store.delete(&k1).unwrap();
+    assert!(store.rollback_to_savepoint("s"));
+    assert_eq!(store.get(&k1).unwrap(), Some(b"committed".to_vec()));
+    assert_eq!(store.get(&k2).unwrap(), Some(b"in-tx".to_vec()));
+    assert_eq!(store.get(&k3).unwrap(), None);
+    store.put(&k4, b"short-tail").unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(k3.clone(), b"long-value".to_vec());
+    batch.delete(k2.clone());
+    store.apply_batch(&batch).unwrap();
+    store.commit_transaction_for(1).unwrap();
+    store.set_active_session(0);
+
+    let mut expected = BTreeSet::new();
+    expected.insert(k1.clone());
+    expected.insert(k3.clone());
+    expected.insert(k4.clone());
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = expected
+        .into_iter()
+        .map(|key| {
+            let value = if key == k1 {
+                b"committed".to_vec()
+            } else if key == k3 {
+                b"long-value".to_vec()
+            } else {
+                b"short-tail".to_vec()
+            };
+            (key, value)
+        })
+        .collect();
+    assert_eq!(store.scan(b"", b"\xff").unwrap(), expected);
+    assert_eq!(store.get(&k2).unwrap(), None);
+    assert_eq!(store.get(&k3).unwrap(), Some(b"long-value".to_vec()));
+}

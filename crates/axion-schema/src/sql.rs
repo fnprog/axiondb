@@ -303,12 +303,14 @@ fn read_number(sql: &str, start: usize, negative: bool) -> Result<(Token, usize)
     }
 }
 
+#[inline]
 fn skip_sql_ws(bytes: &[u8], pos: &mut usize) {
     while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
         *pos += 1;
     }
 }
 
+#[inline]
 fn scan_sql_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let start = *pos;
     if start >= bytes.len() || !is_ident_start(bytes[start]) {
@@ -321,6 +323,7 @@ fn scan_sql_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(&bytes[start..*pos])
 }
 
+#[inline]
 fn sql_kw_eq(word: &[u8], expected: &str) -> bool {
     word.eq_ignore_ascii_case(expected.as_bytes())
 }
@@ -328,7 +331,8 @@ fn sql_kw_eq(word: &[u8], expected: &str) -> bool {
 /// Parses the literal/multi-row `INSERT INTO t VALUES (...)` shape directly
 /// from the SQL bytes, bypassing token/AST allocation. Returns `None` for any
 /// shape outside this fast path so the full tokenizer/parser handles it.
-fn parse_fast_insert_header<'a>(sql: &'a str, pos: &mut usize) -> Option<&'a str> {
+#[inline]
+fn parse_fast_insert_header<'a>(sql: &'a str, pos: &mut usize) -> Option<&'a [u8]> {
     let bytes = sql.as_bytes();
     skip_sql_ws(bytes, pos);
     let kw = scan_sql_ident(bytes, pos)?;
@@ -341,8 +345,7 @@ fn parse_fast_insert_header<'a>(sql: &'a str, pos: &mut usize) -> Option<&'a str
         return None;
     }
     skip_sql_ws(bytes, pos);
-    let table = scan_sql_ident(bytes, pos)?;
-    std::str::from_utf8(table).ok()
+    scan_sql_ident(bytes, pos)
 }
 
 fn parse_fast_text_literal(sql: &str, pos: &mut usize) -> Option<Value> {
@@ -496,12 +499,19 @@ fn parse_fast_column_list(
     Some(indices)
 }
 
+#[inline]
 fn parse_fast_insert_values_keyword(sql: &str, pos: &mut usize) -> bool {
     let bytes = sql.as_bytes();
     skip_sql_ws(bytes, pos);
-    match scan_sql_ident(bytes, pos) {
-        Some(word) => sql_kw_eq(word, "values"),
-        None => false,
+    let start = *pos;
+    if start + 6 <= bytes.len()
+        && bytes[start..start + 6].eq_ignore_ascii_case(b"values")
+        && (start + 6 == bytes.len() || !is_ident_cont(bytes[start + 6]))
+    {
+        *pos = start + 6;
+        true
+    } else {
+        false
     }
 }
 
@@ -7974,18 +7984,20 @@ impl<E: Environment> TableEngine<E> {
         let mut pos = 0usize;
         let table_raw = parse_fast_insert_header(sql, &mut pos)?;
         let mut lower_buf = [0u8; 64];
-        let table_lower = if table_raw.len() <= lower_buf.len() {
-            let dst = &mut lower_buf[..table_raw.len()];
-            dst.copy_from_slice(table_raw.as_bytes());
-            dst.make_ascii_lowercase();
-            std::str::from_utf8(dst).ok()?
-        } else {
+        if table_raw.len() > lower_buf.len() {
             return None;
-        };
-        let schema = match self.table_schema(table_lower) {
-            Ok(Some(schema)) => schema,
-            _ => return None,
-        };
+        }
+        {
+            let dst = &mut lower_buf[..table_raw.len()];
+            dst.copy_from_slice(table_raw);
+            dst.make_ascii_lowercase();
+        }
+        let table_lower: &[u8] = &lower_buf[..table_raw.len()];
+        let (schema, value_order, value_names) =
+            match self.table_schema_shared_for_insert(table_lower) {
+                Ok(Some(plan)) => plan,
+                _ => return None,
+            };
         if schema.columns.iter().any(|col| col.generated.is_some()) {
             return None;
         }
@@ -8030,9 +8042,17 @@ impl<E: Environment> TableEngine<E> {
         }
         let count = rows.len();
         self.mark_transaction_work();
-        match self.insert_rows_with_schema(&schema, rows) {
+        match self.insert_rows_with_schema_plan(
+            &schema,
+            rows,
+            Some((value_order.as_slice(), value_names.as_slice())),
+        ) {
             Ok(()) => Some(Ok(QueryResult::Command {
-                tag: format!("INSERT 0 {count}"),
+                tag: if count == 1 {
+                    "INSERT 0 1".to_string()
+                } else {
+                    format!("INSERT 0 {count}")
+                },
             })),
             Err(err) => Some(Err(err)),
         }
