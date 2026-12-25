@@ -96,6 +96,47 @@ postgres client -> axion serve (primary, PgServer committer)
   fail closed before/at handshake. On Unix, private key files must be regular files with
   no group/other permission bits (`0600`). HA tokens remain a separate shared-secret RPC
   auth layer and are constant-time compared and redacted from debug output/config dumps.
+- **Encrypted data directories / at-rest HA encryption**: `axion serve` accepts
+  `data_key_file`/`data_key_env` together with `--ha-*` and runs the SQL engine under
+  `EncryptedEnv<OsEnv>`. HA metadata/log/snapshot files are separately authenticated and
+  encrypted at rest with an `AXHE` versioned container: magic+version+cipher id, fresh
+  per-file/per-record random nonce from the OS RNG (`ring::rand::SystemRandom`), and
+  AEAD AAD binding the header plus a domain-separated tag (`state`, `log-header`,
+  `log-record` with record offset/length, `snapshot`). The configured `data_cipher`
+  selects XChaCha20-Poly1305 (default) or AES-256-GCM for new HA files; existing
+  encrypted files self-describe their cipher. State and snapshot writes use temp file +
+  fsync + atomic rename + best-effort directory fsync; log records are individually
+  encrypted and fsynced on append, and compaction/reset rewrites the encrypted log header
+  atomically. Primary raw-WAL-tail recovery reads `.wal.*` through the engine
+  `Environment`, so `AXEF`-encrypted WAL files are decrypted and scanned without direct
+  plaintext I/O.
+  - **Key sources**: by default HA files reuse the data key (`data_key_file`/
+    `data_key_env`). Optional `ha_key_file`/`ha_key_env` override the HA metadata/log/
+    snapshot key independently of the engine data key (mutually exclusive with each
+    other; 64 hex characters; regular file; Unix mode `0600`; redacted from debug/status
+    output). Each node encrypts its own local HA files with its own configured key/cipher;
+    replication streams plaintext WAL/snapshot payloads over the HA protocol (protect
+    transit with `--ha-tls-*`/mTLS plus token auth — at-rest encryption is not wire
+    encryption), and a standby re-encrypts received snapshots with its own HA key.
+  - **Fail closed**: wrong key, tampered/truncated state/log/snapshot, or swapping a file
+    between domains fails startup/install with an authentication/corruption error; an
+    encrypted file without a configured key is refused, and plaintext HA files are
+    refused when HA encryption is configured (downgrade prevented). There is no mixed
+    plaintext/encrypted mode or automatic migration. Legacy plaintext HA data directories
+    remain fully supported when no data/HA key is configured (v1/v2/v3 state and v1
+    log/snapshot formats decode unchanged). An incomplete trailing encrypted log record
+    fails closed rather than auto-truncating; recover by rejoining as a standby or
+    restoring a backup/snapshot.
+  - **Key rotation**: no online rekey. Stop the node, keep an offline copy/backup, and use
+    `axion rekey --data-dir <src> --out <new> --old-data-key-* --new-data-key-*` with
+    `--old-ha-key-file`/`--old-ha-key-env` and `--new-ha-key-file`/`--new-ha-key-env`
+    when the HA key differs from the data key (they default to the corresponding data
+    keys). `rekey` decrypts/validates and re-encrypts `.axion-ha-state`, `.axion-ha-log`,
+    and `.axion-ha-snapshot` under the new HA key/cipher alongside engine files, then
+    update `ha_key_*`/`data_key_*` configuration and restart. HA key files cannot be
+    changed by SIGHUP; key content changes require restart/rekey. Offline inspection:
+    `axion-ha state --data-dir <dir> --data-key-file ...` or `--ha-key-file ...` (same
+    env variants) decrypts the state file; without the matching key it fails closed.
 - **Epochs, voting, fencing, leases**:
   - Each node persists `.axion-ha-state` atomically (CRC32C): role, epoch/term,
     `voted_for`, `fenced_primary`, `force_single`, HA log base index/LSN/epoch, snapshot
@@ -234,9 +275,22 @@ axion serve --addr 0.0.0.0:5432 --data-dir /data/b --user app:read_only:secret \
 axion serve ... --ha-role standby --ha-auto-election --ha-read-max-staleness-ms 1000
 ```
 
+Encrypted data directory + separate HA key (per-node key files; HA files encrypted at
+rest while replication payloads are plaintext on the wire unless TLS is enabled):
+
+```bash
+axion serve --addr 0.0.0.0:5432 --data-dir /data/a --user app:admin:secret \
+  --data-key-file /etc/axion/data.key --data-cipher aes-256-gcm \
+  --ha-role primary --ha-node-id a --ha-listen 10.0.0.1:7000 \
+  --ha-peer a=10.0.0.1:7000 --ha-peer b=10.0.0.2:7000 --ha-peer c=10.0.0.3:7000 \
+  --ha-token-file /etc/axion/ha.token --ha-key-file /etc/axion/ha-atrest.key \
+  --ha-tls-cert /etc/axion/ha.crt --ha-tls-key /etc/axion/ha-tls.key \
+  --ha-tls-ca /etc/axion/ha-ca.crt --ha-tls-require
+```
+
 Other flags: `--ha-sync-replicas <n>` (standby ACK count; must keep total >= majority),
 `--ha-quorum-timeout-ms`, `--ha-io-timeout-ms`, `--ha-token`/`--ha-token-file`/
-`--ha-token-env`, `--ha-promote`, `--ha-force-promote`,
+`--ha-token-env`, `--ha-key-file`/`--ha-key-env`, `--ha-promote`, `--ha-force-promote`,
 `--ha-auto-election`, `--ha-election-timeout-ms` (default 1500),
 `--ha-heartbeat-interval-ms` (default 100), `--ha-leader-lease-ms` (default 800),
 `--ha-read-max-staleness-ms` (optional standby read guard),
@@ -247,7 +301,8 @@ Other flags: `--ha-sync-replicas <n>` (standby ACK count; must keep total >= maj
 also accepted as strict JSON config keys (`ha_role`, `ha_node_id`, `ha_listen`, `ha_peers`
 array of `"id=addr"`, `ha_primary_addr`, `ha_sync_replicas`, `ha_promote`,
 `ha_force_promote`, `ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`,
-`ha_token_file`, `ha_token_env`, `ha_tls_cert`, `ha_tls_key`, `ha_tls_ca`,
+`ha_token_file`, `ha_token_env`, `ha_key_file`, `ha_key_env`, `ha_tls_cert`,
+`ha_tls_key`, `ha_tls_ca`,
 `ha_tls_require`, `ha_tls_client_cert`, `ha_tls_client_key`, `ha_tls_server_name`,
 `ha_compact_after_entries`, `ha_compact_after_bytes`, `ha_auto_election`,
 `ha_election_timeout_ms`, `ha_heartbeat_interval_ms`, `ha_leader_lease_ms`,
@@ -260,6 +315,9 @@ axion-ha status --addr 10.0.0.1:7000 --token-file /etc/axion/ha.token \
   --tls-ca /etc/axion/ha-ca.crt --tls-client-cert /etc/axion/ha-client.crt \
   --tls-client-key /etc/axion/ha-client.key --tls-server-name ha-a.internal
 axion-ha state --data-dir /data/a
+# encrypted HA state (uses --ha-key-file/--ha-key-env if set, else data key):
+axion-ha state --data-dir /data/a --ha-key-file /etc/axion/ha-atrest.key
+# or --data-key-file /etc/axion/data.key
 ```
 
 `status` reports `base_index`, `base_lsn`, `last_index`, `local_lsn`,
@@ -399,15 +457,24 @@ the new primary).
   snapshot exists (e.g. immediately after manual operator promotion), it still needs an
   offline backup restore. Snapshot files/state are validated fail-closed on startup; corrupt snapshots
   refuse startup/install.
-- **Encrypted data directories rejected with HA (still a blocker)**: `axion serve`
-  rejects `data_key_file`/`data_key_env` together with `--ha-*`, including auto-election
-  mode. Exact blockers: HA state, log, snapshot, and lease metadata files are written
-  directly with `std::fs` in the data directory and bypass `EncryptedEnv`, so
-  `.axion-ha-log`/`.axion-ha-snapshot` would hold plaintext raw WAL payloads and state
-  snapshots at rest; additionally primary raw-WAL-tail recovery scans `.wal.*` files
-  directly and cannot read `AXEF`-encrypted WAL files. HA TLS/mTLS protects RPCs in
-  transit, not data at rest. Enabling requires encrypting HA log/snapshot payloads with
-  the data key and routing recovery through the environment abstraction.
+- **Encrypted HA scope and key limits**: HA at-rest encryption protects local
+  `.axion-ha-state`/`.axion-ha-log`/`.axion-ha-snapshot` files (and `EncryptedEnv` protects
+  engine WAL/SST/snapshot files). HA RPC/snapshot payloads remain plaintext on the wire
+  unless HA TLS/mTLS is enabled; at-rest encryption does not replace transport security
+  or token auth. HA keys are raw 32-byte keys from files/env (no HA-specific KMS/HSM
+  integration), nonces rely on host OS RNG, there is no online rekey (use offline
+  `axion rekey`), and plaintext/encrypted HA directories do not mix or auto-migrate
+  (recording a key on a legacy plaintext HA directory fails closed until rekeyed). An
+  incomplete trailing encrypted log record fails closed instead of truncating a torn
+  tail; restore from standby/snapshot/backup. Wrong keys/tamper/truncation fail closed
+  as tested, but host key compromise exposes local HA files and an attacker with the key
+  can read all local HA data.
+- **Static membership / no draining helper**: voter membership is static in
+  `ha_peers`/`ha_*` config (immutable on SIGHUP); there is no online add/remove voter or
+  member-change protocol and no in-process drain/stepdown RPC helper. To change the
+  cluster, stop nodes and re-bootstrap/reconfigure with the new static voter list (or use
+  operator promotion/explicit external orchestration); `axion-ha status` exposes
+  role/epoch/fencing/lag/lease diagnostics but does not mutate membership.
 - **TLS trust model**: TLS/mTLS is fail-closed with a single CA PEM per node and no
   system-root fallback, CRL/OCSP revocation, or separate server/client CA fields. In
   `ha_tls_require=false` mode the server still verifies any presented client certificate

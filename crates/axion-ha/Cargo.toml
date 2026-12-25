@@ -9,6 +9,7 @@ name = "axion-ha"
 path = "src/bin/axion_ha.rs"
 
 [dependencies]
+axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }

@@ -7,9 +7,11 @@ read-only root filesystem, dropped capabilities, and loopback-only admin HTTP.
 
 `axion serve` is single-writer; there is no automatic leader election or rolling
 upgrade with mixed versions on one data directory. Synchronous RPO-0 HA
-(`axion serve --ha-*`, static voters, operator-initiated promotion; see
-`docs/ha.md`) is configured per node outside this single-node chart (the chart
-pins one replica and one RWO PVC). Do not scale this chart above one replica.
+(`axion serve --ha-*`, static voters, operator-initiated or opt-in automatic
+election; see `docs/ha.md`) is configured per node outside this single-node
+chart (the chart pins one replica and one RWO PVC). For encrypted HA per node,
+configure the data key and optionally a separate `ha_key_file`/`ha_key_env` for
+`.axion-ha-*` at-rest files; rotate offline with `axion rekey`. Do not scale this chart above one replica.
 
 ## Prerequisites
 

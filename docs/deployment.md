@@ -637,14 +637,19 @@ Example config shape:
 - `ha_*`: synchronous HA keys (`ha_role`, `ha_node_id`, `ha_listen`, `ha_peers`,
   `ha_primary_addr`, `ha_sync_replicas`, `ha_promote`, `ha_force_promote`,
   `ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`/`ha_token_file`/`ha_token_env`,
-  `ha_tls_cert`/`ha_tls_key`/`ha_tls_ca`/`ha_tls_require`,
+  `ha_key_file`/`ha_key_env`, `ha_tls_cert`/`ha_tls_key`/`ha_tls_ca`/`ha_tls_require`,
   `ha_tls_client_cert`/`ha_tls_client_key`/`ha_tls_server_name`,
   `ha_compact_after_entries`/`ha_compact_after_bytes`, `ha_auto_election`,
   `ha_election_timeout_ms`/`ha_heartbeat_interval_ms`/`ha_leader_lease_ms`,
   `ha_read_max_staleness_ms`) mirror the `--ha-*` flags; see [docs/ha.md](ha.md) for
   cluster configuration, TLS/mTLS, compaction/snapshot behavior, auto-election/lease
   semantics, follower read consistency, validation, and limits (static voters, 2-node auto
-  rejected, 512MiB in-memory snapshot transfer cap, encrypted data dirs rejected).
+  rejected, 512MiB in-memory snapshot transfer cap, static membership/no drain helper,
+  HA payloads plaintext on the wire unless TLS/mTLS). Encrypted HA (`AXHE` state/log/
+  snapshot, data key or separate `ha_key_file`/`ha_key_env`, per-node local keys, fail
+  closed on wrong key/tamper/truncation, plaintext legacy compatibility) is supported;
+  `axion rekey` re-encrypts `.axion-ha-*` files and accepts `--old-ha-key-file`/
+  `--old-ha-key-env`/`--new-ha-key-file`/`--new-ha-key-env` (defaulting to data keys).
 - `allow_insecure`: CLI-only (`--allow-insecure`); never include in JSON.
 
 Generate secrets and permissions on a VM/systemd host (create the user first):
@@ -954,11 +959,17 @@ migration. `axion rekey` opens the source and target under the existing advisory
 `<dir>/.axion.lock`, so it fails fast while `axion serve` or another offline command
 holds the source (or target) lock. It validates every source file header under
 `--old-data-key-file`/`--old-data-key-env` before creating output, decrypts each regular
-file through `EncryptedEnv` (skipping `.axion.lock`) and writes it through a new
+engine file through `EncryptedEnv` (skipping `.axion.lock`) and writes it through a new
 `EncryptedEnv` under `--new-data-key-file`/`--new-data-key-env` using a synced temporary
-file plus atomic rename. It then reopens the output with the new key, runs structural
-`verify_store`, and opens `TableEngine` for `--prefix` (default `axion`) before printing
-the file/byte summary. The source engine files are never modified.
+file plus atomic rename. Durable `.axion-ha-state`/`.axion-ha-log`/`.axion-ha-snapshot`
+files are validated and re-encrypted with the new HA key/cipher (defaults to the data
+keys; pass `--old-ha-key-file`/`--old-ha-key-env` and `--new-ha-key-file`/
+`--new-ha-key-env` when `ha_key_*` differs, with `--data-cipher` selecting the new HA
+cipher). It then reopens the output with the new key, runs structural `verify_store`, and
+opens `TableEngine` for `--prefix` (default `axion`) before printing the file/byte
+summary. The source files are never modified. For an encrypted HA node the HA key files
+must also be updated to the new key before restart (or kept the same if only rotating the
+data key); HA at-rest files are local per node so rotate each node's directory offline.
 
 ```sh
 # server stopped; new key in a separate file/env, old key still available
@@ -1346,8 +1357,8 @@ restart window, and test client retry/reconnect behavior.
 - **Disk full / ENOSPC**: stop the service to halt writes, free space without deleting
   live WAL/SST/manifests, run `verify` offline, and restart. Backups/failed restores may
   need scratch space; clean stale `.tmp` files with repair only while stopped.
-- **Lost data key / backup key**: encrypted data and backups cannot be recovered without
-  the referenced key IDs. Keep off-host escrow copies of key rings; never store the only
+- **Lost data key / HA key / backup key**: encrypted data, HA at-rest files, and backups
+  cannot be recovered without the referenced keys/IDs. Keep off-host escrow copies of key rings; never store the only
   copy beside the data.
 - **Credential compromise**: rotate `admin_token`/scoped admin tokens, SCRAM passwords/user file, JWT keys,
   LDAP service-account bind password, and backup keys; revoke exposed API keys; rewrap backup repository under a new key ring
@@ -1406,8 +1417,10 @@ restart window, and test client retry/reconnect behavior.
   nodes rather than packet-level partition middleware, old fenced primaries rejoin
   read-only (unacked local frames need snapshot/backup re-bootstrap), follower reads are
   asynchronous (max-staleness guard is bounded known lag/contact, not linearizable),
-  in-memory snapshot transfer capped at 512MiB, encrypted data dirs rejected (plaintext HA
-  log/snapshot/lease blocker);
+  in-memory snapshot transfer capped at 512MiB, static membership/no online add-remove
+  voter or drain helper, HA wire payloads plaintext unless TLS/mTLS (at-rest `AXHE`
+  encryption is local and uses the data key or separate `ha_key_*`, offline `axion rekey`
+  rotation only, incomplete trailing encrypted log records fail closed);
   see [docs/ha.md](ha.md). Remote backup DR (`axion-dr-agent`) replicates backup
   repositories asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env,
   epoch/time fencing and opt-in advisory `flock` lease-gated auto-promotion; not quorum

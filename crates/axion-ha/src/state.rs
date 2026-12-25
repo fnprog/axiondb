@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axion_hal::crc32c;
 
+use crate::at_rest::*;
 use crate::HaError;
 
 pub const STATE_FILE_NAME: &str = ".axion-ha-state";
@@ -304,10 +305,61 @@ pub fn snapshot_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SNAPSHOT_FILE_NAME)
 }
 
+fn plaintext_for_domain<'a>(
+    domain: &[u8],
+    bytes: &'a [u8],
+    encryption: Option<&HaEncryption>,
+) -> Result<std::borrow::Cow<'a, [u8]>, HaError> {
+    match encryption {
+        Some(enc) => {
+            if !is_encrypted_ha_bytes(bytes) {
+                let kind = if domain == DOMAIN_STATE {
+                    "state"
+                } else if domain == DOMAIN_SNAPSHOT {
+                    "snapshot"
+                } else {
+                    "log"
+                };
+                return Err(HaError::Corrupt(format!(
+                    "HA {kind} file is plaintext but HA encryption is configured (downgrade refused)"
+                )));
+            }
+            Ok(std::borrow::Cow::Owned(decrypt_ha_blob(
+                domain, enc, bytes,
+            )?))
+        }
+        None => {
+            if is_encrypted_ha_bytes(bytes) {
+                let kind = if domain == DOMAIN_STATE {
+                    "state"
+                } else if domain == DOMAIN_SNAPSHOT {
+                    "snapshot"
+                } else {
+                    "log"
+                };
+                return Err(HaError::Corrupt(format!(
+                    "HA {kind} file is encrypted; configure the matching HA/data key"
+                )));
+            }
+            Ok(std::borrow::Cow::Borrowed(bytes))
+        }
+    }
+}
+
 pub fn load_state(state_dir: &Path) -> Result<Option<NodeState>, HaError> {
+    load_state_with_encryption(state_dir, None)
+}
+
+pub fn load_state_with_encryption(
+    state_dir: &Path,
+    encryption: Option<&HaEncryption>,
+) -> Result<Option<NodeState>, HaError> {
     let path = state_path(state_dir);
     match fs::read(&path) {
-        Ok(bytes) => Ok(Some(decode_state(&bytes)?)),
+        Ok(bytes) => {
+            let plain = plaintext_for_domain(DOMAIN_STATE, &bytes, encryption)?;
+            Ok(Some(decode_state(&plain)?))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(HaError::Io(format!(
             "failed to read HA state {}: {err}",
@@ -357,7 +409,20 @@ pub fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), HaError
 }
 
 pub fn save_state(state_dir: &Path, state: &NodeState) -> Result<(), HaError> {
-    write_atomic(state_dir, &state_path(state_dir), &encode_state(state))
+    save_state_with_encryption(state_dir, state, None)
+}
+
+pub fn save_state_with_encryption(
+    state_dir: &Path,
+    state: &NodeState,
+    encryption: Option<&HaEncryption>,
+) -> Result<(), HaError> {
+    let plain = encode_state(state);
+    let bytes = match encryption {
+        Some(enc) => encrypt_ha_blob(DOMAIN_STATE, enc, &plain)?,
+        None => plain,
+    };
+    write_atomic(state_dir, &state_path(state_dir), &bytes)
 }
 
 fn encode_log_record(entry: &LogEntry) -> Result<Vec<u8>, HaError> {
@@ -386,6 +451,14 @@ fn encode_log_record(entry: &LogEntry) -> Result<Vec<u8>, HaError> {
 }
 
 pub fn append_log(path: &Path, entries: &[LogEntry]) -> Result<(), HaError> {
+    append_log_with_encryption(path, entries, None)
+}
+
+pub fn append_log_with_encryption(
+    path: &Path,
+    entries: &[LogEntry],
+    encryption: Option<&HaEncryption>,
+) -> Result<(), HaError> {
     let mut f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -396,41 +469,144 @@ pub fn append_log(path: &Path, entries: &[LogEntry]) -> Result<(), HaError> {
         .metadata()
         .map_err(|e| HaError::Io(format!("failed to stat HA log: {e}")))?
         .len();
-    if len == 0 {
-        let mut header = Vec::with_capacity(8);
-        put_u32(&mut header, LOG_MAGIC);
-        put_u32(&mut header, LOG_VERSION);
-        f.write_all(&header)
-            .map_err(|e| HaError::Io(format!("failed to write HA log header: {e}")))?;
+    match encryption {
+        None => {
+            if len == 0 {
+                let mut header = Vec::with_capacity(8);
+                put_u32(&mut header, LOG_MAGIC);
+                put_u32(&mut header, LOG_VERSION);
+                f.write_all(&header)
+                    .map_err(|e| HaError::Io(format!("failed to write HA log header: {e}")))?;
+            }
+            f.seek(SeekFrom::End(0))
+                .map_err(|e| HaError::Io(format!("failed to seek HA log: {e}")))?;
+            let mut batch = Vec::new();
+            for entry in entries {
+                batch.extend_from_slice(&encode_log_record(entry)?);
+            }
+            f.write_all(&batch)
+                .map_err(|e| HaError::Io(format!("failed to append HA log: {e}")))?;
+            f.sync_all()
+                .map_err(|e| HaError::Io(format!("failed to sync HA log: {e}")))?;
+            Ok(())
+        }
+        Some(enc) => {
+            let header = if len == 0 {
+                encode_encrypted_log_header(enc)?
+            } else {
+                let mut existing = vec![0u8; HEADER_MAX_LEN];
+                f.read_exact(&mut existing[..8])
+                    .map_err(|e| HaError::Io(format!("failed to read HA log header: {e}")))?;
+                let cipher = u16::from_le_bytes(existing[6..8].try_into().unwrap());
+                let nonce_len = match cipher {
+                    1 => axion_crypto::NONCE_SIZE,
+                    2 => axion_crypto::AES_GCM_NONCE_SIZE,
+                    other => {
+                        return Err(HaError::Corrupt(format!(
+                            "unsupported HA encrypted-file cipher id {other}"
+                        )))
+                    }
+                };
+                let header_len = 8 + nonce_len + axion_crypto::AEAD_TAG_SIZE;
+                f.read_exact(&mut existing[8..header_len])
+                    .map_err(|e| HaError::Io(format!("failed to read HA log header: {e}")))?;
+                let (header, parsed_len) =
+                    decode_encrypted_log_header(enc, &existing[..header_len])?;
+                if parsed_len != header_len {
+                    return Err(HaError::Corrupt(
+                        "HA encrypted log header length mismatch".to_string(),
+                    ));
+                }
+                header
+            };
+            if len == 0 {
+                f.write_all(&header)
+                    .map_err(|e| HaError::Io(format!("failed to write HA log header: {e}")))?;
+            }
+            f.seek(SeekFrom::End(0))
+                .map_err(|e| HaError::Io(format!("failed to seek HA log: {e}")))?;
+            let record_algorithm = encrypted_log_header_algorithm(&header)?;
+            let record_enc = enc.with_algorithm(record_algorithm);
+            let mut offset = if len == 0 { header.len() as u64 } else { len };
+            let mut batch = Vec::new();
+            for entry in entries {
+                let plain = encode_log_record(entry)?;
+                let record = encrypt_log_record(&record_enc, &header, offset, &plain)?;
+                offset = offset.saturating_add(record.len() as u64);
+                batch.extend_from_slice(&record);
+            }
+            f.write_all(&batch)
+                .map_err(|e| HaError::Io(format!("failed to append HA log: {e}")))?;
+            f.sync_all()
+                .map_err(|e| HaError::Io(format!("failed to sync HA log: {e}")))?;
+            Ok(())
+        }
     }
-    f.seek(SeekFrom::End(0))
-        .map_err(|e| HaError::Io(format!("failed to seek HA log: {e}")))?;
-    let mut batch = Vec::new();
-    for entry in entries {
-        batch.extend_from_slice(&encode_log_record(entry)?);
-    }
-    f.write_all(&batch)
-        .map_err(|e| HaError::Io(format!("failed to append HA log: {e}")))?;
-    f.sync_all()
-        .map_err(|e| HaError::Io(format!("failed to sync HA log: {e}")))?;
-    Ok(())
 }
 
+const HEADER_MAX_LEN: usize = 8 + axion_crypto::NONCE_SIZE + axion_crypto::AEAD_TAG_SIZE;
+
 pub fn reset_log(path: &Path) -> Result<(), HaError> {
-    let mut header = Vec::with_capacity(8);
-    put_u32(&mut header, LOG_MAGIC);
-    put_u32(&mut header, LOG_VERSION);
+    reset_log_with_encryption(path, None)
+}
+
+pub fn reset_log_with_encryption(
+    path: &Path,
+    encryption: Option<&HaEncryption>,
+) -> Result<(), HaError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let header = match encryption {
+        Some(enc) => encode_encrypted_log_header(enc)?,
+        None => {
+            let mut header = Vec::with_capacity(8);
+            put_u32(&mut header, LOG_MAGIC);
+            put_u32(&mut header, LOG_VERSION);
+            header
+        }
+    };
     write_atomic(parent, path, &header)
 }
 
 pub fn write_log_atomic(path: &Path, entries: &[LogEntry]) -> Result<(), HaError> {
-    let mut out = Vec::with_capacity(8);
-    put_u32(&mut out, LOG_MAGIC);
-    put_u32(&mut out, LOG_VERSION);
-    for entry in entries {
-        out.extend_from_slice(&encode_log_record(entry)?);
+    write_log_atomic_with_encryption(path, entries, None)
+}
+
+fn encode_log_bytes(
+    entries: &[LogEntry],
+    encryption: Option<&HaEncryption>,
+) -> Result<Vec<u8>, HaError> {
+    match encryption {
+        None => {
+            let mut out = Vec::with_capacity(8);
+            put_u32(&mut out, LOG_MAGIC);
+            put_u32(&mut out, LOG_VERSION);
+            for entry in entries {
+                out.extend_from_slice(&encode_log_record(entry)?);
+            }
+            Ok(out)
+        }
+        Some(enc) => {
+            let header = encode_encrypted_log_header(enc)?;
+            let mut out = Vec::new();
+            out.extend_from_slice(&header);
+            let mut offset = header.len() as u64;
+            for entry in entries {
+                let plain = encode_log_record(entry)?;
+                let record = encrypt_log_record(enc, &header, offset, &plain)?;
+                offset = offset.saturating_add(record.len() as u64);
+                out.extend_from_slice(&record);
+            }
+            Ok(out)
+        }
     }
+}
+
+pub fn write_log_atomic_with_encryption(
+    path: &Path,
+    entries: &[LogEntry],
+    encryption: Option<&HaEncryption>,
+) -> Result<(), HaError> {
+    let out = encode_log_bytes(entries, encryption)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     write_atomic(parent, path, &out)
 }
@@ -446,7 +622,9 @@ pub fn encode_snapshot_file(meta: &SnapshotMeta, payload: &[u8]) -> Result<Vec<u
         ));
     }
     if crc32c(payload) != meta.crc32c {
-        return Err(HaError::Corrupt("snapshot payload CRC mismatch".to_string()));
+        return Err(HaError::Corrupt(
+            "snapshot payload CRC mismatch".to_string(),
+        ));
     }
     let mut header = Vec::with_capacity(SNAPSHOT_HEADER_LEN);
     put_u32(&mut header, SNAPSHOT_MAGIC);
@@ -474,7 +652,9 @@ pub fn decode_snapshot_file(bytes: &[u8]) -> Result<(SnapshotMeta, Vec<u8>), HaE
         return Err(HaError::Corrupt("bad HA snapshot magic".to_string()));
     }
     if c.u32()? != SNAPSHOT_VERSION {
-        return Err(HaError::Corrupt("unsupported HA snapshot version".to_string()));
+        return Err(HaError::Corrupt(
+            "unsupported HA snapshot version".to_string(),
+        ));
     }
     let index = c.u64()?;
     let lsn = c.u64()?;
@@ -483,15 +663,21 @@ pub fn decode_snapshot_file(bytes: &[u8]) -> Result<(SnapshotMeta, Vec<u8>), HaE
     let state_checksum = c.u64()?;
     let stored_header_crc = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
     if crc32c(&bytes[..48]) != stored_header_crc {
-        return Err(HaError::Corrupt("HA snapshot header CRC mismatch".to_string()));
+        return Err(HaError::Corrupt(
+            "HA snapshot header CRC mismatch".to_string(),
+        ));
     }
     let stored_payload_crc = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
     let payload = &bytes[SNAPSHOT_HEADER_LEN..];
     if payload.len() as u64 != len {
-        return Err(HaError::Corrupt("HA snapshot payload length mismatch".to_string()));
+        return Err(HaError::Corrupt(
+            "HA snapshot payload length mismatch".to_string(),
+        ));
     }
     if crc32c(payload) != stored_payload_crc {
-        return Err(HaError::Corrupt("HA snapshot payload CRC mismatch".to_string()));
+        return Err(HaError::Corrupt(
+            "HA snapshot payload CRC mismatch".to_string(),
+        ));
     }
     Ok((
         SnapshotMeta {
@@ -511,16 +697,37 @@ pub fn write_snapshot_file(
     meta: &SnapshotMeta,
     payload: &[u8],
 ) -> Result<(), HaError> {
-    let bytes = encode_snapshot_file(meta, payload)?;
+    write_snapshot_file_with_encryption(state_dir, meta, payload, None)
+}
+
+pub fn write_snapshot_file_with_encryption(
+    state_dir: &Path,
+    meta: &SnapshotMeta,
+    payload: &[u8],
+    encryption: Option<&HaEncryption>,
+) -> Result<(), HaError> {
+    let plain = encode_snapshot_file(meta, payload)?;
+    let bytes = match encryption {
+        Some(enc) => encrypt_ha_blob(DOMAIN_SNAPSHOT, enc, &plain)?,
+        None => plain,
+    };
     write_atomic(state_dir, &snapshot_file_path(state_dir), &bytes)
 }
 
-pub fn read_snapshot_file(
+pub fn read_snapshot_file(state_dir: &Path) -> Result<Option<(SnapshotMeta, Vec<u8>)>, HaError> {
+    read_snapshot_file_with_encryption(state_dir, None)
+}
+
+pub fn read_snapshot_file_with_encryption(
     state_dir: &Path,
+    encryption: Option<&HaEncryption>,
 ) -> Result<Option<(SnapshotMeta, Vec<u8>)>, HaError> {
     let path = snapshot_file_path(state_dir);
     match fs::read(&path) {
-        Ok(bytes) => Ok(Some(decode_snapshot_file(&bytes)?)),
+        Ok(bytes) => {
+            let plain = plaintext_for_domain(DOMAIN_SNAPSHOT, &bytes, encryption)?;
+            Ok(Some(decode_snapshot_file(&plain)?))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(HaError::Io(format!(
             "failed to read HA snapshot {}: {err}",
@@ -542,94 +749,287 @@ pub fn remove_snapshot_file(state_dir: &Path) -> Result<(), HaError> {
 }
 
 pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, HaError> {
-    let mut f = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(f) => f,
+    read_log_with_encryption(path, None)
+}
+
+fn decode_log_record_into(
+    body: &[u8],
+    entries: &mut Vec<LogEntry>,
+    context: &str,
+) -> Result<(), HaError> {
+    if body.len() < 28 {
+        return Err(HaError::Corrupt(format!(
+            "HA log record too short in {context}"
+        )));
+    }
+    let index = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    let epoch = u64::from_le_bytes(body[8..16].try_into().unwrap());
+    let primary_lsn = u64::from_le_bytes(body[16..24].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
+    if 28 + payload_len != body.len() {
+        return Err(HaError::Corrupt(format!(
+            "HA log payload length mismatch in {context}"
+        )));
+    }
+    if let Some(prev) = entries.last() {
+        if index != prev.index + 1 {
+            return Err(HaError::Corrupt(format!(
+                "HA log index gap: {} -> {index}",
+                prev.index
+            )));
+        }
+        if primary_lsn != prev.primary_lsn + 1 {
+            return Err(HaError::Corrupt(format!(
+                "HA log LSN gap: {} -> {primary_lsn}",
+                prev.primary_lsn
+            )));
+        }
+    }
+    entries.push(LogEntry {
+        index,
+        epoch,
+        primary_lsn,
+        payload: body[28..].to_vec(),
+    });
+    Ok(())
+}
+
+fn decode_plaintext_log_record<'a>(
+    bytes: &'a [u8],
+    pos: usize,
+    context: &str,
+) -> Result<(&'a [u8], usize), HaError> {
+    if pos + 8 > bytes.len() {
+        return Err(HaError::Corrupt(format!(
+            "HA log record is truncated in {context}"
+        )));
+    }
+    let total_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    let stored_crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+    let end = pos
+        .checked_add(8)
+        .and_then(|n| n.checked_add(total_len))
+        .ok_or_else(|| HaError::Corrupt("HA log record length overflow".to_string()))?;
+    if end > bytes.len() {
+        return Err(HaError::Corrupt(format!(
+            "HA log record is truncated in {context}"
+        )));
+    }
+    let body = &bytes[pos + 8..end];
+    if crc32c(body) != stored_crc {
+        return Err(HaError::Corrupt(format!(
+            "HA log CRC mismatch at offset {pos}"
+        )));
+    }
+    Ok((body, end))
+}
+
+pub fn read_log_with_encryption(
+    path: &Path,
+    encryption: Option<&HaEncryption>,
+) -> Result<Vec<LogEntry>, HaError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
             return Err(HaError::Io(format!(
-                "failed to open HA log {}: {err}",
+                "failed to read HA log {}: {err}",
                 path.display()
             )))
         }
     };
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)
-        .map_err(|e| HaError::Io(format!("failed to read HA log: {e}")))?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.len() < 8 {
-        return Err(HaError::Corrupt("HA log header truncated".to_string()));
-    }
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if magic != LOG_MAGIC || version != LOG_VERSION {
-        return Err(HaError::Corrupt(format!(
-            "bad HA log header magic={magic:#x} version={version}"
-        )));
-    }
-    let mut pos = 8usize;
-    let mut valid_end = 8usize;
-    let mut entries = Vec::new();
-    while pos < bytes.len() {
-        if pos + 8 > bytes.len() {
-            break;
+    match encryption {
+        Some(enc) => {
+            if bytes.is_empty() {
+                return Err(HaError::Corrupt(
+                    "HA encrypted log header is missing/truncated".to_string(),
+                ));
+            }
+            if !is_encrypted_ha_bytes(&bytes) {
+                return Err(HaError::Corrupt(
+                    "HA log file is plaintext but HA encryption is configured (downgrade refused)"
+                        .to_string(),
+                ));
+            }
+            let (header, header_len) = decode_encrypted_log_header(enc, &bytes)?;
+            let mut pos = header_len;
+            let mut entries = Vec::new();
+            while pos < bytes.len() {
+                let offset = pos as u64;
+                let (plain, used) = decrypt_log_record(enc, &header, offset, &bytes[pos..])?;
+                let (body, plain_end) = decode_plaintext_log_record(&plain, 0, "encrypted HA log")?;
+                if plain_end != plain.len() {
+                    return Err(HaError::Corrupt(
+                        "trailing bytes in encrypted HA log record".to_string(),
+                    ));
+                }
+                decode_log_record_into(body, &mut entries, "encrypted HA log")?;
+                pos += used;
+            }
+            if pos != bytes.len() {
+                return Err(HaError::Corrupt(
+                    "trailing bytes in encrypted HA log".to_string(),
+                ));
+            }
+            Ok(entries)
         }
-        let total_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let stored_crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-        let end = match pos.checked_add(8).and_then(|n| n.checked_add(total_len)) {
-            Some(end) => end,
-            None => return Err(HaError::Corrupt("HA log record length overflow".to_string())),
-        };
-        if end > bytes.len() {
-            break;
-        }
-        let body = &bytes[pos + 8..end];
-        if crc32c(body) != stored_crc {
-            return Err(HaError::Corrupt(format!(
-                "HA log CRC mismatch at offset {pos}"
-            )));
-        }
-        if body.len() < 28 {
-            return Err(HaError::Corrupt("HA log record too short".to_string()));
-        }
-        let index = u64::from_le_bytes(body[0..8].try_into().unwrap());
-        let epoch = u64::from_le_bytes(body[8..16].try_into().unwrap());
-        let primary_lsn = u64::from_le_bytes(body[16..24].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
-        if 28 + payload_len != body.len() {
-            return Err(HaError::Corrupt("HA log payload length mismatch".to_string()));
-        }
-        let payload = body[28..].to_vec();
-        if let Some(prev) = entries.last() {
-            let prev: &LogEntry = prev;
-            if index != prev.index + 1 {
+        None => {
+            if is_encrypted_ha_bytes(&bytes) {
+                return Err(HaError::Corrupt(
+                    "HA log file is encrypted; configure the matching HA/data key".to_string(),
+                ));
+            }
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            if bytes.len() < 8 {
+                return Err(HaError::Corrupt("HA log header truncated".to_string()));
+            }
+            let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            if magic != LOG_MAGIC || version != LOG_VERSION {
                 return Err(HaError::Corrupt(format!(
-                    "HA log index gap: {} -> {index}",
-                    prev.index
+                    "bad HA log header magic={magic:#x} version={version}"
                 )));
             }
-            if primary_lsn != prev.primary_lsn + 1 {
-                return Err(HaError::Corrupt(format!(
-                    "HA log LSN gap: {} -> {primary_lsn}",
-                    prev.primary_lsn
-                )));
+            let mut pos = 8usize;
+            let mut valid_end = 8usize;
+            let mut entries = Vec::new();
+            while pos < bytes.len() {
+                if pos + 8 > bytes.len() {
+                    break;
+                }
+                let total_len =
+                    u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                let end = match pos.checked_add(8).and_then(|n| n.checked_add(total_len)) {
+                    Some(end) => end,
+                    None => {
+                        return Err(HaError::Corrupt(
+                            "HA log record length overflow".to_string(),
+                        ))
+                    }
+                };
+                if end > bytes.len() {
+                    break;
+                }
+                let (body, _) = decode_plaintext_log_record(&bytes, pos, "HA log")?;
+                decode_log_record_into(body, &mut entries, "HA log")?;
+                pos = end;
+                valid_end = end;
             }
+            if valid_end < bytes.len() {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(|e| HaError::Io(format!("failed to open HA log: {e}")))?;
+                f.set_len(valid_end as u64)
+                    .map_err(|e| HaError::Io(format!("failed to truncate torn HA log: {e}")))?;
+                f.sync_all()
+                    .map_err(|e| HaError::Io(format!("failed to sync truncated HA log: {e}")))?;
+            }
+            Ok(entries)
         }
-        entries.push(LogEntry {
-            index,
-            epoch,
-            primary_lsn,
-            payload,
-        });
-        pos = end;
-        valid_end = end;
     }
-    if valid_end < bytes.len() {
-        f.set_len(valid_end as u64)
-            .map_err(|e| HaError::Io(format!("failed to truncate torn HA log: {e}")))?;
-        f.sync_all()
-            .map_err(|e| HaError::Io(format!("failed to sync truncated HA log: {e}")))?;
+}
+
+/// True when `name` is one of the durable HA files supported by offline rekey.
+pub fn is_ha_file_name(name: &str) -> bool {
+    name == STATE_FILE_NAME || name == LOG_FILE_NAME || name == SNAPSHOT_FILE_NAME
+}
+
+/// Re-encrypts a durable HA file under a new key/cipher, validating plaintext
+/// structure before returning the encoded bytes. Used by offline data-dir rekey.
+pub fn reencrypt_ha_file_bytes(
+    name: &str,
+    bytes: &[u8],
+    old: Option<&HaEncryption>,
+    new: Option<&HaEncryption>,
+) -> Result<Vec<u8>, HaError> {
+    match name {
+        STATE_FILE_NAME => {
+            let plain = plaintext_for_domain(DOMAIN_STATE, bytes, old)?;
+            decode_state(&plain)?;
+            Ok(match new {
+                Some(enc) => encrypt_ha_blob(DOMAIN_STATE, enc, &plain)?,
+                None => plain.into_owned(),
+            })
+        }
+        SNAPSHOT_FILE_NAME => {
+            let plain = plaintext_for_domain(DOMAIN_SNAPSHOT, bytes, old)?;
+            decode_snapshot_file(&plain)?;
+            Ok(match new {
+                Some(enc) => encrypt_ha_blob(DOMAIN_SNAPSHOT, enc, &plain)?,
+                None => plain.into_owned(),
+            })
+        }
+        LOG_FILE_NAME => {
+            // Decode through the same encrypted/plaintext path, then re-encode.
+            let tmp_entries = match old {
+                Some(enc) => {
+                    if bytes.is_empty() || !is_encrypted_ha_bytes(bytes) {
+                        return Err(HaError::Corrupt(
+                            "HA log source is not encrypted/valid".to_string(),
+                        ));
+                    }
+                    // Parse using an in-memory equivalent of read_log_with_encryption.
+                    let (header, header_len) = decode_encrypted_log_header(enc, bytes)?;
+                    let mut pos = header_len;
+                    let mut entries = Vec::new();
+                    while pos < bytes.len() {
+                        let (plain, used) =
+                            decrypt_log_record(enc, &header, pos as u64, &bytes[pos..])?;
+                        let (body, plain_end) =
+                            decode_plaintext_log_record(&plain, 0, "encrypted HA log")?;
+                        if plain_end != plain.len() {
+                            return Err(HaError::Corrupt(
+                                "trailing bytes in encrypted HA log record".to_string(),
+                            ));
+                        }
+                        decode_log_record_into(body, &mut entries, "encrypted HA log")?;
+                        pos += used;
+                    }
+                    if pos != bytes.len() {
+                        return Err(HaError::Corrupt(
+                            "trailing bytes in encrypted HA log".to_string(),
+                        ));
+                    }
+                    entries
+                }
+                None => {
+                    if is_encrypted_ha_bytes(bytes) {
+                        return Err(HaError::Corrupt(
+                            "HA log file is encrypted; configure the matching HA key".to_string(),
+                        ));
+                    }
+                    if bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        if bytes.len() < 8 {
+                            return Err(HaError::Corrupt("HA log header truncated".to_string()));
+                        }
+                        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                        if magic != LOG_MAGIC || version != LOG_VERSION {
+                            return Err(HaError::Corrupt(format!(
+                                "bad HA log header magic={magic:#x} version={version}"
+                            )));
+                        }
+                        let mut pos = 8usize;
+                        let mut entries = Vec::new();
+                        while pos < bytes.len() {
+                            let (body, end) = decode_plaintext_log_record(bytes, pos, "HA log")?;
+                            decode_log_record_into(body, &mut entries, "HA log")?;
+                            pos = end;
+                        }
+                        entries
+                    }
+                }
+            };
+            encode_log_bytes(&tmp_entries, new)
+        }
+        other => Err(HaError::InvalidArgument(format!(
+            "not an HA metadata/log/snapshot file: {other}"
+        ))),
     }
-    Ok(entries)
 }

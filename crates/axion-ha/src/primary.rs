@@ -57,6 +57,7 @@ pub struct PrimaryShared {
     auto_election: bool,
     heartbeat_interval: Duration,
     leader_lease: Duration,
+    encryption: Option<crate::HaEncryption>,
     inner: Mutex<PrimaryInner>,
     cv: Condvar,
     shutdown: Arc<AtomicBool>,
@@ -70,7 +71,11 @@ impl PrimaryShared {
     }
 
     fn save_locked(&self, inner: &PrimaryInner) -> Result<(), HaError> {
-        save_state(&self.state_dir, &inner.state)
+        save_state_with_encryption(
+            &self.state_dir,
+            &inner.state,
+            self.encryption.as_ref(),
+        )
     }
 
     fn lease_valid_locked(&self, inner: &PrimaryInner, now: Instant) -> bool {
@@ -232,7 +237,11 @@ impl PrimaryShared {
                 payload: frame.payload.clone(),
             });
         }
-        if let Err(err) = append_log(&self.log_path, &new_entries) {
+        if let Err(err) = append_log_with_encryption(
+            &self.log_path,
+            &new_entries,
+            self.encryption.as_ref(),
+        ) {
             let reason = format!("failed to persist HA log: {err}");
             self.fence_primary_locked(&mut inner, &reason);
             return Err(HaError::Io(reason));
@@ -587,7 +596,7 @@ fn handle_join(shared: Arc<PrimaryShared>, mut stream: HaStream, body: Vec<u8>) 
             );
             inner.last_error = msg.clone();
             let snapshot = if let Some(snap_meta) = inner.state.snapshot {
-                match read_snapshot_file(&shared.state_dir) {
+                match read_snapshot_file_with_encryption(&shared.state_dir, shared.encryption.as_ref()) {
                     Ok(Some((meta, payload)))
                         if meta == snap_meta
                             && meta.index == inner.state.base_index
@@ -867,21 +876,34 @@ where
         state_checksum,
     };
     drop(guard);
-    write_snapshot_file(&shared.state_dir, &meta, &payload)?;
+    write_snapshot_file_with_encryption(
+        &shared.state_dir,
+        &meta,
+        &payload,
+        shared.encryption.as_ref(),
+    )?;
     let mut new_state = inner.state.clone();
     new_state.base_index = meta.index;
     new_state.base_lsn = meta.lsn;
     new_state.base_log_epoch = meta.log_epoch;
     new_state.snapshot = Some(meta);
     new_state.compactions = new_state.compactions.saturating_add(1);
-    save_state(&shared.state_dir, &new_state)?;
+    save_state_with_encryption(
+        &shared.state_dir,
+        &new_state,
+        shared.encryption.as_ref(),
+    )?;
     let retained: Vec<LogEntry> = inner
         .entries
         .iter()
         .filter(|e| e.index > meta.index)
         .cloned()
         .collect();
-    if let Err(err) = write_log_atomic(&shared.log_path, &retained) {
+    if let Err(err) = write_log_atomic_with_encryption(
+        &shared.log_path,
+        &retained,
+        shared.encryption.as_ref(),
+    ) {
         let reason = format!("failed to compact HA log: {err}");
         inner.state = new_state;
         shared.fence_primary_locked(&mut inner, &reason);
@@ -983,7 +1005,7 @@ impl HaPrimary {
                 .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
             guard.store().latest_lsn()
         };
-        let mut state = match load_state(&cfg.state_dir)? {
+        let mut state = match load_state_with_encryption(&cfg.state_dir, cfg.encryption.as_ref())? {
             Some(mut s) => {
                 if s.node_id.is_empty() {
                     s.node_id = cfg.node_id.clone();
@@ -1072,7 +1094,11 @@ impl HaPrimary {
                     if max_observed_epoch > state.epoch {
                         state.epoch = max_observed_epoch;
                         state.voted_for.clear();
-                        let _ = save_state(&cfg.state_dir, &state);
+                        let _ = save_state_with_encryption(
+                            &cfg.state_dir,
+                            &state,
+                            cfg.encryption.as_ref(),
+                        );
                     }
                     return Err(HaError::Quorum(format!(
                         "promotion vote failed: {grants}/{majority} grants (target epoch {target_epoch}); {}",
@@ -1091,8 +1117,8 @@ impl HaPrimary {
             state.local_lsn = store_lsn;
             state.pending = None;
             state.snapshot = None;
-            save_state(&cfg.state_dir, &state)?;
-            reset_log(&log_path(&cfg.state_dir))?;
+            save_state_with_encryption(&cfg.state_dir, &state, cfg.encryption.as_ref())?;
+            reset_log_with_encryption(&log_path(&cfg.state_dir), cfg.encryption.as_ref())?;
             remove_snapshot_file(&cfg.state_dir)?;
         } else {
             if state.fenced_primary {
@@ -1113,12 +1139,12 @@ impl HaPrimary {
             state.pending = None;
             state.local_lsn = store_lsn;
             if !log_path(&cfg.state_dir).exists() {
-                reset_log(&log_path(&cfg.state_dir))?;
+                reset_log_with_encryption(&log_path(&cfg.state_dir), cfg.encryption.as_ref())?;
             }
         }
 
         let log_path_buf = log_path(&cfg.state_dir);
-        let mut entries = read_log(&log_path_buf)?;
+        let mut entries = read_log_with_encryption(&log_path_buf, cfg.encryption.as_ref())?;
         let base_index = state.base_index;
         let base_lsn = state.base_lsn;
         // Recover a crash after state/snapshot commit but before log compaction
@@ -1133,10 +1159,16 @@ impl HaPrimary {
                 }
             }
             entries.retain(|e| e.index > base_index);
-            write_log_atomic(&log_path_buf, &entries)?;
+            write_log_atomic_with_encryption(
+                &log_path_buf,
+                &entries,
+                cfg.encryption.as_ref(),
+            )?;
         }
         if let Some(snap) = &state.snapshot {
-            let Some((meta, _payload)) = read_snapshot_file(&cfg.state_dir)? else {
+            let Some((meta, _payload)) =
+                read_snapshot_file_with_encryption(&cfg.state_dir, cfg.encryption.as_ref())?
+            else {
                 return Err(HaError::Corrupt(format!(
                     "HA state references snapshot at index {} but snapshot file is missing",
                     snap.index
@@ -1213,12 +1245,23 @@ impl HaPrimary {
                     .map_err(|e| HaError::Io(format!("flush replayed LSM WAL: {e}")))?;
             } else if store_lsn > log_last_lsn {
                 let prefix = guard.store().storage_prefix().to_string();
-                let frames = crate::scan_wal_frames(
-                    &cfg.state_dir,
-                    &prefix,
-                    log_last_lsn,
-                    store_lsn,
-                )?;
+                let frames = if let Some(mut env) = guard.take_owned_env() {
+                    let result = crate::scan_wal_frames_env(
+                        &mut env,
+                        &prefix,
+                        log_last_lsn,
+                        store_lsn,
+                    );
+                    guard.restore_owned_env(env);
+                    result?
+                } else {
+                    crate::scan_wal_frames(
+                        &cfg.state_dir,
+                        &prefix,
+                        log_last_lsn,
+                        store_lsn,
+                    )?
+                };
                 let mut expect = log_last_lsn.saturating_add(1);
                 let mut new_entries = Vec::new();
                 for (lsn, payload) in frames {
@@ -1242,7 +1285,11 @@ impl HaPrimary {
                         expect.saturating_sub(1)
                     )));
                 }
-                append_log(&log_path(&cfg.state_dir), &new_entries)?;
+                append_log_with_encryption(
+                    &log_path(&cfg.state_dir),
+                    &new_entries,
+                    cfg.encryption.as_ref(),
+                )?;
                 entries.extend(new_entries);
                 log_last_lsn = store_lsn;
                 log_last_epoch = state.epoch;
@@ -1262,7 +1309,7 @@ impl HaPrimary {
             state.lease_expires_at_ms = crate::now_unix_ms()
                 .saturating_add(cfg.leader_lease.as_millis().min(u64::MAX as u128) as u64);
         }
-        save_state(&cfg.state_dir, &state)?;
+        save_state_with_encryption(&cfg.state_dir, &state, cfg.encryption.as_ref())?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let state_lease_expires = state.lease_expires_at_ms;
@@ -1281,6 +1328,7 @@ impl HaPrimary {
             auto_election: cfg.auto_election,
             heartbeat_interval: cfg.heartbeat_interval.max(Duration::from_millis(10)),
             leader_lease: cfg.leader_lease,
+            encryption: cfg.encryption.clone(),
             inner: Mutex::new(PrimaryInner {
                 state,
                 entries,

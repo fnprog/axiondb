@@ -45,6 +45,7 @@ pub(crate) struct StandbyShared {
     election_timeout: Duration,
     leader_lease: Duration,
     read_max_staleness: Option<Duration>,
+    encryption: Option<crate::HaEncryption>,
     core: Mutex<StandbyCore>,
     cv: Condvar,
 }
@@ -52,6 +53,10 @@ pub(crate) struct StandbyShared {
 impl StandbyShared {
     fn lock(&self) -> MutexGuard<'_, StandbyCore> {
         self.core.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn save_state(&self, state: &NodeState) -> Result<(), HaError> {
+        save_state_with_encryption(&self.state_dir, state, self.encryption.as_ref())
     }
 
     fn check_auth(&self, token: &str) -> Result<(), RemoteError> {
@@ -289,7 +294,7 @@ impl StandbyShared {
             }
         }
         if persist {
-            if let Err(err) = save_state(&self.state_dir, &core.state) {
+            if let Err(err) = self.save_state(&core.state) {
                 eprintln!("axion-ha standby: failed to persist vote state: {err}");
                 grant = false;
                 reason = format!("failed to persist vote state: {err}");
@@ -335,7 +340,7 @@ impl StandbyShared {
             changed = true;
         }
         if changed {
-            save_state(&self.state_dir, &core.state)?;
+            self.save_state(&core.state)?;
         }
         Ok(())
     }
@@ -534,7 +539,12 @@ where
         crc32c: start.crc32c,
         state_checksum: start.state_checksum,
     };
-    write_snapshot_file(&shared.state_dir, &meta, &payload)
+    write_snapshot_file_with_encryption(
+        &shared.state_dir,
+        &meta,
+        &payload,
+        shared.encryption.as_ref(),
+    )
         .map_err(|e| format!("persist HA snapshot: {e}"))?;
     {
         let mut guard = engine
@@ -578,7 +588,7 @@ where
     core.state.snapshot = Some(meta);
     core.primary_last_index = core.primary_last_index.max(start.base_index);
     core.primary_last_lsn = core.primary_last_lsn.max(start.base_lsn);
-    save_state(&shared.state_dir, &core.state).map_err(|e| e.to_string())?;
+    shared.save_state(&core.state).map_err(|e| e.to_string())?;
     core.last_error.clear();
     shared.cv.notify_all();
     Ok(())
@@ -648,7 +658,7 @@ where
                 } else if core.state.last_index == 0 && reply.baseline_index > 0 {
                     core.state.last_index = reply.baseline_index;
                     core.state.last_log_epoch = reply.baseline_log_epoch;
-                    if let Err(err) = save_state(&shared.state_dir, &core.state) {
+                    if let Err(err) = shared.save_state(&core.state) {
                         return JoinAttempt::Error(format!("persist baseline: {err}"));
                     }
                 } else {
@@ -796,7 +806,7 @@ fn apply_entry<E: Environment + Send + 'static>(
         log_epoch: frame.epoch,
     };
     core.state.pending = Some(pending.clone());
-    save_state(&shared.state_dir, &core.state)?;
+    shared.save_state(&core.state)?;
     let mut guard = engine
         .lock()
         .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
@@ -804,7 +814,7 @@ fn apply_entry<E: Environment + Send + 'static>(
     if before.saturating_add(1) != frame.primary_lsn {
         drop(guard);
         core.state.pending = None;
-        let _ = save_state(&shared.state_dir, &core.state);
+        let _ = shared.save_state(&core.state);
         return Err(HaError::Protocol(format!(
             "local LSM LSN {before} does not precede entry LSN {}",
             frame.primary_lsn
@@ -815,14 +825,14 @@ fn apply_entry<E: Environment + Send + 'static>(
         Err(err) => {
             drop(guard);
             core.state.pending = None;
-            let _ = save_state(&shared.state_dir, &core.state);
+            let _ = shared.save_state(&core.state);
             return Err(HaError::Io(format!("apply replicated WAL frame: {err}")));
         }
     };
     if applied != frame.primary_lsn {
         drop(guard);
         core.state.pending = None;
-        let _ = save_state(&shared.state_dir, &core.state);
+        let _ = shared.save_state(&core.state);
         return Err(HaError::Protocol(format!(
             "applied local LSN {applied} != primary LSN {}",
             frame.primary_lsn
@@ -831,7 +841,7 @@ fn apply_entry<E: Environment + Send + 'static>(
     if let Err(err) = guard.store_mut().flush() {
         drop(guard);
         core.state.pending = None;
-        let _ = save_state(&shared.state_dir, &core.state);
+        let _ = shared.save_state(&core.state);
         return Err(HaError::Io(format!("flush replicated WAL: {err}")));
     }
     drop(guard);
@@ -839,7 +849,7 @@ fn apply_entry<E: Environment + Send + 'static>(
     core.state.last_log_epoch = pending.log_epoch;
     core.state.local_lsn = pending.lsn;
     core.state.pending = None;
-    if let Err(err) = save_state(&shared.state_dir, &core.state) {
+    if let Err(err) = shared.save_state(&core.state) {
         return Err(err);
     }
     core.last_error.clear();
@@ -1081,7 +1091,7 @@ fn run_campaign(shared: &Arc<StandbyShared>, shutdown: &AtomicBool) -> Result<()
         core.campaign_round = core.campaign_round.saturating_add(1);
         core.election_deadline = Instant::now()
             + election_timeout_for(shared.election_timeout, &shared.node_id, core.campaign_round);
-        save_state(&shared.state_dir, &core.state)?;
+        shared.save_state(&core.state)?;
         (
             target_epoch,
             core.state.last_index,
@@ -1140,7 +1150,7 @@ fn run_campaign(shared: &Arc<StandbyShared>, shutdown: &AtomicBool) -> Result<()
             core.state.voted_for.clear();
             core.state.lease_epoch = 0;
             core.state.lease_expires_at_ms = 0;
-            let _ = save_state(&shared.state_dir, &core.state);
+            let _ = shared.save_state(&core.state);
         }
         return Err(HaError::Quorum(format!(
             "election aborted at epoch {target_epoch}: observed higher epoch {max_observed_epoch}"
@@ -1171,8 +1181,8 @@ fn run_campaign(shared: &Arc<StandbyShared>, shutdown: &AtomicBool) -> Result<()
     core.state.lease_epoch = target_epoch;
     core.state.lease_expires_at_ms = crate::now_unix_ms()
         .saturating_add(shared.leader_lease.as_millis().min(u64::MAX as u128) as u64);
-    save_state(&shared.state_dir, &core.state)?;
-    reset_log(&log_path(&shared.state_dir))?;
+    shared.save_state(&core.state)?;
+    reset_log_with_encryption(&log_path(&shared.state_dir), shared.encryption.as_ref())?;
     remove_snapshot_file(&shared.state_dir)?;
     core.promoted = true;
     core.failovers = core.failovers.saturating_add(1);
@@ -1210,7 +1220,8 @@ impl StandbyInstance {
                 .map_err(|_| HaError::Io("engine mutex poisoned".to_string()))?;
             guard.store().latest_lsn()
         };
-        let mut state = match load_state(&cfg.state_dir)? {
+        let mut demoted_primary = false;
+        let mut state = match load_state_with_encryption(&cfg.state_dir, cfg.encryption.as_ref())? {
             Some(mut s) => {
                 if s.node_id.is_empty() {
                     s.node_id = cfg.node_id.clone();
@@ -1236,11 +1247,34 @@ impl StandbyInstance {
                     s.voted_for.clear();
                     s.lease_epoch = 0;
                     s.lease_expires_at_ms = 0;
+                    demoted_primary = true;
                 }
                 s
             }
             None => NodeState::new(cfg.node_id.clone(), ROLE_STANDBY, 1, store_lsn),
         };
+        if demoted_primary && state.local_lsn != store_lsn {
+            // Primary state is not fsynced on every commit; recover the demoted
+            // primary's durable HA log/snapshot position from local files so it
+            // can rejoin as a standby at its actual applied index/LSN.
+            if let Ok(entries) =
+                read_log_with_encryption(&log_path(&cfg.state_dir), cfg.encryption.as_ref())
+            {
+                if let Some(last) = entries.last() {
+                    if last.primary_lsn == store_lsn {
+                        state.last_index = last.index;
+                        state.last_log_epoch = last.epoch;
+                        state.local_lsn = last.primary_lsn;
+                    }
+                } else if let Some(snap) = &state.snapshot {
+                    if snap.lsn == store_lsn {
+                        state.last_index = snap.index;
+                        state.last_log_epoch = snap.log_epoch;
+                        state.local_lsn = snap.lsn;
+                    }
+                }
+            }
+        }
         state.role = ROLE_STANDBY;
         if state.epoch == 0 {
             state.epoch = 1;
@@ -1263,7 +1297,7 @@ impl StandbyInstance {
         if state.local_lsn != store_lsn {
             // Crash after engine snapshot install but before HA state was persisted:
             // reconcile against the durable snapshot file when it matches the engine.
-            let reconciled = match read_snapshot_file(&cfg.state_dir)? {
+            let reconciled = match read_snapshot_file_with_encryption(&cfg.state_dir, cfg.encryption.as_ref())? {
                 Some((meta, payload))
                     if meta.lsn == store_lsn && meta.index >= state.base_index =>
                 {
@@ -1303,7 +1337,7 @@ impl StandbyInstance {
             }
         }
         if let Some(snap) = &state.snapshot {
-            let Some((meta, _)) = read_snapshot_file(&cfg.state_dir)? else {
+            let Some((meta, _)) = read_snapshot_file_with_encryption(&cfg.state_dir, cfg.encryption.as_ref())? else {
                 return Err(HaError::Corrupt(format!(
                     "standby HA state references snapshot at index {} but snapshot file is missing",
                     snap.index
@@ -1321,7 +1355,7 @@ impl StandbyInstance {
             }
         }
         state.pending = None;
-        save_state(&cfg.state_dir, &state)?;
+        save_state_with_encryption(&cfg.state_dir, &state, cfg.encryption.as_ref())?;
         let quorum = crate::validate_quorum(&cfg)?;
         let now = Instant::now();
         let election_deadline = now
@@ -1338,6 +1372,7 @@ impl StandbyInstance {
             election_timeout: cfg.election_timeout,
             leader_lease: cfg.leader_lease,
             read_max_staleness: cfg.read_max_staleness,
+            encryption: cfg.encryption.clone(),
             core: Mutex::new(StandbyCore {
                 state: state.clone(),
                 last_error: String::new(),

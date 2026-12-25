@@ -538,3 +538,111 @@ fn rekey_migrates_between_xchacha_and_aes_data_ciphers() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("fips-mode"));
 }
+
+#[test]
+fn rekey_reencrypts_ha_metadata_with_separate_ha_keys() {
+    use axion_ha::state::{self, LogEntry, NodeState, SnapshotMeta, ROLE_PRIMARY};
+    use axion_ha::HaEncryption;
+
+    let base = unique_base("ha_rekey");
+    let _guard = TempDirGuard(base.clone());
+    let src = base.join("src");
+    let out = base.join("out");
+    let old_key = [0x61u8; 32];
+    let new_key = [0x62u8; 32];
+    let old_ha_key = [0x71u8; 32];
+    let new_ha_key = [0x72u8; 32];
+    make_encrypted_data(&src, old_key);
+
+    let old_ha = HaEncryption::new(old_ha_key, CryptoAlgorithm::XChaCha20Poly1305);
+    let new_ha = HaEncryption::new(new_ha_key, CryptoAlgorithm::Aes256Gcm);
+    let st = NodeState::new("a", ROLE_PRIMARY, 3, 1);
+    state::save_state_with_encryption(&src, &st, Some(&old_ha)).unwrap();
+    let payload = b"abc";
+    let meta = SnapshotMeta {
+        index: 2,
+        lsn: 2,
+        log_epoch: 2,
+        bytes: payload.len() as u64,
+        crc32c: axion_hal::crc32c(payload),
+        state_checksum: 7,
+    };
+    state::write_snapshot_file_with_encryption(&src, &meta, payload, Some(&old_ha)).unwrap();
+    let entry = LogEntry {
+        index: 1,
+        epoch: 1,
+        primary_lsn: 1,
+        payload: vec![1, 2, 3, 4],
+    };
+    let log_path = src.join(".axion-ha-log");
+    state::append_log_with_encryption(&log_path, &[entry.clone()], Some(&old_ha)).unwrap();
+    for name in [".axion-ha-state", ".axion-ha-log", ".axion-ha-snapshot"] {
+        let bytes = fs::read(src.join(name)).unwrap();
+        assert_eq!(&bytes[..4], b"AXHE", "{name}");
+    }
+
+    let old_data_key_file = write_key(&base, "old.key", &old_key);
+    let new_data_key_file = write_key(&base, "new.key", &new_key);
+    let old_ha_key_file = write_key(&base, "old-ha.key", &old_ha_key);
+    let new_ha_key_file = write_key(&base, "new-ha.key", &new_ha_key);
+    let result = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_data_key_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_data_key_file.to_str().unwrap(),
+        "--old-ha-key-file",
+        old_ha_key_file.to_str().unwrap(),
+        "--new-ha-key-file",
+        new_ha_key_file.to_str().unwrap(),
+        "--data-cipher",
+        "aes-256-gcm",
+    ]);
+    assert!(
+        result.status.success(),
+        "rekey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let loaded = state::load_state_with_encryption(&out, Some(&new_ha))
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, st);
+    assert!(state::load_state_with_encryption(&out, Some(&old_ha)).is_err());
+    let entries =
+        state::read_log_with_encryption(&out.join(".axion-ha-log"), Some(&new_ha)).unwrap();
+    assert_eq!(entries, vec![entry]);
+    let (read_meta, read_payload) = state::read_snapshot_file_with_encryption(&out, Some(&new_ha))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_meta, meta);
+    assert_eq!(read_payload, payload);
+
+    // Wrong HA key source fails closed before creating output.
+    let bad_out = base.join("bad-ha-out");
+    let bad = run_cli(&[
+        "rekey",
+        "--data-dir",
+        src.to_str().unwrap(),
+        "--out",
+        bad_out.to_str().unwrap(),
+        "--old-data-key-file",
+        old_data_key_file.to_str().unwrap(),
+        "--new-data-key-file",
+        new_data_key_file.to_str().unwrap(),
+        "--old-ha-key-file",
+        new_ha_key_file.to_str().unwrap(),
+        "--new-ha-key-file",
+        new_ha_key_file.to_str().unwrap(),
+    ]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("HA") || stderr.contains("authentication"),
+        "{stderr}"
+    );
+    assert!(!bad_out.exists());
+}

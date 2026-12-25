@@ -16,7 +16,7 @@ use axion_crypto::{
     CryptoAlgorithm, CryptoKey, EncryptedEnv, EnvKeyProvider, FileKeyProvider, FipsAttestation,
     FipsPolicy, HttpKmsProvider,
 };
-use axion_ha::{HaConfig, HaPeer, HaPrimary, HaRole, HaStandby};
+use axion_ha::{HaConfig, HaEncryption, HaPeer, HaPrimary, HaRole, HaStandby};
 use axion_hal::{Environment, OsEnv};
 use axion_pgwire::ldap::encode_filter;
 use axion_pgwire::{
@@ -124,6 +124,8 @@ pub struct ServeConfig {
     pub ldap_follow_referrals: bool,
     pub data_key_file: Option<PathBuf>,
     pub data_key_env: Option<String>,
+    pub ha_key_file: Option<PathBuf>,
+    pub ha_key_env: Option<String>,
     pub data_cipher: Option<String>,
     pub fips_mode: bool,
     pub require_auth: bool,
@@ -264,6 +266,8 @@ impl Default for ServeConfig {
             ldap_follow_referrals: false,
             data_key_file: None,
             data_key_env: None,
+            ha_key_file: None,
+            ha_key_env: None,
             data_cipher: None,
             fips_mode: false,
             require_auth: false,
@@ -359,6 +363,7 @@ impl std::fmt::Debug for ServeConfig {
             .field("ldap_sasl", &self.ldap_sasl)
             .field("ldap_search_bind_password_configured", &self.ldap_search_bind_password.is_some())
             .field("data_key_configured", &(self.data_key_file.is_some() || self.data_key_env.is_some()))
+            .field("ha_key_configured", &(self.ha_key_file.is_some() || self.ha_key_env.is_some()))
             .field("require_auth", &self.require_auth)
             .field("ha_enabled", &self.ha_role.is_some())
             .field("ha_token_configured", &(self.ha_token.is_some() || self.ha_token_file.is_some() || self.ha_token_env.is_some()))
@@ -994,6 +999,10 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
                 cfg.data_key_file = Some(PathBuf::from(json_string(&value, &key)?))
             }
             "data_key_env" => cfg.data_key_env = Some(json_string(&value, &key)?),
+            "ha_key_file" => {
+                cfg.ha_key_file = Some(PathBuf::from(json_string(&value, &key)?))
+            }
+            "ha_key_env" => cfg.ha_key_env = Some(json_string(&value, &key)?),
             "data_cipher" => cfg.data_cipher = Some(json_string(&value, &key)?),
             "fips_mode" => cfg.fips_mode = json_bool(&value, &key)?,
             "require_auth" => cfg.require_auth = json_bool(&value, &key)?,
@@ -1503,6 +1512,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             }
             "--data-key-env" => {
                 cfg.data_key_env = Some(require_value(args, &mut i, "--data-key-env")?)
+            }
+            "--ha-key-file" => {
+                cfg.ha_key_file = Some(PathBuf::from(require_value(args, &mut i, "--ha-key-file")?))
+            }
+            "--ha-key-env" => {
+                cfg.ha_key_env = Some(require_value(args, &mut i, "--ha-key-env")?)
             }
             "--data-cipher" => {
                 cfg.data_cipher = Some(require_value(args, &mut i, "--data-cipher")?)
@@ -3101,7 +3116,16 @@ fn load_ha_token(cfg: &ServeConfig) -> Result<Option<String>, String> {
     Ok(if token.is_empty() { None } else { Some(token) })
 }
 
+#[cfg(test)]
 fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<Option<HaConfig>, String> {
+    prepare_ha_config_with_cipher(cfg, data_key, CryptoAlgorithm::XChaCha20Poly1305)
+}
+
+fn prepare_ha_config_with_cipher(
+    cfg: &ServeConfig,
+    data_key: Option<&CryptoKey>,
+    data_algorithm: CryptoAlgorithm,
+) -> Result<Option<HaConfig>, String> {
     let requested = cfg.ha_role.is_some()
         || cfg.ha_node_id.is_some()
         || cfg.ha_listen.is_some()
@@ -3115,6 +3139,8 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
         || cfg.ha_token.is_some()
         || cfg.ha_token_file.is_some()
         || cfg.ha_token_env.is_some()
+        || cfg.ha_key_file.is_some()
+        || cfg.ha_key_env.is_some()
         || cfg.ha_tls_cert.is_some()
         || cfg.ha_tls_key.is_some()
         || cfg.ha_tls_ca.is_some()
@@ -3132,12 +3158,12 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     if !requested {
         return Ok(None);
     }
-    if data_key.is_some() {
-        return Err(
-            "HA replication does not support an encrypted data_dir (data_key_file/data_key_env): HA state/log/snapshot files are written directly with std::fs and contain plaintext raw WAL payloads and snapshots, bypassing EncryptedEnv; raw WAL tail recovery also cannot read AXEF-encrypted WAL files"
-                .to_string(),
-        );
-    }
+    let ha_key = load_key_sources(
+        cfg.ha_key_file.as_deref(),
+        cfg.ha_key_env.as_deref(),
+        "--ha-key-file",
+        "--ha-key-env",
+    )?;
     let role_text = cfg
         .ha_role
         .as_deref()
@@ -3235,6 +3261,9 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     ha.read_max_staleness = cfg
         .ha_read_max_staleness_ms
         .map(|v| Duration::from_millis(v.max(1)));
+    if let Some(key) = ha_key.as_ref().or(data_key) {
+        ha.encryption = Some(HaEncryption::new(*key, data_algorithm));
+    }
     if ha.read_max_staleness.is_some() && matches!(ha.role, HaRole::Primary { .. }) {
         return Err("ha_read_max_staleness_ms applies to a standby/auto standby, not ha_role=primary".to_string());
     }
@@ -3489,8 +3518,8 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
     }
 
     let data_key = load_data_key(cfg)?;
-    let ha = prepare_ha_config(cfg, data_key.as_ref())?;
     let data_algorithm = parse_cipher_option(cfg.data_cipher.as_deref(), "data_cipher")?;
+    let ha = prepare_ha_config_with_cipher(cfg, data_key.as_ref(), data_algorithm)?;
     if cfg.fips_mode {
         return Err(
             "fips_mode is enabled but serve data encryption uses raw keys/plaintext which are not provider-attested; fips_strict requires an attested external KMS/HSM path (online backup KMS path is configured separately via online_backup_fips_mode) and fails closed"
@@ -3543,6 +3572,8 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(admin_addr);
     check_immutable!(data_key_file);
     check_immutable!(data_key_env);
+    check_immutable!(ha_key_file);
+    check_immutable!(ha_key_env);
     check_immutable!(data_cipher);
     check_immutable!(fips_mode);
     check_immutable!(api_keys_file);
@@ -5998,10 +6029,50 @@ mod tests {
             .unwrap_err()
             .contains("below majority"));
 
-        // Encrypted data dirs are rejected with HA (plaintext HA log/snapshot blocker).
-        let err = prepare_ha_config(&parsed, Some(&[0u8; 32])).unwrap_err();
-        assert!(err.contains("encrypted data_dir"), "{err}");
-        assert!(err.contains("plaintext"), "{err}");
+        // Encrypted data dirs reuse the data key for HA at-rest files (and honor
+        // the configured cipher); a separate HA key overrides it.
+        let ha_enc = prepare_ha_config_with_cipher(
+            &parsed,
+            Some(&[0x5au8; 32]),
+            CryptoAlgorithm::Aes256Gcm,
+        )
+        .unwrap()
+        .unwrap();
+        let enc = ha_enc.encryption.as_ref().expect("data key must enable HA encryption");
+        assert!(enc.key_matches(&[0x5au8; 32]));
+        assert_eq!(enc.algorithm(), CryptoAlgorithm::Aes256Gcm);
+
+        let dir = TempDir::new("ha-key");
+        let ha_key_file = write_file(&dir, "ha.key", "33".repeat(32).as_bytes());
+        let mut separate = parsed.clone();
+        separate.ha_key_file = Some(ha_key_file.clone());
+        let ha_sep = prepare_ha_config_with_cipher(
+            &separate,
+            Some(&[0x5au8; 32]),
+            CryptoAlgorithm::XChaCha20Poly1305,
+        )
+        .unwrap()
+        .unwrap();
+        let enc = ha_sep.encryption.as_ref().unwrap();
+        assert!(enc.key_matches(&[0x33u8; 32]));
+        assert!(!enc.key_matches(&[0x5au8; 32]));
+
+        let mut conflict = separate.clone();
+        conflict.ha_key_env = Some("AXION_HA_KEY".into());
+        let err = prepare_ha_config(&conflict, None).unwrap_err();
+        assert!(err.contains("only one"), "{err}");
+        let mut bad_ha_key = separate.clone();
+        bad_ha_key.ha_key_file = Some(write_file(&dir, "bad-ha.key", b"short"));
+        let err = prepare_ha_config(&bad_ha_key, None).unwrap_err();
+        assert!(err.contains("64 hex"), "{err}");
+        let json_key = format!(
+            r#"{{"addr":"127.0.0.1:0","data_key_file":"{}","ha_key_file":"{}","ha_role":"standby","ha_node_id":"b","ha_listen":"127.0.0.1:7000","ha_peers":["a=127.0.0.1:7001","b=127.0.0.1:7000"]}}"#,
+            dir.path().join("data.key").display(),
+            ha_key_file.display()
+        );
+        // data.key need not exist for prepare_ha_config; JSON must accept ha_key_file.
+        let parsed_key_json = parse_config_json(&json_key).unwrap();
+        assert_eq!(parsed_key_json.ha_key_file, Some(ha_key_file.clone()));
 
         // Non-loopback HA listener requires a token.
         let mut no_token = parsed.clone();
