@@ -9,10 +9,12 @@ online SQL row resharding and a quorum-replicated coordinator journal) is in
 place. PGWire/SQL HTTP/analytics server frontends route eligible hybrid SELECTs
 when profile `hybrid` is active (via the shared `HybridServerRouter`), and the
 separate read-only analytics HTTP listener (`analytics_addr`) is wired into
-`AxionServer`/`axion serve`. Sharded SQL is exposed as a dedicated SQL HTTP
-frontend through `axion` feature `cluster` (`ShardedSqlServer`) and `axion serve
---profile cluster` with `cluster_*` options; PGWire sharded SQL routing remains
-planned. See [adaptive-plan.md](adaptive-plan.md) for the full roadmap.
+`AxionServer`/`axion serve`. Sharded SQL is exposed over SQL HTTP and PostgreSQL Wire
+Protocol through `axion` feature `cluster` (`ShardedSqlServer`) and `axion serve
+--profile cluster` with `cluster_*` options, with optional networked Raft
+metadata/2PC control plane and bounded synchronous shard replication; see the
+sharded section below. See [adaptive-plan.md](adaptive-plan.md) for the full
+roadmap.
 
 ## Embedded API (`crates/axion`)
 
@@ -293,47 +295,126 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
 Enabling optional Cargo feature `cluster` (implies `server` + `ha` and adds the
 optional path dependency `axion-sharding`; default embedded builds stay
 dependency-free) exposes `axion::ShardedSqlServer` / `ShardedClusterServeConfig`
-and `axion serve --profile cluster` sharded mode. Sharded mode is selected
-unambiguously when any `cluster_*` option is present (`cluster_http_addr`,
-`cluster_shard_count`, `cluster_data_dir`, `cluster_shard_dirs`,
-`cluster_coordinator_dirs`); without those options, `profile=cluster` /
-`server,ha` keeps the existing complete-HA-config requirement and HA startup.
+/ `ShardedPgConfig` / `ShardedClusterNodeServeConfig` and `axion serve --profile
+cluster` sharded mode. Sharded mode is selected unambiguously when any `cluster_*`
+option is present; without those options, `profile=cluster` / `server,ha` keeps
+the existing complete-HA-config requirement and HA startup.
 
-- Config: `cluster_http_addr`, `cluster_shard_count` (`> 0`, `<= 1024`; default
-  shard dirs `<cluster_data_dir>/shard-0..N-1`), `cluster_data_dir` (default
+- Config: `cluster_http_addr` and/or `cluster_pg_addr` (at least one listener),
+  `cluster_shard_count` (`> 0`, `<= 1024`; default shard dirs
+  `<cluster_data_dir>/shard-0..N-1`), `cluster_data_dir` (default
   `<data_dir>/cluster`), optional explicit `cluster_shard_dirs` (count must match
   if both set), optional `cluster_coordinator_dirs` (mirrored coordinator journal
-  dirs, majority quorum; default `<cluster_data_dir>/coordinator`). The frontend
+  dirs, majority quorum; default `<cluster_data_dir>/coordinator`). SQL HTTP
   reuses `sql_http_token*`, `sql_http_read_only`, and `sql_http_max_*` for
   bearer/X-API-Key auth, read-only enforcement, and request/SQL/row/response/
-  statement limits.
-- Frontend: dedicated SQL HTTP listener (not PGWire, not the single-engine SQL
+  statement limits. PGWire reuses `users`/`user_file`, `tls_cert`/`tls_key`/
+  `require_tls`, `require_auth`, JWT/OIDC/LDAP settings, `max_connections`,
+  socket timeouts, SCRAM/RBAC/RLS policy checks and QoS/quotas; `sql_http_max_sql_bytes`
+  also caps sharded PGWire SQL text. `cluster_control_addr` + `cluster_node_id`
+  (plus optional `cluster_peers` `id=addr` list, `cluster_token*`, and
+  `cluster_control_data_dir`, default `<cluster_data_dir>/control-<node_id>`)
+  enable the networked control plane. `cluster_shard_replicas` (`shard=addr`
+  entries) and `cluster_replica_token*` enable synchronous shard replication;
+  `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir>`
+  launches a replica process.
+- SQL HTTP frontend: dedicated SQL HTTP listener (not the single-engine SQL
   HTTP listener): `POST /query` accepts `{"sql":"...","max_rows":N}` (no
   positional `params`; inline literals), `GET /health` is public, and
   `GET /metadata` / `GET /tables` describe the sharded instance/limits/tables
-  (internal `__axion_sql_*` tables hidden). It serves the documented
-  `SqlShardCluster` subset: PK-keyed INSERT/UPDATE/DELETE, broadcast CREATE/DROP
-  TABLE, scatter SELECT with ORDER/LIMIT/OFFSET/DISTINCT, mergeable
-  COUNT/SUM/MIN/MAX/AVG/GROUP BY; joins/CTEs/subqueries/set ops/HAVING/
-  non-PK DML/expression aggregates fail closed.
+  (internal `__axion_sql_*` tables hidden); `/metadata` includes `control_plane`
+  diagnostics when enabled. It serves the documented `SqlShardCluster` subset:
+  PK-keyed INSERT/UPDATE/DELETE, broadcast CREATE/DROP TABLE, scatter SELECT with
+  ORDER/LIMIT/OFFSET/DISTINCT, mergeable COUNT/SUM/MIN/MAX/AVG/GROUP BY;
+  joins/CTEs/subqueries/set ops/HAVING/non-PK DML/expression aggregates fail
+  closed.
+- PGWire frontend: `axion-pgwire::PgBackendServer` exposes the same protocol
+  connection frontend as `PgServer` (startup, SCRAM/API-key/JWT/LDAP/TLS auth,
+  RBAC/RLS policy checks, simple + extended query protocol, positional
+  parameters, COPY, QoS/audit/metrics) with SQL execution delegated to a
+  callback. Sharded PGWire serves the same `SqlShardCluster` SQL subset with
+  simple and extended queries/params; SQLSTATEs map unsupported statements to
+  `0A000`, conflict to `40001`, invalid transaction state to `25001`, read-only/
+  permission/RLS rejection to `42501`, transaction-aborted to `25P02`, and
+  common router SQL errors heuristically to `23505`/`23502`/`42P01`/`42601`.
+  `BEGIN`/`COMMIT`/`ROLLBACK` are handled per connection: buffered DML commits
+  atomically through `SqlShardCluster::execute_transaction` (shard-local engine
+  transaction or cross-shard 2PC via the coordinator journal); SELECTs see only
+  committed state; DDL/savepoints are unsupported in explicit transactions;
+  buffered DML command tags are generic until COMMIT; aborted transactions reject
+  further statements until ROLLBACK; at most 4096 session states are retained
+  (idle entries cleared). Sessions buffer client-side; commit serializes on the
+  cluster mutex and there is no MVCC conflict isolation beyond last-writer-wins/
+  prepared-txn exclusion. RLS/tenant policies are rejected fail-closed (`42501`)
+  rather than silently ignored. Durable API-key/audit/quota/metrics state files
+  and admin listeners/tokens are not supported in sharded cluster mode; PGWire
+  does not use the group-committer queue (`max_pending_queries` unused), and
+  sharded mode has no SIGHUP reload.
+- Networked control plane (`axion-sharding::control`): a deterministic Raft
+  metadata/journal group over std TCP using `axion-consensus::RaftNode` on
+  `OsEnv` per node with persisted WAL/hard state/snapshots and
+  `InstallSnapshot` catch-up; committed log entries apply a `ClusterMetadata`
+  state machine (membership metadata, versioned routing table, coordinator 2PC
+  intents/decisions, txn-id high-water, revision). Writes commit through Raft
+  quorum; metadata/journal reads use a quorum-confirmed barrier log entry;
+  leader election/failover, client NotLeader redirection/address retry,
+  crash/restart replay, snapshot compaction (default every 32 entries and on
+  shutdown), and quorum-loss fail-closed behavior are implemented. Client-facing
+  APIs: `ControlPlaneClient` (`status`, `metadata`, `propose`, `allocate_txn_id`,
+  `put_intent`, `delete_intent`, `set_routing_table`, `upsert_member`,
+  `remove_member`) and `RemoteCoordinator` attached to `SqlShardCluster` via
+  `open_disk_dirs_with_network`/`from_envs_with_network`, which routes 2PC
+  intents/decisions/high-water and routing-table updates through the control
+  plane instead of only local mirrored dirs. Bounds: active Raft voter set is
+  fixed at startup (membership commands replicate metadata/placement, not joint
+  consensus voter reconfiguration); there is one TCP connection/request per RPC,
+  no batching/pipelining, a 4MiB command/payload and 8MiB frame limit, pending
+  requests cap/timeout, and reads pay a barrier log entry (no ReadIndex lease
+  optimization). Control-plane wire auth is an optional shared token checked in
+  constant time (peer/client frames); non-loopback listener/peer config fails
+  closed without a token, but this transport has no TLS/encryption or replay
+  protection, so use loopback or an authenticated tunnel. Local pending reshard
+  progress still lives in local coordinator dirs while completed routing-table
+  versions replicate through the control plane.
+- Bounded synchronous shard replication (`axion-sharding::shard_replica`):
+  `TcpShardReplicator`/`ShardReplicaServer` capture exact per-shard WAL frames
+  after mutations (execute_sql/transactions/prepare/commit/abort/recover/reshard),
+  ship them synchronously over framed TCP, and require a majority of configured
+  replicas together with the primary (`(n+1)/2` acks for `n` replicas) before
+  returning success. Replicas own `TableEngine<OsEnv>` data dirs with the primary
+  shard engine prefix (`axion_sql_shard_N`), apply raw WAL frames with LSN
+  continuity checks and flush, and bootstrap from an exported CRC32C snapshot
+  when behind (on the next replicated mutation; no background catch-up).
+  Non-loopback replica addrs require `cluster_replica_token` (optional shared
+  token, no TLS). Replication failure fails closed but the local primary engine
+  may already have applied the mutation (no rollback; operator repair/retry or
+  snapshot catch-up is required); replicas are failover copies and do not serve
+  SQL reads; promotion is manual (stop the replica server and point a new
+  primary's `cluster_shard_dirs` at the replica dirs); there is no automatic
+  shard-group election/failover or cascading replication.
 - Safety/lifecycle: sharded mode requires profile `cluster` (compiled
   capability), fails closed if combined with HA options, `sql_http_addr`,
-  admin/sync listeners, `data_key_*` encryption, `online_backup_repo`, or PGWire
-  TLS/auth/admin options; non-loopback `cluster_http_addr` requires
-  `sql_http_token` (no TLS). SIGINT/SIGTERM stops accepting, drains in-flight
-  requests up to `shutdown_grace_ms` (detaching beyond), and checkpoints shard
-  engines; SIGHUP reload is not implemented in sharded mode.
-- Durability limits: shards are independent local `TableEngine<OsEnv>`
-  directories (no per-shard replication in this frontend); coordinator intents,
-  commit decisions, txn-id high-water, and reshard state are written atomically
-  to every live coordinator dir and acknowledged only after majority quorum, fail
-  closed without quorum, and support in-process failover/recovery APIs. This is a
-  mirrored journal, not network Raft/election, and all coordinator dirs live in
-  one `axion serve` process. Online SQL resharding is exposed through the
+  admin/sync listeners, `data_key_*` encryption, or online backup options;
+  non-loopback `cluster_http_addr` requires `sql_http_token` (no TLS);
+  non-loopback `cluster_pg_addr` requires TLS with `require_tls` or explicit
+  `--allow-insecure`; non-loopback control-plane/shard-replica listeners require
+  tokens. SIGINT/SIGTERM stops accepting, drains in-flight HTTP requests and
+  active PGWire connections up to `shutdown_grace_ms` (detaching beyond),
+  checkpoints shard engines, then stops the control-plane node; SIGHUP reload is
+  not implemented in sharded mode. `axion cluster status --addr ... [--token*]
+  [--json]` prints per-node topology/leader/term/epoch/commit/applied/log/
+  snapshot/metadata revision/routing version/high-water/intent/member/quorum
+  diagnostics.
+- Remaining limits: SQL subset above; online SQL resharding is exposed through
   `SqlShardCluster` library APIs (`begin_reshard`/`reshard_copy_snapshot`/
-  `reshard_cutover`/`reshard_cleanup`/`run_reshard`), not an HTTP admin endpoint;
-  it requires single-PK user tables, allows one reshard operation in flight, and
-  fails closed on staging/constraint errors.
+  `reshard_cutover`/`reshard_cleanup`/`run_reshard`), not HTTP/PG admin; it
+  requires single-PK user tables, one reshard operation in flight, and staging
+  tables are columns-only; sharded SQL server does not support
+  joins/CTEs/subqueries/set ops/HAVING/params over SQL HTTP; sharded PGWire has
+  no savepoints/DDL-in-transaction/isolation beyond committed reads + buffered
+  commit; control plane has no TLS/dynamic voter reconfiguration/automatic
+  snapshot restore after state loss; shard replication is bounded manual-failover
+  WAL/snapshot mirroring without replica reads or automatic failover.
 
 ## Capability profiles and Cargo features
 
@@ -353,7 +434,7 @@ build.
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ with mutations/transactions/prepared plans (`execute_graph_sql(_script)`, `plan_graph_sql`, `axion graph query|exec|plan`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no full Cypher/PGQ, no graph WAL/HA replication) |
 | `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections plus shared `HybridServerRouter` routing for PGWire/SQL HTTP/analytics/`axion serve` single-table SELECTs; writes/txns/row filters fall back to row engine |
-| `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP frontend over `SqlShardCluster` with disk shards/mirrored coordinator dirs (`cluster_http_addr`/`cluster_*` options); without sharded options, `cluster` remains the server+HA composition gate requiring complete HA config |
+| `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP and/or PGWire frontend over `SqlShardCluster` with disk shards, optional networked Raft metadata/2PC control plane, and bounded synchronous shard replication (`cluster_http_addr`/`cluster_pg_addr`/`cluster_control_*`/`cluster_shard_replicas`); PGWire reuses SCRAM/TLS/RBAC/extended query/params, explicit txns buffer and commit via 2PC; limits documented above; without sharded options `cluster` remains the server+HA composition gate requiring complete HA config |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
 Parsing accepts comma- or whitespace-separated tokens (case-insensitive),
@@ -500,9 +581,21 @@ Documented, not yet wired into `TableEngine`:
   coordinator journal quorum/failover/idempotent recovery tests
   (`tests/sql_reshard_ha.rs`).
 - `cargo test -p axion --features cluster --test ...` / `cargo test -p axion-cli --test sharded_serve`
-  — sharded SQL HTTP config validation (fail-closed combinations, generated/explicit
-  shard dirs, token loopback rules), real loopback server auth/limits/unsupported-SQL
-  rejection/SIGTERM drain/restart persistence/read-only enforcement.
+  — sharded SQL HTTP/PGWire config validation (fail-closed combinations,
+  generated/explicit shard dirs, token loopback/TLS rules), real loopback server
+  auth/limits/unsupported-SQL rejection/SIGTERM drain/restart persistence/
+  read-only enforcement; `cluster_pgwire.rs` covers SCRAM/TLS, simple+extended
+  queries/params, buffered explicit transactions/2PC/rollback, error SQLSTATEs,
+  RLS fail-closed and persistence; `sharded_serve.rs` covers sharded PGWire CLI
+  process + control-plane status + shard replica promotion.
+- `cargo test -p axion-sharding` — adds loopback multi-node TCP control-plane
+  Raft tests (`tests/control_plane.rs`: real sockets/threads, leader election,
+  metadata/2PC journal replication, follower redirect, quorum loss fail-closed,
+  crash/restart catch-up, network coordinator with SQL cluster failover/recovery)
+  and bounded synchronous shard replication tests (`tests/shard_replication.rs`:
+  quorum ACK/fail-closed, snapshot catch-up, promotion, token auth/validation).
+  It also retains deterministic SQL sharded routing/2PC, online SQL row
+  resharding and local mirrored coordinator journal tests.
 - `cargo test -p axion --features compiler` — manifest-driven open/apply,
   SQL DDL round-trip, capability/profile mismatch and malformed manifest fail-
   closed behavior (see [compiler.md](compiler.md)).

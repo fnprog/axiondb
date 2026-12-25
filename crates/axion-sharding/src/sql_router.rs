@@ -24,6 +24,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axion_hal::{crc32c, Environment, FaultConfig, IoError, IoResult, OsEnv, SimEnv, StorageFile};
 use axion_schema::codec::encode_key_value;
@@ -31,7 +32,9 @@ use axion_schema::{
     cmp_value, ColumnType, QueryResult, ScanPlan, SchemaError, TableEngine, TableSchema, Value,
 };
 
+use crate::control::{IntentStatus, RemoteCoordinator};
 use crate::routing::RoutingTable;
+use crate::shard_replica::ShardReplication;
 
 pub const TXN_MARKER_TABLE: &str = "__axion_sql_txn_applied";
 const INTENT_MAGIC: u32 = 0x4158_5351; // "AXSQ"
@@ -1018,6 +1021,13 @@ pub struct SqlShardCluster<E: Environment = SimEnv> {
     pub(crate) reshard_state_generation: u64,
     pub reshard_ops_completed: u64,
     pub dual_writes: u64,
+    /// Optional networked coordinator journal/routing backend. When set, 2PC
+    /// intents/decisions/high-water and routing-table updates go through the
+    /// quorum-replicated control plane instead of only local mirrored dirs.
+    pub(crate) network_coordinator: Option<Arc<dyn RemoteCoordinator>>,
+    /// Optional bounded synchronous shard replication sink (WAL frames per shard).
+    pub(crate) shard_replication: Option<Arc<dyn ShardReplication>>,
+    pub(crate) replication_depth: usize,
 }
 
 impl SqlShardCluster<SimEnv> {
@@ -1102,6 +1112,9 @@ impl SqlShardCluster<SimEnv> {
             reshard_state_generation: 0,
             reshard_ops_completed: 0,
             dual_writes: 0,
+            network_coordinator: None,
+            shard_replication: None,
+            replication_depth: 0,
         };
         cluster.load_persisted_state()?;
         Ok(cluster)
@@ -1116,39 +1129,60 @@ impl SqlShardCluster<OsEnv> {
         shard_dirs: &[PathBuf],
         coordinator_dirs: &[PathBuf],
     ) -> Result<Self, RouterError> {
-        if shard_dirs.is_empty() {
-            return Err(RouterError::Sql(
-                "sharded cluster requires at least one shard directory".to_string(),
-            ));
-        }
-        if coordinator_dirs.is_empty() {
-            return Err(RouterError::Sql(
-                "sharded cluster requires at least one coordinator directory".to_string(),
-            ));
-        }
-        let mut shards = Vec::with_capacity(shard_dirs.len());
-        for (idx, dir) in shard_dirs.iter().enumerate() {
-            let env = OsEnv::new(dir.clone()).map_err(|e| {
-                RouterError::Sql(format!(
-                    "failed to open shard {idx} directory {}: {e}",
-                    dir.display()
-                ))
-            })?;
-            shards.push((format!("axion_sql_shard_{idx}"), env));
-        }
-        let mut coordinators = Vec::with_capacity(coordinator_dirs.len());
-        for (idx, dir) in coordinator_dirs.iter().enumerate() {
-            let env = OsEnv::new(dir.clone()).map_err(|e| {
-                RouterError::Sql(format!(
-                    "failed to open coordinator {idx} directory {}: {e}",
-                    dir.display()
-                ))
-            })?;
-            coordinators.push(env);
-        }
-        let routing = RoutingTable::uniform(shards.len());
+        let (shards, coordinators, routing) =
+            open_disk_parts(shard_dirs, coordinator_dirs)?;
         Self::from_envs(shards, coordinators, routing)
     }
+
+    /// Opens disk-backed shards/coordinator dirs and attaches the networked
+    /// control-plane coordinator for 2PC journal/routing replication.
+    pub fn open_disk_dirs_with_network(
+        shard_dirs: &[PathBuf],
+        coordinator_dirs: &[PathBuf],
+        network: Arc<dyn RemoteCoordinator>,
+    ) -> Result<Self, RouterError> {
+        let (shards, coordinators, routing) =
+            open_disk_parts(shard_dirs, coordinator_dirs)?;
+        Self::from_envs_with_network(shards, coordinators, routing, network)
+    }
+}
+
+fn open_disk_parts(
+    shard_dirs: &[PathBuf],
+    coordinator_dirs: &[PathBuf],
+) -> Result<(Vec<(String, OsEnv)>, Vec<OsEnv>, RoutingTable), RouterError> {
+    if shard_dirs.is_empty() {
+        return Err(RouterError::Sql(
+            "sharded cluster requires at least one shard directory".to_string(),
+        ));
+    }
+    if coordinator_dirs.is_empty() {
+        return Err(RouterError::Sql(
+            "sharded cluster requires at least one coordinator directory".to_string(),
+        ));
+    }
+    let mut shards = Vec::with_capacity(shard_dirs.len());
+    for (idx, dir) in shard_dirs.iter().enumerate() {
+        let env = OsEnv::new(dir.clone()).map_err(|e| {
+            RouterError::Sql(format!(
+                "failed to open shard {idx} directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        shards.push((format!("axion_sql_shard_{idx}"), env));
+    }
+    let mut coordinators = Vec::with_capacity(coordinator_dirs.len());
+    for (idx, dir) in coordinator_dirs.iter().enumerate() {
+        let env = OsEnv::new(dir.clone()).map_err(|e| {
+            RouterError::Sql(format!(
+                "failed to open coordinator {idx} directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        coordinators.push(env);
+    }
+    let routing = RoutingTable::uniform(shards.len());
+    Ok((shards, coordinators, routing))
 }
 
 impl<E: Environment> SqlShardCluster<E> {
@@ -1159,12 +1193,32 @@ impl<E: Environment> SqlShardCluster<E> {
         coordinators: Vec<E>,
         routing: RoutingTable,
     ) -> Result<Self, RouterError> {
+        Self::from_envs_inner(shards, coordinators, routing, None)
+    }
+
+    /// Like [`Self::from_envs`], but attaches a networked coordinator backend
+    /// (the control-plane Raft journal/routing table).
+    pub fn from_envs_with_network(
+        shards: Vec<(String, E)>,
+        coordinators: Vec<E>,
+        routing: RoutingTable,
+        network: Arc<dyn RemoteCoordinator>,
+    ) -> Result<Self, RouterError> {
+        Self::from_envs_inner(shards, coordinators, routing, Some(network))
+    }
+
+    fn from_envs_inner(
+        shards: Vec<(String, E)>,
+        coordinators: Vec<E>,
+        routing: RoutingTable,
+        network_coordinator: Option<Arc<dyn RemoteCoordinator>>,
+    ) -> Result<Self, RouterError> {
         if shards.is_empty() {
             return Err(RouterError::Sql(
                 "sharded cluster requires at least one shard".to_string(),
             ));
         }
-        if coordinators.is_empty() {
+        if coordinators.is_empty() && network_coordinator.is_none() {
             return Err(RouterError::Sql(
                 "sharded cluster requires at least one coordinator replica".to_string(),
             ));
@@ -1187,7 +1241,7 @@ impl<E: Environment> SqlShardCluster<E> {
             prefixes.push(prefix);
         }
         let replica_count = coordinators.len();
-        let quorum = replica_count / 2 + 1;
+        let quorum = if replica_count == 0 { 1 } else { replica_count / 2 + 1 };
         let mut cluster = Self {
             shard_count: engines.len(),
             routing,
@@ -1204,6 +1258,9 @@ impl<E: Environment> SqlShardCluster<E> {
             reshard_state_generation: 0,
             reshard_ops_completed: 0,
             dual_writes: 0,
+            network_coordinator,
+            shard_replication: None,
+            replication_depth: 0,
         };
         cluster.load_persisted_state()?;
         Ok(cluster)
@@ -1224,6 +1281,94 @@ impl<E: Environment> SqlShardCluster<E> {
 
     pub fn shard_for_pk(&self, pk: &Value) -> usize {
         self.routing.shard_for_key(&encode_key_value(pk))
+    }
+
+    /// Attaches a bounded synchronous shard replication sink. Existing SQL
+    /// mutations after this call replicate captured per-shard WAL frames before
+    /// returning success, failing closed if the replica quorum is unavailable.
+    pub fn attach_shard_replication(&mut self, replication: Arc<dyn ShardReplication>) {
+        self.shard_replication = Some(replication);
+    }
+
+    pub fn has_shard_replication(&self) -> bool {
+        self.shard_replication.is_some()
+    }
+
+    pub(crate) fn begin_shard_capture(&mut self) -> Result<bool, RouterError> {
+        if self.shard_replication.is_none() {
+            return Ok(false);
+        }
+        if self.replication_depth == 0 {
+            for shard in &mut self.shards {
+                shard.store_mut().begin_wal_capture();
+            }
+        }
+        self.replication_depth += 1;
+        Ok(true)
+    }
+
+    pub(crate) fn finish_shard_capture_raw(&mut self, tracked: bool) -> Result<(), String> {
+        if !tracked {
+            return Ok(());
+        }
+        self.replication_depth = self.replication_depth.saturating_sub(1);
+        if self.replication_depth > 0 {
+            return Ok(());
+        }
+        let Some(rep) = self.shard_replication.clone() else {
+            return Ok(());
+        };
+        let mut frames_per_shard = Vec::with_capacity(self.shards.len());
+        for shard in &mut self.shards {
+            frames_per_shard.push(shard.store_mut().take_wal_capture());
+        }
+        for (shard_idx, frames) in frames_per_shard.into_iter().enumerate() {
+            if frames.is_empty() {
+                continue;
+            }
+            let engine = &mut self.shards[shard_idx];
+            let mut snapshot = || {
+                engine
+                    .store()
+                    .export_snapshot_bytes()
+                    .map_err(|e| format!("export shard {shard_idx} snapshot: {e}"))
+            };
+            rep.replicate_frames(shard_idx, &frames, &mut snapshot)
+                .map_err(|e| format!("replicate shard {shard_idx}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_shard_capture<T>(
+        &mut self,
+        tracked: bool,
+        result: Result<T, RouterError>,
+    ) -> Result<T, RouterError> {
+        match self.finish_shard_capture_raw(tracked) {
+            Ok(()) => result,
+            Err(rep_err) => match result {
+                Ok(_) => Err(RouterError::Sql(format!(
+                    "shard replication failed: {rep_err}"
+                ))),
+                Err(err) => Err(RouterError::Sql(format!(
+                    "{err}; shard replication failed: {rep_err}"
+                ))),
+            },
+        }
+    }
+
+    pub(crate) fn finish_shard_capture_string<T>(
+        &mut self,
+        tracked: bool,
+        result: Result<T, String>,
+    ) -> Result<T, String> {
+        match self.finish_shard_capture_raw(tracked) {
+            Ok(()) => result,
+            Err(rep_err) => match result {
+                Ok(_) => Err(format!("shard replication failed: {rep_err}")),
+                Err(err) => Err(format!("{err}; shard replication failed: {rep_err}")),
+            },
+        }
     }
 
     pub fn active_txn_id(&self) -> Option<u64> {
@@ -1341,6 +1486,17 @@ impl<E: Environment> SqlShardCluster<E> {
     }
 
     fn refresh_next_txn_id(&mut self) -> Result<(), RouterError> {
+        if let Some(network) = self.network_coordinator.clone() {
+            let high_water = network.high_water().map_err(RouterError::Sql)?;
+            let mut max_id = self.next_txn_id.saturating_sub(1).max(high_water);
+            for intent in network.load_intents().map_err(RouterError::Sql)? {
+                max_id = max_id.max(intent.txn_id);
+            }
+            if self.next_txn_id <= max_id {
+                self.next_txn_id = max_id + 1;
+            }
+            return Ok(());
+        }
         let alive = self.alive_coordinators();
         if alive.len() < self.coordinator_quorum {
             // No quorum at startup/recovery: fail closed instead of guessing the
@@ -1374,6 +1530,11 @@ impl<E: Environment> SqlShardCluster<E> {
     }
 
     fn allocate_txn_id(&mut self) -> Result<u64, RouterError> {
+        if let Some(network) = self.network_coordinator.clone() {
+            let id = network.allocate_txn_id().map_err(RouterError::Sql)?;
+            self.next_txn_id = self.next_txn_id.max(id + 1);
+            return Ok(id);
+        }
         self.ensure_coordinator_quorum()?;
         let mut last = self.next_txn_id.saturating_sub(1);
         let alive = self.alive_coordinators();
@@ -1403,18 +1564,50 @@ impl<E: Environment> SqlShardCluster<E> {
     }
 
     fn write_intent(&mut self, txn: &CoordinatorTxn) -> Result<(), RouterError> {
+        if let Some(network) = self.network_coordinator.clone() {
+            let status = match txn.status {
+                TxnStatus::Preparing => IntentStatus::Preparing,
+                TxnStatus::Commit => IntentStatus::Commit,
+                TxnStatus::Abort => IntentStatus::Abort,
+            };
+            let payload = txn.encode();
+            return network
+                .put_intent(txn.txn_id, status, &payload)
+                .map_err(|e| RouterError::Sql(format!("failed to replicate transaction intent: {e}")));
+        }
         let path = intent_path(txn.txn_id);
         self.coordinator_write_quorum(&path, &txn.encode())
             .map_err(|e| RouterError::Sql(format!("failed to persist transaction intent: {e}")))
     }
 
     fn delete_intent(&mut self, txn_id: u64) -> Result<(), RouterError> {
+        if let Some(network) = self.network_coordinator.clone() {
+            return network
+                .delete_intent(txn_id)
+                .map_err(|e| RouterError::Sql(format!("failed to remove transaction intent: {e}")));
+        }
         let path = intent_path(txn_id);
         self.coordinator_delete_all(&path)
             .map_err(|e| RouterError::Sql(format!("failed to remove transaction intent: {e}")))
     }
 
     fn load_intents(&mut self) -> Result<Vec<CoordinatorTxn>, RouterError> {
+        if let Some(network) = self.network_coordinator.clone() {
+            let intents = network.load_intents().map_err(RouterError::Sql)?;
+            let mut merged: BTreeMap<u64, CoordinatorTxn> = BTreeMap::new();
+            for intent in intents {
+                let txn = CoordinatorTxn::decode(&intent.payload)
+                    .map_err(RouterError::CorruptIntent)?;
+                if txn.txn_id != intent.txn_id {
+                    return Err(RouterError::CorruptIntent(format!(
+                        "network journal intent id mismatch: entry {} payload {}",
+                        intent.txn_id, txn.txn_id
+                    )));
+                }
+                merged.insert(intent.txn_id, txn);
+            }
+            return Ok(merged.into_values().collect());
+        }
         self.ensure_coordinator_quorum()?;
         let alive = self.alive_coordinators();
         let mut paths: Vec<String> = Vec::new();
@@ -1573,6 +1766,12 @@ impl<E: Environment> SqlShardCluster<E> {
 
     /// Executes one or more semicolon-separated SQL statements in auto-commit mode.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.execute_sql_inner(sql);
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn execute_sql_inner(&mut self, sql: &str) -> Result<Vec<QueryResult>, RouterError> {
         let statements = split_statements(sql)?;
         if statements.is_empty() {
             return Ok(Vec::new());
@@ -2244,6 +2443,15 @@ impl<E: Environment> SqlShardCluster<E> {
         &mut self,
         statements: &[&str],
     ) -> Result<SqlTxnOutcome, RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.execute_transaction_inner(statements);
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn execute_transaction_inner(
+        &mut self,
+        statements: &[&str],
+    ) -> Result<SqlTxnOutcome, RouterError> {
         let mut crash = |_cluster: &mut Self| {
             Err(RouterError::Sql(
                 "deterministic crash injection requires the SimEnv cluster constructor"
@@ -2292,6 +2500,12 @@ impl<E: Environment> SqlShardCluster<E> {
     /// Durably prepares a cross-shard (or single-shard) transaction and returns its
     /// id. While prepared, other SQL is rejected with [`RouterError::Conflict`].
     pub fn prepare_transaction(&mut self, statements: &[&str]) -> Result<u64, RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.prepare_transaction_inner(statements);
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn prepare_transaction_inner(&mut self, statements: &[&str]) -> Result<u64, RouterError> {
         self.ensure_idle()?;
         if self.pending_reshard.is_some() {
             return Err(RouterError::Conflict(
@@ -2316,6 +2530,12 @@ impl<E: Environment> SqlShardCluster<E> {
 
     /// Commits a previously prepared transaction (durable Commit decision first).
     pub fn commit_prepared(&mut self, txn_id: u64) -> Result<SqlTxnOutcome, RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.commit_prepared_inner(txn_id);
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn commit_prepared_inner(&mut self, txn_id: u64) -> Result<SqlTxnOutcome, RouterError> {
         let Some(active) = &self.active else {
             return Err(RouterError::TxnNotFound(txn_id));
         };
@@ -2336,6 +2556,12 @@ impl<E: Environment> SqlShardCluster<E> {
 
     /// Aborts a previously prepared transaction, rolling back all prepared shards.
     pub fn abort_prepared(&mut self, txn_id: u64) -> Result<(), RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.abort_prepared_inner(txn_id);
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn abort_prepared_inner(&mut self, txn_id: u64) -> Result<(), RouterError> {
         let Some(active) = &self.active else {
             return Err(RouterError::TxnNotFound(txn_id));
         };
@@ -2495,6 +2721,12 @@ impl<E: Environment> SqlShardCluster<E> {
     /// aborted (no shard may have applied them), Commit intents are applied
     /// idempotently using marker rows, and then removed.
     pub fn recover(&mut self) -> Result<RecoveryReport, RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = self.recover_inner();
+        self.finish_shard_capture(tracked, result)
+    }
+
+    fn recover_inner(&mut self) -> Result<RecoveryReport, RouterError> {
         let mut crash = |_cluster: &mut Self| {
             Err(RouterError::Sql(
                 "deterministic crash injection requires the SimEnv cluster constructor"
@@ -2666,6 +2898,12 @@ fn parse_intent_id(path: &str) -> Option<u64> {
         .strip_prefix(INTENT_PREFIX)?
         .strip_suffix(INTENT_SUFFIX)?;
     rest.parse::<u64>().ok()
+}
+
+/// Splits a SQL script into semicolon-terminated statements using the router's
+/// string/comment-aware splitter (shared by PGWire session handling).
+pub fn split_sql_statements(sql: &str) -> Result<Vec<String>, RouterError> {
+    split_statements(sql)
 }
 
 fn split_statements(sql: &str) -> Result<Vec<String>, RouterError> {

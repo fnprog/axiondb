@@ -1928,6 +1928,8 @@ pub enum SchemaError {
     SerializationFailure(String),
     SavepointNotFound(String),
     PermissionDenied(String),
+    /// Feature/statement unsupported by a routed backend (SQLSTATE 0A000).
+    Unsupported(String),
     ParseError(String),
     CorruptCatalog(String),
     Overloaded(String),
@@ -1967,6 +1969,7 @@ impl SchemaError {
             SchemaError::SerializationFailure(_) => "40001",
             SchemaError::SavepointNotFound(_) => "3B001",
             SchemaError::PermissionDenied(_) => "42501",
+            SchemaError::Unsupported(_) => "0A000",
             SchemaError::Overloaded(_) => "53300",
             SchemaError::CorruptCatalog(_) | SchemaError::Io(_) => "XX000",
         }
@@ -2055,6 +2058,7 @@ impl fmt::Display for SchemaError {
                 write!(f, "savepoint \"{name}\" does not exist")
             }
             SchemaError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            SchemaError::Unsupported(msg) => write!(f, "feature not supported: {msg}"),
             SchemaError::ParseError(msg) => write!(f, "syntax error: {msg}"),
             SchemaError::CorruptCatalog(msg) => write!(f, "corrupt catalog/row: {msg}"),
             SchemaError::Overloaded(msg) => write!(f, "{msg}"),

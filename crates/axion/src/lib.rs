@@ -70,7 +70,16 @@ pub use profile::{
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub use server::{AxionServer, ServeConfig};
 #[cfg(feature = "cluster")]
-pub use cluster::{ShardedClusterServeConfig, ShardedSqlServer};
+pub use cluster::{
+    ShardedClusterNodeServeConfig, ShardedClusterServeConfig, ShardedPgConfig, ShardedSqlServer,
+};
+#[cfg(feature = "cluster")]
+pub use axion_sharding::{
+    ControlPlaneClient as ShardedControlPlaneClient, ControlPlaneConfig as ShardedControlPlaneConfig,
+    ControlStatus as ShardedControlStatus, ShardReplicaConfig as ShardedReplicaConfig,
+    ShardReplicaServer as ShardedReplicaServer, ShardReplicaStatus as ShardedReplicaStatus,
+    TcpShardReplicator as ShardedTcpReplicator,
+};
 
 const ENGINE_PREFIX: &str = "axion";
 

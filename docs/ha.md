@@ -714,7 +714,11 @@ active joint phase persist in `.axion-ha-state` v5 and ordered membership log re
   writable primary for bulk load.
 - Profile-driven HA (`server,ha`/`cluster`) enforces presence of complete HA config for
   HA mode; `--profile cluster` with `cluster_*` sharded options instead starts the
-  dedicated local sharded SQL HTTP frontend (see `docs/facade.md`) with mirrored local
-  coordinator journal directories, not HA shard replication or a network cluster control
-  plane. `cluster` without sharded options starts a single HA primary/standby node as
+  dedicated sharded SQL HTTP and/or PGWire frontend (see `docs/facade.md`), optionally
+  with the separate `axion-sharding::control` networked Raft metadata/2PC control plane
+  and bounded synchronous shard WAL replication (`cluster_shard_replicas`, manual
+  promotion). Those are distinct from `axion-ha` SQL primary/standby synchronous WAL
+  replication and automatic quorum election; without `axion-ha` HA config the sharded
+  control plane is metadata/journal quorum replication only, not full SQL data-plane HA.
+  `cluster` without sharded options starts a single HA primary/standby node as
   configured.

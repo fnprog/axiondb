@@ -1,11 +1,19 @@
-//! Sharded SQL HTTP frontend over `axion_sharding::SqlShardCluster`.
+//! Sharded SQL HTTP and PostgreSQL Wire Protocol frontends over
+//! `axion_sharding::SqlShardCluster`.
 //!
-//! This is a separate listener from the single-engine PGWire/SQL HTTP server so
-//! ordinary `server` and `server+ha`/`cluster` HA deployments keep their existing
-//! behavior. It exposes the documented sharded SQL subset (`POST /query` with
-//! `{"sql":"...", "max_rows": N}`, `GET /health`, `GET /metadata`, `GET /tables`)
-//! with the same token, read-only and request/result limit controls as
-//! `axion-sql-http`. No positional `params` support is provided (inline literals).
+//! Sharded mode is a separate listener set from the single-engine PGWire/SQL HTTP
+//! server so ordinary `server`, `server+ha`, and HA `cluster` deployments keep
+//! their existing behavior. It exposes the documented sharded SQL subset over:
+//! - SQL HTTP: `POST /query` `{"sql":"...", "max_rows": N}`, `/health`,
+//!   `/metadata`, `/tables` with bearer/X-API-Key auth, read-only and limits.
+//! - PGWire (v3): simple + extended query protocol, positional parameters,
+//!   SCRAM/RBAC/TLS/QoS/audit reused from `axion-pgwire` via `PgBackendServer`,
+//!   buffered explicit transactions committed through the shard router's 2PC
+//!   coordinator, and fail-closed read-only/RLS checks.
+//!
+//! Optional networked Raft control plane (`ControlPlaneNode`) replicates
+//! membership, routing table, coordinator 2PC intents/decisions and txn-id
+//! high-water over TCP; without it, local mirrored coordinator dirs remain.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -16,9 +24,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axion_hal::OsEnv;
-use axion_schema::{ColumnType, QueryResult, Value};
-use axion_sharding::{RouterError, SqlShardCluster};
+use axion_hal::{IoError, OsEnv};
+use axion_pgwire::auth::check_sql_read_only;
+use axion_pgwire::{PgBackendOutcome, PgBackendServer, PgServerConfig};
+use axion_schema::{ColumnType, QueryResult, RowFilter, SchemaError, Value};
+use axion_sharding::{
+    split_sql_statements, ControlPlaneClient, ControlPlaneConfig, ControlPlaneNode,
+    RemoteCoordinator, RouterError, ShardReplication, SqlShardCluster, TcpShardReplicator,
+};
 use axion_sql_http::json::{json_escape_into, parse_json};
 use axion_sql_http::SqlHttpConfig;
 
@@ -27,6 +40,7 @@ use crate::error::AxionError;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 100;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for the sharded SQL HTTP listener.
 pub struct ShardedClusterServeConfig {
@@ -45,20 +59,83 @@ impl std::fmt::Debug for ShardedClusterServeConfig {
     }
 }
 
-struct HttpState {
-    cluster: Arc<Mutex<SqlShardCluster<OsEnv>>>,
-    config: SqlHttpConfig,
-    active: Arc<AtomicUsize>,
+/// Configuration for the sharded PGWire listener.
+pub struct ShardedPgConfig {
+    pub pg_addr: String,
+    pub pg_config: PgServerConfig,
+    /// Optional SQL text byte limit (reuses `sql_http_max_sql_bytes` from CLI).
+    pub max_sql_bytes: Option<usize>,
 }
 
-/// Running sharded SQL HTTP server over disk-backed shards and coordinator journal.
-pub struct ShardedSqlServer {
-    addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
-    cluster: Arc<Mutex<SqlShardCluster<OsEnv>>>,
-    accept_thread: Option<JoinHandle<()>>,
+impl std::fmt::Debug for ShardedPgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedPgConfig")
+            .field("pg_addr", &self.pg_addr)
+            .field("pg_config", &self.pg_config)
+            .field("max_sql_bytes", &self.max_sql_bytes)
+            .finish()
+    }
+}
+
+/// Complete configuration for a sharded cluster node serving SQL HTTP and/or
+/// PGWire, optionally attached to a networked Raft control plane.
+pub struct ShardedClusterNodeServeConfig {
+    pub http: Option<ShardedClusterServeConfig>,
+    pub pg: Option<ShardedPgConfig>,
+    pub control: Option<ControlPlaneConfig>,
+    /// Optional per-shard synchronous replica address lists (empty inner vec = no replicas).
+    pub shard_replicas: Vec<Vec<String>>,
+    pub shard_replica_token: Option<String>,
+    pub shutdown_grace: Duration,
+}
+
+impl std::fmt::Debug for ShardedClusterNodeServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedClusterNodeServeConfig")
+            .field("http", &self.http)
+            .field("pg", &self.pg)
+            .field("control", &self.control)
+            .field("shard_replicas", &self.shard_replicas)
+            .field("shard_replica_token_configured", &self.shard_replica_token.is_some())
+            .field("shutdown_grace", &self.shutdown_grace)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct PgTxnState {
+    in_txn: bool,
+    aborted: bool,
+    pending: Vec<String>,
+}
+
+struct ClusterRuntime {
+    cluster: SqlShardCluster<OsEnv>,
+    sessions: BTreeMap<u64, PgTxnState>,
+}
+
+struct HttpState {
+    runtime: Arc<Mutex<ClusterRuntime>>,
+    config: SqlHttpConfig,
     active: Arc<AtomicUsize>,
+    control: Arc<Mutex<Option<ControlPlaneNode>>>,
+}
+
+/// Running sharded cluster server over disk-backed shards and coordinator journal.
+pub struct ShardedSqlServer {
+    /// Primary local address (HTTP when configured, otherwise PGWire).
+    addr: SocketAddr,
+    http_addr: Option<SocketAddr>,
+    pg_addr: Option<SocketAddr>,
+    shutdown: Arc<AtomicBool>,
+    runtime: Arc<Mutex<ClusterRuntime>>,
+    accept_thread: Option<JoinHandle<()>>,
+    pg_accept_thread: Option<JoinHandle<()>>,
+    active: Arc<AtomicUsize>,
+    pg_active: Arc<AtomicUsize>,
     grace: Duration,
+    pg_backend: Option<Arc<PgBackendServer>>,
+    control: Arc<Mutex<Option<ControlPlaneNode>>>,
     stopped: bool,
 }
 
@@ -71,37 +148,242 @@ impl ShardedSqlServer {
         config: ShardedClusterServeConfig,
         shutdown: Arc<AtomicBool>,
     ) -> Result<Self, AxionError> {
-        let cluster = SqlShardCluster::open_disk_dirs(shard_dirs, coordinator_dirs)
-            .map_err(|e| AxionError::ServerConfig(format!("open sharded cluster: {e}")))?;
-        let cluster = Arc::new(Mutex::new(cluster));
-        let listener = TcpListener::bind(&config.http_addr).map_err(|e| {
-            AxionError::ServerConfig(format!(
-                "failed to bind sharded SQL HTTP at {}: {e}",
-                config.http_addr
-            ))
-        })?;
-        let addr = listener.local_addr().map_err(|e| AxionError::Server(e.to_string()))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| AxionError::Server(e.to_string()))?;
+        let grace = config.shutdown_grace;
+        let node = ShardedClusterNodeServeConfig {
+            http: Some(config),
+            pg: None,
+            control: None,
+            shard_replicas: Vec::new(),
+            shard_replica_token: None,
+            shutdown_grace: grace,
+        };
+        Self::bind_node_disk(shard_dirs, coordinator_dirs, node, shutdown)
+    }
+
+    /// Opens disk-backed shard/coordinator directories, optionally starts the
+    /// networked Raft control plane, and binds HTTP and/or PGWire listeners.
+    pub fn bind_node_disk(
+        shard_dirs: &[PathBuf],
+        coordinator_dirs: &[PathBuf],
+        config: ShardedClusterNodeServeConfig,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<Self, AxionError> {
+        if config.http.is_none() && config.pg.is_none() {
+            return Err(AxionError::ServerConfig(
+                "sharded cluster node requires cluster_http_addr and/or cluster_pg_addr".to_string(),
+            ));
+        }
+        let control: Arc<Mutex<Option<ControlPlaneNode>>> = Arc::new(Mutex::new(None));
+        let network_client: Option<Arc<ControlPlaneClient>> =
+            if let Some(control_cfg) = config.control.clone() {
+                let control_shutdown = Arc::new(AtomicBool::new(false));
+                let node = ControlPlaneNode::start(control_cfg, control_shutdown)
+                    .map_err(|e| AxionError::ServerConfig(format!("start cluster control plane: {e}")))?;
+                let client = Arc::new(node.client().map_err(AxionError::ServerConfig)?);
+                // Wait for a quorum-confirmed leader before opening/repairing the sharded router.
+                let deadline = Instant::now() + CONTROL_BOOTSTRAP_TIMEOUT;
+                loop {
+                    if shutdown.load(Ordering::SeqCst) {
+                        let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = guard.take();
+                        return Err(AxionError::ServerConfig(
+                            "cluster control plane bootstrap interrupted by shutdown".to_string(),
+                        ));
+                    }
+                    match client.metadata() {
+                        Ok(_) => break,
+                        Err(err) => {
+                            if Instant::now() >= deadline {
+                                let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = guard.take();
+                                return Err(AxionError::ServerConfig(format!(
+                                    "cluster control plane did not elect a quorum leader within {}s: {err}",
+                                    CONTROL_BOOTSTRAP_TIMEOUT.as_secs()
+                                )));
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+                let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                *guard = Some(node);
+                drop(guard);
+                Some(client)
+            } else {
+                None
+            };
+        let shard_replicator: Option<Arc<dyn ShardReplication>> =
+            if config.shard_replicas.iter().any(|addrs| !addrs.is_empty()) {
+                if config.shard_replicas.len() != shard_dirs.len() {
+                    let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(mut node) = guard.take() {
+                        node.stop();
+                    }
+                    return Err(AxionError::ServerConfig(format!(
+                        "shard replication config has {} shard lists but cluster has {} shards",
+                        config.shard_replicas.len(),
+                        shard_dirs.len()
+                    )));
+                }
+                let repl = TcpShardReplicator::new(
+                    config.shard_replicas.clone(),
+                    config.shard_replica_token.clone(),
+                    Duration::from_secs(5),
+                )
+                .map_err(|e| {
+                    let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(mut node) = guard.take() {
+                        node.stop();
+                    }
+                    AxionError::ServerConfig(format!("invalid shard replication config: {e}"))
+                })?;
+                Some(Arc::new(repl) as Arc<dyn ShardReplication>)
+            } else {
+                None
+            };
+        let cluster_result = match &network_client {
+            Some(client) => {
+                let network: Arc<dyn RemoteCoordinator> = client.clone();
+                SqlShardCluster::open_disk_dirs_with_network(shard_dirs, coordinator_dirs, network)
+            }
+            None => SqlShardCluster::open_disk_dirs(shard_dirs, coordinator_dirs),
+        };
+        let cluster = match cluster_result {
+            Ok(mut cluster) => {
+                if let Some(repl) = shard_replicator.clone() {
+                    cluster.attach_shard_replication(repl);
+                }
+                if network_client.is_some() || shard_replicator.is_some() {
+                    if let Err(err) = cluster.recover() {
+                        let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(mut node) = guard.take() {
+                            node.stop();
+                        }
+                        return Err(AxionError::ServerConfig(format!(
+                            "open sharded cluster recovery: {err}"
+                        )));
+                    }
+                }
+                cluster
+            }
+            Err(err) => {
+                let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(mut node) = guard.take() {
+                    node.stop();
+                }
+                return Err(AxionError::ServerConfig(format!("open sharded cluster: {err}")));
+            }
+        };
+        let runtime = Arc::new(Mutex::new(ClusterRuntime {
+            cluster,
+            sessions: BTreeMap::new(),
+        }));
+
         let active = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new(HttpState {
-            cluster: Arc::clone(&cluster),
-            config: config.sql_http,
-            active: Arc::clone(&active),
-        });
-        let accept_shutdown = Arc::clone(&shutdown);
-        let accept_thread = thread::Builder::new()
-            .name("axion-sharded-sql-http".to_string())
-            .spawn(move || accept_loop(listener, state, accept_shutdown))
-            .map_err(|e| AxionError::Server(e.to_string()))?;
+        let pg_active = Arc::new(AtomicUsize::new(0));
+        let http_cfg = config.http;
+        let pg_cfg = config.pg;
+        let grace = config.shutdown_grace;
+        // Bind and validate every configured listener before spawning any
+        // accept thread so partial bind/config failures leave nothing running.
+        let http_bound = if let Some(http) = http_cfg {
+            let listener = TcpListener::bind(&http.http_addr).map_err(|e| {
+                AxionError::ServerConfig(format!(
+                    "failed to bind sharded SQL HTTP at {}: {e}",
+                    http.http_addr
+                ))
+            })?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| AxionError::Server(e.to_string()))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| AxionError::Server(e.to_string()))?;
+            Some((listener, addr, http.sql_http))
+        } else {
+            None
+        };
+        let pg_bound = if let Some(pg) = pg_cfg {
+            let listener = TcpListener::bind(&pg.pg_addr).map_err(|e| {
+                AxionError::ServerConfig(format!(
+                    "failed to bind sharded PGWire at {}: {e}",
+                    pg.pg_addr
+                ))
+            })?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| AxionError::Server(e.to_string()))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| AxionError::Server(e.to_string()))?;
+            let backend = Arc::new(
+                PgBackendServer::new(pg.pg_config.clone())
+                    .map_err(|e| AxionError::ServerConfig(format!("PGWire config: {e}")))?,
+            );
+            Some((listener, addr, backend, pg.pg_config, pg.max_sql_bytes))
+        } else {
+            None
+        };
+        let mut http_addr = None;
+        let accept_thread = if let Some((listener, addr, sql_http)) = http_bound {
+            http_addr = Some(addr);
+            let state = Arc::new(HttpState {
+                runtime: Arc::clone(&runtime),
+                config: sql_http,
+                active: Arc::clone(&active),
+                control: Arc::clone(&control),
+            });
+            let accept_shutdown = Arc::clone(&shutdown);
+            Some(
+                thread::Builder::new()
+                    .name("axion-sharded-sql-http".to_string())
+                    .spawn(move || accept_loop(listener, state, accept_shutdown))
+                    .map_err(|e| AxionError::Server(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let pg_addr = pg_bound.as_ref().map(|(_, addr, _, _, _)| *addr);
+        let pg_backend = pg_bound.as_ref().map(|(_, _, backend, _, _)| Arc::clone(backend));
+        let pg_accept_thread = if let Some((listener, _addr, backend, pg_config, max_sql_bytes)) = pg_bound {
+            let runtime = Arc::clone(&runtime);
+            let active_pg = Arc::clone(&pg_active);
+            let accept_shutdown = Arc::clone(&shutdown);
+            Some(
+                thread::Builder::new()
+                    .name("axion-sharded-pgwire".to_string())
+                    .spawn(move || {
+                        pg_accept_loop(
+                            listener,
+                            backend,
+                            runtime,
+                            pg_config,
+                            max_sql_bytes,
+                            active_pg,
+                            accept_shutdown,
+                        )
+                    })
+                    .map_err(|e| AxionError::Server(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let addr = http_addr.or(pg_addr).ok_or_else(|| {
+            AxionError::ServerConfig("sharded cluster has no listener bound".to_string())
+        })?;
         Ok(Self {
             addr,
+            http_addr,
+            pg_addr,
             shutdown,
-            cluster,
-            accept_thread: Some(accept_thread),
+            runtime,
+            accept_thread,
+            pg_accept_thread,
             active,
-            grace: config.shutdown_grace,
+            pg_active,
+            grace,
+            pg_backend,
+            control,
             stopped: false,
         })
     }
@@ -110,25 +392,47 @@ impl ShardedSqlServer {
         self.addr
     }
 
+    pub fn local_http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
+    }
+
+    pub fn local_pg_addr(&self) -> Option<SocketAddr> {
+        self.pg_addr
+    }
+
     pub fn shard_count(&self) -> usize {
-        self.cluster
+        self.runtime
             .lock()
-            .map(|cluster| cluster.shard_count())
+            .map(|runtime| runtime.cluster.shard_count())
             .unwrap_or(0)
+    }
+
+    pub fn pg_metrics(&self) -> Option<Arc<axion_pgwire::StructuredMetrics>> {
+        self.pg_backend.as_ref().map(|backend| backend.metrics())
+    }
+
+    pub fn control_status(&self) -> Option<axion_sharding::ControlStatus> {
+        let guard = self.control.lock().ok()?;
+        guard.as_ref().and_then(|node| node.status())
     }
 
     pub fn is_ready(&self) -> bool {
         !self.stopped && !self.shutdown.load(Ordering::SeqCst)
     }
 
-    /// Stops accepting, drains in-flight requests up to `shutdown_grace`, and
-    /// checkpoints every shard. Idempotent.
+    /// Stops accepting, drains in-flight requests up to `shutdown_grace`,
+    /// checkpoints every shard, and stops the control plane node. Idempotent.
     pub fn stop(&mut self) -> Result<(), AxionError> {
         if self.stopped {
             return Ok(());
         }
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(addr) = self.http_addr {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
+        if let Some(addr) = self.pg_addr {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
         if let Some(handle) = self.accept_thread.take() {
             if handle.join().is_err() {
                 return Err(AxionError::Server(
@@ -136,17 +440,34 @@ impl ShardedSqlServer {
                 ));
             }
         }
+        if let Some(handle) = self.pg_accept_thread.take() {
+            if handle.join().is_err() {
+                return Err(AxionError::Server(
+                    "sharded PGWire accept thread panicked".to_string(),
+                ));
+            }
+        }
         let deadline = Instant::now() + self.grace;
-        while self.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while (self.active.load(Ordering::SeqCst) > 0
+            || self.pg_active.load(Ordering::SeqCst) > 0)
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(5));
         }
-        let mut cluster = self
-            .cluster
+        let mut runtime = self
+            .runtime
             .lock()
             .map_err(|_| AxionError::Server("sharded cluster lock poisoned".to_string()))?;
-        cluster
+        runtime
+            .cluster
             .checkpoint()
             .map_err(|e| AxionError::Server(format!("sharded cluster checkpoint: {e}")))?;
+        drop(runtime);
+        let mut control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut node) = control.take() {
+            node.stop();
+        }
+        drop(control);
         self.stopped = true;
         Ok(())
     }
@@ -162,8 +483,11 @@ impl std::fmt::Debug for ShardedSqlServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardedSqlServer")
             .field("addr", &self.addr)
+            .field("http_addr", &self.http_addr)
+            .field("pg_addr", &self.pg_addr)
             .field("ready", &self.is_ready())
             .field("active_requests", &self.active.load(Ordering::SeqCst))
+            .field("active_pg_connections", &self.pg_active.load(Ordering::SeqCst))
             .finish()
     }
 }
@@ -237,6 +561,417 @@ fn router_error(err: &RouterError) -> ApiError {
         RouterError::Sql(_) => ApiError::new("400 Bad Request", "42000", err.to_string()),
         RouterError::CorruptIntent(_) | RouterError::SimulatedCrash => {
             ApiError::new("500 Internal Server Error", "XX000", err.to_string())
+        }
+    }
+}
+
+fn first_keyword(statement: &str) -> String {
+    let bytes = statement.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    statement[start..i].to_ascii_uppercase()
+}
+
+fn extract_quoted_after(msg: &str, needle: &str) -> Option<String> {
+    let idx = msg.find(needle)? + needle.len();
+    let rest = msg[idx..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn map_sql_router_message(msg: String) -> SchemaError {
+    if msg.contains("duplicate key value violates primary key constraint") {
+        let table = extract_quoted_after(&msg, "constraint on").unwrap_or_default();
+        return SchemaError::PrimaryKeyViolation { table };
+    }
+    if msg.contains("duplicate key value violates unique constraint") {
+        let index = extract_quoted_after(&msg, "constraint").unwrap_or_default();
+        let table = extract_quoted_after(&msg, "on").unwrap_or_default();
+        return SchemaError::UniqueViolation { table, index };
+    }
+    if msg.contains("null value in column") && msg.contains("violates not-null constraint") {
+        let column = extract_quoted_after(&msg, "column").unwrap_or_default();
+        return SchemaError::NotNullViolation { column };
+    }
+    if msg.contains("does not exist") && msg.contains("table") {
+        if let Some(table) = extract_quoted_after(&msg, "table") {
+            return SchemaError::TableNotFound(table);
+        }
+    }
+    if msg.to_ascii_lowercase().contains("permission denied") {
+        return SchemaError::PermissionDenied(msg);
+    }
+    if msg.contains("current transaction is aborted") {
+        return SchemaError::TransactionAborted;
+    }
+    SchemaError::ParseError(msg)
+}
+
+fn map_router_error(err: RouterError) -> SchemaError {
+    match err {
+        RouterError::Unsupported(msg) => SchemaError::Unsupported(msg),
+        RouterError::Conflict(msg) => SchemaError::SerializationFailure(msg),
+        RouterError::TxnNotFound(id) => {
+            SchemaError::InvalidTransactionState(format!("prepared transaction {id} not found"))
+        }
+        RouterError::CorruptIntent(msg) => SchemaError::CorruptCatalog(msg),
+        RouterError::SimulatedCrash => SchemaError::Io(IoError::Other(
+            "simulated shard/coordinator crash".to_string(),
+        )),
+        RouterError::Sql(msg) => map_sql_router_message(msg),
+    }
+}
+
+fn session_status(sess: &PgTxnState) -> u8 {
+    if sess.aborted {
+        b'E'
+    } else if sess.in_txn {
+        b'T'
+    } else {
+        b'I'
+    }
+}
+
+fn execute_session_sql(
+    cluster: &mut SqlShardCluster<OsEnv>,
+    sess: &mut PgTxnState,
+    read_only: bool,
+    max_sql_bytes: Option<usize>,
+    sql: &str,
+    filters: &[RowFilter],
+) -> PgBackendOutcome {
+    if !filters.is_empty() {
+        if sess.in_txn {
+            sess.aborted = true;
+        }
+        return (
+            Err(SchemaError::PermissionDenied(
+                "row-level/tenant policies are not supported by sharded PGWire and are rejected fail-closed"
+                    .to_string(),
+            )),
+            session_status(sess),
+        );
+    }
+    if let Some(max) = max_sql_bytes {
+        if sql.len() > max {
+            if sess.in_txn {
+                sess.aborted = true;
+            }
+            return (
+                Err(SchemaError::Overloaded(format!(
+                    "SQL text exceeds maximum of {max} bytes"
+                ))),
+                session_status(sess),
+            );
+        }
+    }
+    if read_only {
+        if let Err(msg) = check_sql_read_only(sql) {
+            if sess.in_txn {
+                sess.aborted = true;
+            }
+            return (Err(SchemaError::PermissionDenied(msg)), session_status(sess));
+        }
+    }
+    let statements = match split_sql_statements(sql) {
+        Ok(statements) => statements,
+        Err(err) => {
+            if sess.in_txn {
+                sess.aborted = true;
+            }
+            return (Err(map_router_error(err)), session_status(sess));
+        }
+    };
+    if statements.is_empty() {
+        return (Ok(Vec::new()), session_status(sess));
+    }
+    let mut results = Vec::new();
+    for stmt in statements {
+        if stmt.trim().is_empty() {
+            continue;
+        }
+        let keyword = first_keyword(&stmt);
+        if sess.aborted && !matches!(keyword.as_str(), "ROLLBACK" | "ABORT" | "COMMIT" | "END") {
+            return (Err(SchemaError::TransactionAborted), b'E');
+        }
+        match keyword.as_str() {
+            "BEGIN" | "START" => {
+                if sess.in_txn {
+                    return (
+                        Err(SchemaError::InvalidTransactionState(
+                            "transaction already in progress".to_string(),
+                        )),
+                        b'T',
+                    );
+                }
+                sess.in_txn = true;
+                sess.aborted = false;
+                sess.pending.clear();
+                results.push(QueryResult::Command {
+                    tag: "BEGIN".to_string(),
+                });
+            }
+            "COMMIT" | "END" => {
+                if !sess.in_txn {
+                    results.push(QueryResult::Command {
+                        tag: "COMMIT".to_string(),
+                    });
+                } else if sess.aborted {
+                    sess.in_txn = false;
+                    sess.aborted = false;
+                    sess.pending.clear();
+                    results.push(QueryResult::Command {
+                        tag: "ROLLBACK".to_string(),
+                    });
+                } else if sess.pending.is_empty() {
+                    sess.in_txn = false;
+                    results.push(QueryResult::Command {
+                        tag: "COMMIT".to_string(),
+                    });
+                } else {
+                    let pending = std::mem::take(&mut sess.pending);
+                    let refs: Vec<&str> = pending.iter().map(String::as_str).collect();
+                    match cluster.execute_transaction(&refs) {
+                        Ok(_) => {
+                            sess.in_txn = false;
+                            results.push(QueryResult::Command {
+                                tag: "COMMIT".to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            sess.in_txn = false;
+                            sess.aborted = false;
+                            return (Err(map_router_error(err)), b'I');
+                        }
+                    }
+                }
+            }
+            "ROLLBACK" | "ABORT" => {
+                sess.in_txn = false;
+                sess.aborted = false;
+                sess.pending.clear();
+                results.push(QueryResult::Command {
+                    tag: "ROLLBACK".to_string(),
+                });
+            }
+            _ if sess.in_txn => match keyword.as_str() {
+                "INSERT" | "UPDATE" | "DELETE" => {
+                    sess.pending.push(stmt);
+                    let tag = match keyword.as_str() {
+                        "INSERT" => "INSERT 0 0",
+                        "UPDATE" => "UPDATE 0",
+                        _ => "DELETE 0",
+                    };
+                    results.push(QueryResult::Command {
+                        tag: tag.to_string(),
+                    });
+                }
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" => match cluster.execute_sql(&stmt) {
+                    Ok(mut rows) => results.append(&mut rows),
+                    Err(err) => {
+                        sess.aborted = true;
+                        return (Err(map_router_error(err)), b'E');
+                    }
+                },
+                other => {
+                    sess.aborted = true;
+                    return (
+                        Err(SchemaError::Unsupported(format!(
+                            "statement `{other}` is not supported inside a sharded transaction"
+                        ))),
+                        b'E',
+                    );
+                }
+            },
+            _ => match cluster.execute_sql(&stmt) {
+                Ok(mut rows) => results.append(&mut rows),
+                Err(err) => return (Err(map_router_error(err)), b'I'),
+            },
+        }
+    }
+    (Ok(results), session_status(sess))
+}
+
+fn execute_sharded_pg(
+    runtime: &Arc<Mutex<ClusterRuntime>>,
+    read_only: bool,
+    max_sql_bytes: Option<usize>,
+    session_id: u64,
+    sql: &str,
+    filters: &[RowFilter],
+) -> PgBackendOutcome {
+    let mut guard = match runtime.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return (
+                Err(SchemaError::Io(IoError::Other(
+                    "sharded cluster lock poisoned".to_string(),
+                ))),
+                b'I',
+            )
+        }
+    };
+    if guard.sessions.len() >= 4096 && !guard.sessions.contains_key(&session_id) {
+        // Bounded per-connection transaction state (idle sessions never report a
+        // disconnect callback); clearing drops only idle/aborted buffers, active
+        // statements hold the runtime mutex while executing.
+        guard.sessions.clear();
+    }
+    let mut sess = guard.sessions.remove(&session_id).unwrap_or_default();
+    let outcome = execute_session_sql(
+        &mut guard.cluster,
+        &mut sess,
+        read_only,
+        max_sql_bytes,
+        sql,
+        filters,
+    );
+    guard.sessions.insert(session_id, sess);
+    outcome
+}
+
+fn send_pg_fatal(stream: &mut TcpStream, sqlstate: &str, message: &str) {
+    let mut body = Vec::with_capacity(96);
+    body.push(b'S');
+    body.extend_from_slice(b"FATAL\0");
+    body.push(b'V');
+    body.extend_from_slice(b"FATAL\0");
+    body.push(b'C');
+    body.extend_from_slice(sqlstate.as_bytes());
+    body.push(0);
+    body.push(b'M');
+    body.extend_from_slice(message.as_bytes());
+    body.push(0);
+    body.push(0);
+    let len = (body.len() + 4) as i32;
+    let mut frame = Vec::with_capacity(body.len() + 5);
+    frame.push(b'E');
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&body);
+    let _ = stream.write_all(&frame);
+    let _ = stream.flush();
+}
+
+fn pg_accept_loop(
+    listener: TcpListener,
+    backend: Arc<PgBackendServer>,
+    runtime: Arc<Mutex<ClusterRuntime>>,
+    config: PgServerConfig,
+    max_sql_bytes: Option<usize>,
+    active: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let metrics = backend.metrics();
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _peer)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut acquired = false;
+                if let Some(max) = config.max_connections {
+                    let mut current = active.load(Ordering::SeqCst);
+                    loop {
+                        if current >= max {
+                            break;
+                        }
+                        match active.compare_exchange_weak(
+                            current,
+                            current + 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => {
+                                acquired = true;
+                                break;
+                            }
+                            Err(actual) => current = actual,
+                        }
+                    }
+                } else {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    acquired = true;
+                }
+                if !acquired {
+                    metrics.inc(
+                        "pgwire_connections_rejected_total",
+                        &[("reason", "max_connections")],
+                        1,
+                    );
+                    send_pg_fatal(&mut stream, "53300", "too many connections");
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    continue;
+                }
+                let active_now = active.load(Ordering::SeqCst);
+                metrics.set("pgwire_connections_active", &[], active_now as u64);
+                metrics.inc("pgwire_connections_total", &[], 1);
+                let guard = ActiveGuard(Arc::clone(&active));
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let read_timeout = match (config.read_timeout, config.idle_timeout) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let _ = stream.set_read_timeout(read_timeout);
+                let _ = stream.set_write_timeout(config.write_timeout);
+                let backend = Arc::clone(&backend);
+                let runtime = Arc::clone(&runtime);
+                let read_only = config.read_only;
+                let _ = thread::Builder::new()
+                    .name("axion-sharded-pg-conn".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = backend.serve_stream(
+                            stream,
+                            move |session_id, sql, filters, _class| {
+                                execute_sharded_pg(
+                                    &runtime,
+                                    read_only,
+                                    max_sql_bytes,
+                                    session_id,
+                                    sql,
+                                    filters,
+                                )
+                            },
+                        );
+                    });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -578,18 +1313,18 @@ fn handle_query(stream: &mut TcpStream, state: &Arc<HttpState>, body: &[u8]) {
         .unwrap_or(state.config.max_result_rows)
         .min(state.config.max_result_rows);
     let results = {
-        let mut cluster = match state.cluster.lock() {
-            Ok(cluster) => cluster,
+        let mut runtime = match state.runtime.lock() {
+            Ok(runtime) => runtime,
             Err(_) => {
                 respond_error(stream, "500 Internal Server Error", "XX000", "sharded cluster lock poisoned");
                 return;
             }
         };
-        match cluster.execute_sql(&request.sql) {
+        match runtime.cluster.execute_sql(&request.sql) {
             Ok(results) => results,
             Err(err) => {
                 let api = router_error(&err);
-                drop(cluster);
+                drop(runtime);
                 respond_error(stream, api.status, api.sqlstate, api.message);
                 return;
             }
@@ -618,16 +1353,44 @@ fn handle_query(stream: &mut TcpStream, state: &Arc<HttpState>, body: &[u8]) {
 }
 
 fn handle_metadata(stream: &mut TcpStream, state: &Arc<HttpState>) {
-    let (shards, version) = match state.cluster.lock() {
-        Ok(cluster) => (cluster.shard_count(), cluster.routing_version()),
+    let (shards, version) = match state.runtime.lock() {
+        Ok(runtime) => (
+            runtime.cluster.shard_count(),
+            runtime.cluster.routing_version(),
+        ),
         Err(_) => {
             respond_error(stream, "500 Internal Server Error", "XX000", "sharded cluster lock poisoned");
             return;
         }
     };
+    let control_json = state
+        .control
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|node| node.status()))
+        .map(|st| {
+            format!(
+                ",\"control_plane\":{{\"node_id\":{},\"addr\":\"{}\",\"role\":\"{}\",\"term\":{},\"epoch\":{},\"commit_index\":{},\"applied_index\":{},\"last_log_index\":{},\"snapshot_index\":{},\"metadata_revision\":{},\"high_water\":{},\"intent_count\":{},\"member_count\":{},\"quorum\":{}}}",
+                st.node_id,
+                st.addr.replace('"', ""),
+                st.role,
+                st.term,
+                st.epoch,
+                st.commit_index,
+                st.applied_index,
+                st.last_log_index,
+                st.snapshot_index,
+                st.metadata_revision,
+                st.high_water,
+                st.intent_count,
+                st.member_count,
+                st.quorum,
+            )
+        })
+        .unwrap_or_default();
     let config = &state.config;
     let body = format!(
-        "{{\"ok\":true,\"service\":\"axion-sharded-sql-http\",\"profile\":\"cluster\",\"sharded\":true,\"shards\":{shards},\"routing_version\":{version},\"endpoints\":[\"/query\",\"/metadata\",\"/health\",\"/tables\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{},\"max_statements\":{}}},\"auth_required\":{},\"read_only\":{},\"subset\":\"single-table PK INSERT/UPDATE/DELETE, broadcast CREATE/DROP TABLE, scatter SELECT with ORDER/LIMIT/OFFSET/DISTINCT and mergeable COUNT/SUM/MIN/MAX/AVG/GROUP BY; no joins/CTEs/subqueries/set ops/HAVING/params\"}}",
+        "{{\"ok\":true,\"service\":\"axion-sharded-sql-http\",\"profile\":\"cluster\",\"sharded\":true,\"shards\":{shards},\"routing_version\":{version}{control_json},\"endpoints\":[\"/query\",\"/metadata\",\"/health\",\"/tables\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{},\"max_statements\":{}}},\"auth_required\":{},\"read_only\":{},\"subset\":\"single-table PK INSERT/UPDATE/DELETE, broadcast CREATE/DROP TABLE, scatter SELECT with ORDER/LIMIT/OFFSET/DISTINCT and mergeable COUNT/SUM/MIN/MAX/AVG/GROUP BY; no joins/CTEs/subqueries/set ops/HAVING/params\"}}",
         config.max_request_bytes,
         config.max_sql_bytes,
         config.max_result_rows,
@@ -644,8 +1407,8 @@ fn handle_metadata(stream: &mut TcpStream, state: &Arc<HttpState>) {
 }
 
 fn handle_tables(stream: &mut TcpStream, state: &Arc<HttpState>) {
-    let tables = match state.cluster.lock() {
-        Ok(cluster) => cluster.list_tables(),
+    let tables = match state.runtime.lock() {
+        Ok(runtime) => runtime.cluster.list_tables(),
         Err(_) => {
             respond_error(stream, "500 Internal Server Error", "XX000", "sharded cluster lock poisoned");
             return;
