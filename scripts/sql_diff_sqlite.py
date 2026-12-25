@@ -32,8 +32,10 @@ Methodology:
 - Known dialect differences are skipped with an explicit reason and reported:
   ILIKE (SQLite lacks it), typed DATE/TIMESTAMP literals (SQLite rejects
   ``DATE '...'`` syntax), raw boolean literal output (PG ``t``/``f`` vs
-  SQLite ``1``/``0``), INTERSECT ALL/EXCEPT ALL, and COLLATE NOCASE. Scalar
-  subqueries in the SELECT projection list are covered in the main matrix.
+  SQLite ``1``/``0``), and INTERSECT ALL/EXCEPT ALL. Scalar subqueries in the
+  SELECT projection list, COUNT(DISTINCT ...), ON CONFLICT expression updates
+  with ``excluded`` references, and ASCII ``COLLATE NOCASE`` expression
+  comparisons/ordering/grouping/distinct are covered in the main matrix.
 
 This is a focused, non-exhaustive differential matrix, not a complete SQL
 conformance suite.
@@ -870,6 +872,27 @@ def build_cases() -> list[Case]:
                    "SELECT grade, COUNT(*) AS row_count, SUM(salary) AS total "
                    "FROM employees GROUP BY grade ORDER BY grade",
                    ordered=True),
+        query_case("count_distinct_global", cat,
+                   "SELECT COUNT(*) AS n, COUNT(DISTINCT bonus) AS db, "
+                   "COUNT(DISTINCT grade) AS dg FROM employees",
+                   ordered=True),
+        query_case("count_distinct_grouped", cat,
+                   "SELECT dept_id, COUNT(DISTINCT grade) AS dg, "
+                   "COUNT(DISTINCT bonus) AS db FROM employees "
+                   "GROUP BY dept_id ORDER BY dept_id",
+                   ordered=True),
+        query_case("count_distinct_having_expression", cat,
+                   "SELECT dept_id FROM employees GROUP BY dept_id "
+                   "HAVING COUNT(DISTINCT grade) >= 1 ORDER BY dept_id",
+                   ordered=True),
+        query_case("count_distinct_expression_argument", cat,
+                   "SELECT COUNT(DISTINCT CASE WHEN bonus IS NULL THEN 'none' "
+                   "ELSE grade END) + 1 AS n FROM employees",
+                   ordered=True),
+        query_case("count_distinct_empty", cat,
+                   "SELECT COUNT(DISTINCT bonus) AS db, COUNT(DISTINCT grade) AS dg "
+                   "FROM employees WHERE id < 0",
+                   ordered=True),
         query_case("group_global_empty", cat,
                    "SELECT COUNT(*) AS c_all, COUNT(bonus) AS c_bonus, "
                    "SUM(salary) AS s_salary, MIN(salary) AS min_salary, "
@@ -1238,6 +1261,77 @@ def build_cases() -> list[Case]:
         ordered=True,
     ))
     cases.append(Case(
+        name="upsert_expression_updates",
+        category=cat,
+        notes="ON CONFLICT DO UPDATE SET expressions, excluded.* and target row references.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cs_up (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
+                "qty INT NOT NULL CHECK (qty >= 0), tag TEXT)"
+            ),
+            exec_step(
+                "INSERT INTO cs_up VALUES (1, 'a@x', 10, 'x'), (2, 'b@x', 20, 'y')"
+            ),
+            exec_step(
+                "INSERT INTO cs_up (id, email, qty, tag) VALUES (1, 'new@x', 5, 'z') "
+                "ON CONFLICT (id) DO UPDATE SET "
+                "qty = cs_up.qty + excluded.qty, email = excluded.email, "
+                "tag = UPPER(COALESCE(excluded.tag, cs_up.tag))"
+            ),
+            Step(sql="SELECT id, qty, email, tag FROM cs_up ORDER BY id"),
+            exec_step(
+                "INSERT INTO cs_up (id, email, qty, tag) VALUES (2, 'ignored@x', 7, 'w') "
+                "ON CONFLICT (id) DO UPDATE SET "
+                "qty = CASE WHEN excluded.qty > qty THEN excluded.qty ELSE qty + 1 END, "
+                "tag = CONCAT(excluded.tag, CAST(qty AS TEXT))"
+            ),
+            Step(sql="SELECT id, qty, email, tag FROM cs_up ORDER BY id"),
+            exec_step(
+                "INSERT INTO cs_up (id, email, qty, tag) VALUES (99, 'b@x', 3, 'q') "
+                "ON CONFLICT (email) DO UPDATE SET "
+                "qty = cs_up.qty + excluded.qty, tag = excluded.tag"
+            ),
+            Step(sql="SELECT id, qty, email, tag FROM cs_up ORDER BY id"),
+            exec_step(
+                "CREATE TABLE cs_up_excl (id INT PRIMARY KEY, excluded INT, tag TEXT)"
+            ),
+            exec_step("INSERT INTO cs_up_excl VALUES (1, 10, 'x')"),
+            exec_step(
+                "INSERT INTO cs_up_excl VALUES (1, 5, 'y') "
+                "ON CONFLICT (id) DO UPDATE SET "
+                "excluded = excluded + excluded.excluded, tag = UPPER(excluded.tag)"
+            ),
+            Step(sql="SELECT id, excluded, tag FROM cs_up_excl ORDER BY id"),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="collation_nocase_distinct_group",
+        category=cat,
+        notes="ASCII COLLATE NOCASE for comparisons, DISTINCT, GROUP BY, aggregates and DML.",
+        steps=[
+            exec_step("CREATE TABLE cs_collate (id INT PRIMARY KEY, name TEXT)"),
+            exec_step(
+                "INSERT INTO cs_collate VALUES "
+                "(1, 'b'), (2, 'A'), (3, 'a'), (4, NULL), (5, 'B'), (6, 'Ab'), (7, 'ab')"
+            ),
+            Step(sql="SELECT id FROM cs_collate WHERE name = 'a' COLLATE NOCASE ORDER BY id"),
+            Step(sql="SELECT id FROM cs_collate WHERE name COLLATE NOCASE = 'a' ORDER BY id"),
+            Step(sql="SELECT id FROM cs_collate WHERE name COLLATE NOCASE IN ('A', 'B') ORDER BY id"),
+            Step(sql="SELECT id FROM cs_collate WHERE name COLLATE NOCASE BETWEEN 'a' AND 'b' ORDER BY id"),
+            Step(sql="SELECT id FROM cs_collate ORDER BY name COLLATE NOCASE, id"),
+            Step(sql="SELECT DISTINCT name COLLATE NOCASE AS n FROM cs_collate ORDER BY n"),
+            Step(sql="SELECT name COLLATE NOCASE AS n, COUNT(*) AS c FROM cs_collate "
+                      "GROUP BY name COLLATE NOCASE ORDER BY n"),
+            Step(sql="SELECT COUNT(DISTINCT name COLLATE NOCASE) AS n FROM cs_collate"),
+            exec_step("UPDATE cs_collate SET name = 'Z' WHERE name COLLATE NOCASE = 'a'"),
+            Step(sql="SELECT id, name FROM cs_collate ORDER BY id"),
+            exec_step("DELETE FROM cs_collate WHERE name COLLATE NOCASE = 'AB'"),
+            Step(sql="SELECT id, name FROM cs_collate ORDER BY id"),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
         name="self_referential_foreign_key_actions",
         category=cat,
         notes="Self-referential FKs: batch insert cycles, ON DELETE CASCADE, ON UPDATE CASCADE.",
@@ -1345,13 +1439,34 @@ def build_cases() -> list[Case]:
                    ordered=True),
     ]
 
-    # -- Collation (ASCII bytewise only) -----------------------------------
+    # -- Collation (ASCII bytewise / ASCII NOCASE) -------------------------
     cat = "collation"
     cases += [
         query_case("collation_ascii_order", cat,
                    "SELECT id, name FROM employees ORDER BY name ASC, id ASC",
                    ordered=True,
                    notes="ASCII bytewise ordering: SQLite BINARY matches Axion; locale/Unicode not asserted."),
+        query_case("collation_nocase_order", cat,
+                   "SELECT id FROM employees ORDER BY name COLLATE NOCASE, id",
+                   ordered=True,
+                   notes="ASCII NOCASE matches SQLite COLLATE NOCASE; non-ASCII/locale not asserted."),
+        query_case("collation_nocase_compare_right", cat,
+                   "SELECT id FROM employees WHERE name = 'ALICE 001' COLLATE NOCASE ORDER BY id",
+                   ordered=True),
+        query_case("collation_nocase_compare_left", cat,
+                   "SELECT id FROM employees WHERE name COLLATE NOCASE = 'ALICE 001' ORDER BY id",
+                   ordered=True),
+        query_case("collation_nocase_in", cat,
+                   "SELECT id FROM employees WHERE name COLLATE NOCASE IN ('ALICE 001', 'BOB 003') "
+                   "ORDER BY id",
+                   ordered=True),
+        query_case("collation_nocase_between", cat,
+                   "SELECT id FROM employees WHERE name COLLATE NOCASE BETWEEN 'ALICE 001' AND 'BOB 003' "
+                   "ORDER BY id",
+                   ordered=True),
+        query_case("collation_nocase_binary_override", cat,
+                   "SELECT id FROM employees WHERE name COLLATE BINARY = 'Alice 001' ORDER BY id",
+                   ordered=True),
     ]
 
     # -- Explicitly skipped known dialect differences ----------------------
@@ -1383,13 +1498,6 @@ def build_cases() -> list[Case]:
             "SELECT id AS x FROM departments ORDER BY x",
             "SQLite lacks INTERSECT ALL / EXCEPT ALL multiset variants; "
             "INTERSECT and EXCEPT are covered in set_ops category.",
-        ),
-        skip_case(
-            "unicode_nocase_collation",
-            "skipped",
-            "SELECT id FROM employees ORDER BY name COLLATE NOCASE",
-            "SQLite COLLATE NOCASE / locale collation differs from Axion; "
-            "ASCII bytewise ordering is covered in collation category.",
         ),
     ]
 
@@ -1544,6 +1652,9 @@ def _fuzz_scalar_agg(rng: random.Random) -> str:
         "CAST(SUM(salary) AS TEXT) AS val",
         "MIN(salary) + MAX(salary) AS val",
         "SUM(CASE WHEN bonus IS NULL THEN 0 ELSE bonus END) AS val",
+        "COUNT(DISTINCT bonus) AS val", "COUNT(DISTINCT grade) AS val",
+        "COUNT(DISTINCT grade) + 1 AS val",
+        "COALESCE(COUNT(DISTINCT bonus), 0) AS val",
     ])
 
 
@@ -1582,6 +1693,7 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
             "SUM(bonus) AS sb, AVG(salary) AS av",
             "COUNT(bonus) AS cb, SUM(salary) AS s, MIN(bonus) AS mnb",
             "SUM(salary) + 1 AS s1, COUNT(*) * 2 AS c2, COALESCE(SUM(bonus), 0) AS sb0",
+            "COUNT(DISTINCT grade) AS dg, COUNT(DISTINCT bonus) AS db",
         ])
         having = rng.choice([
             "",
@@ -1591,6 +1703,7 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
             f" HAVING COUNT(bonus) {rng.choice(['>=', '>', '<', '='])} {rng.randint(0, 4)}",
             f" HAVING COALESCE(SUM(bonus), 0) {rng.choice(['>=', '>', '<'])} {rng.randint(-100, 100)}",
             f" HAVING COUNT(*) * 2 {rng.choice(['>=', '>', '<'])} {rng.randint(0, 6)}",
+            f" HAVING COUNT(DISTINCT grade) {rng.choice(['>=', '>', '<', '='])} {rng.randint(0, 3)}",
         ])
         sql = (
             f"SELECT {group}, {agg} FROM employees WHERE {_fuzz_pred(rng)} "
@@ -1625,7 +1738,10 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
         )
     elif kind == "order":
         expr = _fuzz_int_expr(rng) if rng.random() < 0.7 else _fuzz_int_case(rng)
-        order = rng.choice(["id", "c0", "c0 DESC, id ASC", "bonus DESC, id ASC", "grade ASC, id DESC"])
+        order = rng.choice([
+            "id", "c0", "c0 DESC, id ASC", "bonus DESC, id ASC",
+            "grade ASC, id DESC", "name COLLATE NOCASE, id ASC",
+        ])
         sql = (
             f"SELECT id, {expr} AS c0, bonus, grade FROM employees ORDER BY {order} "
             f"LIMIT {rng.randint(0, 20)} OFFSET {rng.randint(0, 6)}"
@@ -1703,7 +1819,8 @@ def _fuzz_state_pred(rng: random.Random) -> str:
             return f"{c} IS {'NOT ' if rng.random() < 0.5 else ''}NULL"
         if kind == "text":
             op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
-            return f"c {op} {rng.choice(_FUZZ_TEXTS)}"
+            lhs = "c COLLATE NOCASE" if rng.random() < 0.25 else "c"
+            return f"{lhs} {op} {rng.choice(_FUZZ_TEXTS)}"
         if kind == "flag":
             return f"flag = {'TRUE' if rng.random() < 0.5 else 'FALSE'}"
         return rng.choice(["TRUE", "FALSE"])
@@ -1732,6 +1849,34 @@ def _fuzz_state_set(rng: random.Random) -> str:
         val = rng.choice(_FUZZ_TEXTS)
     else:
         val = rng.choice(["TRUE", "FALSE"])
+    return f"{col} = {val}"
+
+
+def _fuzz_upsert_set(rng: random.Random) -> str:
+    col = rng.choice(["a", "b", "c", "flag"])
+    if col in ("a", "b"):
+        val = rng.choice([
+            f"excluded.{col}",
+            f"excluded.{col} + {rng.randint(-5, 5)}",
+            f"COALESCE(excluded.{col}, 0) + COALESCE({col}, 0)",
+            f"CASE WHEN excluded.{col} IS NULL THEN {col} ELSE excluded.{col} END",
+            f"ABS(COALESCE(excluded.{col}, 0))",
+        ])
+    elif col == "c":
+        val = rng.choice([
+            "excluded.c",
+            "UPPER(excluded.c)",
+            "COALESCE(excluded.c, c, 'none')",
+            "CASE WHEN excluded.c IS NULL THEN c ELSE excluded.c END",
+            "LOWER(COALESCE(excluded.c, c))",
+        ])
+    else:
+        val = rng.choice([
+            "excluded.flag",
+            "NOT excluded.flag",
+            "excluded.flag OR flag",
+            "CASE WHEN flag THEN excluded.flag ELSE flag END",
+        ])
     return f"{col} = {val}"
 
 
@@ -1808,7 +1953,7 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
                     used.add(rid)
                 sql = (
                     f"INSERT INTO {table} VALUES {_fuzz_state_row(rng, rid)} "
-                    f"ON CONFLICT (id) DO UPDATE SET {_fuzz_state_set(rng)}"
+                    f"ON CONFLICT (id) DO UPDATE SET {_fuzz_upsert_set(rng)}"
                 )
             elif ch == "upsert_nothing":
                 if used and rng.random() < 0.7:
@@ -2237,8 +2382,9 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
             "unordered result rows sorted canonically.",
             "Materialized views: Axion CREATE/REFRESH MATERIALIZED VIEW compared against a "
             "plain SQLite VIEW queried after each Axion refresh.",
-            "Not asserted: non-ASCII/locale collation, typed DATE/TIMESTAMP literal syntax, "
-            "ILIKE, INTERSECT ALL/EXCEPT ALL, raw boolean literal output, scalar subquery projection.",
+            "Not asserted: non-ASCII/locale collation (ASCII NOCASE is asserted), typed "
+            "DATE/TIMESTAMP literal syntax, ILIKE, INTERSECT ALL/EXCEPT ALL, raw boolean "
+            "literal output, multi-argument COUNT(DISTINCT ...).",
             "With --fuzz the same normalization/dialect rules apply to deterministic generated "
             "SQL expressions, joins, aggregates, CTE/set operations, and stateful DML/savepoint "
             "sequences seeded by --seed.",

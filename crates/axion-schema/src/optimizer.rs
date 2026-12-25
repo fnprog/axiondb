@@ -536,6 +536,9 @@ fn scalar_arg_key(arg: &ScalarArg) -> String {
         ScalarArg::Cast { expr, target } => {
             format!("cast:{}:{}", scalar_arg_key(expr), target.to_tag())
         }
+        ScalarArg::Collate { expr, collation } => {
+            format!("collate:{collation:?}:{}", scalar_arg_key(expr))
+        }
         ScalarArg::Case {
             operand,
             whens,
@@ -607,9 +610,12 @@ fn scalar_arg_key(arg: &ScalarArg) -> String {
             scalar_arg_key(low),
             scalar_arg_key(high)
         ),
-        ScalarArg::Aggregate { func, arg } => format!(
+        ScalarArg::Aggregate { func, args } => format!(
             "agg:{func:?}:{}",
-            arg.as_ref().map_or_else(String::new, |a| scalar_arg_key(a))
+            args.iter()
+                .map(scalar_arg_key)
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         ScalarArg::Subquery(stmt) => format!("subq:{stmt:?}"),
     }
@@ -1477,6 +1483,7 @@ fn collect_scalar_arg_columns(arg: &ScalarArg, out: &mut Vec<String>) {
         }
         ScalarArg::Neg(expr)
         | ScalarArg::Cast { expr, .. }
+        | ScalarArg::Collate { expr, .. }
         | ScalarArg::LogicalNot(expr)
         | ScalarArg::IsNull { expr, .. }
         | ScalarArg::IsBool { expr, .. } => collect_scalar_arg_columns(expr, out),
@@ -1497,8 +1504,8 @@ fn collect_scalar_arg_columns(arg: &ScalarArg, out: &mut Vec<String>) {
             collect_scalar_arg_columns(low, out);
             collect_scalar_arg_columns(high, out);
         }
-        ScalarArg::Aggregate { arg, .. } => {
-            if let Some(arg) = arg {
+        ScalarArg::Aggregate { args, .. } => {
+            for arg in args {
                 collect_scalar_arg_columns(arg, out);
             }
         }
