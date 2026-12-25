@@ -439,6 +439,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-durability-bench"
+version = "0.1.0"
+dependencies = [
+ "axion-backup",
+ "axion-crypto",
+ "axion-hal",
+ "axion-schema",
+ "axion-storage",
+]
+
+[[package]]
 name = "axion-hal"
 version = "0.1.0"
 

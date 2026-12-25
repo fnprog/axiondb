@@ -31,6 +31,7 @@ members = [
     "crates/axion-tpch-bench",
     "crates/axion-loadtest",
     "crates/axion-sql-bench",
+    "crates/axion-durability-bench",
     "examples/todo-app",
     "examples/expense-ledger",
     "examples/helpdesk-pgwire",
