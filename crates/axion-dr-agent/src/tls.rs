@@ -250,6 +250,7 @@ pub(crate) fn build_server_config(
     settings: &PrimaryTlsConfig,
 ) -> Result<Arc<ServerConfig>, AgentError> {
     let cert = read_file(&settings.cert_file, "TLS certificate")?;
+    crate::check_private_file_permissions(&settings.key_file, "TLS key")?;
     let key = read_file(&settings.key_file, "TLS key")?;
     let ca = match &settings.client_ca_file {
         Some(path) => Some(read_file(path, "TLS client CA")?),
@@ -275,7 +276,10 @@ pub(crate) fn build_client_config(
         (None, None) => None,
     };
     let key = match (&settings.client_cert_file, &settings.client_key_file) {
-        (Some(_), Some(key)) => Some(read_file(key, "TLS client key")?),
+        (Some(_), Some(key)) => {
+            crate::check_private_file_permissions(key, "TLS client key")?;
+            Some(read_file(key, "TLS client key")?)
+        }
         _ => None,
     };
     if !settings.insecure && ca.is_none() {

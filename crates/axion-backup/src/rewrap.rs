@@ -18,7 +18,7 @@ use axion_hal::{crc32c, Environment, IoError, IoResult};
 
 use super::{
     blobs_dir, decode_manifest_bytes, fnv64, manifests_dir, read_storage_file, retry_interrupted,
-    validate_manifest_schemas, write_file_atomic, BackupError, BACKUP_ENVELOPE_AAD,
+    validate_manifest_schemas, validate_prefix, write_file_atomic, BackupError, BACKUP_ENVELOPE_AAD,
 };
 
 /// Options for repository rewrap. Old sources may include both a provider and a legacy
@@ -652,6 +652,7 @@ fn rewrap_impl<R: Environment>(
     repo_prefix: &str,
     keys: RewrapKeys<'_>,
 ) -> Result<RewrapReport, BackupError> {
+    validate_prefix(repo_prefix)?;
     validate_options(&keys)?;
     // Preflight: verify every blob and manifest with old/new sources before mutating.
     let scan = scan_and_verify(repo_env, repo_prefix, &keys, false)?;

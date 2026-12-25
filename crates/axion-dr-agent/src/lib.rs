@@ -123,16 +123,43 @@ impl From<axion_hal::IoError> for AgentError {
     }
 }
 
-/// Constant-time byte comparison (length difference is folded into the result).
+/// Constant-time comparison independent of input lengths: both sides are hashed
+/// with SHA-256 before comparing the fixed 32-byte digests.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let x = *a.get(i).unwrap_or(&0);
-        let y = *b.get(i).unwrap_or(&0);
-        diff |= usize::from(x ^ y);
+    let digest_a = ring::digest::digest(&ring::digest::SHA256, a);
+    let digest_b = ring::digest::digest(&ring::digest::SHA256, b);
+    let a = digest_a.as_ref();
+    let b = digest_b.as_ref();
+    let mut diff = 0u8;
+    for idx in 0..a.len() {
+        diff |= a[idx] ^ b[idx];
     }
     diff == 0
+}
+
+/// Refuses group/world-accessible regular files for secret/key material on Unix.
+pub(crate) fn check_private_file_permissions(path: &Path, what: &str) -> Result<(), AgentError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        AgentError::InvalidArgument(format!("failed to stat {what} {}: {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(AgentError::InvalidArgument(format!(
+            "{what} {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(AgentError::InvalidArgument(format!(
+                "{what} {} has insecure mode {mode:o}; require 0600 or stricter (group/other bits must be clear)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_token(token: String, source: &str) -> Result<String, AgentError> {
@@ -325,6 +352,8 @@ impl BackupKeys {
             });
         }
         if let Some(path) = file {
+            check_private_file_permissions(path, "--key-file")
+                .map_err(|err| err.to_string())?;
             let provider = FileKeyProvider::from_path(path.to_string_lossy())
                 .map_err(|e| format!("failed to load key file {}: {e}", path.display()))?;
             return Ok(Self {
@@ -930,6 +959,8 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secre"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret", b"secret-with-longer-length"));
+        assert!(!constant_time_eq(b"secret-with-longer-length", b"secret"));
     }
 
     #[test]

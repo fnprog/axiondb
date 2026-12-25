@@ -55,11 +55,21 @@ impl PgRole {
 }
 
 /// Server-side SCRAM credential store with per-user RBAC roles.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgAuthConfig {
     pub credentials: BTreeMap<String, String>,
     pub iterations: u32,
     pub roles: BTreeMap<String, PgRole>,
+}
+
+impl std::fmt::Debug for PgAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgAuthConfig")
+            .field("users", &self.credentials.keys().collect::<Vec<_>>())
+            .field("iterations", &self.iterations)
+            .field("roles", &self.roles)
+            .finish()
+    }
 }
 
 impl Default for PgAuthConfig {
@@ -577,9 +587,118 @@ pub fn check_sql_permission(role: PgRole, sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Default failed-login limit per username within the failure window.
+pub const DEFAULT_AUTH_MAX_FAILURES: usize = 10;
+/// Default sliding window for counting failed logins (seconds).
+pub const DEFAULT_AUTH_FAILURE_WINDOW_SECS: u64 = 300;
+/// Default lockout/backoff duration after exceeding the failure limit (seconds).
+pub const DEFAULT_AUTH_LOCKOUT_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Copy)]
+struct AuthFailureState {
+    window_start: u64,
+    failures: u32,
+    locked_until: u64,
+}
+
+/// Per-username failed-login limiter/lockout shared across PGWire connections.
+/// Uses `BTreeMap` and is bounded to avoid unbounded memory growth from username
+/// spraying. `max_failures == 0` disables limiting.
+#[derive(Debug)]
+pub struct AuthRateLimiter {
+    max_failures: usize,
+    window_secs: u64,
+    lockout_secs: u64,
+    state: Mutex<BTreeMap<String, AuthFailureState>>,
+}
+
+impl AuthRateLimiter {
+    pub fn new(max_failures: usize, window_secs: u64, lockout_secs: u64) -> Self {
+        Self {
+            max_failures,
+            window_secs: window_secs.max(1),
+            lockout_secs: lockout_secs.max(1),
+            state: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, AuthFailureState>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns remaining lockout seconds when `user` is currently throttled.
+    pub fn retry_after(&self, user: &str, now: u64) -> Option<u64> {
+        if self.max_failures == 0 {
+            return None;
+        }
+        let mut state = self.lock();
+        let Some(entry) = state.get(user) else {
+            return None;
+        };
+        if entry.locked_until > now {
+            return Some(entry.locked_until.saturating_sub(now));
+        }
+        if now.saturating_sub(entry.window_start) >= self.window_secs {
+            state.remove(user);
+        }
+        None
+    }
+
+    /// Records one failed attempt; returns `Some(lockout_secs)` when this failure
+    /// triggers a new lockout.
+    pub fn record_failure(&self, user: &str, now: u64) -> Option<u64> {
+        if self.max_failures == 0 {
+            return None;
+        }
+        let mut state = self.lock();
+        if state.len() >= 4096 && !state.contains_key(user) {
+            state.retain(|_, entry| {
+                entry.locked_until > now
+                    || now.saturating_sub(entry.window_start) < self.window_secs
+            });
+            if state.len() >= 4096 {
+                state.clear();
+            }
+        }
+        let entry = state
+            .entry(user.to_string())
+            .or_insert(AuthFailureState {
+                window_start: now,
+                failures: 0,
+                locked_until: 0,
+            });
+        if entry.locked_until > now {
+            return Some(entry.locked_until.saturating_sub(now));
+        }
+        if entry.failures == 0 || now.saturating_sub(entry.window_start) >= self.window_secs {
+            entry.window_start = now;
+            entry.failures = 0;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures as usize >= self.max_failures {
+            entry.failures = 0;
+            entry.window_start = now;
+            entry.locked_until = now.saturating_add(self.lockout_secs);
+            Some(self.lockout_secs)
+        } else {
+            None
+        }
+    }
+
+    /// Clears failure counters after a successful authentication.
+    pub fn record_success(&self, user: &str) {
+        if self.max_failures == 0 {
+            return;
+        }
+        self.lock().remove(user);
+    }
+}
+
 /// Server authentication/TLS configuration. The default is the legacy unauthenticated
 /// plaintext mode so existing callers of `PgServer::bind` remain compatible.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PgServerConfig {
     pub auth: Option<PgAuthConfig>,
     pub tls: Option<Arc<ServerConfig>>,
@@ -632,6 +751,12 @@ pub struct PgServerConfig {
     pub idle_timeout: Option<Duration>,
     /// Maximum time to drain active handlers on graceful shutdown (default 5s).
     pub shutdown_grace: Option<Duration>,
+    /// Failed-login limit per username within `auth_failure_window_secs` (0 disables).
+    pub auth_max_failures: usize,
+    /// Sliding window in seconds for counting failed logins.
+    pub auth_failure_window_secs: u64,
+    /// Lockout/backoff seconds after `auth_max_failures` consecutive failures.
+    pub auth_lockout_secs: u64,
     /// Optional periodic interval for persisting dirty operational state while serving;
     /// `None` or zero disables automatic background flushes.
     pub state_flush_interval: Option<Duration>,
@@ -644,6 +769,43 @@ pub struct PgServerConfig {
     pub ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
     /// Reject every SQL statement that can mutate storage or schema (standby mode).
     pub read_only: bool,
+}
+
+impl Default for PgServerConfig {
+    fn default() -> Self {
+        Self {
+            auth: None,
+            tls: None,
+            require_tls: false,
+            admin_tls: None,
+            row_policies: BTreeMap::new(),
+            api_keys: Arc::new(ApiKeyStore::new()),
+            quotas: Arc::new(QuotaRegistry::new()),
+            claim_policies: BTreeMap::new(),
+            tenant_policies: BTreeMap::new(),
+            admin_token: None,
+            admin_tokens: Vec::new(),
+            jwt: None,
+            authenticator: None,
+            qos: Arc::new(QosRegistry::new()),
+            default_service_class: ServiceClass::default(),
+            api_keys_file: None,
+            audit_file: None,
+            quota_file: None,
+            metrics_file: None,
+            max_connections: None,
+            read_timeout: None,
+            write_timeout: None,
+            idle_timeout: None,
+            shutdown_grace: None,
+            auth_max_failures: DEFAULT_AUTH_MAX_FAILURES,
+            auth_failure_window_secs: DEFAULT_AUTH_FAILURE_WINDOW_SECS,
+            auth_lockout_secs: DEFAULT_AUTH_LOCKOUT_SECS,
+            state_flush_interval: None,
+            online_backup: None,
+            online_backup_jobs_file: None,
+        }
+    }
 }
 
 impl PgServerConfig {
@@ -854,6 +1016,19 @@ impl PgServerConfig {
         self
     }
 
+    /// Configures failed-login limiting (`max_failures == 0` disables it).
+    pub fn with_auth_rate_limit(
+        mut self,
+        max_failures: usize,
+        window_secs: u64,
+        lockout_secs: u64,
+    ) -> Self {
+        self.auth_max_failures = max_failures;
+        self.auth_failure_window_secs = window_secs;
+        self.auth_lockout_secs = lockout_secs;
+        self
+    }
+
     /// Persists dirty operational state (quota/metrics snapshots) every `interval`
     /// while serving. Zero disables periodic flushes.
     pub fn with_state_flush_interval(mut self, interval: Duration) -> Self {
@@ -1039,6 +1214,9 @@ impl std::fmt::Debug for PgServerConfig {
             .field("write_timeout", &self.write_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("shutdown_grace", &self.shutdown_grace)
+            .field("auth_max_failures", &self.auth_max_failures)
+            .field("auth_failure_window_secs", &self.auth_failure_window_secs)
+            .field("auth_lockout_secs", &self.auth_lockout_secs)
             .field("state_flush_interval", &self.state_flush_interval)
             .field("online_backup", &self.online_backup)
             .field("online_backup_jobs_file", &self.online_backup_jobs_file.is_some())
@@ -3685,6 +3863,46 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ApiKeyError::Storage(_)), "{err:?}");
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn auth_rate_limiter_locks_and_resets_deterministically() {
+        let limiter = AuthRateLimiter::new(3, 60, 20);
+        assert_eq!(limiter.retry_after("alice", 100), None);
+        assert_eq!(limiter.record_failure("alice", 100), None);
+        assert_eq!(limiter.record_failure("alice", 101), None);
+        assert_eq!(limiter.record_failure("alice", 102), Some(20));
+        assert_eq!(limiter.retry_after("alice", 102), Some(20));
+        assert_eq!(limiter.retry_after("alice", 121), Some(1));
+        assert_eq!(limiter.retry_after("alice", 122), None);
+        // Window expires and success clears failures.
+        assert_eq!(limiter.record_failure("alice", 122), None);
+        limiter.record_success("alice");
+        assert_eq!(limiter.record_failure("alice", 123), None);
+        assert_eq!(limiter.record_failure("alice", 124), None);
+        assert_eq!(limiter.record_failure("alice", 125), Some(20));
+        // Heavy username spraying stays bounded.
+        for idx in 0..6000u64 {
+            let _ = limiter.record_failure(&format!("user-{idx}"), 1000);
+        }
+        assert!(limiter.lock().len() <= 4096);
+        // Zero disables limiting.
+        let off = AuthRateLimiter::new(0, 60, 20);
+        assert_eq!(off.record_failure("alice", 1), None);
+        assert_eq!(off.retry_after("alice", 1), None);
+    }
+
+    #[test]
+    fn auth_config_debug_redacts_passwords_and_limiter_and_ldap_redact_secrets() {
+        let auth = PgAuthConfig::new().with_user_role("alice", "super-secret-pw", PgRole::Admin);
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains("super-secret-pw"), "{debug}");
+        assert!(debug.contains("alice"), "{debug}");
+        let ldap = crate::ldap::LdapConfig::new("127.0.0.1:389", "dc=example")
+            .with_search_bind("cn=svc,dc=example", "svc-secret-pw");
+        let debug = format!("{ldap:?}");
+        assert!(!debug.contains("svc-secret-pw"), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
     }
 
 }

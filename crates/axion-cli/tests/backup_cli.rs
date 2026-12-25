@@ -26,6 +26,15 @@ fn run_cli_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
     cmd.output().expect("failed to spawn axion cli")
 }
 
+fn write_secret(path: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 fn unique_base(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "axion-backup-cli-{tag}-{}-{}",
@@ -278,8 +287,8 @@ fn cli_backup_rewrap_raw_key_and_key_ring_providers() {
     let new_ring = base.join("new.keys");
     let hex_old = "33".repeat(32);
     let hex_new = "44".repeat(32);
-    std::fs::write(&old_ring, format!("active=k1\nk1={hex_old}\n")).unwrap();
-    std::fs::write(&new_ring, format!("active=k2\nk2={hex_new}\n")).unwrap();
+    write_secret(&old_ring, format!("active=k1\nk1={hex_old}\n"));
+    write_secret(&new_ring, format!("active=k2\nk2={hex_new}\n"));
     let out = run_cli(&[
         "backup",
         "create",
@@ -366,7 +375,7 @@ fn cli_encrypted_data_dir_backup_restore_verify_repair_workflow() {
     let data_key_hex = "5a".repeat(32);
     let backup_key = "7c".repeat(32);
     let data_key_file = base.join("data.key");
-    std::fs::write(&data_key_file, format!("{data_key_hex}\n")).unwrap();
+    write_secret(&data_key_file, format!("{data_key_hex}\n"));
 
     // Seed an encrypted data directory with data readable through EncryptedEnv.
     {
@@ -595,7 +604,7 @@ fn cli_rejects_invalid_or_conflicting_data_keys() {
     std::fs::create_dir_all(&data).unwrap();
     let repo = base.join("repo");
     let key_file = base.join("data.key");
-    std::fs::write(&key_file, "33".repeat(32)).unwrap();
+    write_secret(&key_file, "33".repeat(32));
 
     let out = run_cli(&[
         "backup",
@@ -613,7 +622,7 @@ fn cli_rejects_invalid_or_conflicting_data_keys() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("only one"));
 
     let short_key = base.join("short.key");
-    std::fs::write(&short_key, "abcd").unwrap();
+    write_secret(&short_key, "abcd");
     let out = run_cli(&[
         "verify",
         "--data-dir",

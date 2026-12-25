@@ -1995,6 +1995,7 @@ impl<E: Environment> LsmStore<E> {
     }
 
     pub fn open_with_config(env: &mut E, prefix: &str, config: LsmConfig) -> IoResult<Self> {
+        crate::validate_storage_prefix(prefix)?;
         config.validate()?;
         let tmp_prefix = format!("{prefix}.");
         for path in env.list_files() {
@@ -4336,6 +4337,7 @@ pub fn repair_lsm_store<E: Environment>(
     prefix: &str,
     options: RepairOptions,
 ) -> IoResult<RepairReport> {
+    crate::validate_storage_prefix(prefix)?;
     let mut report = RepairReport::default();
     for path in env.list_files() {
         if tmp_file_matches(prefix, &path) && env.remove_file(&path).is_ok() {

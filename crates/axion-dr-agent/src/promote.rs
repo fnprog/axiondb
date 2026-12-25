@@ -14,7 +14,7 @@ use crate::{
     LOCK_FILE_NAME,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PromoteConfig {
     pub repo_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -22,6 +22,19 @@ pub struct PromoteConfig {
     pub backup_id: Option<u64>,
     pub keys: BackupKeys,
     pub data_key: Option<CryptoKey>,
+}
+
+impl std::fmt::Debug for PromoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromoteConfig")
+            .field("repo_dir", &self.repo_dir)
+            .field("data_dir", &self.data_dir)
+            .field("prefix", &self.prefix)
+            .field("backup_id", &self.backup_id)
+            .field("keys", &self.keys)
+            .field("data_key_configured", &self.data_key.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

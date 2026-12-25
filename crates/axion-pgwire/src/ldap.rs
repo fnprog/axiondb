@@ -4,9 +4,10 @@
 //! search/bind-or-search group lookup (BER-encoded BindRequest, ExtendedRequest
 //! StartTLS, SearchRequest with equality/present/substring/>=/<= and AND/OR/NOT
 //! compound filters, RFC 2696 paged results, optional anonymous referral following,
-//! and SearchResultEntry/Done parsing). No SASL or password modification is
-//! implemented. Static `user_groups` mapping remains supported; directory
-//! groups/attributes map to roles/tenant via `group_roles`/`group_tenants`.
+//! and SearchResultEntry/Done parsing). SASL PLAIN bind is supported over StartTLS
+//! or LDAPS only; SASL EXTERNAL and password modification are not implemented.
+//! Static `user_groups` mapping remains supported; directory groups/attributes
+//! map to roles/tenant via `group_roles`/`group_tenants`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -14,7 +15,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use subtle::ConstantTimeEq;
+use ring::digest;
 
 use crate::auth::PgRole;
 
@@ -92,7 +93,7 @@ pub fn resolve_group_role(
     best.unwrap_or(default_role)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct StaticUser {
     password: String,
     role: PgRole,
@@ -102,6 +103,29 @@ struct StaticUser {
     index_scopes: Vec<String>,
     groups: Vec<String>,
     service_class: Option<String>,
+}
+
+impl std::fmt::Debug for StaticUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticUser")
+            .field("password", &"<redacted>")
+            .field("role", &self.role)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compares SHA-256 digests so timing is independent of password length.
+fn password_matches(expected: &str, provided: &str) -> bool {
+    let expected_hash = digest::digest(&digest::SHA256, expected.as_bytes());
+    let provided_hash = digest::digest(&digest::SHA256, provided.as_bytes());
+    let a = expected_hash.as_ref();
+    let b = provided_hash.as_ref();
+    let mut diff = 0u8;
+    for idx in 0..a.len() {
+        diff |= a[idx] ^ b[idx];
+    }
+    diff == 0
 }
 
 /// Deterministic in-memory authenticator for tests and static deployments.
@@ -237,13 +261,10 @@ impl PasswordAuthenticator for StaticAuthenticator {
     fn authenticate(&self, user: &str, password: &str) -> Result<AuthenticatedIdentity, AuthError> {
         let Some(record) = self.users.get(user) else {
             // Compare against a fixed dummy to reduce timing differences.
-            let _ = password.as_bytes().ct_eq(b"invalid-dummy-password");
+            let _ = password_matches("invalid-dummy-password", password);
             return Err(AuthError::InvalidCredentials);
         };
-        let expected = record.password.as_bytes();
-        let provided = password.as_bytes();
-        let equal = expected.len() == provided.len() && bool::from(expected.ct_eq(provided));
-        if !equal {
+        if !password_matches(&record.password, password) {
             return Err(AuthError::InvalidCredentials);
         }
         let role = if record.groups.is_empty() {
@@ -294,13 +315,25 @@ pub enum LdapTlsMode {
     Ldaps,
 }
 
-/// LDAP v3 authenticator configuration (simple bind + optional StartTLS/LDAPS/search).
-#[derive(Debug, Clone)]
+/// Bind method used to authenticate directory users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LdapBindMode {
+    /// LDAP v3 simple bind (legacy default; requires TLS in production).
+    #[default]
+    Simple,
+    /// SASL PLAIN bind (only accepted over StartTLS or LDAPS).
+    SaslPlain,
+}
+
+/// LDAP v3 authenticator configuration (simple/SASL PLAIN bind + optional StartTLS/LDAPS/search).
+#[derive(Clone)]
 pub struct LdapConfig {
     /// `host:port` of the LDAP directory.
     pub server: String,
-    /// Bind DN template for direct simple bind; `{user}` and `{base_dn}` are substituted.
+    /// Bind DN template for direct bind; `{user}` is RFC 4514-escaped and `{base_dn}` is substituted.
     pub bind_dn_template: String,
+    /// User bind method (default simple; SASL PLAIN requires TLS).
+    pub bind_mode: LdapBindMode,
     pub base_dn: String,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
@@ -352,6 +385,7 @@ impl Default for LdapConfig {
         Self {
             server: String::new(),
             bind_dn_template: "uid={user},{base_dn}".to_string(),
+            bind_mode: LdapBindMode::Simple,
             base_dn: String::new(),
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(5),
@@ -380,6 +414,26 @@ impl Default for LdapConfig {
     }
 }
 
+impl std::fmt::Debug for LdapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LdapConfig")
+            .field("server", &self.server)
+            .field("base_dn", &self.base_dn)
+            .field("bind_dn_template", &self.bind_dn_template)
+            .field("bind_mode", &self.bind_mode)
+            .field("tls_mode", &self.tls_mode)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_client_config", &self.tls_client_config.is_some())
+            .field("search_bind_dn", &self.search_bind_dn)
+            .field("search_bind_password", &self.search_bind_password.as_ref().map(|_| "<redacted>"))
+            .field("user_search_base", &self.user_search_base)
+            .field("group_search_base", &self.group_search_base)
+            .field("default_role", &self.default_role)
+            .field("follow_referrals", &self.follow_referrals)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LdapConfig {
     pub fn new(server: impl Into<String>, base_dn: impl Into<String>) -> Self {
         Self {
@@ -391,6 +445,12 @@ impl LdapConfig {
 
     pub fn with_bind_template(mut self, template: impl Into<String>) -> Self {
         self.bind_dn_template = template.into();
+        self
+    }
+
+    /// Uses SASL PLAIN bind for user authentication (requires StartTLS or LDAPS).
+    pub fn with_sasl_plain(mut self) -> Self {
+        self.bind_mode = LdapBindMode::SaslPlain;
         self
     }
 
@@ -550,7 +610,7 @@ impl LdapAuthenticator {
     fn bind_dn(&self, user: &str) -> String {
         self.config
             .bind_dn_template
-            .replace("{user}", user)
+            .replace("{user}", &escape_dn_value(user))
             .replace("{base_dn}", &self.config.base_dn)
     }
 }
@@ -647,6 +707,19 @@ impl LdapConnection {
     fn bind(&mut self, dn: &str, password: &str) -> Result<LdapResult, AuthError> {
         let id = self.alloc_id();
         let request = encode_bind_request(id, 3, dn, password);
+        self.send(&request)?;
+        let response = read_ldap_message(&mut self.stream)?;
+        parse_result(&response, 0x61)
+    }
+
+    fn bind_sasl_plain(&mut self, user: &str, password: &str) -> Result<LdapResult, AuthError> {
+        let id = self.alloc_id();
+        let mut credentials = Vec::with_capacity(user.len() + password.len() + 2);
+        credentials.push(0);
+        credentials.extend_from_slice(user.as_bytes());
+        credentials.push(0);
+        credentials.extend_from_slice(password.as_bytes());
+        let request = encode_sasl_bind_request(id, 3, "", "PLAIN", Some(&credentials));
         self.send(&request)?;
         let response = read_ldap_message(&mut self.stream)?;
         parse_result(&response, 0x61)
@@ -1011,6 +1084,13 @@ impl PasswordAuthenticator for LdapAuthenticator {
                 "LDAP server not configured".to_string(),
             ));
         }
+        if self.config.bind_mode == LdapBindMode::SaslPlain
+            && self.config.tls_mode == LdapTlsMode::Plain
+        {
+            return Err(AuthError::Unavailable(
+                "LDAP SASL PLAIN requires StartTLS or LDAPS".to_string(),
+            ));
+        }
         let mut conn = self.open_connection()?;
         let search_credentials = self.search_bind_credentials()?;
 
@@ -1072,7 +1152,11 @@ impl PasswordAuthenticator for LdapAuthenticator {
             self.bind_dn(user)
         };
 
-        let result = conn.bind(&user_dn, password)?;
+        let result = if self.config.bind_mode == LdapBindMode::SaslPlain {
+            conn.bind_sasl_plain(user, password)?
+        } else {
+            conn.bind(&user_dn, password)?
+        };
         match result.code {
             0 => {}
             49 => return Err(AuthError::InvalidCredentials),
@@ -1888,6 +1972,49 @@ fn ber_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
+/// RFC 4514 DN attribute-value escaping for untrusted usernames substituted into
+/// `bind_dn_template`.
+pub fn escape_dn_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let chars: Vec<char> = value.chars().collect();
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        let last = idx + 1 == chars.len();
+        let needs_escape = matches!(ch, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=' | '\0')
+            || (idx == 0 && (ch == ' ' || ch == '#'))
+            || (last && ch == ' ');
+        if ch == '\0' {
+            out.push_str("\\00");
+        } else if needs_escape {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Encodes an LDAP v3 BindRequest with SASL authentication (`[3] SaslCredentials`).
+pub fn encode_sasl_bind_request(
+    message_id: i32,
+    version: i32,
+    dn: &str,
+    mechanism: &str,
+    credentials: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut bind = Vec::new();
+    bind.extend_from_slice(&ber_tlv(0x02, &[version as u8]));
+    bind.extend_from_slice(&ber_tlv(0x04, dn.as_bytes()));
+    let mut sasl = Vec::new();
+    sasl.extend_from_slice(&ber_tlv(0x04, mechanism.as_bytes()));
+    if let Some(credentials) = credentials {
+        sasl.extend_from_slice(&ber_tlv(0x04, credentials));
+    }
+    bind.extend_from_slice(&ber_tlv(0xA3, &sasl));
+    let bind_op = ber_tlv(0x60, &bind);
+    ldap_message(message_id, &bind_op)
+}
+
 /// Encodes an LDAP v3 BindRequest message with simple authentication.
 pub fn encode_bind_request(message_id: i32, version: i32, dn: &str, password: &str) -> Vec<u8> {
     let mut bind = Vec::new();
@@ -2244,4 +2371,27 @@ mod tests {
         );
         assert_eq!(expanded, "(uid={base_dn})");
     }
+    #[test]
+    fn dn_escaping_sasl_encoding_and_plain_requires_tls() {
+        assert_eq!(escape_dn_value("alice"), "alice");
+        assert_eq!(escape_dn_value("alice,ou=admins"), "alice\\,ou\\=admins");
+        assert_eq!(escape_dn_value(" a#b "), "\\ a#b\\ ");
+        assert_eq!(escape_dn_value("a+b\"c\\d<e>f;g"), "a\\+b\\\"c\\\\d\\<e\\>f\\;g");
+        let auth = LdapAuthenticator::new(
+            LdapConfig::new("127.0.0.1:389", "dc=example")
+                .with_bind_template("uid={user},{base_dn}"),
+        );
+        assert_eq!(
+            auth.bind_dn("alice,ou=admins"),
+            "uid=alice\\,ou\\=admins,dc=example"
+        );
+        let encoded = encode_sasl_bind_request(1, 3, "", "PLAIN", Some(b"\0alice\0secret"));
+        assert_eq!(encoded[0], 0x30);
+        assert!(encoded.windows(5).any(|w| w == b"PLAIN"));
+        assert!(encoded.windows(13).any(|w| w == b"\0alice\0secret"));
+        let ldap = LdapAuthenticator::new(LdapConfig::new("127.0.0.1:389", "dc=example").with_sasl_plain());
+        let err = ldap.authenticate("alice", "secret").unwrap_err();
+        assert!(matches!(err, AuthError::Unavailable(msg) if msg.contains("SASL PLAIN requires")));
+    }
+
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use ring::digest;
 use subtle::ConstantTimeEq;
 
 /// Bitflag scopes granted to an admin HTTP bearer token.
@@ -126,9 +127,11 @@ impl AdminIdentity {
     }
 }
 
+/// Compares hidden SHA-256 digests so runtime never depends on token length.
 fn token_matches(expected: &str, provided: &str) -> bool {
-    expected.len() == provided.len()
-        && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+    let expected_hash = digest::digest(&digest::SHA256, expected.as_bytes());
+    let provided_hash = digest::digest(&digest::SHA256, provided.as_bytes());
+    bool::from(expected_hash.as_ref().ct_eq(provided_hash.as_ref()))
 }
 
 /// Checks every configured token in deterministic order without early exit so a
@@ -231,6 +234,17 @@ mod tests {
         assert!(match_admin_token(Some("gamma"), &entries, Some("Bearer wrong")).is_none());
         assert!(match_admin_token(Some("gamma"), &entries, Some("alpha-token")).is_none());
         assert!(match_admin_token(Some("gamma"), &entries, None).is_none());
+    }
+
+    #[test]
+    fn token_matching_hashes_before_compare_independent_of_length() {
+        assert!(token_matches("secret", "secret"));
+        assert!(token_matches("", ""));
+        assert!(!token_matches("secret", "secret-longer"));
+        assert!(!token_matches("secret-longer", "secret"));
+        assert!(!token_matches("secret", ""));
+        assert!(!token_matches("", "secret"));
+        assert!(!token_matches("secret", "secreT"));
     }
 
     #[test]

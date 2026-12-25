@@ -536,6 +536,33 @@ fn clean_prefix(prefix: &str) -> &str {
     prefix.trim_end_matches('/')
 }
 
+/// Storage prefixes are repository file-name prefixes; reject path traversal and
+/// separators. Empty is allowed for a repository rooted at the environment root.
+pub(crate) fn validate_prefix(prefix: &str) -> Result<(), BackupError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    if prefix.len() > 256 {
+        return Err(BackupError::InvalidArgument(
+            "backup prefix exceeds 256 bytes".to_string(),
+        ));
+    }
+    if prefix == "." || prefix == ".." {
+        return Err(BackupError::InvalidArgument(format!(
+            "invalid backup prefix {prefix:?}"
+        )));
+    }
+    if prefix
+        .bytes()
+        .any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control())
+    {
+        return Err(BackupError::InvalidArgument(format!(
+            "invalid backup prefix {prefix:?}: path separators and control characters are not allowed"
+        )));
+    }
+    Ok(())
+}
+
 fn join_repo(prefix: &str, rel: &str) -> String {
     let prefix = clean_prefix(prefix);
     if prefix.is_empty() {
@@ -1039,6 +1066,7 @@ fn list_backups_keyed<R: Environment>(
     repo_prefix: &str,
     key: KeyRef<'_>,
 ) -> Result<Vec<BackupManifest>, BackupError> {
+    validate_prefix(repo_prefix)?;
     let dir = manifests_dir(repo_prefix);
     let dir_prefix = format!("{dir}/");
     let mut paths: Vec<String> = repo_env
@@ -1115,6 +1143,7 @@ fn create_backup<S: Environment, R: Environment>(
     progress: &mut dyn FnMut(&BackupProgress) -> bool,
     emit_preparing: bool,
 ) -> Result<BackupResult, BackupError> {
+    validate_prefix(repo_prefix)?;
     let key_ref = match &options.key_provider {
         Some(provider) => KeyRef::Provider(provider.as_ref()),
         None => KeyRef::from_key(options.key.as_ref()),
@@ -1804,6 +1833,7 @@ fn select_manifest_for_restore_keyed<R: Environment>(
     target_lsn: Option<u64>,
     key_ref: KeyRef<'_>,
 ) -> Result<BackupManifest, BackupError> {
+    validate_prefix(repo_prefix)?;
     if let Some(backup_id) = backup_id {
         let manifest = load_manifest_at(repo_env, &manifest_path(repo_prefix, backup_id), key_ref)?;
         if let Some(target_lsn) = target_lsn {
@@ -1941,6 +1971,7 @@ pub fn restore_backup<R: Environment, T: Environment>(
             "restore target_prefix must not be empty".to_string(),
         ));
     }
+    validate_prefix(target_prefix)?;
     let manifest = select_manifest_for_restore(repo_env, repo_prefix, options)?;
     validate_manifest_schemas(&manifest)?;
 
@@ -1979,6 +2010,7 @@ pub fn restore_backup_local<E: Environment>(
             "restore target_prefix must not be empty".to_string(),
         ));
     }
+    validate_prefix(target_prefix)?;
     let manifest = select_manifest_for_restore(env, repo_prefix, options)?;
     validate_manifest_schemas(&manifest)?;
 

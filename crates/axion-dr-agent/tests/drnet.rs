@@ -678,6 +678,11 @@ fn encrypted_repository_with_key_file_replication_and_promotion() {
     let key_path = tmp.join("backup.key");
     let key_hex = "42".repeat(32);
     fs::write(&key_path, format!("active=b1\nb1={key_hex}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let provider = Arc::new(FileKeyProvider::from_path(key_path.to_string_lossy()).unwrap());
     let (mut env, mut engine) = init_source(&data);
@@ -750,12 +755,31 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn private_fixture(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "axion_dr_fixture_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join(name);
+    fs::copy(fixture(name), &dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    dst
+}
+
 fn tls_primary(repo: &Path, cert: &str, key: &str, client_ca: Option<&str>) -> PrimaryConfig {
     let mut config = PrimaryConfig::new(repo, "127.0.0.1:0", TOKEN);
     config.io_timeout = Duration::from_secs(5);
     config.tls = Some(PrimaryTlsConfig {
         cert_file: fixture(cert),
-        key_file: fixture(key),
+        key_file: private_fixture(key),
         client_ca_file: client_ca.map(fixture),
     });
     config
@@ -780,7 +804,7 @@ fn tls_standby_config(
         ca_file: ca.map(fixture),
         server_name: server_name.map(str::to_string),
         client_cert_file: identity.map(|(c, _)| fixture(c)),
-        client_key_file: identity.map(|(_, k)| fixture(k)),
+        client_key_file: identity.map(|(_, k)| private_fixture(k)),
         insecure,
     });
     config
@@ -997,7 +1021,7 @@ fn invalid_server_tls_files_fail_closed() {
     let mut config = PrimaryConfig::new(&repo, "127.0.0.1:0", TOKEN);
     config.tls = Some(PrimaryTlsConfig {
         cert_file: bad.clone(),
-        key_file: fixture("server_key.pem"),
+        key_file: private_fixture("server_key.pem"),
         client_ca_file: None,
     });
     assert!(PrimaryServer::start(config).is_err());

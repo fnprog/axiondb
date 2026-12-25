@@ -1020,9 +1020,22 @@ fn handle_static(stream: &mut TcpStream, root: &Path, url_path: &str) {
         }
         path.push(segment);
     }
-    match fs::read(&path) {
+    let Ok(root_canon) = fs::canonicalize(root) else {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    };
+    let Ok(resolved) = fs::canonicalize(&path) else {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    };
+    // Reject symlinks or other resolution escapes outside the static root.
+    if !resolved.starts_with(&root_canon) || !resolved.is_file() {
+        respond(stream, "404 Not Found", "text/plain", b"not found", &[]);
+        return;
+    }
+    match fs::read(&resolved) {
         Ok(bytes) => {
-            let content_type = content_type_for(&path);
+            let content_type = content_type_for(&resolved);
             respond(stream, "200 OK", content_type, &bytes, &[]);
         }
         Err(_) => respond(stream, "404 Not Found", "text/plain", b"not found", &[]),
@@ -1327,5 +1340,68 @@ mod tests {
     fn percent_decode_and_static_path_checks() {
         assert_eq!(percent_decode("/a%20b/c.js"), "/a b/c.js");
         assert_eq!(percent_decode("/bad%2"), "/bad%2");
+
+        let base = std::env::temp_dir().join(format!(
+            "axion_sync_static_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("ok.txt"), b"inside").unwrap();
+        fs::write(base.join("outside.txt"), b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("outside.txt"), root.join("link.txt")).unwrap();
+
+        let read_static = |url: &str| -> (String, Vec<u8>) {
+            let server = Arc::new(Server {
+                authority: Arc::new(Mutex::new(
+                    SyncAuthority::open(
+                        &mut OsEnv::new(base.join("data")).unwrap(),
+                        "static_auth",
+                    )
+                    .unwrap(),
+                )),
+                chunks: Mutex::new(ChunkAssembler::new()),
+                sse_subscribers: Mutex::new(Vec::new()),
+                static_root: root.clone(),
+                data_dir: base.join("data"),
+                search_lock: Mutex::new(()),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = Arc::clone(&server);
+            let handle = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_connection(stream, srv);
+                }
+            });
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let req = format!("GET {url} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            handle.join().unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let split = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            (text[..split].to_string(), response[split..].to_vec())
+        };
+        let (head, body) = read_static("/ok.txt");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, b"inside");
+        let (head, body) = read_static("/../outside.txt");
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request"), "{head}");
+        assert!(body != b"secret");
+        #[cfg(unix)]
+        {
+            let (head, body) = read_static("/link.txt");
+            assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{head}");
+            assert!(body != b"secret");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -148,6 +148,7 @@ pub(crate) fn print_usage() {
          \t--ldap-max-search-entries <n>       Maximum LDAP search entries (> 0, default 1024)\n\
          \t--ldap-max-search-pages <n>         Maximum LDAP paged-search pages (> 0, default 64)\n\
          \t--ldap-follow-referrals             Follow ldap:// / ldaps:// referrals anonymously (default: ignore)\n\
+         \t--ldap-sasl <plain>                 Use LDAP SASL PLAIN bind (requires start_tls or ldaps)\n\
          \t--data-key-file <path>            64-hex data key file (encrypted data dir; default cipher xchacha20-poly1305)\n\
          \t--data-cipher <alg>               Cipher for new data-dir files: xchacha20-poly1305 (default) or aes-256-gcm\n\
          \t--fips-mode                       Fail closed: raw serve data keys are not FIPS-attested\n\
@@ -160,6 +161,9 @@ pub(crate) fn print_usage() {
          \t--metrics-file <path>             Durable metrics snapshot JSON file (loaded/flushed on shutdown)\n\
          \t--max-connections <n>             Maximum concurrent PGWire connections (> 0)\n\
          \t--max-pending-queries <n>         Max queued pending queries (> 0, default 1024; overflow fails 53300)\n\
+         \t--auth-max-failures <n>           Failed logins per username before lockout (0 disables, default 10)\n\
+         \t--auth-failure-window-secs <s>    Failed-login counting window in seconds (default 300)\n\
+         \t--auth-lockout-secs <s>           Lockout/backoff duration in seconds (default 30)\n\
          \t--read-timeout-ms <ms>            Socket read timeout (> 0, default none)\n\
          \t--write-timeout-ms <ms>           Socket write timeout (> 0, default none)\n\
          \t--idle-timeout-ms <ms>            Idle socket timeout combined with read timeout (> 0)\n\
@@ -782,6 +786,7 @@ impl CliKeySpec {
                         .to_string(),
                 );
             }
+            serve::check_secret_file_permissions(Path::new(path), "--key-file")?;
             let provider = FileKeyProvider::from_path(path.clone())
                 .map_err(|e| e.to_string())?
                 .with_algorithm(self.cipher.unwrap_or(CryptoAlgorithm::XChaCha20Poly1305));
