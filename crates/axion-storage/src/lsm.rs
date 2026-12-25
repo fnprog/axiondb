@@ -4247,7 +4247,12 @@ pub fn repair_lsm_store<E: Environment>(
             .filter(|path| path.starts_with(&sst_file_prefix(prefix)))
             .cloned()
             .collect();
-        if primary.is_none() && sst_files.is_empty() {
+        let implicit_wal_ok = primary.is_none()
+            && backup.is_none()
+            && files
+                .iter()
+                .any(|path| path == &wal_segment_path(prefix, 1));
+        if (primary.is_none() && sst_files.is_empty()) || implicit_wal_ok {
             let has_wal = files
                 .iter()
                 .any(|path| path.starts_with(&format!("{prefix}.wal.")));
@@ -4257,6 +4262,9 @@ pub fn repair_lsm_store<E: Environment>(
                     ..RepairReport::default()
                 });
             }
+            // No manifest was ever committed (crash during first checkpoint), or this is
+            // a fresh WAL-only store: WAL generation 1 is the source of truth and any
+            // unreferenced SSTs are failed-checkpoint orphans.
             Manifest {
                 wal_generation: 1,
                 checkpoint_lsn: 0,
