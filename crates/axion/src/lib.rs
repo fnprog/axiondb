@@ -32,7 +32,9 @@ pub use axion_compiler as compiler;
 pub use axion_graph as graph;
 #[cfg(feature = "graph")]
 pub use graph_api::{
-    GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlResult, GraphSqlRoute, GRAPH_SNAPSHOT_FILE,
+    GraphQuery, GraphQueryResult, GraphSidecar, GraphSqlPlan, GraphSqlPlanStatement,
+    GraphSqlResult, GraphSqlRoute, GraphSqlService, OsGraphSidecar, PreparedGraphSql,
+    GRAPH_SNAPSHOT_FILE,
 };
 #[cfg(feature = "hybrid")]
 pub use axion_hybrid as hybrid;

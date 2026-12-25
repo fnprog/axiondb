@@ -119,6 +119,13 @@ pub fn value_eq(a: &Value, b: &Value) -> bool {
         (Value::Blob(x), Value::Blob(y)) => x == y,
         (Value::Date(x), Value::Date(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => x == y,
+        (Value::Uuid(x), Value::Uuid(y)) => x == y,
+        (Value::Jsonb(x), Value::Jsonb(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| value_eq(a, b))
+        }
+        (Value::Inet(x), Value::Inet(y)) => x == y,
         _ => false,
     }
 }

@@ -1518,3 +1518,77 @@ fn profile_server_sync_serves_sync_and_sigterm_stops_all_listeners() {
         );
     }
 }
+
+#[test]
+fn serve_profile_server_graph_routes_graph_sql_and_persists_sidecar() {
+    let dir = TempDir::new("graphserve");
+    let data_dir = dir.path().join("data");
+    let mut child = axion()
+        .args([
+            "serve",
+            "--profile",
+            "server,graph",
+            "--addr",
+            "127.0.0.1:0",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--maintenance-interval-ms",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let read = stdout.read_line(&mut line);
+    if read.is_err() || line.is_empty() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "graph serve failed before listening: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let addr: std::net::SocketAddr = line
+        .split_whitespace()
+        .nth(5)
+        .expect("address token")
+        .parse()
+        .expect("socket addr");
+    let mut pg = PgClient::connect(
+        TcpStream::connect(addr).expect("connect graph serve"),
+        "axion",
+        "axion",
+        false,
+    )
+    .expect("pg connect");
+    let created = pg
+        .query("CREATE NODE 1 :Person {name: 'Alice'}")
+        .unwrap();
+    assert!(created.error.is_none(), "{:?}", created.error);
+    let found = pg
+        .query("MATCH (p:Person) RETURN p.name AS n")
+        .unwrap();
+    assert!(found.error.is_none(), "{:?}", found.error);
+    assert_eq!(found.rows, vec![vec![Some("Alice".to_string())]]);
+    drop(pg);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(data_dir.join("graph.snap").exists());
+
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--sql",
+            "MATCH (p:Person) RETURN p.name AS n",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"Alice\""), "{stdout}");
+}

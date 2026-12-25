@@ -87,6 +87,32 @@ pub use protocol::{
     serve_stream, serve_stream_with_config, PgClient, PgCopyIn, PgCopyOut, PgQueryOutput,
     DEFAULT_MAX_PENDING_QUERIES,
 };
+
+/// Result of a graph SQL script executed through a [`GraphSqlHook`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphSqlOutcome {
+    pub results: Vec<axion_schema::QueryResult>,
+    pub in_transaction: bool,
+}
+
+/// Optional graph SQL routing hook for PGWire. Implementations own the graph backend and
+/// enforce capability/read-only/policy decisions; PGWire keeps auth/RBAC/RLS fail-closed.
+pub trait GraphSqlHook: Send + Sync {
+    /// True when `sql` is graph SQL and must be dispatched to the graph backend.
+    fn handles(&self, sql: &str) -> bool;
+    /// True when the graph script may mutate the graph (used for read-only/RBAC checks).
+    fn is_write(&self, sql: &str) -> bool;
+    /// Executes graph SQL and returns row results plus graph transaction state.
+    fn execute(
+        &self,
+        sql: &str,
+        read_only: bool,
+    ) -> Result<GraphSqlOutcome, axion_schema::SchemaError>;
+    /// True when a graph transaction is currently active/aborted (for PGWire txn status).
+    fn in_transaction(&self) -> bool {
+        false
+    }
+}
 use protocol::{serve_stream_with_committer_config, GroupCommitter};
 
 /// Production CLI default for the in-memory audit ring (newest records kept).
@@ -333,6 +359,7 @@ impl<E: Environment + Send + 'static> PgServer<E> {
             Arc::clone(&metrics),
             Arc::clone(&active_connections),
             config.ha_hook.clone(),
+            config.graph_hook.clone(),
             config.read_only,
             max_pending_queries,
         );

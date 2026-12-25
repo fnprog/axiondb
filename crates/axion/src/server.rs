@@ -23,6 +23,9 @@ use axion_sql_http::{SqlHttpConfig, SqlHttpServer};
 #[cfg(feature = "sync")]
 use axion_sync_server::{SyncServer, SyncServerConfig};
 
+#[cfg(feature = "graph")]
+use crate::graph_api::{GraphSidecar, GraphSqlService, OsGraphSidecar};
+
 use crate::error::AxionError;
 use crate::profile::{CapabilityId, Profile};
 use crate::Axion;
@@ -68,6 +71,10 @@ pub struct ServeConfig {
     /// Optional at-rest encryption key for the sync authority/search store.
     #[cfg(feature = "sync")]
     pub sync_data_key: Option<[u8; 32]>,
+    /// Optional shared graph SQL backend (`graph` feature). `Axion::serve` builds
+    /// this automatically from the handle's loaded `graph.snap` sidecar.
+    #[cfg(feature = "graph")]
+    pub graph: Option<Arc<GraphSqlService>>,
 }
 
 impl Default for ServeConfig {
@@ -96,6 +103,8 @@ impl Default for ServeConfig {
             sync_tls_key: None,
             #[cfg(feature = "sync")]
             sync_data_key: None,
+            #[cfg(feature = "graph")]
+            graph: None,
         }
     }
 }
@@ -118,6 +127,8 @@ impl std::fmt::Debug for ServeConfig {
             .field("sync_auth_configured", &self.sync_auth_token.is_some())
             .field("sync_tls_configured", &self.sync_tls_cert.is_some())
             .field("sync_data_key_configured", &self.sync_data_key.is_some());
+        #[cfg(feature = "graph")]
+        out.field("graph_enabled", &self.graph.is_some());
         out.finish_non_exhaustive()
     }
 }
@@ -189,6 +200,12 @@ impl ServeConfig {
         self.sync_data_key = Some(key);
         self
     }
+
+    #[cfg(feature = "graph")]
+    pub fn with_graph_service(mut self, graph: Arc<GraphSqlService>) -> Self {
+        self.graph = Some(graph);
+        self
+    }
 }
 
 fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
@@ -209,6 +226,15 @@ fn validate_endpoints(config: &ServeConfig) -> Result<Profile, AxionError> {
 
     if (wants_pg || wants_admin) && !caps.contains(CapabilityId::Server) {
         return Err(AxionError::CapabilityNotEnabled("server".to_string()));
+    }
+    #[cfg(feature = "graph")]
+    if caps.contains(CapabilityId::Graph)
+        && (wants_pg || wants_admin || wants_sql_http)
+        && config.graph.is_none()
+    {
+        return Err(AxionError::ServerConfig(
+            "profile enables `graph` but no graph backend was configured (use Axion::serve or ServeConfig::with_graph_service)".to_string(),
+        ));
     }
     #[cfg(feature = "sql-http")]
     if wants_sql_http && !caps.contains(CapabilityId::SqlHttp) {
@@ -309,8 +335,19 @@ impl AxionServer {
         let mut pg_addr: Option<SocketAddr> = None;
         #[cfg(feature = "server")]
         if let Some(addr) = &config.pg_addr {
+            let mut pg_config = config.pg.clone();
+            #[cfg(feature = "graph")]
+            if let Some(graph) = config
+                .graph
+                .as_ref()
+                .filter(|_| profile.capabilities().contains(CapabilityId::Graph))
+            {
+                pg_config.graph_hook = Some(
+                    Arc::clone(graph) as Arc<dyn axion_pgwire::GraphSqlHook>
+                );
+            }
             let server = Arc::new(
-                PgServer::bind_with_config(addr, Arc::clone(&engine), config.pg.clone())
+                PgServer::bind_with_config(addr, Arc::clone(&engine), pg_config)
                     .map_err(io_err)?,
             );
             pg_addr = Some(server.local_addr().map_err(io_err)?);
@@ -323,10 +360,21 @@ impl AxionServer {
         let mut sql_http_addr: Option<SocketAddr> = None;
         #[cfg(feature = "sql-http")]
         if let Some(addr) = &config.sql_http_addr {
+            let mut http_config = config.sql_http.clone();
+            #[cfg(feature = "graph")]
+            if let Some(graph) = config
+                .graph
+                .as_ref()
+                .filter(|_| profile.capabilities().contains(CapabilityId::Graph))
+            {
+                http_config.graph_hook = Some(
+                    Arc::clone(graph) as Arc<dyn axion_sql_http::GraphSqlHook>
+                );
+            }
             let server = SqlHttpServer::bind_shared_with_shutdown(
                 addr,
                 Arc::clone(&engine),
-                config.sql_http.clone(),
+                http_config,
                 Arc::clone(&shutdown),
             )
             .map_err(io_err)?;
@@ -492,9 +540,18 @@ impl AxionServer {
 
     /// Consumes a facade handle, validates/serves its profile over the same
     /// engine, and keeps committed data visible to both frontends.
-    pub fn from_axion(db: Axion, mut config: ServeConfig) -> Result<Self, AxionError> {
+    pub fn from_axion(mut db: Axion, mut config: ServeConfig) -> Result<Self, AxionError> {
         if config.profile.is_none() {
             config.profile = Some(db.profile().source().to_string());
+        }
+        #[cfg(feature = "graph")]
+        if config.graph.is_none() && db.profile.capabilities().contains(CapabilityId::Graph) {
+            let graph = std::mem::replace(&mut db.graph, axion_graph::Graph::new());
+            let sidecar: Option<Arc<dyn GraphSidecar>> = db
+                .path
+                .as_ref()
+                .map(|path| Arc::new(OsGraphSidecar::new(path.clone())) as Arc<dyn GraphSidecar>);
+            config.graph = Some(Arc::new(GraphSqlService::new(graph, sidecar)));
         }
         #[cfg(feature = "sync")]
         if config.sync_addr.is_some() && config.sync_data_dir.is_none() {

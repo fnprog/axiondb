@@ -105,6 +105,88 @@ fn execute_sql_routed<E: Environment>(
     }
 }
 
+fn graph_sql_execute(
+    hook: &Arc<dyn crate::GraphSqlHook>,
+    sql: &str,
+    read_only: bool,
+) -> ExecOutcome {
+    match hook.execute(sql, read_only) {
+        Ok(out) => (
+            Ok(out.results),
+            if out.in_transaction { b'T' } else { b'I' },
+        ),
+        Err(err) => (
+            Err(err),
+            if hook.in_transaction() { b'E' } else { b'I' },
+        ),
+    }
+}
+
+fn route_execute<E: Environment>(
+    engine: &mut TableEngine<E>,
+    session: u64,
+    sql: &str,
+    filters: &[RowFilter],
+    graph_hook: Option<&Arc<dyn crate::GraphSqlHook>>,
+    read_only: bool,
+) -> Result<ExecOutcome, SchemaError> {
+    if let Some(hook) = graph_hook {
+        if hook.handles(sql) {
+            return Ok(graph_sql_execute(hook, sql, read_only));
+        }
+    }
+    if is_search_sql(sql) {
+        Ok(engine.run_in_session(session, |engine| {
+            let result = execute_sql_routed(engine, sql, filters);
+            let status = engine.transaction_status();
+            (result, status)
+        }))
+    } else {
+        let requests = [(session, sql, filters)];
+        let (mut results, mut statuses) =
+            engine.execute_sql_group_with_sessions_and_status(&requests)?;
+        Ok((
+            results.pop().unwrap_or_else(|| Ok(Vec::new())),
+            statuses.pop().unwrap_or(b'I'),
+        ))
+    }
+}
+
+fn check_permission_for(
+    config: &PgServerConfig,
+    session: &PgSession,
+    sql: &str,
+) -> Result<(), String> {
+    if let Some(hook) = config.graph_hook.as_ref().filter(|h| h.handles(sql)) {
+        if !session.table_scopes.is_empty() || !session.index_scopes.is_empty() {
+            return Err(
+                "permission denied: table/index-scoped API keys cannot execute graph SQL"
+                    .to_string(),
+            );
+        }
+        if session.role == PgRole::ReadOnly && hook.is_write(sql) {
+            return Err(format!(
+                "permission denied: role {} cannot execute graph write statements",
+                session.role.as_str()
+            ));
+        }
+        if !config.row_policies.is_empty()
+            || !config.claim_policies.is_empty()
+            || !config.tenant_policies.is_empty()
+        {
+            let filters = config.resolve_row_filters(session, sql)?;
+            if !filters.is_empty() {
+                return Err(
+                    "permission denied: row-level/tenant policies do not apply to graph SQL"
+                        .to_string(),
+                );
+            }
+        }
+        return Ok(());
+    }
+    check_session_sql_permission(session, sql)
+}
+
 const SSL_REQUEST_CODE: i32 = 80_877_103;
 const CANCEL_REQUEST_CODE: i32 = 80_877_102;
 const PROTOCOL_V3_CODE: i32 = 196_608; // 3.0
@@ -797,6 +879,7 @@ pub(crate) struct GroupCommitter<E: Environment> {
     engine: Arc<Mutex<TableEngine<E>>>,
     active_connections: Arc<AtomicUsize>,
     ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
     max_pending_queries: usize,
 }
@@ -809,6 +892,7 @@ impl<E: Environment> Clone for GroupCommitter<E> {
             engine: Arc::clone(&self.engine),
             active_connections: Arc::clone(&self.active_connections),
             ha_hook: self.ha_hook.clone(),
+            graph_hook: self.graph_hook.clone(),
             read_only: self.read_only,
             max_pending_queries: self.max_pending_queries,
         }
@@ -817,14 +901,23 @@ impl<E: Environment> Clone for GroupCommitter<E> {
 
 fn ha_precheck(
     hook: &Option<Arc<dyn crate::HaReplicationHook>>,
+    graph_hook: &Option<Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
     sql: &str,
 ) -> Result<(), SchemaError> {
     let effective_read_only =
         read_only || hook.as_ref().is_some_and(|h| h.is_read_only());
     if effective_read_only {
-        crate::auth::check_sql_read_only(sql)
-            .map_err(SchemaError::PermissionDenied)?;
+        if let Some(graph) = graph_hook.as_ref().filter(|g| g.handles(sql)) {
+            if graph.is_write(sql) {
+                return Err(SchemaError::PermissionDenied(
+                    "read-only mode denies graph mutation statements".to_string(),
+                ));
+            }
+        } else {
+            crate::auth::check_sql_read_only(sql)
+                .map_err(SchemaError::PermissionDenied)?;
+        }
     }
     if let Some(hook) = hook {
         hook.check_fenced()
@@ -845,6 +938,7 @@ where
         metrics: Arc<Metrics>,
         active_connections: Arc<AtomicUsize>,
         ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+        graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
         read_only: bool,
         max_pending_queries: usize,
     ) -> Self {
@@ -871,6 +965,7 @@ where
         let worker_metrics = Arc::clone(&metrics);
         let worker_engine = Arc::clone(&engine);
         let worker_hook = ha_hook.clone();
+        let worker_graph = graph_hook.clone();
         std::thread::Builder::new()
             .name("axion-group-commit".to_string())
             .spawn(move || {
@@ -879,6 +974,7 @@ where
                     worker_shared,
                     worker_metrics,
                     worker_hook,
+                    worker_graph,
                     read_only,
                 )
             })
@@ -889,31 +985,9 @@ where
             engine,
             active_connections,
             ha_hook,
+            graph_hook,
             read_only,
             max_pending_queries,
-        }
-    }
-
-    fn execute_single_locked(
-        engine: &mut TableEngine<E>,
-        session: u64,
-        sql: &str,
-        filters: &[RowFilter],
-    ) -> Result<(Result<Vec<QueryResult>, SchemaError>, u8), SchemaError> {
-        if is_search_sql(sql) {
-            Ok(engine.run_in_session(session, |engine| {
-                let result = execute_sql_routed(engine, sql, filters);
-                let status = engine.transaction_status();
-                (result, status)
-            }))
-        } else {
-            let requests = [(session, sql, filters)];
-            let (mut results, mut statuses) =
-                engine.execute_sql_group_with_sessions_and_status(&requests)?;
-            Ok((
-                results.pop().unwrap_or_else(|| Ok(Vec::new())),
-                statuses.pop().unwrap_or(b'I'),
-            ))
         }
     }
 
@@ -986,9 +1060,27 @@ where
                     shared: Arc::clone(&self.control.shared),
                     metrics: Arc::clone(&self.metrics),
                 };
-                if let Err(err) = ha_precheck(&self.ha_hook, self.read_only, sql) {
+                let effective_read_only = self.read_only
+                    || self.ha_hook.as_ref().is_some_and(|h| h.is_read_only());
+                if let Err(err) = ha_precheck(
+                    &self.ha_hook,
+                    &self.graph_hook,
+                    self.read_only,
+                    sql,
+                ) {
                     self.metrics.inc("pgwire_query_errors_total", &[], 1);
                     return (Err(err), b'I');
+                }
+                if let Some(graph) = self
+                    .graph_hook
+                    .as_ref()
+                    .filter(|hook| hook.handles(sql))
+                {
+                    let outcome = graph_sql_execute(graph, sql, effective_read_only);
+                    if outcome.0.is_err() {
+                        self.metrics.inc("pgwire_query_errors_total", &[], 1);
+                    }
+                    return outcome;
                 }
                 let outcome = match self.engine.lock() {
                     Ok(mut guard) => {
@@ -996,7 +1088,14 @@ where
                         if capture {
                             guard.store_mut().begin_wal_capture();
                         }
-                        let exec = Self::execute_single_locked(&mut guard, session, sql, filters);
+                        let exec = route_execute(
+                            &mut guard,
+                            session,
+                            sql,
+                            filters,
+                            self.graph_hook.as_ref(),
+                            effective_read_only,
+                        );
                         let frames = if capture {
                             guard.store_mut().take_wal_capture()
                         } else {
@@ -1095,6 +1194,7 @@ fn committer_loop<E>(
     shared: Arc<CommitterShared>,
     metrics: Arc<Metrics>,
     ha_hook: Option<Arc<dyn crate::HaReplicationHook>>,
+    graph_hook: Option<Arc<dyn crate::GraphSqlHook>>,
     read_only: bool,
 ) where
     E: Environment + Send + 'static,
@@ -1141,6 +1241,9 @@ fn committer_loop<E>(
         ]);
 
         let any_search = jobs.iter().any(|job| is_search_sql(&job.sql));
+        let any_graph = jobs
+            .iter()
+            .any(|job| graph_hook.as_ref().is_some_and(|h| h.handles(&job.sql)));
         let batch_read_only =
             read_only || ha_hook.as_ref().is_some_and(|h| h.is_read_only());
         if !batch_read_only {
@@ -1159,7 +1262,7 @@ fn committer_loop<E>(
         let read_prechecks = if batch_read_only {
             Some(
                 jobs.iter()
-                    .map(|job| ha_precheck(&ha_hook, true, &job.sql))
+                    .map(|job| ha_precheck(&ha_hook, &graph_hook, true, &job.sql))
                     .collect::<Vec<_>>(),
             )
         } else {
@@ -1177,6 +1280,12 @@ fn committer_loop<E>(
                             continue;
                         }
                         let (result, status) = guard.run_in_session(job.session, |engine| {
+                            if let Some(graph) = graph_hook
+                                .as_ref()
+                                .filter(|h| h.handles(&job.sql))
+                            {
+                                return graph_sql_execute(graph, &job.sql, true);
+                            }
                             let result = execute_sql_routed(engine, &job.sql, &job.filters);
                             (result, engine.transaction_status())
                         });
@@ -1189,11 +1298,21 @@ fn committer_loop<E>(
                     if capture {
                         guard.store_mut().begin_wal_capture();
                     }
-                    let exec = if any_search {
+                    let exec = if any_search || any_graph {
                         let mut per_job = Vec::with_capacity(jobs.len());
                         let mut statuses = Vec::with_capacity(jobs.len());
                         for job in &jobs {
                             let (result, status) = guard.run_in_session(job.session, |engine| {
+                                if let Some(graph) = graph_hook
+                                    .as_ref()
+                                    .filter(|h| h.handles(&job.sql))
+                                {
+                                    return graph_sql_execute(
+                                        graph,
+                                        &job.sql,
+                                        batch_read_only,
+                                    );
+                                }
                                 let result = execute_sql_routed(engine, &job.sql, &job.filters);
                                 (result, engine.transaction_status())
                             });
@@ -1289,8 +1408,13 @@ pub fn serve_stream_with_config<S: Read + Write, E: Environment>(
         config.auth_lockout_secs,
     );
     serve_stream_config_with(stream, config, &audit, None, &limiter, |session, sql, filters, _class| {
-        if let Err(err) = ha_precheck(&config.ha_hook, config.read_only, sql) {
+        let effective_read_only =
+            config.read_only || config.ha_hook.as_ref().is_some_and(|h| h.is_read_only());
+        if let Err(err) = ha_precheck(&config.ha_hook, &config.graph_hook, config.read_only, sql) {
             return (Err(err), b'I');
+        }
+        if let Some(graph) = config.graph_hook.as_ref().filter(|h| h.handles(sql)) {
+            return graph_sql_execute(graph, sql, effective_read_only);
         }
         let mut guard = match engine.lock() {
             Ok(guard) => guard,
@@ -3247,7 +3371,7 @@ where
                     continue;
                 }
 
-                if let Err(message) = check_session_sql_permission(&session, &sql) {
+                if let Err(message) = check_permission_for(config, &session, &sql) {
                     audit.record(
                         &session.user,
                         session.role,
@@ -3643,7 +3767,7 @@ where
                             match substitute_parameters(&stmt.sql, &dummy) {
                                 Ok(sql) => {
                                     if let Err(message) =
-                                        check_session_sql_permission(&session, &sql)
+                                        check_permission_for(config, &session, &sql)
                                     {
                                         send_error_response(&mut stream, "42501", &message)?;
                                         in_extended_error = true;
@@ -3700,7 +3824,7 @@ where
                             match substitute_parameters(&portal.sql, &portal.literals) {
                                 Ok(sql) => {
                                     if let Err(message) =
-                                        check_session_sql_permission(&session, &sql)
+                                        check_permission_for(config, &session, &sql)
                                     {
                                         send_error_response(&mut stream, "42501", &message)?;
                                         in_extended_error = true;
@@ -3824,7 +3948,7 @@ where
                                     continue;
                                 }
                             };
-                            if let Err(message) = check_session_sql_permission(&session, &sql) {
+                            if let Err(message) = check_permission_for(config, &session, &sql) {
                                 audit.record(
                                     &session.user,
                                     session.role,

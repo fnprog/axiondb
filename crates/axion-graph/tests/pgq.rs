@@ -414,6 +414,32 @@ fn ordering_nulls_limit_and_aliases() {
             vec![Value::Text("ada".into())],
         ]
     );
+
+    // OFFSET/LIMIT combinations.
+    let offset = query(
+        &mut graph,
+        "MATCH (p:Person) RETURN p ORDER BY p OFFSET 1 LIMIT 2",
+    );
+    assert_eq!(
+        offset.rows,
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    let offset_only = query(
+        &mut graph,
+        "MATCH (p:Person) RETURN p ORDER BY p LIMIT 1 OFFSET 1",
+    );
+    assert_eq!(offset_only.rows, vec![vec![Value::Int(2)]]);
+    let offset_past = query(
+        &mut graph,
+        "MATCH (p:Person) RETURN p ORDER BY p OFFSET 99",
+    );
+    assert!(offset_past.rows.is_empty());
+    // Multiple statements in one script return the last result.
+    let script = query(
+        &mut graph,
+        "MATCH (p:Person {name: 'Alice'}) RETURN p; MATCH (p:Person {name: 'Bob'}) RETURN p",
+    );
+    assert_eq!(script.rows, vec![vec![Value::Int(2)]]);
 }
 
 #[test]
@@ -621,12 +647,10 @@ fn parser_and_unsupported_forms_fail_closed() {
         "MATCH (a) RETURN a LIMIT -1",
         "MATCH (a) RETURN a LIMIT 1.5",
         "MATCH (a) WHERE b.age = 1 RETURN a",
-        "MATCH (a) RETURN a LIMIT 1 OFFSET 1",
         "MATCH (a) RETURN b",
         "MATCH (a) RETURN a, a",
         "MATCH (a) RETURN a AS x, a AS x",
         "MATCH (a)-[a:KNOWS]->(b) RETURN a",
-        "MATCH (a) WHERE a.age = 30 RETURN a; MATCH (b) RETURN b",
         "MATCH (a) RETURN a trailing",
         "MATCH (a) WHERE a.age > RETURN a",
         "MATCH (return) RETURN return",
@@ -697,12 +721,15 @@ fn injection_like_strings_are_parsed_as_data_not_sql() {
     // A string with a semicolon/multiple-statement payload inside quotes stays data.
     let result = execute_graph_sql(
         &mut graph,
-        "MATCH (a:Person) WHERE a.name = 'bob' RETURN a; -- trailing is not a comment",
-    );
-    assert!(matches!(result, Err(GraphError::Sql(_))));
+        "MATCH (a:Person) WHERE a.name = 'bob' RETURN a; -- trailing comment is ignored",
+    )
+    .unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Int(2)]]);
 
-    // SQL comments are intentionally unsupported outside string literals.
-    assert!(execute_graph_sql(&mut graph, "MATCH (a) RETURN a -- comment").is_err());
+    // SQL comments are skipped outside string literals.
+    let result = execute_graph_sql(&mut graph, "MATCH (a) RETURN a -- comment")
+        .unwrap();
+    assert_eq!(result.rows.len(), 2);
     // Still graph unchanged and useful.
     assert_eq!(sample_graph().node_count(), 6);
     assert_eq!(graph.node_count(), 2);

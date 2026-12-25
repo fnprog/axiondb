@@ -4,12 +4,15 @@ Status: std-only capability crate in `crates/axion-graph` (workspace member), wi
 `axion` facade behind optional feature `graph` and into `axion-manifest`/`axion-compiler`
 descriptors. It is the TOGET/Kuzu-inspired property-graph slot: deterministic typed
 nodes/edges, CSR adjacency indices, graph algorithms, and versioned checksummed snapshots over
-the HAL `Environment`. It has path dependencies only on `axion-hal` and `axion-schema` (no
-external dependencies, no wall clock, no OS entropy, no direct OS I/O, no nondeterministic
-iteration). A bounded, read-only SQL/PGQ subset (`MATCH ... RETURN ...` and
-`CALL GRAPH.<algorithm>(...)`) is implemented in `axion-graph::pgq`; see [SQL/PGQ
-subset](#sqlpgq-subset) for the exact grammar and limits. Mutations and full Cypher/SQL
-DDL/DML stay on the typed `Graph` API.
+the HAL `Environment`. It has path dependencies only on `axion-hal`, `axion-json`, and
+`axion-schema` (no external dependencies, no wall clock, no OS entropy, no direct OS I/O, no
+nondeterministic iteration). A bounded SQL/PGQ subset (`MATCH`/`OPTIONAL MATCH`/`WITH`/
+`UNION [ALL]`/`CALL GRAPH`, scalar expressions/functions, `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`
+grouping, variable-length simple paths, `CREATE`/`DELETE`/`SET` node/edge mutations,
+`BEGIN`/`COMMIT`/`ROLLBACK`/savepoints, and prepared/normalized plans) is implemented in
+`axion-graph::pgq`; see [SQL/PGQ subset](#sqlpgq-subset) for the exact grammar and limits.
+PGWire and SQL HTTP route graph SQL through hooks gated by the `graph` capability, RBAC,
+read-only, and RLS fail-closed checks; this is still not full Cypher/SQL/PGQ.
 
 ## Model and API
 
@@ -49,6 +52,12 @@ Mutation APIs return `GraphResult<T>` (`GraphError`):
   are invalidated and rebuilt without stale entries, and ids may be reused after deletion.
 - Validation: duplicate ids, dangling endpoints, empty labels/string ids, empty property
   keys, and non-finite floats are rejected deterministically.
+- Explicit transactions: `begin_transaction()`, `commit_transaction()`,
+  `rollback_transaction()`, `savepoint(name)`, `rollback_to_savepoint(name)`,
+  `release_savepoint(name)`, `in_transaction()`, `transaction_aborted()`. Transactions are
+  in-memory base snapshots (not included in snapshot bytes); a failed statement inside a
+  transaction restores that statement and marks the transaction aborted until `ROLLBACK` or
+  `ROLLBACK TO SAVEPOINT`.
 
 All query methods take `&mut self` because CSR/label caches are built lazily after mutations
 and discarded on the next mutation (`version` increments; `indices_ready`/`stats` expose
@@ -118,108 +127,226 @@ directory) are covered by tests.
 
 ## SQL/PGQ subset
 
-`axion_graph::pgq` (re-exported as `axion_graph::execute_graph_sql` and
-`axion_graph::plan_graph_sql`) implements a deterministic, std-only, read-only subset. It
-never mutates the graph. All parse/validation/runtime failures are `GraphError::Sql(String)`.
+`axion_graph::pgq` (re-exported as `axion_graph::{execute_graph_sql,
+execute_graph_sql_script, prepare_graph_sql, plan_graph_sql, plan_prepared_graph_sql,
+is_graph_sql, is_transaction_control, graph_sql_is_write}`) implements a deterministic,
+std-only, bounded SQL/PGQ subset. It supports read queries, graph mutations, and explicit
+graph transactions, but it is **not** full Cypher or SQL/PGQ. Unsupported syntax fails
+closed with `GraphError::Sql(String)`. Deterministic rules:
 
-### Grammar (case-insensitive keywords, ASCII identifiers)
+- Keywords are case-insensitive; unquoted identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`;
+  reserved keywords cannot be unquoted variables/labels/aliases. Double-quoted identifiers
+  (`"name"`, `""` escapes and any UTF-8) may use reserved spellings. Strings use SQL single
+  quotes with `''` as the only escape (`\` has no special meaning).
+- `--` line comments and non-nested `/* ... */` block comments are skipped anywhere outside
+  strings/quoted identifiers; unterminated comments/strings/quotes fail closed.
+- A script is one or more semicolon-separated statements (optional trailing `;`; empty
+  statements fail closed). Outside an active transaction the whole script is atomic: any
+  failing statement restores the pre-script graph, including earlier statements. Inside an
+  active transaction, statements run in order and a failing statement restores that statement
+  and aborts the transaction (PG-style) until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+
+### Grammar
 
 ```ebnf
-statement       = match_query | call_query ;          (* optional single trailing `;` *)
-match_query     = "MATCH" pattern [ "WHERE" bool_expr ]
-                  "RETURN" return_item { "," return_item }
-                  [ "ORDER" "BY" order_item { "," order_item } ]
-                  [ "LIMIT" uint ] ;
+script          = statement { ";" [ statement ] } ;
+statement       = query | call | create | delete | set | tx_control ;
+query           = branch { "UNION" [ "ALL" ] branch }
+                  [ order_by ] { "LIMIT" uint | "OFFSET" uint } ;
+branch          = { clause } "RETURN" select_items ;
+clause          = [ "OPTIONAL" ] "MATCH" pattern [ "WHERE" expr ]
+                | "WITH" select_items [ "WHERE" expr ] ;
+select_items    = select_item { "," select_item } ;
+select_item     = expr [ "AS" ident ] ;
+order_by        = "ORDER" "BY" order_item { "," order_item } ;
+order_item      = expr [ "ASC" | "DESC" ] ;
 pattern         = node_pattern { edge_pattern node_pattern } ;
-node_pattern    = "(" [ ident ] [ ":" ident ] [ prop_map ] ")" ;
-edge_pattern    = "-[" [ ident ] [ ":" ident ] [ prop_map ] "]" "->"   (* outgoing *)
-                | "<-[" [ ident ] [ ":" ident ] [ prop_map ] "]-"    (* incoming *)
-                | "-[" [ ident ] [ ":" ident ] [ prop_map ] "]-" ;   (* undirected *)
-prop_map        = "{" [ ident ":" literal { "," ident ":" literal } ] "}" ;
-return_item     = value_expr [ "AS" ident ] ;
-order_item      = ( value_expr | ident ) [ "ASC" | "DESC" ] ;
-value_expr      = ident | ident "." ident | "id" "(" ident ")" ;
-bool_expr       = bool_or ;
-bool_or         = bool_and { "OR" bool_and } ;
-bool_and        = bool_not { "AND" bool_not } ;
-bool_not        = "NOT" bool_not | "(" bool_expr ")" | predicate ;
-predicate       = operand ( ("=" | "!=" | "<>" | "<" | "<=" | ">" | ">=") operand
-                          | "IS" [ "NOT" ] "NULL" ) ;
-operand         = value_expr | literal ;
-literal         = ["-"] number | string | "TRUE" | "FALSE" | "NULL" ;
-call_query      = "CALL" "GRAPH" "." ident "(" [ literal { "," literal } ] ")" ;
+node_pattern    = "(" [ ident ] [ ":" ident ] [ pattern_props ] ")" ;
+edge_pattern    = "-[" edge_body "]->" | "<-[" edge_body "]-" | "-[" edge_body "]-" ;
+edge_body       = [ ident ] [ ":" ident ] [ pattern_props ] [ "*" varlen ] ;
+varlen          = [ uint ] [ ".." [ uint ] ] ;   (* see rules below *)
+pattern_props   = "{" [ prop_literal { "," prop_literal } ] "}" ;
+prop_literal    = prop_name ":" literal ;
+expr_props      = "{" [ prop_expr { "," prop_expr } ] "}" ;
+prop_expr       = prop_name ":" expr ;
+call            = "CALL" "GRAPH" "." ident "(" [ literal { "," literal } ] ")" ;
+create          = "CREATE" ( "NODE" id ":" label [ expr_props ]
+                          | "EDGE" id ":" label "FROM" id "TO" id [ expr_props ] ) ;
+delete          = "DELETE" ( "NODE" id [ "CASCADE" | "DETACH" ] | "EDGE" id ) ;
+set             = "SET" ( "NODE" | "EDGE" ) id
+                  { ":" label | expr_props } ;            (* at least one label/props *) ;
+tx_control      = "BEGIN" [ "GRAPH" ] [ "TRANSACTION" ]
+                | "COMMIT" [ "GRAPH" ] [ "TRANSACTION" ]
+                | "ROLLBACK" [ "GRAPH" ] [ "TRANSACTION" ]
+                | "ROLLBACK" [ "GRAPH" ] "TO" [ "SAVEPOINT" ] ident
+                | "SAVEPOINT" [ "GRAPH" ] ident
+                | "RELEASE" [ "GRAPH" ] [ "SAVEPOINT" ] ident ;
 ```
 
-- Strings use SQL single quotes with `''` as the only escape; backslash has no special
-  meaning. Comments, parameters, quoted identifiers, `OPTIONAL MATCH`, `UNION`, `OFFSET`,
-  expressions in `RETURN`/`ORDER BY` beyond the forms above, aggregation, and multiple
-  statements are unsupported and fail closed. Reserved keywords (`MATCH`, `WHERE`, `AND`,
-  `OR`, `NOT`, `RETURN`, `ORDER`, `BY`, `ASC`, `DESC`, `LIMIT`, `AS`, `IS`, `NULL`, `TRUE`,
-  `FALSE`, `CALL`) cannot be variable/label/alias identifiers; property names after `.` or
-  before `:` in `{...}` may be any identifier including those spellings.
-- Pattern property maps accept only literals and match by strict typed equality
-  (`value_eq`); a missing property compares equal to `NULL` (`{k: NULL}` matches missing or
-  null keys). Duplicate property keys, multiple labels per element, and reusing one variable
-  name for both a node and an edge are rejected. Repeating a node/edge variable in the same
-  path enforces same-element equality (enables cycles and self-loops).
-- Patterns are linear paths. Matching iterates starting nodes in ascending `GraphId` order
-  and edges in ascending edge-id order, so row order without `ORDER BY` is deterministic.
-  Parallel edges produce separate rows; an undirected self-loop is emitted once.
-- `WHERE` uses SQL three-valued logic: comparisons with `NULL` (including missing
-  properties) are `UNKNOWN` and filtered out; `IS NULL` / `IS NOT NULL` are explicit.
-  `=` / `<>` / `!=` use strict typed equality (no int/float coercion); `< <= > >=` compare
-  numeric `Int`/`Float` cross-type and same-variant values only, other type mismatches are
-  false. `AND`/`OR`/`NOT` follow standard SQL `TRUE`/`FALSE`/`UNKNOWN` tables.
-- `RETURN var` (bare node/edge variable) and `id(var)` project the element id as
-  `Value::Int` or `Value::Text`; `var.prop` projects the property or `Value::Null`.
-  Duplicate output column names are rejected (use `AS`). Output columns are named by alias
-  or canonical expression text (`var`, `var.prop`, `id(var)`).
-- `ORDER BY` accepts aliases, bound variables, `var.prop`, or `id(var)` (including
-  non-projected properties); default is `ASC`. Ordering uses `axion_schema::cmp_value` with
-  `NULL`s last for both `ASC` and `DESC`; sorting is stable with match order as tie-break.
-  `LIMIT` is a non-negative integer literal (`LIMIT 0` returns zero rows).
+`id` is an integer or non-empty text literal (for nested negative literals, `-` applies to
+numeric literals); `label` is an identifier (not reserved unless quoted).
+
+Expressions:
+
+- Precedence (low to high): `OR`, `AND`, `NOT`, comparison (`=`, `!=`, `<>`, `<`, `<=`,
+  `>`, `>=`, `IS [NOT] NULL`), `||` concat, `+`/`-`, `*`/`/`/`%`, unary `-`/`+`, primary.
+- Primaries: literals, `var`, `var.prop` (one level), parenthesized expressions, and
+  function calls `name(args...)`.
+- Literals: integer/float (finite; exponents allowed), `'text'`, `TRUE`, `FALSE`, `NULL`,
+  and typed literals `DATE '...'`, `TIMESTAMP '...'`, `TIMESTAMPTZ '...'`, `UUID '...'`,
+  `JSONB '...'`, `BLOB 'hex'`, `INET '...'`, `ARRAY '...'` (covering every
+  `axion_schema::Value` variant).
+- Scalar functions (case-insensitive, arity checked): `id(x)` (node/edge id; also passes
+  through Int/Text/NULL), `label(v)`/`type(v)` (node/edge variable label as Text/NULL),
+  `coalesce(a, ...)`, `lower(t)`, `upper(t)`, `length(t|blob|array)`, `abs(n)`, `round(n)`,
+  `floor(n)`, `ceil(n)`.
+- Aggregates (allowed only in `RETURN`/`WITH` items and single-branch `ORDER BY`, never in
+  `WHERE`, `MATCH` properties, or mutation values; no nesting): `count(*)`, `count(expr)`
+  (non-null count), `sum(expr)`, `min(expr)`, `max(expr)`, `avg(expr)`. `SUM`/`AVG` require
+  numeric values; integer sums overflow-checked; `AVG` returns Float; empty/all-null
+  `SUM`/`MIN`/`MAX`/`AVG` return NULL; `COUNT` returns 0. `DISTINCT`, `GROUP BY`, and
+  `HAVING` are unsupported and fail closed.
+- Grouping is implicit Cypher-style: if any projection item contains an aggregate, rows are
+  grouped by every projection item without an aggregate (their values must be strictly
+  equal); with no grouping key and no input rows, one empty group is produced (so
+  `count(*)` is 0). An expression mixing an aggregate with a non-grouped value fails closed.
+- `NULL` propagates through arithmetic/concat/comparisons (`NULL` result), `WHERE` keeps
+  only `TRUE` (three-valued `AND`/`OR`/`NOT`); comparisons use strict typed equality and
+  cross-type numeric ordering (`Int`/`Float` only); arithmetic/type errors, division/modulo
+  by zero, non-finite float results, and overflows fail closed.
+- Property access on a missing optional variable yields `NULL`; property access on a known
+  scalar variable fails validation.
+
+### Patterns, OPTIONAL MATCH, WITH, UNION, ordering
+
+- Patterns are linear paths with outgoing `->`, incoming `<-`, or undirected `-` edges.
+  Labels/property maps are optional; pattern property maps accept literals only and match by
+  strict typed equality (`{k: NULL}` matches missing or null keys). Multiple labels or
+  duplicate property keys fail closed. Reusing a variable for both node and edge fails.
+- Linear matching iterates nodes in ascending `GraphId` order and edges in ascending edge-id
+  order. Repeated variables enforce same-element equality (cycles/self-loops work); parallel
+  edges emit separate rows; an undirected self-loop is emitted once. `MATCH` joins with
+  bindings already present from earlier clauses.
+- `OPTIONAL MATCH pattern [WHERE ...]` keeps the input row with new pattern variables bound
+  to `NULL` when no match (after the optional `WHERE`) exists. A later `MATCH` on a `NULL`
+  variable produces no matches.
+- `WITH items [WHERE ...]` projects/aggregates rows into a new scope. Bare node/edge
+  variables preserve their graph binding (so a following `MATCH` can continue from them);
+  every non-bare-variable `WITH` item requires `AS alias`; duplicate output names fail.
+  `WITH` has no `ORDER BY`/`LIMIT`/`OFFSET` (fail closed).
+- `RETURN var` and `id(var)` project element ids as `Int`/`Text`; `var.prop` projects the
+  property or `NULL`; expressions/functions/aggregates project their values. Columns are
+  named by alias or canonical expression text (`var`, `var.prop`, `id(var)`,
+  `count(...)` lowercase function names); duplicate column names fail closed unless aliased.
+- `UNION [ALL]` branches are evaluated independently and must have equal column counts;
+  output column names come from the first branch. `UNION` deduplicates by strict row value
+  equality (preserving first-seen order); `UNION ALL` concatenates; mixed chains associate
+  left-to-right.
+- `ORDER BY` uses `cmp_value` with `NULL`s last for both `ASC` and `DESC`; sorting is stable
+  with match/union order as tie-break. For a single branch it accepts aliases, output columns,
+  bound variables/properties/expressions, aggregate expressions (when the projection is
+  aggregated), and 1-based output column ordinals. For `UNION` it accepts only output column
+  names or 1-based ordinals. `LIMIT`/`OFFSET` are non-negative integer literals (either order,
+  each at most once, `LIMIT 0`/offset past end returns zero rows); `OFFSET` is applied before
+  `LIMIT`.
+- Variable-length edges `-[:LABEL*min..max]->` (also `*`, `*n`, `*n..`, `*..m`; defaults
+  `min=1`, `max=16`, absolute cap 16, `min>=1`, `max>=min`, otherwise fail closed) expand
+  into simple paths (never revisiting a node within that segment, so cycles are bounded and
+  safe). Matching is deterministic depth-first edge-id order; each path endpoint is emitted
+  separately (parallel edges create distinct paths) and the edge variable is rejected (only
+  endpoint nodes bind). Edge/node property filters apply to every traversed node/edge;
+  maximum `min..max` exceeded errors are parse-time. Unlimited `*` is still bounded by the
+  simple-path rule and cap 16. This is not general Cypher variable-length semantics (no
+  relationship lists or variable-length path values).
 
 ### `CALL GRAPH.<function>(...)` signatures
 
-Arguments are literal values only (no variables/expressions). Node ids are `Int` or
-non-empty `Text`; edge labels are `Text` or `NULL`; limits are non-negative `Int` or `NULL`.
+Arguments are literal values only. Node ids are `Int` or non-empty `Text`; edge labels are
+`Text` or `NULL`; limits are non-negative `Int` or `NULL`.
 
-- `CALL GRAPH.NEIGHBORS(node [, direction] [, edge_label] [, limit])` — `direction` is
-  `'OUT'` (default), `'IN'`, `'BOTH'`/`'UNDIRECTED'`, or `NULL`; distinct neighbors sorted
-  by id. Columns: `node`.
+- `CALL GRAPH.NEIGHBORS(node [, direction] [, edge_label] [, limit])` — direction
+  `'OUT'` (default), `'IN'`, `'BOTH'`/`'UNDIRECTED'`, or `NULL`; distinct neighbors sorted by
+  id. Columns: `node`.
 - `CALL GRAPH.SHORTEST_PATH(from, to [, edge_label])` — unweighted BFS shortest path.
   Columns: `nodes` (array of ids), `edges` (array of edge ids), `cost` (float); no path is
   one row of three `NULL`s.
-- `CALL GRAPH.PAGERANK([edge_label])` — default `PageRankConfig`; columns `node`, `score`
-  in descending score/id order.
+- `CALL GRAPH.PAGERANK([edge_label])` — default `PageRankConfig`; columns `node`, `score` in
+  descending score/id order.
 - `CALL GRAPH.TRIANGLES()` — no arguments; one row with column `triangles` (`Int`).
 
-Weighted paths, components, and node filters are only available through the typed
-`GraphQuery`/`Graph` APIs.
+### Mutations
 
-### Rust, facade, planner, and CLI APIs
+- `CREATE NODE <id> :<label> [{ props }]` — properties are constant expressions (no
+  variables/aggregates); uses `Graph::add_node` validation (duplicate id, empty label/key,
+  non-finite float, invalid id fail).
+- `CREATE EDGE <id> :<label> FROM <from> TO <to> [{ props }]` — requires both endpoint
+  nodes; same validation plus dangling endpoints fail.
+- `DELETE NODE <id> [CASCADE|DETACH]` — without `CASCADE`/`DETACH`, fails on incident edges;
+  with it, removes the node and incident edges atomically (`delete_node_cascade`).
+- `DELETE EDGE <id>` — fails if absent.
+- `SET NODE <id> { props }` / `SET EDGE <id> { props }` replace the full property map;
+  `SET NODE <id> :<label>` (or `SET EDGE ...`) changes the label; both may be combined.
+  Endpoints are immutable; changing them is unsupported (replace delete/create).
+- `SET`/`CREATE` property expressions must be constant (fail validation if they reference
+  variables or aggregates); execution re-validates graph ids/properties via the typed
+  `Graph` APIs. SQL-level failures (parse/type/function/transaction state) are
+  `GraphError::Sql`; graph-level mutation validation errors propagate the typed
+  `GraphError` variants.
+- Every mutation statement returns columns `operation`, `id` with one of `CREATE_NODE`,
+  `CREATE_EDGE`, `DELETE_NODE`, `DELETE_EDGE`, `SET_NODE`, `SET_EDGE` and the original id.
+- Graph mutations are not SQL-table mutations and do not enter SQL WAL/transactions. The
+  facade/shared graph service persists the `graph.snap` sidecar atomically after committed
+  mutations (autocommit statement/script success or explicit `COMMIT`); transaction
+  statements do not save until commit, and rollback/closed memory handles leave no sidecar.
 
-- `axion_graph::execute_graph_sql(&mut Graph, sql) -> GraphResult<GraphSqlResult>`;
-  `GraphSqlResult { columns: Vec<String>, rows: Vec<Vec<Value>> }` with `column_names()`,
-  `into_query_result()`/`to_query_result()` (infers `ColumnType` from the first non-null
-  value per column; all-null/empty defaults to `Text`; uses `ScanPlan::FullTableScan`).
-- `axion_graph::plan_graph_sql(sql) -> GraphSqlPlan` never executes and never errors:
-  supported `MATCH`/`CALL GRAPH` statements route to `Graph` via `GraphCapability::plan`
-  (MATCH maps to new `GraphOperation::Match` / algorithm `pgq-pattern-match`; CALL maps to
-  `Neighbors`/`ShortestPath`/`PageRank`/`TriangleCount`), while non-graph SQL and malformed
-  or unsupported graph-prefixed SQL return `GraphSqlRoute::RowFallback` with a `Row`
-  backend, no hint, and diagnostic messages. The row backend remains responsible for
-  relational SQL and will reject unsupported property-graph syntax if it reaches it.
-- Facade (`feature = "graph"`): `Axion::execute_graph_sql(&mut self, sql)` returns
-  `GraphSqlResult`, `Axion::plan_graph_sql(&self, sql)` returns `GraphSqlPlan`; both enforce
-  profile `graph` (`CapabilityNotEnabled("graph")`) and closed-handle checks. Queries are
-  read-only and do not save the sidecar; use `graph_mut()` for mutations then call
-  `save_graph()` to persist `graph.snap`.
-- CLI: `axion graph query --data-dir <dir> --sql <sql> [--profile <list>]` opens the data
-  dir (default profile `graph`, loading `graph.snap`), executes one read-only statement, and
-  prints a tab-separated header plus rows (`NULL` as `NULL`, text quoted). `axion graph plan
-  --sql <sql>` prints the planner route/backend/algorithm/reason/columns/diagnostics.
-  PGWire/HTTP SQL routing for graph statements is not wired yet.
+### Transactions
+
+- `BEGIN [GRAPH] [TRANSACTION]` starts an explicit graph transaction (fails if one is
+  already active); `COMMIT [GRAPH] [TRANSACTION]` commits (fails without active txn or when
+  aborted); `ROLLBACK [GRAPH] [TRANSACTION]` restores the base snapshot (fails without
+  active txn).
+- `SAVEPOINT [GRAPH] name` requires an active transaction and rejects duplicate names;
+  `ROLLBACK [GRAPH] TO [SAVEPOINT] name` restores that snapshot and discards later
+  savepoints; `RELEASE [GRAPH] [SAVEPOINT] name` discards the named and later savepoints.
+- Transaction control statements return column `status` with `BEGIN`, `COMMIT`, `ROLLBACK`,
+  `SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`, or `RELEASE_SAVEPOINT`.
+- On successful `COMMIT`, `GraphSqlScriptResult.mutated` is true only when committed graph
+  data differs from the transaction base; rollback reports false. Transaction state is not
+  encoded in snapshots (a decoded graph is never in a transaction). The server/routes use
+  `BEGIN GRAPH`/`COMMIT GRAPH`/`ROLLBACK GRAPH` (or plain `BEGIN`/`COMMIT`/`ROLLBACK` once
+  a graph transaction is active) so SQL-engine transaction syntax is not hijacked.
+
+### Prepared/normalized plans and planner hook
+
+- `prepare_graph_sql(sql) -> PreparedGraphSql` parses, validates, resolves all clauses,
+  and computes deterministic normalized SQL (single-space token rendering, comments removed,
+  canonical quoting). `PreparedGraphSql::{normalized_sql, statement_count, is_mutating,
+  is_read_only, plan, execute, execute_script}` execute without re-parsing.
+- `plan_graph_sql(sql)` / `plan_prepared_graph_sql(&prepared)` return `GraphSqlPlan` with
+  existing route/backend/algorithm/columns/hint fields plus `mutating`, `statement_count`,
+  `normalized_sql`, and per-statement `GraphSqlPlanStatement { kind, mutating, columns,
+  hint }`. Supported graph SQL routes to `Graph` via `GraphCapability::plan`; multi-statement
+  scripts use the `Script` operation (`pgq-script`), transaction control maps to
+  `GraphOperation::Transaction` (`graph-transaction-control`), mutations map to
+  Add/Update/Delete Node/Edge hints (`btreemap-store-csr-invalidation`), and `MATCH`
+  queries map to `pgq-pattern-match`. Non-graph SQL and malformed/unsupported graph SQL
+  return `RowFallback` with diagnostics and no hint.
+- `is_graph_sql(sql)` is the conservative frontend detector (graph statement anywhere in
+  a script, or transaction control carrying `GRAPH`); `is_transaction_control(sql)` is used
+  only while a graph transaction is active; `graph_sql_is_write(sql)` is true when the
+  script parses and contains a mutation (or fails to parse, fail-closed for read-only).
+
+### Unsupported / fail-closed forms
+
+The parser rejects (with `GraphError::Sql` or planner `RowFallback` diagnostics) full
+Cypher/SQL/PGQ features including: pattern-level `MATCH ... SET/DELETE/DETACH`, `MERGE`,
+`CREATE` node/edge pattern syntax other than the explicit forms above, `UNLOAD`/`LOAD`,
+`GROUP BY`/`HAVING`/`DISTINCT` (including `DISTINCT` aggregates or `RETURN DISTINCT`),
+`CASE`, `IN`, `LIKE`, `BETWEEN`, subqueries, parameters (`$n`; SQL HTTP substitutes its
+own params before dispatch), `ORDER BY` on `WITH`, multiple labels per element, chained
+property access, nested aggregates, `EXISTS`/shortest-path pattern functions, graph
+transactions combined with SQL-table transactions, weighted `CALL` paths, and components
+or node-filter traversal SQL. Non-graph SQL is left to the row backend.
 
 ## Facade, manifest, and compiler integration
 
@@ -234,21 +361,26 @@ Weighted paths, components, and node filters are only available through the type
   CRC32C format and atomic HAL save. `open_with_profile(..., "graph")` loads the sidecar if
   present (corrupt snapshots fail open closed); `save_graph()` writes it atomically;
   `reopen()` reloads it (or resets to empty when `graph` is not enabled). `checkpoint()`
-  persists only the SQL engine — call `save_graph()` for graph durability, and note unsaved
-  mutations are discarded on `reopen`. Memory handles start empty and `save_graph()` returns
-  `MemoryBackendNotPersistent`.
+  persists only the SQL engine; graph SQL commits autosave the sidecar, while typed
+  `graph_mut()` mutations still require `save_graph()` (unsaved typed mutations are
+  discarded on `reopen`). Memory handles start empty and `save_graph()` returns
+  `MemoryBackendNotPersistent` (graph SQL mutations update memory without a sidecar).
 - **Facade APIs** (behind `feature = "graph"`, re-exported `axion::graph` = `axion_graph`):
   `Axion::graph() -> Result<&Graph, AxionError>`, `graph_mut()`, `save_graph()`,
   `graph_snapshot_path()`, `execute_graph_query(&GraphQuery) -> Result<GraphQueryResult,
   AxionError>`, `execute_graph_sql(&mut self, &str) -> Result<GraphSqlResult, AxionError>`,
-  `plan_graph_sql(&self, &str) -> Result<GraphSqlPlan, AxionError>`, and
-  `axion::{GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlResult, GraphSqlRoute}`.
+  `execute_graph_sql_script`, `prepare_graph_sql`, `plan_prepared_graph_sql`,
+  `execute_prepared_graph_sql(_script)`, `plan_graph_sql(&self, &str) -> Result<GraphSqlPlan,
+  AxionError>`, and `axion::{GraphQuery, GraphQueryResult, GraphSqlPlan, GraphSqlPlanStatement,
+  GraphSqlResult, GraphSqlRoute, PreparedGraphSql, GraphSqlService, GraphSidecar,
+  OsGraphSidecar}`.
   `GraphQuery` supports exactly: `Neighbors { node, direction, edge_label, node_filter, limit }`,
   `ShortestPath { from, to, edge_label, node_filter, weighted: Option<WeightSpec> }`,
   `PageRank { config, edge_label, node_filter }`, and `Triangles { node_filter }`. Results are
   `Nodes(Vec<GraphId>)`, `Path(Option<ShortestPath>)`, `PageRank(Vec<(GraphId, f64)>)`, and
-  `TriangleCount(u64)`. The typed API remains available alongside the bounded SQL/PGQ subset
-  (`MATCH ... RETURN ...` / `CALL GRAPH.<fn>(...)`) described above; graph SQL is read-only.
+  `TriangleCount(u64)`. The typed API remains available alongside the bounded SQL/PGQ
+  engine (queries, mutations, transactions, prepared plans) described above; mutations
+  require the profile `graph` capability and disk sidecars are auto-saved on commit.
 - **Manifest**: `axion_manifest::GraphDescriptor { name, snapshot_path, node_labels,
   edge_labels }` is stored in reserved `graph.<name>.*` extension keys (so v1 wire bytes and
   format version are unchanged); `AxionManifest::set_graph_descriptor` / `graph_descriptors`
@@ -260,26 +392,61 @@ Weighted paths, components, and node filters are only available through the type
   capability.
 - **Capability / planner slot**: `axion_graph::capability` provides `GraphCapability`
   (`CAPABILITY_NAME = "graph"`, `CAPABILITY_VERSION = 1`, `PLANNER_SLOT = "Graph"`) plus
-  `GraphOperation` descriptors (including `Match` for SQL/PGQ patterns),
-  `GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute` (`Graph`/`RowFallback`).
-  `GraphCapability::plan` routes native operations to the `Graph` backend with their
-  algorithm name; `plan_graph_sql` uses it to produce `GraphSqlPlan` for accepted
-  `MATCH`/`CALL GRAPH` statements and explicit `RowFallback` diagnostics otherwise.
-- **CLI**: `axion graph query --data-dir <dir> --sql <sql> [--profile <list>]` and `axion
-  graph plan --sql <sql>` (the CLI compiles the `graph` facade feature).
-
-How SQL/PGQ/planner plugs in next: (1) wire graph statements into PGWire/HTTP SQL routing
-and transaction visibility (currently embedded facade/CLI read-only only); (2) extend the
-bounded grammar (aggregation, projections/expressions, edge property filters in typed
-traversal options, weighted `CALL`); (3) persist graph sidecar updates alongside
-commit/schema events (or fold graph into WAL transactions) and refresh projections; (4)
-keep mutations on the typed API until the planner can own transaction/visibility semantics
-rather than faking SQL coverage.
+  `GraphOperation` descriptors (including `Match` for SQL/PGQ queries, `Transaction` and
+  `Script`, and mutation operations), `GraphPlanRequest`/`GraphPlanHint`, and `PlannerRoute`
+  (`Graph`/`RowFallback`). `GraphCapability::plan` routes native operations to the `Graph`
+  backend with their algorithm name; `plan_graph_sql`/`plan_prepared_graph_sql` use it to
+  produce `GraphSqlPlan` (with per-statement hints for scripts) for accepted graph SQL and
+  explicit `RowFallback` diagnostics otherwise.
+- **CLI**: `axion graph query|exec --data-dir <dir> --sql <sql> [--profile <list>]`
+  executes a graph SQL script (queries/mutations/transactions, printing every statement
+  result block) and auto-persists committed mutations for disk handles; `axion graph plan
+  --sql <sql>` prints planner route/backend/algorithm/columns/diagnostics.
+- **Facade mutation/transaction APIs**: `Axion::execute_graph_sql` accepts scripts and
+  returns the last result; `execute_graph_sql_script` returns all statement results;
+  `prepare_graph_sql`/`plan_prepared_graph_sql`/`execute_prepared_graph_sql`/
+  `execute_prepared_graph_sql_script` support prepared/normalized plans; disk handles
+  auto-save `graph.snap` after committed mutations (restoring in-memory state if a sidecar
+  save fails), memory handles update in memory only. `GraphSqlService` (with pluggable
+  `GraphSidecar`/`OsGraphSidecar`) is the shared graph backend installed into server
+  frontends and can be used directly.
+- **PGWire and SQL HTTP routing** (`server`/`sql-http` features + profile `graph`):
+  `AxionServer::from_axion` moves the loaded graph into `GraphSqlService` and installs it
+  as a hook on PGWire and SQL HTTP; `ServeConfig::with_graph_service` supports custom
+  shared services, and a `graph` profile without a configured service fails closed before
+  bind. Graph SQL is dispatched by prefix/script detection before the row engine:
+  PGWire handles simple and prepared/extended query paths (including active graph
+  transaction controls), and SQL HTTP exposes both graph dispatch on `POST /query` and a
+  dedicated `POST /graph/query` endpoint. Requests without a graph hook fail closed (SQL
+  HTTP `/graph/query` returns `403`/`42501`, graph SQL sent to `/query` falls through to the
+  row engine and is rejected as invalid SQL). Server-side policy:
+  - Read-only (`SqlHttpConfig::read_only`, `PgServerConfig::read_only`, or dynamic HA
+    read-only) denies mutating graph statements with `42501`.
+  - PGWire RBAC: `ReadOnly` sessions may execute read-only graph SQL/transactions but not
+    graph mutations (`42501`); `ReadWrite`/`Admin` may mutate. Table/index-scoped API keys
+    are denied graph SQL (`42501`); PostgreSQL auth (SCRAM/JWT/OIDC/LDAP/API keys), quotas,
+    audit, and QoS still apply around the hook.
+  - RLS/tenant/claim policies fail closed for graph SQL: if configured policies resolve to
+    any non-empty row filter for the session (or tenant policy requires a claim), graph SQL
+    is denied with `42501` rather than silently bypassing table RLS semantics. Graph data is
+    not mapped to SQL tables; implement graph-level filtering in the application.
+  - CLI `axion serve --profile server,graph` builds the same `GraphSqlService` with a
+    sidecar store (encrypted via `EncryptedEnv` when `data_key_*` is set) and installs it
+    on PGWire and optional SQL HTTP. Note: the standalone `axion graph query|exec` command
+    currently opens plaintext `graph.snap` only (no `data_key_*` option), so an encrypted
+    serve sidecar must be accessed through a key-aware embedding; plaintext serve/CLI
+    sidecars are interchangeable.
+  Limits: one shared graph backend per server (no per-session isolation; use one active
+  graph transaction at a time), graph transactions are separate from SQL-table
+  transactions, graph mutations are not WAL/HA/sync-replicated (only the local sidecar is
+  atomically rewritten), and HTTP graph Arrow export/`/query-arrow` remains SQL-table only
+  (`/graph/query` returns JSON rows).
 
 ## Verification and benchmark
 
 Tests in `crates/axion-graph/tests/` (plus facade `crates/axion/tests/graph.rs`,
-`crates/axion/tests/profiles.rs`, compiler/manifest graph tests):
+`crates/axion/tests/graph_server.rs`, `crates/axion/tests/profiles.rs`, compiler/manifest
+graph tests):
 
 
 - `graph.rs`: validation/updates, label/property filters/limits, neighbor/CSR ordering,
@@ -293,12 +460,25 @@ Tests in `crates/axion-graph/tests/` (plus facade `crates/axion/tests/graph.rs`,
   corruption, repair, and missing-path fail-closed checks.
 - `pgq.rs` (crates/axion-graph/tests): MATCH directions/labels/property filters/multihop/
   cycles/self-loops/parallel edges, WHERE operators and NULL three-valued logic, ORDER
-  BY/LIMIT deterministic ordering, all `Value` variants, `CALL GRAPH` algorithms, parser/
-  unsupported-form fail-closed errors, injection-like string literals, `GraphSqlResult`
-  conversion, and planner Graph/RowFallback routing diagnostics. Facade `crates/axion/tests/
-  graph.rs` covers SQL queries/planning, read-only rejection, capability gating, and
-  reopened-sidecar queries; `crates/axion-cli/tests/graph_cli.rs` covers `axion graph
-  query`/`plan`, CLI errors, and profile gating.
+  BY/LIMIT/OFFSET deterministic ordering, all `Value` variants, `CALL GRAPH` algorithms,
+  parser/unsupported-form fail-closed errors, injection-like string literals, `GraphSqlResult`
+  conversion, and planner Graph/RowFallback routing diagnostics.
+- `pgq_wave6.rs` (crates/axion-graph/tests): comments/quoted identifiers/multi-statement
+  scripts and atomicity, scalar expressions/functions/typed literals/typed errors, implicit
+  grouping/empty aggregates, OPTIONAL MATCH/WITH node+scalar projections/UNION [ALL],
+  variable-length simple paths/cap/cycle safety, mutation validation/all Value variants/
+  DELETE cascade/SET, transaction abort/savepoints/script rollback, prepared normalized plans,
+  and planner statement metadata.
+- `crates/axion/tests/graph.rs`: facade SQL queries/mutations/transactions/prepared plans,
+  auto-saved sidecar persistence/reopen, capability gating, corrupt/tampered sidecar
+  fail-closed, memory-handle behavior, and `GraphSqlService` read-only/save-failure rollback.
+- `crates/axion/tests/graph_server.rs` (feature `graph`+`server`): real TCP PGWire graph
+  queries/mutations/transactions, SQL HTTP `/query` + `/graph/query`, sidecar persistence
+  after stop/reopen, auth token/read-only `42501`, PGWire RBAC/read_only/RLS fail-closed,
+  and graph-disabled fail-closed behavior.
+- `crates/axion-cli/tests/graph_cli.rs`/`serve_cli.rs`: `axion graph query|exec|plan`,
+  mutations/transactions/persistence, and `axion serve --profile server,graph` routing and
+  sidecar persistence.
 
 `examples/graph_bench.rs` is an edge measurement example (wall-clock timers only for
 reporting). Sample release run (`cargo run --release -p axion-graph --example graph_bench
@@ -318,19 +498,29 @@ These are single-threaded results on the development machine and are indicative 
 
 ## Limits (honest)
 
-- In-memory, single-threaded, explicit mutation; no MVCC/transactions, concurrency, or
-  isolation semantics.
+- In-memory, single-threaded graph store with explicit base-snapshot transactions/savepoints
+  and one active transaction at a time; no MVCC, concurrent writers, per-session isolation,
+  or crash recovery of uncommitted graph transactions.
 - Any mutation followed by a query rebuilds all CSR/label caches lazily in O(V + E); there is
   no incremental CSR maintenance. Bulk loading should add all nodes/edges first, then query.
 - No secondary property indexes/zone maps beyond the optional node filters, snapshot
-  format, and bounded SQL/PGQ parser; graph SQL matching scans nodes/edges deterministically
-  (O(pattern hops x edges)) rather than using CSRs, and supports only the read-only subset
-  documented above (no mutations, aggregation, DDL/DML, weighted paths, or PGWire/HTTP
-  routing). There is no full Cypher/PGQ implementation.
-- Facade graph state is not transactional with SQL tables/transactions; it is an explicit
-  in-memory `Graph` with a separate `graph.snap` sidecar written on `save_graph()` and reloaded
-  on open/reopen (no automatic save on mutation/checkpoint, no sidecar for `open_memory`), and
-  mapping SQL `Value` rows to graph records is manual via `graph_mut()`.
+  format, and bounded SQL/PGQ engine; graph SQL matching scans nodes/edges deterministically
+  (O(pattern hops x edges); variable-length simple paths are bounded by cap 16 and simple
+  node paths) rather than using CSRs. There is no full Cypher/PGQ, no joins between graph
+  SQL and SQL tables, and no graph DDL. Aggregations/UNION/ORDER BY materialize in memory.
+- Graph SQL scripts outside a transaction are atomic and facade/server auto-save the sidecar
+  after committed mutations; inside an active graph transaction, sidecar persistence waits
+  for `COMMIT` (memory handles have no sidecar). Graph state is not transactional with SQL
+  tables/SQL transactions; graph mutations are not WAL/HA/sync replicated, not included in
+  SQL backups/checkpoints, and not exposed through `/query-arrow` (JSON only). Server graph
+  state is one shared backend across sessions; closing a connection does not auto-rollback
+  an active graph transaction (send `ROLLBACK`/`ROLLBACK GRAPH`), and only one graph
+  transaction should be active at a time.
+- SQL HTTP `/graph/query` and graph hook dispatch are gated by the `graph` profile/hook;
+  without the hook graph SQL is rejected by the row engine. RLS/tenant policies are not
+  applied row-wise to graph nodes/edges; graph SQL fails closed for sessions with
+  applicable SQL row/tenant policies. Typed `GraphQuery`/algorithms still lack edge-property
+  filters and weighted `CALL` paths remains unavailable in SQL.
 - Snapshots are whole-graph in-memory encode/decode; large graphs must fit in memory.
 - PageRank uses `f64` single-threaded accumulation (deterministic for a fixed build/platform
   but not a cross-platform bit-exact guarantee against different optimizer/FMA behavior).

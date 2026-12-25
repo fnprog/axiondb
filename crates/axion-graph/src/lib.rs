@@ -24,8 +24,10 @@ pub use capability::{
 pub use error::{GraphError, GraphResult};
 pub use graph::{Graph, GraphStats};
 pub use pgq::{
-    execute_sql as execute_graph_sql, plan_graph_sql, GraphSqlPlan, GraphSqlResult,
-    GraphSqlRoute,
+    execute_sql as execute_graph_sql, execute_sql_script as execute_graph_sql_script,
+    graph_sql_is_write, is_graph_sql, is_transaction_control, plan_graph_sql, plan_prepared_graph_sql, prepare_graph_sql,
+    GraphSqlPlan, GraphSqlPlanStatement, GraphSqlResult, GraphSqlRoute, GraphSqlScriptResult,
+    PreparedGraphSql,
 };
 pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
 pub use types::{

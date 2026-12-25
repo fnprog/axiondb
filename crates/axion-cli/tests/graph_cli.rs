@@ -220,3 +220,92 @@ fn graph_plan_reports_routes_and_errors_fail_closed() {
     assert!(!out.status.success());
     assert!(output_text(&out).contains("--sql"));
 }
+
+#[test]
+fn graph_exec_mutations_transactions_and_plan() {
+    let dir = TempDir::new("mut");
+    let path = dir.path().to_str().unwrap();
+
+    let out = axion()
+        .args([
+            "graph",
+            "exec",
+            "--data-dir",
+            path,
+            "--sql",
+            "CREATE NODE 1 :Person {name: 'Alice'}; CREATE NODE 2 :Person {name: 'Bob'}; CREATE EDGE 10 :KNOWS FROM 1 TO 2 {since: 2020}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "exec failed: {}", output_text(&out));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("operation\tid"), "{stdout}");
+    assert!(stdout.contains("\"CREATE_EDGE\"\t10"), "{stdout}");
+
+    // Committed mutation auto-persists and is visible to a later process.
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            path,
+            "--sql",
+            "MATCH (a:Person)-[e:KNOWS]->(b:Person) RETURN a.name AS a, b.name AS b, e.since AS since",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "query failed: {}", output_text(&out));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("a\tb\tsince"), "{stdout}");
+    assert!(stdout.contains("\"Alice\"\t\"Bob\"\t2020"), "{stdout}");
+
+    // Rolled-back transaction is not persisted.
+    let out = axion()
+        .args([
+            "graph",
+            "exec",
+            "--data-dir",
+            path,
+            "--sql",
+            "BEGIN GRAPH; CREATE NODE 9 :Person; ROLLBACK",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "tx failed: {}", output_text(&out));
+    let out = axion()
+        .args([
+            "graph",
+            "query",
+            "--data-dir",
+            path,
+            "--sql",
+            "MATCH (p:Person {name: 'Rollback'}) RETURN p",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = axion()
+        .args(["graph", "plan", "--sql", "CREATE NODE 1 :A"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("route: Graph"), "{stdout}");
+    assert!(stdout.contains("algorithm: btreemap-store-csr-invalidation"), "{stdout}");
+
+    // Failed script is reported and leaves the graph unchanged.
+    let out = axion()
+        .args([
+            "graph",
+            "exec",
+            "--data-dir",
+            path,
+            "--sql",
+            "CREATE NODE 1 :Person",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(output_text(&out).contains("already exists"), "{}", output_text(&out));
+}

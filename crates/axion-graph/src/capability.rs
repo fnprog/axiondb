@@ -20,6 +20,8 @@ pub enum GraphOperation {
     AddEdge,
     UpdateEdge,
     DeleteEdge,
+    Transaction,
+    Script,
     Match,
     Neighbors,
     Bfs,
@@ -42,6 +44,8 @@ impl GraphOperation {
         GraphOperation::AddEdge,
         GraphOperation::UpdateEdge,
         GraphOperation::DeleteEdge,
+        GraphOperation::Transaction,
+        GraphOperation::Script,
         GraphOperation::Match,
         GraphOperation::Neighbors,
         GraphOperation::Bfs,
@@ -64,6 +68,8 @@ impl GraphOperation {
             GraphOperation::AddEdge => "add_edge",
             GraphOperation::UpdateEdge => "update_edge",
             GraphOperation::DeleteEdge => "delete_edge",
+            GraphOperation::Transaction => "transaction",
+            GraphOperation::Script => "script",
             GraphOperation::Match => "match",
             GraphOperation::Neighbors => "neighbors",
             GraphOperation::Bfs => "bfs",
@@ -153,6 +159,8 @@ impl GraphCapability {
             GraphOperation::StrongComponents => "kosaraju-scc",
             GraphOperation::PageRank => "pagerank",
             GraphOperation::TriangleCount => "degree-oriented-triangle-count",
+            GraphOperation::Transaction => "graph-transaction-control",
+            GraphOperation::Script => "pgq-script",
             GraphOperation::AddNode
             | GraphOperation::UpdateNode
             | GraphOperation::DeleteNode
