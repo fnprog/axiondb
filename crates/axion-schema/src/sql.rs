@@ -4144,6 +4144,222 @@ fn table_filter_predicates(table: &str, filters: &[RowFilter]) -> Vec<Predicate>
         .collect()
 }
 
+fn mark_schema_column(
+    schema: &TableSchema,
+    name: &str,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    match schema.column_index(name) {
+        Some(idx) => {
+            needed.insert(idx);
+            true
+        }
+        None => false,
+    }
+}
+
+fn collect_scalar_columns(
+    schema: &TableSchema,
+    arg: &ScalarArg,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    match arg {
+        ScalarArg::Column(name) => mark_schema_column(schema, name, needed),
+        ScalarArg::Literal(_) | ScalarArg::Param(_) => true,
+        ScalarArg::Scalar { args, .. } => args
+            .iter()
+            .all(|arg| collect_scalar_columns(schema, arg, needed)),
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            collect_scalar_columns(schema, left, needed)
+                && collect_scalar_columns(schema, right, needed)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            collect_scalar_columns(schema, left, needed)
+                && collect_scalar_columns(schema, right, needed)
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => collect_scalar_columns(schema, expr, needed),
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|expr| collect_scalar_columns(schema, expr, needed))
+                && whens.iter().all(|(when, then)| {
+                    collect_scalar_columns(schema, when, needed)
+                        && collect_scalar_columns(schema, then, needed)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|expr| collect_scalar_columns(schema, expr, needed))
+        }
+        ScalarArg::Like {
+            expr, pattern, ..
+        } => {
+            collect_scalar_columns(schema, expr, needed)
+                && collect_scalar_columns(schema, pattern, needed)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            collect_scalar_columns(schema, expr, needed)
+                && values
+                    .iter()
+                    .all(|value| collect_scalar_columns(schema, value, needed))
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            collect_scalar_columns(schema, expr, needed)
+                && collect_scalar_columns(schema, low, needed)
+                && collect_scalar_columns(schema, high, needed)
+        }
+    }
+}
+
+fn collect_predicate_columns(
+    schema: &TableSchema,
+    pred: &Predicate,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    match pred {
+        Predicate::Const(_) => true,
+        Predicate::Cmp { col, .. }
+        | Predicate::IsNull { col, .. }
+        | Predicate::IsBool { col, .. }
+        | Predicate::Like { col, .. }
+        | Predicate::InList { col, .. }
+        | Predicate::Between { col, .. } => mark_schema_column(schema, col, needed),
+        Predicate::CmpColumn { left, right, .. } => {
+            mark_schema_column(schema, left, needed)
+                && mark_schema_column(schema, right, needed)
+        }
+        Predicate::ScalarCmp { args, .. } => args
+            .iter()
+            .all(|arg| collect_scalar_columns(schema, arg, needed)),
+        Predicate::And(subs) | Predicate::Or(subs) => subs
+            .iter()
+            .all(|sub| collect_predicate_columns(schema, sub, needed)),
+        Predicate::Not(sub) => collect_predicate_columns(schema, sub, needed),
+        Predicate::ExprBool { expr } => collect_scalar_columns(schema, expr, needed),
+        Predicate::InSubquery { .. } | Predicate::CmpSubquery { .. } | Predicate::Exists { .. } => {
+            false
+        }
+    }
+}
+
+fn collect_key_expr_columns(
+    schema: &TableSchema,
+    key: &KeyExpr,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    match key {
+        KeyExpr::Column(name) => mark_schema_column(schema, name, needed),
+        KeyExpr::Ordinal(_) => true,
+        KeyExpr::Scalar { args, .. } => args
+            .iter()
+            .all(|arg| collect_scalar_columns(schema, arg, needed)),
+        KeyExpr::Expr(expr) => collect_scalar_columns(schema, expr, needed),
+    }
+}
+
+fn collect_having_columns(
+    schema: &TableSchema,
+    pred: &HavingPred,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    let mark_func_arg = |func: &WindowFunc, needed: &mut BTreeSet<usize>| match func.arg() {
+        Some(name) => mark_schema_column(schema, name, needed),
+        None => true,
+    };
+    match pred {
+        HavingPred::AggCmp { func, .. } | HavingPred::AggIsNull { func, .. } => {
+            mark_func_arg(func, needed)
+        }
+        HavingPred::Cmp { col, .. }
+        | HavingPred::IsNull { col, .. }
+        | HavingPred::Like { col, .. } => mark_schema_column(schema, col, needed),
+    }
+}
+
+fn collect_select_item_columns(
+    schema: &TableSchema,
+    item: &SelectItem,
+    needed: &mut BTreeSet<usize>,
+) -> bool {
+    match item {
+        SelectItem::Column { name, .. } => mark_schema_column(schema, name, needed),
+        SelectItem::Aggregate { func, .. } => match func.arg() {
+            Some(name) => mark_schema_column(schema, name, needed),
+            None => true,
+        },
+        SelectItem::Scalar { args, .. } => args
+            .iter()
+            .all(|arg| collect_scalar_columns(schema, arg, needed)),
+        SelectItem::Expr { expr, .. } => collect_scalar_columns(schema, expr, needed),
+        SelectItem::Window { expr, .. } => {
+            let arg_ok = match expr.func.arg() {
+                Some(name) => mark_schema_column(schema, name, needed),
+                None => true,
+            };
+            arg_ok
+                && expr
+                    .partition_by
+                    .iter()
+                    .all(|name| mark_schema_column(schema, name, needed))
+                && expr
+                    .order_by
+                    .iter()
+                    .all(|(name, _)| mark_schema_column(schema, name, needed))
+        }
+    }
+}
+
+/// Returns the minimal set of source columns needed by a simple single-table
+/// SELECT, or `None` when every column must be decoded (SELECT *, unresolved
+/// names, or subqueries).
+fn projected_columns_for_select(
+    schema: &TableSchema,
+    projection: &Projection,
+    predicates: &[Predicate],
+    group_by: &[KeyExpr],
+    having: &[HavingPred],
+    order_by: &[(KeyExpr, bool)],
+) -> Option<Vec<usize>> {
+    let mut needed = BTreeSet::new();
+    let projection_ok = match projection {
+        Projection::All => false,
+        Projection::Columns(names) => names
+            .iter()
+            .all(|name| mark_schema_column(schema, name, &mut needed)),
+        Projection::Items(items) => items
+            .iter()
+            .all(|item| collect_select_item_columns(schema, item, &mut needed)),
+    };
+    if !projection_ok {
+        return None;
+    }
+    let ok = predicates
+        .iter()
+        .all(|pred| collect_predicate_columns(schema, pred, &mut needed))
+        && group_by
+            .iter()
+            .all(|key| collect_key_expr_columns(schema, key, &mut needed))
+        && having
+            .iter()
+            .all(|pred| collect_having_columns(schema, pred, &mut needed))
+        && order_by
+            .iter()
+            .all(|(key, _)| collect_key_expr_columns(schema, key, &mut needed));
+    if !ok {
+        return None;
+    }
+    Some(needed.into_iter().collect())
+}
+
 fn bool_is_match(cell: &Value, value: bool) -> bool {
     matches!(cell, Value::Bool(b) if *b == value)
 }
@@ -7291,6 +7507,7 @@ impl<E: Environment> TableEngine<E> {
         &self,
         schema: &TableSchema,
         bound: &[BoundPred],
+        selected: Option<&[usize]>,
     ) -> Result<(Vec<Vec<Value>>, ScanPlan), SchemaError> {
         #[derive(Default)]
         struct ColBounds {
@@ -7403,7 +7620,7 @@ impl<E: Environment> TableEngine<E> {
             collect_narrowing(p, &mut bounds);
         }
         if bounds.is_empty() {
-            let rows = self.scan_table_by_schema(schema)?;
+            let rows = self.scan_rows_by_schema(schema, selected)?;
             return Ok((rows, ScanPlan::FullTableScan));
         }
 
@@ -7576,25 +7793,39 @@ impl<E: Environment> TableEngine<E> {
 
         match best.1 {
             AccessPath::PkEq(val) => {
-                let rows = match self.get_by_pk_by_schema(schema, &val)? {
+                let row = match selected {
+                    Some(selected) => {
+                        self.get_by_pk_by_schema_projected(schema, &val, selected)?
+                    }
+                    None => self.get_by_pk_by_schema(schema, &val)?,
+                };
+                let rows = match row {
                     Some(r) => vec![r],
                     None => Vec::new(),
                 };
                 Ok((rows, ScanPlan::PrimaryKeyLookup))
             }
             AccessPath::PkRange { lower, upper } => {
-                let rows = self.lookup_by_pk_range_by_schema(
-                    schema,
-                    lower.as_ref().map(|(v, inc)| (v, *inc)),
-                    upper.as_ref().map(|(v, inc)| (v, *inc)),
-                )?;
+                let lower = lower.as_ref().map(|(v, inc)| (v, *inc));
+                let upper = upper.as_ref().map(|(v, inc)| (v, *inc));
+                let rows = match selected {
+                    Some(selected) => self.lookup_by_pk_range_by_schema_projected(
+                        schema, lower, upper, selected,
+                    )?,
+                    None => self.lookup_by_pk_range_by_schema(schema, lower, upper)?,
+                };
                 Ok((rows, ScanPlan::PrimaryKeyRangeScan))
             }
             AccessPath::IndexEq { col_idx, val } => {
                 let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
                     SchemaError::CorruptCatalog("index disappeared during planning".to_string())
                 })?;
-                let rows = self.lookup_by_index_by_schema(schema, idx_def.id, &val)?;
+                let rows = match selected {
+                    Some(selected) => self.lookup_by_index_by_schema_projected(
+                        schema, idx_def.id, &val, selected,
+                    )?,
+                    None => self.lookup_by_index_by_schema(schema, idx_def.id, &val)?,
+                };
                 Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())))
             }
             AccessPath::IndexRange {
@@ -7605,18 +7836,33 @@ impl<E: Environment> TableEngine<E> {
                 let idx_def = schema.index_for_column(col_idx).ok_or_else(|| {
                     SchemaError::CorruptCatalog("index disappeared during planning".to_string())
                 })?;
-                let rows = self.lookup_by_index_range_by_schema(
-                    schema,
-                    idx_def.id,
-                    lower.as_ref().map(|(v, inc)| (v, *inc)),
-                    upper.as_ref().map(|(v, inc)| (v, *inc)),
-                )?;
+                let lower = lower.as_ref().map(|(v, inc)| (v, *inc));
+                let upper = upper.as_ref().map(|(v, inc)| (v, *inc));
+                let rows = match selected {
+                    Some(selected) => self.lookup_by_index_range_by_schema_projected(
+                        schema, idx_def.id, lower, upper, selected,
+                    )?,
+                    None => {
+                        self.lookup_by_index_range_by_schema(schema, idx_def.id, lower, upper)?
+                    }
+                };
                 Ok((rows, ScanPlan::IndexRangeScan(idx_def.name.clone())))
             }
             AccessPath::FullScan => {
-                let rows = self.scan_table_by_schema(schema)?;
+                let rows = self.scan_rows_by_schema(schema, selected)?;
                 Ok((rows, ScanPlan::FullTableScan))
             }
+        }
+    }
+
+    fn scan_rows_by_schema(
+        &self,
+        schema: &TableSchema,
+        selected: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        match selected {
+            Some(selected) => self.scan_table_by_schema_projected(schema, selected),
+            None => self.scan_table_by_schema(schema),
         }
     }
 
@@ -7707,10 +7953,18 @@ impl<E: Environment> TableEngine<E> {
             .filter(|predicate| !is_inner_bindable(&columns, predicate))
             .collect();
         let bound = bind_predicates_joined(&columns, &bindable, &funcs)?;
+        let selected = projected_columns_for_select(
+            schema,
+            &projection,
+            &optimized_predicates,
+            group_by,
+            having,
+            order_by,
+        );
         let candidates = if always_false {
             Vec::new()
         } else {
-            self.fetch_candidates(schema, &bound)?.0
+            self.fetch_candidates(schema, &bound, selected.as_deref())?.0
         };
         let mut matched: Vec<Vec<Value>> = Vec::new();
         if !always_false {
@@ -10516,13 +10770,21 @@ impl<E: Environment> TableEngine<E> {
                 // Validate the original predicate tree first so simplification
                 // never hides a bad column/type error.
                 let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let selected = projected_columns_for_select(
+                    &schema,
+                    &projection,
+                    &effective_predicates,
+                    &[],
+                    &[],
+                    &order_by,
+                );
                 let (optimized_predicates, always_false) =
                     self.single_table_optimized_predicates(effective_predicates);
                 let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
                 let (candidates, plan) = if always_false {
                     (Vec::new(), ScanPlan::EmptyResult)
                 } else {
-                    self.fetch_candidates(&schema, &bound)?
+                    self.fetch_candidates(&schema, &bound, selected.as_deref())?
                 };
 
                 let mut matched: Vec<Vec<Value>> = if bound.is_empty() {
@@ -10712,7 +10974,7 @@ impl<E: Environment> TableEngine<E> {
                 let (candidates, _) = if optimized_false {
                     (Vec::new(), ScanPlan::EmptyResult)
                 } else {
-                    self.fetch_candidates(&schema, &bound)?
+                    self.fetch_candidates(&schema, &bound, None)?
                 };
                 let mut updates = Vec::new();
                 for old_row in candidates {
@@ -10752,7 +11014,7 @@ impl<E: Environment> TableEngine<E> {
                 let (candidates, _) = if optimized_false {
                     (Vec::new(), ScanPlan::EmptyResult)
                 } else {
-                    self.fetch_candidates(&schema, &bound)?
+                    self.fetch_candidates(&schema, &bound, None)?
                 };
                 let mut to_delete: Vec<Vec<Value>> = Vec::new();
                 for row in candidates {

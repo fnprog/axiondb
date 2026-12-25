@@ -17,10 +17,10 @@ use crate::codec::{
     catalog_mv_row_bounds, catalog_mv_row_key, catalog_mv_row_prefix, catalog_next_id_key,
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
-    column_stats_key, decode_row, encode_key_value, encode_key_value_into, encode_row,
-    encoded_value_len, history_key, history_scan_bounds, history_seq_key, history_table_bounds,
-    index_scan_bounds, non_unique_index_prefix_bounds, prefix_end, row_key, row_key_into,
-    row_scan_bounds, table_stats_key, unique_index_key,
+    column_stats_key, decode_row, decode_row_projected, encode_key_value, encode_key_value_into,
+    encode_row, encoded_value_len, history_key, history_scan_bounds, history_seq_key,
+    history_table_bounds, index_scan_bounds, non_unique_index_prefix_bounds, prefix_end, row_key,
+    row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
@@ -383,6 +383,36 @@ fn decode_row_for_schema(
     }
     values.resize(schema.columns.len(), Value::Null);
     Ok(values)
+}
+
+fn decode_row_for_schema_projected(
+    schema: &TableSchema,
+    bytes: &[u8],
+    selected: &[usize],
+) -> Result<Vec<Value>, SchemaError> {
+    if bytes.len() >= 4 {
+        let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if count > schema.columns.len() {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "row has {} columns but table \"{}\" has {}",
+                count,
+                schema.name,
+                schema.columns.len()
+            )));
+        }
+    }
+    decode_row_projected(bytes, selected, schema.columns.len())
+}
+
+fn decode_row_for_schema_selected(
+    schema: &TableSchema,
+    bytes: &[u8],
+    selected: Option<&[usize]>,
+) -> Result<Vec<Value>, SchemaError> {
+    match selected {
+        Some(selected) => decode_row_for_schema_projected(schema, bytes, selected),
+        None => decode_row_for_schema(schema, bytes),
+    }
 }
 
 fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Vec<u8> {
@@ -1819,7 +1849,11 @@ impl<E: Environment> TableEngine<E> {
         if let Some(schema) = self.table_schema(name)? {
             return Ok(schema);
         }
-        if self.store.get(&catalog_mv_key(name))?.is_some() {
+        if self
+            .store
+            .get_with::<(), SchemaError, _>(&catalog_mv_key(name), |_| Ok(()))?
+            .is_some()
+        {
             return Err(SchemaError::ParseError(format!(
                 "\"{name}\" is a materialized view, not a table; use DROP/REFRESH MATERIALIZED VIEW or query it with SELECT"
             )));
@@ -1828,10 +1862,9 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub(crate) fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, SchemaError> {
-        match self.store.get(&catalog_table_key(name))? {
-            Some(bytes) => Ok(Some(TableSchema::decode(&bytes)?)),
-            None => Ok(None),
-        }
+        let key = catalog_table_key(name);
+        self.store
+            .get_with::<TableSchema, SchemaError, _>(&key, TableSchema::decode)
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, SchemaError> {
@@ -4000,11 +4033,30 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         pk: &Value,
     ) -> Result<Option<Vec<Value>>, SchemaError> {
+        self.get_by_pk_by_schema_selected(schema, pk, None)
+    }
+
+    pub(crate) fn get_by_pk_by_schema_projected(
+        &self,
+        schema: &TableSchema,
+        pk: &Value,
+        selected: &[usize],
+    ) -> Result<Option<Vec<Value>>, SchemaError> {
+        self.get_by_pk_by_schema_selected(schema, pk, Some(selected))
+    }
+
+    fn get_by_pk_by_schema_selected(
+        &self,
+        schema: &TableSchema,
+        pk: &Value,
+        selected: Option<&[usize]>,
+    ) -> Result<Option<Vec<Value>>, SchemaError> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_key_value(&coerced);
         let rk = row_key(schema.id, &encoded_pk);
-        self.store
-            .get_with(&rk, |bytes| decode_row_for_schema(schema, bytes))
+        self.store.get_with(&rk, |bytes| {
+            decode_row_for_schema_selected(schema, bytes, selected)
+        })
     }
 
     pub fn lookup_by_index(
@@ -4022,6 +4074,26 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         index_id: u16,
         val: &Value,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_index_by_schema_selected(schema, index_id, val, None)
+    }
+
+    pub(crate) fn lookup_by_index_by_schema_projected(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        val: &Value,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_index_by_schema_selected(schema, index_id, val, Some(selected))
+    }
+
+    fn lookup_by_index_by_schema_selected(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        val: &Value,
+        selected: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let idx = schema
             .indexes
@@ -4043,7 +4115,7 @@ impl<E: Environment> TableEngine<E> {
             return match self
                 .store
                 .get_with::<Vec<Value>, SchemaError, _>(&rk, |raw| {
-                    decode_row_for_schema(schema, raw)
+                    decode_row_for_schema_selected(schema, raw, selected)
                 })? {
                 Some(row) => Ok(vec![row]),
                 None => Err(SchemaError::CorruptCatalog(format!(
@@ -4064,7 +4136,7 @@ impl<E: Environment> TableEngine<E> {
                 match self
                     .store
                     .get_with::<Vec<Value>, SchemaError, _>(&rk_buf, |raw| {
-                        decode_row_for_schema(schema, raw)
+                        decode_row_for_schema_selected(schema, raw, selected)
                     })? {
                     Some(row) => rows.push(row),
                     None => {
@@ -4088,14 +4160,19 @@ impl<E: Environment> TableEngine<E> {
         &self,
         schema: &TableSchema,
     ) -> Result<u64, SchemaError> {
-        match self.store.get(&table_stats_key(schema.id))? {
-            Some(bytes) if bytes.len() == 8 => {
+        let key = table_stats_key(schema.id);
+        let count = self.store.get_with::<u64, SchemaError, _>(&key, |bytes| {
+            if bytes.len() == 8 {
                 Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+            } else {
+                Err(SchemaError::CorruptCatalog(format!(
+                    "invalid row stats for table {}",
+                    schema.name
+                )))
             }
-            Some(_) => Err(SchemaError::CorruptCatalog(format!(
-                "invalid row stats for table {}",
-                schema.name
-            ))),
+        })?;
+        match count {
+            Some(count) => Ok(count),
             None => Ok(self.scan_schema_rows(schema)?.len() as u64),
         }
     }
@@ -4104,10 +4181,13 @@ impl<E: Environment> TableEngine<E> {
         &self,
         schema: &TableSchema,
     ) -> Result<Option<TableStats>, SchemaError> {
-        let Some(bytes) = self.store.get(&column_stats_key(schema.id))? else {
+        let key = column_stats_key(schema.id);
+        let Some(stats) = self
+            .store
+            .get_with::<TableStats, SchemaError, _>(&key, TableStats::decode)?
+        else {
             return Ok(None);
         };
-        let stats = TableStats::decode(&bytes)?;
         if stats.table_id != schema.id || stats.table != schema.name {
             return Err(SchemaError::CorruptCatalog(format!(
                 "table stats identity mismatch for table \"{}\"",
@@ -4186,6 +4266,26 @@ impl<E: Environment> TableEngine<E> {
         lower: Option<(&Value, bool)>,
         upper: Option<(&Value, bool)>,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_pk_range_by_schema_selected(schema, lower, upper, None)
+    }
+
+    pub(crate) fn lookup_by_pk_range_by_schema_projected(
+        &self,
+        schema: &TableSchema,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_pk_range_by_schema_selected(schema, lower, upper, Some(selected))
+    }
+
+    fn lookup_by_pk_range_by_schema_selected(
+        &self,
+        schema: &TableSchema,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+        selected: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let prefix = row_key(schema.id, &[]);
         let start = match lower {
             Some((val, _)) => {
@@ -4208,7 +4308,7 @@ impl<E: Environment> TableEngine<E> {
         let mut rows = Vec::new();
         self.store
             .scan_visit::<SchemaError, _>(&start, &end, |_key, raw| {
-                rows.push(decode_row_for_schema(schema, raw)?);
+                rows.push(decode_row_for_schema_selected(schema, raw, selected)?);
                 Ok(())
             })?;
         Ok(rows)
@@ -4231,6 +4331,34 @@ impl<E: Environment> TableEngine<E> {
         index_id: u16,
         lower: Option<(&Value, bool)>,
         upper: Option<(&Value, bool)>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_index_range_by_schema_selected(schema, index_id, lower, upper, None)
+    }
+
+    pub(crate) fn lookup_by_index_range_by_schema_projected(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_index_range_by_schema_selected(
+            schema,
+            index_id,
+            lower,
+            upper,
+            Some(selected),
+        )
+    }
+
+    fn lookup_by_index_range_by_schema_selected(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+        selected: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let idx = schema
             .indexes
@@ -4277,7 +4405,7 @@ impl<E: Environment> TableEngine<E> {
                 match self
                     .store
                     .get_with::<Vec<Value>, SchemaError, _>(&rk_buf, |raw| {
-                        decode_row_for_schema(schema, raw)
+                        decode_row_for_schema_selected(schema, raw, selected)
                     })? {
                     Some(row) => rows.push(row),
                     None => {
@@ -4302,6 +4430,22 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         self.scan_schema_rows(schema)
+    }
+
+    pub(crate) fn scan_table_by_schema_projected(
+        &self,
+        schema: &TableSchema,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.scan_schema_rows_projected(schema, selected)
+    }
+
+    fn scan_schema_rows_projected(
+        &self,
+        schema: &TableSchema,
+        selected: &[usize],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.scan_schema_rows_selected(schema, Some(selected))
     }
 
     pub(crate) fn scan_table_as_of_by_schema(
@@ -4344,11 +4488,19 @@ impl<E: Environment> TableEngine<E> {
     }
 
     fn scan_schema_rows(&self, schema: &TableSchema) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.scan_schema_rows_selected(schema, None)
+    }
+
+    fn scan_schema_rows_selected(
+        &self,
+        schema: &TableSchema,
+        selected: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let (start, end) = row_scan_bounds(schema.id);
         let mut rows = Vec::with_capacity(32);
         self.store
             .scan_visit::<SchemaError, _>(&start, &end, |_key, raw| {
-                rows.push(decode_row_for_schema(schema, raw)?);
+                rows.push(decode_row_for_schema_selected(schema, raw, selected)?);
                 Ok(())
             })?;
         Ok(rows)
@@ -4555,6 +4707,166 @@ mod tests {
             reopened.scan_table("t").unwrap(),
             vec![vec![Value::Int(1), Value::Text("ok".into())]]
         );
+    }
+
+    #[test]
+    fn projected_scan_lookups_and_alter_padding() {
+        let mut env = SimEnv::new(9913, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "projected").unwrap();
+        engine
+            .execute_sql(
+                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT, note TEXT);
+                 CREATE INDEX idx_items_grp ON items (grp);
+                 INSERT INTO items VALUES (1, 1, 10, 'a'), (2, 2, NULL, 'b'), (3, 1, 30, 'c');",
+            )
+            .unwrap();
+        let schema = engine.get_table("items").unwrap();
+        let idx_id = schema.indexes[0].id;
+
+        let scan = engine
+            .scan_table_by_schema_projected(&schema, &[0, 2])
+            .unwrap();
+        assert_eq!(
+            scan,
+            vec![
+                vec![Value::Int(1), Value::Null, Value::Int(10), Value::Null],
+                vec![Value::Int(2), Value::Null, Value::Null, Value::Null],
+                vec![Value::Int(3), Value::Null, Value::Int(30), Value::Null],
+            ]
+        );
+
+        let pk = engine
+            .get_by_pk_by_schema_projected(&schema, &Value::Int(2), &[0, 2])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pk,
+            vec![Value::Int(2), Value::Null, Value::Null, Value::Null]
+        );
+
+        let pk_range = engine
+            .lookup_by_pk_range_by_schema_projected(
+                &schema,
+                Some((&Value::Int(1), true)),
+                Some((&Value::Int(2), true)),
+                &[0, 3],
+            )
+            .unwrap();
+        assert_eq!(
+            pk_range,
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Null,
+                    Value::Null,
+                    Value::Text("a".into())
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Null,
+                    Value::Null,
+                    Value::Text("b".into())
+                ],
+            ]
+        );
+
+        let by_index = engine
+            .lookup_by_index_by_schema_projected(&schema, idx_id, &Value::Int(1), &[0, 2])
+            .unwrap();
+        assert_eq!(
+            by_index,
+            vec![
+                vec![Value::Int(1), Value::Null, Value::Int(10), Value::Null],
+                vec![Value::Int(3), Value::Null, Value::Int(30), Value::Null],
+            ]
+        );
+
+        let index_range = engine
+            .lookup_by_index_range_by_schema_projected(
+                &schema,
+                idx_id,
+                Some((&Value::Int(1), true)),
+                Some((&Value::Int(2), true)),
+                &[0],
+            )
+            .unwrap();
+        assert_eq!(
+            index_range,
+            vec![
+                vec![Value::Int(1), Value::Null, Value::Null, Value::Null],
+                vec![Value::Int(3), Value::Null, Value::Null, Value::Null],
+                vec![Value::Int(2), Value::Null, Value::Null, Value::Null],
+            ]
+        );
+
+        engine
+            .execute_sql("ALTER TABLE items ADD COLUMN score INT;")
+            .unwrap();
+        let padded = engine
+            .execute_sql("SELECT id, score FROM items ORDER BY id;")
+            .unwrap();
+        let crate::sql::QueryResult::Rows { rows, .. } = &padded[0] else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Int(1), Value::Null],
+                vec![Value::Int(2), Value::Null],
+                vec![Value::Int(3), Value::Null],
+            ]
+        );
+
+        engine
+            .execute_sql("ALTER TABLE items ADD COLUMN flag INT DEFAULT 9;")
+            .unwrap();
+        let defaulted = engine
+            .execute_sql("SELECT id, flag FROM items ORDER BY id;")
+            .unwrap();
+        let crate::sql::QueryResult::Rows { rows, .. } = &defaulted[0] else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            &vec![
+                vec![Value::Int(1), Value::Int(9)],
+                vec![Value::Int(2), Value::Int(9)],
+                vec![Value::Int(3), Value::Int(9)],
+            ]
+        );
+    }
+
+    #[test]
+    fn projected_scan_rejects_corrupt_skipped_column() {
+        let mut env = SimEnv::new(9914, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "projected_corrupt").unwrap();
+        engine
+            .execute_sql(
+                "CREATE TABLE items (id INT PRIMARY KEY, note TEXT);
+                 INSERT INTO items VALUES (1, 'ok');",
+            )
+            .unwrap();
+        let schema = engine.get_table("items").unwrap();
+        let bad = {
+            let mut bytes = encode_row(&[
+                Value::Int(1),
+                Value::Text("ok".to_string()),
+            ]);
+            // Layout: u32 count, tag INT + 8 bytes, tag TEXT + u32 len + payload.
+            // Flip the first TEXT payload byte to invalid UTF-8.
+            bytes[4 + 1 + 8 + 1 + 4] = 0xFF;
+            bytes
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(
+            row_key(schema.id, &encode_key_value(&Value::Int(1))),
+            bad,
+        );
+        engine.store.apply_batch(&batch).unwrap();
+        let err = engine
+            .scan_table_by_schema_projected(&schema, &[0])
+            .unwrap_err();
+        assert!(matches!(err, SchemaError::CorruptCatalog(_)));
     }
 
     #[test]

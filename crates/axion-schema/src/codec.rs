@@ -494,6 +494,96 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SchemaError> {
     Ok(values)
 }
 
+/// Decodes only `selected_indices` from an encoded row into a full-width row of
+/// `total_columns`, filling unselected slots with `Value::Null`. Skipped values are
+/// still structurally validated (lengths, tags, trailing bytes) and skipped TEXT is
+/// UTF-8 validated without allocating.
+pub fn decode_row_projected(
+    bytes: &[u8],
+    selected_indices: &[usize],
+    total_columns: usize,
+) -> Result<Vec<Value>, SchemaError> {
+    let mut pos = 0usize;
+    let count = read_u32(bytes, &mut pos)? as usize;
+    if count > total_columns {
+        return Err(SchemaError::CorruptCatalog(format!(
+            "row has {count} columns but table has {total_columns}"
+        )));
+    }
+    let mut values = vec![Value::Null; total_columns];
+
+    for col_idx in 0..count {
+        let wanted = selected_indices.contains(&col_idx);
+        let tag = read_u8(bytes, &mut pos)?;
+        match tag {
+            KEY_NULL => {}
+            KEY_BOOL => {
+                let b = read_u8(bytes, &mut pos)? != 0;
+                if wanted {
+                    values[col_idx] = Value::Bool(b);
+                }
+            }
+            KEY_INT => {
+                let raw = take(bytes, &mut pos, 8)?;
+                if wanted {
+                    values[col_idx] =
+                        Value::Int(i64::from_le_bytes(raw.try_into().unwrap()));
+                }
+            }
+            KEY_FLOAT => {
+                let raw = take(bytes, &mut pos, 8)?;
+                if wanted {
+                    values[col_idx] =
+                        Value::Float(f64::from_le_bytes(raw.try_into().unwrap()));
+                }
+            }
+            KEY_TEXT => {
+                let len = read_u32(bytes, &mut pos)? as usize;
+                let s_bytes = take(bytes, &mut pos, len)?;
+                let s = std::str::from_utf8(s_bytes).map_err(|e| {
+                    SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}"))
+                })?;
+                if wanted {
+                    values[col_idx] = Value::Text(s.to_owned());
+                }
+            }
+            KEY_BLOB => {
+                let len = read_u32(bytes, &mut pos)? as usize;
+                let b_bytes = take(bytes, &mut pos, len)?;
+                if wanted {
+                    values[col_idx] = Value::Blob(b_bytes.to_vec());
+                }
+            }
+            KEY_DATE => {
+                let raw = take(bytes, &mut pos, 4)?;
+                if wanted {
+                    values[col_idx] =
+                        Value::Date(i32::from_le_bytes(raw.try_into().unwrap()));
+                }
+            }
+            KEY_TIMESTAMP => {
+                let raw = take(bytes, &mut pos, 8)?;
+                if wanted {
+                    values[col_idx] =
+                        Value::Timestamp(i64::from_le_bytes(raw.try_into().unwrap()));
+                }
+            }
+            other => {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "unknown row value tag: {other}"
+                )))
+            }
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err(SchemaError::CorruptCatalog(
+            "trailing bytes in encoded row".to_string(),
+        ));
+    }
+    Ok(values)
+}
+
 fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SchemaError> {
     let end = pos
         .checked_add(len)
@@ -571,5 +661,56 @@ mod tests {
         let encoded = encode_row(&row);
         let decoded = decode_row(&encoded).unwrap();
         assert_eq!(row, decoded);
+    }
+
+    #[test]
+    fn test_row_decode_projected_all_types_padding_and_validation() {
+        let row = vec![
+            Value::Int(-99),
+            Value::Float(3.5),
+            Value::Bool(true),
+            Value::Text("hello".to_string()),
+            Value::Blob(vec![0, 1, 2, 255]),
+            Value::Null,
+            Value::Date(-12345),
+            Value::Timestamp(1_700_000_000_000_000),
+        ];
+        let encoded = encode_row(&row);
+        let projected = decode_row_projected(&encoded, &[0, 2, 3, 4, 6, 7], 10).unwrap();
+        assert_eq!(projected.len(), 10);
+        assert_eq!(projected[0], Value::Int(-99));
+        assert_eq!(projected[1], Value::Null);
+        assert_eq!(projected[2], Value::Bool(true));
+        assert_eq!(projected[3], Value::Text("hello".to_string()));
+        assert_eq!(projected[4], Value::Blob(vec![0, 1, 2, 255]));
+        assert_eq!(projected[5], Value::Null);
+        assert_eq!(projected[6], Value::Date(-12345));
+        assert_eq!(projected[7], Value::Timestamp(1_700_000_000_000_000));
+        assert_eq!(projected[8], Value::Null);
+        assert_eq!(projected[9], Value::Null);
+
+        // Skipping everything still validates the row structure.
+        let empty = decode_row_projected(&encoded, &[], 8).unwrap();
+        assert_eq!(empty, vec![Value::Null; 8]);
+
+        // Corrupt skipped TEXT UTF-8 must fail like full decode.
+        let text_row = encode_row(&[Value::Text("abc".to_string()), Value::Int(7)]);
+        let mut bad_utf8 = text_row.clone();
+        bad_utf8[9] = 0xFF;
+        assert!(decode_row(&bad_utf8).is_err());
+        assert!(decode_row_projected(&bad_utf8, &[1], 2).is_err());
+
+        // Truncated skipped BLOB payload must fail.
+        let blob_row = encode_row(&[Value::Blob(vec![1, 2, 3, 4]), Value::Int(7)]);
+        assert!(decode_row_projected(&blob_row[..blob_row.len() - 1], &[0], 2).is_err());
+
+        // Trailing bytes, unknown tags, and too many columns must fail.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_row_projected(&trailing, &[0], 8).is_err());
+        let mut bad_tag = encode_row(&[Value::Int(1), Value::Int(2)]);
+        bad_tag[4] = 0x7F;
+        assert!(decode_row_projected(&bad_tag, &[1], 2).is_err());
+        assert!(decode_row_projected(&encoded, &[0], 4).is_err());
     }
 }
