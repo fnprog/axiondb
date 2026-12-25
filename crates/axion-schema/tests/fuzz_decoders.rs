@@ -1,6 +1,6 @@
 use axion_hal::DeterministicRng;
 use axion_schema::codec::{encode_row, decode_row};
-use axion_schema::{ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, TableSchema, Value};
+use axion_schema::{TextCollation, ColumnDef, ColumnType, FkAction, ForeignKeyDef, IndexDef, TableSchema, Value};
 
 #[test]
 fn test_row_and_schema_decoders_fuzz_never_panic() {
@@ -32,16 +32,18 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
                 nullable: false,
                 primary_key: true,
                 unique: true,
-                default: None, generated: None
-            },
+                default: None, generated: None,
+                collation: TextCollation::Binary,
+},
             ColumnDef {
                 name: "name".to_string(),
                 col_type: ColumnType::Text,
                 nullable: true,
                 primary_key: false,
                 unique: false,
-                default: None, generated: None
-            },
+                default: None, generated: None,
+                collation: TextCollation::Binary,
+},
         ],
         pk_idx: 0,
         indexes: vec![IndexDef {
@@ -53,7 +55,9 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
             jsonb_path: None,
             expr_func: None,
             zone_map: false,
-        }],
+
+            collation: None,
+}],
         next_index_id: 2,
         checks: Vec::new(),
         foreign_keys: vec![ForeignKeyDef {

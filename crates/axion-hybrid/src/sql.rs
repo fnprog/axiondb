@@ -960,6 +960,13 @@ pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
             raw.table, table
         ));
     }
+    if schema
+        .columns
+        .iter()
+        .any(|col| col.collation != axion_schema::TextCollation::Binary)
+    {
+        return fallback("table has non-binary column collation; using row SQL");
+    }
     let filter = match &raw.where_expr {
         Some(expr) => match convert_filter(schema, expr) {
             Ok(expr) => Some(expr),

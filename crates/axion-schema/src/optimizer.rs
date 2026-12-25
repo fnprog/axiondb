@@ -12,7 +12,7 @@ use crate::sql::{
     CmpOp, HavingPred, JoinType, KeyExpr, Predicate, Projection, ScalarArg, SelectItem,
     WindowFunc,
 };
-use crate::types::{cmp_value, ColumnType, Value};
+use crate::types::{cmp_value, ColumnType, TextCollation, Value};
 
 /// Optimizer switches. All rules are enabled by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,7 @@ impl OptimizationReport {
 pub(crate) struct SourceColumn {
     pub(crate) name: String,
     pub(crate) col_type: ColumnType,
+    pub(crate) collation: TextCollation,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2101,7 +2102,7 @@ pub(crate) fn make_source_node(
     source_id: usize,
     table: String,
     alias: Option<String>,
-    columns: Vec<(String, ColumnType)>,
+    columns: Vec<(String, ColumnType, TextCollation)>,
     rows: Option<u64>,
 ) -> SourceNode {
     SourceNode {
@@ -2110,7 +2111,11 @@ pub(crate) fn make_source_node(
         alias,
         columns: columns
             .into_iter()
-            .map(|(name, col_type)| SourceColumn { name, col_type })
+            .map(|(name, col_type, collation)| SourceColumn {
+                name,
+                col_type,
+                collation,
+            })
             .collect(),
         rows,
         pushed: Vec::new(),
@@ -2170,7 +2175,7 @@ mod tests {
             None,
             columns
                 .iter()
-                .map(|(name, ty)| (name.to_string(), *ty))
+                .map(|(name, ty)| (name.to_string(), *ty, TextCollation::Binary))
                 .collect(),
             Some(rows),
         )

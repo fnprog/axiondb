@@ -8,7 +8,7 @@ use axion_hal::{FaultConfig, SimEnv};
 use axion_manifest::{
     AxionManifest, IndexKind, PolicyKind, ReadConsistency, ReplicationMode, TableLayout, TierKind,
 };
-use axion_schema::{ColumnType, TableEngine, Value};
+use axion_schema::{ColumnType, TableEngine, TextCollation, Value};
 
 const ANNOTATED_SCHEMA: &str = r#"
 // Compiler exercise schema.
@@ -909,4 +909,78 @@ impl StatsInsertExt for WorkloadStats {
             .or_default()
             .insert(column.to_string(), count);
     }
+
+#[test]
+fn sql_ddl_compilation_preserves_column_and_index_collations() {
+    let sql = "CREATE TABLE users (
+            id TEXT PRIMARY KEY COLLATE NOCASE,
+            email TEXT COLLATE NOCASE UNIQUE
+        );
+        CREATE UNIQUE INDEX ux_users_email_binary ON users (email COLLATE BINARY);
+        CREATE INDEX idx_users_email_nocase ON users (email COLLATE NOCASE);";
+    let report = compile_sql_ddl(sql).unwrap();
+    let entry = report.manifest.tables.get("users").unwrap();
+    assert_eq!(entry.schema.columns[0].collation, TextCollation::NoCase);
+    assert_eq!(entry.schema.columns[1].collation, TextCollation::NoCase);
+    let by_name = |name: &str| {
+        entry
+            .schema
+            .indexes
+            .iter()
+            .find(|idx| idx.name == name)
+            .unwrap()
+    };
+    assert_eq!(
+        by_name("ux_users_email_binary").collation,
+        Some(TextCollation::Binary)
+    );
+    assert_eq!(
+        by_name("idx_users_email_nocase").collation,
+        Some(TextCollation::NoCase)
+    );
+
+    let encoded = report.manifest.encode().unwrap();
+    let decoded = AxionManifest::decode(&encoded).unwrap();
+    assert_eq!(
+        decoded.tables["users"].schema.columns[0].collation,
+        TextCollation::NoCase
+    );
+    assert_eq!(
+        decoded.tables["users"]
+            .schema
+            .indexes
+            .iter()
+            .find(|idx| idx.name == "idx_users_email_nocase")
+            .unwrap()
+            .collation,
+        Some(TextCollation::NoCase)
+    );
+
+    let env = SimEnv::new(71, FaultConfig::lossless());
+    let mut engine = TableEngine::open_owned(env, "collate_compiler").unwrap();
+    apply_manifest(&mut engine, &decoded).unwrap();
+    engine
+        .execute_sql("INSERT INTO users VALUES ('Alice', 'Alice@Example');")
+        .unwrap();
+    assert!(matches!(
+        engine.execute_sql("INSERT INTO users VALUES ('alice', 'other@example');"),
+        Err(axion_schema::SchemaError::PrimaryKeyViolation { .. })
+    ));
+    assert!(matches!(
+        engine.execute_sql("INSERT INTO users VALUES ('Bob', 'alice@example');"),
+        Err(axion_schema::SchemaError::UniqueViolation { .. })
+    ));
+    let mut results = engine
+        .execute_sql("SELECT id, email FROM users WHERE id = 'ALICE';")
+        .unwrap();
+    let axion_schema::QueryResult::Rows { rows, .. } = results.remove(0) else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Text("Alice".into()),
+            Value::Text("Alice@Example".into())
+        ]]
+    );
 }

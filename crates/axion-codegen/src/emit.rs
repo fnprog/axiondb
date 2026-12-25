@@ -160,7 +160,7 @@ pub fn generate_rust(schema: &AxionSchema) -> String {
     writeln!(out, "use axion_hal::Environment;").unwrap();
     writeln!(
         out,
-        "use axion_schema::{{ColumnDef, ColumnType, SchemaError, TableEngine, Value}};\n"
+        "use axion_schema::{{ColumnDef, ColumnType, SchemaError, TableEngine, TextCollation, Value}};\n"
     )
     .unwrap();
 
@@ -249,7 +249,7 @@ fn emit_open_method(out: &mut String, schema: &AxionSchema) {
         for f in &model.fields {
             writeln!(
                 out,
-                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: {}, generated: None }},",
+                "                ColumnDef {{ name: \"{}\".to_string(), col_type: {}, nullable: {}, primary_key: {}, unique: {}, default: {}, generated: None, collation: TextCollation::Binary }},",
                 f.name,
                 schema_col_type(f.field_type),
                 f.nullable,

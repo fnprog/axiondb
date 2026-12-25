@@ -22,7 +22,7 @@ use crate::codec::{
     catalog_table_bounds, catalog_table_key, catalog_trigger_bounds, catalog_trigger_key,
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
     column_stats_key, decode_row, decode_row_projected_into,
-    decode_row_projected_into_reuse, encode_key_value, encode_key_value_into,
+    decode_row_projected_into_reuse, encode_key_value_collated, encode_key_value_collated_into,
     encode_row, encode_row_into, encoded_value_len, history_key, history_scan_bounds,
     history_seq_key, history_table_bounds, index_scan_bounds, non_unique_index_prefix_bounds,
     prefix_end, row_key, row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
@@ -32,9 +32,9 @@ use crate::sql::render_trigger_sql;
 use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
     PartitionBound, PartitionStrategy,
-    cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
-    MaterializedViewDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent,
-    ValidTimeDef, Value,
+    cmp_value, cmp_values_collated, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef,
+    FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema, TextCollation,
+    TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 /// Maximum number of nested trigger invocations allowed for one SQL statement.
@@ -153,7 +153,7 @@ fn schema_fingerprint_v5_layout(
 }
 
 fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
-    schema_fingerprint_version(schemas, 8)
+    schema_fingerprint_version(schemas, 12)
 }
 
 fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
@@ -171,6 +171,7 @@ fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
                 unique: false,
                 default: None,
                 generated: None,
+                collation: TextCollation::Binary,
             })
             .collect(),
         pk_idx: 0,
@@ -450,6 +451,48 @@ fn decode_row_for_schema_selected(
     }
 }
 
+/// Effective collation for one key position of an index.
+pub(crate) fn effective_index_collation(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    pos: usize,
+) -> TextCollation {
+    let col_idx = if pos == 0 {
+        idx.column_idx
+    } else {
+        idx.extra_column_indices[pos - 1]
+    };
+    if pos == 0 && idx.jsonb_path.is_some() {
+        return TextCollation::Binary;
+    }
+    if pos == 0 && idx.expr_func.is_some() {
+        return idx.collation.unwrap_or(TextCollation::Binary);
+    }
+    if pos == 0 {
+        return idx
+            .collation
+            .unwrap_or(schema.columns[col_idx].collation);
+    }
+    schema.columns[col_idx].collation
+}
+
+pub(crate) fn effective_index_collations(
+    schema: &TableSchema,
+    idx: &IndexDef,
+) -> Vec<TextCollation> {
+    (0..idx.column_count())
+        .map(|pos| effective_index_collation(schema, idx, pos))
+        .collect()
+}
+
+fn encode_pk_value(schema: &TableSchema, value: &Value) -> Vec<u8> {
+    encode_key_value_collated(value, schema.columns[schema.pk_idx].collation)
+}
+
+pub(crate) fn encode_pk_row(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
+    encode_pk_value(schema, &row[schema.pk_idx])
+}
+
 /// Values this index stores for `row`, or `None` when a JSONB path index has no
 /// value at its path (such rows are not indexed).
 fn index_row_values(idx: &IndexDef, row: &[Value]) -> Option<Vec<Value>> {
@@ -487,16 +530,21 @@ fn index_row_values(idx: &IndexDef, row: &[Value]) -> Option<Vec<Value>> {
 
 /// Multikey index: a single-column index on an Array column produces one key set
 /// per distinct non-null element. Other indexes produce one key set per row.
-fn index_row_value_sets(idx: &IndexDef, row: &[Value]) -> Option<Vec<Vec<Value>>> {
+fn index_row_value_sets(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &[Value],
+) -> Option<Vec<Vec<Value>>> {
     if idx.jsonb_path.is_none() && idx.extra_column_indices.is_empty() {
         if let Value::Array(items) = &row[idx.column_idx] {
+            let collation = effective_index_collation(schema, idx, 0);
             let mut seen = BTreeSet::new();
             let mut sets = Vec::new();
             for item in items {
                 if item.is_null() {
                     continue;
                 }
-                if seen.insert(encode_key_value(item)) {
+                if seen.insert(encode_key_value_collated(item, collation)) {
                     sets.push(vec![item.clone()]);
                 }
             }
@@ -507,23 +555,28 @@ fn index_row_value_sets(idx: &IndexDef, row: &[Value]) -> Option<Vec<Vec<Value>>
 }
 
 fn non_unique_keys_for_row(
-    table_id: u32,
+    schema: &TableSchema,
     idx: &IndexDef,
     row: &[Value],
     encoded_pk: &[u8],
 ) -> Vec<Vec<u8>> {
-    let Some(sets) = index_row_value_sets(idx, row) else {
+    let Some(sets) = index_row_value_sets(schema, idx, row) else {
         return Vec::new();
     };
+    let collations = effective_index_collations(schema, idx);
     let mut keys = Vec::with_capacity(sets.len());
     for values in sets {
         let mut out = Vec::with_capacity(8 + values.len() * 16 + encoded_pk.len());
         out.push(b'i');
-        out.extend_from_slice(&table_id.to_be_bytes());
+        out.extend_from_slice(&schema.id.to_be_bytes());
         out.extend_from_slice(&idx.id.to_be_bytes());
         out.push(0x00);
-        for value in &values {
-            encode_key_value_into(&mut out, value);
+        for (pos, value) in values.iter().enumerate() {
+            encode_key_value_collated_into(
+                &mut out,
+                value,
+                collations.get(pos).copied().unwrap_or(TextCollation::Binary),
+            );
         }
         out.extend_from_slice(encoded_pk);
         keys.push(out);
@@ -531,34 +584,46 @@ fn non_unique_keys_for_row(
     keys
 }
 
-fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
+fn index_key_bytes(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
     let values = index_row_values(idx, row)?;
+    let collations = effective_index_collations(schema, idx);
     let mut out = Vec::with_capacity(idx.column_count() * 16);
-    for value in &values {
-        encode_key_value_into(&mut out, value);
+    for (pos, value) in values.iter().enumerate() {
+        encode_key_value_collated_into(
+            &mut out,
+            value,
+            collations.get(pos).copied().unwrap_or(TextCollation::Binary),
+        );
     }
     Some(out)
 }
 
-fn unique_key_for_row(table_id: u32, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
+fn unique_key_for_row(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
     let values = index_row_values(idx, row)?;
     if values.iter().any(|value| value.is_null()) {
         return None;
     }
+    let collations = effective_index_collations(schema, idx);
     let mut out = Vec::with_capacity(8 + idx.column_count() * 16);
     out.push(b'u');
-    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&schema.id.to_be_bytes());
     out.extend_from_slice(&idx.id.to_be_bytes());
     out.push(0x00);
-    for value in &values {
-        encode_key_value_into(&mut out, value);
+    for (pos, value) in values.iter().enumerate() {
+        encode_key_value_collated_into(
+            &mut out,
+            value,
+            collations.get(pos).copied().unwrap_or(TextCollation::Binary),
+        );
     }
     Some(out)
 }
 
+/// Builds the unique-index key for `row` using `out` as scratch storage.
+/// Returns false when the row has no indexable value or contains a NULL key.
 fn unique_key_for_row_into(
     out: &mut Vec<u8>,
-    table_id: u32,
+    schema: &TableSchema,
     idx: &IndexDef,
     row: &[Value],
 ) -> bool {
@@ -568,15 +633,37 @@ fn unique_key_for_row_into(
     if values.iter().any(|value| value.is_null()) {
         return false;
     }
+    let collations = effective_index_collations(schema, idx);
     out.clear();
     out.push(b'u');
-    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(&schema.id.to_be_bytes());
     out.extend_from_slice(&idx.id.to_be_bytes());
     out.push(0x00);
-    for value in &values {
-        encode_key_value_into(out, value);
+    for (pos, value) in values.iter().enumerate() {
+        encode_key_value_collated_into(
+            out,
+            value,
+            collations.get(pos).copied().unwrap_or(TextCollation::Binary),
+        );
     }
     true
+}
+
+fn fk_tuples_equal(
+    parent: &TableSchema,
+    parent_indices: &[usize],
+    child_values: &[Value],
+    parent_values: &[Value],
+) -> bool {
+    child_values.len() == parent_values.len()
+        && child_values
+            .iter()
+            .zip(parent_values)
+            .zip(parent_indices)
+            .all(|((child, parent_value), &parent_idx)| {
+                let collation = parent.columns[parent_idx].collation;
+                cmp_values_collated(child, parent_value, collation) == std::cmp::Ordering::Equal
+            })
 }
 
 
@@ -710,18 +797,18 @@ fn pending_change(
     let row_key = match op {
         ChangeOp::Insert => {
             let new = new_row.expect("insert change needs new row");
-            encode_key_value(&new[schema.pk_idx])
+            encode_pk_row(schema, new)
         }
         ChangeOp::Update | ChangeOp::Delete => {
             let old = old_row.expect("update/delete change needs old row");
-            encode_key_value(&old[schema.pk_idx])
+            encode_pk_row(schema, old)
         }
     };
     let new_row_key = match op {
         ChangeOp::Insert | ChangeOp::Delete => None,
         ChangeOp::Update => {
             let new = new_row.expect("update change needs new row");
-            let new_pk = encode_key_value(&new[schema.pk_idx]);
+            let new_pk = encode_pk_row(schema, new);
             if new_pk != row_key {
                 Some(new_pk)
             } else {
@@ -1093,7 +1180,7 @@ impl<E: Environment> TableEngine<E> {
                 let current = fingerprint_with_mvs(&schemas, &mvs);
                 let legacy_match = mvs.is_empty()
                     && info.fingerprint != current
-                    && ((1..=7u8)
+                    && ((1..=11u8)
                         .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v))
                         || [
                             crate::types::LegacyV5Layout::Composite,
@@ -2088,7 +2175,7 @@ impl<E: Environment> TableEngine<E> {
         op: HistoryOp,
         row: &[Value],
     ) {
-        let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+        let encoded_pk = encode_pk_row(schema, row);
         let encoded_row = encode_row(row);
         Self::record_history_encoded(
             batch,
@@ -2178,7 +2265,7 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Vec<HistoryRecord>, SchemaError> {
         let schema = self.get_table(table)?;
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
-        let encoded_pk = encode_key_value(&coerced);
+        let encoded_pk = encode_pk_value(&schema, &coerced);
         let (start, end) = history_table_bounds(schema.id);
         let pairs = self.store.scan(&start, &end)?;
         let mut out = Vec::new();
@@ -2335,7 +2422,11 @@ impl<E: Environment> TableEngine<E> {
     }
 
     /// Acquires an exclusive row-key lock for the active transaction session.
-    fn lock_transaction_row(&mut self, table_id: u32, pk: &Value) -> Result<(), SchemaError> {
+    fn lock_transaction_row(
+        &mut self,
+        schema: &TableSchema,
+        pk: &Value,
+    ) -> Result<(), SchemaError> {
         let session = self.current_session;
         if !self.store.transaction_active_for(session) {
             return Ok(());
@@ -2347,11 +2438,15 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut key = Vec::with_capacity(6);
         key.push(b'k');
-        key.extend_from_slice(&table_id.to_be_bytes());
-        key.extend_from_slice(&encode_key_value(pk));
+        key.extend_from_slice(&schema.id.to_be_bytes());
+        key.extend_from_slice(&encode_key_value_collated(
+            pk,
+            schema.columns[schema.pk_idx].collation,
+        ));
         if !self.key_locks.try_acquire(session, &key, LockMode::Exclusive) {
             return Err(SchemaError::SerializationFailure(format!(
-                "row locked by another transaction on table {table_id}"
+                "row locked by another transaction on table {}",
+                schema.id
             )));
         }
         Ok(())
@@ -2364,7 +2459,7 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<(), SchemaError> {
         for row in rows {
             if let Some(pk) = row.get(schema.pk_idx) {
-                self.lock_transaction_row(schema.id, pk)?;
+                self.lock_transaction_row(schema, pk)?;
             }
         }
         Ok(())
@@ -2551,6 +2646,7 @@ impl<E: Environment> TableEngine<E> {
                     jsonb_path: None,
                     expr_func: None,
                     zone_map: false,
+                    collation: None,
                 });
                 next_index_id += 1;
             }
@@ -2598,6 +2694,7 @@ impl<E: Environment> TableEngine<E> {
                 jsonb_path: None,
                 expr_func: None,
                 zone_map: false,
+                collation: None,
             });
             next_index_id += 1;
         }
@@ -3291,7 +3388,7 @@ impl<E: Environment> TableEngine<E> {
                 } else {
                     row
                 };
-                let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+                let encoded_pk = encode_pk_row(&schema, &row);
                 batch.put(row_key(schema.id, &encoded_pk), encode_row(&row));
             }
         }
@@ -3594,7 +3691,7 @@ impl<E: Environment> TableEngine<E> {
         for row in rows {
             let mut new_row = row.clone();
             new_row.remove(col_idx);
-            let encoded_pk = encode_key_value(&new_row[updated.pk_idx]);
+            let encoded_pk = encode_pk_row(&updated, &new_row);
             batch.put(row_key(updated.id, &encoded_pk), encode_row(&new_row));
         }
         if let Some(mut stats) = self.load_table_stats_by_schema(&schema)? {
@@ -3756,15 +3853,15 @@ impl<E: Environment> TableEngine<E> {
         let rows = self.scan_table(table)?;
         let mut batch = WriteBatch::new();
         for row in &rows {
-            let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+            let encoded_pk = encode_pk_row(&schema, row);
             batch.delete(row_key(schema.id, &encoded_pk));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
+                    if let Some(uk) = unique_key_for_row(&schema, idx, row) {
                         batch.delete(uk);
                     }
                 } else {
-                    for key in non_unique_keys_for_row(schema.id, idx, row, &encoded_pk) {
+                    for key in non_unique_keys_for_row(&schema, idx, row, &encoded_pk) {
                         batch.delete(key);
                     }
                 }
@@ -4132,6 +4229,30 @@ impl<E: Environment> TableEngine<E> {
             column_name,
             None,
             None,
+            None,
+            false,
+            unique,
+            if_not_exists,
+        )
+    }
+
+    /// Creates an index with an optional explicit leading-column collation.
+    pub fn create_index_with_collation(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        column_name: &str,
+        collation: Option<TextCollation>,
+        unique: bool,
+        if_not_exists: bool,
+    ) -> Result<IndexDef, SchemaError> {
+        self.create_index_with_path(
+            table,
+            index_name,
+            column_name,
+            None,
+            None,
+            collation,
             false,
             unique,
             if_not_exists,
@@ -4158,6 +4279,7 @@ impl<E: Environment> TableEngine<E> {
             column_name,
             Some(path.to_string()),
             None,
+            None,
             false,
             unique,
             if_not_exists,
@@ -4175,6 +4297,7 @@ impl<E: Environment> TableEngine<E> {
             table,
             index_name,
             column_name,
+            None,
             None,
             None,
             true,
@@ -4203,12 +4326,14 @@ impl<E: Environment> TableEngine<E> {
             column_name,
             None,
             Some(func.to_string()),
+            None,
             false,
             unique,
             if_not_exists,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_index_with_path(
         &mut self,
         table: &str,
@@ -4216,6 +4341,7 @@ impl<E: Environment> TableEngine<E> {
         column_name: &str,
         jsonb_path: Option<String>,
         expr_func: Option<String>,
+        collation: Option<TextCollation>,
         zone_map: bool,
         unique: bool,
         if_not_exists: bool,
@@ -4242,6 +4368,13 @@ impl<E: Environment> TableEngine<E> {
                 "zone-map indexes must be non-unique single-column indexes".to_string(),
             ));
         }
+        if collation.is_some()
+            && (zone_map || jsonb_path.is_some() || expr_func.is_some())
+        {
+            return Err(SchemaError::ParseError(
+                "COLLATE index specifications only support plain column indexes".to_string(),
+            ));
+        }
         if unique && schema.columns[col_idx].col_type == ColumnType::Array {
             return Err(SchemaError::ParseError(
                 "unique multikey array indexes are not supported".to_string(),
@@ -4263,6 +4396,7 @@ impl<E: Environment> TableEngine<E> {
             jsonb_path,
             expr_func,
             zone_map,
+            collation,
         };
         schema.next_index_id = schema
             .next_index_id
@@ -4275,23 +4409,23 @@ impl<E: Environment> TableEngine<E> {
 
         for row in existing_rows {
             if idx_def.unique {
-                if let Some(uk) = unique_key_for_row(schema.id, &idx_def, &row) {
-                    let key_bytes = index_key_bytes(&idx_def, &row).unwrap_or_default();
+                if let Some(uk) = unique_key_for_row(&schema, &idx_def, &row) {
+                    let key_bytes = index_key_bytes(&schema, &idx_def, &row).unwrap_or_default();
                     if !seen_unique.insert(key_bytes) {
                         return Err(SchemaError::UniqueViolation {
                             table: schema.name.clone(),
                             index: idx_def.name.clone(),
                         });
                     }
-                    let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+                    let encoded_pk = encode_pk_row(&schema, &row);
                     batch.put(uk, encoded_pk);
                 }
             } else {
                 for key in non_unique_keys_for_row(
-                    schema.id,
+                    &schema,
                     &idx_def,
                     &row,
-                    &encode_key_value(&row[schema.pk_idx]),
+                    &encode_pk_row(&schema, &row),
                 ) {
                     batch.put(key, Vec::new());
                 }
@@ -4365,7 +4499,24 @@ impl<E: Environment> TableEngine<E> {
             }
             if let Some(idx) = parent.index_for_column(parent_idx) {
                 if idx.unique {
-                    return Ok(!self.lookup_by_index_by_schema(parent, idx.id, value)?.is_empty());
+                    let index_collation = effective_index_collation(parent, idx, 0);
+                    let parent_collation = parent.columns[parent_idx].collation;
+                    // Index lookup is a safe superset only when the index folds at least
+                    // as coarsely as the parent column's default collation.
+                    let covers = match (index_collation, parent_collation) {
+                        (TextCollation::Binary, TextCollation::Binary) => true,
+                        (TextCollation::NoCase, TextCollation::Binary)
+                        | (TextCollation::NoCase, TextCollation::NoCase) => true,
+                        (TextCollation::UnicodeNoCase, _) => true,
+                        _ => false,
+                    };
+                    if covers {
+                        let rows = self.lookup_by_index_by_schema(parent, idx.id, value)?;
+                        return Ok(rows.iter().any(|row| {
+                            cmp_values_collated(&row[parent_idx], value, parent_collation)
+                                == std::cmp::Ordering::Equal
+                        }));
+                    }
                 }
             }
         }
@@ -4374,7 +4525,7 @@ impl<E: Environment> TableEngine<E> {
                 .iter()
                 .map(|&idx| row[idx].clone())
                 .collect();
-            if tuples_equal(&tuple, &coerced) {
+            if fk_tuples_equal(parent, &parent_indices, &coerced, &tuple) {
                 return Ok(true);
             }
         }
@@ -4397,7 +4548,7 @@ impl<E: Environment> TableEngine<E> {
         let mut set_nulls: BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
         let mut queue: Vec<(String, Vec<Value>)> = Vec::new();
         for row in rows {
-            let pk = encode_key_value(&row[parent_schema.pk_idx]);
+            let pk = encode_pk_row(parent_schema, &row);
             deletes.entry(table.to_string()).or_default().insert(pk, row.clone());
             queue.push((table.to_string(), row.clone()));
         }
@@ -4416,7 +4567,7 @@ impl<E: Environment> TableEngine<E> {
                     "table \"{deleted_table}\" missing during cascade planning"
                 ))
             })?;
-            let deleted_pk = encode_key_value(&deleted_row[deleted_schema.pk_idx]);
+            let deleted_pk = encode_pk_row(deleted_schema, &deleted_row);
             if !processed.insert((deleted_table.clone(), deleted_pk)) {
                 continue;
             }
@@ -4442,11 +4593,16 @@ impl<E: Environment> TableEngine<E> {
                             .map(|&idx| child_row[idx].clone())
                             .collect();
                         if child_tuple.iter().any(Value::is_null)
-                            || !tuples_equal(&child_tuple, &parent_tuple)
+                            || !fk_tuples_equal(
+                                deleted_schema,
+                                &parent_indices,
+                                &child_tuple,
+                                &parent_tuple,
+                            )
                         {
                             continue;
                         }
-                        let child_pk = encode_key_value(&child_row[child.pk_idx]);
+                        let child_pk = encode_pk_row(child, &child_row);
                         if deletes
                             .get(&child.name)
                             .is_some_and(|map| map.contains_key(&child_pk))
@@ -4498,7 +4654,7 @@ impl<E: Environment> TableEngine<E> {
         let mut out = Vec::with_capacity(rows.len());
         let mut seen = BTreeSet::new();
         for row in rows {
-            let pk = encode_key_value(&row[schema.pk_idx]);
+            let pk = encode_pk_row(schema, &row);
             seen.insert(pk.clone());
             let row = plan
                 .get(&(schema.name.clone(), pk.clone()))
@@ -4566,9 +4722,9 @@ impl<E: Environment> TableEngine<E> {
             let mut any_changed = false;
             let mut updated_new_keys: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
             for (old_row, new_row) in &updates {
-                let pk = encode_key_value(&old_row[schema.pk_idx]);
-                let old_key = unique_key_for_row(schema.id, idx, old_row);
-                let new_key = unique_key_for_row(schema.id, idx, new_row);
+                let pk = encode_pk_row(schema, &old_row);
+                let old_key = unique_key_for_row(schema, idx, old_row);
+                let new_key = unique_key_for_row(schema, idx, new_row);
                 if old_key != new_key {
                     any_changed = true;
                 }
@@ -4579,8 +4735,8 @@ impl<E: Environment> TableEngine<E> {
             }
             let mut seen_new: BTreeSet<Vec<u8>> = BTreeSet::new();
             for (old_row, new_row) in &updates {
-                let old_key = unique_key_for_row(schema.id, idx, old_row);
-                let Some(new_key) = unique_key_for_row(schema.id, idx, new_row) else {
+                let old_key = unique_key_for_row(schema, idx, old_row);
+                let Some(new_key) = unique_key_for_row(schema, idx, new_row) else {
                     continue;
                 };
                 if old_key.as_ref() == Some(&new_key) {
@@ -4592,7 +4748,7 @@ impl<E: Environment> TableEngine<E> {
                         index: idx.name.clone(),
                     });
                 }
-                let pk = encode_key_value(&old_row[schema.pk_idx]);
+                let pk = encode_pk_row(schema, &old_row);
                 if let Some(existing_pk) = self.store.get(&new_key)? {
                     if existing_pk != pk {
                         let freed = updated_new_keys
@@ -4610,7 +4766,7 @@ impl<E: Environment> TableEngine<E> {
         }
         let mut plan = BTreeMap::new();
         for (old_row, new_row) in updates {
-            let pk = encode_key_value(&old_row[schema.pk_idx]);
+            let pk = encode_pk_row(schema, &old_row);
             plan.insert((schema.name.clone(), pk), (old_row, new_row));
         }
         Ok(plan)
@@ -4630,8 +4786,8 @@ impl<E: Environment> TableEngine<E> {
             let mut fast_eligible = true;
             for (old_row, new_raw) in updates {
                 let new_row = self.validate_row_constraints(root_schema, new_raw)?;
-                let old_pk = encode_key_value(&old_row[root_schema.pk_idx]);
-                let new_pk = encode_key_value(&new_row[root_schema.pk_idx]);
+                let old_pk = encode_pk_row(root_schema, &old_row);
+                let new_pk = encode_pk_row(root_schema, &new_row);
                 if old_pk != new_pk || !old_pks.insert(old_pk) {
                     fast_eligible = false;
                 }
@@ -4662,7 +4818,7 @@ impl<E: Environment> TableEngine<E> {
         let mut transitions: Vec<(String, Vec<Value>, Vec<Value>)> = Vec::new();
         for (old_row, new_raw) in updates {
             let new_row = self.validate_row_constraints(root_schema, new_raw)?;
-            let old_pk = encode_key_value(&old_row[root_schema.pk_idx]);
+            let old_pk = encode_pk_row(root_schema, &old_row);
             plan.insert((table.to_string(), old_pk), (old_row.clone(), new_row.clone()));
             transitions.push((table.to_string(), old_row, new_row));
         }
@@ -4703,7 +4859,12 @@ impl<E: Environment> TableEngine<E> {
                         .iter()
                         .map(|&idx| after[idx].clone())
                         .collect();
-                    if tuples_equal(&old_parent_tuple, &new_parent_tuple) {
+                    if fk_tuples_equal(
+                        parent_schema,
+                        &parent_indices,
+                        &old_parent_tuple,
+                        &new_parent_tuple,
+                    ) {
                         continue;
                     }
                     let child_rows = self.effective_rows_with_plan(child_schema, &plan)?;
@@ -4713,7 +4874,12 @@ impl<E: Environment> TableEngine<E> {
                             .map(|&idx| child_row[idx].clone())
                             .collect();
                         if child_tuple.iter().any(Value::is_null)
-                            || !tuples_equal(&child_tuple, &old_parent_tuple)
+                            || !fk_tuples_equal(
+                                parent_schema,
+                                &parent_indices,
+                                &child_tuple,
+                                &old_parent_tuple,
+                            )
                         {
                             continue;
                         }
@@ -4777,7 +4943,14 @@ impl<E: Environment> TableEngine<E> {
                     .map(|&idx| child_row[idx].clone())
                     .collect();
                 if !child_tuple.iter().any(Value::is_null)
-                    && tuples_equal(&child_tuple, &old_tuple)
+                    && fk_tuples_equal(
+                        schemas_by_name
+                            .get(&child_table)
+                            .expect("child schema exists"),
+                        &child_indices,
+                        &child_tuple,
+                        &old_tuple,
+                    )
                 {
                     return Err(SchemaError::ForeignKeyViolation {
                         table: child_table.clone(),
@@ -4799,7 +4972,7 @@ impl<E: Environment> TableEngine<E> {
                 .collect();
             let mut pks = BTreeSet::new();
             for row in &final_rows {
-                let pk = encode_key_value(&row[schema.pk_idx]);
+                let pk = encode_pk_row(schema, row);
                 if !pks.insert(pk) {
                     return Err(SchemaError::PrimaryKeyViolation {
                         table: schema.name.clone(),
@@ -4812,7 +4985,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 let mut seen_keys = BTreeSet::new();
                 for row in &final_rows {
-                    if let Some(key) = unique_key_for_row(schema.id, idx, row) {
+                    if let Some(key) = unique_key_for_row(schema, idx, row) {
                         if !seen_keys.insert(key) {
                             return Err(SchemaError::UniqueViolation {
                                 table: schema.name.clone(),
@@ -4869,7 +5042,7 @@ impl<E: Environment> TableEngine<E> {
                         .iter()
                         .map(|&idx| row[idx].clone())
                         .collect();
-                    tuples_equal(&parent_tuple, &coerced_tuple)
+                    fk_tuples_equal(parent, &parent_indices, &coerced_tuple, &parent_tuple)
                 });
                 if !exists {
                     return Err(SchemaError::ForeignKeyViolation {
@@ -4926,7 +5099,10 @@ impl<E: Environment> TableEngine<E> {
                 continue;
             }
             let rhs = check.value.coerce_for_column(schema.columns[idx].col_type)?;
-            if !check.op.matches(cmp_value(cell, &rhs)) {
+            if !check
+                .op
+                .matches(cmp_values_collated(cell, &rhs, schema.columns[idx].collation))
+            {
                 return Err(SchemaError::CheckViolation {
                     table: schema.name.clone(),
                     constraint: check.name.clone(),
@@ -5043,7 +5219,7 @@ impl<E: Environment> TableEngine<E> {
                             .iter()
                             .map(|&idx| candidate[idx].clone())
                             .collect();
-                        tuples_equal(&tuple, &coerced_tuple)
+                        fk_tuples_equal(schema, &parent_indices, &coerced_tuple, &tuple)
                     })
                 });
                 if !in_batch
@@ -5203,7 +5379,7 @@ impl<E: Environment> TableEngine<E> {
 
         for (row_index, row) in coerced_rows.iter().enumerate() {
             let pk_start = pk_arena.len();
-            encode_key_value_into(&mut pk_arena, &row[schema.pk_idx]);
+            encode_key_value_collated_into(&mut pk_arena, &row[schema.pk_idx], schema.columns[schema.pk_idx].collation);
             let pk_end = pk_arena.len();
             let pk_len = pk_end - pk_start;
             rk_buf.clear();
@@ -5221,7 +5397,7 @@ impl<E: Environment> TableEngine<E> {
 
             for (pos, idx) in schema.indexes.iter().enumerate() {
                 if idx.unique {
-                    if unique_key_for_row_into(&mut uk_buf, schema.id, idx, row) {
+                    if unique_key_for_row_into(&mut uk_buf, schema, idx, row) {
                         if !batch_unique_keys[pos].insert(uk_buf.clone())
                             || self.store.get(&uk_buf)?.is_some()
                         {
@@ -5236,7 +5412,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 } else {
                     for key in non_unique_keys_for_row(
-                        schema.id,
+                        schema,
                         idx,
                         row,
                         &pk_arena[pk_start..pk_end],
@@ -5341,7 +5517,7 @@ impl<E: Environment> TableEngine<E> {
             Self::advance_cdc_meta(meta_cache.cdc_meta, 1)?;
 
         let mut pk_buf = Vec::with_capacity(16);
-        encode_key_value_into(&mut pk_buf, &row[schema.pk_idx]);
+        encode_key_value_collated_into(&mut pk_buf, &row[schema.pk_idx], schema.columns[schema.pk_idx].collation);
         let mut rk_buf = Vec::with_capacity(40);
         rk_buf.push(b'r');
         rk_buf.extend_from_slice(&schema.id.to_be_bytes());
@@ -5357,7 +5533,7 @@ impl<E: Environment> TableEngine<E> {
         let mut key_buf = Vec::with_capacity(40);
         for idx in &schema.indexes {
             if idx.unique
-                && unique_key_for_row_into(&mut uk_buf, schema.id, idx, row)
+                && unique_key_for_row_into(&mut uk_buf, schema, idx, row)
                 && self.store.get(&uk_buf)?.is_some()
             {
                 return Err(SchemaError::UniqueViolation {
@@ -5383,11 +5559,11 @@ impl<E: Environment> TableEngine<E> {
                 stage.put(b"__cat:hseq", Some(&history_seq.to_be_bytes()));
                 for idx in &schema.indexes {
                     if idx.unique {
-                        if unique_key_for_row_into(&mut uk_buf, schema.id, idx, row) {
+                        if unique_key_for_row_into(&mut uk_buf, schema, idx, row) {
                             stage.insert(&uk_buf, Some(&pk_buf));
                         }
                     } else {
-                        for key in non_unique_keys_for_row(schema.id, idx, row, &pk_buf) {
+                        for key in non_unique_keys_for_row(schema, idx, row, &pk_buf) {
                             stage.insert(&key, Some(&[]));
                         }
                     }
@@ -5480,7 +5656,7 @@ impl<E: Environment> TableEngine<E> {
         selected: Option<&[usize]>,
     ) -> Result<Option<Vec<Value>>, SchemaError> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
-        let encoded_pk = encode_key_value(&coerced);
+        let encoded_pk = encode_pk_value(schema, &coerced);
         let rk = row_key(schema.id, &encoded_pk);
         self.store.get_with(&rk, |bytes| {
             decode_row_for_schema_selected(schema, bytes, selected)
@@ -5543,7 +5719,8 @@ impl<E: Environment> TableEngine<E> {
         } else {
             val.coerce_for_column(schema.columns[idx.column_idx].col_type)?
         };
-        let encoded_col = encode_key_value(&coerced);
+        let collation = effective_index_collation(schema, idx, 0);
+        let encoded_col = encode_key_value_collated(&coerced, collation);
 
         if idx.unique {
             if coerced.is_null() {
@@ -5733,7 +5910,7 @@ impl<E: Environment> TableEngine<E> {
             Some((val, _)) => {
                 let coerced = val.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
                 let mut key = prefix.clone();
-                key.extend_from_slice(&encode_key_value(&coerced));
+                key.extend_from_slice(&encode_pk_value(schema, &coerced));
                 key
             }
             None => prefix.clone(),
@@ -5742,7 +5919,7 @@ impl<E: Environment> TableEngine<E> {
             Some((val, _)) => {
                 let coerced = val.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
                 let mut key = prefix.clone();
-                key.extend_from_slice(&encode_key_value(&coerced));
+                key.extend_from_slice(&encode_pk_value(schema, &coerced));
                 prefix_end(&key)
             }
             None => prefix_end(&prefix),
@@ -5808,6 +5985,7 @@ impl<E: Environment> TableEngine<E> {
             .find(|i| i.id == index_id)
             .ok_or_else(|| SchemaError::CorruptCatalog(format!("missing index {index_id}")))?;
         let col_type = schema.columns[idx.column_idx].col_type;
+        let collation = effective_index_collation(schema, idx, 0);
         let mut prefix = Vec::with_capacity(8);
         prefix.push(if idx.unique { b'u' } else { b'i' });
         prefix.extend_from_slice(&schema.id.to_be_bytes());
@@ -5817,7 +5995,7 @@ impl<E: Environment> TableEngine<E> {
             Some((val, _)) => {
                 let coerced = val.coerce_for_column(col_type)?;
                 let mut key = prefix.clone();
-                key.extend_from_slice(&encode_key_value(&coerced));
+                key.extend_from_slice(&encode_key_value_collated(&coerced, collation));
                 key
             }
             None => prefix.clone(),
@@ -5826,7 +6004,7 @@ impl<E: Environment> TableEngine<E> {
             Some((val, _)) => {
                 let coerced = val.coerce_for_column(col_type)?;
                 let mut key = prefix.clone();
-                key.extend_from_slice(&encode_key_value(&coerced));
+                key.extend_from_slice(&encode_key_value_collated(&coerced, collation));
                 prefix_end(&key)
             }
             None => prefix_end(&prefix),
@@ -5991,10 +6169,10 @@ impl<E: Environment> TableEngine<E> {
         for ((planned_table, _), (old_row, new_row)) in &plan {
             let schema = &schemas[planned_table];
             if let Some(pk) = old_row.get(schema.pk_idx) {
-                self.lock_transaction_row(schema.id, pk)?;
+                self.lock_transaction_row(schema, pk)?;
             }
             if let Some(pk) = new_row.get(schema.pk_idx) {
-                self.lock_transaction_row(schema.id, pk)?;
+                self.lock_transaction_row(schema, pk)?;
             }
         }
         let mut batch = WriteBatch::new();
@@ -6004,15 +6182,15 @@ impl<E: Environment> TableEngine<E> {
         }
         for ((planned_table, _), (old_row, _)) in &plan {
             let schema = &schemas[planned_table];
-            let old_pk = encode_key_value(&old_row[schema.pk_idx]);
+            let old_pk = encode_pk_row(schema, &old_row);
             batch.delete(row_key(schema.id, &old_pk));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, old_row) {
+                    if let Some(uk) = unique_key_for_row(schema, idx, old_row) {
                         batch.delete(uk);
                     }
                 } else {
-                    for key in non_unique_keys_for_row(schema.id, idx, old_row, &old_pk) {
+                    for key in non_unique_keys_for_row(schema, idx, old_row, &old_pk) {
                         batch.delete(key);
                     }
                 }
@@ -6020,20 +6198,20 @@ impl<E: Environment> TableEngine<E> {
         }
         for ((planned_table, _), (old_row, new_row)) in &plan {
             let schema = &schemas[planned_table];
-            let new_pk = encode_key_value(&new_row[schema.pk_idx]);
+            let new_pk = encode_pk_row(schema, &new_row);
             batch.put(row_key(schema.id, &new_pk), encode_row(new_row));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, new_row) {
+                    if let Some(uk) = unique_key_for_row(schema, idx, new_row) {
                         batch.put(uk, new_pk.clone());
                     }
                 } else {
-                    for key in non_unique_keys_for_row(schema.id, idx, new_row, &new_pk) {
+                    for key in non_unique_keys_for_row(schema, idx, new_row, &new_pk) {
                         batch.put(key, Vec::new());
                     }
                 }
             }
-            let old_pk = encode_key_value(&old_row[schema.pk_idx]);
+            let old_pk = encode_pk_row(schema, &old_row);
             if old_pk != new_pk {
                 Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, old_row);
                 Self::record_history(&mut batch, schema, history_seq, HistoryOp::Update, new_row);
@@ -6120,15 +6298,15 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         let history_seq = self.allocate_history_seq(&mut batch)?;
         for row in rows {
-            let encoded_pk = encode_key_value(&row[schema.pk_idx]);
+            let encoded_pk = encode_pk_row(schema, row);
             batch.delete(row_key(schema.id, &encoded_pk));
             for idx in &schema.indexes {
                 if idx.unique {
-                    if let Some(uk) = unique_key_for_row(schema.id, idx, row) {
+                    if let Some(uk) = unique_key_for_row(schema, idx, row) {
                         batch.delete(uk);
                     }
                 } else {
-                    for key in non_unique_keys_for_row(schema.id, idx, row, &encoded_pk) {
+                    for key in non_unique_keys_for_row(schema, idx, row, &encoded_pk) {
                         batch.delete(key);
                     }
                 }
@@ -6182,6 +6360,44 @@ mod tests {
 
         let mut reopened = TableEngine::open(&mut env, "legacy_v7").unwrap();
         assert_eq!(reopened.get_table("t").unwrap().valid_time, None);
+        reopened
+            .execute_sql("INSERT INTO t VALUES (1, 'ok');")
+            .unwrap();
+        assert_eq!(
+            reopened.scan_table("t").unwrap(),
+            vec![vec![Value::Int(1), Value::Text("ok".into())]]
+        );
+    }
+
+    #[test]
+    fn legacy_v11_catalog_with_old_fingerprint_opens_with_binary_collations() {
+        let mut env = SimEnv::new(9914, FaultConfig::lossless());
+        let mut engine = TableEngine::open(&mut env, "legacy_v11").unwrap();
+        engine
+            .execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE INDEX idx_t_name ON t (name);",
+            )
+            .unwrap();
+        let schema = engine.get_table("t").unwrap();
+        let legacy_bytes = schema.encode_version(11);
+        let legacy_fp = schema_fingerprint_version(std::slice::from_ref(&schema), 11);
+        let meta = CatalogInfo {
+            format_version: 1,
+            schema_version: 1,
+            fingerprint: legacy_fp,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key("t"), legacy_bytes);
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        engine.store.apply_batch(&batch).unwrap();
+        engine.store.flush().unwrap();
+        drop(engine);
+
+        let mut reopened = TableEngine::open(&mut env, "legacy_v11").unwrap();
+        let schema = reopened.get_table("t").unwrap();
+        assert_eq!(schema.columns[1].collation, TextCollation::Binary);
+        assert_eq!(schema.indexes[0].collation, None);
         reopened
             .execute_sql("INSERT INTO t VALUES (1, 'ok');")
             .unwrap();
@@ -6341,7 +6557,7 @@ mod tests {
         };
         let mut batch = WriteBatch::new();
         batch.put(
-            row_key(schema.id, &encode_key_value(&Value::Int(1))),
+            row_key(schema.id, &crate::codec::encode_key_value(&Value::Int(1))),
             bad,
         );
         engine.store.apply_batch(&batch).unwrap();

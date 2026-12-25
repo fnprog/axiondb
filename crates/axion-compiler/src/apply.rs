@@ -18,6 +18,7 @@ struct IndexSpec {
     column: String,
     unique: bool,
     zone_map: bool,
+    collation: Option<axion_schema::TextCollation>,
 }
 
 impl IndexSpec {
@@ -26,6 +27,7 @@ impl IndexSpec {
             && self.column == other.column
             && self.unique == other.unique
             && self.zone_map == other.zone_map
+            && self.collation == other.collation
     }
 }
 
@@ -51,6 +53,7 @@ fn schema_index_specs(schema: &TableSchema) -> Vec<IndexSpec> {
                 .unwrap_or_default(),
             unique: index.unique,
             zone_map: index.zone_map,
+            collation: index.collation,
         })
         .collect()
 }
@@ -91,6 +94,7 @@ fn desired_index_specs(entry: &TableEntry) -> Result<Vec<IndexSpec>, CompileErro
             column: index.columns[0].clone(),
             unique: index.unique,
             zone_map: index.kind == IndexKind::ZoneMap,
+            collation: None,
         };
         if let Some(prev) = specs.get(&spec.name) {
             if !prev.matches(&spec) {
@@ -211,6 +215,7 @@ fn is_auto_unique_schema(entry: &TableEntry, index: &IndexDef) -> bool {
             .unwrap_or_default(),
         unique: index.unique,
         zone_map: index.zone_map,
+        collation: index.collation,
     };
     is_auto_unique(&entry.schema, &spec)
 }
@@ -260,15 +265,20 @@ pub fn apply_manifest<E: Environment>(
             engine
                 .create_zone_map_index(table_name, index_name, &spec.column, true)
                 .map_err(schema_error)?;
-        } else {
+        } else if spec.collation.is_some() {
             engine
-                .create_index(
+                .create_index_with_collation(
                     table_name,
                     index_name,
                     &spec.column,
+                    spec.collation,
                     spec.unique,
                     true,
                 )
+                .map_err(schema_error)?;
+        } else {
+            engine
+                .create_index(table_name, index_name, &spec.column, spec.unique, true)
                 .map_err(schema_error)?;
         }
     }

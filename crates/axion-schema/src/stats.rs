@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::types::{cmp_value, ColumnType, SchemaError, TableSchema, Value};
+use crate::types::{cmp_value, cmp_values_collated, ColumnType, SchemaError, TableSchema, Value};
 
 const STATS_MAGIC: u32 = 0x4158_5354; // "AXST"
 const STATS_VERSION: u8 = 1;
@@ -540,14 +540,15 @@ pub fn compute_column_stats(
         width_count += 1;
         values.push(value.clone());
     }
-    values.sort_by(cmp_value);
+    let collation = column.collation;
+    values.sort_by(|a, b| cmp_values_collated(a, b, collation));
     let min = values.first().cloned();
     let max = values.last().cloned();
     let mut distinct_count = 0u64;
     let mut runs: Vec<(Value, u64)> = Vec::new();
     for value in &values {
         if let Some((last, count)) = runs.last_mut() {
-            if cmp_value(last, value) == Ordering::Equal {
+            if cmp_values_collated(last, value, collation) == Ordering::Equal {
                 *count += 1;
                 continue;
             }
@@ -556,7 +557,9 @@ pub fn compute_column_stats(
         runs.push((value.clone(), 1));
     }
     runs.sort_by(|(a_val, a_count), (b_val, b_count)| {
-        b_count.cmp(a_count).then_with(|| cmp_value(a_val, b_val))
+        b_count
+            .cmp(a_count)
+            .then_with(|| cmp_values_collated(a_val, b_val, collation))
     });
     runs.truncate(MCV_CAP);
     let mut histogram = Vec::new();
@@ -571,7 +574,7 @@ pub fn compute_column_stats(
             let slice = &values[start..end];
             let mut bucket_distinct = 1u64;
             for pair in slice.windows(2) {
-                if cmp_value(&pair[0], &pair[1]) != Ordering::Equal {
+                if cmp_values_collated(&pair[0], &pair[1], collation) != Ordering::Equal {
                     bucket_distinct += 1;
                 }
             }
@@ -703,7 +706,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ColumnDef, IndexDef};
+    use crate::types::{ColumnDef, IndexDef, TextCollation};
 
     fn schema() -> TableSchema {
         TableSchema {
@@ -718,7 +721,9 @@ mod tests {
                     unique: true,
                     default: None,
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
                 ColumnDef {
                     name: "tag".to_string(),
                     col_type: ColumnType::Text,
@@ -727,7 +732,9 @@ mod tests {
                     unique: false,
                     default: None,
                     generated: None,
-                },
+
+                    collation: TextCollation::Binary,
+},
             ],
             pk_idx: 0,
             indexes: Vec::<IndexDef>::new(),

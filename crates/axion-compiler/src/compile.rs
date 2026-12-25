@@ -10,7 +10,7 @@ use axion_manifest::{
     ProjectionDescriptor, ReadConsistency, ReplicationDescriptor, ReplicationMode,
     RetentionDescriptor, TableEntry, TableLayout, TierKind, TieringDescriptor,
 };
-use axion_schema::{ColumnDef, ColumnType, TableSchema, Value};
+use axion_schema::{TextCollation, ColumnDef, ColumnType, TableSchema, Value};
 
 use crate::attrs::{parse_args, parse_list, Args};
 use crate::CompileError;
@@ -414,7 +414,9 @@ impl<'a> TableBuilder<'a> {
             jsonb_path: None,
             expr_func: None,
             zone_map: false,
-        });
+
+            collation: None,
+});
         Ok(())
     }
 
@@ -459,7 +461,9 @@ fn build_table_entry(
             unique: field.unique || field.primary_key,
             default,
             generated: None,
-        });
+
+            collation: TextCollation::Binary,
+});
     }
     let pk_idx = pk_idx.ok_or_else(|| {
         CompileError::Validation(format!("table `{table}` must define exactly one @pk field"))

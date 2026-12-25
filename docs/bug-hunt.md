@@ -234,14 +234,12 @@ SQLite differential verification after feat/sqlgap2:
   fixed): division-by-zero error vs SQLite NULL, and multi-condition `JOIN ON`
   conditions that are not cross-side column equalities (e.g.
   `ON e.a = d.a AND e.b = e.b` fails with `column e.b does not exist`).
-- `COLLATE NOCASE` is expression-level and ASCII-only: column definitions and
-  indexes specified with `COLLATE` fail closed (no case-insensitive unique/PK/
-  index storage), non-ASCII Unicode case folding/locale ordering is not
-  asserted, and portable case-insensitive uniqueness still requires normalized
-  stored text or application checks. `ON CONFLICT` still targets a single
-  PK/UNIQUE column (no composite conflict target) and rejects aggregate/
-  scalar-subquery SET expressions; multi-argument `COUNT(DISTINCT a, b)` is an
-  Axion extension with NULL-if-any-argument skipping (SQLite cannot parse it).
+- `ON CONFLICT` still targets a single PK/UNIQUE column (no composite conflict
+  target) and rejects aggregate/scalar-subquery SET expressions;
+  multi-argument `COUNT(DISTINCT a, b)` is an Axion extension with
+  NULL-if-any-argument skipping (SQLite cannot parse it). (Column/index DDL
+  collation and Unicode `UNICODE_NOCASE` were later added in
+  `feat/w6-sqlcollate`, below.)
 - `SELECT ... (SELECT ...)` scalar subqueries correlate through the inner
   query's WHERE; referencing an outer column directly in the inner projection
   list is not supported. Subqueries inside aggregate arguments are rejected.
@@ -261,3 +259,76 @@ SQLite differential verification after feat/sqlgap2:
 - `cargo test --workspace`: passed (exit 0), including all new property tests.
 - `cargo run -p axion-cli -- sim --cycles 100000 --seed 42`: `AxionDB WAL DST
   PASSED` (100000 ops, 13102 crashes, 3270 torn writes, 1013 corrupted tails).
+
+## Follow-up feature gaps implemented (feat/w6-sqlcollate)
+
+- **Column and index DDL collation** is supported for `COLLATE BINARY`
+  (aliases `BIN`/`BYTEWISE`), `COLLATE NOCASE` (SQLite-compatible ASCII-only
+  folding), and deterministic std-only `COLLATE UNICODE_NOCASE`
+  (`to_lowercase().to_uppercase()` canonical fold; no NFC/NFD normalization or
+  locale tailoring). Locale-specific names (`en_US`, `de_DE`, ...) and unknown
+  collations fail closed with a parse error; no ICU/libc/locale dependency or
+  external crate was added. Column DDL accepts `COLLATE` in any column-constraint
+  position; `CREATE INDEX ... ON t(col COLLATE ...)` persists an explicit
+  index collation (plain single-column indexes only; expression/JSONB/zone-map
+  indexes reject explicit `COLLATE`). `ALTER TABLE ADD COLUMN` parses collation
+  and rename/drop preserve it; `ALTER TABLE ... CHANGE` is not part of this SQL
+  subset.
+- **Schema/catalog/index metadata**: `ColumnDef.collation: TextCollation`
+  (default `Binary`) and `IndexDef.collation: Option<TextCollation>` (explicit
+  override; auto unique/UNIQUE indexes inherit column collations) are encoded in
+  schema version **12** with v1-v11 decode compatibility (missing fields decode
+  as `Binary`/`None`) and legacy catalog fingerprint validation through v11.
+  Manifest/compiler SQL-DDL compilation and `apply_manifest` preserve column and
+  index collations; schema matching includes index collation.
+- **Storage and enforcement**: row PK keys, unique/non-unique index keys, and
+  history PK keys encode text values with the effective column/index collation
+  (folded order-preserving `KEY_TEXT` bytes; binary encoding unchanged for
+  existing rows). PK/UNIQUE/CHECK/FK/ON CONFLICT and lookups use collated keys,
+  preventing case-insensitive duplicates and finding rows across
+  checkpoint/reopen/WAL/fault-injected crash recovery; FK matching uses the
+  parent referenced column's collation. Query semantics use column defaults and
+  SQLite precedence (explicit left > explicit right > implicit left column >
+  implicit right column > `BINARY`) in predicates, `IN`/`BETWEEN`/subqueries,
+  `CASE`, joins, ORDER BY/GROUP BY/DISTINCT/`COUNT(DISTINCT)`, window
+  partitions/order/min/max, aggregate MIN/MAX and HAVING, UPDATE/DELETE, and
+  checks/generated/triggers. Views/CTEs derive output collations from their
+  projected source columns/explicit `COLLATE`, stats/zone-map min/max and
+  pruning use collated comparisons, and CDC/history/backup preserve collation
+  metadata. `index_for_column` no longer selects skip-only/expression/JSONB
+  indexes for raw point lookups.
+- **Honest limits**: ASCII `NOCASE` intentionally does not equate non-ASCII case
+  (`é` != `É`, matching SQLite); `UNICODE_NOCASE` is Axion's deterministic
+  Unicode simple fold (no full Unicode CaseFolding.txt special/Turkic/locale
+  tailoring, no normalization). Set-operation (`UNION`/`INTERSECT`/`EXCEPT`)
+  dedup and ordering remain binary. A non-collated/supported query on a
+  differently-collated index falls back to a full scan (correct results);
+  equality lookups use an index only when its collation covers the query
+  collation. Hybrid SQL routing falls back to authoritative row SQL when any
+  column is non-binary collated (warm/cold materialization still stores rows
+  and schema CRC); direct analytical `HybridTable` queries reject non-binary
+  collations fail-closed. Persisted stats selectivity estimates remain
+  approximate/binary for cost only; result correctness uses collated zone-map
+  bounds.
+- **Coverage**: `crates/axion-schema/tests/sql_column_collation.rs` (DDL
+  persistence, PK/UNIQUE/index storage, lookups, ordering/grouping/distinct,
+  min/max/window, expression precedence, CHECK/FK/joins, ALTER, views/triggers,
+  stats/zone maps, history/AS OF, fail-closed locale errors, and fault-injected
+  crash recovery DST), schema/codec/catalog unit tests (v11 decode and legacy
+  catalog), compiler SQL-DDL manifest/apply test, backup/restore test, hybrid
+  fallback/materialization test, and SQLite differential fixed case
+  `collation_column_and_index_ddl` (PK/UNIQUE/index storage, lookups,
+  ORDER/GROUP/DISTINCT/MIN/MAX, CHECK, joins, UPDATE/DELETE, ALTER ADD COLUMN).
+- **Verification (feat/w6-sqlcollate)**: `cargo test -p axion-schema` (all
+  targets; includes new `sql_column_collation` crash-DST/DDL/query/views/FK/
+  stats/history tests), `cargo test -p axion-hybrid --features lakehouse,parquet`,
+  compiler/backup/codegen/columnar/lakehouse package tests, `python3
+  scripts/sql_diff_sqlite.py --self-check`, fixed matrix rows=12/64 seed=42
+  (`118 passed, 0 failed, 4 skipped; 253/253 checks`), and `--fuzz 200` seeds
+  42/2026 (`338 passed, 0 failed, 4 skipped; 888/842 checks`). Limits:
+  locale-specific collations fail closed, `NOCASE` stays ASCII-only matching
+  SQLite, `UNICODE_NOCASE` is a deterministic std-only simple fold without
+  normalization/locale tailoring, set-operation dedup remains binary,
+  view/CTE/materialized-view collation propagation covers derived projection
+  expressions, and direct hybrid analytical queries reject non-binary column
+  collations fail-closed.

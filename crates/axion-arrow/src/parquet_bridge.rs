@@ -17,7 +17,8 @@ use axion_lakehouse::{
     batch_from_rows, ColumnSpec, Lakehouse, LakehouseError, ObjectStore, ScanResult, TableRef,
 };
 use axion_schema::{
-    codec::encode_key_value, ColumnDef, ColumnType, SchemaError, TableEngine, TableSchema, Value,
+    codec::encode_key_value, ColumnDef, ColumnType, SchemaError, TableEngine, TableSchema,
+    TextCollation, Value,
 };
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -674,7 +675,9 @@ fn table_columns_from_parquet(
                 unique: false,
                 default: None,
                 generated: None,
-            }
+
+                collation: TextCollation::Binary,
+}
         })
         .collect())
 }

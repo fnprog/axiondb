@@ -345,21 +345,27 @@ fn collate_nocase_comparisons_order_group_distinct_and_ddl_fail_closed() {
         ]
     );
 
-    // Unsupported collation specs fail closed instead of silently using binary.
-    assert!(matches!(
-        engine.execute_sql("CREATE TABLE bad (name TEXT COLLATE NOCASE);"),
-        Err(SchemaError::ParseError(_))
-    ));
-    assert!(matches!(
-        engine.execute_sql("CREATE INDEX idx_c_name ON c (name COLLATE NOCASE);"),
-        Err(SchemaError::ParseError(_))
-    ));
+    // Column/index DDL collation is persisted, while unknown/locale collations fail closed.
+    engine
+        .execute_sql(
+            "CREATE TABLE ddl_ok (id INT PRIMARY KEY, name TEXT COLLATE NOCASE);
+             CREATE INDEX idx_ddl_ok_name ON ddl_ok (name COLLATE NOCASE);",
+        )
+        .unwrap();
+    assert_eq!(
+        engine.get_table("ddl_ok").unwrap().columns[1].collation,
+        axion_schema::TextCollation::NoCase
+    );
     assert!(matches!(
         engine.execute_sql("SELECT name COLLATE FOO FROM c;"),
         Err(SchemaError::ParseError(_))
     ));
+    assert!(matches!(
+        engine.execute_sql("CREATE TABLE bad (name TEXT COLLATE en_US);"),
+        Err(SchemaError::ParseError(_))
+    ));
 
-    // Schema layout is unchanged; persisted rows reopen and collate queries work.
+    // Persisted rows reopen and collate queries work.
     drop(engine);
     let mut reopened = TableEngine::open(&mut env, "sql_collate").unwrap();
     assert_eq!(

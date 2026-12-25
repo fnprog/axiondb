@@ -19,9 +19,10 @@ pub use stats::{
     estimate_join_rows, ColumnStats, HistogramBucket, TableStats,
 };
 pub use types::{
-    cmp_value, format_array, format_date, format_inet, format_timestamp, format_timestamptz, format_uuid,
-    parse_array_text, parse_date, parse_inet, parse_timestamp, parse_timestamptz, parse_uuid, CheckDef,
-    CheckOp, ColumnDef, ColumnType,
+    cmp_value, cmp_values_collated, collation_key_value, format_array, format_date, format_inet,
+    format_timestamp, format_timestamptz, format_uuid, parse_array_text, parse_date, parse_inet,
+    parse_timestamp, parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType,
+    TextCollation,
     FkAction, ForeignKeyDef, FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError,
     TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value, InetAddr, PartitionBound,
     PartitionStrategy,

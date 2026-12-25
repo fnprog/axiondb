@@ -290,6 +290,33 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
     out
 }
 
+/// Appends the collation-aware key encoding of `val` to `out`.
+pub fn encode_key_value_collated_into(
+    out: &mut Vec<u8>,
+    val: &Value,
+    collation: crate::types::TextCollation,
+) {
+    match (collation, val) {
+        (crate::types::TextCollation::Binary, _) => encode_key_value_into(out, val),
+        (collation, Value::Text(s)) => {
+            out.push(KEY_TEXT);
+            let folded = collation.fold_text(s);
+            push_escaped_bytes(out, folded.as_bytes());
+        }
+        (_, _) => encode_key_value_into(out, val),
+    }
+}
+
+/// Encodes a `Value` using a text collation for order-preserving key lookups.
+pub fn encode_key_value_collated(
+    val: &Value,
+    collation: crate::types::TextCollation,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    encode_key_value_collated_into(&mut out, val, collation);
+    out
+}
+
 /// Appends the order-preserving key encoding of `val` to `out`.
 pub fn encode_key_value_into(out: &mut Vec<u8>, val: &Value) {
     match val {
@@ -1159,5 +1186,44 @@ mod tests {
                 assert_eq!(value, &Value::Null);
             }
         }
+    }
+
+    #[test]
+    fn test_collated_key_encoding_folds_only_text_and_preserves_self_delimiting() {
+        use crate::types::{cmp_values_collated, TextCollation};
+        let cases = [
+            TextCollation::Binary,
+            TextCollation::NoCase,
+            TextCollation::UnicodeNoCase,
+        ];
+        for collation in cases {
+            let a = encode_key_value_collated(&Value::Text("Abc".into()), collation);
+            let b = encode_key_value_collated(&Value::Text("aBC".into()), collation);
+            let eq = cmp_values_collated(
+                &Value::Text("Abc".into()),
+                &Value::Text("aBC".into()),
+                collation,
+            );
+            assert_eq!(a == b, eq == std::cmp::Ordering::Equal);
+            assert_eq!(encoded_value_len(&a).unwrap(), a.len());
+            assert_eq!(encoded_value_len(&b).unwrap(), b.len());
+            if collation == TextCollation::Binary {
+                assert_eq!(a, encode_key_value(&Value::Text("Abc".into())));
+            }
+        }
+        let uni = TextCollation::UnicodeNoCase;
+        assert_eq!(
+            encode_key_value_collated(&Value::Text("Straße".into()), uni),
+            encode_key_value_collated(&Value::Text("STRASSE".into()), uni)
+        );
+        let ascii = TextCollation::NoCase;
+        assert_ne!(
+            encode_key_value_collated(&Value::Text("Straße".into()), ascii),
+            encode_key_value_collated(&Value::Text("STRASSE".into()), ascii)
+        );
+        assert_eq!(
+            encode_key_value_collated(&Value::Int(7), uni),
+            encode_key_value(&Value::Int(7))
+        );
     }
 }

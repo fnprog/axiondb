@@ -8,7 +8,7 @@ use axion_backup::{
     RestoreOptions, RetentionPolicy,
 };
 use axion_hal::{Environment, FaultConfig, OsEnv, SimEnv, StorageFile, VirtualTimestamp};
-use axion_schema::{QueryResult, TableEngine, Value};
+use axion_schema::{QueryResult, TableEngine, TextCollation, Value};
 use axion_storage::{RowStore, StorageEngine};
 
 fn table_engine<E: Environment>(env: &mut E, prefix: &str) -> TableEngine<E> {
@@ -963,4 +963,74 @@ fn os_env_full_and_incremental_restore_roundtrip() {
     let mut restored = TableEngine::open(&mut restored_env, "axion").unwrap();
     assert_eq!(item_ids(&mut restored), vec![1, 2, 3]);
     drop(guard);
+}
+
+#[test]
+fn backup_restore_preserves_collated_schema_unique_storage_and_lookups() {
+    let mut source = SimEnv::new(121, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut source, "collate_data").unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY COLLATE NOCASE,
+                email TEXT COLLATE NOCASE UNIQUE
+            );
+            CREATE INDEX idx_accounts_email ON accounts (email COLLATE NOCASE);
+            INSERT INTO accounts VALUES ('Acct1', 'One@Example');",
+        )
+        .unwrap();
+    let mut repo = SimEnv::new(222, FaultConfig::lossless());
+    backup_table_engine(
+        &mut source,
+        &mut engine,
+        &mut repo,
+        "repo",
+        &BackupOptions::default(),
+    )
+    .unwrap();
+    let mut target = SimEnv::new(333, FaultConfig::lossless());
+    restore_backup(
+        &mut repo,
+        "repo",
+        &mut target,
+        "restored",
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let mut restored = TableEngine::open(&mut target, "restored").unwrap();
+    let schema = restored.get_table("accounts").unwrap();
+    assert_eq!(schema.columns[0].collation, TextCollation::NoCase);
+    assert_eq!(schema.columns[1].collation, TextCollation::NoCase);
+    assert_eq!(
+        schema
+            .indexes
+            .iter()
+            .find(|idx| idx.name == "idx_accounts_email")
+            .unwrap()
+            .collation,
+        Some(TextCollation::NoCase)
+    );
+    assert!(restored
+        .execute_sql("INSERT INTO accounts VALUES ('acct1', 'x@y');")
+        .is_err());
+    assert!(restored
+        .execute_sql("INSERT INTO accounts VALUES ('Acct2', 'one@example');")
+        .is_err());
+    assert_eq!(
+        query_rows(
+            &mut restored,
+            "SELECT id FROM accounts WHERE email = 'ONE@EXAMPLE';"
+        ),
+        vec![vec![Value::Text("Acct1".into())]]
+    );
+    restored
+        .execute_sql("INSERT INTO accounts VALUES ('Acct2', 'Two@Example');")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &mut restored,
+            "SELECT id FROM accounts WHERE id = 'acct2';"
+        ),
+        vec![vec![Value::Text("Acct2".into())]]
+    );
 }

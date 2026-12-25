@@ -50,10 +50,12 @@ fn next_sql_uuid() -> [u8; 16] {
 }
 
 use crate::types::{
-    cmp_value, PartitionBound, PartitionStrategy, format_date, format_timestamp, format_timestamptz, format_uuid, format_inet, parse_date,
-    parse_timestamp, parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType,
-    FkAction, ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema,
-    TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    cmp_value, cmp_values_collated, collation_key_value, format_date, format_inet,
+    PartitionBound, PartitionStrategy,
+    format_timestamp, format_timestamptz, format_uuid, parse_date, parse_timestamp,
+    parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction,
+    ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema,
+    TextCollation, TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -652,12 +654,6 @@ pub(crate) enum CmpOp {
     Le,
     Gt,
     Ge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TextCollation {
-    Binary,
-    NoCase,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1383,6 +1379,8 @@ pub(crate) enum Stmt {
         jsonb_path: Option<String>,
         /// Optional expression function for `CREATE INDEX ... (lower(col))`.
         expr_func: Option<String>,
+        /// Optional explicit index collation (`CREATE INDEX ... (col COLLATE NOCASE)`).
+        collation: Option<TextCollation>,
         zone_map: bool,
         unique: bool,
         if_not_exists: bool,
@@ -2306,8 +2304,15 @@ impl<'a> Parser<'a> {
             } else {
                 (first, None)
             };
-            let jsonb_path = if expr_func.is_some() {
-                None
+            let mut jsonb_path = None;
+            let mut collation = None;
+            if expr_func.is_some() {
+                if self.eat_ident("collate") {
+                    return Err(SchemaError::ParseError(
+                        "COLLATE index specifications only support plain column indexes"
+                            .to_string(),
+                    ));
+                }
             } else if self.eat(&Token::Comma) {
                 let path = match self.next().cloned() {
                     Some(Token::Str(path)) if !path.is_empty() => path,
@@ -2323,15 +2328,11 @@ impl<'a> Parser<'a> {
                         "JSONB path index accepts exactly one path".to_string(),
                     ));
                 }
-                Some(path)
+                jsonb_path = Some(path);
             } else if self.eat_ident("collate") {
-                let collation = self.expect_ident()?;
-                return Err(SchemaError::ParseError(format!(
-                    "COLLATE {collation} index specifications are not supported; use expression COLLATE NOCASE"
-                )));
-            } else {
-                None
-            };
+                let name = self.expect_ident()?;
+                collation = Some(TextCollation::parse(&name)?);
+            }
             self.expect(&Token::RParen)?;
             return Ok(Stmt::CreateIndex {
                 name,
@@ -2339,6 +2340,7 @@ impl<'a> Parser<'a> {
                 column,
                 jsonb_path,
                 expr_func,
+                collation,
                 zone_map,
                 unique,
                 if_not_exists,
@@ -2646,6 +2648,7 @@ impl<'a> Parser<'a> {
         let mut unique = false;
         let mut default: Option<Value> = None;
         let mut generated: Option<String> = None;
+        let mut collation = TextCollation::Binary;
 
         loop {
             if self.eat_ident("primary") {
@@ -2684,10 +2687,8 @@ impl<'a> Parser<'a> {
                 self.expect_kw("stored")?;
                 generated = Some(expr_sql);
             } else if self.eat_ident("collate") {
-                let collation = self.expect_ident()?;
-                return Err(SchemaError::ParseError(format!(
-                    "COLLATE {collation} in column definitions is not supported; use expression COLLATE NOCASE"
-                )));
+                let name = self.expect_ident()?;
+                collation = TextCollation::parse(&name)?;
             } else {
                 break;
             }
@@ -2701,6 +2702,7 @@ impl<'a> Parser<'a> {
             unique,
             default,
             generated,
+            collation,
         })
     }
 
@@ -3208,15 +3210,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat_ident("collate") {
                 let name = self.expect_ident()?;
-                let collation = match name.as_str() {
-                    "binary" => TextCollation::Binary,
-                    "nocase" => TextCollation::NoCase,
-                    other => {
-                        return Err(SchemaError::ParseError(format!(
-                            "unsupported collation '{other}'"
-                        )))
-                    }
-                };
+                let collation = TextCollation::parse(&name)?;
                 expr = ScalarArg::Collate {
                     expr: Box::new(expr),
                     collation,
@@ -4770,10 +4764,11 @@ struct BoundPred {
 
 enum BoundPredKind {
     Const(Option<bool>),
-    Cmp(CmpOp, Value),
+    Cmp(CmpOp, Value, TextCollation),
     CmpColumn {
         right_idx: usize,
         op: CmpOp,
+        collation: TextCollation,
     },
     IsNull(bool),
     IsBool {
@@ -4788,11 +4783,13 @@ enum BoundPredKind {
     InList {
         values: Vec<Value>,
         negated: bool,
+        collation: TextCollation,
     },
     Between {
         low: Value,
         high: Value,
         negated: bool,
+        collation: TextCollation,
     },
     ScalarCmp {
         func: ScalarFunc,
@@ -4825,7 +4822,11 @@ fn bind_predicates(
                 let coerced = val.coerce_for_column(schema.columns[col_idx].col_type)?;
                 out.push(BoundPred {
                     col_idx,
-                    kind: BoundPredKind::Cmp(op.clone(), coerced),
+                    kind: BoundPredKind::Cmp(
+                        op.clone(),
+                        coerced,
+                        schema.columns[col_idx].collation,
+                    ),
                 });
             }
             Predicate::CmpColumn { left, op, right } => {
@@ -4840,6 +4841,7 @@ fn bind_predicates(
                     kind: BoundPredKind::CmpColumn {
                         right_idx,
                         op: op.clone(),
+                        collation: schema.columns[col_idx].collation,
                     },
                 });
             }
@@ -4949,6 +4951,7 @@ fn bind_predicates(
                         name: col.name.clone(),
                         col_type: col.col_type,
                         qualifier: String::new(),
+                        collation: col.collation,
                     })
                     .collect();
                 validate_scalar_arg_types(func, &bound_args, &joined, funcs)?;
@@ -4985,6 +4988,7 @@ fn bind_predicates(
                     kind: BoundPredKind::InList {
                         values: coerced,
                         negated: *negated,
+                        collation: schema.columns[col_idx].collation,
                     },
                 });
             }
@@ -5004,6 +5008,7 @@ fn bind_predicates(
                         low: low.coerce_for_column(col_type)?,
                         high: high.coerce_for_column(col_type)?,
                         negated: *negated,
+                        collation: schema.columns[col_idx].collation,
                     },
                 });
             }
@@ -5016,10 +5021,13 @@ fn bind_predicates(
                 let bound = bind_scalar_arg_with(
                     expr,
                     &mut |name: &str| {
-                        schema
+                        let idx = schema
                             .column_index(name)
-                            .map(BoundScalarArg::Column)
-                            .ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))
+                            .ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))?;
+                        Ok(BoundScalarArg::Column {
+                            idx,
+                            collation: schema.columns[idx].collation,
+                        })
                     },
                     &mut |n: usize| {
                         Err(SchemaError::ParseError(format!(
@@ -5034,6 +5042,7 @@ fn bind_predicates(
                         name: col.name.clone(),
                         col_type: col.col_type,
                         qualifier: String::new(),
+                        collation: col.collation,
                     })
                     .collect();
                 ensure_bool_type(
@@ -5307,7 +5316,7 @@ fn jsonb_index_eq_candidate(schema: &TableSchema, pred: &BoundPred) -> Option<(u
                 if args.len() != 1 {
                     return None;
                 }
-                let BoundScalarArg::Column(col_idx) = &args[0] else {
+                let BoundScalarArg::Column { idx: col_idx, .. } = &args[0] else {
                     return None;
                 };
                 let Value::Text(text) = val else {
@@ -5328,7 +5337,7 @@ fn jsonb_index_eq_candidate(schema: &TableSchema, pred: &BoundPred) -> Option<(u
             if args.len() != 2 {
                 return None;
             }
-            let BoundScalarArg::Column(col_idx) = &args[0] else {
+            let BoundScalarArg::Column { idx: col_idx, .. } = &args[0] else {
                 return None;
             };
             let BoundScalarArg::Literal(Value::Text(path)) = &args[1] else {
@@ -5361,7 +5370,7 @@ fn jsonb_index_eq_candidate(schema: &TableSchema, pred: &BoundPred) -> Option<(u
             func: ScalarFunc::JsonbContains,
             args,
         }) if args.len() == 2 => {
-            let BoundScalarArg::Column(col_idx) = &args[0] else {
+            let BoundScalarArg::Column { idx: col_idx, .. } = &args[0] else {
                 return None;
             };
             let value = match &args[1] {
@@ -5432,13 +5441,21 @@ fn resolve_scoped_col(
     columns: &[JoinedColumn],
     row: &[Value],
     outer: Option<(&[JoinedColumn], &[Value])>,
-) -> Result<(Value, ColumnType), SchemaError> {
+) -> Result<(Value, ColumnType, TextCollation), SchemaError> {
     match resolve_joined_column(columns, name) {
-        Ok(idx) => Ok((row[idx].clone(), columns[idx].col_type)),
+        Ok(idx) => Ok((
+            row[idx].clone(),
+            columns[idx].col_type,
+            columns[idx].collation,
+        )),
         Err(SchemaError::ColumnNotFound(missing)) => {
             if let Some((outer_cols, outer_row)) = outer {
                 let idx = resolve_joined_column(outer_cols, name)?;
-                Ok((outer_row[idx].clone(), outer_cols[idx].col_type))
+                Ok((
+                    outer_row[idx].clone(),
+                    outer_cols[idx].col_type,
+                    outer_cols[idx].collation,
+                ))
             } else {
                 Err(SchemaError::ColumnNotFound(missing))
             }
@@ -6178,19 +6195,29 @@ fn eval_bound_pred(
             let matched = bool_is_match(cell, *value);
             Ok(TriBool::from_bool(if *negated { !matched } else { matched }))
         }
-        BoundPredKind::Cmp(op, rhs) => {
+        BoundPredKind::Cmp(op, rhs, collation) => {
             if cell.is_null() || rhs.is_null() {
                 Ok(TriBool::Unknown)
             } else {
-                Ok(TriBool::from_bool(op_matches(op, cmp_value(cell, rhs))))
+                Ok(TriBool::from_bool(op_matches(
+                    op,
+                    cmp_values_collated(cell, rhs, *collation),
+                )))
             }
         }
-        BoundPredKind::CmpColumn { right_idx, op } => {
+        BoundPredKind::CmpColumn {
+            right_idx,
+            op,
+            collation,
+        } => {
             let right = &row[*right_idx];
             if cell.is_null() || right.is_null() {
                 Ok(TriBool::Unknown)
             } else {
-                Ok(TriBool::from_bool(op_matches(op, cmp_value(cell, right))))
+                Ok(TriBool::from_bool(op_matches(
+                    op,
+                    cmp_values_collated(cell, right, *collation),
+                )))
             }
         }
         BoundPredKind::Like {
@@ -6209,14 +6236,18 @@ fn eval_bound_pred(
                 _ => Ok(TriBool::False),
             }
         }
-        BoundPredKind::InList { values, negated } => {
+        BoundPredKind::InList {
+            values,
+            negated,
+            collation,
+        } => {
             if cell.is_null() {
                 return Ok(TriBool::Unknown);
             }
             let has_null = values.iter().any(|v| v.is_null());
-            let found = values
-                .iter()
-                .any(|v| !v.is_null() && cmp_value(cell, v) == Ordering::Equal);
+            let found = values.iter().any(|v| {
+                !v.is_null() && cmp_values_collated(cell, v, *collation) == Ordering::Equal
+            });
             Ok(if found {
                 TriBool::from_bool(!*negated)
             } else if has_null {
@@ -6229,16 +6260,21 @@ fn eval_bound_pred(
             low,
             high,
             negated,
+            collation,
         } => {
             let ge = if cell.is_null() || low.is_null() {
                 TriBool::Unknown
             } else {
-                TriBool::from_bool(cmp_value(cell, low) != Ordering::Less)
+                TriBool::from_bool(
+                    cmp_values_collated(cell, low, *collation) != Ordering::Less,
+                )
             };
             let le = if cell.is_null() || high.is_null() {
                 TriBool::Unknown
             } else {
-                TriBool::from_bool(cmp_value(cell, high) != Ordering::Greater)
+                TriBool::from_bool(
+                    cmp_values_collated(cell, high, *collation) != Ordering::Greater,
+                )
             };
             let in_range = ge.and(le);
             Ok(if *negated { in_range.not() } else { in_range })
@@ -6266,6 +6302,7 @@ fn eval_bound_pred(
 #[derive(Debug, Clone)]
 struct CteTable {
     columns: Vec<(String, ColumnType)>,
+    collations: Vec<TextCollation>,
     rows: Vec<Vec<Value>>,
 }
 
@@ -6284,6 +6321,7 @@ struct JoinedColumn {
     name: String,
     col_type: ColumnType,
     qualifier: String,
+    collation: TextCollation,
 }
 
 enum RightLookup {
@@ -6427,10 +6465,17 @@ fn bind_predicates_joined(
                     },
                 });
             }
-            Predicate::Cmp { col, op, val } => out.push(BoundPred {
-                col_idx: resolve_joined_column(columns, col)?,
-                kind: BoundPredKind::Cmp(op.clone(), val.clone()),
-            }),
+            Predicate::Cmp { col, op, val } => {
+                let col_idx = resolve_joined_column(columns, col)?;
+                out.push(BoundPred {
+                    col_idx,
+                    kind: BoundPredKind::Cmp(
+                        op.clone(),
+                        val.clone(),
+                        columns[col_idx].collation,
+                    ),
+                });
+            }
             Predicate::ScalarCmp {
                 func,
                 args,
@@ -6476,6 +6521,7 @@ fn bind_predicates_joined(
                     kind: BoundPredKind::InList {
                         values: coerced,
                         negated: *negated,
+                        collation: columns[col_idx].collation,
                     },
                 });
             }
@@ -6493,6 +6539,7 @@ fn bind_predicates_joined(
                         low: low.coerce_for_column(col_type)?,
                         high: high.coerce_for_column(col_type)?,
                         negated: *negated,
+                        collation: columns[col_idx].collation,
                     },
                 });
             }
@@ -6505,7 +6552,11 @@ fn bind_predicates_joined(
                 let bound = bind_scalar_arg_with(
                     expr,
                     &mut |name: &str| {
-                        resolve_joined_column(columns, name).map(BoundScalarArg::Column)
+                        let idx = resolve_joined_column(columns, name)?;
+                        Ok(BoundScalarArg::Column {
+                            idx,
+                            collation: columns[idx].collation,
+                        })
                     },
                     &mut |n: usize| {
                         Err(SchemaError::ParseError(format!(
@@ -6550,6 +6601,7 @@ fn join_columns_from_schema(
             name: col.name.clone(),
             col_type: col.col_type,
             qualifier: qualifier.to_string(),
+            collation: col.collation,
         })
         .collect()
 }
@@ -6563,6 +6615,7 @@ fn joined_columns_from_source(source: &SourceNode) -> Vec<JoinedColumn> {
             name: col.name.clone(),
             col_type: col.col_type,
             qualifier: qualifier.to_string(),
+            collation: col.collation,
         })
         .collect()
 }
@@ -6646,7 +6699,10 @@ fn validate_predicate_for_columns(
 
 #[derive(Debug, Clone, PartialEq)]
 enum BoundScalarArg {
-    Column(usize),
+    Column {
+        idx: usize,
+        collation: TextCollation,
+    },
     Literal(Value),
     Scalar {
         func: ScalarFunc,
@@ -6712,6 +6768,8 @@ enum BoundScalarArg {
     Subquery(Box<Stmt>),
 }
 
+
+/// Explicit `COLLATE` assignment on an expression, ignoring column defaults.
 fn explicit_collation(arg: &BoundScalarArg) -> Option<TextCollation> {
     match arg {
         BoundScalarArg::Collate { collation, .. } => Some(*collation),
@@ -6720,27 +6778,47 @@ fn explicit_collation(arg: &BoundScalarArg) -> Option<TextCollation> {
     }
 }
 
-fn cmp_values_collated(a: &Value, b: &Value, collation: TextCollation) -> Ordering {
-    if collation == TextCollation::NoCase {
-        if let (Value::Text(x), Value::Text(y)) = (a, b) {
-            return x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        }
+/// Implicit collation inherited from a column reference.
+fn implicit_collation(arg: &BoundScalarArg) -> Option<TextCollation> {
+    match arg {
+        BoundScalarArg::Column { collation, .. } => Some(*collation),
+        BoundScalarArg::Cast { expr, .. } => implicit_collation(expr),
+        _ => None,
     }
-    cmp_value(a, b)
 }
 
-fn collation_key_value(value: Value, collation: TextCollation) -> Value {
-    if collation == TextCollation::NoCase {
-        if let Value::Text(text) = value {
-            return Value::Text(text.to_ascii_lowercase());
+/// Collation of a single expression when used as an ORDER BY/GROUP BY/IN/BETWEEN
+/// operand: explicit COLLATE wins, then column default, then BINARY.
+fn expression_collation(arg: &BoundScalarArg) -> TextCollation {
+    explicit_collation(arg)
+        .or_else(|| implicit_collation(arg))
+        .unwrap_or(TextCollation::Binary)
+}
+
+/// SQLite-compatible binary comparison collation precedence:
+/// left explicit, right explicit, left column default, right column default, BINARY.
+fn comparison_collation(left: &BoundScalarArg, right: &BoundScalarArg) -> TextCollation {
+    explicit_collation(left)
+        .or_else(|| explicit_collation(right))
+        .or_else(|| implicit_collation(left))
+        .or_else(|| implicit_collation(right))
+        .unwrap_or(TextCollation::Binary)
+}
+
+fn index_collation_covers(index_collation: TextCollation, query_collation: TextCollation) -> bool {
+    fn rank(collation: TextCollation) -> u8 {
+        match collation {
+            TextCollation::Binary => 0,
+            TextCollation::NoCase => 1,
+            TextCollation::UnicodeNoCase => 2,
         }
     }
-    value
+    rank(index_collation) >= rank(query_collation)
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum BoundGroupKey {
-    Column(usize),
+    Column(usize, TextCollation),
     Scalar {
         func: ScalarFunc,
         args: Vec<BoundScalarArg>,
@@ -6755,33 +6833,47 @@ impl BoundGroupKey {
         funcs: &BTreeMap<String, FunctionDef>,
     ) -> Result<Value, SchemaError> {
         match self {
-            BoundGroupKey::Column(idx) => Ok(row[*idx].clone()),
+            BoundGroupKey::Column(idx, collation) => {
+                Ok(collation_key_value(row[*idx].clone(), *collation))
+            }
             BoundGroupKey::Scalar { func, args } => eval_scalar(func, args, row, funcs, 0),
             BoundGroupKey::Expr(expr) => {
                 let value = eval_scalar_expr(expr, row, funcs, 0)?;
-                match explicit_collation(expr) {
-                    Some(collation) => Ok(collation_key_value(value, collation)),
-                    None => Ok(value),
-                }
+                Ok(collation_key_value(value, expression_collation(expr)))
             }
         }
     }
 }
 
+fn aggregate_output_collation(func: &WindowFunc, columns: &[JoinedColumn]) -> TextCollation {
+    match func {
+        WindowFunc::Min(arg) | WindowFunc::Max(arg) => resolve_joined_column(columns, arg)
+            .map(|idx| columns[idx].collation)
+            .unwrap_or(TextCollation::Binary),
+        _ => TextCollation::Binary,
+    }
+}
+
 fn is_grouped_column(group_keys: &[BoundGroupKey], idx: usize) -> bool {
     group_keys.iter().any(|key| match key {
-        BoundGroupKey::Column(i) => *i == idx,
+        BoundGroupKey::Column(i, _) => *i == idx,
         BoundGroupKey::Expr(BoundScalarArg::Collate {
             expr: inner,
             ..
-        }) => matches!(inner.as_ref(), BoundScalarArg::Column(i) if *i == idx),
+        }) => matches!(
+            inner.as_ref(),
+            BoundScalarArg::Column { idx: i, .. } if *i == idx
+        ),
         _ => false,
     })
 }
 
 fn bound_arg_matches_group(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool {
     group_keys.iter().any(|key| match (arg, key) {
-        (BoundScalarArg::Column(i), BoundGroupKey::Column(j)) => i == j,
+        (
+            BoundScalarArg::Column { idx: i, .. },
+            BoundGroupKey::Column(j, _),
+        ) => i == j,
         (
             BoundScalarArg::Scalar { func, args },
             BoundGroupKey::Scalar {
@@ -6799,7 +6891,7 @@ fn bound_arg_grouped(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool
         return true;
     }
     match arg {
-        BoundScalarArg::Column(idx) => is_grouped_column(group_keys, *idx),
+        BoundScalarArg::Column { idx, .. } => is_grouped_column(group_keys, *idx),
         BoundScalarArg::Literal(_) => true,
         BoundScalarArg::Scalar { args, .. } => {
             args.iter().all(|arg| bound_arg_grouped(arg, group_keys))
@@ -6859,7 +6951,7 @@ fn bound_arg_grouped(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool
 fn bound_arg_contains_aggregate(arg: &BoundScalarArg) -> bool {
     match arg {
         BoundScalarArg::Aggregate { .. } => true,
-        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => false,
+        BoundScalarArg::Column { .. } | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => false,
         BoundScalarArg::Scalar { args, .. } => args.iter().any(bound_arg_contains_aggregate),
         BoundScalarArg::Binary { left, right, .. }
         | BoundScalarArg::Compare { left, right, .. }
@@ -6919,7 +7011,7 @@ fn collect_bound_aggregates(arg: &BoundScalarArg, out: &mut Vec<AggSpec>) {
                 collect_bound_aggregates(inner, out);
             }
         }
-        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => {}
+        BoundScalarArg::Column { .. } | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => {}
         BoundScalarArg::Scalar { args, .. } => {
             for arg in args {
                 collect_bound_aggregates(arg, out);
@@ -6999,9 +7091,13 @@ fn resolve_agg_spec(
         }
     };
     let args = match func.arg() {
-        Some(arg) => vec![BoundScalarArg::Column(resolve_joined_column(
-            columns, arg,
-        )?)],
+        Some(arg) => {
+            let idx = resolve_joined_column(columns, arg)?;
+            vec![BoundScalarArg::Column {
+                idx,
+                collation: columns[idx].collation,
+            }]
+        }
         None => Vec::new(),
     };
     Ok(AggSpec { kind, args })
@@ -7047,7 +7143,7 @@ impl AggAcc {
         }
     }
 
-    fn update_values(&mut self, values: &[Value]) {
+    fn update_values(&mut self, values: &[Value], collation: TextCollation) {
         match self {
             AggAcc::CountStar(count) => *count += 1,
             AggAcc::Count(count) => {
@@ -7092,7 +7188,9 @@ impl AggAcc {
                         match best {
                             None => *best = Some(value.clone()),
                             Some(current) => {
-                                if cmp_value(value, current) == Ordering::Less {
+                                if cmp_values_collated(value, current, collation)
+                                    == Ordering::Less
+                                {
                                     *best = Some(value.clone());
                                 }
                             }
@@ -7106,7 +7204,9 @@ impl AggAcc {
                         match best {
                             None => *best = Some(value.clone()),
                             Some(current) => {
-                                if cmp_value(value, current) == Ordering::Greater {
+                                if cmp_values_collated(value, current, collation)
+                                    == Ordering::Greater
+                                {
                                     *best = Some(value.clone());
                                 }
                             }
@@ -7188,13 +7288,18 @@ impl GroupData {
             for arg in &spec.args {
                 let value = eval_scalar_expr(arg, row, funcs, 0)?;
                 if spec.kind == AggKind::CountDistinct {
-                    let collation = explicit_collation(arg).unwrap_or(TextCollation::Binary);
+                    let collation = expression_collation(arg);
                     values.push(collation_key_value(value, collation));
                 } else {
                     values.push(value);
                 }
             }
-            acc.update_values(&values);
+            let collation = spec
+                .args
+                .first()
+                .map(expression_collation)
+                .unwrap_or(TextCollation::Binary);
+            acc.update_values(&values, collation);
         }
         Ok(())
     }
@@ -7224,6 +7329,7 @@ enum GroupTable {
     },
     Single {
         col_idx: usize,
+        collation: TextCollation,
         map: BTreeMap<Value, GroupData>,
     },
     Multi {
@@ -7243,7 +7349,7 @@ impl GroupTable {
                 seen: false,
             };
         }
-        if let [BoundGroupKey::Column(col_idx)] = group_keys {
+        if let [BoundGroupKey::Column(col_idx, collation)] = group_keys {
             let col_idx = *col_idx;
             if columns[col_idx].col_type == ColumnType::Int {
                 return GroupTable::Int {
@@ -7254,6 +7360,7 @@ impl GroupTable {
             }
             return GroupTable::Single {
                 col_idx,
+                collation: *collation,
                 map: BTreeMap::new(),
             };
         }
@@ -7327,14 +7434,18 @@ impl GroupTable {
                     map.insert(key, group);
                 }
             }
-            GroupTable::Single { col_idx, map } => {
-                let key = &row[*col_idx];
-                if let Some(group) = map.get_mut(key) {
+            GroupTable::Single {
+                col_idx,
+                collation,
+                map,
+            } => {
+                let key = collation_key_value(row[*col_idx].clone(), *collation);
+                if let Some(group) = map.get_mut(&key) {
                     group.update(row, specs, funcs)?;
                 } else {
                     let mut group = GroupData::new(row, specs);
                     group.update(row, specs, funcs)?;
-                    map.insert(key.clone(), group);
+                    map.insert(key, group);
                 }
             }
             GroupTable::Multi { map } => {
@@ -7370,7 +7481,7 @@ fn scalar_arg_type(
     funcs: &BTreeMap<String, FunctionDef>,
 ) -> Option<ColumnType> {
     match arg {
-        BoundScalarArg::Column(idx) => Some(columns[*idx].col_type),
+        BoundScalarArg::Column { idx, .. } => Some(columns[*idx].col_type),
         BoundScalarArg::Literal(value) => match value {
             Value::Null => None,
             Value::Int(_) => Some(ColumnType::Int),
@@ -7868,7 +7979,10 @@ fn bind_scalar_args_schema(
         let idx = schema
             .column_index(name)
             .ok_or_else(|| SchemaError::ColumnNotFound(name.to_string()))?;
-        Ok(BoundScalarArg::Column(idx))
+        Ok(BoundScalarArg::Column {
+            idx,
+            collation: schema.columns[idx].collation,
+        })
     };
     let mut bind_param = |n: usize| {
         Err(SchemaError::ParseError(format!(
@@ -7885,7 +7999,11 @@ fn bind_scalar_args(
     columns: &[JoinedColumn],
 ) -> Result<Vec<BoundScalarArg>, SchemaError> {
     let mut bind_column = |name: &str| {
-        resolve_joined_column(columns, name).map(BoundScalarArg::Column)
+        let idx = resolve_joined_column(columns, name)?;
+        Ok(BoundScalarArg::Column {
+            idx,
+            collation: columns[idx].collation,
+        })
     };
     let mut bind_param = |n: usize| {
         Err(SchemaError::ParseError(format!(
@@ -7914,7 +8032,7 @@ fn validate_scalar_arg_node(
     funcs: &BTreeMap<String, FunctionDef>,
 ) -> Result<(), SchemaError> {
     match arg {
-        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) => Ok(()),
+        BoundScalarArg::Column { .. } | BoundScalarArg::Literal(_) => Ok(()),
         BoundScalarArg::Scalar { func, args } => {
             validate_scalar_arg_types(func, args, columns, funcs)
         }
@@ -8811,7 +8929,10 @@ fn eval_proc_expr(
             return Ok(BoundScalarArg::Literal(values[idx].clone()));
         }
         if let Some(pos) = locals.iter().position(|(n, _, _)| n == name) {
-            return Ok(BoundScalarArg::Column(pos));
+            return Ok(BoundScalarArg::Column {
+                idx: pos,
+                collation: TextCollation::Binary,
+            });
         }
         Err(SchemaError::ParseError(format!(
             "unknown parameter or variable '{name}' in function '{}'",
@@ -9028,7 +9149,7 @@ fn eval_scalar_expr_inner(
 ) -> Result<Value, SchemaError> {
 
     match arg {
-        BoundScalarArg::Column(idx) => Ok(row[*idx].clone()),
+        BoundScalarArg::Column { idx, .. } => Ok(row[*idx].clone()),
         BoundScalarArg::Literal(value) => Ok(value.clone()),
         BoundScalarArg::Scalar { func, args } => eval_scalar_with_context(func, args, row, funcs, depth, aggs, subq),
         BoundScalarArg::Binary { op, left, right } => {
@@ -9070,11 +9191,10 @@ fn eval_scalar_expr_inner(
             for (cond, result) in whens {
                 let matched = if let Some(operand_value) = &operand_value {
                     let cond_value = eval_scalar_expr_inner(cond, row, funcs, depth, aggs, subq)?;
-                    let collation = operand
-                        .as_deref()
-                        .and_then(explicit_collation)
-                        .or_else(|| explicit_collation(cond))
-                        .unwrap_or(TextCollation::Binary);
+                    let collation = match operand.as_deref() {
+                        Some(operand) => comparison_collation(operand, cond),
+                        None => expression_collation(cond),
+                    };
                     !operand_value.is_null()
                         && !cond_value.is_null()
                         && cmp_values_collated(operand_value, &cond_value, collation)
@@ -9103,9 +9223,7 @@ fn eval_scalar_expr_inner(
             }
         }
         BoundScalarArg::Compare { left, op, right } => {
-            let collation = explicit_collation(left)
-                .or_else(|| explicit_collation(right))
-                .unwrap_or(TextCollation::Binary);
+            let collation = comparison_collation(left, right);
             let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
             let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             if left.is_null() || right.is_null() {
@@ -9189,7 +9307,7 @@ fn eval_scalar_expr_inner(
             values,
             negated,
         } => {
-            let collation = explicit_collation(expr).unwrap_or(TextCollation::Binary);
+            let collation = expression_collation(expr);
             let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             if value.is_null() {
                 return Ok(Value::Null);
@@ -9219,7 +9337,7 @@ fn eval_scalar_expr_inner(
             high,
             negated,
         } => {
-            let collation = explicit_collation(expr).unwrap_or(TextCollation::Binary);
+            let collation = expression_collation(expr);
             let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             let low = eval_scalar_expr_inner(low, row, funcs, depth, aggs, subq)?;
             let high = eval_scalar_expr_inner(high, row, funcs, depth, aggs, subq)?;
@@ -10147,6 +10265,7 @@ pub(crate) fn materialized_view_table_schema(def: &MaterializedViewDef) -> Table
                 unique: false,
                 default: None,
                 generated: None,
+                collation: TextCollation::Binary,
             })
             .collect(),
         pk_idx: 0,
@@ -11022,11 +11141,22 @@ impl<E: Environment> TableEngine<E> {
                     Value::Int(count)
                 }
                 AggKind::CountDistinct => {
+                    let collation = spec
+                        .args
+                        .first()
+                        .and_then(|arg| {
+                            let bound =
+                                bind_scalar_args(std::slice::from_ref(arg), &joined).ok()?;
+                            bound.first().map(expression_collation)
+                        })
+                        .unwrap_or(TextCollation::Binary);
                     let mut seen = BTreeSet::new();
                     for r in &all_rows {
                         let v = eval_arg0(r, &funcs)?;
                         if !v.is_null() {
-                            seen.insert(crate::codec::encode_key_value(&v));
+                            seen.insert(crate::codec::encode_key_value(
+                                &collation_key_value(v, collation),
+                            ));
                         }
                     }
                     Value::Int(seen.len() as i64)
@@ -11055,6 +11185,14 @@ impl<E: Environment> TableEngine<E> {
                     acc.unwrap_or(Value::Null)
                 }
                 AggKind::Min | AggKind::Max => {
+                    let collation = spec
+                        .args
+                        .first()
+                        .and_then(|arg| {
+                            let bound = bind_scalar_args(std::slice::from_ref(arg), &joined).ok()?;
+                            bound.first().map(expression_collation)
+                        })
+                        .unwrap_or(TextCollation::Binary);
                     let mut best: Option<Value> = None;
                     for r in &all_rows {
                         let v = eval_arg0(r, &funcs)?;
@@ -11064,7 +11202,7 @@ impl<E: Environment> TableEngine<E> {
                         best = Some(match best {
                             None => v,
                             Some(cur) => {
-                                let ord = cmp_value(&v, &cur);
+                                let ord = cmp_values_collated(&v, &cur, collation);
                                 let take = if matches!(spec.kind, AggKind::Min) {
                                     ord == Ordering::Less
                                 } else {
@@ -11170,22 +11308,28 @@ impl<E: Environment> TableEngine<E> {
             in_values: Option<Vec<Value>>,
         }
 
-        fn add_lower(entry: &mut ColBounds, val: &Value, inclusive: bool) {
-            if entry
-                .lower
-                .as_ref()
-                .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Greater)
-            {
+        fn add_lower(
+            entry: &mut ColBounds,
+            val: &Value,
+            inclusive: bool,
+            collation: TextCollation,
+        ) {
+            if entry.lower.as_ref().map_or(true, |(existing, _)| {
+                cmp_values_collated(val, existing, collation) == Ordering::Greater
+            }) {
                 entry.lower = Some((val.clone(), inclusive));
             }
         }
 
-        fn add_upper(entry: &mut ColBounds, val: &Value, inclusive: bool) {
-            if entry
-                .upper
-                .as_ref()
-                .map_or(true, |(existing, _)| cmp_value(val, existing) == Ordering::Less)
-            {
+        fn add_upper(
+            entry: &mut ColBounds,
+            val: &Value,
+            inclusive: bool,
+            collation: TextCollation,
+        ) {
+            if entry.upper.as_ref().map_or(true, |(existing, _)| {
+                cmp_values_collated(val, existing, collation) == Ordering::Less
+            }) {
                 entry.upper = Some((val.clone(), inclusive));
             }
         }
@@ -11193,26 +11337,50 @@ impl<E: Environment> TableEngine<E> {
         fn collect_narrowing(
             pred: &BoundPred,
             bounds: &mut BTreeMap<usize, ColBounds>,
+            schema: &TableSchema,
         ) {
+            let collation = schema.columns[pred.col_idx].collation;
             match &pred.kind {
-                BoundPredKind::Cmp(CmpOp::Eq, val) => {
+                BoundPredKind::Cmp(CmpOp::Eq, val, collation) => {
                     bounds.entry(pred.col_idx).or_default().eq = Some(val.clone());
+                    let _ = collation;
                 }
-                BoundPredKind::Cmp(CmpOp::Lt, val) => {
-                    add_upper(bounds.entry(pred.col_idx).or_default(), val, false);
+                BoundPredKind::Cmp(CmpOp::Lt, val, collation) => {
+                    add_upper(
+                        bounds.entry(pred.col_idx).or_default(),
+                        val,
+                        false,
+                        *collation,
+                    );
                 }
-                BoundPredKind::Cmp(CmpOp::Le, val) => {
-                    add_upper(bounds.entry(pred.col_idx).or_default(), val, true);
+                BoundPredKind::Cmp(CmpOp::Le, val, collation) => {
+                    add_upper(
+                        bounds.entry(pred.col_idx).or_default(),
+                        val,
+                        true,
+                        *collation,
+                    );
                 }
-                BoundPredKind::Cmp(CmpOp::Gt, val) => {
-                    add_lower(bounds.entry(pred.col_idx).or_default(), val, false);
+                BoundPredKind::Cmp(CmpOp::Gt, val, collation) => {
+                    add_lower(
+                        bounds.entry(pred.col_idx).or_default(),
+                        val,
+                        false,
+                        *collation,
+                    );
                 }
-                BoundPredKind::Cmp(CmpOp::Ge, val) => {
-                    add_lower(bounds.entry(pred.col_idx).or_default(), val, true);
+                BoundPredKind::Cmp(CmpOp::Ge, val, collation) => {
+                    add_lower(
+                        bounds.entry(pred.col_idx).or_default(),
+                        val,
+                        true,
+                        *collation,
+                    );
                 }
                 BoundPredKind::InList {
                     values,
                     negated: false,
+                    ..
                 } => {
                     bounds
                         .entry(pred.col_idx)
@@ -11224,41 +11392,42 @@ impl<E: Environment> TableEngine<E> {
                     low,
                     high,
                     negated: false,
+                    collation,
                 } => {
                     if !low.is_null()
                         && !high.is_null()
-                        && cmp_value(low, high) != Ordering::Greater
+                        && cmp_values_collated(low, high, *collation) != Ordering::Greater
                     {
                         let entry = bounds.entry(pred.col_idx).or_default();
-                        add_lower(entry, low, true);
-                        add_upper(entry, high, true);
+                        add_lower(entry, low, true, *collation);
+                        add_upper(entry, high, true, *collation);
                     }
                 }
                 BoundPredKind::Like {
                     pattern,
                     case_insensitive: false,
                     negated: false,
-                } => match like_shape(pattern) {
+                } if collation == TextCollation::Binary => match like_shape(pattern) {
                     LikeShape::Exact(text) => {
                         bounds.entry(pred.col_idx).or_default().eq =
                             Some(Value::Text(text));
                     }
                     LikeShape::Prefix { lower, upper } => {
                         let entry = bounds.entry(pred.col_idx).or_default();
-                        add_lower(entry, &Value::Text(lower), true);
+                        add_lower(entry, &Value::Text(lower), true, collation);
                         if let Some(upper) = upper {
-                            add_upper(entry, &Value::Text(upper), false);
+                            add_upper(entry, &Value::Text(upper), false, collation);
                         }
                     }
                     LikeShape::Unbounded => {}
                 },
                 BoundPredKind::And(subs) => {
                     for sub in subs {
-                        collect_narrowing(sub, bounds);
+                        collect_narrowing(sub, bounds, schema);
                     }
                 }
                 BoundPredKind::Const(_)
-                | BoundPredKind::Cmp(CmpOp::Neq, _)
+                | BoundPredKind::Cmp(CmpOp::Neq, ..)
                 | BoundPredKind::CmpColumn { .. }
                 | BoundPredKind::IsNull(_)
                 | BoundPredKind::IsBool { .. }
@@ -11274,7 +11443,7 @@ impl<E: Environment> TableEngine<E> {
 
         let mut bounds: BTreeMap<usize, ColBounds> = BTreeMap::new();
         for p in bound {
-            collect_narrowing(p, &mut bounds);
+            collect_narrowing(p, &mut bounds, schema);
         }
         let jsonb_eq = bound
             .iter()
@@ -11342,17 +11511,19 @@ impl<E: Environment> TableEngine<E> {
                     continue;
                 };
                 if let (Some(min), Some(max)) = (&column_stats.min, &column_stats.max) {
+                    let collation = schema.columns[col_idx].collation;
                     let mut impossible = false;
                     if let Some(val) = &col.eq {
                         if !val.is_null()
-                            && (cmp_value(val, min) == Ordering::Less
-                                || cmp_value(val, max) == Ordering::Greater)
+                            && (cmp_values_collated(val, min, collation) == Ordering::Less
+                                || cmp_values_collated(val, max, collation)
+                                    == Ordering::Greater)
                         {
                             impossible = true;
                         }
                     }
                     if let Some((lower, inclusive)) = &col.lower {
-                        let ord = cmp_value(lower, max);
+                        let ord = cmp_values_collated(lower, max, collation);
                         if ord == Ordering::Greater
                             || (!*inclusive && ord == Ordering::Equal)
                         {
@@ -11360,7 +11531,7 @@ impl<E: Environment> TableEngine<E> {
                         }
                     }
                     if let Some((upper, inclusive)) = &col.upper {
-                        let ord = cmp_value(upper, min);
+                        let ord = cmp_values_collated(upper, min, collation);
                         if ord == Ordering::Less || (!*inclusive && ord == Ordering::Equal) {
                             impossible = true;
                         }
@@ -11368,8 +11539,9 @@ impl<E: Environment> TableEngine<E> {
                     if let Some(values) = &col.in_values {
                         if values.iter().all(|v| {
                             v.is_null()
-                                || cmp_value(v, min) == Ordering::Less
-                                || cmp_value(v, max) == Ordering::Greater
+                                || cmp_values_collated(v, min, collation) == Ordering::Less
+                                || cmp_values_collated(v, max, collation)
+                                    == Ordering::Greater
                         }) {
                             impossible = true;
                         }
@@ -11402,6 +11574,11 @@ impl<E: Environment> TableEngine<E> {
                         best = (cost, AccessPath::PkEq(val.clone()));
                     }
                 } else if let Some(idx) = schema.index_for_column(col_idx) {
+                    let query_collation = schema.columns[col_idx].collation;
+                    let idx_collation = crate::catalog::effective_index_collation(schema, idx, 0);
+                    if !index_collation_covers(idx_collation, query_collation) {
+                        continue;
+                    }
                     let est_rows = if idx.unique {
                         1.0
                     } else {
@@ -11430,13 +11607,14 @@ impl<E: Environment> TableEngine<E> {
                 if non_null.is_empty() {
                     continue;
                 }
+                let sort_collation = schema.columns[col_idx].collation;
                 let mut min_val = non_null[0].clone();
                 let mut max_val = non_null[0].clone();
                 for value in non_null.iter().skip(1) {
-                    if cmp_value(value, &min_val) == Ordering::Less {
+                    if cmp_values_collated(value, &min_val, sort_collation) == Ordering::Less {
                         min_val = (*value).clone();
                     }
-                    if cmp_value(value, &max_val) == Ordering::Greater {
+                    if cmp_values_collated(value, &max_val, sort_collation) == Ordering::Greater {
                         max_val = (*value).clone();
                     }
                 }
@@ -11461,6 +11639,11 @@ impl<E: Environment> TableEngine<E> {
                         );
                     }
                 } else if let Some(idx) = schema.index_for_column(col_idx) {
+                    let query_collation = schema.columns[col_idx].collation;
+                    let idx_collation = crate::catalog::effective_index_collation(schema, idx, 0);
+                    if idx_collation != query_collation {
+                        continue;
+                    }
                     let est_rows = if idx.unique {
                         stats_rows
                             .map(|rows| rows.min(non_null.len() as f64))
@@ -11516,7 +11699,12 @@ impl<E: Environment> TableEngine<E> {
                             },
                         );
                     }
-                } else if let Some(_idx) = schema.index_for_column(col_idx) {
+                } else if let Some(idx) = schema.index_for_column(col_idx) {
+                    let query_collation = schema.columns[col_idx].collation;
+                    let idx_collation = crate::catalog::effective_index_collation(schema, idx, 0);
+                    if idx_collation != query_collation {
+                        continue;
+                    }
                     let cost = 1.0 + est_rows * index_batch_cost;
                     if cost < best.0 {
                         best = (
@@ -11787,6 +11975,213 @@ impl<E: Environment> TableEngine<E> {
         )
     }
 
+    fn schema_for_collations(
+        &self,
+        name: &str,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+        depth: usize,
+    ) -> Result<TableSchema, SchemaError> {
+        if depth > 32 {
+            return Err(SchemaError::ParseError(
+                "view nesting too deep while deriving output collations".to_string(),
+            ));
+        }
+        if let Some(cte) = ctes.get(name) {
+            let columns = cte
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, (col_name, col_type))| ColumnDef {
+                    name: col_name.clone(),
+                    col_type: *col_type,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                    default: None,
+                    generated: None,
+                    collation: cte
+                        .collations
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(TextCollation::Binary),
+                })
+                .collect();
+            return Ok(TableSchema {
+                id: 0,
+                name: name.to_string(),
+                columns,
+                pk_idx: 0,
+                indexes: Vec::new(),
+                next_index_id: 1,
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+                valid_time: None,
+            });
+        }
+        if let Some(schema) = self.table_schema(name)? {
+            return Ok(schema);
+        }
+        if let Some(def) = self.get_materialized_view(name)? {
+            let stmt = parse_single_query(&def.query_sql)?;
+            let collations = self.query_output_collations(
+                &stmt,
+                &BTreeMap::new(),
+                filters,
+                depth + 1,
+            )?;
+            let mut schema = materialized_view_table_schema(&def);
+            for (idx, col) in schema.columns.iter_mut().enumerate() {
+                col.collation = collations
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(TextCollation::Binary);
+            }
+            return Ok(schema);
+        }
+        if let Some(sql) = self.get_view_sql(name)? {
+            let stmt = parse_single_query(&sql)?;
+            let (columns, _) =
+                self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+            let collations = self.query_output_collations(
+                &stmt,
+                &BTreeMap::new(),
+                filters,
+                depth + 1,
+            )?;
+            let columns = columns
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (col_name, col_type))| ColumnDef {
+                    name: col_name,
+                    col_type,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                    default: None,
+                    generated: None,
+                    collation: collations
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(TextCollation::Binary),
+                })
+                .collect();
+            return Ok(TableSchema {
+                id: 0,
+                name: name.to_string(),
+                columns,
+                pk_idx: 0,
+                indexes: Vec::new(),
+                next_index_id: 1,
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+                valid_time: None,
+            });
+        }
+        Err(SchemaError::TableNotFound(name.to_string()))
+    }
+
+    fn query_output_collations(
+        &self,
+        stmt: &Stmt,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
+        depth: usize,
+    ) -> Result<Vec<TextCollation>, SchemaError> {
+        if depth > 32 {
+            return Err(SchemaError::ParseError(
+                "view nesting too deep while deriving output collations".to_string(),
+            ));
+        }
+        match stmt {
+            Stmt::With { ctes: inner, body } => {
+                let mut map: BTreeMap<String, CteTable> = ctes.clone();
+                for (name, query) in inner {
+                    let (columns, rows) =
+                        self.eval_subquery(query, &map, None, filters)?;
+                    let collations =
+                        self.query_output_collations(query, &map, filters, depth + 1)?;
+                    map.insert(name.clone(), CteTable { columns, collations, rows });
+                }
+                self.query_output_collations(body, &map, filters, depth + 1)
+            }
+            Stmt::Select {
+                projection,
+                table,
+                alias,
+                joins,
+                ..
+            } => {
+                let base_schema =
+                    self.schema_for_collations(table, ctes, filters, depth + 1)?;
+                let base_qualifier = alias.as_deref().unwrap_or(table);
+                let mut columns = join_columns_from_schema(&base_schema, base_qualifier);
+                for join in joins {
+                    let schema =
+                        self.schema_for_collations(&join.table, ctes, filters, depth + 1)?;
+                    let qualifier = join.alias.as_deref().unwrap_or(&join.table);
+                    columns.extend(join_columns_from_schema(&schema, qualifier));
+                }
+                match projection {
+                    Projection::All => Ok(columns.iter().map(|col| col.collation).collect()),
+                    Projection::Columns(names) => names
+                        .iter()
+                        .map(|name| {
+                            resolve_joined_column(&columns, name)
+                                .map(|idx| columns[idx].collation)
+                        })
+                        .collect(),
+                    Projection::Items(items) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            let collation = match item {
+                                SelectItem::Column { name, .. } => {
+                                    let idx = resolve_joined_column(&columns, name)?;
+                                    columns[idx].collation
+                                }
+                                SelectItem::Aggregate { func, .. } => {
+                                    aggregate_output_collation(func, &columns)
+                                }
+                                SelectItem::Window { expr, .. } => {
+                                    aggregate_output_collation(&expr.func, &columns)
+                                }
+                                SelectItem::Scalar { args, .. } => {
+                                    let bound = bind_scalar_args(args, &columns)?;
+                                    bound
+                                        .iter()
+                                        .find_map(explicit_collation)
+                                        .unwrap_or(TextCollation::Binary)
+                                }
+                                SelectItem::Expr { expr, .. } => {
+                                    let bound = bind_scalar_args(
+                                        std::slice::from_ref(expr),
+                                        &columns,
+                                    )?
+                                    .pop()
+                                    .ok_or_else(|| {
+                                        SchemaError::ParseError(
+                                            "empty projection expression".to_string(),
+                                        )
+                                    })?;
+                                    expression_collation(&bound)
+                                }
+                            };
+                            out.push(collation);
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            Stmt::SetOp { left, .. } => {
+                self.query_output_collations(left, ctes, filters, depth + 1)
+            }
+            Stmt::SelectLiteral { .. } => Ok(vec![TextCollation::Binary]),
+            other => Err(SchemaError::ParseError(format!(
+                "unsupported query shape for collation derivation: {other:?}"
+            ))),
+        }
+    }
+
     fn resolve_source_schema(
         &self,
         name: &str,
@@ -11801,23 +12196,28 @@ impl<E: Environment> TableEngine<E> {
                     "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
                 )));
             }
-            let columns = cte
-                .columns
-                .iter()
-                .map(|(col_name, col_type)| ColumnDef {
-                    name: col_name.clone(),
-                    col_type: *col_type,
-                    nullable: true,
-                    primary_key: false,
-                    unique: false,
-                    default: None,
-                    generated: None,
-                })
-                .collect();
             let schema = TableSchema {
                 id: 0,
                 name: name.to_string(),
-                columns,
+                columns: cte
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (col_name, col_type))| ColumnDef {
+                        name: col_name.clone(),
+                        col_type: *col_type,
+                        nullable: true,
+                        primary_key: false,
+                        unique: false,
+                        default: None,
+                        generated: None,
+                        collation: cte
+                            .collations
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(TextCollation::Binary),
+                    })
+                    .collect(),
                 pk_idx: 0,
                 indexes: Vec::new(),
                 next_index_id: 1,
@@ -11845,7 +12245,20 @@ impl<E: Environment> TableEngine<E> {
                     )));
                 }
                 with_source_depth(name, || {
-                    let schema = materialized_view_table_schema(&def);
+                    let mut schema = materialized_view_table_schema(&def);
+                    let stmt = parse_single_query(&def.query_sql)?;
+                    let collations = self.query_output_collations(
+                        &stmt,
+                        &BTreeMap::new(),
+                        filters,
+                        0,
+                    )?;
+                    for (idx, col) in schema.columns.iter_mut().enumerate() {
+                        col.collation = collations
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(TextCollation::Binary);
+                    }
                     // With active row-level filters, evaluate the defining query
                     // under those filters instead of returning stored rows that may
                     // have been materialized without them (or for another tenant).
@@ -11883,12 +12296,15 @@ impl<E: Environment> TableEngine<E> {
                     let stmt = parse_single_query(&query_sql)?;
                     let (columns, rows) =
                         self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+                    let collations =
+                        self.query_output_collations(&stmt, &BTreeMap::new(), filters, 0)?;
                     let schema = TableSchema {
                         id: 0,
                         name: name.to_string(),
                         columns: columns
                             .into_iter()
-                            .map(|(col_name, col_type)| ColumnDef {
+                            .enumerate()
+                            .map(|(idx, (col_name, col_type))| ColumnDef {
                                 name: col_name,
                                 col_type,
                                 nullable: true,
@@ -11896,6 +12312,10 @@ impl<E: Environment> TableEngine<E> {
                                 unique: false,
                                 default: None,
                                 generated: None,
+                                collation: collations
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(TextCollation::Binary),
                             })
                             .collect(),
                         pk_idx: 0,
@@ -12008,9 +12428,8 @@ impl<E: Environment> TableEngine<E> {
                 Ok(bound) if !bound.is_empty() => {
                     let (mut rows, plan) = self.fetch_candidates(schema, &bound, None)?;
                         if !matches!(plan, ScanPlan::FullTableScan) {
-                        let pk_idx = schema.pk_idx;
                         rows.sort_by_cached_key(|row| {
-                            crate::codec::encode_key_value(&row[pk_idx])
+                            crate::catalog::encode_pk_row(schema, &row)
                         });
                     }
                     rows
@@ -12140,15 +12559,19 @@ impl<E: Environment> TableEngine<E> {
                 .eval_residual_pred(columns, row, sub, outer, ctes, filters, funcs)?
                 .not()),
             Predicate::Cmp { col, op, val } => {
-                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, col_type, collation) =
+                    resolve_scoped_col(col, columns, row, outer)?;
                 let rhs = val.coerce_for_column(col_type)?;
                 if cell.is_null() || rhs.is_null() {
                     return Ok(TriBool::Unknown);
                 }
-                Ok(TriBool::from_bool(op_matches(op, cmp_value(&cell, &rhs))))
+                Ok(TriBool::from_bool(op_matches(
+                    op,
+                    cmp_values_collated(&cell, &rhs, collation),
+                )))
             }
             Predicate::IsNull { col, negated } => {
-                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, _, _) = resolve_scoped_col(col, columns, row, outer)?;
                 let is_null = cell.is_null();
                 Ok(TriBool::from_bool(if *negated { !is_null } else { is_null }))
             }
@@ -12157,7 +12580,7 @@ impl<E: Environment> TableEngine<E> {
                 value,
                 negated,
             } => {
-                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, col_type, _) = resolve_scoped_col(col, columns, row, outer)?;
                 if col_type != ColumnType::Bool {
                     return Err(SchemaError::TypeMismatch {
                         expected: ColumnType::Bool,
@@ -12173,7 +12596,7 @@ impl<E: Environment> TableEngine<E> {
                 case_insensitive,
                 negated,
             } => {
-                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, col_type, _) = resolve_scoped_col(col, columns, row, outer)?;
                 if col_type != ColumnType::Text {
                     return Err(SchemaError::ParseError(format!(
                         "LIKE requires a TEXT column, got '{col}'"
@@ -12189,12 +12612,15 @@ impl<E: Environment> TableEngine<E> {
                 Ok(TriBool::from_bool(if *negated { !ok } else { ok }))
             }
             Predicate::CmpColumn { left, op, right } => {
-                let (lv, _) = resolve_scoped_col(left, columns, row, outer)?;
-                let (rv, _) = resolve_scoped_col(right, columns, row, outer)?;
+                let (lv, _, collation) = resolve_scoped_col(left, columns, row, outer)?;
+                let (rv, _, _) = resolve_scoped_col(right, columns, row, outer)?;
                 if lv.is_null() || rv.is_null() {
                     return Ok(TriBool::Unknown);
                 }
-                Ok(TriBool::from_bool(op_matches(op, cmp_value(&lv, &rv))))
+                Ok(TriBool::from_bool(op_matches(
+                    op,
+                    cmp_values_collated(&lv, &rv, collation),
+                )))
             }
             Predicate::ScalarCmp {
                 func,
@@ -12255,7 +12681,7 @@ impl<E: Environment> TableEngine<E> {
                 negated,
                 values,
             } => {
-                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, col_type, collation) = resolve_scoped_col(col, columns, row, outer)?;
                 if cell.is_null() {
                     return Ok(TriBool::Unknown);
                 }
@@ -12265,7 +12691,9 @@ impl<E: Environment> TableEngine<E> {
                     let coerced = value.coerce_for_column(col_type)?;
                     if coerced.is_null() {
                         has_null = true;
-                    } else if cmp_value(&cell, &coerced) == Ordering::Equal {
+                    } else if cmp_values_collated(&cell, &coerced, collation)
+                        == Ordering::Equal
+                    {
                         found = true;
                         break;
                     }
@@ -12284,18 +12712,22 @@ impl<E: Environment> TableEngine<E> {
                 low,
                 high,
             } => {
-                let (cell, col_type) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, col_type, collation) = resolve_scoped_col(col, columns, row, outer)?;
                 let low = low.coerce_for_column(col_type)?;
                 let high = high.coerce_for_column(col_type)?;
                 let ge = if cell.is_null() || low.is_null() {
                     TriBool::Unknown
                 } else {
-                    TriBool::from_bool(cmp_value(&cell, &low) != Ordering::Less)
+                    TriBool::from_bool(
+                        cmp_values_collated(&cell, &low, collation) != Ordering::Less,
+                    )
                 };
                 let le = if cell.is_null() || high.is_null() {
                     TriBool::Unknown
                 } else {
-                    TriBool::from_bool(cmp_value(&cell, &high) != Ordering::Greater)
+                    TriBool::from_bool(
+                        cmp_values_collated(&cell, &high, collation) != Ordering::Greater,
+                    )
                 };
                 let in_range = ge.and(le);
                 Ok(if *negated { in_range.not() } else { in_range })
@@ -12305,7 +12737,7 @@ impl<E: Environment> TableEngine<E> {
                 negated,
                 stmt,
             } => {
-                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, _, collation) = resolve_scoped_col(col, columns, row, outer)?;
                 let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
                 if col_types.len() != 1 {
                     return Err(SchemaError::ParseError(
@@ -12320,7 +12752,9 @@ impl<E: Environment> TableEngine<E> {
                 for sub_row in &rows {
                     if sub_row[0].is_null() {
                         has_null = true;
-                    } else if cmp_value(&cell, &sub_row[0]) == Ordering::Equal {
+                    } else if cmp_values_collated(&cell, &sub_row[0], collation)
+                        == Ordering::Equal
+                    {
                         found = true;
                         break;
                     }
@@ -12334,7 +12768,7 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
             Predicate::CmpSubquery { col, op, stmt } => {
-                let (cell, _) = resolve_scoped_col(col, columns, row, outer)?;
+                let (cell, _, collation) = resolve_scoped_col(col, columns, row, outer)?;
                 let (col_types, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
                 if col_types.len() != 1 {
                     return Err(SchemaError::ParseError(
@@ -12353,7 +12787,10 @@ impl<E: Environment> TableEngine<E> {
                 if cell.is_null() || scalar.is_null() {
                     return Ok(TriBool::Unknown);
                 }
-                Ok(TriBool::from_bool(op_matches(op, cmp_value(&cell, &scalar))))
+                Ok(TriBool::from_bool(op_matches(
+                    op,
+                    cmp_values_collated(&cell, &scalar, collation),
+                )))
             }
             Predicate::Exists { negated, stmt } => {
                 let (_, rows) = self.eval_subquery(stmt, ctes, sub_outer, filters)?;
@@ -12376,7 +12813,9 @@ impl<E: Environment> TableEngine<E> {
                 for (name, query) in ctes {
                     let (columns, rows) =
                         self.eval_subquery(query, &cte_map, outer, filters)?;
-                    cte_map.insert(name.clone(), CteTable { columns, rows });
+                    let collations =
+                        self.query_output_collations(query, &cte_map, filters, 0)?;
+                    cte_map.insert(name.clone(), CteTable { columns, collations, rows });
                 }
                 self.eval_subquery(body, &cte_map, outer, filters)
             }
@@ -12470,6 +12909,7 @@ impl<E: Environment> TableEngine<E> {
                             name: name.clone(),
                             col_type: *col_type,
                             qualifier: String::new(),
+                            collation: TextCollation::Binary,
                         })
                         .collect();
                     let mut order_spec = Vec::with_capacity(order_by.len());
@@ -12590,7 +13030,9 @@ impl<E: Environment> TableEngine<E> {
             for (row_idx, row) in rows.iter().enumerate() {
                 let key: Vec<Value> = partition_indices
                     .iter()
-                    .map(|&idx| row[idx].clone())
+                    .map(|&idx| {
+                        collation_key_value(row[idx].clone(), columns[idx].collation)
+                    })
                     .collect();
                 partitions.entry(key).or_default().push(row_idx);
             }
@@ -12598,7 +13040,11 @@ impl<E: Environment> TableEngine<E> {
                 if !order_indices.is_empty() {
                     members.sort_by(|&a, &b| {
                         for &(idx, asc) in &order_indices {
-                            let ord = cmp_value(&rows[a][idx], &rows[b][idx]);
+                            let ord = cmp_values_collated(
+                                &rows[a][idx],
+                                &rows[b][idx],
+                                columns[idx].collation,
+                            );
                             if ord != Ordering::Equal {
                                 return if asc { ord } else { ord.reverse() };
                             }
@@ -12618,8 +13064,11 @@ impl<E: Environment> TableEngine<E> {
                         if pos > 0 {
                             let prev = members[pos - 1];
                             let same = order_indices.iter().all(|&(idx, _)| {
-                                cmp_value(&rows[prev][idx], &rows[row_idx][idx])
-                                    == Ordering::Equal
+                                cmp_values_collated(
+                                    &rows[prev][idx],
+                                    &rows[row_idx][idx],
+                                    columns[idx].collation,
+                                ) == Ordering::Equal
                             });
                             if !same {
                                 rank = pos as i64 + 1;
@@ -12638,9 +13087,10 @@ impl<E: Environment> TableEngine<E> {
                         let mut end = pos + 1;
                         while end < members.len() {
                             let same = order_indices.iter().all(|&(idx, _)| {
-                                cmp_value(
+                                cmp_values_collated(
                                     &rows[members[pos]][idx],
                                     &rows[members[end]][idx],
+                                    columns[idx].collation,
                                 ) == Ordering::Equal
                             });
                             if same {
@@ -12693,9 +13143,12 @@ impl<E: Environment> TableEngine<E> {
                                 Value::Null
                             } else {
                                 let want_min = matches!(window.func, WindowFunc::Min(_));
+                                let arg_collation = arg_idx
+                                    .map(|idx| columns[idx].collation)
+                                    .unwrap_or(TextCollation::Binary);
                                 let mut best = non_null[0].clone();
                                 for v in non_null.into_iter().skip(1) {
-                                    let ord = cmp_value(v, &best);
+                                    let ord = cmp_values_collated(v, &best, arg_collation);
                                     if (want_min && ord == Ordering::Less)
                                         || (!want_min && ord == Ordering::Greater)
                                     {
@@ -12812,12 +13265,28 @@ impl<E: Environment> TableEngine<E> {
         {
             return Ok(None);
         }
+        let join_collation = resolve_joined_column(&columns, lhs)
+            .map(|idx| columns[idx].collation)
+            .unwrap_or(base_schema.columns[left_col_idx].collation);
         let right_lookup = if right_col_idx == right_schema.pk_idx {
+            if !index_collation_covers(
+                right_schema.columns[right_schema.pk_idx].collation,
+                join_collation,
+            ) {
+                return Ok(None);
+            }
             RightLookup::Pk
         } else {
             match right_schema.index_for_column(right_col_idx) {
-                Some(idx) => RightLookup::Index(idx.id),
-                None => return Ok(None),
+                Some(idx)
+                    if index_collation_covers(
+                        crate::catalog::effective_index_collation(&right_schema, idx, 0),
+                        join_collation,
+                    ) =>
+                {
+                    RightLookup::Index(idx.id)
+                }
+                _ => return Ok(None),
             }
         };
 
@@ -12879,8 +13348,9 @@ impl<E: Environment> TableEngine<E> {
             base_rows = kept;
         }
         if base_rows.len() > 1 {
-            base_rows
-                .sort_by_cached_key(|row| crate::codec::encode_key_value(&row[base_schema.pk_idx]));
+            base_rows.sort_by_cached_key(|row| {
+                crate::catalog::encode_pk_row(base_schema, row)
+            });
         }
 
         let ctes = BTreeMap::new();
@@ -12899,7 +13369,8 @@ impl<E: Environment> TableEngine<E> {
             };
             for right_row in fetched {
                 if right_row[right_col_idx].is_null()
-                    || cmp_value(key, &right_row[right_col_idx]) != Ordering::Equal
+                    || cmp_values_collated(key, &right_row[right_col_idx], join_collation)
+                        != Ordering::Equal
                 {
                     continue;
                 }
@@ -12971,7 +13442,7 @@ impl<E: Environment> TableEngine<E> {
             left_schema
                 .columns
                 .iter()
-                .map(|col| (col.name.clone(), col.col_type))
+                .map(|col| (col.name.clone(), col.col_type, col.collation))
                 .collect(),
             Some(base_estimate),
         );
@@ -13010,7 +13481,7 @@ impl<E: Environment> TableEngine<E> {
                     .schema
                     .columns
                     .iter()
-                    .map(|col| (col.name.clone(), col.col_type))
+                    .map(|col| (col.name.clone(), col.col_type, col.collation))
                     .collect(),
                 Some(estimate),
             );
@@ -13104,6 +13575,7 @@ impl<E: Environment> TableEngine<E> {
                 (right_start, right_col_count),
             );
             let mut on_pairs = Vec::with_capacity(join.on.len());
+            let mut on_collations = Vec::with_capacity(join.on.len());
             for (lhs, rhs) in &join.on {
                 let resolve_left = resolve_joined_column(&execution_columns[..right_start], lhs);
                 let resolve_right = resolve_joined_column(&execution_columns[right_start..], rhs)
@@ -13117,7 +13589,11 @@ impl<E: Environment> TableEngine<E> {
                         (li, ri)
                     }
                 };
+                let collation = resolve_joined_column(&full_columns, lhs)
+                    .map(|idx| full_columns[idx].collation)
+                    .unwrap_or_else(|_| execution_columns[pair.0].collation);
                 on_pairs.push(pair);
+                on_collations.push(collation);
             }
 
             #[derive(Clone, Copy)]
@@ -13133,15 +13609,30 @@ impl<E: Environment> TableEngine<E> {
             let base_schema = base_schemas_by_source[join.source.source_id].as_ref();
             let mut index_candidate: Option<(usize, usize, f64)> = None;
             if let Some(schema) = base_schema {
-                for &(li, ri) in &on_pairs {
+                for (pair_idx, &(li, ri)) in on_pairs.iter().enumerate() {
                     let right_col_idx = ri - right_start;
                     if execution_columns[li].col_type != schema.columns[right_col_idx].col_type {
                         continue;
                     }
+                    let join_collation = on_collations[pair_idx];
                     let cost = if right_col_idx == schema.pk_idx {
-                        Some(1.0)
+                        if index_collation_covers(
+                            schema.columns[schema.pk_idx].collation,
+                            join_collation,
+                        ) {
+                            Some(1.0)
+                        } else {
+                            None
+                        }
                     } else if let Some(idx) = schema.index_for_column(right_col_idx) {
-                        Some(if idx.unique { 1.0 } else { 1.5 })
+                        if index_collation_covers(
+                            crate::catalog::effective_index_collation(schema, idx, 0),
+                            join_collation,
+                        ) {
+                            Some(if idx.unique { 1.0 } else { 1.5 })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -13258,13 +13749,20 @@ impl<E: Environment> TableEngine<E> {
                                 }
                                 if let Some(matched_rows) = lookup_cache.get(&key) {
                                     for (right_idx, right_row) in matched_rows.iter().enumerate() {
-                                        let keys_match = on_pairs.iter().all(|&(li, ri)| {
-                                            let lv = &left_row[li];
-                                            let rv = &right_row[ri - right_start];
-                                            !lv.is_null()
-                                                && !rv.is_null()
-                                                && cmp_value(lv, rv) == Ordering::Equal
-                                        });
+                                        let keys_match = on_pairs
+                                            .iter()
+                                            .zip(&on_collations)
+                                            .all(|(&(li, ri), &collation)| {
+                                                let lv = &left_row[li];
+                                                let rv = &right_row[ri - right_start];
+                                                !lv.is_null()
+                                                    && !rv.is_null()
+                                                    && cmp_values_collated(
+                                                        lv,
+                                                        rv,
+                                                        collation,
+                                                    ) == Ordering::Equal
+                                            });
                                         if keys_match {
                                             let mut row = left_row.clone();
                                             row.extend(right_row.iter().cloned());
@@ -13295,26 +13793,45 @@ impl<E: Environment> TableEngine<E> {
                     } else {
                         let right_rows =
                             right_rows.as_ref().expect("materialized right rows");
+                        let key_collation = on_pairs
+                            .iter()
+                            .position(|&(_, ri)| ri - right_start == right_col_idx)
+                            .map(|pos| on_collations[pos])
+                            .unwrap_or(TextCollation::Binary);
                         let mut lookup: BTreeMap<Value, Vec<usize>> = BTreeMap::new();
                         for (right_idx, right_row) in right_rows.iter().enumerate() {
                             let key = &right_row[right_col_idx];
                             if !key.is_null() {
-                                lookup.entry(key.clone()).or_default().push(right_idx);
+                                lookup
+                                    .entry(collation_key_value(key.clone(), key_collation))
+                                    .or_default()
+                                    .push(right_idx);
                             }
                         }
                         for (left_idx, left_row) in rows.iter().enumerate() {
                             let mut matched = false;
                             if !on_pairs.iter().any(|&(li, _)| left_row[li].is_null()) {
-                                if let Some(indices) = lookup.get(&left_row[left_col]) {
+                                let lookup_key = collation_key_value(
+                                    left_row[left_col].clone(),
+                                    key_collation,
+                                );
+                                if let Some(indices) = lookup.get(&lookup_key) {
                                     for &right_idx in indices {
                                         let right_row = &right_rows[right_idx];
-                                        let keys_match = on_pairs.iter().all(|&(li, ri)| {
-                                            let lv = &left_row[li];
-                                            let rv = &right_row[ri - right_start];
-                                            !lv.is_null()
-                                                && !rv.is_null()
-                                                && cmp_value(lv, rv) == Ordering::Equal
-                                        });
+                                        let keys_match = on_pairs
+                                            .iter()
+                                            .zip(&on_collations)
+                                            .all(|(&(li, ri), &collation)| {
+                                                let lv = &left_row[li];
+                                                let rv = &right_row[ri - right_start];
+                                                !lv.is_null()
+                                                    && !rv.is_null()
+                                                    && cmp_values_collated(
+                                                        lv,
+                                                        rv,
+                                                        collation,
+                                                    ) == Ordering::Equal
+                                            });
                                         if keys_match {
                                             let mut row = left_row.clone();
                                             row.extend(right_row.iter().cloned());
@@ -13350,13 +13867,17 @@ impl<E: Environment> TableEngine<E> {
                     for (left_idx, left_row) in rows.iter().enumerate() {
                         let mut matched = false;
                         for (right_idx, right_row) in right_rows.iter().enumerate() {
-                            let keys_match = on_pairs.iter().all(|&(li, ri)| {
-                                let lv = &left_row[li];
-                                let rv = &right_row[ri - right_start];
-                                !lv.is_null()
-                                    && !rv.is_null()
-                                    && cmp_value(lv, rv) == Ordering::Equal
-                            });
+                            let keys_match = on_pairs
+                                .iter()
+                                .zip(&on_collations)
+                                .all(|(&(li, ri), &collation)| {
+                                    let lv = &left_row[li];
+                                    let rv = &right_row[ri - right_start];
+                                    !lv.is_null()
+                                        && !rv.is_null()
+                                        && cmp_values_collated(lv, rv, collation)
+                                            == Ordering::Equal
+                                });
                             if keys_match {
                                 let mut row = left_row.clone();
                                 row.extend(right_row.iter().cloned());
@@ -13389,13 +13910,13 @@ impl<E: Environment> TableEngine<E> {
                     for (right_idx, right_row) in right_rows.iter().enumerate() {
                         let mut key = Vec::with_capacity(on_pairs.len());
                         let mut has_null = false;
-                        for &(_, ri) in &on_pairs {
+                        for (&(_, ri), &collation) in on_pairs.iter().zip(&on_collations) {
                             let rv = &right_row[ri - right_start];
                             if rv.is_null() {
                                 has_null = true;
                                 break;
                             }
-                            key.push(rv.clone());
+                            key.push(collation_key_value(rv.clone(), collation));
                         }
                         if !has_null {
                             right_index.entry(key).or_default().push(right_idx);
@@ -13404,13 +13925,13 @@ impl<E: Environment> TableEngine<E> {
                     for (left_idx, left_row) in rows.iter().enumerate() {
                         let mut key = Vec::with_capacity(on_pairs.len());
                         let mut has_null = false;
-                        for &(li, _) in &on_pairs {
+                        for (&(li, _), &collation) in on_pairs.iter().zip(&on_collations) {
                             let lv = &left_row[li];
                             if lv.is_null() {
                                 has_null = true;
                                 break;
                             }
-                            key.push(lv.clone());
+                            key.push(collation_key_value(lv.clone(), collation));
                         }
                         let mut matched = false;
                         if !has_null {
@@ -13622,10 +14143,9 @@ impl<E: Environment> TableEngine<E> {
                     }
                 };
                 let collation = match &source {
-                    SortSource::Expr(expr) => {
-                        explicit_collation(expr).unwrap_or(TextCollation::Binary)
-                    }
-                    _ => TextCollation::Binary,
+                    SortSource::Column(idx) => columns[*idx].collation,
+                    SortSource::Expr(expr) => expression_collation(expr),
+                    SortSource::Scalar(..) => TextCollation::Binary,
                 };
                 order_spec.push((source, *asc, collation));
             }
@@ -13675,7 +14195,7 @@ impl<E: Environment> TableEngine<E> {
                             .unwrap_or_else(|| columns[idx].name.clone());
                         out_columns.push((out_name, columns[idx].col_type));
                         bound_scalars.push(None);
-                        item_collations.push(TextCollation::Binary);
+                        item_collations.push(columns[idx].collation);
                     }
                     SelectItem::Aggregate { .. } => unreachable!("grouped path handles aggregates"),
                     SelectItem::Scalar { func, args, alias } => {
@@ -13710,7 +14230,7 @@ impl<E: Environment> TableEngine<E> {
                                 .unwrap_or_else(|| scalar_expr_default_name(expr)),
                             col_type,
                         ));
-                        let collation = explicit_collation(&bound).unwrap_or(TextCollation::Binary);
+                        let collation = expression_collation(&bound);
                         bound_scalars.push(Some(bound));
                         item_collations.push(collation);
                     }
@@ -13733,7 +14253,12 @@ impl<E: Environment> TableEngine<E> {
                             .unwrap_or_else(|| window.func.name().to_string());
                         out_columns.push((out_name, col_type));
                         bound_scalars.push(None);
-                        item_collations.push(TextCollation::Binary);
+                        item_collations.push(match &window.func {
+                            WindowFunc::Min(arg) | WindowFunc::Max(arg) => resolve_joined_column(&columns, arg)
+                                .map(|idx| columns[idx].collation)
+                                .unwrap_or(TextCollation::Binary),
+                            _ => TextCollation::Binary,
+                        });
                     }
                 }
             }
@@ -13809,10 +14334,9 @@ impl<E: Environment> TableEngine<E> {
                     };
                     let collation = match &target {
                         SortTarget::Item(item_idx) => item_collations[*item_idx],
-                        SortTarget::Expr(expr) => {
-                            explicit_collation(expr).unwrap_or(TextCollation::Binary)
-                        }
-                        _ => TextCollation::Binary,
+                        SortTarget::Source(idx) => columns[*idx].collation,
+                        SortTarget::Expr(expr) => expression_collation(expr),
+                        SortTarget::Scalar(..) => TextCollation::Binary,
                     };
                     order_spec.push((target, *asc, collation));
                 }
@@ -13894,7 +14418,11 @@ impl<E: Environment> TableEngine<E> {
             .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
             .collect();
         if distinct {
-            projected_rows = dedup_rows(projected_rows);
+            let collations: Vec<TextCollation> = proj_indices
+                .iter()
+                .map(|&idx| columns[idx].collation)
+                .collect();
+            projected_rows = dedup_rows_collated(projected_rows, &collations);
         }
         let projected_rows = apply_offset_limit(projected_rows, offset, limit);
         Ok(QueryResult::Rows {
@@ -14000,6 +14528,7 @@ impl<E: Environment> TableEngine<E> {
         columns: &[JoinedColumn],
         items: &[SelectItem],
         item_scalar_bounds: &[Option<BoundScalarArg>],
+        item_collations: &[TextCollation],
         rep: &[Value],
         group_keys: &[BoundGroupKey],
         agg_specs: &[AggSpec],
@@ -14019,7 +14548,8 @@ impl<E: Environment> TableEngine<E> {
                     if agg.is_null() || val.is_null() {
                         return Ok(false);
                     }
-                    if !op_matches(op, cmp_value(&agg, val)) {
+                    let collation = aggregate_output_collation(func, columns);
+                    if !op_matches(op, cmp_values_collated(&agg, val, collation)) {
                         return Ok(false);
                     }
                 }
@@ -14051,7 +14581,17 @@ impl<E: Environment> TableEngine<E> {
                     if cell.is_null() || val.is_null() {
                         return Ok(false);
                     }
-                    if !op_matches(op, cmp_value(&cell, val)) {
+                    let collation = match resolve_joined_column(columns, col) {
+                        Ok(idx) => columns[idx].collation,
+                        Err(_) => items
+                            .iter()
+                            .position(|item| {
+                                select_item_output_name(item).as_deref() == Some(col.as_str())
+                            })
+                            .and_then(|pos| item_collations.get(pos).copied())
+                            .unwrap_or(TextCollation::Binary),
+                    };
+                    if !op_matches(op, cmp_values_collated(&cell, val, collation)) {
                         return Ok(false);
                     }
                 }
@@ -14173,7 +14713,7 @@ impl<E: Environment> TableEngine<E> {
                                 "GROUP BY position {ordinal} is out of range"
                             )));
                         }
-                        BoundGroupKey::Column(ordinal - 1)
+                        BoundGroupKey::Column(ordinal - 1, columns[ordinal - 1].collation)
                     } else {
                         let Some(item) = items.get(ordinal - 1) else {
                             return Err(SchemaError::ParseError(format!(
@@ -14182,7 +14722,10 @@ impl<E: Environment> TableEngine<E> {
                         };
                         match item {
                             SelectItem::Column { name, .. } => {
-                                BoundGroupKey::Column(resolve_joined_column(columns, name)?)
+                                {
+                                    let idx = resolve_joined_column(columns, name)?;
+                                    BoundGroupKey::Column(idx, columns[idx].collation)
+                                }
                             }
                             SelectItem::Scalar { func, args, .. } => {
                                 let bound = bind_scalar_checked(func, args, columns, funcs)?;
@@ -14214,7 +14757,7 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 KeyExpr::Column(col) => match resolve_joined_column(columns, col) {
-                    Ok(idx) => BoundGroupKey::Column(idx),
+                    Ok(idx) => BoundGroupKey::Column(idx, columns[idx].collation),
                     Err(SchemaError::ColumnNotFound(_)) => {
                         let mut found = None;
                         for item in &items {
@@ -14222,8 +14765,10 @@ impl<E: Environment> TableEngine<E> {
                                 SelectItem::Column { name, alias }
                                     if alias.as_deref() == Some(col.as_str()) || name == col =>
                                 {
+                                    let idx = resolve_joined_column(columns, name)?;
                                     found = Some(BoundGroupKey::Column(
-                                        resolve_joined_column(columns, name)?,
+                                        idx,
+                                        columns[idx].collation,
                                     ));
                                     break;
                                 }
@@ -14299,7 +14844,7 @@ impl<E: Environment> TableEngine<E> {
                         ));
                     }
                 }
-                BoundGroupKey::Column(_) => {}
+                BoundGroupKey::Column(_, _) => {}
             }
             group_keys.push(resolved);
         }
@@ -14322,7 +14867,7 @@ impl<E: Environment> TableEngine<E> {
                         columns[idx].col_type,
                     ));
                     item_scalar_bounds.push(None);
-                    item_collations.push(TextCollation::Binary);
+                    item_collations.push(columns[idx].collation);
                 }
                 SelectItem::Aggregate { func, alias } => {
                     let col_type = match func {
@@ -14345,7 +14890,14 @@ impl<E: Environment> TableEngine<E> {
                         col_type,
                     ));
                     item_scalar_bounds.push(None);
-                    item_collations.push(TextCollation::Binary);
+                    item_collations.push(match func {
+                        WindowFunc::Min(arg) | WindowFunc::Max(arg) => {
+                            resolve_joined_column(columns, arg)
+                                .map(|idx| columns[idx].collation)
+                                .unwrap_or(TextCollation::Binary)
+                        }
+                        _ => TextCollation::Binary,
+                    });
                 }
                 SelectItem::Scalar { func, args, alias } => {
                     let bound = bind_scalar_args(args, columns)?;
@@ -14388,7 +14940,7 @@ impl<E: Environment> TableEngine<E> {
                                 .to_string(),
                         ));
                     }
-                    let collation = explicit_collation(&bound).unwrap_or(TextCollation::Binary);
+                    let collation = expression_collation(&bound);
                     out_columns.push((
                         alias
                             .clone()
@@ -14477,10 +15029,9 @@ impl<E: Environment> TableEngine<E> {
             };
             let collation = match &target {
                 GroupOrderTarget::Item(idx) => item_collations[*idx],
-                GroupOrderTarget::Expr(expr) => {
-                    explicit_collation(expr).unwrap_or(TextCollation::Binary)
-                }
-                _ => TextCollation::Binary,
+                GroupOrderTarget::Source(idx) => columns[*idx].collation,
+                GroupOrderTarget::Expr(expr) => expression_collation(expr),
+                GroupOrderTarget::Scalar(..) => TextCollation::Binary,
             };
             order_spec.push((target, *asc, collation));
         }
@@ -14571,6 +15122,7 @@ impl<E: Environment> TableEngine<E> {
                 columns,
                 &items,
                 &item_scalar_bounds,
+                &item_collations,
                 rep,
                 &group_keys,
                 &agg_specs,
@@ -14699,7 +15251,7 @@ impl<E: Environment> TableEngine<E> {
             base_schema
                 .columns
                 .iter()
-                .map(|col| (col.name.clone(), col.col_type))
+                .map(|col| (col.name.clone(), col.col_type, col.collation))
                 .collect(),
             Some(base_estimate),
         );
@@ -14725,7 +15277,7 @@ impl<E: Environment> TableEngine<E> {
                 right_schema
                     .columns
                     .iter()
-                    .map(|col| (col.name.clone(), col.col_type))
+                    .map(|col| (col.name.clone(), col.col_type, col.collation))
                     .collect(),
                 Some(estimate),
             );
@@ -14899,6 +15451,7 @@ impl<E: Environment> TableEngine<E> {
                 column,
                 jsonb_path,
                 expr_func,
+                collation,
                 zone_map,
                 unique,
                 if_not_exists,
@@ -14925,6 +15478,15 @@ impl<E: Environment> TableEngine<E> {
                         &name,
                         &column,
                         &path,
+                        unique,
+                        if_not_exists,
+                    )?;
+                } else if collation.is_some() {
+                    self.create_index_with_collation(
+                        &table,
+                        &name,
+                        &column,
+                        collation,
                         unique,
                         if_not_exists,
                     )?;
@@ -15094,6 +15656,7 @@ impl<E: Environment> TableEngine<E> {
                             name: col.name.clone(),
                             col_type: col.col_type,
                             qualifier: table.clone(),
+                            collation: col.collation,
                         });
                     }
                     for col in &schema.columns {
@@ -15101,6 +15664,7 @@ impl<E: Environment> TableEngine<E> {
                             name: col.name.clone(),
                             col_type: col.col_type,
                             qualifier: "excluded".to_string(),
+                            collation: col.collation,
                         });
                     }
                     let mut affected = 0usize;
@@ -15164,7 +15728,10 @@ impl<E: Environment> TableEngine<E> {
                                         let mut bind_column =
                                             |name: &str| -> Result<BoundScalarArg, SchemaError> {
                                                 if let Some(i) = schema.column_index(name) {
-                                                    return Ok(BoundScalarArg::Column(i));
+                                                    return Ok(BoundScalarArg::Column {
+                                                        idx: i,
+                                                        collation: schema.columns[i].collation,
+                                                    });
                                                 }
                                                 if let Some((qualifier, column)) =
                                                     name.split_once('.')
@@ -15173,9 +15740,11 @@ impl<E: Environment> TableEngine<E> {
                                                         if let Some(i) =
                                                             schema.column_index(column)
                                                         {
-                                                            return Ok(BoundScalarArg::Column(
-                                                                schema.columns.len() + i,
-                                                            ));
+                                                            return Ok(BoundScalarArg::Column {
+                                                                idx: schema.columns.len() + i,
+                                                                collation: schema.columns[i]
+                                                                    .collation,
+                                                            });
                                                         }
                                                     } else if qualifier == table
                                                         || qualifier == schema.name
@@ -15183,7 +15752,11 @@ impl<E: Environment> TableEngine<E> {
                                                         if let Some(i) =
                                                             schema.column_index(column)
                                                         {
-                                                            return Ok(BoundScalarArg::Column(i));
+                                                            return Ok(BoundScalarArg::Column {
+                                                                idx: i,
+                                                                collation: schema.columns[i]
+                                                                    .collation,
+                                                            });
                                                         }
                                                     }
                                                 }
@@ -15636,10 +16209,9 @@ impl<E: Environment> TableEngine<E> {
                             }
                         };
                         let collation = match &target {
-                            FastOrderTarget::Expr(expr) => {
-                                explicit_collation(expr).unwrap_or(TextCollation::Binary)
-                            }
-                            _ => TextCollation::Binary,
+                            FastOrderTarget::Column(idx) => schema.columns[*idx].collation,
+                            FastOrderTarget::Expr(expr) => expression_collation(expr),
+                            FastOrderTarget::Scalar(..) => TextCollation::Binary,
                         };
                         order_spec.push((target, *asc, collation));
                     }
@@ -15708,7 +16280,11 @@ impl<E: Environment> TableEngine<E> {
                     .map(|row| proj_indices.iter().map(|&idx| row[idx].clone()).collect())
                     .collect();
                 if distinct {
-                    projected_rows = dedup_rows(projected_rows);
+                    let collations: Vec<TextCollation> = proj_indices
+                        .iter()
+                        .map(|&idx| schema.columns[idx].collation)
+                        .collect();
+                    projected_rows = dedup_rows_collated(projected_rows, &collations);
                 }
                 let projected_rows = apply_offset_limit(projected_rows, offset, limit);
 
@@ -16432,7 +17008,9 @@ impl<E: Environment> TableEngine<E> {
                 let mut cte_map: BTreeMap<String, CteTable> = BTreeMap::new();
                 for (name, query) in &ctes {
                     let (columns, rows) = self.eval_subquery(query, &cte_map, None, filters)?;
-                    cte_map.insert(name.clone(), CteTable { columns, rows });
+                    let collations =
+                        self.query_output_collations(query, &cte_map, filters, 0)?;
+                    cte_map.insert(name.clone(), CteTable { columns, collations, rows });
                 }
                 match *body {
                     Stmt::Select {

@@ -1068,9 +1068,9 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
 
 - `python3 scripts/bench_compare.py --self-check` and
   `python3 scripts/sql_diff_sqlite.py --self-check`: both print `self-check: OK`.
-- `sql_diff_sqlite.py --rows 12 --seed 42` and `--rows 64 --seed 42`: **117 cases passed, 0
-  failed, 4 skipped; 217/217 checks passed** (`PASS`); `--fuzz 200` seeds 42/2026: **337
-  passed, 0 failed, 4 skipped** (852/806 checks passed).
+- `sql_diff_sqlite.py --rows 12 --seed 42` and `--rows 64 --seed 42`: **118 cases passed, 0
+  failed, 4 skipped; 253/253 checks passed** (`PASS`); `--fuzz 200` seeds 42/2026: **338
+  passed, 0 failed, 4 skipped** (888/842 checks passed).
 - `axion-loadtest --clients 2 --ops-per-client 100 --workload mixed --seed 42`: **200/200
   successful ops, 0 failed, 0 transport errors, invariants `all_ok=true` (rows=1033/1033,
   sum_id=48000500791/48000500791, sum_val=512213/512213), result `OK`**.
@@ -1099,10 +1099,10 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
   known dialect differences (`ILIKE`, raw boolean output, typed date/timestamp literals, and
   `INTERSECT ALL`/`EXCEPT ALL`). Aggregate expressions, `COUNT(DISTINCT ...)`, expression
   `UPDATE ... SET`, `ON CONFLICT ... DO UPDATE SET` expressions/`excluded.*`, scalar subqueries
-  in projection, ASCII expression `COLLATE NOCASE` comparisons/ordering/grouping/distinct, and
-  self-referential foreign-key actions are included in the matrix and randomized fuzzers.
-  Column/index DDL `COLLATE`, non-ASCII/locale collation, and multi-argument `COUNT(DISTINCT a,
-  b)` are not asserted.
+  in projection, ASCII expression `COLLATE NOCASE` comparisons/ordering/grouping/distinct,
+  column/index DDL `COLLATE NOCASE`/`BINARY`, and self-referential foreign-key actions are
+  included in the matrix and randomized fuzzers. Non-ASCII/locale collation and multi-argument
+  `COUNT(DISTINCT a, b)` are not asserted.
 - `bench_compare.py` runs AxionDB as a single node over TCP PGWire versus in-process Python
   SQLite, does not cross-validate query results between engines, and skips PostgreSQL unless
   `--postgres-url` is supplied (there is no `--skip-postgres` flag). Generated local reports
