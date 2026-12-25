@@ -100,6 +100,14 @@ impl Axion {
         let batch = match engine {
             crate::Engine::Disk(e) => e.export_table_batch(table, projected_refs.as_deref())?,
             crate::Engine::Memory(e) => e.export_table_batch(table, projected_refs.as_deref())?,
+            #[cfg(feature = "hybrid")]
+            crate::Engine::HybridDisk(e) => {
+                e.engine().export_table_batch(table, projected_refs.as_deref())?
+            }
+            #[cfg(feature = "hybrid")]
+            crate::Engine::HybridMemory(e) => {
+                e.engine().export_table_batch(table, projected_refs.as_deref())?
+            }
         };
         let ipc_stream = axion_arrow::rows_to_ipc_stream(&batch.schema, &batch_rows(&batch))?;
         Ok(AnalyticsTableBatch { batch, ipc_stream })

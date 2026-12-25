@@ -660,14 +660,6 @@ fn constant_column(spec: &ColumnSpec, rows: usize) -> HybridResult<ColumnArray> 
                 values: vec![0; rows],
                 validity,
             },
-            ColumnType::Uuid
-            | ColumnType::Jsonb
-            | ColumnType::Array
-            | ColumnType::Inet => ColumnArray::Utf8 {
-                offsets: vec![0; rows + 1],
-                data: Vec::new(),
-                validity,
-            },
         });
     }
     let validity = NullBitmap::new_all_valid(rows);

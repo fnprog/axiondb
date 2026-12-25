@@ -37,7 +37,7 @@ use crate::types::{
 };
 
 /// Maximum number of nested trigger invocations allowed for one SQL statement.
-pub const MAX_TRIGGER_DEPTH: usize = 16;
+pub const MAX_TRIGGER_DEPTH: usize = 8;
 
 const CATALOG_META_MAGIC: u32 = 0x4158_434D; // "AXCM"
 const CATALOG_FORMAT_VERSION: u32 = 1;
