@@ -504,6 +504,7 @@ fn test_lsm_crash_with_torn_tail_recovers_valid_prefix() {
         write_error_prob_pct: 0,
         sync_error_prob_pct: 0,
         corrupt_torn_tail_prob_pct: 100,
+        ..FaultConfig::lossless()
     };
     let mut env = SimEnv::new(seed, faults);
     let mut store = LsmStore::open(&mut env, prefix).unwrap();
