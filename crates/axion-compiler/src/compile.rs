@@ -6,9 +6,9 @@ use axion_codegen::{
     Attribute, AxionSchema, DefaultValue, FieldType, ModelDef,
 };
 use axion_manifest::{
-    AxionManifest, IndexDescriptor, IndexKind, PolicyDescriptor, PolicyKind, ProjectionDescriptor,
-    ReadConsistency, ReplicationDescriptor, ReplicationMode, RetentionDescriptor, TableEntry,
-    TableLayout, TierKind, TieringDescriptor,
+    AxionManifest, GraphDescriptor, IndexDescriptor, IndexKind, PolicyDescriptor, PolicyKind,
+    ProjectionDescriptor, ReadConsistency, ReplicationDescriptor, ReplicationMode,
+    RetentionDescriptor, TableEntry, TableLayout, TierKind, TieringDescriptor,
 };
 use axion_schema::{ColumnDef, ColumnType, TableSchema, Value};
 
@@ -21,9 +21,10 @@ pub(crate) fn build_manifest(
     let mut manifest = AxionManifest::new();
     let mut warnings = Vec::new();
     let mut saw_schema_version = false;
+    let mut graph_names = BTreeSet::new();
 
     for attr in &schema.directives {
-        let args = parse_args(attr)?;
+        let mut args = parse_args(attr)?;
         match attr.name.as_str() {
             "schema_version" => {
                 if saw_schema_version {
@@ -62,6 +63,16 @@ pub(crate) fn build_manifest(
                         )));
                     }
                 }
+            }
+            "graph" => {
+                let descriptor = parse_graph_directive(&mut args)?;
+                if !graph_names.insert(descriptor.name.clone()) {
+                    return Err(CompileError::Validation(format!(
+                        "duplicate @graph descriptor `{}`",
+                        descriptor.name
+                    )));
+                }
+                manifest.set_graph_descriptor(&descriptor)?;
             }
             "extension" => {
                 let (key, value) = parse_key_value_attr(&args, &attr.name)?;
@@ -103,6 +114,45 @@ pub(crate) fn build_manifest(
 
     manifest.validate()?;
     Ok((manifest, warnings))
+}
+
+fn parse_graph_directive(args: &mut Args) -> Result<GraphDescriptor, CompileError> {
+    if let Some(extra) = args.positional.first() {
+        return Err(CompileError::Validation(format!(
+            "unexpected positional argument `{extra}` in @graph"
+        )));
+    }
+    let name = args
+        .named
+        .remove("name")
+        .ok_or_else(|| CompileError::Validation("@graph requires `name`".to_string()))?;
+    let snapshot_path = args
+        .named
+        .remove("snapshot")
+        .unwrap_or_else(|| "graph.snap".to_string());
+    let nodes = match args
+        .named
+        .remove("nodes")
+        .or_else(|| args.named.remove("node_labels"))
+    {
+        Some(raw) => parse_list(&raw)?,
+        None => Vec::new(),
+    };
+    let edges = match args
+        .named
+        .remove("edges")
+        .or_else(|| args.named.remove("edge_labels"))
+    {
+        Some(raw) => parse_list(&raw)?,
+        None => Vec::new(),
+    };
+    args.reject_unknown("@graph")?;
+    Ok(GraphDescriptor {
+        name,
+        snapshot_path,
+        node_labels: nodes,
+        edge_labels: edges,
+    })
 }
 
 fn single_value(

@@ -53,8 +53,9 @@ QuestDB, CockroachDB, turbopuffer). Only the highest-leverage ideas are kept her
 - Full-text/json/geo/inverted/bitmap/zone-map/covering indexes; online index build/cancel.
 - Time-series SQL (`SAMPLE BY`, `LATEST ON`, `ASOF`/`WINDOW`/`HORIZON` joins), arrays,
   materialized/live views, row expiry, append-friendly partitioning/dedup/O3 commit.
-- Graph: SQL/PGQ property graphs, CSR adjacency, graph algorithms (`axion-graph` standalone
-  property graph/CSR/algorithms/snapshot capability landed; SQL/PGQ + facade wiring next);
+- Graph: SQL/PGQ property graphs, CSR adjacency, graph algorithms (`axion-graph` property
+  graph/CSR/algorithms/snapshot landed and wired into facade `graph` feature/sidecar,
+  `GraphQuery`, manifest `GraphDescriptor`, and compiler `@graph`; SQL/PGQ parser/planner next);
   DuckDB/Iceberg/Delta connectors.
 - Refs: `inspo/qdrant`, `inspo/questdb`, `inspo/kuzu`, `inspo/duckdb`, `inspo/scylladb`.
 

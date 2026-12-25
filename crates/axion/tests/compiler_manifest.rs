@@ -180,3 +180,44 @@ fn profile_enables_manifest_capabilities() {
         .expect("search profile enables search");
     assert_eq!(db.list_tables().unwrap(), vec!["widget".to_string()]);
 }
+
+#[cfg(feature = "graph")]
+#[test]
+fn graph_annotation_builds_manifest_descriptor_and_facade_profile() {
+    let report = compile_schema(
+        "@capability(embedded)\n\
+         @graph(name = \"social\", snapshot = \"graph.snap\", nodes = [Person, Company], edges = [KNOWS, WORKS_AT])\n\
+         model Person {\n    id: int @pk\n    name: text\n}\n",
+    )
+    .expect("compile graph schema");
+    assert!(report.manifest.capabilities.contains("graph"));
+    let descriptors = report.manifest.graph_descriptors().unwrap();
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0].name, "social");
+    assert_eq!(descriptors[0].snapshot_path, "graph.snap");
+    assert_eq!(
+        descriptors[0].node_labels,
+        vec!["Company".to_string(), "Person".to_string()]
+    );
+    assert_eq!(
+        descriptors[0].edge_labels,
+        vec!["KNOWS".to_string(), "WORKS_AT".to_string()]
+    );
+
+    let bytes = report.encode().unwrap();
+    let manifest = AxionManifest::decode(&bytes).unwrap();
+    assert_eq!(manifest.graph_descriptors().unwrap(), descriptors);
+    assert_eq!(manifest, report.manifest);
+
+    // Default embedded open_with_manifest rejects graph capability; a graph
+    // profile handle applies the manifest successfully.
+    let dir = TempDir::new("graph-manifest");
+    assert!(matches!(
+        Axion::open_with_manifest(&dir.path, &manifest),
+        Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
+    ));
+    let dir2 = TempDir::new("graph-manifest-ok");
+    let mut db = Axion::open_with_profile(&dir2.path, "graph").unwrap();
+    db.apply_manifest(&manifest).expect("apply graph manifest");
+    assert_eq!(db.list_tables().unwrap(), vec!["person".to_string()]);
+}

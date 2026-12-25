@@ -2,11 +2,13 @@
 //!
 //! The default build is std-only and dependency-free beyond workspace kernel
 //! crates. Optional capabilities are enabled with Cargo features (`server`,
-//! `sql-http`, `search`, `analytics`, `sync`, `ha`, `compiler`), and a runtime
+//! `sql-http`, `search`, `analytics`, `sync`, `ha`, `graph`, `compiler`), and a runtime
 //! profile fails closed if it requests a capability that was not compiled in.
 
 pub mod contracts;
 pub mod error;
+#[cfg(feature = "graph")]
+pub mod graph_api;
 pub mod profile;
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 pub mod server;
@@ -19,6 +21,10 @@ use axion_schema::TableEngine;
 
 #[cfg(feature = "compiler")]
 pub use axion_compiler as compiler;
+#[cfg(feature = "graph")]
+pub use axion_graph as graph;
+#[cfg(feature = "graph")]
+pub use graph_api::{GraphQuery, GraphQueryResult, GRAPH_SNAPSHOT_FILE};
 pub use axion_manifest as manifest;
 pub use axion_schema as schema;
 pub use axion_schema::{QueryResult, TableSchema, Value};
@@ -43,6 +49,8 @@ pub struct Axion {
     engine: Option<Engine>,
     profile: Profile,
     path: Option<PathBuf>,
+    #[cfg(feature = "graph")]
+    graph: axion_graph::Graph,
 }
 
 impl Axion {
@@ -58,10 +66,18 @@ impl Axion {
         let path = path.as_ref().to_path_buf();
         let env = OsEnv::new(path.clone())?;
         let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        #[cfg(feature = "graph")]
+        let graph = if profile.capabilities().contains(CapabilityId::Graph) {
+            graph_api::load_graph_sidecar(&path)?
+        } else {
+            axion_graph::Graph::new()
+        };
         Ok(Self {
             engine: Some(Engine::Disk(engine)),
             profile,
             path: Some(path),
+            #[cfg(feature = "graph")]
+            graph,
         })
     }
 
@@ -80,6 +96,8 @@ impl Axion {
             engine: Some(Engine::Memory(engine)),
             profile,
             path: None,
+            #[cfg(feature = "graph")]
+            graph: axion_graph::Graph::new(),
         })
     }
 
@@ -244,9 +262,19 @@ impl Axion {
         };
         let old = self.engine.take();
         drop(old);
-        let env = OsEnv::new(path)?;
+        let env = OsEnv::new(path.clone())?;
         let engine = TableEngine::open_owned(env, ENGINE_PREFIX)?;
+        #[cfg(feature = "graph")]
+        let graph = if self.profile.capabilities().contains(CapabilityId::Graph) {
+            graph_api::load_graph_sidecar(&path)?
+        } else {
+            axion_graph::Graph::new()
+        };
         self.engine = Some(Engine::Disk(engine));
+        #[cfg(feature = "graph")]
+        {
+            self.graph = graph;
+        }
         Ok(())
     }
 

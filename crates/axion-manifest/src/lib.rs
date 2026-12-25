@@ -264,6 +264,16 @@ pub struct RetentionDescriptor {
     pub erase_on_delete: bool,
 }
 
+/// Property-graph schema descriptor stored in manifest extensions under the
+/// reserved `graph.<name>.*` namespace so v1 wire format stays unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphDescriptor {
+    pub name: String,
+    pub snapshot_path: String,
+    pub node_labels: Vec<String>,
+    pub edge_labels: Vec<String>,
+}
+
 /// Per-table manifest entry. Typed descriptors cover today's planning surface;
 /// `extensions` carries forward-compatible metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +349,12 @@ impl AxionManifest {
             }
         }
         validate_extensions(&self.extensions, "manifest")?;
+        let graphs = parse_graph_descriptors(&self.extensions)?;
+        if !graphs.is_empty() && !self.capabilities.contains("graph") {
+            return Err(ManifestError::Validation(
+                "graph descriptors require capability `graph`".to_string(),
+            ));
+        }
         for (name, table) in &self.tables {
             if name.is_empty() {
                 return Err(ManifestError::Validation(
@@ -435,6 +451,115 @@ impl AxionManifest {
             .cloned()
             .collect()
     }
+
+    /// Adds/updates a property-graph descriptor in the reserved manifest
+    /// extension namespace (`graph.<name>.*`) and ensures capability `graph`
+    /// is requested. Existing descriptors for the same name are replaced.
+    pub fn set_graph_descriptor(&mut self, descriptor: &GraphDescriptor) -> Result<(), ManifestError> {
+        validate_graph_descriptor(descriptor)?;
+        let prefix = format!("graph.{}.", descriptor.name);
+        self.extensions.retain(|key, _| !key.starts_with(&prefix));
+        self.extensions.insert(
+            format!("{prefix}snapshot"),
+            descriptor.snapshot_path.clone(),
+        );
+        for label in &descriptor.node_labels {
+            self.extensions
+                .insert(format!("{prefix}node.{label}"), "node".to_string());
+        }
+        for label in &descriptor.edge_labels {
+            self.extensions
+                .insert(format!("{prefix}edge.{label}"), "edge".to_string());
+        }
+        self.capabilities.insert("graph".to_string());
+        Ok(())
+    }
+
+    /// Returns all property-graph descriptors in ascending name order.
+    pub fn graph_descriptors(&self) -> Result<Vec<GraphDescriptor>, ManifestError> {
+        parse_graph_descriptors(&self.extensions)
+    }
+}
+
+fn validate_graph_descriptor(descriptor: &GraphDescriptor) -> Result<(), ManifestError> {
+    if descriptor.name.is_empty()
+        || descriptor.name.trim() != descriptor.name
+        || descriptor.name.contains('.')
+        || descriptor.name.chars().any(char::is_whitespace)
+    {
+        return Err(ManifestError::Validation(format!(
+            "invalid graph name `{}`",
+            descriptor.name
+        )));
+    }
+    if descriptor.snapshot_path.trim().is_empty() {
+        return Err(ManifestError::Validation(format!(
+            "graph `{}` snapshot path must not be empty",
+            descriptor.name
+        )));
+    }
+    for label in descriptor
+        .node_labels
+        .iter()
+        .chain(descriptor.edge_labels.iter())
+    {
+        if label.is_empty() || label.trim() != label {
+            return Err(ManifestError::Validation(format!(
+                "graph `{}` has an invalid label `{label}`",
+                descriptor.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_graph_descriptors(
+    extensions: &BTreeMap<String, String>,
+) -> Result<Vec<GraphDescriptor>, ManifestError> {
+    struct Partial {
+        snapshot: Option<String>,
+        nodes: BTreeSet<String>,
+        edges: BTreeSet<String>,
+    }
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    for (key, _) in extensions {
+        let Some(rest) = key.strip_prefix("graph.") else {
+            continue;
+        };
+        let Some((name, field)) = rest.split_once('.') else {
+            return Err(ManifestError::Malformed(format!(
+                "invalid graph extension key `{key}`"
+            )));
+        };
+        let entry = partials.entry(name.to_string()).or_insert_with(|| Partial {
+            snapshot: None,
+            nodes: BTreeSet::new(),
+            edges: BTreeSet::new(),
+        });
+        if field == "snapshot" {
+            entry.snapshot = Some(extensions[key].clone());
+        } else if let Some(label) = field.strip_prefix("node.") {
+            entry.nodes.insert(label.to_string());
+        } else if let Some(label) = field.strip_prefix("edge.") {
+            entry.edges.insert(label.to_string());
+        } else {
+            return Err(ManifestError::Malformed(format!(
+                "unknown graph extension key `{key}`"
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(partials.len());
+    for (name, partial) in partials {
+        let descriptor = GraphDescriptor {
+            name,
+            snapshot_path: partial.snapshot.unwrap_or_default(),
+            node_labels: partial.nodes.into_iter().collect(),
+            edge_labels: partial.edges.into_iter().collect(),
+        };
+        validate_graph_descriptor(&descriptor)?;
+        out.push(descriptor);
+    }
+    Ok(out)
 }
 
 fn validate_schema(schema: &TableSchema) -> Result<(), ManifestError> {
@@ -1488,5 +1613,55 @@ mod tests {
         let manifest = AxionManifest::new();
         let bytes = manifest.encode().unwrap();
         assert_eq!(AxionManifest::decode(&bytes).unwrap(), manifest);
+    }
+
+    #[test]
+    fn graph_descriptor_and_capability_roundtrip() {
+        let mut manifest = AxionManifest::new();
+        let descriptor = GraphDescriptor {
+            name: "social".to_string(),
+            snapshot_path: "graph.snap".to_string(),
+            node_labels: vec!["Company".to_string(), "Person".to_string()],
+            edge_labels: vec!["KNOWS".to_string(), "WORKS_AT".to_string()],
+        };
+        manifest.set_graph_descriptor(&descriptor).unwrap();
+        assert!(manifest.capabilities.contains("graph"));
+        assert_eq!(manifest.graph_descriptors().unwrap(), vec![descriptor.clone()]);
+        let bytes = manifest.encode().unwrap();
+        let decoded = AxionManifest::decode(&bytes).unwrap();
+        assert_eq!(decoded.graph_descriptors().unwrap(), vec![descriptor]);
+        assert!(decoded.capabilities.contains("graph"));
+        assert_eq!(decoded.missing_capabilities(["embedded"]), vec!["graph".to_string()]);
+    }
+
+    #[test]
+    fn graph_descriptors_require_capability_and_valid_extensions() {
+        let mut manifest = AxionManifest::new();
+        manifest.extensions.insert(
+            "graph.social.snapshot".to_string(),
+            "graph.snap".to_string(),
+        );
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::Validation(_))
+        ));
+
+        let mut bad = sample_manifest();
+        bad.capabilities.insert("graph".to_string());
+        bad.extensions
+            .insert("graph.social.unknown".to_string(), "x".to_string());
+        assert!(matches!(
+            bad.validate(),
+            Err(ManifestError::Malformed(_))
+        ));
+
+        let mut bad_name = AxionManifest::new();
+        let descriptor = GraphDescriptor {
+            name: "bad.name".to_string(),
+            snapshot_path: "graph.snap".to_string(),
+            node_labels: Vec::new(),
+            edge_labels: Vec::new(),
+        };
+        assert!(bad_name.set_graph_descriptor(&descriptor).is_err());
     }
 }

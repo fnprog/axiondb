@@ -71,6 +71,7 @@ fn validation_tracks_compiled_features() {
             CapabilityId::Search => cfg!(feature = "search"),
             CapabilityId::Sync => cfg!(feature = "sync"),
             CapabilityId::Ha => cfg!(feature = "ha"),
+            CapabilityId::Graph => cfg!(feature = "graph"),
             CapabilityId::Cluster => cfg!(all(feature = "server", feature = "ha")),
         };
         assert_eq!(id.compiled(), expected_compiled);
@@ -254,4 +255,33 @@ fn trait_prototypes_are_object_safe_or_implementable() {
         valid_time: None,
     };
     assert_eq!(Stub(schema).layout(), TableLayout::Row);
+}
+
+#[cfg(not(feature = "graph"))]
+#[test]
+fn missing_graph_feature_fails_closed() {
+    let err = Profile::parse_validated("graph").unwrap_err();
+    assert!(matches!(
+        err,
+        AxionError::UnsupportedCapability { ref capability, feature_gate: Some("graph") }
+            if capability == "graph"
+    ));
+}
+
+#[cfg(feature = "graph")]
+#[test]
+fn graph_capability_resolves_embedded_and_validates_manifest() {
+    let profile = Profile::parse_validated("graph").expect("graph compiled");
+    assert!(profile.capabilities().contains(CapabilityId::Graph));
+    assert!(profile.capabilities().contains(CapabilityId::Embedded));
+
+    let mut manifest = AxionManifest::new();
+    manifest.capabilities.insert("graph".to_string());
+    profile.capabilities().validate_manifest(&manifest).unwrap();
+
+    let embedded = Capabilities::embedded();
+    assert!(matches!(
+        embedded.validate_manifest(&manifest),
+        Err(AxionError::CapabilityNotEnabled(ref cap)) if cap == "graph"
+    ));
 }
