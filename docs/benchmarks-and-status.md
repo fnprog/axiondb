@@ -361,6 +361,35 @@ Inserted-row throughput (`rows_per_sec`, inserted rows / wall second) from the s
   `synchronous=FULL` with one sync per autocommit/transaction. Generated JSON/Markdown reports
   remain uncommitted.
 
+### Post-fix expanded matrix (2026-12-25, optimization round 3)
+
+After merging `feat/perfupdate` (point-UPDATE fast path), `feat/perfwide` (streaming SST range merge, reusable projected decode, direct grouped accumulators), `feat/perfjoin` (source predicate pushdown + storage-index join lookup + optimizer cleanup), and `feat/perftxn` (fast single-row literal INSERT + transaction overlay/commit optimizations), the 15-workload matrix was rerun (`--seed 42 --batch-size 100 --engine both --sqlite-mode both`; all 45/45 results verified per run). Host was shared/noisy; p50 in microseconds:
+
+| Workload | Axion 1k | SQLite prep 1k | Axion 10k | SQLite prep 10k |
+| --- | ---: | ---: | ---: | ---: |
+| point_select | 4.93 | 5.86 | 4.70 | 3.16 |
+| indexed_range | 19.78 | 26.03 | 170.16 | 269.42 |
+| aggregate_group_by | 70.05 | 165.25 | 603.90 | 1811.48 |
+| count_star | 0.82 | 2.19 | 0.94 | 3.59 |
+| individual_insert | 1.84 | 16.59 | 3.82 | 15.10 |
+| bulk_insert (100 rows) | 98.33 | 153.76 | 109.50 | 98.51 |
+| mixed_read_write | 2.19 | 13.73 | 2.68 | 12.54 |
+| pk_range (50 rows) | 10.76 | 19.44 | 11.93 | 15.19 |
+| update_point | 8.30 | 20.08 | 5.51 | 12.49 |
+| delete_insert | 7.25 | 31.52 | 14.32 | 47.91 |
+| join_lookup | 42.07 | 9.43 | 59.39 | 9.96 |
+| transaction_insert (100 rows/tx) | 435.80 | 180.49 | 306.48 | 123.58 |
+| wide_range (scalar) | 7.76 | 6.23 | 18.96 | 6.79 |
+| wide_text_range (partial TEXT) | 9.88 | 9.43 | 25.74 | 15.66 |
+| wide_group_by | 124.83 | 172.38 | 2925.63 | 1902.15 |
+
+Key outcomes vs the pre-fix expanded matrix: `update_point` improved from 394us→8.3us (1k) and 4865us→5.5us (10k); `join_lookup` from 433us→42us (1k) and 5567us→59us (10k); `transaction_insert` from 7506us→436us (1k) and 1026us→306us (10k); `wide_group_by` from 273us→125us (1k) and 6129us→2926us (10k). Remaining gaps: indexed join/transaction batching are still 2–6x behind prepared SQLite, wide-table scans/aggregates still validate/decode skipped TEXT bytes and lack an SST block cache, and `bulk_insert` is parity at 10k. All checksums and final-state verification passed.
+
+Additional benchmarks after the fixes:
+- TPC-H-style (`scale=0.01`, seed 42): dataset 60,000 lineitems; setup 4.2s; Q1 54.6ms, Q3 52.7ms, Q5 48.2ms, Q6 6.2ms, Q14 31.8ms, Q19 48.6ms; all counts/checksums matched.
+- Embedded PGWire loadtest (release): mixed 4 clients×1000 = 5,000 ops/s (0 errors); read-only 18,299 ops/s; aggregate 9,742 ops/s; transaction-contention 563 ops/s with 1,593 retried `40001` conflicts; 8×2000 mixed = 2,818 ops/s; all invariants passed.
+- External PGWire vs Python-embedded SQLite (`scripts/bench_compare.py`, 10k rows): all workloads complete; transport/client IPC asymmetry still dominates this comparison.
+
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 
 `axion-loadtest` is a std-only edge crate over `axion-pgwire` (`PgClient`) and, in embedded mode,
