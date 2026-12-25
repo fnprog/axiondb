@@ -138,24 +138,43 @@ crate dependency is added. The edge dependency decision is recorded in `AGENT.md
 - Workloads: `point_select`, `indexed_range` (`grp >= low AND grp <= high ORDER BY id`),
   `aggregate_group_by` (`grp, COUNT(*), SUM(val), MIN(val), MAX(val) ... ORDER BY grp`),
   `count_star`, `individual_insert`, `bulk_insert` (`--batch-size` rows per statement),
-  `mixed_read_write` (alternating point SELECT and one-row INSERT), and `pk_range`
-  (`id >= lo AND id < hi ORDER BY id`).
+  `mixed_read_write` (alternating point SELECT and one-row INSERT), `pk_range`
+  (`id >= lo AND id < hi ORDER BY id`), `update_point` (`UPDATE ... SET val = ? WHERE id = ?`),
+  `delete_insert` (DELETE by PK then INSERT replacement as one timed op), `join_lookup`
+  (parent/child equi-join by parent PK, ordered by child id), `transaction_insert`
+  (`--batch-size` single-row INSERTs inside one explicit `BEGIN`/`COMMIT` per op), and
+  three 15-column-table (3 scalar + 12 TEXT) workloads: `wide_range` (selects only
+  `id, grp, val`), `wide_text_range` (selects `id, grp, t03, t07, t12`), and `wide_group_by`
+  (15-column-table `GROUP BY grp` aggregate). Join uses deterministic `bench_parents` /
+  `bench_children` tables (parents = `max(1, rows/4)`, children = `rows`, indexed by PK and
+  `parent_id`); wide uses `bench_wide` with `idx_bench_wide_grp`. Setup and preload are untimed.
 - Three measured variants: `axion` (`TableEngine::execute_sql`, parses/plans literal SQL on every
   call), `sqlite-prepared` (each statement template prepared once outside the timed loop and
   parameters bound per op; the sensible embedded baseline), and `sqlite-unprepared`
   (`sqlite3_exec` on the same literal SQL text each op, paying parse/plan cost every call).
+  For `delete_insert` the prepared baseline resets/binds/steps a prepared DELETE then a prepared
+  INSERT inside the timed op; AxionDB and SQLite unprepared run the same two SQL statements in
+  order. For `transaction_insert` AxionDB executes separate `BEGIN`, INSERT, `COMMIT` calls while
+  SQLite prepared executes one-row INSERTs through a prepared statement inside `BEGIN`/`COMMIT`.
 - Both engines run autocommit (one durable statement per transaction) with defaults:
   SQLite 3.54.1 reports `journal_mode=delete`, `synchronous=2` (FULL), `page_size=4096`,
   `temp_store=0`; AxionDB uses `LsmConfig` default `SyncPolicy::OnFlush`, and every autocommit
   `execute_sql` write calls `LsmStore::flush()` (WAL `sync_all`), with the default 4 MiB
-  auto-flush threshold. No tuning, PRAGMAs, transactions, or WAL batching are applied.
+  auto-flush threshold. `transaction_insert` uses explicit `BEGIN`/`COMMIT` in both engines:
+  AxionDB buffers writes in the transaction overlay and flushes once at COMMIT; SQLite commits
+  the transaction once (rollback journal, `synchronous=FULL`). No tuning or PRAGMAs are applied.
 - Per-op latency is sampled from `Instant::now()` in exact microsecond fractions (ns resolution)
   around the engine call/materialization; JSON includes the raw `samples_us` array plus
-  nearest-rank p50/p95/p99, min/mean/max, ops/s, and wall elapsed time.
+  nearest-rank p50/p95/p99, min/mean/max, ops/s, `rows_per_sec` (inserted rows per wall second,
+  `0` for read/update workloads), and wall elapsed time. Markdown includes a `Rows/s` column.
 - **Verification**: every engine result is checked against an independently recomputed expected
   row-count and FNV-1a checksum over canonical row values (all SELECT rows across all ops), and
-  after each timed loop `SELECT COUNT(*), SUM(id), SUM(val)` is checked against the expected
-  dataset prefix and across engines. The run exits non-zero if any row count or checksum differs.
+  after each timed loop `SELECT COUNT(*), SUM(id), SUM(val), MIN(val), MAX(val)` is checked
+  against the simulated final table state and across engines. For `update_point` and
+  `delete_insert` the expected final state is recomputed by applying each deterministic update/
+  replacement in order (so modified values are checked via count/sum/min/max), for `join_lookup`
+  the aggregate is over `bench_children`, and for wide workloads over `bench_wide`. The run exits
+  non-zero if any row count or checksum differs.
 
 Run it:
 ```bash
@@ -163,6 +182,10 @@ cargo build --release -p axion-sql-bench
 ./target/release/axion-sql-bench --rows 1000 --repeat 500 --seed 42 --batch-size 100 \
   --engine both --sqlite-mode both --json-out bench.json --markdown-out bench.md
 ./target/release/axion-sql-bench --self-check
+
+# reproducible expanded matrix (rows=1000/repeat=500 and rows=10000/repeat=100), reports outside repo:
+BENCH_MATRIX_OUT=/tmp/opencode/bench-matrix scripts/bench_matrix.sh
+# optional short embedded loadtest smoke: BENCH_MATRIX_LOADTEST=1 scripts/bench_matrix.sh
 ```
 
 ### Release results (Linux x86_64, i7-1255U, SQLite 3.54.1, release, `--rows 1000 --repeat 500 --seed 42 --batch-size 100`)
@@ -241,6 +264,102 @@ PGWire vs Python-embedded SQLite (same parameters, asymmetrical transport includ
 - `bulk_insert`: 1,993/s (0.499ms) vs 10,809/s (0.089ms)
 
 The remaining PGWire gap is dominated by TCP/loopback + Python client + protocol framing asymmetry (SQLite is embedded in-process), not SQL execution; under the same in-process harness AxionDB is faster on 7/8 workloads. Next performance levers: bulk insert CDC/history/index batching, projection pushdown to avoid decoding unselected TEXT columns, prepared-statement/plan caching for repeated SQL, Unix-socket/shared-memory local transport or a compiled Rust client, and result-row streaming for large result sets.
+
+### Expanded workload matrix after perfscan3/perfbulk3 (2026-12-25)
+
+After merging the projection-pushdown/selective-decode and bulk-insert fast-path work on `main`
+(`ece998e`, including `feat/perfscan3` and `feat/perfbulk3`), `axion-sql-bench` was extended to
+15 workloads (original 8 plus `update_point`, `delete_insert`, `join_lookup`,
+`transaction_insert`, `wide_range`, `wide_text_range`, `wide_group_by`) and run via
+`scripts/bench_matrix.sh` on the same host (Linux x86_64, i7-1255U, SQLite 3.54.1, release,
+`--seed 42 --batch-size 100 --engine both --sqlite-mode both`). Both matrix runs reported
+`Verification: OK` with **45/45 results** and identical result/verify checksums across AxionDB
+and both SQLite variants. Reports were written to `/tmp/opencode/bench-matrix-benchx3/` and are
+not committed.
+
+#### `rows=1000`, `repeat=500`, `batch_size=100`
+
+| Workload | Axion ops/s | Axion p50/p95/p99 (us) | SQLite prepared ops/s | Prepared p50/p95/p99 (us) | SQLite unprepared ops/s | Unprepared p50/p95/p99 (us) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| point_select | 164,741 | 5.29 / 5.83 / 6.67 | 168,801 | 5.51 / 6.95 / 10.15 | 227,800 | 4.00 / 5.31 / 7.37 |
+| indexed_range | 35,930 | 20.15 / 24.70 / 28.11 | 32,031 | 26.00 / 32.69 / 38.68 | 29,835 | 28.30 / 35.04 / 40.90 |
+| aggregate_group_by | 8,727 | 102.99 / 119.77 / 133.53 | 5,881 | 157.12 / 193.30 / 282.54 | 5,364 | 163.62 / 248.56 / 414.42 |
+| count_star | 1,155,124 | 0.74 / 0.80 / 0.90 | 396,273 | 2.40 / 2.77 / 5.01 | 329,097 | 2.86 / 3.35 / 5.51 |
+| individual_insert | 455,629 | 1.95 / 2.52 / 3.77 | 71,676 | 13.35 / 15.27 / 18.38 | 66,148 | 14.32 / 16.09 / 17.51 |
+| bulk_insert (100 rows/stmt) | 7,291 | 81.96 / 110.19 / 147.50 | 6,343 | 146.65 / 259.90 / 319.93 | 5,028 | 182.54 / 272.39 / 343.63 |
+| mixed_read_write | 377,512 | 2.35 / 2.75 / 5.64 | 100,228 | 9.33 / 18.89 / 24.58 | 98,193 | 13.83 / 16.81 / 27.04 |
+| pk_range (50 rows) | 55,005 | 12.11 / 13.86 / 16.82 | 51,557 | 14.86 / 15.73 / 17.69 | 45,615 | 17.15 / 18.81 / 21.06 |
+| update_point | 2,360 | 393.69 / 623.17 / 838.61 | 73,255 | 12.81 / 16.46 / 21.77 | 62,229 | 14.26 / 22.67 / 29.49 |
+| delete_insert | 65,667 | 15.55 / 23.64 / 27.64 | 26,859 | 33.06 / 63.20 / 79.83 | 25,409 | 34.10 / 61.45 / 80.46 |
+| join_lookup | 1,949 | 433.00 / 904.46 / 1176.42 | 84,967 | 10.34 / 16.99 / 26.71 | 51,130 | 17.42 / 38.87 / 75.71 |
+| transaction_insert (100 rows/tx) | 131 | 7506.12 / 15284.60 / 17206.57 | 6,033 | 163.09 / 252.16 / 335.05 | 3,695 | 247.85 / 408.60 / 545.65 |
+| wide_range (scalar projection) | 76,685 | 10.29 / 14.46 / 25.74 | 136,969 | 6.04 / 7.10 / 10.26 | 100,675 | 8.12 / 10.79 / 15.18 |
+| wide_text_range (partial TEXT) | 53,283 | 13.29 / 22.11 / 35.30 | 80,221 | 9.41 / 15.28 / 17.52 | 77,861 | 10.19 / 12.66 / 15.70 |
+| wide_group_by | 3,325 | 272.96 / 432.72 / 544.46 | 5,173 | 173.84 / 262.40 / 403.41 | 5,241 | 172.83 / 223.50 / 405.64 |
+
+#### `rows=10000`, `repeat=100`, `batch_size=100`
+
+| Workload | Axion ops/s | Axion p50/p95/p99 (us) | SQLite prepared ops/s | Prepared p50/p95/p99 (us) | SQLite unprepared ops/s | Unprepared p50/p95/p99 (us) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| point_select | 289,927 | 2.62 / 3.01 / 6.09 | 269,876 | 2.95 / 10.01 / 11.46 | 193,452 | 4.67 / 6.80 / 9.64 |
+| indexed_range | 3,302 | 195.05 / 389.29 / 449.69 | 2,804 | 280.22 / 501.54 / 567.03 | 3,312 | 236.23 / 334.79 / 403.80 |
+| aggregate_group_by | 618 | 1044.92 / 2928.15 / 3568.43 | 484 | 1997.45 / 2651.80 / 2748.11 | 448 | 2065.21 / 3287.40 / 3863.31 |
+| count_star | 890,036 | 0.86 / 0.99 / 2.41 | 130,008 | 6.71 / 11.21 / 20.74 | 207,938 | 4.35 / 6.38 / 10.09 |
+| individual_insert | 284,882 | 2.38 / 9.65 / 12.31 | 38,320 | 25.55 / 33.37 / 42.15 | 53,863 | 17.02 / 27.29 / 38.08 |
+| bulk_insert (100 rows/stmt) | 8,283 | 94.37 / 161.08 / 186.64 | 8,603 | 97.47 / 239.37 / 276.94 | 7,693 | 99.28 / 242.01 / 360.58 |
+| mixed_read_write | 226,494 | 3.35 / 6.87 / 16.33 | 61,925 | 15.52 / 35.97 / 43.90 | 64,980 | 16.30 / 28.86 / 52.88 |
+| pk_range (50 rows) | 31,380 | 20.37 / 34.36 / 66.46 | 32,102 | 24.39 / 34.06 / 36.91 | 32,167 | 21.65 / 34.31 / 63.98 |
+| update_point | 198 | 4865.09 / 6481.01 / 6959.63 | 37,892 | 25.82 / 38.74 / 47.04 | 25,468 | 39.02 / 48.66 / 52.68 |
+| delete_insert | 78,173 | 11.75 / 16.11 / 22.69 | 18,607 | 46.10 / 88.05 / 118.80 | 14,169 | 52.17 / 128.29 / 225.76 |
+| join_lookup | 174 | 5566.69 / 7400.45 / 8151.35 | 99,005 | 9.08 / 11.44 / 21.05 | 62,659 | 14.44 / 22.91 / 34.59 |
+| transaction_insert (100 rows/tx) | 900 | 1026.03 / 1722.39 / 2088.32 | 9,016 | 101.27 / 166.85 / 202.95 | 4,167 | 194.39 / 422.33 / 518.24 |
+| wide_range (scalar projection) | 48,194 | 19.32 / 25.77 / 39.89 | 98,978 | 6.88 / 14.84 / 50.56 | 71,039 | 9.53 / 21.74 / 36.52 |
+| wide_text_range (partial TEXT) | 33,212 | 23.06 / 46.91 / 54.77 | 82,594 | 9.40 / 11.64 / 19.49 | 71,111 | 11.16 / 14.32 / 19.29 |
+| wide_group_by | 159 | 6129.40 / 7791.36 / 8383.13 | 372 | 2265.77 / 4482.98 / 4809.95 | 504 | 1803.40 / 2934.01 / 3284.88 |
+
+Inserted-row throughput (`rows_per_sec`, inserted rows / wall second) from the same runs:
+
+| Workload | 1k Axion / SQLite prep | 10k Axion / SQLite prep |
+| --- | ---: | ---: |
+| individual_insert | 455,629 / 71,676 | 284,882 / 38,320 |
+| bulk_insert | 729,125 / 634,316 | 828,331 / 860,270 |
+| mixed_read_write | 188,756 / 50,114 | 113,247 / 30,962 |
+| delete_insert | 65,667 / 26,859 | 78,173 / 18,607 |
+| transaction_insert | 13,065 / 603,272 | 89,980 / 901,608 |
+
+#### Observations and remaining levers
+- **Existing 8 workloads**: at `rows=1000` AxionDB is faster than prepared SQLite on 7/8 p50
+  workloads and essentially tied on `point_select` in this run (previous repeat showed Axion
+  faster on `point_select`; host variance is material), while at `rows=10000` AxionDB is faster
+  on 7/8 and tied on `bulk_insert` p50 (94.4 us vs 97.5 us; ops/s 8,283 vs 8,603). This confirms
+  the earlier post-perf results on point/range/group/count/insert/bulk/mixed/pk workloads.
+- **`delete_insert`** is faster than SQLite in this harness (15.6 us vs 33.1 us p50 at 1k;
+  11.8 us vs 46.1 us at 10k) even though it runs two autocommit statements per op.
+- **`update_point` / `join_lookup` expose clear unoptimized paths**: both scale linearly with
+  table size. `update_point` p50 grows 394 us -> 4,865 us from 1k to 10k rows (SQLite stays
+  ~13-26 us), and `join_lookup` grows 433 us -> 5,567 us (SQLite ~9-10 us), indicating UPDATE
+  candidate selection and point/equi join execution are not yet using the PK/`parent_id` index
+  and/or are scanning/decoding the whole table. These are the highest-value next optimizer
+  targets.
+- **`transaction_insert`**: combining 100 inserts in one explicit transaction is still much
+  slower than prepared SQLite (13k vs 603k rows/s at 1k; 90k vs 902k rows/s at 10k), despite both
+  engines syncing only once per COMMIT. The gap is per-statement parse/overlay/index work inside
+  AxionDB's transaction path. Note the two parameter sets insert different total row counts
+  (`repeat * batch_size`: 50,000 vs 10,000) and table size grows during the run, so the 1k/10k
+  transaction numbers are not an iso-row-count comparison.
+- **Wide table**: projection pushdown narrows the scalar/text gap (`wide_range` 19.3 us vs
+  `wide_text_range` 23.1 us p50 at 10k; 10.3 vs 13.3 us at 1k), and both are within ~2-3x of
+  SQLite. `wide_group_by` is ~5x slower than SQLite at 10k (6.13 ms vs 2.27 ms) and ~5x slower
+  than the narrow `aggregate_group_by` (1.04 ms at 10k), indicating aggregate scans over wide
+  tables still decode all 15 columns rather than projecting only `grp`/`val`; extending
+  projection pushdown to aggregate/scan paths is the next lever.
+- **Caveats**: shared-host single-threaded wall-clock samples on tmpfs (`/tmp`), not
+  physical-disk durability; CPU scaling/frequency and background load caused visible run-to-run
+  variance (e.g. 1k `point_select` p50 ranged ~2.2-7.2 us across repeats), so compare shapes and
+  orders of magnitude rather than exact percentages. AxionDB uses one WAL sync per autocommit
+  statement and one per explicit transaction COMMIT; SQLite uses rollback journal
+  `synchronous=FULL` with one sync per autocommit/transaction. Generated JSON/Markdown reports
+  remain uncommitted.
 
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
 

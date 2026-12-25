@@ -24,7 +24,7 @@ fn tiny_both_engine_comparison_verifies_checksums() {
         "failures: {:?}",
         report.verification.failures
     );
-    assert_eq!(report.results.len(), 8 * 3);
+    assert_eq!(report.results.len(), 15 * 3);
     for r in &report.results {
         assert!(r.ok, "{} {} failed", r.engine, r.workload);
         assert_eq!(r.samples_us.len() as u64, r.ops);
@@ -32,8 +32,21 @@ fn tiny_both_engine_comparison_verifies_checksums() {
     let json = render_json(&report);
     assert!(json.contains("\"verification\""));
     assert!(json.contains("\"samples_us\""));
+    assert!(json.contains("\"rows_per_sec\""));
     let md = render_markdown(&report);
     assert!(md.contains("Verification: **OK**"));
+    let names: Vec<&str> = report.results.iter().map(|r| r.workload.as_str()).collect();
+    for workload in [
+        "update_point",
+        "delete_insert",
+        "join_lookup",
+        "transaction_insert",
+        "wide_range",
+        "wide_text_range",
+        "wide_group_by",
+    ] {
+        assert!(names.contains(&workload), "missing {workload}");
+    }
 }
 
 #[test]
@@ -48,7 +61,7 @@ fn sqlite_only_modes_run() {
     };
     let report = run_benchmark(&cfg).unwrap();
     assert!(report.verification.ok, "{:?}", report.verification.failures);
-    assert_eq!(report.results.len(), 8);
+    assert_eq!(report.results.len(), 15);
     assert!(report.results.iter().all(|r| r.engine == "sqlite-prepared"));
 }
 
@@ -64,6 +77,6 @@ fn axion_only_runs() {
     };
     let report = run_benchmark(&cfg).unwrap();
     assert!(report.verification.ok, "{:?}", report.verification.failures);
-    assert_eq!(report.results.len(), 8);
+    assert_eq!(report.results.len(), 15);
     assert!(report.results.iter().all(|r| r.engine == "axion"));
 }
