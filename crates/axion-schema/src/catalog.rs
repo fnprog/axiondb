@@ -766,6 +766,7 @@ pub struct TableEngine<E: Environment> {
     has_functions: bool,
     has_triggers: bool,
     has_foreign_keys: bool,
+    schema_cache: std::cell::RefCell<Option<(String, Vec<u8>, TableSchema)>>,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -791,6 +792,7 @@ impl<E: Environment> TableEngine<E> {
             has_functions: false,
             has_triggers: false,
             has_foreign_keys: false,
+            schema_cache: std::cell::RefCell::new(None),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -825,6 +827,7 @@ impl<E: Environment> TableEngine<E> {
             has_functions: false,
             has_triggers: false,
             has_foreign_keys: false,
+            schema_cache: std::cell::RefCell::new(None),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -855,6 +858,7 @@ impl<E: Environment> TableEngine<E> {
             has_functions: false,
             has_triggers: false,
             has_foreign_keys: false,
+            schema_cache: std::cell::RefCell::new(None),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -1119,19 +1123,19 @@ impl<E: Environment> TableEngine<E> {
     fn rebase_transaction_overlay(
         &self,
         session: u64,
-        overlay: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    ) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>, SchemaError> {
-        let history_key = history_seq_key();
-        let cdc_meta = cdc_meta_key();
+        overlay: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<(), SchemaError> {
+        let history_key: &[u8] = b"__cat:hseq";
+        let cdc_meta: &[u8] = b"__cat:cdc:meta";
         let mut history_rebase: Option<(u64, u64)> = None;
-        if let Some(Some(bytes)) = overlay.get(&history_key) {
+        if let Some(Some(bytes)) = overlay.get(history_key) {
             if bytes.len() != 8 {
                 return Err(SchemaError::CorruptCatalog(
                     "invalid history sequence value".to_string(),
                 ));
             }
             let local_seq = u64::from_be_bytes(bytes.as_slice().try_into().unwrap());
-            let base_seq = match self.store.transaction_first_base_for(session, &history_key) {
+            let base_seq = match self.store.transaction_first_base_for(session, history_key) {
                 Some(Some(bytes)) if bytes.len() == 8 => {
                     u64::from_be_bytes(bytes.as_slice().try_into().unwrap())
                 }
@@ -1143,7 +1147,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 None => 0,
             };
-            let committed_seq = match self.store.get_committed(&history_key)? {
+            let committed_seq = match self.store.get_committed(history_key)? {
                 Some(bytes) if bytes.len() == 8 => {
                     u64::from_be_bytes(bytes.as_slice().try_into().unwrap())
                 }
@@ -1163,15 +1167,15 @@ impl<E: Environment> TableEngine<E> {
             history_rebase = Some((delta, new_local));
         }
 
-        let mut cdc_rebase: Option<(u64, u64, CdcMeta)> = None;
-        if let Some(Some(bytes)) = overlay.get(&cdc_meta) {
+        let mut cdc_rebase: Option<(u64, u64, CdcMeta, CdcMeta)> = None;
+        if let Some(Some(bytes)) = overlay.get(cdc_meta) {
             let local_meta = decode_cdc_meta(bytes)?;
-            let base_meta = match self.store.transaction_first_base_for(session, &cdc_meta) {
+            let base_meta = match self.store.transaction_first_base_for(session, cdc_meta) {
                 Some(Some(bytes)) => decode_cdc_meta(&bytes)?,
                 Some(None) => CdcMeta::default(),
                 None => CdcMeta::default(),
             };
-            let committed_meta = match self.store.get_committed(&cdc_meta)? {
+            let committed_meta = match self.store.get_committed(cdc_meta)? {
                 Some(bytes) => decode_cdc_meta(&bytes)?,
                 None => CdcMeta::default(),
             };
@@ -1181,7 +1185,7 @@ impl<E: Environment> TableEngine<E> {
                 .ok_or_else(|| {
                     SchemaError::CorruptCatalog("CDC sequence regression".to_string())
                 })?;
-            let mut new_meta = local_meta.clone();
+            let mut new_meta = local_meta;
             new_meta.next_seq = local_meta.next_seq.checked_add(delta).ok_or_else(|| {
                 SchemaError::CorruptCatalog("CDC sequence overflow".to_string())
             })?;
@@ -1200,15 +1204,30 @@ impl<E: Environment> TableEngine<E> {
             new_meta.pruned_through = shifted_pruned
                 .max(committed_meta.pruned_through)
                 .min(new_meta.next_seq.saturating_sub(1));
-            cdc_rebase = Some((base_meta.next_seq, delta, new_meta));
+            cdc_rebase = Some((base_meta.next_seq, delta, local_meta, new_meta));
         }
 
-        let mut row_counts: BTreeMap<u32, u64> = BTreeMap::new();
+        // Concurrent commits only change a table's row count when its stats key
+        // changed; otherwise the transaction-local stat is already complete.
+        let mut row_counts: BTreeMap<u32, Option<u64>> = BTreeMap::new();
         for key in overlay.keys() {
             let Some(table_id) = table_stats_key_id(key) else {
                 continue;
             };
             if row_counts.contains_key(&table_id) {
+                continue;
+            }
+            let unchanged = matches!(
+                (
+                    self.store.transaction_first_base_for(session, key),
+                    overlay.get(key),
+                ),
+                (Some(base), Some(Some(local)))
+                    if base.as_deref() == self.store.get_committed(key)?.as_deref()
+                        && local.len() == 8
+            );
+            if unchanged {
+                row_counts.insert(table_id, None);
                 continue;
             }
             let (start, end) = row_scan_bounds(table_id);
@@ -1219,7 +1238,7 @@ impl<E: Environment> TableEngine<E> {
                 .map(|(key, _)| key)
                 .collect();
             let table_id_bytes = table_id.to_be_bytes();
-            for (overlay_key, value) in overlay {
+            for (overlay_key, value) in overlay.iter() {
                 if overlay_key.len() >= 6
                     && overlay_key[0] == b'r'
                     && overlay_key[1..5] == table_id_bytes
@@ -1235,33 +1254,67 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
             }
-            row_counts.insert(table_id, rows.len() as u64);
+            row_counts.insert(table_id, Some(rows.len() as u64));
+        }
+
+        let history_delta = history_rebase.map_or(0, |(delta, _)| delta);
+        let cdc_delta = cdc_rebase.as_ref().map_or(0, |(_, delta, _, _)| *delta);
+        let needs_key_rewrite = history_delta != 0 || cdc_delta != 0;
+        if !needs_key_rewrite {
+            if let Some((_, _, local_meta, new_meta)) = cdc_rebase {
+                if new_meta != local_meta {
+                    overlay.insert(cdc_meta.to_vec(), Some(encode_cdc_meta(&new_meta)));
+                }
+            }
+            if !row_counts.is_empty() {
+                let updates: Vec<(Vec<u8>, Vec<u8>)> = overlay
+                    .keys()
+                    .filter_map(|key| {
+                        let table_id = table_stats_key_id(key)?;
+                        match row_counts.get(&table_id) {
+                            Some(Some(count)) => {
+                                Some((key.clone(), count.to_le_bytes().to_vec()))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for (key, value) in updates {
+                    overlay.insert(key, Some(value));
+                }
+            }
+            return Ok(());
         }
 
         let cdc_prefix = b"__cdc:log:";
         let mut out = BTreeMap::new();
-        for (key, value) in overlay {
-            if *key == history_key {
+        for (key, value) in overlay.iter() {
+            if key.as_slice() == history_key {
                 let (_, new_local) = history_rebase.ok_or_else(|| {
                     SchemaError::CorruptCatalog(
                         "history sequence changed without base value".to_string(),
                     )
                 })?;
                 out.insert(key.clone(), Some(new_local.to_be_bytes().to_vec()));
-            } else if *key == cdc_meta {
-                let (_, _, new_meta) = cdc_rebase.as_ref().ok_or_else(|| {
+            } else if key.as_slice() == cdc_meta {
+                let (_, _, _, new_meta) = cdc_rebase.as_ref().ok_or_else(|| {
                     SchemaError::CorruptCatalog(
                         "CDC metadata changed without base value".to_string(),
                     )
                 })?;
                 out.insert(key.clone(), Some(encode_cdc_meta(new_meta)));
             } else if let Some(table_id) = table_stats_key_id(key) {
-                let count = row_counts.get(&table_id).copied().unwrap_or(0);
-                out.insert(key.clone(), Some(count.to_le_bytes().to_vec()));
+                match row_counts.get(&table_id).copied().flatten() {
+                    Some(count) => {
+                        out.insert(key.clone(), Some(count.to_le_bytes().to_vec()));
+                    }
+                    None => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
             } else if let Some((delta, _)) = history_rebase {
                 if key.first() == Some(&b'h') && key.len() >= 13 {
-                    let old_seq =
-                        u64::from_be_bytes(key[5..13].try_into().unwrap());
+                    let old_seq = u64::from_be_bytes(key[5..13].try_into().unwrap());
                     let new_seq = old_seq.checked_add(delta).ok_or_else(|| {
                         SchemaError::CorruptCatalog("history sequence overflow".to_string())
                     })?;
@@ -1272,17 +1325,15 @@ impl<E: Environment> TableEngine<E> {
                     out.insert(new_key, value.clone());
                     continue;
                 }
-                if let Some((first_seq, cdc_delta, _)) = &cdc_rebase {
-                    if key.len() == 18 && key.starts_with(cdc_prefix) {
-                        let old_seq =
-                            u64::from_be_bytes(key[10..18].try_into().unwrap());
+                if let Some((first_seq, cdc_delta, _, _)) = &cdc_rebase {
+                    if *cdc_delta != 0 && key.len() == 18 && key.starts_with(cdc_prefix) {
+                        let old_seq = u64::from_be_bytes(key[10..18].try_into().unwrap());
                         if old_seq >= *first_seq {
-                            let new_seq =
-                                old_seq.checked_add(*cdc_delta).ok_or_else(|| {
-                                    SchemaError::CorruptCatalog(
-                                        "CDC sequence overflow".to_string(),
-                                    )
-                                })?;
+                            let new_seq = old_seq.checked_add(*cdc_delta).ok_or_else(|| {
+                                SchemaError::CorruptCatalog(
+                                    "CDC sequence overflow".to_string(),
+                                )
+                            })?;
                             let new_value = match value {
                                 Some(bytes) => {
                                     let mut event = decode_change_event(bytes)?;
@@ -1297,8 +1348,8 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
                 out.insert(key.clone(), value.clone());
-            } else if let Some((first_seq, cdc_delta, _)) = &cdc_rebase {
-                if key.len() == 18 && key.starts_with(cdc_prefix) {
+            } else if let Some((first_seq, cdc_delta, _, _)) = &cdc_rebase {
+                if *cdc_delta != 0 && key.len() == 18 && key.starts_with(cdc_prefix) {
                     let old_seq = u64::from_be_bytes(key[10..18].try_into().unwrap());
                     if old_seq >= *first_seq {
                         let new_seq = old_seq.checked_add(*cdc_delta).ok_or_else(|| {
@@ -1321,7 +1372,8 @@ impl<E: Environment> TableEngine<E> {
                 out.insert(key.clone(), value.clone());
             }
         }
-        Ok(out)
+        *overlay = out;
+        Ok(())
     }
 
     /// Commits the active transaction as one atomic WAL batch. Committing an aborted
@@ -1335,23 +1387,42 @@ impl<E: Environment> TableEngine<E> {
             self.store.rollback_transaction_for(session);
             return Ok(());
         }
-        let Some(overlay) = self.store.transaction_overlay_for(session) else {
+        let Some((mut overlay, bases)) = self.store.take_transaction_overlay_with_bases_for(
+            session,
+            |key| {
+                key == b"__cat:hseq"
+                    || key == b"__cat:cdc:meta"
+                    || table_stats_key_id(key).is_some()
+            },
+        )? else {
             return Ok(());
         };
-        let rebased = self.rebase_transaction_overlay(session, &overlay)?;
-        let keys: BTreeSet<Vec<u8>> = rebased
-            .keys()
-            .filter(|key| !is_commit_derived_key(key))
-            .cloned()
-            .collect();
-        if let Some(key) = self.store.transaction_conflict_key_for(session, &keys) {
-            self.store.mark_transaction_error_for(session);
-            return Err(SchemaError::SerializationFailure(format!(
-                "write conflict on key ({} bytes)",
-                key.len()
-            )));
+        if let Err(err) = self.rebase_transaction_overlay(session, &mut overlay) {
+            self.store
+                .restore_transaction_overlay_for(session, overlay, bases);
+            return Err(err);
         }
-        match self.store.commit_transaction_with_overlay(session, rebased) {
+        if self.store.transaction_snapshot_version_for(session).is_some() {
+            let conflict = overlay.keys().find_map(|key| {
+                if !is_commit_derived_key(key)
+                    && self.store.transaction_key_conflicts(session, key)
+                {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(key) = conflict {
+                self.store
+                    .restore_transaction_overlay_for(session, overlay, bases);
+                self.store.mark_transaction_error_for(session);
+                return Err(SchemaError::SerializationFailure(format!(
+                    "write conflict on key ({} bytes)",
+                    key.len()
+                )));
+            }
+        }
+        match self.store.commit_transaction_with_overlay(session, overlay) {
             Ok(()) => {
                 self.finish_write()?;
                 Ok(())
@@ -1967,9 +2038,39 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub(crate) fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, SchemaError> {
-        let key = catalog_table_key(name);
+        let prefix = b"__cat:tbl:";
+        let name_bytes = name.as_bytes();
+        let mut key_buf = [0u8; 96];
+        let key: &[u8] = if prefix.len() + name_bytes.len() <= key_buf.len() {
+            key_buf[..prefix.len()].copy_from_slice(prefix);
+            key_buf[prefix.len()..prefix.len() + name_bytes.len()]
+                .copy_from_slice(name_bytes);
+            &key_buf[..prefix.len() + name_bytes.len()]
+        } else {
+            // Extremely long table names fall back to the general get path.
+            let key = catalog_table_key(name);
+            return self.table_schema_by_key(name, &key);
+        };
+        self.table_schema_by_key(name, key)
+    }
+
+    fn table_schema_by_key(
+        &self,
+        name: &str,
+        key: &[u8],
+    ) -> Result<Option<TableSchema>, SchemaError> {
         self.store
-            .get_with::<TableSchema, SchemaError, _>(&key, TableSchema::decode)
+            .get_with::<TableSchema, SchemaError, _>(key, |bytes| {
+                let mut cache = self.schema_cache.borrow_mut();
+                if let Some((cached_name, raw, schema)) = cache.as_ref() {
+                    if cached_name == name && raw.as_slice() == bytes {
+                        return Ok(schema.clone());
+                    }
+                }
+                let schema = TableSchema::decode(bytes)?;
+                *cache = Some((name.to_string(), bytes.to_vec(), schema.clone()));
+                Ok(schema)
+            })
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, SchemaError> {

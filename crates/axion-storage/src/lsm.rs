@@ -1116,30 +1116,38 @@ impl IsolationLevel {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TxnEntry {
+    value: Option<Vec<u8>>,
+    /// Committed value for this key when the transaction first wrote it.
+    first_base: Option<Vec<u8>>,
+    /// True while `first_base` can be resolved from the unchanged committed base.
+    /// Resolved before any concurrent commit applies while a transaction is active.
+    base_deferred: bool,
+}
+
 #[derive(Debug)]
 struct StoreTxn {
-    ops: Vec<BatchOp>,
-    overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    savepoints: Vec<(String, usize)>,
+    overlay: BTreeMap<Vec<u8>, TxnEntry>,
+    savepoints: Vec<(String, BTreeMap<Vec<u8>, TxnEntry>)>,
     isolation: IsolationLevel,
     snapshot_version: Option<u64>,
     aborted: bool,
     started: bool,
-    /// Committed value for each key when the transaction first wrote that key.
-    first_bases: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// First bases retained for keys whose overlay was moved out for commit rebasing.
+    detached_bases: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl StoreTxn {
     fn new(isolation: IsolationLevel, snapshot_version: Option<u64>) -> Self {
         Self {
-            ops: Vec::new(),
             overlay: BTreeMap::new(),
             savepoints: Vec::new(),
             isolation,
             snapshot_version,
             aborted: false,
             started: false,
-            first_bases: BTreeMap::new(),
+            detached_bases: BTreeMap::new(),
         }
     }
 }
@@ -1149,48 +1157,6 @@ impl StoreTxn {
 struct CommitRecord {
     version: u64,
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-}
-
-fn txn_apply_op(txn: &mut StoreTxn, op: BatchOp) {
-    match &op {
-        BatchOp::Put { key, value } => {
-            txn.overlay.insert(key.clone(), Some(value.clone()));
-        }
-        BatchOp::Delete { key } => {
-            txn.overlay.insert(key.clone(), None);
-        }
-        BatchOp::DeleteRange { start, end } => {
-            for (_, value) in txn
-                .overlay
-                .range_mut::<[u8], _>((Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice())))
-            {
-                *value = None;
-            }
-        }
-    }
-    txn.ops.push(op);
-}
-
-fn rebuild_txn_overlay(txn: &mut StoreTxn) {
-    txn.overlay.clear();
-    for op in &txn.ops {
-        match op {
-            BatchOp::Put { key, value } => {
-                txn.overlay.insert(key.clone(), Some(value.clone()));
-            }
-            BatchOp::Delete { key } => {
-                txn.overlay.insert(key.clone(), None);
-            }
-            BatchOp::DeleteRange { start, end } => {
-                for (_, value) in txn.overlay.range_mut::<[u8], _>((
-                    Bound::Included(start.as_slice()),
-                    Bound::Excluded(end.as_slice()),
-                )) {
-                    *value = None;
-                }
-            }
-        }
-    }
 }
 
 pub struct LsmStore<E: Environment> {
@@ -1767,8 +1733,8 @@ impl<E: Environment> LsmStore<E> {
         F: FnOnce(&[u8]) -> Result<T, ErrT>,
     {
         if let Some(txn) = self.txns.get(&self.active_session) {
-            if let Some(value) = txn.overlay.get(key) {
-                return match value {
+            if let Some(entry) = txn.overlay.get(key) {
+                return match &entry.value {
                     Some(value) => f(value).map(Some),
                     None => Ok(None),
                 };
@@ -2110,33 +2076,195 @@ impl<E: Environment> LsmStore<E> {
         Ok(old)
     }
 
-    fn stage_txn_op(&mut self, session: u64, op: BatchOp) -> IoResult<()> {
-        let key = match &op {
-            BatchOp::Put { key, .. } | BatchOp::Delete { key } => key.clone(),
-            BatchOp::DeleteRange { .. } => {
-                return Err(IoError::InvalidInput(
-                    "range delete must be expanded before staging".to_string(),
-                ))
-            }
-        };
-        let needs_base = self
-            .txns
-            .get(&session)
-            .is_some_and(|txn| !txn.first_bases.contains_key(&key));
-        let old = if needs_base {
-            Some(self.base_get_current(&key)?)
-        } else {
-            None
-        };
+    fn stage_txn_put_slice(
+        &mut self,
+        session: u64,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> IoResult<()> {
         let txn = self
             .txns
             .get_mut(&session)
             .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
-        if let Some(old) = old {
-            txn.first_bases.insert(key, old);
+        if let Some(entry) = txn.overlay.get_mut(key) {
+            match (value, entry.value.as_mut()) {
+                (Some(value), Some(old)) => {
+                    old.clear();
+                    old.extend_from_slice(value);
+                }
+                (Some(value), None) => entry.value = Some(value.to_vec()),
+                (None, _) => entry.value = None,
+            }
+        } else {
+            txn.overlay.insert(
+                key.to_vec(),
+                TxnEntry {
+                    value: value.map(|v| v.to_vec()),
+                    first_base: None,
+                    base_deferred: true,
+                },
+            );
         }
         txn.started = true;
-        txn_apply_op(txn, op);
+        Ok(())
+    }
+
+    fn stage_txn_put_owned(
+        &mut self,
+        session: u64,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> IoResult<()> {
+        let txn = self
+            .txns
+            .get_mut(&session)
+            .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
+        if let Some(entry) = txn.overlay.get_mut(key.as_slice()) {
+            entry.value = value;
+        } else {
+            txn.overlay.insert(
+                key,
+                TxnEntry {
+                    value,
+                    first_base: None,
+                    base_deferred: true,
+                },
+            );
+        }
+        txn.started = true;
+        Ok(())
+    }
+
+    fn stage_txn_op(&mut self, session: u64, op: BatchOp) -> IoResult<()> {
+        match op {
+            BatchOp::Put { key, value } => self.stage_txn_put_owned(session, key, Some(value)),
+            BatchOp::Delete { key } => self.stage_txn_put_owned(session, key, None),
+            BatchOp::DeleteRange { .. } => Err(IoError::InvalidInput(
+                "range delete must be expanded before staging".to_string(),
+            )),
+        }
+    }
+
+    fn stage_txn_put_into(
+        txn: &mut StoreTxn,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) {
+        if let Some(entry) = txn.overlay.get_mut(key) {
+            match (value, entry.value.as_mut()) {
+                (Some(value), Some(old)) => {
+                    old.clear();
+                    old.extend_from_slice(value);
+                }
+                (Some(value), None) => entry.value = Some(value.to_vec()),
+                (None, _) => entry.value = None,
+            }
+        } else {
+            txn.overlay.insert(
+                key.to_vec(),
+                TxnEntry {
+                    value: value.map(|v| v.to_vec()),
+                    first_base: None,
+                    base_deferred: true,
+                },
+            );
+        }
+        txn.started = true;
+    }
+
+    fn stage_txn_payload(&mut self, session: u64, payload: &[u8]) -> IoResult<()> {
+        let count = validate_encoded_batch(payload)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let Some(mut txn) = self.txns.remove(&session) else {
+            return Err(IoError::InvalidInput("transaction not active".to_string()));
+        };
+        let result = (|| -> IoResult<()> {
+            let mut pos = 5usize;
+            for _ in 0..count {
+                match payload[pos] {
+                    OP_PUT => {
+                        let key_len = u32::from_le_bytes(
+                            payload[pos + 1..pos + 5].try_into().unwrap(),
+                        ) as usize;
+                        let val_len = u32::from_le_bytes(
+                            payload[pos + 5..pos + 9].try_into().unwrap(),
+                        ) as usize;
+                        let key_start = pos + 9;
+                        let val_start = key_start + key_len;
+                        let key = &payload[key_start..val_start];
+                        let value = &payload[val_start..val_start + val_len];
+                        Self::stage_txn_put_into(&mut txn, key, Some(value));
+                        pos = val_start + val_len;
+                    }
+                    OP_DELETE => {
+                        let key_len = u32::from_le_bytes(
+                            payload[pos + 1..pos + 5].try_into().unwrap(),
+                        ) as usize;
+                        let key = &payload[pos + 5..pos + 5 + key_len];
+                        Self::stage_txn_put_into(&mut txn, key, None);
+                        pos += 5 + key_len;
+                    }
+                    OP_DELETE_RANGE => {
+                        let start_len = u32::from_le_bytes(
+                            payload[pos + 1..pos + 5].try_into().unwrap(),
+                        ) as usize;
+                        let end_len = u32::from_le_bytes(
+                            payload[pos + 5..pos + 9].try_into().unwrap(),
+                        ) as usize;
+                        let start = &payload[pos + 9..pos + 9 + start_len];
+                        let end =
+                            &payload[pos + 9 + start_len..pos + 9 + start_len + end_len];
+                        let keys =
+                            self.txn_visible_range_keys_with(&txn, start, end)?;
+                        for key in keys {
+                            Self::stage_txn_put_into(&mut txn, &key, None);
+                        }
+                        pos += 9 + start_len + end_len;
+                    }
+                    other => {
+                        return Err(IoError::InvalidInput(format!(
+                            "unknown WAL mutation tag: {other:#x}"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.txns.insert(session, txn);
+        result
+    }
+
+    fn resolve_deferred_bases(&mut self) -> IoResult<()> {
+        if self.txns.is_empty() {
+            return Ok(());
+        }
+        let sessions: Vec<u64> = self.txns.keys().copied().collect();
+        for session in sessions {
+            let Some(mut txn) = self.txns.remove(&session) else {
+                continue;
+            };
+            let result = (|| -> IoResult<()> {
+                for (key, entry) in txn.overlay.iter_mut() {
+                    if entry.base_deferred {
+                        entry.first_base = self.base_get_current(key)?;
+                        entry.base_deferred = false;
+                    }
+                }
+                for (_, snapshot) in txn.savepoints.iter_mut() {
+                    for (key, entry) in snapshot.iter_mut() {
+                        if entry.base_deferred {
+                            entry.first_base = self.base_get_current(key)?;
+                            entry.base_deferred = false;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            self.txns.insert(session, txn);
+            result?;
+        }
         Ok(())
     }
 
@@ -2153,15 +2281,24 @@ impl<E: Environment> LsmStore<E> {
             .txns
             .get(&session)
             .ok_or_else(|| IoError::InvalidInput("transaction not active".to_string()))?;
+        self.txn_visible_range_keys_with(txn, start, end)
+    }
+
+    fn txn_visible_range_keys_with(
+        &self,
+        txn: &StoreTxn,
+        start: &[u8],
+        end: &[u8],
+    ) -> IoResult<Vec<Vec<u8>>> {
         let mut visible = match txn.snapshot_version {
             Some(version) => self.base_scan_at_snapshot(start, end, version)?,
             None => self.base_scan_current(start, end)?,
         };
-        for (key, value) in txn.overlay.range::<[u8], _>((
+        for (key, entry) in txn.overlay.range::<[u8], _>((
             Bound::Included(start),
             Bound::Excluded(end),
         )) {
-            visible.insert(key.clone(), value.clone());
+            visible.insert(key.clone(), entry.value.clone());
         }
         Ok(visible
             .into_iter()
@@ -2178,10 +2315,15 @@ impl<E: Environment> LsmStore<E> {
                 BatchOp::DeleteRange { start, end } => {
                     let keys = self.txn_visible_range_keys(session, start, end)?;
                     for key in keys {
-                        self.stage_txn_op(session, BatchOp::Delete { key })?;
+                        self.stage_txn_put_owned(session, key, None)?;
                     }
                 }
-                other => self.stage_txn_op(session, other.clone())?,
+                BatchOp::Put { key, value } => {
+                    self.stage_txn_put_slice(session, key, Some(value))?;
+                }
+                BatchOp::Delete { key } => {
+                    self.stage_txn_put_slice(session, key, None)?;
+                }
             }
         }
         if let Some(txn) = self.txns.get_mut(&session) {
@@ -2199,10 +2341,15 @@ impl<E: Environment> LsmStore<E> {
                 BatchOp::DeleteRange { start, end } => {
                     let keys = self.txn_visible_range_keys(session, &start, &end)?;
                     for key in keys {
-                        self.stage_txn_op(session, BatchOp::Delete { key })?;
+                        self.stage_txn_put_owned(session, key, None)?;
                     }
                 }
-                other => self.stage_txn_op(session, other)?,
+                BatchOp::Put { key, value } => {
+                    self.stage_txn_put_owned(session, key, Some(value))?;
+                }
+                BatchOp::Delete { key } => {
+                    self.stage_txn_put_owned(session, key, None)?;
+                }
             }
         }
         if let Some(txn) = self.txns.get_mut(&session) {
@@ -2214,6 +2361,9 @@ impl<E: Environment> LsmStore<E> {
     fn apply_committed_batch(&mut self, batch: &WriteBatch) -> IoResult<()> {
         if batch.is_empty() {
             return Ok(());
+        }
+        if !self.txns.is_empty() {
+            self.resolve_deferred_bases()?;
         }
         let track_history = !self.txns.is_empty();
         let old_values = if track_history {
@@ -2265,6 +2415,9 @@ impl<E: Environment> LsmStore<E> {
     fn apply_committed_batch_owned(&mut self, batch: WriteBatch) -> IoResult<()> {
         if batch.is_empty() {
             return Ok(());
+        }
+        if !self.txns.is_empty() {
+            self.resolve_deferred_bases()?;
         }
         let track_history = !self.txns.is_empty();
         let old_values = if track_history {
@@ -2323,18 +2476,17 @@ impl<E: Environment> LsmStore<E> {
     /// frame bytes, memtable results, transaction staging, and MVCC history semantics
     /// as `apply_batch_owned` while skipping per-key `Vec` allocation.
     pub fn apply_encoded_batch_owned(&mut self, payload: Vec<u8>) -> IoResult<()> {
+        let session = self.active_session;
+        if self.txns.contains_key(&session) {
+            return self.stage_txn_payload(session, &payload);
+        }
         let count = validate_encoded_batch(&payload)?;
         if count == 0 {
             return Ok(());
         }
-        let session = self.active_session;
-        if self.txns.contains_key(&session) || !self.txns.is_empty() {
+        if !self.txns.is_empty() {
             let ops = decode_wal_payload(&payload)?;
-            let batch = WriteBatch::from_ops(ops);
-            if self.txns.contains_key(&session) {
-                return self.stage_txn_batch_owned(session, batch);
-            }
-            return self.apply_committed_batch_owned(batch);
+            return self.apply_committed_batch_owned(WriteBatch::from_ops(ops));
         }
         let next_version = self.next_commit_version()?;
         self.append_wal_with(payload.len(), |buf| {
@@ -2503,7 +2655,145 @@ impl<E: Environment> LsmStore<E> {
         &self,
         session: u64,
     ) -> Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
-        self.txns.get(&session).map(|txn| txn.overlay.clone())
+        self.txns.get(&session).map(|txn| {
+            txn.overlay
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.value.clone()))
+                .collect()
+        })
+    }
+
+    /// Moves the transaction's overlay out without cloning. Used by commit paths that
+    /// transform or commit the overlay in place; restore with
+    /// [`Self::restore_transaction_overlay_for`] if committing does not proceed.
+    pub fn take_transaction_overlay_for(
+        &mut self,
+        session: u64,
+    ) -> Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        self.take_transaction_overlay_with_bases_for(session, |_| false)
+            .ok()
+            .flatten()
+            .map(|(overlay, _)| overlay)
+    }
+
+    /// Like [`Self::take_transaction_overlay_for`], also retaining the pre-transaction
+    /// base values for keys accepted by `keep_base` (used by schema commit rebasing).
+    pub fn take_transaction_overlay_with_bases_for<F>(
+        &mut self,
+        session: u64,
+        keep_base: F,
+    ) -> IoResult<
+        Option<(
+            BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+            BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        )>,
+    >
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        if !self.txns.contains_key(&session) {
+            return Ok(None);
+        }
+        let deferred_keys: Vec<Vec<u8>> = self
+            .txns
+            .get(&session)
+            .map(|txn| {
+                txn.overlay
+                    .iter()
+                    .filter(|(key, entry)| entry.base_deferred && keep_base(key))
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut resolved = Vec::with_capacity(deferred_keys.len());
+        for key in deferred_keys {
+            resolved.push((key.clone(), self.base_get_current(&key)?));
+        }
+        if let Some(txn) = self.txns.get_mut(&session) {
+            for (key, base) in resolved {
+                if let Some(entry) = txn.overlay.get_mut(key.as_slice()) {
+                    entry.first_base = base;
+                    entry.base_deferred = false;
+                }
+            }
+        }
+        let txn = self.txns.get_mut(&session).unwrap();
+        let entries = std::mem::take(&mut txn.overlay);
+        let mut bases = BTreeMap::new();
+        let overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = entries
+            .into_iter()
+            .map(|(key, entry)| {
+                if keep_base(&key) {
+                    bases.insert(key.clone(), entry.first_base);
+                }
+                (key, entry.value)
+            })
+            .collect();
+        txn.detached_bases = bases.clone();
+        Ok(Some((overlay, bases)))
+    }
+
+    /// Restores an overlay previously moved out by [`Self::take_transaction_overlay_for`].
+    pub fn set_transaction_overlay_for(
+        &mut self,
+        session: u64,
+        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> bool {
+        self.restore_transaction_overlay_for(session, overlay, BTreeMap::new())
+    }
+
+    /// Restores an overlay and any retained first bases after a failed commit.
+    pub fn restore_transaction_overlay_for(
+        &mut self,
+        session: u64,
+        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        mut bases: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> bool {
+        if !self.txns.contains_key(&session) {
+            return false;
+        }
+        let mut entries = BTreeMap::new();
+        for (key, value) in overlay {
+            let first_base = match bases.remove(&key) {
+                Some(base) => base,
+                None => self.base_get_current(&key).unwrap_or(None),
+            };
+            entries.insert(
+                key,
+                TxnEntry {
+                    value,
+                    first_base,
+                    base_deferred: false,
+                },
+            );
+        }
+        if let Some(txn) = self.txns.get_mut(&session) {
+            txn.overlay = entries;
+            txn.detached_bases.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn transaction_snapshot_version_for(&self, session: u64) -> Option<u64> {
+        self.txns.get(&session).and_then(|txn| txn.snapshot_version)
+    }
+
+    /// Returns true when `key` was changed by a commit after the transaction's snapshot.
+    pub fn transaction_key_conflicts(&self, session: u64, key: &[u8]) -> bool {
+        let Some(snapshot) = self.transaction_snapshot_version_for(session) else {
+            return false;
+        };
+        for record in self.commit_history.iter().rev() {
+            if record.version <= snapshot {
+                break;
+            }
+            if record.changes.contains_key(key) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Committed value of `key` immediately before the transaction first wrote it.
@@ -2512,9 +2802,18 @@ impl<E: Environment> LsmStore<E> {
         session: u64,
         key: &[u8],
     ) -> Option<Option<Vec<u8>>> {
-        self.txns
-            .get(&session)
-            .and_then(|txn| txn.first_bases.get(key).cloned())
+        self.txns.get(&session).and_then(|txn| {
+            txn.overlay
+                .get(key)
+                .map(|entry| {
+                    if entry.base_deferred {
+                        self.get_committed(key).ok().flatten()
+                    } else {
+                        entry.first_base.clone()
+                    }
+                })
+                .or_else(|| txn.detached_bases.get(key).cloned())
+        })
     }
 
     /// Returns a conflicting key when committing `keys` would violate the transaction's
@@ -2551,19 +2850,46 @@ impl<E: Environment> LsmStore<E> {
     }
 
     pub fn commit_transaction_for(&mut self, session: u64) -> IoResult<()> {
-        let Some(overlay) = self.transaction_overlay_for(session) else {
+        let Some(overlay) = self.take_transaction_overlay_for(session) else {
             return Ok(());
         };
-        let keys: std::collections::BTreeSet<Vec<u8>> = overlay.keys().cloned().collect();
-        if self.transaction_conflict_key_for(session, &keys).is_some() {
-            if let Some(txn) = self.txns.get_mut(&session) {
-                txn.aborted = true;
+        if self.txns.get(&session).is_some_and(|txn| txn.aborted) {
+            return self.commit_transaction_with_overlay(session, overlay);
+        }
+        if self.transaction_snapshot_version_for(session).is_some() {
+            let conflict = overlay
+                .keys()
+                .any(|key| self.transaction_key_conflicts(session, key));
+            if conflict {
+                self.set_transaction_overlay_for(session, overlay);
+                if let Some(txn) = self.txns.get_mut(&session) {
+                    txn.aborted = true;
+                }
+                return Err(IoError::InvalidInput(
+                    "serialization failure: concurrent write conflict".to_string(),
+                ));
             }
-            return Err(IoError::InvalidInput(
-                "serialization failure: concurrent write conflict".to_string(),
-            ));
         }
         self.commit_transaction_with_overlay(session, overlay)
+    }
+
+    fn restore_overlay_entries(
+        &self,
+        overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> BTreeMap<Vec<u8>, TxnEntry> {
+        let mut entries = BTreeMap::new();
+        for (key, value) in overlay {
+            let first_base = self.base_get_current(&key).unwrap_or(None);
+            entries.insert(
+                key,
+                TxnEntry {
+                    value,
+                    first_base,
+                    base_deferred: false,
+                },
+            );
+        }
+        entries
     }
 
     /// Commits a session transaction after replacing its overlay with `overlay` (used to
@@ -2573,30 +2899,89 @@ impl<E: Environment> LsmStore<E> {
         session: u64,
         overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> IoResult<()> {
-        let Some(txn) = self.txns.remove(&session) else {
+        let Some(mut txn) = self.txns.remove(&session) else {
             return Ok(());
         };
         if txn.aborted || overlay.is_empty() {
             self.prune_commit_history();
             return Ok(());
         }
-        let mut batch = WriteBatch::new();
-        for (key, value) in &overlay {
-            match value {
-                Some(value) => batch.put(key.clone(), value.clone()),
-                None => batch.delete(key.clone()),
-            }
-        }
-        match self.apply_committed_batch(&batch) {
-            Ok(()) => {
-                self.prune_commit_history();
-                Ok(())
-            }
-            Err(err) => {
+        if !self.txns.is_empty() {
+            if let Err(err) = self.resolve_deferred_bases() {
+                txn.overlay = self.restore_overlay_entries(overlay);
                 self.txns.insert(session, txn);
-                Err(err)
+                return Err(err);
             }
         }
+        let track_history = !self.txns.is_empty();
+        let old_values = if track_history {
+            let mut old = BTreeMap::new();
+            for key in overlay.keys() {
+                match self.base_get_current(key) {
+                    Ok(value) => {
+                        old.insert(key.clone(), value);
+                    }
+                    Err(err) => {
+                        txn.overlay = self.restore_overlay_entries(overlay);
+                        self.txns.insert(session, txn);
+                        return Err(err);
+                    }
+                }
+            }
+            Some(old)
+        } else {
+            None
+        };
+        let count = match u32::try_from(overlay.len()) {
+            Ok(count) => count,
+            Err(_) => {
+                txn.overlay = self.restore_overlay_entries(overlay);
+                self.txns.insert(session, txn);
+                return Err(IoError::InvalidInput(
+                    "batch exceeds u32::MAX ops".to_string(),
+                ));
+            }
+        };
+        let next_version = match self.next_commit_version() {
+            Ok(v) => v,
+            Err(err) => {
+                txn.overlay = self.restore_overlay_entries(overlay);
+                self.txns.insert(session, txn);
+                return Err(err);
+            }
+        };
+        let estimated = 5usize.saturating_add(overlay.len().saturating_mul(64));
+        let append = self.append_wal_with(estimated, |buf| {
+            buf.push(OP_BATCH);
+            buf.extend_from_slice(&count.to_le_bytes());
+            for (key, value) in &overlay {
+                match value {
+                    Some(value) => encode_put_into(buf, key, value)?,
+                    None => encode_delete_into(buf, key)?,
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = append {
+            txn.overlay = self.restore_overlay_entries(overlay);
+            self.txns.insert(session, txn);
+            return Err(err);
+        }
+        for (key, value) in overlay {
+            memtable_set(
+                &mut self.memtable,
+                &mut self.memtable_bytes,
+                MemKey::from_vec(key),
+                value,
+            );
+        }
+        if let Some(old_values) = old_values {
+            self.record_commit(old_values, next_version);
+        } else {
+            self.commit_version = next_version;
+        }
+        self.prune_commit_history();
+        Ok(())
     }
 
     /// Discards all buffered writes and savepoints.
@@ -2614,7 +2999,8 @@ impl<E: Environment> LsmStore<E> {
         let Some(txn) = self.txns.get_mut(&session) else {
             return false;
         };
-        txn.savepoints.push((name.to_string(), txn.ops.len()));
+        txn.savepoints
+            .push((name.to_string(), txn.overlay.clone()));
         true
     }
 
@@ -2635,13 +3021,8 @@ impl<E: Environment> LsmStore<E> {
         else {
             return false;
         };
-        let op_len = txn.savepoints[pos].1;
-        txn.ops.truncate(op_len);
+        txn.overlay = txn.savepoints[pos].1.clone();
         txn.savepoints.truncate(pos + 1);
-        rebuild_txn_overlay(txn);
-        let present: std::collections::BTreeSet<Vec<u8>> =
-            txn.overlay.keys().cloned().collect();
-        txn.first_bases.retain(|key, _| present.contains(key));
         txn.aborted = false;
         true
     }
@@ -2933,8 +3314,8 @@ impl<E: Environment> LsmStore<E> {
 impl<E: Environment> StorageEngine for LsmStore<E> {
     fn get(&self, key: &[u8]) -> IoResult<Option<Vec<u8>>> {
         if let Some(txn) = self.txns.get(&self.active_session) {
-            if let Some(value) = txn.overlay.get(key) {
-                return Ok(value.clone());
+            if let Some(entry) = txn.overlay.get(key) {
+                return Ok(entry.value.clone());
             }
             if let Some(snapshot_version) = txn.snapshot_version {
                 return self.base_get_at_snapshot(key, snapshot_version);
@@ -2953,6 +3334,9 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
                     value: value.to_vec(),
                 },
             );
+        }
+        if !self.txns.is_empty() {
+            self.resolve_deferred_bases()?;
         }
         let track_history = !self.txns.is_empty();
         let old = if track_history {
@@ -2989,6 +3373,9 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
                     key: key.to_vec(),
                 },
             );
+        }
+        if !self.txns.is_empty() {
+            self.resolve_deferred_bases()?;
         }
         let track_history = !self.txns.is_empty();
         let old = if track_history {
@@ -3037,11 +3424,11 @@ impl<E: Environment> StorageEngine for LsmStore<E> {
         } else {
             self.base_scan_current(start, end)?
         };
-        for (key, value) in txn
+        for (key, entry) in txn
             .overlay
             .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
         {
-            merged.insert(key.to_vec(), value.clone());
+            merged.insert(key.to_vec(), entry.value.clone());
         }
         let mut out = Vec::with_capacity(merged.len());
         for (key, value) in merged {
