@@ -735,6 +735,7 @@ pub struct TableEngine<E: Environment> {
     current_session: u64,
     has_functions: bool,
     has_triggers: bool,
+    has_foreign_keys: bool,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -759,8 +760,9 @@ impl<E: Environment> TableEngine<E> {
             current_session: 0,
             has_functions: false,
             has_triggers: false,
+            has_foreign_keys: false,
         };
-        engine.validate_catalog()?;
+        engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
         engine.has_triggers = has_triggers;
@@ -792,8 +794,9 @@ impl<E: Environment> TableEngine<E> {
             current_session: 0,
             has_functions: false,
             has_triggers: false,
+            has_foreign_keys: false,
         };
-        engine.validate_catalog()?;
+        engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
         engine.has_triggers = has_triggers;
@@ -821,8 +824,9 @@ impl<E: Environment> TableEngine<E> {
             current_session: 0,
             has_functions: false,
             has_triggers: false,
+            has_foreign_keys: false,
         };
-        engine.validate_catalog()?;
+        engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
         engine.has_triggers = has_triggers;
@@ -909,7 +913,7 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
-    fn validate_catalog(&self) -> Result<(), SchemaError> {
+    fn validate_catalog(&self) -> Result<bool, SchemaError> {
         let schemas = self.all_schemas()?;
         let mvs = self.all_materialized_view_defs()?;
         match self.stored_catalog_info()? {
@@ -941,7 +945,7 @@ impl<E: Environment> TableEngine<E> {
             }
             None => {}
         }
-        Ok(())
+        Ok(schemas.iter().any(|schema| !schema.foreign_keys.is_empty()))
     }
 
     /// Returns the current catalog format version, schema version, and schema fingerprint.
@@ -2200,6 +2204,9 @@ impl<E: Environment> TableEngine<E> {
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
         batch.put(table_stats_key(table_id), 0u64.to_le_bytes().to_vec());
         batch.delete(column_stats_key(table_id));
+        if !schema.foreign_keys.is_empty() {
+            self.has_foreign_keys = true;
+        }
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(schema)
@@ -2990,6 +2997,7 @@ impl<E: Environment> TableEngine<E> {
         let mut batch = WriteBatch::new();
         batch.put(catalog_table_key(&updated.name), updated.encode());
         batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.has_foreign_keys = true;
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
         Ok(updated)
@@ -3425,6 +3433,7 @@ impl<E: Environment> TableEngine<E> {
     fn plan_delete_actions(
         &self,
         table: &str,
+        parent_schema: &TableSchema,
         rows: &[Vec<Value>],
     ) -> Result<
         (
@@ -3433,12 +3442,6 @@ impl<E: Environment> TableEngine<E> {
         ),
         SchemaError,
     > {
-        let schemas = self.all_schemas()?;
-        let schemas_by_name: BTreeMap<&str, &TableSchema> = schemas
-            .iter()
-            .map(|schema| (schema.name.as_str(), schema))
-            .collect();
-        let parent_schema = self.get_table(table)?;
         let mut deletes: BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
         let mut set_nulls: BTreeMap<String, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
         let mut queue: Vec<(String, Vec<Value>)> = Vec::new();
@@ -3447,6 +3450,14 @@ impl<E: Environment> TableEngine<E> {
             deletes.entry(table.to_string()).or_default().insert(pk, row.clone());
             queue.push((table.to_string(), row.clone()));
         }
+        if !self.has_foreign_keys {
+            return Ok((deletes, set_nulls));
+        }
+        let schemas = self.all_schemas()?;
+        let schemas_by_name: BTreeMap<&str, &TableSchema> = schemas
+            .iter()
+            .map(|schema| (schema.name.as_str(), schema))
+            .collect();
         let mut processed: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
         while let Some((deleted_table, deleted_row)) = queue.pop() {
             let deleted_schema = schemas_by_name.get(deleted_table.as_str()).ok_or_else(|| {
@@ -3583,7 +3594,107 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
+    fn table_referenced_by_foreign_key(&self, table: &str) -> Result<bool, SchemaError> {
+        if !self.has_foreign_keys {
+            return Ok(false);
+        }
+        for schema in self.all_schemas()? {
+            if schema.foreign_keys.iter().any(|fk| fk.ref_table == table) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn plan_update_actions_fast(
+        &self,
+        schema: &TableSchema,
+        updates: Vec<(Vec<Value>, Vec<Value>)>,
+    ) -> Result<BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)>, SchemaError> {
+        for idx in schema.indexes.iter().filter(|idx| idx.unique) {
+            let mut any_changed = false;
+            let mut updated_new_keys: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            for (old_row, new_row) in &updates {
+                let pk = encode_key_value(&old_row[schema.pk_idx]);
+                let old_key = unique_key_for_row(schema.id, idx, old_row);
+                let new_key = unique_key_for_row(schema.id, idx, new_row);
+                if old_key != new_key {
+                    any_changed = true;
+                }
+                updated_new_keys.insert(pk, new_key);
+            }
+            if !any_changed {
+                continue;
+            }
+            let mut seen_new: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (old_row, new_row) in &updates {
+                let old_key = unique_key_for_row(schema.id, idx, old_row);
+                let Some(new_key) = unique_key_for_row(schema.id, idx, new_row) else {
+                    continue;
+                };
+                if old_key.as_ref() == Some(&new_key) {
+                    continue;
+                }
+                if !seen_new.insert(new_key.clone()) {
+                    return Err(SchemaError::UniqueViolation {
+                        table: schema.name.clone(),
+                        index: idx.name.clone(),
+                    });
+                }
+                let pk = encode_key_value(&old_row[schema.pk_idx]);
+                if let Some(existing_pk) = self.store.get(&new_key)? {
+                    if existing_pk != pk {
+                        let freed = updated_new_keys
+                            .get(&existing_pk)
+                            .is_some_and(|other| other.as_deref() != Some(new_key.as_slice()));
+                        if !freed {
+                            return Err(SchemaError::UniqueViolation {
+                                table: schema.name.clone(),
+                                index: idx.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut plan = BTreeMap::new();
+        for (old_row, new_row) in updates {
+            let pk = encode_key_value(&old_row[schema.pk_idx]);
+            plan.insert((schema.name.clone(), pk), (old_row, new_row));
+        }
+        Ok(plan)
+    }
+
     fn plan_update_actions(
+        &self,
+        table: &str,
+        root_schema: &TableSchema,
+        updates: Vec<(Vec<Value>, Vec<Value>)>,
+    ) -> Result<BTreeMap<(String, Vec<u8>), (Vec<Value>, Vec<Value>)>, SchemaError> {
+        if root_schema.foreign_keys.is_empty()
+            && !self.table_referenced_by_foreign_key(table)?
+        {
+            let mut validated = Vec::with_capacity(updates.len());
+            let mut old_pks = BTreeSet::new();
+            let mut fast_eligible = true;
+            for (old_row, new_raw) in updates {
+                let new_row = self.validate_row_constraints(root_schema, new_raw)?;
+                let old_pk = encode_key_value(&old_row[root_schema.pk_idx]);
+                let new_pk = encode_key_value(&new_row[root_schema.pk_idx]);
+                if old_pk != new_pk || !old_pks.insert(old_pk) {
+                    fast_eligible = false;
+                }
+                validated.push((old_row, new_row));
+            }
+            if fast_eligible {
+                return self.plan_update_actions_fast(root_schema, validated);
+            }
+            return self.plan_update_actions_full(table, validated);
+        }
+        self.plan_update_actions_full(table, updates)
+    }
+
+    fn plan_update_actions_full(
         &self,
         table: &str,
         updates: Vec<(Vec<Value>, Vec<Value>)>,
@@ -4653,10 +4764,11 @@ impl<E: Environment> TableEngine<E> {
         if updates.is_empty() {
             return Ok(0);
         }
-        let _ = self.get_table(table)?;
+        let root_schema = self.get_table(table)?;
         let count = updates.len();
-        let plan = self.plan_update_actions(table, updates)?;
+        let plan = self.plan_update_actions(table, &root_schema, updates)?;
         let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
+        schemas.insert(table.to_string(), root_schema);
         for (planned_table, _) in plan.keys() {
             if !schemas.contains_key(planned_table) {
                 schemas.insert(planned_table.clone(), self.get_table(planned_table)?);
@@ -4737,8 +4849,8 @@ impl<E: Environment> TableEngine<E> {
         if rows.is_empty() {
             return Ok(0);
         }
-        let _ = self.get_table(table)?;
-        let (deletes, set_nulls) = self.plan_delete_actions(table, rows)?;
+        let schema = self.get_table(table)?;
+        let (deletes, set_nulls) = self.plan_delete_actions(table, &schema, rows)?;
         for (child_table, updates) in set_nulls {
             let child_schema = self.get_table(&child_table)?;
             let mut pending = Vec::new();
@@ -4762,7 +4874,12 @@ impl<E: Environment> TableEngine<E> {
         let requested_count = rows.len();
         for (del_table, map) in deletes {
             let del_rows: Vec<Vec<Value>> = map.into_values().collect();
-            self.delete_rows_unchecked(&del_table, &del_rows)?;
+            if del_table == table {
+                self.delete_rows_unchecked(&del_table, &schema, &del_rows)?;
+            } else {
+                let del_schema = self.get_table(&del_table)?;
+                self.delete_rows_unchecked(&del_table, &del_schema, &del_rows)?;
+            }
         }
         Ok(requested_count)
     }
@@ -4770,12 +4887,12 @@ impl<E: Environment> TableEngine<E> {
     fn delete_rows_unchecked(
         &mut self,
         table: &str,
+        schema: &TableSchema,
         rows: &[Vec<Value>],
     ) -> Result<usize, SchemaError> {
         if rows.is_empty() {
             return Ok(0);
         }
-        let schema = self.get_table(table)?;
         let mut batch = WriteBatch::new();
         let history_seq = self.allocate_history_seq(&mut batch)?;
         for row in rows {
@@ -4790,15 +4907,15 @@ impl<E: Environment> TableEngine<E> {
                     batch.delete(non_unique_key_for_row(schema.id, idx, row, &encoded_pk));
                 }
             }
-            Self::record_history(&mut batch, &schema, history_seq, HistoryOp::Delete, row);
+            Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, row);
         }
-        let current = self.table_row_count_by_schema(&schema)?;
+        let current = self.table_row_count_by_schema(schema)?;
         let updated = current.saturating_sub(rows.len() as u64);
         batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         batch.delete(column_stats_key(schema.id));
         let pending: Vec<PendingChange> = rows
             .iter()
-            .map(|row| pending_change(&schema, ChangeOp::Delete, Some(row), None))
+            .map(|row| pending_change(schema, ChangeOp::Delete, Some(row), None))
             .collect();
         self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch_owned(batch)?;
