@@ -649,15 +649,14 @@ graph rekey/sync tooling is added beyond encrypted file rekey support.
   (`crates/axion-cli/tests/ha_process.rs`: primary kill/failover, SIGSTOP/SIGCONT
   quorum loss/fencing, restart/heal, a process-level TCP proxy with an asymmetric
   one-way partition and duplicate/drop/reorder/first-frame-header corruption fault/recover),
-  optional kernel `tc qdisc netem` via `scripts/ha_netem_test.sh` (root/netem on
-  single-host loopback only), and a root-gated multi-host netns/veth script
-  `scripts/ha_netns_test.sh` (3 network namespaces + bridge/veths + per-node netem
-  delay/loss/reorder/duplicate/corruption, running the ignored process netns test;
-  `--self-check` works unprivileged without claiming netns coverage and prints the exact
-  skip when root/netns is unavailable). In the current unprivileged environment only the
-  self-check/skip path and unprivileged process proxy test ran; real multi-host netns/veth
-  execution remains unverified here. No production multi-host network soak, asymmetric
-  kernel-netem matrix, or WAN latency/jitter validation is claimed.
+  optional kernel `tc qdisc netem` via `scripts/ha_netem_test.sh` (root/netem or
+  unprivileged user+net namespace on single-host loopback), and a multi-host netns/veth
+  script `scripts/ha_netns_test.sh` (3 process network namespaces + bridge/veths +
+  per-node kernel netem delay/loss/reorder/duplicate/corruption, running the process netns
+  failover/heal test). Validated on 2026-12-25 as uid 1000 inside `unshare -Urn`: all
+  three qdiscs active and `netns_veth_netem_multihost_failover_and_heal` passed. No
+  physical multi-machine/WAN soak or asymmetric kernel-netem matrix beyond that is
+  claimed.
 - **Old primary rejoin is read-only/fenced**: a fenced primary rejects SQL; restarting
   it as an auto standby (or CLI auto fallback) demotes its data dir to read-only standby,
   and it resumes when its applied index/LSN matches the new leader's base/log or receives

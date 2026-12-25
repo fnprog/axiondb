@@ -144,20 +144,21 @@ Additional integration suites exercise the production/edge surfaces:
   - `scripts/ha_netem_test.sh`: root-gated single-host loopback netem (`delay/loss/
     reorder` on `lo`) around the `ha_process` tests; skips clearly (exit 0) without
     root/netem and restores the loopback qdisc on exit.
-  - `scripts/ha_netns_test.sh`: root-gated multi-host network-namespace validation that
-    builds first, creates 3 Linux netns + veth pairs + root bridge, applies per-node
+  - `scripts/ha_netns_test.sh`: multi-host network-namespace validation that builds
+    first, creates 3 Linux network namespaces + veth pairs + bridge, applies per-node
     `tc qdisc netem delay 8ms 3ms loss 1% reorder 5% duplicate 1% corrupt 0.5%`, runs the
-    ignored `netns_veth_netem_multihost_failover_and_heal` process test (3 isolated
-    `axion serve` processes, primary kill/failover, write/convergence, old-primary
-    read-only rejoin), and tears down namespaces/veths/bridge/temp dirs on exit.
-    `--self-check` exercises syntax/static setup/cleanup checks unprivileged and passes
-    without claiming netns coverage; when root/CAP_NET_ADMIN/netem is unavailable the
-    normal run prints a clear SKIP (`multi-host netns/veth/netem NOT validated`) and
-    exits 0 (or exit 2 with `--require`). In the current unprivileged verification
-    environment (uid 1000, no root/CAP_NET_ADMIN) only `--self-check` and the skip path
-    ran: **real multi-host netns/veth/netem execution was not performed here**. It is
-    single-host kernel namespaces/veths, not physical multi-machine validation, and does
-    not cover WAN latency/jitter or long-duration soak.
+    `netns_veth_netem_multihost_failover_and_heal` process test (3 isolated `axion serve`
+    processes, primary kill/failover, write/convergence, old-primary read-only rejoin),
+    and tears down namespaces/veths/bridge/temp dirs on exit. It uses process network
+    namespaces (`unshare -n`/`nsenter`) rather than `/var/run/netns`, so it runs either as
+    root or unprivileged via `unshare -Urn` (the script re-execs itself when possible).
+    Validated on 2026-12-25 as uid 1000 inside a user+net namespace: all 3 qdiscs active
+    and the real test passed in 3.67s (`PASS (multi-host netns/veth + kernel netem
+    delay/loss/reorder/duplicate/corrupt)`). `--self-check` checks syntax/static
+    setup/cleanup without claiming netns coverage; if unavailable it prints a clear SKIP
+    and exits 0 (or exit 2 with `--require`). This is isolated kernel namespaces/veths on
+    one host, not physical multi-machine validation, and does not cover WAN latency/jitter
+    or long-duration soak.
 - **Timing/flake root cause and fix**: HA tests use real wall-clock timeouts and
   ephemeral loopback ports. The pre-existing auto-election flake
   (`five_node_auto_failover_keeps_majority_quorum` transient SQL error,
