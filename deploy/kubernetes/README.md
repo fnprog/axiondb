@@ -68,6 +68,22 @@ leader election or cluster/HA mode.
   and durable online-backup job history are available through the Helm chart
   (`deploy/helm/axion`) or by extending the ConfigMap/Secrets manually.
 
+## Validation notes
+
+`deploy/kubernetes/axion.yaml` is validated offline in CI and docs with:
+
+```sh
+kubeconform -strict -summary -kubernetes-version 1.25.0 deploy/kubernetes/axion.yaml
+```
+
+The ConfigMap JSON (with placeholders substituted) was also started with an
+actual release binary against temp data/TLS/user paths in the 2026-12-25
+runtime validation pass; it bound PGWire/admin and exited 0 on SIGTERM. Live
+`kubectl apply --dry-run=client`, rollout, PVC binding, Secret projection,
+NetworkPolicy enforcement, and exec probes require a Kubernetes API server and
+remain cluster-only checks. See `docs/deployment.md` for the full validation
+record and Helm chart rendering coverage.
+
 ## Operations notes
 
 - **Restarts/upgrades are disruptive**: `Recreate` stops the old pod before

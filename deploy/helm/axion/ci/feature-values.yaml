@@ -1,0 +1,115 @@
+# Chart validation fixture: exercises admin TLS, scoped admin tokens, JWT/OIDC,
+# LDAP, online backup (file key ring), custom PVC/service/network policy values.
+# Placeholders are not real secrets; used by helm lint/template CI checks.
+existingSecret: prod-axion-secrets
+secretKeys:
+  adminToken: admin-token
+  dataKey: data-key
+image:
+  repository: registry.example/axiondb
+  tag: "0.1.0"
+  digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+imagePullSecrets:
+  - name: regcred
+adminTokens:
+  - label: monitoring
+    secretKey: admin-read-token
+    scopes: [read]
+  - label: backupbot
+    secretKey: admin-backup-token
+    scopes: [read, backup]
+auth:
+  requireAuth: true
+  usersFile:
+    enabled: true
+    secretKey: users.txt
+    path: /etc/axion/users.txt
+  jwt:
+    enabled: true
+    hs256SecretKey: jwt-hs256-secret
+    jwksSecretKey: jwks.json
+    oidcTlsCaSecretKey: oidc-ca.pem
+    oidcDiscoveryUrl: https://idp.example.com/.well-known/openid-configuration
+    oidcSystemRoots: false
+    oidcHttpProxy: http://proxy.internal:3128
+    oidcBackgroundRefreshSecs: 300
+    issuer: https://idp.example.com
+    audience: axiondb
+  ldap:
+    enabled: true
+    url: ldaps://ldap.example.com:636
+    baseDn: dc=example,dc=com
+    tlsMode: ldaps
+    tlsCaSecretKey: ldap-ca.pem
+    tlsServerName: ldap.example.com
+    tlsClientCertSecretKey: ldap-client.pem
+    tlsClientKeySecretKey: ldap-client.key
+    connectTimeoutSecs: 5
+    ioTimeoutSecs: 10
+    bindDnTemplate: "uid={user},ou=people,dc=example,dc=com"
+    searchBindDn: cn=svc,dc=example,dc=com
+    searchBindPasswordSecretKey: ldap-search-bind-password
+    userSearchBase: ou=people,dc=example,dc=com
+    userSearchFilter: "(uid={user})"
+    userGroupsAttribute: memberOf
+    groupSearchBase: ou=groups,dc=example,dc=com
+    groupSearchFilter: "(member={dn})"
+    groupAttribute: cn
+    groupRoles:
+      editors: read_write
+      admins: admin
+    groupTenants:
+      editors: acme
+    tenantAttribute: tenant
+    pageSize: 100
+    maxSearchEntries: 1000
+    maxSearchPages: 10
+    followReferrals: true
+adminTls:
+  enabled: true
+  caSecretKey: admin-ca.pem
+onlineBackup:
+  enabled: true
+  repo: /var/lib/axion/backups
+  prefix: prod
+  incremental: true
+  async: true
+  maxJobs: 50
+  jobsFile: /var/lib/axion/state/online_backup_jobs.json
+  keySecretKey: online-backup.key
+persistence:
+  enabled: true
+  storageClassName: fast-ssd
+  size: 50Gi
+  labels:
+    backup: "true"
+  annotations:
+    example.com/tier: gold
+serviceAccount:
+  create: true
+  name: axion-prod
+  annotations:
+    example.com/role: db
+service:
+  type: LoadBalancer
+  port: 15432
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: app
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+podDisruptionBudget:
+  enabled: true
+  minAvailable: null
+  maxUnavailable: 0

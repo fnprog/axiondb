@@ -106,9 +106,13 @@ auth:
 adminTls:
   # Optional HTTPS on the loopback admin listener. Reuses tls.existingSecret's
   # cert/key (requires tls.enabled=true). Keeps admin off the Service either way.
+  # The cert must include the probe host SAN (127.0.0.1 by default, or the host
+  # part of config.adminAddr); probes get AXION_ADMIN_HOST/AXION_ADMIN_PORT from
+  # config.adminAddr.
   enabled: false
-  # Optional Secret key containing the CA PEM used by the HTTPS health probe
-  # (AXION_ADMIN_TLS_CA_FILE). Leave empty to verify against the system CA store.
+  # Optional Secret key containing the CA PEM used by the HTTPS health probe.
+  # Copied to /etc/axion/admin-ca.pem (memory volume) and set as
+  # AXION_ADMIN_TLS_CA_FILE. Leave empty to verify against the system CA store.
   caSecretKey: ""
 
 config:

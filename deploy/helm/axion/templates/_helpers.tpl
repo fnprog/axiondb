@@ -58,12 +58,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- last $parts -}}
 {{- end -}}
 
+{{- define "axion.adminHost" -}}
+{{- $host := regexReplaceAll ":[0-9]+$" .Values.config.adminAddr "" -}}
+{{- trimSuffix "]" (trimPrefix "[" $host) -}}
+{{- end -}}
+
+{{- define "axion.adminPort" -}}
+{{- regexFind "[0-9]+$" .Values.config.adminAddr -}}
+{{- end -}}
+
 {{- define "axion.validate" -}}
 {{- if not .Values.existingSecret -}}
 {{- fail "existingSecret is required (create the Secret first or point at an existing one)" -}}
 {{- end -}}
 {{- if not .Values.config.adminAddr -}}
 {{- fail "config.adminAddr is required by the chart's exec probes" -}}
+{{- end -}}
+{{- if not (regexMatch "^(.+):[0-9]+$" .Values.config.adminAddr) -}}
+{{- fail "config.adminAddr must be host:port (the chart's exec probes parse host/port from it)" -}}
 {{- end -}}
 {{- if not .Values.secretKeys.adminToken -}}
 {{- fail "secretKeys.adminToken must name a key in existingSecret" -}}
@@ -104,6 +116,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if and .Values.auth.requireAuth (not .Values.auth.usersFile.enabled) (not .Values.auth.jwt.enabled) (not .Values.auth.ldap.enabled) -}}
 {{- fail "auth.requireAuth needs auth.usersFile.enabled, auth.jwt.enabled, or auth.ldap.enabled" -}}
+{{- end -}}
+{{- if .Values.auth.jwt.enabled -}}
+{{- $jwt := .Values.auth.jwt -}}
+{{- if and (not $jwt.hs256SecretKey) (not $jwt.jwksSecretKey) (not $jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.enabled requires auth.jwt.hs256SecretKey, auth.jwt.jwksSecretKey, or auth.jwt.oidcDiscoveryUrl" -}}
+{{- end -}}
+{{- if and $jwt.oidcTlsCaSecretKey (not $jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.oidcTlsCaSecretKey requires auth.jwt.oidcDiscoveryUrl" -}}
+{{- end -}}
+{{- if and (not (kindIs "invalid" $jwt.oidcBackgroundRefreshSecs)) (not $jwt.oidcDiscoveryUrl) -}}
+{{- fail "auth.jwt.oidcBackgroundRefreshSecs requires auth.jwt.oidcDiscoveryUrl" -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.auth.ldap.enabled -}}
 {{- $ldap := .Values.auth.ldap -}}
@@ -151,6 +175,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (not $ldap.searchBindDn) $ldap.searchBindPasswordSecretKey -}}
 {{- fail "auth.ldap.searchBindDn is required when searchBindPasswordSecretKey is set" -}}
 {{- end -}}
+{{- if and $ldap.searchBindDn (not $ldap.userSearchBase) (not $ldap.groupSearchBase) -}}
+{{- fail "auth.ldap.searchBindDn requires auth.ldap.userSearchBase or auth.ldap.groupSearchBase" -}}
+{{- end -}}
+{{- if and $ldap.userSearchFilter (not $ldap.userSearchBase) -}}
+{{- fail "auth.ldap.userSearchFilter requires auth.ldap.userSearchBase" -}}
+{{- end -}}
+{{- if and (or $ldap.userGroupsAttribute $ldap.tenantAttribute) (not $ldap.userSearchBase) -}}
+{{- fail "auth.ldap.userGroupsAttribute/auth.ldap.tenantAttribute require auth.ldap.userSearchBase" -}}
+{{- end -}}
+{{- if and (or $ldap.groupSearchFilter $ldap.groupAttribute) (not $ldap.groupSearchBase) -}}
+{{- fail "auth.ldap.groupSearchFilter/auth.ldap.groupAttribute require auth.ldap.groupSearchBase" -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.auth.jwt.oidcSystemRoots (not .Values.auth.jwt.oidcDiscoveryUrl) -}}
 {{- fail "auth.jwt.oidcSystemRoots requires auth.jwt.oidcDiscoveryUrl" -}}
@@ -167,6 +203,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if and .Values.onlineBackup.keyEnv (not .Values.onlineBackup.keyEnvSecretKey) -}}
 {{- fail "onlineBackup.keyEnvSecretKey is required when onlineBackup.keyEnv is set" -}}
+{{- end -}}
+{{- if and .Values.onlineBackup.keySecretKey .Values.onlineBackup.keyEnv -}}
+{{- fail "onlineBackup.keySecretKey and onlineBackup.keyEnv are mutually exclusive" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -81,18 +81,92 @@ Static and Docker smoke validation for the packaged image:
 ```sh
 scripts/docker_smoke.sh --dry-run   # static checks (no Docker daemon required)
 scripts/docker_smoke.sh             # build image + full container smoke test
+# Package an existing release binary into a runtime image (no Rust Docker build):
+cargo build --release --locked -p axion-cli --bin axion
+scripts/docker_smoke.sh --prebuilt target/release/axion
 ```
 
 A full run builds `axiondb:smoke` (override with `--image`/`AXION_SMOKE_IMAGE`,
-or use `--skip-build` for an existing image), generates an ephemeral admin token,
-data key, SCRAM user, and self-signed TLS cert/key, and starts the container with
-non-root/read-only-rootfs flags, a tmpfs `/tmp`, and a named data volume. It
-checks admin `/health` and authenticated `/config` via the in-image
-`axion-healthcheck`, runs `psql` `SELECT 42` over TLS, sends `SIGTERM`, requires
-exit code `0` within the grace period, and verifies the operational state files
-were flushed to the volume. It needs a reachable Docker daemon plus `openssl` and
-`psql`; if Docker is unavailable it exits with a clear error, so use `--dry-run`
-in environments without Docker.
+or use `--skip-build` for an existing image; `--prebuilt BIN` builds only the
+runtime stage from `debian:bookworm-slim` using an existing binary), generates
+an ephemeral admin token, data key, SCRAM user, and self-signed TLS cert/key
+with an IP SAN for `127.0.0.1`, and starts the container with
+non-root/read-only-rootfs flags, a tmpfs `/tmp`, and a named data volume. The
+generated config enables both PGWire TLS and admin HTTPS. It checks admin HTTPS
+`/health` and authenticated `/config` via the in-image `axion-healthcheck`,
+runs `SELECT 42` over TLS, writes a table row, sends `SIGTERM`, requires exit
+code `0` within the grace period, verifies the operational state files were
+flushed to the volume, restarts the same container/volume and reads the row
+back, then stops it again. It also verifies image USER is `10001:10001`, no
+secret env vars/known config/TLS files are baked into the image, and generated
+secrets are absent from image history. It needs a reachable Docker daemon plus
+`openssl`, `psql` (and `python3` only if the fallback below triggers); if Docker
+is unavailable it exits with a clear error, so use `--dry-run` in environments
+without Docker.
+
+**Known psql/libpq SCRAM interop issue:** current `axion-pgwire` SCRAM rejects
+libpq/psql's client-first message because libpq sends an empty SCRAM username
+(`n=,r=...`) while the server requires it to match the startup user. `psql`
+therefore gets `password authentication failed`. The smoke script attempts
+`psql`, logs a warning, and falls back to the stdlib PGWire client
+`scripts/pgwire_smoke.py` (the same authenticated/TLS SQL/persistence checks).
+Fix the server SCRAM interop before advertising `psql` compatibility; the smoke
+script will use `psql` automatically once accepted.
+
+### Runtime validation record (2026-12-25)
+
+Validated in this workspace against a release build from this branch
+(`CARGO_TARGET_DIR=/tmp/opencode/axion-target cargo build --release --locked -p
+axion-cli --bin axion`):
+
+```sh
+docker build --check .                              # Check complete, no warnings found.
+scripts/docker_smoke.sh --dry-run
+scripts/docker_smoke.sh --prebuilt /tmp/opencode/axion-target/release/axion
+# PASS: admin HTTPS health/auth, TLS SQL (stdlib fallback with psql warning),
+#       SIGTERM exit 0 + state files, volume reopen row read, no baked secrets.
+(cd deploy && AXION_DATA_KEY="$(printf 'a%.0s' {1..64})" docker compose config --quiet)
+# passes; compose stack itself was not launched from this host.
+```
+
+The full source-build `docker build .` was **not** run here: the host root
+filesystem had ~828 MB free, while the amd64 `rust:1.85-bookworm` builder image
+is 541.9 MB compressed across 5 layers, `debian:bookworm-slim` is 28.3 MB
+compressed, and the uncompressed builder + Cargo target tree needs several GB.
+Run the full build on a host/CI with ≥5 GB free Docker storage; `--prebuilt`
+uses the same runtime base/packages/user/entrypoint/healthcheck from the
+Dockerfile runtime stage and validated the runtime behavior end-to-end.
+
+Helm/Kubernetes/systemd checks run in the same validation pass:
+
+```sh
+helm lint deploy/helm/axion
+helm lint deploy/helm/axion -f deploy/helm/axion/ci/feature-values.yaml
+helm template axion deploy/helm/axion > /tmp/helm-default.yaml
+helm template prod deploy/helm/axion \
+  -f deploy/helm/axion/ci/feature-values.yaml > /tmp/helm-feature.yaml
+helm template prod deploy/helm/axion --set persistence.existingClaim=custom-pvc
+kubeconform -strict -summary -kubernetes-version 1.25.0 \
+  deploy/kubernetes/axion.yaml /tmp/helm-default.yaml /tmp/helm-feature.yaml
+# Summary: Valid, Invalid: 0, Errors: 0, Skipped: 0 (also validated at K8s 1.31.0)
+```
+
+Rendered ConfigMap JSON from default/feature values parses as JSON and the
+feature config (admin TLS, scoped admin tokens, JWT/OIDC, LDAP, online backup
+key file, state files) was started with the actual release binary using temp
+paths/cert/keys; it bound, served, and exited 0 on `SIGTERM`. Raw
+`deploy/kubernetes/axion.yaml` config also parsed and started the binary the
+same way. `kubectl apply --dry-run=client` could not run without an API server
+(discovery connection refused), so live apply/rollout/PVC binding/probes remain
+cluster-only checks.
+
+Systemd units: `systemd-analyze verify` exits 0 in a stub root with the
+installed paths present; on the host it only reports missing
+`/usr/local/bin/axion` and `/usr/local/lib/axion/axion-backup.sh`. The backup
+script was exercised with the real binary and a fake `systemctl` state file:
+successful incremental create/verify/prune stops and restarts `axion.service`,
+and a wrong backup key fails non-zero and still restarts the service. The
+root/`runuser` and real PID1 timer/journald paths remain host-only.
 
 ## Kubernetes with Helm
 
@@ -142,8 +216,10 @@ The chart renders the current strict `axion serve --config` schema: `addr`,
 `admin_addr`/`admin_token` plus optional scoped `admin_tokens` (`adminTokens` in Helm,
 Secret keys copied to memory at mode `0600`), optional admin TLS (`adminTls.enabled` reuses
 the TLS Secret cert/key as `admin_tls_cert`/`admin_tls_key` and switches the exec probe to
-HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` supplies
-`AXION_ADMIN_TLS_CA_FILE`), TLS cert/key + `require_tls`, `user_file`, optional
+HTTPS via `AXION_ADMIN_SCHEME`; optional `adminTls.caSecretKey` is copied into the memory
+`/etc/axion` volume as `/etc/axion/admin-ca.pem` and supplied to probes via
+`AXION_ADMIN_TLS_CA_FILE`; probe host/port env follows `config.adminAddr`), TLS cert/key
++ `require_tls`, `user_file`, optional
 JWT/OIDC (`jwt_hs256_secret_file`, `jwks_file`, `oidc_discovery_url`,
 `oidc_tls_ca_file`, `jwt_issuer`, `jwt_audience`), LDAP (`auth.ldap.*` mapping the
 `ldap_*` schema with Secret-file CA/client cert files and a Secret-substituted
@@ -155,9 +231,11 @@ are omitted; `config.extra` merges additional keys only for binaries that actual
 support them (the strict parser still rejects unknown keys). `allow_insecure` is
 never rendered. Chart validation fails early for missing `existingSecret`/TLS,
 TLS-disabled with `require_tls` or `adminTls.enabled`, missing auth source with
-`require_auth`, invalid users-file path, LDAP URL/base DN/TLS/pairing/timeout
-errors, non-positive `onlineBackup.maxJobs`, and
-inconsistent online backup key settings; the server performs the remaining
+`require_auth`, invalid users-file path, JWT enabled without key/OIDC source or
+OIDC-only options without `oidcDiscoveryUrl`, LDAP URL/base DN/TLS/pairing/search-base
+and timeout errors, non-positive `onlineBackup.maxJobs`, and inconsistent online
+backup key settings (including mutually exclusive `keySecretKey` + `keyEnv`); the
+server performs the remaining
 fail-closed startup validation (schema types, PEM parsing, credentials, state
 paths, online backup repo/key). Admin stays loopback-only; the chart publishes only
 PGWire port 5432 through the Service, adds a NetworkPolicy allowing only that port
@@ -177,9 +255,12 @@ and image/TLS-Secret rollouts still require
 (Helm's config checksum only rolls Pods for ConfigMap changes). Admin
 `/config`/`/metrics` checks require the bearer token and a debug container or
 `kubectl exec` against the loopback listener; never expose admin in a
-Service/Ingress. Take and verify an encrypted backup before upgrades; `Recreate`
-causes brief downtime and there is no rolling upgrade with mixed versions on one
-data directory.
+Service/Ingress. When `adminTls.enabled` is true, the shared TLS certificate must
+cover the probe host (default `127.0.0.1`, or override `config.adminAddr` and the
+chart passes its host/port to probes), otherwise exec probes fail hostname
+verification even with `adminTls.caSecretKey`. Take and verify an encrypted backup
+before upgrades; `Recreate` causes brief downtime and there is no rolling upgrade
+with mixed versions on one data directory.
 
 ## Release Packaging
 
@@ -541,6 +622,21 @@ python3 -m json.tool /etc/axion/axion.json >/dev/null
 sudo test "$(stat -c %a /etc/axion/users.txt)" = 600
 sudo awk -F: 'NF==0 || /^#/ {next} NF!=3 {bad=1} END {exit bad}' /etc/axion/users.txt
 ```
+
+Unit hardening validation (no running systemd required):
+
+```sh
+systemd-analyze verify \
+  deploy/systemd/axion.service deploy/systemd/axion-backup.service deploy/systemd/axion-backup.timer
+# Host output only notes the not-yet-installed /usr/local binaries; verify exits 0
+# when those paths exist (or in a stub root with stubs).
+```
+
+For a backup-script integration check without a systemd PID1, set
+`AXION_BIN`, `AXION_DATA_DIR`, `AXION_BACKUP_REPO`, `AXION_DATA_KEY`,
+`AXION_BACKUP_KEY`, and `PATH` to a fake `systemctl` logging stop/start and
+tracking active state; run `sh deploy/systemd/axion-backup.sh` and confirm
+create/verify/prune plus restart on both success and failure.
 
 ## TLS, Auth, ACLs, and Firewall
 
@@ -1284,14 +1380,21 @@ restart window, and test client retry/reconnect behavior.
   unset); `SERIALIZABLE` lacks predicate/read-write conflict tracking in the SQL engine;
   SQL features/limits remain as documented in `docs/protocols.md`,
   `docs/transactions.md`, and `docs/operations.md`.
-- **Packaging limits**: the Dockerfile builds from source (needs registry/cargo network
-  access at build time); base images default to tags and should be pinned to digests via
-  `RUST_IMAGE`/`DEBIAN_IMAGE` build args, and image builds are not bit-reproducible across
-  apt updates. `scripts/docker_smoke.sh --dry-run` performs static checks only; a full Docker
-  build and container smoke test requires a reachable Docker daemon plus `openssl`/`psql` and
-  is not verified where Docker is unavailable. Helm chart rendering/validation requires the
-  `helm` CLI and is not performed when `helm` is absent. No signed/published image, keyless
-  Sigstore/cosign, SLSA/in-toto attestation, or transparency log is produced;
+- **Packaging/runtime-validation limits**: the Dockerfile builds from source (needs
+  registry/cargo network access and several GB free Docker storage at build time); base
+  images default to tags and should be pinned to digests via `RUST_IMAGE`/`DEBIAN_IMAGE`
+  build args, and image builds are not bit-reproducible across apt updates. The
+  `--prebuilt` runtime smoke was exercised end-to-end in this workspace, but the full
+  source-build `docker build .` was not due to host disk; `kubectl` client dry-run,
+  live cluster rollout/probes/PVC/NetworkPolicy, real systemd PID1/runuser/timer/journald,
+  and Compose `up` were also not exercised on this host. `scripts/docker_smoke.sh
+  --dry-run` performs static checks only; a full Docker build/smoke needs a reachable
+  Docker daemon plus `openssl`/`psql`. Helm chart lint/template/kubeconform validation
+  runs in CI and locally; live Helm install needs a cluster. Current `psql` SCRAM
+  authentication fails against the server (libpq empty SCRAM username); the smoke
+  script falls back to `scripts/pgwire_smoke.py` after a warning. No signed/published
+  image, keyless Sigstore/cosign, SLSA/in-toto attestation, or transparency log is
+  produced;
   `scripts/package_release.sh` can generate a deterministic `Cargo.lock` CycloneDX SBOM
   (`--sbom`, licenses `NOASSERTION`) and optional detached GPG (`--sign-gpg`) or OpenSSL
   (`--sign-openssl`) signatures over the tarball, SBOM, and `SHA256SUMS` using
