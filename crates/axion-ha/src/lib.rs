@@ -27,6 +27,13 @@ pub use tls::{load_client_config, load_server_config, HaTls, HaTlsConfig, HaStre
 
 use axion_hal::crc32c;
 
+pub(crate) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug)]
 pub enum HaError {
     Io(String),
@@ -36,6 +43,7 @@ pub enum HaError {
     Fenced(String),
     Quorum(String),
     Rejected(String),
+    Timeout(String),
 }
 
 impl std::fmt::Display for HaError {
@@ -48,6 +56,7 @@ impl std::fmt::Display for HaError {
             HaError::Fenced(m) => write!(f, "HA primary fenced: {m}"),
             HaError::Quorum(m) => write!(f, "HA quorum failure: {m}"),
             HaError::Rejected(m) => write!(f, "HA request rejected: {m}"),
+            HaError::Timeout(m) => write!(f, "HA timeout: {m}"),
         }
     }
 }
@@ -106,6 +115,19 @@ pub struct HaConfig {
     pub compact_after_entries: usize,
     /// Automatic HA log compaction trigger by log bytes (0 disables).
     pub compact_after_bytes: u64,
+    /// Opt-in automatic primary election/failover for standby (and lease
+    /// renewal/fencing for primary). Requires at least 3 voters.
+    pub auto_election: bool,
+    /// Standby election timeout after losing primary contact.
+    pub election_timeout: Duration,
+    /// Leader heartbeat/lease-renewal interval.
+    pub heartbeat_interval: Duration,
+    /// Leader lease duration; an auto primary fences itself when it cannot
+    /// renew a majority lease within this bound.
+    pub leader_lease: Duration,
+    /// Optional bounded-staleness read guard for standby SQL reads: wait for
+    /// fresh primary contact and zero known lag, failing when older than this.
+    pub read_max_staleness: Option<Duration>,
 }
 
 impl std::fmt::Debug for HaConfig {
@@ -133,6 +155,11 @@ impl std::fmt::Debug for HaConfig {
             .field("tls_server_name", &self.tls_server_name)
             .field("compact_after_entries", &self.compact_after_entries)
             .field("compact_after_bytes", &self.compact_after_bytes)
+            .field("auto_election", &self.auto_election)
+            .field("election_timeout", &self.election_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("leader_lease", &self.leader_lease)
+            .field("read_max_staleness", &self.read_max_staleness)
             .finish()
     }
 }
@@ -167,7 +194,30 @@ impl HaConfig {
             tls_server_name: None,
             compact_after_entries: 1024,
             compact_after_bytes: 64 * 1024 * 1024,
+            auto_election: false,
+            election_timeout: Duration::from_millis(1500),
+            heartbeat_interval: Duration::from_millis(100),
+            leader_lease: Duration::from_millis(800),
+            read_max_staleness: None,
         }
+    }
+
+    pub fn with_auto_election(
+        mut self,
+        election_timeout: Duration,
+        heartbeat_interval: Duration,
+        leader_lease: Duration,
+    ) -> Self {
+        self.auto_election = true;
+        self.election_timeout = election_timeout;
+        self.heartbeat_interval = heartbeat_interval;
+        self.leader_lease = leader_lease;
+        self
+    }
+
+    pub fn with_read_max_staleness(mut self, max: Option<Duration>) -> Self {
+        self.read_max_staleness = max;
+        self
     }
 
     /// Sets the server certificate/key and CA PEM paths for HA TLS.
@@ -258,6 +308,38 @@ pub fn validate_quorum(cfg: &HaConfig) -> Result<QuorumConfig, HaError> {
             ));
         }
     }
+    if cfg.auto_election {
+        if cfg.peers.len() < 3 {
+            return Err(HaError::InvalidArgument(
+                "auto_election requires at least 3 voters for a majority quorum; a 2-node cluster needs an external arbiter or operator-forced promotion (--ha-force-promote)".to_string(),
+            ));
+        }
+        if cfg.election_timeout.is_zero()
+            || cfg.heartbeat_interval.is_zero()
+            || cfg.leader_lease.is_zero()
+        {
+            return Err(HaError::InvalidArgument(
+                "auto_election timeouts must be non-zero".to_string(),
+            ));
+        }
+        if cfg.heartbeat_interval >= cfg.leader_lease {
+            return Err(HaError::InvalidArgument(
+                "heartbeat_interval_ms must be smaller than leader_lease_ms".to_string(),
+            ));
+        }
+        if cfg.election_timeout < cfg.leader_lease + cfg.heartbeat_interval {
+            return Err(HaError::InvalidArgument(
+                "election_timeout_ms must be >= leader_lease_ms + heartbeat_interval_ms to prevent split brain".to_string(),
+            ));
+        }
+    }
+    if let Some(max) = cfg.read_max_staleness {
+        if max.is_zero() {
+            return Err(HaError::InvalidArgument(
+                "read_max_staleness_ms must be non-zero".to_string(),
+            ));
+        }
+    }
     if cfg.peers.len() < 2 {
         return Err(HaError::InvalidArgument(
             "HA requires at least 2 configured voters (primary + standby)".to_string(),
@@ -312,6 +394,24 @@ pub fn validate_quorum(cfg: &HaConfig) -> Result<QuorumConfig, HaError> {
         majority,
         required_total,
     })
+}
+
+pub(crate) fn bind_ha_listener(addr: &str) -> Result<std::net::TcpListener, HaError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::net::TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(HaError::Io(format!("bind HA listener {addr}: {err}")));
+            }
+        }
+    }
 }
 
 pub(crate) fn connect_stream(

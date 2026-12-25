@@ -2,18 +2,21 @@
 
 This runbook covers the supported production shapes: one `axion serve --config <json>`
 process writing to one local data directory, and the synchronous HA deployment
-(`axion serve --ha-*`, static voters, operator-initiated promotion; see
-[docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
+(`axion serve --ha-*`, static voters, operator promotion or opt-in automatic majority
+election/leases; see [docs/ha.md](ha.md)) where one primary and read-only standbys replicate exact WAL frames.
 Artifacts live in the repository root (`Dockerfile`, `.dockerignore`), `deploy/`, and this
 document.
 
 > **Support status:** the default deployment and all packaged Helm/Kubernetes/Compose/
 > systemd artifacts are single-node single-writer. Synchronous RPO-0 SQL replication is
 > available via `axion serve --ha-*` (see [docs/ha.md](ha.md)): static majority voter set,
-> read-only standbys, epoch-fenced operator-initiated promotion (no background auto-election
-> or lease), bounded HA log compaction with durable snapshots and chunked online snapshot
-> bootstrap, optional fail-closed TLS/mTLS HA RPCs, backup-restore bootstrap, and no
-> encrypted data dirs with HA. Raft, `axion-db` replicas, sharding, and
+> read-only standbys, epoch-fenced operator-initiated promotion or opt-in
+> `ha_auto_election` heartbeat elections with persisted terms and majority leader
+> leases/self-fencing (3+ voters; 2-node auto rejected), bounded HA log compaction with
+> durable snapshots and chunked online snapshot bootstrap, optional fail-closed TLS/mTLS HA
+> RPCs, backup-restore bootstrap, read-only follower consistency diagnostics/wait_for_index
+> and optional bounded-staleness guard (asynchronous, not linearizable), and no encrypted
+> data dirs with HA. Raft, `axion-db` replicas, sharding, and
 > sync authorities/relays are library/simulator components. Remote backup DR is also
 > available as `axion-dr-agent` (asynchronous backup-repository replication over optional
 > TLS/mTLS, epoch/fence metadata, optional advisory `flock` lease-gated auto-promotion, and
@@ -636,10 +639,12 @@ Example config shape:
   `ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`/`ha_token_file`/`ha_token_env`,
   `ha_tls_cert`/`ha_tls_key`/`ha_tls_ca`/`ha_tls_require`,
   `ha_tls_client_cert`/`ha_tls_client_key`/`ha_tls_server_name`,
-  `ha_compact_after_entries`/`ha_compact_after_bytes`) mirror the `--ha-*` flags; see
-  [docs/ha.md](ha.md) for cluster configuration, TLS/mTLS, compaction/snapshot behavior,
-  validation, and limits (operator promotion, static voters, 512MiB in-memory snapshot
-  transfer cap, encrypted data dirs rejected).
+  `ha_compact_after_entries`/`ha_compact_after_bytes`, `ha_auto_election`,
+  `ha_election_timeout_ms`/`ha_heartbeat_interval_ms`/`ha_leader_lease_ms`,
+  `ha_read_max_staleness_ms`) mirror the `--ha-*` flags; see [docs/ha.md](ha.md) for
+  cluster configuration, TLS/mTLS, compaction/snapshot behavior, auto-election/lease
+  semantics, follower read consistency, validation, and limits (static voters, 2-node auto
+  rejected, 512MiB in-memory snapshot transfer cap, encrypted data dirs rejected).
 - `allow_insecure`: CLI-only (`--allow-insecure`); never include in JSON.
 
 Generate secrets and permissions on a VM/systemd host (create the user first):
@@ -1394,10 +1399,15 @@ restart window, and test client retry/reconnect behavior.
 - **HA/cluster limits**: default deployment and packaged Helm/Kubernetes/Compose/systemd
   artifacts are single-node single-writer. Synchronous SQL HA (`axion-ha`, `axion serve
   --ha-*`) provides RPO-0 majority/sync-replica WAL replication, read-only standbys, and
-  epoch-fenced operator-initiated promotion, optional fail-closed TLS/mTLS, bounded HA log
-  compaction with durable snapshots and chunked online snapshot bootstrap, with honest
-  limits: static voter membership, no automatic election/lease, in-memory snapshot transfer
-  capped at 512MiB, encrypted data dirs rejected (plaintext HA log/snapshot blocker);
+  epoch-fenced operator-initiated promotion or opt-in automatic majority election/leases
+  (`ha_auto_election`, 3+ voters; 2-node auto rejected), optional fail-closed TLS/mTLS,
+  bounded HA log compaction with durable snapshots and chunked online snapshot bootstrap,
+  with honest limits: static voter membership, crash/isolation failover tests stop/restart
+  nodes rather than packet-level partition middleware, old fenced primaries rejoin
+  read-only (unacked local frames need snapshot/backup re-bootstrap), follower reads are
+  asynchronous (max-staleness guard is bounded known lag/contact, not linearizable),
+  in-memory snapshot transfer capped at 512MiB, encrypted data dirs rejected (plaintext HA
+  log/snapshot/lease blocker);
   see [docs/ha.md](ha.md). Remote backup DR (`axion-dr-agent`) replicates backup
   repositories asynchronously (backup-based RPO; optional blocking TLS/mTLS, token file/env,
   epoch/time fencing and opt-in advisory `flock` lease-gated auto-promotion; not quorum

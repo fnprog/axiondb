@@ -3,7 +3,7 @@
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,35 @@ impl axion_pgwire::HaReplicationHook for Hook {
     }
 }
 
+struct StandbyHook(Weak<HaStandby>);
+
+impl axion_pgwire::HaReplicationHook for StandbyHook {
+    fn check_fenced(&self) -> Result<(), String> {
+        let Some(standby) = self.0.upgrade() else {
+            return Err("standby stopped".to_string());
+        };
+        standby.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.0.upgrade().map(|s| s.is_read_only()).unwrap_or(true)
+    }
+
+    fn check_read(&self) -> Result<(), String> {
+        let Some(standby) = self.0.upgrade() else {
+            return Err("standby stopped".to_string());
+        };
+        standby.check_read().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String> {
+        let Some(standby) = self.0.upgrade() else {
+            return Err("standby stopped".to_string());
+        };
+        standby.replicate_frames(frames).map_err(|e| e.to_string())
+    }
+}
+
 pub struct Node {
     pub id: String,
     pub dir: PathBuf,
@@ -77,7 +106,9 @@ pub struct Node {
     pg_shutdown: Arc<AtomicBool>,
     pg_handle: Option<JoinHandle<std::io::Result<()>>>,
     pub primary: Option<Arc<HaPrimary>>,
-    pub standby: Option<HaStandby>,
+    pub standby: Option<Arc<HaStandby>>,
+    pub auto_election: bool,
+    pub read_max_staleness: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -94,6 +125,11 @@ pub struct StartOpts {
     pub tls: Option<HaTlsConfig>,
     pub compact_after_entries: Option<usize>,
     pub compact_after_bytes: Option<u64>,
+    pub auto_election: bool,
+    pub election_timeout: Duration,
+    pub heartbeat_interval: Duration,
+    pub leader_lease: Duration,
+    pub read_max_staleness: Option<Duration>,
 }
 
 impl StartOpts {
@@ -111,6 +147,11 @@ impl StartOpts {
             tls: None,
             compact_after_entries: None,
             compact_after_bytes: None,
+            auto_election: false,
+            election_timeout: Duration::from_millis(600),
+            heartbeat_interval: Duration::from_millis(80),
+            leader_lease: Duration::from_millis(350),
+            read_max_staleness: None,
         }
     }
 }
@@ -146,6 +187,11 @@ impl Node {
         if let Some(v) = opts.compact_after_bytes {
             ha.compact_after_bytes = v;
         }
+        ha.auto_election = opts.auto_election;
+        ha.election_timeout = opts.election_timeout;
+        ha.heartbeat_interval = opts.heartbeat_interval;
+        ha.leader_lease = opts.leader_lease;
+        ha.read_max_staleness = opts.read_max_staleness;
         ha
     }
 
@@ -160,21 +206,26 @@ impl Node {
         ));
         let is_standby = matches!(opts.role, HaRole::Standby);
         let mut pg_config = PgServerConfig::default();
-        if is_standby {
+        let ha = Self::build_ha(&opts);
+        let dynamic_standby = is_standby && (ha.auto_election || ha.read_max_staleness.is_some());
+        if is_standby && !dynamic_standby {
             pg_config = pg_config.with_read_only(true);
         }
-        let ha = Self::build_ha(&opts);
         let mut primary_handle = None;
         let mut standby_handle = None;
         if is_standby {
-            let standby =
-                HaStandby::start(Arc::clone(&engine), ha).map_err(|e| e.to_string())?;
+            let standby = Arc::new(
+                HaStandby::start(Arc::clone(&engine), ha).map_err(|e| e.to_string())?,
+            );
             let addr = standby.local_addr();
             if addr.to_string() != opts.ha_addr {
                 return Err(format!(
                     "standby bound {} instead of expected {}",
                     addr, opts.ha_addr
                 ));
+            }
+            if dynamic_standby {
+                pg_config = pg_config.with_ha_hook(Arc::new(StandbyHook(Arc::downgrade(&standby))));
             }
             standby_handle = Some(standby);
         } else {
@@ -211,6 +262,8 @@ impl Node {
             pg_handle: Some(pg_handle),
             primary: primary_handle,
             standby: standby_handle,
+            auto_election: opts.auto_election,
+            read_max_staleness: opts.read_max_staleness,
         })
     }
 
@@ -266,6 +319,45 @@ impl Node {
         }
     }
 
+    pub fn is_read_only(&self) -> bool {
+        if let Some(standby) = &self.standby {
+            standby.is_read_only()
+        } else {
+            self.status().read_only
+        }
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        if let Some(standby) = &self.standby {
+            standby.applied_index()
+        } else {
+            self.status().last_index
+        }
+    }
+
+    pub fn applied_lsn(&self) -> u64 {
+        if let Some(standby) = &self.standby {
+            standby.applied_lsn()
+        } else {
+            self.status().local_lsn
+        }
+    }
+
+    pub fn wait_for_index(&self, target: u64, timeout: Duration) -> Result<NodeStatus, String> {
+        if let Some(standby) = &self.standby {
+            standby.wait_for_index(target, timeout).map_err(|e| e.to_string())
+        } else if let Some(primary) = &self.primary {
+            let s = primary.status();
+            if s.last_index >= target {
+                Ok(s)
+            } else {
+                Err("primary index behind".to_string())
+            }
+        } else {
+            Err("node stopped".to_string())
+        }
+    }
+
     pub fn stop(mut self) {
         self.pg_shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.pg_handle.take() {
@@ -275,7 +367,9 @@ impl Node {
             primary.signal_shutdown();
         }
         if let Some(standby) = self.standby.take() {
-            standby.shutdown();
+            if let Ok(standby) = Arc::try_unwrap(standby) {
+                standby.shutdown();
+            }
         }
     }
 }
@@ -290,7 +384,9 @@ impl Drop for Node {
             primary.signal_shutdown();
         }
         if let Some(standby) = self.standby.take() {
-            standby.shutdown();
+            if let Ok(standby) = Arc::try_unwrap(standby) {
+                standby.shutdown();
+            }
         }
     }
 }

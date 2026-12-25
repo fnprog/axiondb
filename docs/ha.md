@@ -2,9 +2,11 @@
 
 `axion-ha` adds **synchronous, RPO-0 acknowledged replication**, optional fail-closed
 TLS/mTLS, bounded log compaction with durable snapshots and online snapshot bootstrap,
-and epoch-fenced failover for AxionDB SQL (`TableEngine`/`LsmStore`/PostgreSQL Wire). It
-replaces the old backup-only asynchronous DR as the production HA path; `axion-dr-agent`
-remains useful for cross-site backup-repository DR.
+epoch-fenced failover, and **opt-in automatic leader election/failover with majority leader
+leases** plus follower read-consistency diagnostics for AxionDB SQL
+(`TableEngine`/`LsmStore`/PostgreSQL Wire). It replaces the old backup-only asynchronous DR
+as the production HA path; `axion-dr-agent` remains useful for cross-site backup-repository
+DR.
 
 ## Architecture
 
@@ -94,11 +96,16 @@ postgres client -> axion serve (primary, PgServer committer)
   fail closed before/at handshake. On Unix, private key files must be regular files with
   no group/other permission bits (`0600`). HA tokens remain a separate shared-secret RPC
   auth layer and are constant-time compared and redacted from debug output/config dumps.
-- **Epochs, voting, fencing**:
+- **Epochs, voting, fencing, leases**:
   - Each node persists `.axion-ha-state` atomically (CRC32C): role, epoch/term,
     `voted_for`, `fenced_primary`, `force_single`, HA log base index/LSN/epoch, snapshot
-    metadata, compaction count, applied index/log-epoch/local-LSN, and pending apply
-    intent.
+    metadata, compaction count, applied index/log-epoch/local-LSN, pending apply intent,
+    and lease metadata (`lease_epoch`, `lease_expires_at_ms`, state version 3; v1/v2 files
+    decode with zero lease fields). Terms/votes are fsynced before replies; promotion
+    commits durable primary state before serving writes. Lease acquisition/fence state is
+    persisted; renewals update memory every heartbeat and are persisted at least every half
+    lease. Restart never trusts a persisted lease: it re-probes peers and reacquires a
+    majority lease before a write can be acknowledged.
   - Every SQL execution and replication RPC carries the configured shared token
     (constant-time compare); optional on loopback, mandatory for non-loopback
     `ha_listen` in `axion serve`.
@@ -117,13 +124,70 @@ postgres client -> axion serve (primary, PgServer committer)
     SQL clients (never acknowledging the write), and rejects all subsequent SQL until
     an operator re-bootstraps/rejoins. A restarted old primary probes peers and refuses
     startup if any reachable peer reports a higher epoch or a competing unfenced primary;
-    its background probe also fences it when a newer primary appears.
-- **Read-only standbys**: `axion serve --ha-role standby` runs `PgServer` with
-  `read_only=true`. `SELECT`/`WITH`/`SHOW`/`EXPLAIN`, transaction control, and
-  `SET TRANSACTION` are allowed; DML/DDL/COPY/search-index writes are rejected with
-  SQLSTATE `42501`. Standby reads are linearized with replicated apply because both take
-  the engine mutex, and a write acknowledged by a standby's quorum ACK is already visible
-  on that standby; other (non-acknowledged) standbys may lag.
+    its background probe also fences it when a newer primary appears. A fenced primary
+    refuses further votes without advancing its epoch.
+- **Automatic election / failover (`auto_election`, opt-in, >=3 voters)**:
+  - Standbys with `ha_auto_election=true` (or `ha_role=auto`) receive periodic
+    `MSG_HEARTBEAT` frames from the primary carrying `(epoch, last_index, local_lsn)`.
+    Losing contact for a jittered `election_timeout_ms` (base + deterministic per-node
+    jitter up to 50%) makes a standby probe peers for an unfenced primary, then campaign:
+    it increments and fsyncs `epoch`/`voted_for=self`, sends the existing `VOTE` RPC with
+    its `(last_index, last_log_epoch)`, and becomes primary only after a majority grants
+    (including its own vote). Voters persist `epoch`/`voted_for` before replying and
+    reject stale epochs, double votes in a term, and candidates whose log is behind.
+    Same-epoch split-vote losers can follow the winner; election campaigns that see a
+    higher epoch abort and adopt that epoch. On winning, the node durably writes
+    `role=PRIMARY`, `base_index/last_index`, `base_lsn/local_lsn`, resets its HA log,
+    records `lease_epoch=epoch`/`lease_expires_at_ms`, checkpoints an initial snapshot at
+    the new base so lagging standbys can bootstrap online, then swaps its standby listener
+    for a writable primary and PGWire hook (read-only->writable) without changing the node
+    id or data directory.
+  - An auto primary renews its majority lease from reachable peer status responses at
+    `heartbeat_interval_ms`, sends heartbeats to replication sessions, and fences itself
+    when it cannot reach a majority within `leader_lease_ms`. Auto writes are rejected
+    unless the lease is active at entry, during quorum wait, and before acknowledgement;
+    the write still requires durable quorum replication ACKs. Nodes that were auto
+    standbys and got elected step down after fencing to read-only standby and can rejoin
+    a newer primary. A manually started primary (`--ha-role primary --ha-auto-election`)
+    fences on lease/quorum loss; restarting it with `--ha-role standby --ha-auto-election`
+    (or the CLI auto fallback from a stale/fenced primary startup) demotes it to a
+    fenced/read-only standby, never a second writable primary.
+  - Validation rejects `auto_election` with fewer than 3 voters (`auto_election requires
+    at least 3 voters ... 2-node cluster needs an external arbiter or operator-forced
+    promotion`), rejects zero timeouts, requires
+    `heartbeat_interval_ms < leader_lease_ms` and
+    `election_timeout_ms >= leader_lease_ms + heartbeat_interval_ms` so an old leader's
+    lease expires before a new election can begin. A 2-node pair still uses explicit
+    `--ha-promote` (requires both votes) or `--ha-force-promote` with external fencing.
+  - Tested topologies: 3-node and 5-node automatic crash/failover, minority isolation
+    (no promotion), old-primary fence + read-only rejoin, concurrent transactions across
+    failover, lease/quorum-loss self-fencing, and 2-node rejection. Partitions are
+    exercised by stopping/restarting nodes rather than packet-level network filtering.
+- **Read-only standbys and follower read consistency**: `axion serve --ha-role standby`
+  runs `PgServer` with a read-only role (`SELECT`/`WITH`/`SHOW`/`EXPLAIN`, transaction
+  control, and `SET TRANSACTION` allowed; DML/DDL/COPY/search-index writes rejected with
+  SQLSTATE `42501`). Auto standbys enforce the same classifier dynamically before winning
+  an election. Default standby reads are **local asynchronous reads**: they read the
+  standby's applied LSM state under the engine mutex (serialized with frame apply), so
+  a write acknowledged by that standby's quorum ACK is visible, but a non-acknowledged
+  lagging standby can be behind the primary and a partitioned/fenced old primary can hold
+  stale data. This is monotonic per standby, **not linearizable/strong consistency**.
+  - Diagnostics/APIs: `NodeStatus` and `axion-ha status` expose `applied_index`/
+    `applied_lsn` (same as `last_index`/`local_lsn`), `read_only`, `auto_election`,
+    `primary_last_index`/`primary_last_lsn` (last primary heartbeat advertisement),
+    `primary_contact_age_ms`, `lag_entries` (`primary_last_index - applied_index`),
+    `lease_valid`/`lease_epoch`/`lease_expires_in_ms`, `elections_started`, and
+    `failovers`. Library callers can use `HaStandby::applied_index`, `applied_lsn`,
+    `wait_for_index(target, timeout)`, `wait_for_lsn(target, timeout)`, and the primary
+    equivalents. A client can read a published index/LSN token and wait on another
+    standby for that index/LSN; timeout returns `HaError::Timeout`.
+  - Optional `ha_read_max_staleness_ms` / `HaConfig::read_max_staleness` applies a
+    fail-closed SQL read guard on standbys (and auto standbys): before execution it waits
+    up to the bound for fresh primary contact (`primary_contact_age_ms <= max`) and zero
+    known lag (`lag_entries == 0`), then fails closed if still stale. This bounds known
+    heartbeat/lag staleness; it is still an asynchronous follower check (a primary write
+    can race between the check and the local read), so do not claim linearizability for
+    SQL follower reads. Writes go to the active leader only.
 - **Auto-discovery**: after a standby is promoted, remaining standbys that lose the old
   primary query peers' status RPCs and connect to the highest-epoch unfenced primary;
   `--ha-primary-addr` is only a preferred hint.
@@ -132,8 +196,10 @@ postgres client -> axion serve (primary, PgServer committer)
 
 Packaged Helm/Kubernetes/Compose/systemd artifacts remain single-node; deploy HA by
 generating per-node `axion serve --ha-*` configuration (or strict JSON `ha_*` keys) with
-each node's own data directory/listener/peers and shared token file/env. `axion serve
---ha-*` requires explicit operator promotion (no automatic election); see Limitations.
+each node's own data directory/listener/peers and shared token file/env. Without
+`ha_auto_election`, `axion serve --ha-*` uses explicit operator promotion; with
+`ha_auto_election` (or `ha_role=auto`) standbys automatically elect a leader on primary
+loss (>=3 voters). See Limitations.
 
 Cluster of 3 voters (`a`, `b`, `c`); use a shared token (file/env recommended) and
 optional TLS/mTLS (shown with one shared cert/key/CA/identity set; use node-specific
@@ -151,7 +217,7 @@ axion serve --addr 0.0.0.0:5432 --data-dir /data/a --user app:admin:secret \
   --ha-tls-client-key /etc/axion/ha-client.key \
   --ha-compact-after-entries 1024 --ha-compact-after-bytes 67108864
 
-# standbys (read-only SQL + synchronous replication)
+# standbys (read-only SQL + synchronous replication; add --ha-auto-election for automatic failover)
 axion serve --addr 0.0.0.0:5432 --data-dir /data/b --user app:read_only:secret \
   --ha-role standby --ha-node-id b --ha-listen 10.0.0.2:7000 \
   --ha-primary-addr 10.0.0.1:7000 \
@@ -160,21 +226,32 @@ axion serve --addr 0.0.0.0:5432 --data-dir /data/b --user app:read_only:secret \
   --ha-tls-cert /etc/axion/ha.crt --ha-tls-key /etc/axion/ha.key \
   --ha-tls-ca /etc/axion/ha-ca.crt --ha-tls-require \
   --ha-tls-client-cert /etc/axion/ha-client.crt \
-  --ha-tls-client-key /etc/axion/ha-client.key
+  --ha-tls-client-key /etc/axion/ha-client.key \
+  --ha-auto-election --ha-election-timeout-ms 1500 \
+  --ha-heartbeat-interval-ms 100 --ha-leader-lease-ms 800
+
+# optional bounded-staleness guard on standby SQL reads
+axion serve ... --ha-role standby --ha-auto-election --ha-read-max-staleness-ms 1000
 ```
 
 Other flags: `--ha-sync-replicas <n>` (standby ACK count; must keep total >= majority),
 `--ha-quorum-timeout-ms`, `--ha-io-timeout-ms`, `--ha-token`/`--ha-token-file`/
 `--ha-token-env`, `--ha-promote`, `--ha-force-promote`,
+`--ha-auto-election`, `--ha-election-timeout-ms` (default 1500),
+`--ha-heartbeat-interval-ms` (default 100), `--ha-leader-lease-ms` (default 800),
+`--ha-read-max-staleness-ms` (optional standby read guard),
 `--ha-tls-cert`/`--ha-tls-key`/`--ha-tls-ca`/`--ha-tls-require`,
 `--ha-tls-client-cert`/`--ha-tls-client-key`/`--ha-tls-server-name`,
-`--ha-compact-after-entries`/`--ha-compact-after-bytes`. All are also accepted as strict
-JSON config keys (`ha_role`, `ha_node_id`, `ha_listen`, `ha_peers` array of `"id=addr"`,
-`ha_primary_addr`, `ha_sync_replicas`, `ha_promote`, `ha_force_promote`,
-`ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`, `ha_token_file`, `ha_token_env`,
-`ha_tls_cert`, `ha_tls_key`, `ha_tls_ca`, `ha_tls_require`, `ha_tls_client_cert`,
-`ha_tls_client_key`, `ha_tls_server_name`, `ha_compact_after_entries`,
-`ha_compact_after_bytes`). All HA keys are immutable across SIGHUP.
+`--ha-compact-after-entries`/`--ha-compact-after-bytes`, and `--allow-insecure`.
+`--ha-role auto` is accepted as an alias for standby with auto election enabled. All are
+also accepted as strict JSON config keys (`ha_role`, `ha_node_id`, `ha_listen`, `ha_peers`
+array of `"id=addr"`, `ha_primary_addr`, `ha_sync_replicas`, `ha_promote`,
+`ha_force_promote`, `ha_quorum_timeout_ms`, `ha_io_timeout_ms`, `ha_token`,
+`ha_token_file`, `ha_token_env`, `ha_tls_cert`, `ha_tls_key`, `ha_tls_ca`,
+`ha_tls_require`, `ha_tls_client_cert`, `ha_tls_client_key`, `ha_tls_server_name`,
+`ha_compact_after_entries`, `ha_compact_after_bytes`, `ha_auto_election`,
+`ha_election_timeout_ms`, `ha_heartbeat_interval_ms`, `ha_leader_lease_ms`,
+`ha_read_max_staleness_ms`). All HA keys are immutable across SIGHUP.
 
 Inspection:
 
@@ -186,9 +263,12 @@ axion-ha state --data-dir /data/a
 ```
 
 `status` reports `base_index`, `base_lsn`, `last_index`, `local_lsn`,
-`log_entries`, `log_bytes`, `compactions`, `snapshot_index`, `snapshot_lsn`, epoch,
-fencing, and last error. `state` decodes the durable state file including snapshot
-metadata and compaction count. `axion-ha status` also accepts `--tls-cert`/`--tls-key`/
+`applied_index`, `applied_lsn`, `log_entries`, `log_bytes`, `compactions`,
+`snapshot_index`, `snapshot_lsn`, epoch, fencing, `read_only`, `auto_election`,
+`lease_valid`, `lease_epoch`, `lease_expires_in_ms`, `primary_last_index`,
+`primary_last_lsn`, `primary_contact_age_ms`, `lag_entries`, `elections_started`,
+`failovers`, and last error. `state` decodes the durable state file including snapshot
+metadata, compaction count, and lease metadata (`lease_epoch`, `lease_expires_at_ms`). `axion-ha status` also accepts `--tls-cert`/`--tls-key`/
 `--tls-ca`/`--tls-require`/`--tls-client-cert`/`--tls-client-key`/`--tls-server-name`
 with the same fail-closed verification.
 
@@ -230,32 +310,84 @@ with the same fail-closed verification.
 ### Emergency takeover of a 2-node pair / old primary dead or externally fenced
 
 With only 2 voters, a majority is 2, so normal promotion requires the old primary's
-vote. If the old primary is confirmed dead/fenced externally, start the standby with
-`--ha-role primary --ha-promote --ha-force-promote`. This bumps the epoch and records
-single-node commit quorum (`force_single=true`). The old primary, if it comes back as a
-writable primary, can no longer obtain quorum for its old epoch and will fence itself
-on writes/probe; a fenced or stale data dir also refuses writable startup. Rejoin it
-only by restoring a fresh backup from the new primary as a standby.
+vote. Automatic election is rejected for 2-node clusters (it needs an external arbiter
+or operator fence); use explicit promotion. If the old primary is confirmed dead/fenced
+externally, start the standby with `--ha-role primary --ha-promote --ha-force-promote`.
+This bumps the epoch and records single-node commit quorum (`force_single=true`). The old
+primary, if it comes back as a writable primary, can no longer obtain quorum for its old
+epoch and will fence itself on writes/probe; a fenced or stale data dir also refuses
+writable startup. Rejoin it only as a read-only standby (or restore a fresh backup from
+the new primary).
+
+### Automatic failover (3/5-node clusters, `ha_auto_election`)
+
+1. Enable `ha_auto_election` (or `ha_role=auto`) on every 3+ voter node with identical
+   token/TLS/peer settings. One node may start as `ha_role=primary`; the rest start as
+   standbys. `heartbeat_interval_ms < leader_lease_ms` and
+   `election_timeout_ms >= leader_lease_ms + heartbeat_interval_ms` are required.
+2. On primary crash or isolation, standbys lose heartbeats, wait their jittered election
+   timeout, probe for a live primary, then run a majority election using persisted
+   `epoch`/`voted_for` and log up-to-date checks. The winner commits `role=primary` and a
+   lease, resets the HA log at its applied index/LSN, becomes writable, and remaining
+   standbys auto-discover and replicate from it. Writes are acknowledged only after
+   durable quorum ACKs and an active leader lease.
+3. A primary that loses majority contact/lease fences itself (and auto-elected standbys
+   step down to read-only standby); clients receive errors for unacknowledged writes.
+   Rejoin an old primary as a standby with `--ha-role standby --ha-auto-election` (or
+   restart it with `--ha-role primary --ha-auto-election`, which the CLI automatically
+   falls back to read-only standby if the startup probe sees it is stale/fenced). If its
+   local HA log diverged/contains uncommitted frames, the new leader may require snapshot
+   or backup bootstrap; until then the old primary serves read-only local state only.
+4. Inspect `epoch`, `role`, `lease_valid`, `lag_entries`, and `last_error` with
+   `axion-ha status`; `elections_started`/`failovers` show automatic transitions.
 
 ### Primary failure detection
 
 - A primary that loses quorum fails closed on the first unacknowledged write: it
-  fences, returns errors, and refuses SQL afterwards. When connectivity returns, an old
-  primary that was demoted by a vote/probe stays fenced until re-bootstrapped.
-- Promotion is operator-initiated (or orchestrated by your process supervisor). There is
-  no background auto-election timer in this version; standbys continuously reconnect and
-  discover a newly promoted primary automatically.
+  fences, returns errors, and refuses SQL afterwards. In auto mode it also fences when
+  its majority lease expires even if no write arrives. When connectivity returns, an old
+  primary that was demoted by a vote/probe stays fenced until re-bootstrapped/rejoined
+  read-only.
+- Without auto election, promotion is operator-initiated (or orchestrated by your
+  process supervisor); without it there is no background auto-election timer, and
+  standbys continuously reconnect and discover a newly promoted primary automatically.
 
 ## Limitations (honest)
 
-- **No automatic leader election/lease**: a standby does not become primary on its own;
-  an operator/process manager must restart it with `--ha-promote` (or `--ha-force-promote`
-  for an externally fenced 2-node takeover). Fixed static voter set; no membership
-  changes/reconfiguration without re-bootstrap.
+- **Automatic election is opt-in and static-membership only**: without
+  `ha_auto_election`, a standby does not become primary on its own; an operator/process
+  manager restarts it with `--ha-promote` (or `--ha-force-promote` for an externally
+  fenced 2-node takeover). Auto election requires >=3 configured voters and rejects
+  2-node clusters (use an external arbiter/operator fence). Fixed static voter set; no
+  membership changes/reconfiguration without re-bootstrap. Leader leases rely on bounded
+  heartbeat/election timing between nodes (wall-clock fields in durable state are
+  diagnostics/restart metadata, never trusted across restart); run with stable clocks and
+  satisfy the validated timeout ordering. Election/crash/isolation tests stop or restart
+  whole nodes, not packet-level network partition middleware.
+- **Old primary rejoin is read-only/fenced**: a fenced primary rejects SQL; restarting
+  it as an auto standby (or CLI auto fallback) demotes its data dir to read-only standby,
+  and it can resume only when its applied index/LSN matches the new leader's base/log
+  (or receives a snapshot). Unacknowledged local frames from the old primary require
+  snapshot/backup re-bootstrap. A manually started `--ha-role primary` process does not
+  demote in place; it stays fenced until restarted/rejoined.
+- **Follower reads are asynchronous**: local standby reads are not linearizable; the
+  optional `ha_read_max_staleness_ms` guard bounds known heartbeat contact age and
+  advertised lag but a primary write can still race with the local read. Use
+  `wait_for_index`/`wait_for_lsn` with a known token and accept the bounded-staleness
+  caveat; writes always go to the active leader.
+- **In-doubt writes on failover**: a write batch is acknowledged only after quorum ACKs
+  and an active lease, but if quorum/lease is lost mid-flight the client receives an error
+  while a standby may already have applied those frames; a later elected leader can include
+  such an in-doubt committed row. Client retries should be idempotent (primary-key conflicts
+  or application dedupe). The concurrent-failover test checks all acknowledged IDs survive
+  exactly once and does not assume errored attempts are absent.
 - **Promoted primary log base**: a promoted primary starts a new HA log at its applied
-  index/LSN and clears snapshot metadata. Standbys at exactly that position resume;
-  lagging standbys (behind the candidate's `last_index`) require backup restore or
-  snapshot re-bootstrap after the new primary compacts.
+  index/LSN. An automatically elected primary checkpoints a snapshot at that base before
+  advertising writability, so a lagging standby (behind the leader's `last_index` but
+  with matching/quorum-committed history) can snapshot-bootstrap immediately. Operator
+  `--ha-promote`/`--ha-force-promote` clears snapshot metadata; standbys at exactly that
+  position resume, while lagging standbys require backup restore or snapshot re-bootstrap
+  after the new primary compacts.
 - **Snapshot transfer limits**: snapshot streaming is chunked on the wire but assembled
   in memory on the primary/standby (inner snapshot decode + engine install) with a
   512MiB advertised length cap; it is only available after a compaction has produced
@@ -264,18 +396,18 @@ only by restoring a fresh backup from the new primary as a standby.
   so commits pause during that window. Full physical-backup streaming is not implemented.
 - **Compacted log base**: compaction advances `base_index`/`base_lsn` and drops covered
   log entries. A standby behind that base gets the snapshot when available; if no
-  snapshot exists (e.g. immediately after promotion), it still needs an offline backup
-  restore. Snapshot files/state are validated fail-closed on startup; corrupt snapshots
+  snapshot exists (e.g. immediately after manual operator promotion), it still needs an
+  offline backup restore. Snapshot files/state are validated fail-closed on startup; corrupt snapshots
   refuse startup/install.
-- **Encrypted data directories rejected with HA**: `axion serve` rejects
-  `data_key_file`/`data_key_env` together with `--ha-*`. Exact blockers: HA state, log,
-  and snapshot files are written directly with `std::fs` in the data directory and
-  bypass `EncryptedEnv`, so `.axion-ha-log`/`.axion-ha-snapshot` would hold plaintext raw
-  WAL payloads and state snapshots at rest; additionally primary raw-WAL-tail recovery
-  scans `.wal.*` files directly and cannot read `AXEF`-encrypted WAL files. A separate
-  HA state directory would not fix payload confidentiality. Enabling requires encrypting
-  HA log/snapshot payloads with the data key and routing recovery through the
-  environment abstraction.
+- **Encrypted data directories rejected with HA (still a blocker)**: `axion serve`
+  rejects `data_key_file`/`data_key_env` together with `--ha-*`, including auto-election
+  mode. Exact blockers: HA state, log, snapshot, and lease metadata files are written
+  directly with `std::fs` in the data directory and bypass `EncryptedEnv`, so
+  `.axion-ha-log`/`.axion-ha-snapshot` would hold plaintext raw WAL payloads and state
+  snapshots at rest; additionally primary raw-WAL-tail recovery scans `.wal.*` files
+  directly and cannot read `AXEF`-encrypted WAL files. HA TLS/mTLS protects RPCs in
+  transit, not data at rest. Enabling requires encrypting HA log/snapshot payloads with
+  the data key and routing recovery through the environment abstraction.
 - **TLS trust model**: TLS/mTLS is fail-closed with a single CA PEM per node and no
   system-root fallback, CRL/OCSP revocation, or separate server/client CA fields. In
   `ha_tls_require=false` mode the server still verifies any presented client certificate
@@ -283,10 +415,11 @@ only by restoring a fresh backup from the new primary as a standby.
   `ha_tls_require=true` mandates CA-signed client certificates on every connection and a
   client identity on outbound RPCs. Tokens are separate shared secrets; use long random
   tokens and restrictive file permissions.
-- **Read-only standby semantics** are implemented at the SQL frontend for configured
-  PgServer modes; direct library callers must not open a standby engine for writes. A
-  stale isolated old primary can still serve stale reads until it is fenced by a write
-  failure, a vote, or peer probe; writes are never acknowledged without quorum.
+- **Read-only standby semantics** are implemented at the SQL frontend/RBAC classifier
+  and dynamic HA hook; direct library callers must not open a standby engine for writes.
+  A stale isolated old primary can still serve stale reads only while it is not fenced;
+  auto primaries fence on lease expiry even without a write, and writes are never
+  acknowledged without quorum + an active leader lease.
 - Commit latency includes local WAL fsync + network round trip + standby apply/fsync;
   the engine mutex is held while waiting for quorum so reads on the primary block
   during that window. Standby replication sessions poll for ACKs with a short read

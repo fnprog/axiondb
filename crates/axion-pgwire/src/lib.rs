@@ -67,6 +67,18 @@ pub trait HaReplicationHook: Send + Sync {
         Ok(())
     }
 
+    /// Dynamic read-only role (auto standby before winning election). Read-only
+    /// SQL is still allowed; mutating SQL is rejected with SQLSTATE 42501.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Optional read-consistency guard run before SQL execution (for example a
+    /// bounded-staleness standby read check). Runs outside the engine mutex.
+    fn check_read(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Synchronously replicate exact WAL frames and wait for the configured quorum.
     fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String>;
 }

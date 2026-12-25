@@ -182,6 +182,11 @@ pub struct ServeConfig {
     pub ha_tls_server_name: Option<String>,
     pub ha_compact_after_entries: Option<u64>,
     pub ha_compact_after_bytes: Option<u64>,
+    pub ha_auto_election: bool,
+    pub ha_election_timeout_ms: Option<u64>,
+    pub ha_heartbeat_interval_ms: Option<u64>,
+    pub ha_leader_lease_ms: Option<u64>,
+    pub ha_read_max_staleness_ms: Option<u64>,
     /// CLI-only path of the startup config file, if any (never read from JSON).
     pub config_path: Option<PathBuf>,
     /// CLI-only original `serve` args used to re-read the same config on SIGHUP.
@@ -315,6 +320,11 @@ impl Default for ServeConfig {
             ha_tls_server_name: None,
             ha_compact_after_entries: None,
             ha_compact_after_bytes: None,
+            ha_auto_election: false,
+            ha_election_timeout_ms: None,
+            ha_heartbeat_interval_ms: None,
+            ha_leader_lease_ms: None,
+            ha_read_max_staleness_ms: None,
             config_path: None,
             reload_args: None,
         }
@@ -1083,6 +1093,19 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "ha_compact_after_bytes" => {
                 cfg.ha_compact_after_bytes = Some(json_u64(&value, &key)?)
             }
+            "ha_auto_election" => cfg.ha_auto_election = json_bool(&value, &key)?,
+            "ha_election_timeout_ms" => {
+                cfg.ha_election_timeout_ms = Some(json_u64(&value, &key)?)
+            }
+            "ha_heartbeat_interval_ms" => {
+                cfg.ha_heartbeat_interval_ms = Some(json_u64(&value, &key)?)
+            }
+            "ha_leader_lease_ms" => {
+                cfg.ha_leader_lease_ms = Some(json_u64(&value, &key)?)
+            }
+            "ha_read_max_staleness_ms" => {
+                cfg.ha_read_max_staleness_ms = Some(json_u64(&value, &key)?)
+            }
             "online_backup_cipher" => {
                 cfg.online_backup_cipher = Some(json_string(&value, &key)?)
             }
@@ -1678,6 +1701,31 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 let val = require_value(args, &mut i, "--ha-compact-after-bytes")?;
                 cfg.ha_compact_after_bytes = Some(val.parse::<u64>().map_err(|_| {
                     format!("invalid --ha-compact-after-bytes value: {val}")
+                })?);
+            }
+            "--ha-auto-election" => cfg.ha_auto_election = true,
+            "--ha-election-timeout-ms" => {
+                let val = require_value(args, &mut i, "--ha-election-timeout-ms")?;
+                cfg.ha_election_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-election-timeout-ms value: {val}")
+                })?);
+            }
+            "--ha-heartbeat-interval-ms" => {
+                let val = require_value(args, &mut i, "--ha-heartbeat-interval-ms")?;
+                cfg.ha_heartbeat_interval_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-heartbeat-interval-ms value: {val}")
+                })?);
+            }
+            "--ha-leader-lease-ms" => {
+                let val = require_value(args, &mut i, "--ha-leader-lease-ms")?;
+                cfg.ha_leader_lease_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-leader-lease-ms value: {val}")
+                })?);
+            }
+            "--ha-read-max-staleness-ms" => {
+                let val = require_value(args, &mut i, "--ha-read-max-staleness-ms")?;
+                cfg.ha_read_max_staleness_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid --ha-read-max-staleness-ms value: {val}")
                 })?);
             }
             "--online-backup-cipher" => {
@@ -3075,7 +3123,12 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
         || cfg.ha_tls_client_key.is_some()
         || cfg.ha_tls_server_name.is_some()
         || cfg.ha_compact_after_entries.is_some()
-        || cfg.ha_compact_after_bytes.is_some();
+        || cfg.ha_compact_after_bytes.is_some()
+        || cfg.ha_auto_election
+        || cfg.ha_election_timeout_ms.is_some()
+        || cfg.ha_heartbeat_interval_ms.is_some()
+        || cfg.ha_leader_lease_ms.is_some()
+        || cfg.ha_read_max_staleness_ms.is_some();
     if !requested {
         return Ok(None);
     }
@@ -3088,13 +3141,13 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     let role_text = cfg
         .ha_role
         .as_deref()
-        .ok_or_else(|| "HA requires ha_role (primary|standby)".to_string())?;
+        .ok_or_else(|| "HA requires ha_role (primary|standby or auto with auto_election)".to_string())?;
     let role = match role_text {
         "primary" => HaRole::Primary {
             promote: cfg.ha_promote,
             force_promote: cfg.ha_force_promote,
         },
-        "standby" => {
+        "standby" | "auto" => {
             if cfg.ha_promote || cfg.ha_force_promote {
                 return Err("ha_promote/ha_force_promote require ha_role=primary".to_string());
             }
@@ -3102,10 +3155,14 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
         }
         other => {
             return Err(format!(
-                "invalid ha_role {other:?} (expected primary or standby)"
+                "invalid ha_role {other:?} (expected primary, standby, or auto)"
             ))
         }
     };
+    let auto_election = cfg.ha_auto_election || role_text == "auto";
+    if role_text == "auto" && !auto_election {
+        return Err("ha_role=auto requires ha_auto_election=true".to_string());
+    }
     if cfg.ha_force_promote && !cfg.ha_promote {
         return Err("ha_force_promote requires ha_promote".to_string());
     }
@@ -3166,6 +3223,20 @@ fn prepare_ha_config(cfg: &ServeConfig, data_key: Option<&CryptoKey>) -> Result<
     }
     if let Some(v) = cfg.ha_compact_after_bytes {
         ha.compact_after_bytes = v;
+    }
+    ha.auto_election = auto_election;
+    ha.election_timeout = Duration::from_millis(
+        cfg.ha_election_timeout_ms.unwrap_or(1_500).max(1),
+    );
+    ha.heartbeat_interval = Duration::from_millis(
+        cfg.ha_heartbeat_interval_ms.unwrap_or(100).max(1),
+    );
+    ha.leader_lease = Duration::from_millis(cfg.ha_leader_lease_ms.unwrap_or(800).max(1));
+    ha.read_max_staleness = cfg
+        .ha_read_max_staleness_ms
+        .map(|v| Duration::from_millis(v.max(1)));
+    if ha.read_max_staleness.is_some() && matches!(ha.role, HaRole::Primary { .. }) {
+        return Err("ha_read_max_staleness_ms applies to a standby/auto standby, not ha_role=primary".to_string());
     }
     axion_ha::validate_quorum(&ha).map_err(|e| e.to_string())?;
     ha.tls_settings()
@@ -3527,6 +3598,11 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(ha_tls_server_name);
     check_immutable!(ha_compact_after_entries);
     check_immutable!(ha_compact_after_bytes);
+    check_immutable!(ha_auto_election);
+    check_immutable!(ha_election_timeout_ms);
+    check_immutable!(ha_heartbeat_interval_ms);
+    check_immutable!(ha_leader_lease_ms);
+    check_immutable!(ha_read_max_staleness_ms);
     if changed.is_empty() {
         Ok(())
     } else {
@@ -3665,6 +3741,28 @@ mod shutdown_signal {
     }
 }
 
+struct HaStandbyHook {
+    standby: Arc<HaStandby>,
+}
+
+impl axion_pgwire::HaReplicationHook for HaStandbyHook {
+    fn check_fenced(&self) -> Result<(), String> {
+        self.standby.check_fenced().map_err(|e| e.to_string())
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.standby.is_read_only()
+    }
+
+    fn check_read(&self) -> Result<(), String> {
+        self.standby.check_read().map_err(|e| e.to_string())
+    }
+
+    fn replicate(&self, frames: &[axion_storage::WalFrame]) -> Result<(), String> {
+        self.standby.replicate_frames(frames).map_err(|e| e.to_string())
+    }
+}
+
 struct HaPrimaryHook {
     primary: Arc<HaPrimary>,
 }
@@ -3699,38 +3797,82 @@ where
             .map_err(|e| format!("failed to open TableEngine: {e}"))?,
     ));
     let mut ha_primary: Option<Arc<HaPrimary>> = None;
-    let mut ha_standby: Option<HaStandby> = None;
+    let mut ha_standby: Option<Arc<HaStandby>> = None;
     let mut ha_description = String::new();
     if let Some(ha_cfg) = ha {
         match &ha_cfg.role {
             HaRole::Primary { .. } => {
-                let primary = Arc::new(
-                    HaPrimary::start(Arc::clone(&engine), ha_cfg.clone())
-                        .map_err(|e| format!("failed to start HA primary: {e}"))?,
-                );
-                ha_description = format!(
-                    "ha=primary node={} ha_listen={} epoch={} tls={}",
-                    ha_cfg.node_id,
-                    primary.local_addr(),
-                    primary.status().epoch,
-                    ha_cfg.tls_settings().enabled()
-                );
-                pg_config = pg_config.with_ha_hook(Arc::new(HaPrimaryHook {
-                    primary: Arc::clone(&primary),
-                }));
-                ha_primary = Some(primary);
+                match HaPrimary::start(Arc::clone(&engine), ha_cfg.clone()) {
+                    Ok(primary) => {
+                        let primary = Arc::new(primary);
+                        ha_description = format!(
+                            "ha=primary node={} ha_listen={} epoch={} auto_election={} tls={}",
+                            ha_cfg.node_id,
+                            primary.local_addr(),
+                            primary.status().epoch,
+                            ha_cfg.auto_election,
+                            ha_cfg.tls_settings().enabled()
+                        );
+                        pg_config = pg_config.with_ha_hook(Arc::new(HaPrimaryHook {
+                            primary: Arc::clone(&primary),
+                        }));
+                        ha_primary = Some(primary);
+                    }
+                    Err(err)
+                        if ha_cfg.auto_election
+                            && matches!(
+                                err,
+                                axion_ha::HaError::Fenced(_) | axion_ha::HaError::Quorum(_)
+                            ) =>
+                    {
+                        eprintln!(
+                            "axion serve: old primary is stale/fenced ({err}); rejoining as read-only auto standby"
+                        );
+                        let mut standby_cfg = ha_cfg.clone();
+                        standby_cfg.role = HaRole::Standby;
+                        let standby = Arc::new(
+                            HaStandby::start(Arc::clone(&engine), standby_cfg)
+                                .map_err(|e| format!("failed to start HA standby: {e}"))?,
+                        );
+                        ha_description = format!(
+                            "ha=standby node={} ha_listen={} epoch={} read_only=true auto_election={} tls={}",
+                            ha_cfg.node_id,
+                            standby.local_addr(),
+                            standby.status().epoch,
+                            ha_cfg.auto_election,
+                            ha_cfg.tls_settings().enabled()
+                        );
+                        pg_config = pg_config.with_ha_hook(Arc::new(HaStandbyHook {
+                            standby: Arc::clone(&standby),
+                        }));
+                        ha_standby = Some(standby);
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to start HA primary: {err}"));
+                    }
+                }
             }
             HaRole::Standby => {
-                let standby = HaStandby::start(Arc::clone(&engine), ha_cfg.clone())
-                    .map_err(|e| format!("failed to start HA standby: {e}"))?;
+                let standby = Arc::new(
+                    HaStandby::start(Arc::clone(&engine), ha_cfg.clone())
+                        .map_err(|e| format!("failed to start HA standby: {e}"))?,
+                );
                 ha_description = format!(
-                    "ha=standby node={} ha_listen={} epoch={} read_only=true tls={}",
+                    "ha=standby node={} ha_listen={} epoch={} read_only={} auto_election={} tls={}",
                     ha_cfg.node_id,
                     standby.local_addr(),
                     standby.status().epoch,
+                    standby.is_read_only(),
+                    ha_cfg.auto_election,
                     ha_cfg.tls_settings().enabled()
                 );
-                pg_config = pg_config.with_read_only(true);
+                if ha_cfg.auto_election || ha_cfg.read_max_staleness.is_some() {
+                    pg_config = pg_config.with_ha_hook(Arc::new(HaStandbyHook {
+                        standby: Arc::clone(&standby),
+                    }));
+                } else {
+                    pg_config = pg_config.with_read_only(true);
+                }
                 ha_standby = Some(standby);
             }
         }
@@ -5888,6 +6030,66 @@ mod tests {
         ));
         assert_eq!(ha_json.compact_after_entries, 7);
         assert_eq!(ha_json.compact_after_bytes, 4096);
+
+        // Auto-election/lease/read-staleness flags and JSON keys parse.
+        let auto_args: Vec<String> = [
+            "--addr", "127.0.0.1:0",
+            "--ha-role", "standby",
+            "--ha-node-id", "b",
+            "--ha-listen", "127.0.0.1:7001",
+            "--ha-peer", "a=127.0.0.1:7000",
+            "--ha-peer", "b=127.0.0.1:7001",
+            "--ha-peer", "c=127.0.0.1:7002",
+            "--ha-auto-election",
+            "--ha-election-timeout-ms", "900",
+            "--ha-heartbeat-interval-ms", "100",
+            "--ha-leader-lease-ms", "500",
+            "--ha-read-max-staleness-ms", "250",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed_auto = parse_serve_args(&auto_args).unwrap();
+        assert!(parsed_auto.ha_auto_election);
+        assert_eq!(parsed_auto.ha_election_timeout_ms, Some(900));
+        assert_eq!(parsed_auto.ha_heartbeat_interval_ms, Some(100));
+        assert_eq!(parsed_auto.ha_leader_lease_ms, Some(500));
+        assert_eq!(parsed_auto.ha_read_max_staleness_ms, Some(250));
+        let ha_auto = prepare_ha_config(&parsed_auto, None).unwrap().unwrap();
+        assert!(ha_auto.auto_election);
+        assert_eq!(ha_auto.election_timeout, Duration::from_millis(900));
+        assert_eq!(ha_auto.heartbeat_interval, Duration::from_millis(100));
+        assert_eq!(ha_auto.leader_lease, Duration::from_millis(500));
+        assert_eq!(ha_auto.read_max_staleness, Some(Duration::from_millis(250)));
+
+        let auto_json = r#"{"ha_role":"standby","ha_node_id":"b","ha_listen":"127.0.0.1:7001","ha_peers":["a=127.0.0.1:7000","b=127.0.0.1:7001","c=127.0.0.1:7002"],"ha_auto_election":true,"ha_election_timeout_ms":1200,"ha_heartbeat_interval_ms":100,"ha_leader_lease_ms":600,"ha_read_max_staleness_ms":300}"#;
+        let parsed_auto_json = parse_config_json(auto_json).unwrap();
+        let ha_auto_json = prepare_ha_config(&parsed_auto_json, None).unwrap().unwrap();
+        assert!(ha_auto_json.auto_election);
+        assert_eq!(ha_auto_json.election_timeout, Duration::from_millis(1200));
+        assert_eq!(ha_auto_json.leader_lease, Duration::from_millis(600));
+        assert_eq!(ha_auto_json.read_max_staleness, Some(Duration::from_millis(300)));
+
+        // 2-node auto election is rejected (needs external arbiter/operator fence).
+        let mut two_node_auto = parsed_auto.clone();
+        two_node_auto.ha_peers.pop();
+        let err = prepare_ha_config(&two_node_auto, None).unwrap_err();
+        assert!(err.contains("3 voters"), "{err}");
+        assert!(err.contains("arbiter") || err.contains("force-promote"), "{err}");
+
+        // Unsafe lease/timeout relation is rejected.
+        let mut bad_timeouts = parsed_auto.clone();
+        bad_timeouts.ha_election_timeout_ms = Some(200);
+        bad_timeouts.ha_leader_lease_ms = Some(500);
+        let err = prepare_ha_config(&bad_timeouts, None).unwrap_err();
+        assert!(err.contains("election_timeout_ms"), "{err}");
+
+        // ha_role=auto implies auto_election.
+        let mut alias = parsed_auto.clone();
+        alias.ha_role = Some("auto".into());
+        alias.ha_auto_election = false;
+        let ha_alias = prepare_ha_config(&alias, None).unwrap().unwrap();
+        assert!(ha_alias.auto_election);
 
         // HA TLS flags parse and build with valid PEM; partial/bad config fails closed.
         let dir = TempDir::new("ha-tls");

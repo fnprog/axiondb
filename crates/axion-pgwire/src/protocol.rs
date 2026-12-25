@@ -753,12 +753,16 @@ fn ha_precheck(
     read_only: bool,
     sql: &str,
 ) -> Result<(), SchemaError> {
-    if read_only {
+    let effective_read_only =
+        read_only || hook.as_ref().is_some_and(|h| h.is_read_only());
+    if effective_read_only {
         crate::auth::check_sql_read_only(sql)
             .map_err(SchemaError::PermissionDenied)?;
     }
     if let Some(hook) = hook {
         hook.check_fenced()
+            .map_err(SchemaError::PermissionDenied)?;
+        hook.check_read()
             .map_err(SchemaError::PermissionDenied)?;
     }
     Ok(())
@@ -1070,7 +1074,9 @@ fn committer_loop<E>(
         ]);
 
         let any_search = jobs.iter().any(|job| is_search_sql(&job.sql));
-        if !read_only {
+        let batch_read_only =
+            read_only || ha_hook.as_ref().is_some_and(|h| h.is_read_only());
+        if !batch_read_only {
             if let Some(hook) = &ha_hook {
                 if let Err(msg) = hook.check_fenced() {
                     let err = SchemaError::PermissionDenied(msg);
@@ -1083,14 +1089,23 @@ fn committer_loop<E>(
                 }
             }
         }
+        let read_prechecks = if batch_read_only {
+            Some(
+                jobs.iter()
+                    .map(|job| ha_precheck(&ha_hook, true, &job.sql))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
         let outcome = match engine.lock() {
             Ok(mut guard) => {
-                if read_only {
+                if batch_read_only {
                     let mut per_job = Vec::with_capacity(jobs.len());
                     let mut statuses = Vec::with_capacity(jobs.len());
-                    for job in &jobs {
-                        if let Err(err) = ha_precheck(&ha_hook, true, &job.sql) {
-                            per_job.push(Err(err));
+                    for (idx, job) in jobs.iter().enumerate() {
+                        if let Some(Err(err)) = read_prechecks.as_ref().map(|p| &p[idx]) {
+                            per_job.push(Err(err.clone()));
                             statuses.push(b'I');
                             continue;
                         }

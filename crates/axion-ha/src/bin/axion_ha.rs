@@ -141,7 +141,7 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         tls.as_ref(),
     )?;
     println!(
-        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} log_entries={} log_bytes={} compactions={} snapshot_index={} snapshot_lsn={} last_error={:?}",
+        "node_id={} role={} epoch={} fenced={} fenced_reason={:?} force_single={} base_index={} base_lsn={} last_index={} last_log_epoch={} local_lsn={} applied_index={} applied_lsn={} log_entries={} log_bytes={} compactions={} snapshot_index={} snapshot_lsn={} read_only={} auto_election={} lease_valid={} lease_epoch={} lease_expires_in_ms={} primary_last_index={} primary_last_lsn={} primary_contact_age_ms={:?} lag_entries={} elections_started={} failovers={} last_error={:?}",
         status.node_id,
         status.role_str(),
         status.epoch,
@@ -153,11 +153,24 @@ fn run_status(args: &[String]) -> Result<(), HaError> {
         status.last_index,
         status.last_log_epoch,
         status.local_lsn,
+        status.applied_index,
+        status.applied_lsn,
         status.log_entries,
         status.log_bytes,
         status.compactions,
         status.snapshot_index,
         status.snapshot_lsn,
+        status.read_only,
+        status.auto_election,
+        status.lease_valid,
+        status.lease_epoch,
+        status.lease_expires_in_ms,
+        status.primary_last_index,
+        status.primary_last_lsn,
+        status.primary_contact_age_ms,
+        status.lag_entries,
+        status.elections_started,
+        status.failovers,
         status.last_error
     );
     Ok(())
@@ -190,7 +203,7 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
     let st = state::load_state(&data_dir)?
         .ok_or_else(|| HaError::Corrupt(format!("no HA state in {}", data_dir.display())))?;
     println!(
-        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} snapshot={:?} pending={:?}",
+        "node_id={} role={} epoch={} voted_for={:?} fenced_primary={} force_single={} base_index={} base_lsn={} base_log_epoch={} last_index={} last_log_epoch={} local_lsn={} compactions={} lease_epoch={} lease_expires_at_ms={} snapshot={:?} pending={:?}",
         st.node_id,
         if st.role == state::ROLE_PRIMARY { "primary" } else if st.role == state::ROLE_STANDBY { "standby" } else { "unknown" },
         st.epoch,
@@ -204,6 +217,8 @@ fn run_state(args: &[String]) -> Result<(), HaError> {
         st.last_log_epoch,
         st.local_lsn,
         st.compactions,
+        st.lease_epoch,
+        st.lease_expires_at_ms,
         st.snapshot,
         st.pending
     );

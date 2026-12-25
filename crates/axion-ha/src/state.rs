@@ -17,7 +17,7 @@ pub const LOG_FILE_NAME: &str = ".axion-ha-log";
 pub const SNAPSHOT_FILE_NAME: &str = ".axion-ha-snapshot";
 
 const STATE_MAGIC: u32 = 0x4158_4841; // AXHA
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const LOG_MAGIC: u32 = 0x4158_484C; // AXHL
 const LOG_VERSION: u32 = 1;
 const SNAPSHOT_MAGIC: u32 = 0x4158_4853; // AXHS
@@ -62,6 +62,11 @@ pub struct NodeState {
     pub pending: Option<PendingApply>,
     pub snapshot: Option<SnapshotMeta>,
     pub compactions: u64,
+    /// Term/epoch for which a leader lease was last durably recorded.
+    pub lease_epoch: u64,
+    /// Wall-clock lease expiry recorded for diagnostics/restart fencing.
+    /// Restart always reacquires leadership/quorum before writing.
+    pub lease_expires_at_ms: u64,
 }
 
 impl NodeState {
@@ -82,6 +87,8 @@ impl NodeState {
             pending: None,
             snapshot: None,
             compactions: 0,
+            lease_epoch: 0,
+            lease_expires_at_ms: 0,
         }
     }
 }
@@ -193,6 +200,8 @@ fn encode_state(state: &NodeState) -> Vec<u8> {
         None => body.push(0),
     }
     put_u64(&mut body, state.compactions);
+    put_u64(&mut body, state.lease_epoch);
+    put_u64(&mut body, state.lease_expires_at_ms);
     let crc = crc32c(&body);
     put_u32(&mut body, crc);
     body
@@ -256,6 +265,11 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
     } else {
         (None, 0)
     };
+    let (lease_epoch, lease_expires_at_ms) = if version >= 3 {
+        (c.u64()?, c.u64()?)
+    } else {
+        (0, 0)
+    };
     c.finish()?;
     Ok(NodeState {
         node_id,
@@ -273,6 +287,8 @@ fn decode_state(bytes: &[u8]) -> Result<NodeState, HaError> {
         pending,
         snapshot,
         compactions,
+        lease_epoch,
+        lease_expires_at_ms,
     })
 }
 

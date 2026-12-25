@@ -3,13 +3,14 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
 
 pub const MSG_JOIN: u8 = 0x01;
 pub const MSG_VOTE: u8 = 0x02;
 pub const MSG_STATUS: u8 = 0x03;
 pub const MSG_ACK: u8 = 0x04;
+pub const MSG_HEARTBEAT: u8 = 0x05;
 pub const MSG_HELLO_OK: u8 = 0x81;
 pub const MSG_ENTRY: u8 = 0x82;
 pub const MSG_VOTE_OK: u8 = 0x83;
@@ -374,6 +375,44 @@ pub fn decode_ack(body: &[u8]) -> Result<AckFrame, String> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeartbeatFrame {
+    pub epoch: u64,
+    pub leader_id: String,
+    pub last_index: u64,
+    pub last_log_epoch: u64,
+    pub local_lsn: u64,
+}
+
+pub fn encode_heartbeat(h: &HeartbeatFrame) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut e = Enc(&mut b);
+    e.u16(PROTOCOL_VERSION);
+    e.u64(h.epoch);
+    e.str(&h.leader_id);
+    e.u64(h.last_index);
+    e.u64(h.last_log_epoch);
+    e.u64(h.local_lsn);
+    b
+}
+
+pub fn decode_heartbeat(body: &[u8]) -> Result<HeartbeatFrame, String> {
+    let mut d = Dec::new(body);
+    let ver = d.u16()?;
+    if ver != PROTOCOL_VERSION {
+        return Err(format!("unsupported HA protocol version {ver}"));
+    }
+    let h = HeartbeatFrame {
+        epoch: d.u64()?,
+        leader_id: d.str()?,
+        last_index: d.u64()?,
+        last_log_epoch: d.u64()?,
+        local_lsn: d.u64()?,
+    };
+    d.finish()?;
+    Ok(h)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeStatus {
     pub node_id: String,
     pub role: u8,
@@ -392,6 +431,19 @@ pub struct NodeStatus {
     pub compactions: u64,
     pub snapshot_index: u64,
     pub snapshot_lsn: u64,
+    pub read_only: bool,
+    pub auto_election: bool,
+    pub applied_index: u64,
+    pub applied_lsn: u64,
+    pub primary_last_index: u64,
+    pub primary_last_lsn: u64,
+    pub primary_contact_age_ms: Option<u64>,
+    pub lag_entries: u64,
+    pub lease_valid: bool,
+    pub lease_epoch: u64,
+    pub lease_expires_in_ms: u64,
+    pub elections_started: u64,
+    pub failovers: u64,
 }
 
 impl NodeStatus {
@@ -426,6 +478,25 @@ pub fn encode_status_reply(s: &NodeStatus) -> Vec<u8> {
     e.u64(s.compactions);
     e.u64(s.snapshot_index);
     e.u64(s.snapshot_lsn);
+    e.u8(if s.read_only { 1 } else { 0 });
+    e.u8(if s.auto_election { 1 } else { 0 });
+    e.u64(s.applied_index);
+    e.u64(s.applied_lsn);
+    e.u64(s.primary_last_index);
+    e.u64(s.primary_last_lsn);
+    match s.primary_contact_age_ms {
+        Some(age) => {
+            e.u8(1);
+            e.u64(age);
+        }
+        None => e.u8(0),
+    }
+    e.u64(s.lag_entries);
+    e.u8(if s.lease_valid { 1 } else { 0 });
+    e.u64(s.lease_epoch);
+    e.u64(s.lease_expires_in_ms);
+    e.u64(s.elections_started);
+    e.u64(s.failovers);
     b
 }
 
@@ -449,6 +520,23 @@ pub fn decode_status_reply(body: &[u8]) -> Result<NodeStatus, String> {
         compactions: d.u64()?,
         snapshot_index: d.u64()?,
         snapshot_lsn: d.u64()?,
+        read_only: d.u8()? != 0,
+        auto_election: d.u8()? != 0,
+        applied_index: d.u64()?,
+        applied_lsn: d.u64()?,
+        primary_last_index: d.u64()?,
+        primary_last_lsn: d.u64()?,
+        primary_contact_age_ms: if d.u8()? == 1 {
+            Some(d.u64()?)
+        } else {
+            None
+        },
+        lag_entries: d.u64()?,
+        lease_valid: d.u8()? != 0,
+        lease_epoch: d.u64()?,
+        lease_expires_in_ms: d.u64()?,
+        elections_started: d.u64()?,
+        failovers: d.u64()?,
     };
     d.finish()?;
     Ok(s)
