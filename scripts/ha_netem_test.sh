@@ -38,7 +38,21 @@ if [[ "$(id -u)" -ne 0 ]]; then
   skip "requires root for tc netem; run unprivileged 'cargo test -p axion-cli --test ha_process' for the process-level HA test"
 fi
 command -v tc >/dev/null 2>&1 || skip "tc (iproute2) is not installed"
+command -v ip >/dev/null 2>&1 || skip "ip (iproute2) is not installed"
 command -v cargo >/dev/null 2>&1 || skip "cargo is not installed"
+
+LOOPBACK_WAS_UP=1
+if ! ip link show lo 2>/dev/null | grep -q 'state UP'; then
+  LOOPBACK_WAS_UP=0
+  ip link set lo up 2>/dev/null || skip "cannot bring loopback up"
+fi
+cleanup() {
+  tc qdisc del dev lo root netem >/dev/null 2>&1 || true
+  if [[ "$LOOPBACK_WAS_UP" -eq 0 ]]; then
+    ip link set lo down >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
 
 current_qdisc="$(tc qdisc show dev lo 2>/dev/null || true)"
 if ! grep -Eq 'qdisc (noqueue|pfifo_fast|fq_codel|noop) ' <<<"$current_qdisc"; then
@@ -48,11 +62,6 @@ fi
 echo "ha_netem_test: building before installing netem on lo"
 cargo build -p axion-cli
 cargo test -p axion-cli --test ha_process --no-run
-
-cleanup() {
-  tc qdisc del dev lo root netem >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 
 if ! tc qdisc add dev lo root netem delay 5ms 2ms loss 1% reorder 1% 2>/dev/null; then
   skip "tc could not add netem on lo (missing CAP_NET_ADMIN or kernel netem support)"
