@@ -148,6 +148,11 @@ See `TOGET.md` for reference comparisons and prioritized roadmaps (Qdrant, Meili
 - [x] Catalog-persisted SQL AFTER row triggers (`CREATE [OR REPLACE] TRIGGER [IF NOT EXISTS]`, `DROP TRIGGER`, `SHOW TRIGGERS`, `:NEW`/`:OLD` substitution, RLS propagation, deterministic order, recursion guard) and direct-engine DML firing
 - [x] Catalog-persisted SQL scalar UDFs (`CREATE/DROP FUNCTION`, `SHOW FUNCTIONS`, `$n`/named parameters, recursion guard, type/arity validation) and stored generated columns (`GENERATED ALWAYS AS (...) STORED`) with SQL write rejection and ALTER support
 - [x] Unified schema encoding v8 (v1-v7 decode + legacy fingerprint compatibility across composite/FK/generated/default/check/valid-time layouts)
+- [x] SQL `UPDATE ... SET col = <expression>` with column references/arithmetic/`CASE`/`CAST`/scalar functions/scalar subqueries, preserving CHECK/FK/generated columns/triggers/RLS/history/CDC/indexes and transactions
+- [x] SQL aggregate expressions (`SUM(x)+1`, `COUNT(*)*2`, `COALESCE(SUM(x),0)`, CAST/CASE/scalar functions and CASE inside aggregate arguments) across SELECT/HAVING/ORDER BY, GROUP BY, joins, aliases, and LIMIT/OFFSET
+- [x] SQL scalar subqueries in SELECT projection and `UPDATE ... SET` (uncorrelated/correlated, zero-row NULL and multi-row/multi-column error semantics, CTE/RLS contexts)
+- [x] Self-referential foreign keys (own PK/UNIQUE validation, batch/self-cycle inserts, `ON DELETE`/`ON UPDATE` actions with cycle guards, `ALTER TABLE ADD FOREIGN KEY`, `TRUNCATE`/`DROP TABLE`, persistence)
+- [ ] `COLLATE NOCASE` / case-insensitive text comparison, ordering, uniqueness, and index semantics remain unsupported (documented limitation; portable `LOWER()`/`UPPER()` workarounds)
 - [x] SQL conformance/differential oracle suite and fault-injected SimEnv SQL recovery DST tests
 - [x] Cascades-style optimizer framework (`optimizer.rs`: memo/groups/rules/cost) with 3VL constant folding, predicate normalization/pushdown, join reordering, projection-pruning report, `EmptyResult`, `EXPLAIN VERBOSE`, and optimized-vs-disabled execution helper
 - [x] Persisted column statistics (`ANALYZE`, `SHOW STATS`, nulls/NDV/min/max/histograms/MCV/width) with WAL persistence, DDL/DML invalidation, and stats-aware planner selectivity/index costs

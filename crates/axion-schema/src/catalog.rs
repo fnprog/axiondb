@@ -2356,7 +2356,6 @@ impl<E: Environment> TableEngine<E> {
                     fk.name
                 )));
             }
-            self.validate_foreign_key(name, &columns, &fk)?;
             normalized_fks.push(fk);
         }
         if let Some(valid_time) = &valid_time {
@@ -2426,7 +2425,7 @@ impl<E: Environment> TableEngine<E> {
             next_index_id += 1;
         }
 
-        let schema = TableSchema {
+        let mut schema = TableSchema {
             id: table_id,
             name: name.to_string(),
             columns,
@@ -2434,9 +2433,13 @@ impl<E: Environment> TableEngine<E> {
             indexes,
             next_index_id,
             checks: normalized_checks,
-            foreign_keys: normalized_fks,
+            foreign_keys: Vec::new(),
             valid_time,
         };
+        for fk in &normalized_fks {
+            self.validate_foreign_key(name, &schema.columns, fk, Some(&schema))?;
+        }
+        schema.foreign_keys = normalized_fks;
         for idx in 0..schema.columns.len() {
             if schema.columns[idx].generated.is_some() {
                 crate::sql::validate_generated_column(self, &schema, idx)?;
@@ -3103,6 +3106,7 @@ impl<E: Environment> TableEngine<E> {
         table: &str,
         columns: &[ColumnDef],
         fk: &ForeignKeyDef,
+        self_schema: Option<&TableSchema>,
     ) -> Result<(), SchemaError> {
         let child_names: Vec<&str> = fk.all_columns().collect();
         let ref_names: Vec<&str> = fk.all_ref_columns().collect();
@@ -3130,11 +3134,6 @@ impl<E: Environment> TableEngine<E> {
                 )));
             }
         }
-        if fk.ref_table == table {
-            return Err(SchemaError::ParseError(
-                "self-referential foreign keys are not supported".to_string(),
-            ));
-        }
         let child_indices: Vec<usize> = child_names
             .iter()
             .map(|name| {
@@ -3144,7 +3143,19 @@ impl<E: Environment> TableEngine<E> {
                     .ok_or_else(|| SchemaError::ColumnNotFound((*name).to_string()))
             })
             .collect::<Result<_, _>>()?;
-        let parent = self.get_table(&fk.ref_table)?;
+        let fetched_parent;
+        let parent: &TableSchema = if fk.ref_table == table {
+            match self_schema {
+                Some(schema) => schema,
+                None => {
+                    fetched_parent = self.get_table(table)?;
+                    &fetched_parent
+                }
+            }
+        } else {
+            fetched_parent = self.get_table(&fk.ref_table)?;
+            &fetched_parent
+        };
         let parent_indices: Vec<usize> = ref_names
             .iter()
             .map(|name| {
@@ -3233,7 +3244,7 @@ impl<E: Environment> TableEngine<E> {
                 fk.name
             )));
         }
-        self.validate_foreign_key(table, &schema.columns, &fk)?;
+        self.validate_foreign_key(table, &schema.columns, &fk, Some(&schema))?;
         let mut updated = schema.clone();
         updated.foreign_keys.push(fk);
         for row in self.scan_schema_rows(&schema)? {
@@ -3482,6 +3493,9 @@ impl<E: Environment> TableEngine<E> {
         };
         self.ensure_mv_dependencies_not_referencing(table)?;
         for child in self.all_schemas()? {
+            if child.name == table {
+                continue;
+            }
             for fk in &child.foreign_keys {
                 if fk.ref_table == table {
                     return Err(SchemaError::ForeignKeyViolation {
@@ -4302,13 +4316,53 @@ impl<E: Environment> TableEngine<E> {
         parents: &mut BTreeMap<String, TableSchema>,
     ) -> Result<Vec<Value>, SchemaError> {
         let coerced = self.validate_row_constraints(schema, values)?;
+        self.validate_row_foreign_keys(schema, &coerced, parents, None)?;
+        Ok(coerced)
+    }
+
+    fn validate_row_foreign_keys(
+        &self,
+        schema: &TableSchema,
+        row: &[Value],
+        parents: &mut BTreeMap<String, TableSchema>,
+        self_batch: Option<&[Vec<Value>]>,
+    ) -> Result<(), SchemaError> {
         for fk in &schema.foreign_keys {
             let child_indices = resolve_fk_columns(schema, fk.all_columns(), true)?;
             let child_tuple: Vec<Value> = child_indices
                 .iter()
-                .map(|&idx| coerced[idx].clone())
+                .map(|&idx| row[idx].clone())
                 .collect();
             if child_tuple.iter().any(Value::is_null) {
+                continue;
+            }
+            if fk.ref_table == schema.name {
+                let parent_indices =
+                    resolve_fk_columns(schema, fk.all_ref_columns(), true)?;
+                let coerced_tuple: Vec<Value> = child_tuple
+                    .iter()
+                    .zip(&parent_indices)
+                    .map(|(value, &parent_idx)| {
+                        value.coerce_for_column(schema.columns[parent_idx].col_type)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let in_batch = self_batch.is_some_and(|batch| {
+                    batch.iter().any(|candidate| {
+                        let tuple: Vec<Value> = parent_indices
+                            .iter()
+                            .map(|&idx| candidate[idx].clone())
+                            .collect();
+                        tuples_equal(&tuple, &coerced_tuple)
+                    })
+                });
+                if !in_batch
+                    && !self.foreign_key_parent_exists_in(fk, schema, &child_tuple)?
+                {
+                    return Err(SchemaError::ForeignKeyViolation {
+                        table: schema.name.clone(),
+                        constraint: fk.name.clone(),
+                    });
+                }
                 continue;
             }
             if !parents.contains_key(&fk.ref_table) {
@@ -4323,7 +4377,7 @@ impl<E: Environment> TableEngine<E> {
                 });
             }
         }
-        Ok(coerced)
+        Ok(())
     }
 
     pub fn insert_row(&mut self, table: &str, values: Vec<Value>) -> Result<(), SchemaError> {
@@ -4358,13 +4412,31 @@ impl<E: Environment> TableEngine<E> {
         let has_generated = schema.columns.iter().any(|col| col.generated.is_some());
         let fast_validation =
             !has_generated && schema.checks.is_empty() && schema.valid_time.is_none();
+        let has_self_fk = schema
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.ref_table == schema.name);
         let coerced_rows = if !schema.foreign_keys.is_empty() {
             let mut parents = BTreeMap::new();
             let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                out.push(
-                    self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
-                );
+            if has_self_fk {
+                for row in rows {
+                    out.push(self.validate_row_constraints(schema, row)?);
+                }
+                for row in &out {
+                    self.validate_row_foreign_keys(
+                        schema,
+                        row,
+                        &mut parents,
+                        Some(out.as_slice()),
+                    )?;
+                }
+            } else {
+                for row in rows {
+                    out.push(
+                        self.validate_and_coerce_row_with_parents(schema, row, &mut parents)?,
+                    );
+                }
             }
             out
         } else if fast_validation {

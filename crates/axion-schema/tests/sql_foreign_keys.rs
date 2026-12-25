@@ -114,7 +114,6 @@ fn foreign_key_definition_errors_and_reopen_persistence() {
         "CREATE TABLE c2 (id INT PRIMARY KEY, pid INT REFERENCES p(missing));",
         "CREATE TABLE c3 (id INT PRIMARY KEY, code TEXT REFERENCES p(code));",
         "CREATE TABLE c4 (id INT PRIMARY KEY, code INT REFERENCES p(code));",
-        "CREATE TABLE c5 (id INT PRIMARY KEY, pid INT REFERENCES c5(id));",
         "CREATE TABLE c6 (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p(id) ON DELETE SET NULL);",
         "CREATE TABLE c7 (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE BANANA);",
     ] {

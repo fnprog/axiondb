@@ -906,9 +906,11 @@ the seeded WAL crash-recovery DST test for seeds `1, 42, 1337, 424242`.
   On this Linux host, per-statement latency was around 42–49 ms in the debug embedded loadtest
   due to the existing PGWire multi-write framing/delayed-ACK behavior, so CI should not encode
   timing expectations.
-- `sql_diff_sqlite.py` covers a non-exhaustive portable SQL subset and explicitly skips six
+- `sql_diff_sqlite.py` covers a non-exhaustive portable SQL subset and explicitly skips five
   known dialect differences (`ILIKE`, raw boolean output, typed date/timestamp literals,
-  `INTERSECT ALL`/`EXCEPT ALL`, `COLLATE NOCASE`, and scalar subqueries in `SELECT` projection).
+  `INTERSECT ALL`/`EXCEPT ALL`, and `COLLATE NOCASE`). Aggregate expressions, expression
+  `UPDATE ... SET`, scalar subqueries in projection, and self-referential foreign-key actions
+  are included in the matrix and randomized fuzzers.
 - `bench_compare.py` runs AxionDB as a single node over TCP PGWire versus in-process Python
   SQLite, does not cross-validate query results between engines, and skips PostgreSQL unless
   `--postgres-url` is supplied (there is no `--skip-postgres` flag). Generated local reports

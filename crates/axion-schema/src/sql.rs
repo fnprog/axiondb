@@ -657,6 +657,31 @@ pub(crate) enum HavingPred {
         case_insensitive: bool,
         negated: bool,
     },
+    ExprBool {
+        expr: ScalarArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AggKind {
+    CountStar,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl AggKind {
+    fn name(self) -> &'static str {
+        match self {
+            AggKind::CountStar | AggKind::Count => "count",
+            AggKind::Sum => "sum",
+            AggKind::Min => "min",
+            AggKind::Max => "max",
+            AggKind::Avg => "avg",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -798,12 +823,344 @@ pub(crate) enum ScalarArg {
         high: Box<ScalarArg>,
         negated: bool,
     },
+    Aggregate {
+        func: AggKind,
+        arg: Option<Box<ScalarArg>>,
+    },
+    Subquery(Box<Stmt>),
+}
+
+fn legacy_aggregate_window_func(func: AggKind, arg: Option<&ScalarArg>) -> Option<WindowFunc> {
+    match (func, arg) {
+        (AggKind::CountStar, None) => Some(WindowFunc::CountStar),
+        (AggKind::CountStar, Some(_))
+        | (AggKind::Count, None)
+        | (AggKind::Sum, None)
+        | (AggKind::Min, None)
+        | (AggKind::Max, None)
+        | (AggKind::Avg, None) => None,
+        (kind, Some(ScalarArg::Column(name))) => {
+            let name = name.clone();
+            Some(match kind {
+                AggKind::Count => WindowFunc::Count(name),
+                AggKind::Sum => WindowFunc::Sum(name),
+                AggKind::Min => WindowFunc::Min(name),
+                AggKind::Max => WindowFunc::Max(name),
+                AggKind::Avg => WindowFunc::Avg(name),
+                AggKind::CountStar => return None,
+            })
+        }
+        (_, Some(_)) => None,
+    }
+}
+
+fn having_pred_from_expr(expr: ScalarArg) -> HavingPred {
+    fn simple_agg(func: &AggKind, arg: Option<&ScalarArg>) -> Option<WindowFunc> {
+        legacy_aggregate_window_func(*func, arg)
+    }
+    match expr {
+        ScalarArg::LogicalAnd(..) => HavingPred::ExprBool { expr },
+        ScalarArg::Compare { left, op, right } => {
+            if let ScalarArg::Literal(val) = *right {
+                match *left {
+                    ScalarArg::Column(col) => HavingPred::Cmp { col, op, val },
+                    ScalarArg::Aggregate { func, arg } => match simple_agg(&func, arg.as_deref()) {
+                        Some(window_func) => HavingPred::AggCmp {
+                            func: window_func,
+                            op,
+                            val,
+                        },
+                        None => HavingPred::ExprBool {
+                            expr: ScalarArg::Compare {
+                                left: Box::new(ScalarArg::Aggregate { func, arg }),
+                                op,
+                                right: Box::new(ScalarArg::Literal(val)),
+                            },
+                        },
+                    },
+                    other => HavingPred::ExprBool {
+                        expr: ScalarArg::Compare {
+                            left: Box::new(other),
+                            op,
+                            right: Box::new(ScalarArg::Literal(val)),
+                        },
+                    },
+                }
+            } else {
+                HavingPred::ExprBool {
+                    expr: ScalarArg::Compare { left, op, right },
+                }
+            }
+        }
+        ScalarArg::IsNull { expr, negated } => match *expr {
+            ScalarArg::Column(col) => HavingPred::IsNull { col, negated },
+            ScalarArg::Aggregate { func, arg } => match simple_agg(&func, arg.as_deref()) {
+                Some(window_func) => HavingPred::AggIsNull {
+                    func: window_func,
+                    negated,
+                },
+                None => HavingPred::ExprBool {
+                    expr: ScalarArg::IsNull {
+                        expr: Box::new(ScalarArg::Aggregate { func, arg }),
+                        negated,
+                    },
+                },
+            },
+            other => HavingPred::ExprBool {
+                expr: ScalarArg::IsNull {
+                    expr: Box::new(other),
+                    negated,
+                },
+            },
+        },
+        ScalarArg::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => match (*expr, *pattern) {
+            (ScalarArg::Column(col), ScalarArg::Literal(Value::Text(pattern))) => {
+                HavingPred::Like {
+                    col,
+                    pattern,
+                    case_insensitive,
+                    negated,
+                }
+            }
+            (expr, pattern) => HavingPred::ExprBool {
+                expr: ScalarArg::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    case_insensitive,
+                    negated,
+                },
+            },
+        },
+        other => HavingPred::ExprBool { expr: other },
+    }
+}
+
+fn select_item_has_aggregate(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Aggregate { .. } => true,
+        SelectItem::Scalar { args, .. } => args.iter().any(scalar_arg_contains_aggregate),
+        SelectItem::Expr { expr, .. } => scalar_arg_contains_aggregate(expr),
+        SelectItem::Column { .. } | SelectItem::Window { .. } => false,
+    }
+}
+
+fn projection_has_aggregate(projection: &Projection) -> bool {
+    match projection {
+        Projection::Items(items) => items.iter().any(select_item_has_aggregate),
+        _ => false,
+    }
+}
+
+fn key_expr_has_aggregate(key: &KeyExpr) -> bool {
+    match key {
+        KeyExpr::Scalar { args, .. } => args.iter().any(scalar_arg_contains_aggregate),
+        KeyExpr::Expr(expr) => scalar_arg_contains_aggregate(expr),
+        KeyExpr::Column(_) | KeyExpr::Ordinal(_) => false,
+    }
+}
+
+fn having_pred_has_aggregate(pred: &HavingPred) -> bool {
+    match pred {
+        HavingPred::AggCmp { .. } | HavingPred::AggIsNull { .. } => true,
+        HavingPred::ExprBool { expr } => scalar_arg_contains_aggregate(expr),
+        HavingPred::Cmp { .. } | HavingPred::IsNull { .. } | HavingPred::Like { .. } => false,
+    }
+}
+
+fn select_item_output_name(item: &SelectItem) -> Option<String> {
+    match item {
+        SelectItem::Column { name, alias } => {
+            Some(alias.clone().unwrap_or_else(|| name.clone()))
+        }
+        SelectItem::Aggregate { func, alias } => {
+            Some(alias.clone().unwrap_or_else(|| func.name().to_string()))
+        }
+        SelectItem::Scalar { func, alias, .. } => {
+            Some(alias.clone().unwrap_or_else(|| func.name()))
+        }
+        SelectItem::Expr { expr, alias } => Some(
+            alias
+                .clone()
+                .unwrap_or_else(|| scalar_expr_default_name(expr)),
+        ),
+        SelectItem::Window { .. } => None,
+    }
+}
+
+fn select_item_as_scalar_expr(item: &SelectItem) -> Result<ScalarArg, SchemaError> {
+    match item {
+        SelectItem::Column { name, .. } => Ok(ScalarArg::Column(name.clone())),
+        SelectItem::Aggregate { func, .. } => {
+            let (kind, arg) = match func {
+                WindowFunc::CountStar => (AggKind::CountStar, None),
+                WindowFunc::Count(name) => (AggKind::Count, Some(Box::new(ScalarArg::Column(name.clone())))),
+                WindowFunc::Sum(name) => (AggKind::Sum, Some(Box::new(ScalarArg::Column(name.clone())))),
+                WindowFunc::Min(name) => (AggKind::Min, Some(Box::new(ScalarArg::Column(name.clone())))),
+                WindowFunc::Max(name) => (AggKind::Max, Some(Box::new(ScalarArg::Column(name.clone())))),
+                WindowFunc::Avg(name) => (AggKind::Avg, Some(Box::new(ScalarArg::Column(name.clone())))),
+                WindowFunc::RowNumber | WindowFunc::Rank => {
+                    return Err(SchemaError::ParseError(
+                        "row_number/rank are not aggregate functions".to_string(),
+                    ))
+                }
+            };
+            Ok(ScalarArg::Aggregate { func: kind, arg })
+        }
+        SelectItem::Scalar { func, args, .. } => Ok(ScalarArg::Scalar {
+            func: func.clone(),
+            args: args.clone(),
+        }),
+        SelectItem::Expr { expr, .. } => Ok(expr.clone()),
+        SelectItem::Window { .. } => Err(SchemaError::ParseError(
+            "window functions cannot be used in HAVING".to_string(),
+        )),
+    }
+}
+
+fn expand_having_aliases(
+    expr: &ScalarArg,
+    columns: &[JoinedColumn],
+    items: &[SelectItem],
+) -> Result<ScalarArg, SchemaError> {
+    match expr {
+        ScalarArg::Column(name) => match resolve_joined_column(columns, name) {
+            Ok(_) => Ok(expr.clone()),
+            Err(SchemaError::ColumnNotFound(_)) => {
+                let item = items
+                    .iter()
+                    .find(|item| select_item_output_name(item).as_deref() == Some(name.as_str()))
+                    .ok_or_else(|| SchemaError::ColumnNotFound(name.clone()))?;
+                select_item_as_scalar_expr(item)
+            }
+            Err(other) => Err(other),
+        },
+        ScalarArg::Literal(_) | ScalarArg::Param(_) => Ok(expr.clone()),
+        ScalarArg::Scalar { func, args } => Ok(ScalarArg::Scalar {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|arg| expand_having_aliases(arg, columns, items))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        ScalarArg::Binary { op, left, right } => Ok(ScalarArg::Binary {
+            op: *op,
+            left: Box::new(expand_having_aliases(left, columns, items)?),
+            right: Box::new(expand_having_aliases(right, columns, items)?),
+        }),
+        ScalarArg::Neg(inner) => Ok(ScalarArg::Neg(Box::new(expand_having_aliases(
+            inner, columns, items,
+        )?))),
+        ScalarArg::Cast { expr, target } => Ok(ScalarArg::Cast {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            target: *target,
+        }),
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => Ok(ScalarArg::Case {
+            operand: match operand {
+                Some(expr) => Some(Box::new(expand_having_aliases(expr, columns, items)?)),
+                None => None,
+            },
+            whens: whens
+                .iter()
+                .map(|(cond, result)| {
+                    Ok((
+                        expand_having_aliases(cond, columns, items)?,
+                        expand_having_aliases(result, columns, items)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, SchemaError>>()?,
+            else_expr: match else_expr {
+                Some(expr) => Some(Box::new(expand_having_aliases(expr, columns, items)?)),
+                None => None,
+            },
+        }),
+        ScalarArg::Compare { left, op, right } => Ok(ScalarArg::Compare {
+            left: Box::new(expand_having_aliases(left, columns, items)?),
+            op: *op,
+            right: Box::new(expand_having_aliases(right, columns, items)?),
+        }),
+        ScalarArg::LogicalAnd(left, right) => Ok(ScalarArg::LogicalAnd(
+            Box::new(expand_having_aliases(left, columns, items)?),
+            Box::new(expand_having_aliases(right, columns, items)?),
+        )),
+        ScalarArg::LogicalOr(left, right) => Ok(ScalarArg::LogicalOr(
+            Box::new(expand_having_aliases(left, columns, items)?),
+            Box::new(expand_having_aliases(right, columns, items)?),
+        )),
+        ScalarArg::LogicalNot(expr) => Ok(ScalarArg::LogicalNot(Box::new(
+            expand_having_aliases(expr, columns, items)?,
+        ))),
+        ScalarArg::IsNull { expr, negated } => Ok(ScalarArg::IsNull {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            negated: *negated,
+        }),
+        ScalarArg::IsBool {
+            expr,
+            value,
+            negated,
+        } => Ok(ScalarArg::IsBool {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            value: *value,
+            negated: *negated,
+        }),
+        ScalarArg::Like {
+            expr,
+            pattern,
+            case_insensitive,
+            negated,
+        } => Ok(ScalarArg::Like {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            pattern: Box::new(expand_having_aliases(pattern, columns, items)?),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+        ScalarArg::InList {
+            expr,
+            values,
+            negated,
+        } => Ok(ScalarArg::InList {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            values: values
+                .iter()
+                .map(|value| expand_having_aliases(value, columns, items))
+                .collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        }),
+        ScalarArg::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(ScalarArg::Between {
+            expr: Box::new(expand_having_aliases(expr, columns, items)?),
+            low: Box::new(expand_having_aliases(low, columns, items)?),
+            high: Box::new(expand_having_aliases(high, columns, items)?),
+            negated: *negated,
+        }),
+        ScalarArg::Aggregate { func, arg } => Ok(ScalarArg::Aggregate {
+            func: *func,
+            arg: match arg {
+                Some(arg) => Some(Box::new(expand_having_aliases(arg, columns, items)?)),
+                None => None,
+            },
+        }),
+        ScalarArg::Subquery(stmt) => Ok(ScalarArg::Subquery(stmt.clone())),
+    }
 }
 
 fn scalar_expr_default_name(expr: &ScalarArg) -> String {
     match expr {
         ScalarArg::Column(name) => name.clone(),
         ScalarArg::Scalar { func, .. } => func.name(),
+        ScalarArg::Aggregate { func, .. } => func.name().to_string(),
         ScalarArg::Case { .. } => "case".to_string(),
         ScalarArg::Cast { .. } => "cast".to_string(),
         _ => "?column?".to_string(),
@@ -943,7 +1300,7 @@ pub(crate) enum Stmt {
     },
     Update {
         table: String,
-        assignments: Vec<(String, Value)>,
+        assignments: Vec<(String, ScalarArg)>,
         predicates: Vec<Predicate>,
     },
     Delete {
@@ -2477,6 +2834,12 @@ impl<'a> Parser<'a> {
         if let Some(Token::Minus) = self.peek() {
             return self.parse_unary_expr();
         }
+        if self.peek() == Some(&Token::LParen)
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(word)) if word == "select")
+        {
+            let stmt = self.parse_subquery()?;
+            return Ok(ScalarArg::Subquery(stmt));
+        }
         if self.eat(&Token::LParen) {
             let expr = self.parse_scalar_arg()?;
             self.expect(&Token::RParen)?;
@@ -2517,6 +2880,36 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if matches!(self.peek(), Some(Token::LParen)) {
+                    let kind = match name.as_str() {
+                        "count" => Some(AggKind::Count),
+                        "sum" => Some(AggKind::Sum),
+                        "min" => Some(AggKind::Min),
+                        "max" => Some(AggKind::Max),
+                        "avg" => Some(AggKind::Avg),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.expect(&Token::LParen)?;
+                        if kind == AggKind::Count && self.eat(&Token::Star) {
+                            self.expect(&Token::RParen)?;
+                            return Ok(ScalarArg::Aggregate {
+                                func: AggKind::CountStar,
+                                arg: None,
+                            });
+                        }
+                        let arg = self.parse_scalar_arg()?;
+                        self.expect(&Token::RParen)?;
+                        if scalar_arg_contains_subquery(&arg) {
+                            return Err(SchemaError::ParseError(
+                                "scalar subqueries are not supported inside aggregate arguments"
+                                    .to_string(),
+                            ));
+                        }
+                        return Ok(ScalarArg::Aggregate {
+                            func: kind,
+                            arg: Some(Box::new(arg)),
+                        });
+                    }
                     let (func, args) = self.parse_scalar_call(&name)?;
                     Ok(ScalarArg::Scalar { func, args })
                 } else {
@@ -2575,10 +2968,34 @@ impl<'a> Parser<'a> {
         Ok((func, args))
     }
 
+    fn window_call_followed_by_over(&self) -> bool {
+        let mut idx = self.pos + 1;
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(idx + 1),
+                            Some(Token::Ident(word)) if word == "over"
+                        );
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
     fn parse_select_item(&mut self) -> Result<SelectItem, SchemaError> {
         if let Some(Token::Ident(name)) = self.peek().cloned() {
             if is_window_function_name(&name)
                 && self.tokens.get(self.pos + 1) == Some(&Token::LParen)
+                && (matches!(name.as_str(), "row_number" | "rank")
+                    || self.window_call_followed_by_over())
             {
                 self.pos += 1;
                 let func = self.parse_function_call(&name)?;
@@ -2650,6 +3067,19 @@ impl<'a> Parser<'a> {
         match expr {
             ScalarArg::Column(name) => Ok(SelectItem::Column { name, alias }),
             ScalarArg::Scalar { func, args } => Ok(SelectItem::Scalar { func, args, alias }),
+            ScalarArg::Aggregate { func, arg } => {
+                if let Some(window_func) = legacy_aggregate_window_func(func, arg.as_deref()) {
+                    Ok(SelectItem::Aggregate {
+                        func: window_func,
+                        alias,
+                    })
+                } else {
+                    Ok(SelectItem::Expr {
+                        expr: ScalarArg::Aggregate { func, arg },
+                        alias,
+                    })
+                }
+            }
             other => Ok(SelectItem::Expr { expr: other, alias }),
         }
     }
@@ -3173,7 +3603,7 @@ impl<'a> Parser<'a> {
         loop {
             let col = self.expect_ident()?;
             self.expect(&Token::Eq)?;
-            let val = self.parse_value()?;
+            let val = self.parse_scalar_arg()?;
             assignments.push((col, val));
             if self.eat(&Token::Comma) {
                 continue;
@@ -3378,63 +3808,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_having_predicates(&mut self) -> Result<Vec<HavingPred>, SchemaError> {
-        let mut preds = Vec::new();
-        loop {
-            let starts_function = matches!(
-                self.peek(),
-                Some(Token::Ident(name)) if is_window_function_name(name)
-            ) && self.tokens.get(self.pos + 1) == Some(&Token::LParen);
-            let pred = if starts_function {
-                let name = self.expect_ident()?;
-                let func = self.parse_function_call(&name)?;
-                if matches!(func, WindowFunc::RowNumber | WindowFunc::Rank) {
-                    return Err(SchemaError::ParseError(format!(
-                        "{name}() is not an aggregate function"
-                    )));
+        let expr = self.parse_scalar_arg()?;
+        let mut terms = Vec::new();
+        fn flatten_and(expr: ScalarArg, out: &mut Vec<ScalarArg>) {
+            match expr {
+                ScalarArg::LogicalAnd(left, right) => {
+                    flatten_and(*left, out);
+                    flatten_and(*right, out);
                 }
-                if self.eat_ident("is") {
-                    let negated = self.eat_ident("not");
-                    self.expect_kw("null")?;
-                    HavingPred::AggIsNull { func, negated }
-                } else {
-                    let op = self.parse_cmp_op()?;
-                    let val = self.parse_value()?;
-                    HavingPred::AggCmp { func, op, val }
-                }
-            } else {
-                let col = self.expect_ident()?;
-                if self.eat_ident("is") {
-                    let negated = self.eat_ident("not");
-                    self.expect_kw("null")?;
-                    HavingPred::IsNull { col, negated }
-                } else if let Some((case_insensitive, negated)) = self.try_parse_like() {
-                    let pattern = match self.next() {
-                        Some(Token::Str(pattern)) => pattern.clone(),
-                        other => {
-                            return Err(SchemaError::ParseError(format!(
-                                "expected string pattern after LIKE, got {other:?}"
-                            )))
-                        }
-                    };
-                    HavingPred::Like {
-                        col,
-                        pattern,
-                        case_insensitive,
-                        negated,
-                    }
-                } else {
-                    let op = self.parse_cmp_op()?;
-                    let val = self.parse_value()?;
-                    HavingPred::Cmp { col, op, val }
-                }
-            };
-            preds.push(pred);
-            if self.eat_ident("and") {
-                continue;
+                other => out.push(other),
             }
-            break;
         }
-        Ok(preds)
+        flatten_and(expr, &mut terms);
+        Ok(terms.into_iter().map(having_pred_from_expr).collect())
     }
 
     fn parse_value_list(&mut self) -> Result<Vec<Value>, SchemaError> {
@@ -3993,6 +4379,11 @@ fn bind_predicates(
                 op,
                 val,
             } => {
+                if args.iter().any(scalar_arg_contains_aggregate) {
+                    return Err(SchemaError::ParseError(
+                        "aggregate functions are not allowed in WHERE".to_string(),
+                    ));
+                }
                 let bound_args = bind_scalar_args_schema(args, schema)?;
                 let joined: Vec<JoinedColumn> = schema
                     .columns
@@ -4054,6 +4445,11 @@ fn bind_predicates(
                 });
             }
             Predicate::ExprBool { expr } => {
+                if scalar_arg_contains_aggregate(expr) {
+                    return Err(SchemaError::ParseError(
+                        "aggregate functions are not allowed in WHERE".to_string(),
+                    ));
+                }
                 let bound = bind_scalar_arg_with(
                     expr,
                     &mut |name: &str| {
@@ -4140,6 +4536,8 @@ fn predicate_has_subquery(pred: &Predicate) -> bool {
         | Predicate::CmpSubquery { .. }
         | Predicate::Exists { .. }
         | Predicate::CmpColumn { .. } => true,
+        Predicate::ScalarCmp { args, .. } => args.iter().any(scalar_arg_contains_subquery),
+        Predicate::ExprBool { expr } => scalar_arg_contains_subquery(expr),
         Predicate::And(subs) | Predicate::Or(subs) => {
             subs.iter().any(predicate_has_subquery)
         }
@@ -4599,6 +4997,10 @@ fn collect_scalar_columns(
                 && collect_scalar_columns(schema, low, needed)
                 && collect_scalar_columns(schema, high, needed)
         }
+        ScalarArg::Aggregate { arg, .. } => arg
+            .as_deref()
+            .is_none_or(|arg| collect_scalar_columns(schema, arg, needed)),
+        ScalarArg::Subquery(_) => true,
     }
 }
 
@@ -4664,6 +5066,7 @@ fn collect_having_columns(
         HavingPred::Cmp { col, .. }
         | HavingPred::IsNull { col, .. }
         | HavingPred::Like { col, .. } => mark_schema_column(schema, col, needed),
+        HavingPred::ExprBool { expr } => collect_scalar_columns(schema, expr, needed),
     }
 }
 
@@ -5087,6 +5490,11 @@ fn bind_predicates_joined(
                 op,
                 val,
             } => {
+                if args.iter().any(scalar_arg_contains_aggregate) {
+                    return Err(SchemaError::ParseError(
+                        "aggregate functions are not allowed in WHERE".to_string(),
+                    ));
+                }
                 let bound_args = bind_scalar_args(args, columns)?;
                 validate_scalar_arg_types(func, &bound_args, columns, funcs)?;
                 out.push(BoundPred {
@@ -5236,6 +5644,11 @@ fn validate_predicate_for_columns(
         }
         Predicate::Exists { .. } => Ok(()),
         Predicate::ExprBool { expr } => {
+            if scalar_arg_contains_aggregate(expr) {
+                return Err(SchemaError::ParseError(
+                    "aggregate functions are not allowed in WHERE".to_string(),
+                ));
+            }
             let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
                 .pop()
                 .ok_or_else(|| SchemaError::ParseError("empty expression predicate".to_string()))?;
@@ -5309,6 +5722,11 @@ enum BoundScalarArg {
         high: Box<BoundScalarArg>,
         negated: bool,
     },
+    Aggregate {
+        func: AggKind,
+        arg: Option<Box<BoundScalarArg>>,
+    },
+    Subquery(Box<Stmt>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5412,24 +5830,131 @@ fn bound_arg_grouped(arg: &BoundScalarArg, group_keys: &[BoundGroupKey]) -> bool
                 && bound_arg_grouped(low, group_keys)
                 && bound_arg_grouped(high, group_keys)
         }
+        BoundScalarArg::Aggregate { .. } | BoundScalarArg::Subquery(_) => true,
+    }
+}
+
+fn bound_arg_contains_aggregate(arg: &BoundScalarArg) -> bool {
+    match arg {
+        BoundScalarArg::Aggregate { .. } => true,
+        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => false,
+        BoundScalarArg::Scalar { args, .. } => args.iter().any(bound_arg_contains_aggregate),
+        BoundScalarArg::Binary { left, right, .. }
+        | BoundScalarArg::Compare { left, right, .. }
+        | BoundScalarArg::LogicalAnd(left, right)
+        | BoundScalarArg::LogicalOr(left, right) => {
+            bound_arg_contains_aggregate(left) || bound_arg_contains_aggregate(right)
+        }
+        BoundScalarArg::Neg(expr)
+        | BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::LogicalNot(expr)
+        | BoundScalarArg::IsNull { expr, .. }
+        | BoundScalarArg::IsBool { expr, .. } => bound_arg_contains_aggregate(expr),
+        BoundScalarArg::Like { expr, pattern, .. } => {
+            bound_arg_contains_aggregate(expr) || bound_arg_contains_aggregate(pattern)
+        }
+        BoundScalarArg::InList { expr, values, .. } => {
+            bound_arg_contains_aggregate(expr)
+                || values.iter().any(bound_arg_contains_aggregate)
+        }
+        BoundScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            bound_arg_contains_aggregate(expr)
+                || bound_arg_contains_aggregate(low)
+                || bound_arg_contains_aggregate(high)
+        }
+        BoundScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(bound_arg_contains_aggregate)
+                || whens.iter().any(|(c, r)| {
+                    bound_arg_contains_aggregate(c) || bound_arg_contains_aggregate(r)
+                })
+                || else_expr.as_deref().is_some_and(bound_arg_contains_aggregate)
+        }
+    }
+}
+
+fn push_agg_spec(out: &mut Vec<AggSpec>, spec: AggSpec) {
+    if !out.contains(&spec) {
+        out.push(spec);
+    }
+}
+
+fn collect_bound_aggregates(arg: &BoundScalarArg, out: &mut Vec<AggSpec>) {
+    match arg {
+        BoundScalarArg::Aggregate { func, arg } => {
+            let spec = AggSpec {
+                kind: *func,
+                arg: arg.clone(),
+            };
+            push_agg_spec(out, spec);
+            if let Some(inner) = arg {
+                collect_bound_aggregates(inner, out);
+            }
+        }
+        BoundScalarArg::Column(_) | BoundScalarArg::Literal(_) | BoundScalarArg::Subquery(_) => {}
+        BoundScalarArg::Scalar { args, .. } => {
+            for arg in args {
+                collect_bound_aggregates(arg, out);
+            }
+        }
+        BoundScalarArg::Binary { left, right, .. }
+        | BoundScalarArg::Compare { left, right, .. }
+        | BoundScalarArg::LogicalAnd(left, right)
+        | BoundScalarArg::LogicalOr(left, right) => {
+            collect_bound_aggregates(left, out);
+            collect_bound_aggregates(right, out);
+        }
+        BoundScalarArg::Neg(expr)
+        | BoundScalarArg::Cast { expr, .. }
+        | BoundScalarArg::LogicalNot(expr)
+        | BoundScalarArg::IsNull { expr, .. }
+        | BoundScalarArg::IsBool { expr, .. } => collect_bound_aggregates(expr, out),
+        BoundScalarArg::Like { expr, pattern, .. } => {
+            collect_bound_aggregates(expr, out);
+            collect_bound_aggregates(pattern, out);
+        }
+        BoundScalarArg::InList { expr, values, .. } => {
+            collect_bound_aggregates(expr, out);
+            for value in values {
+                collect_bound_aggregates(value, out);
+            }
+        }
+        BoundScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            collect_bound_aggregates(expr, out);
+            collect_bound_aggregates(low, out);
+            collect_bound_aggregates(high, out);
+        }
+        BoundScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(expr) = operand {
+                collect_bound_aggregates(expr, out);
+            }
+            for (cond, result) in whens {
+                collect_bound_aggregates(cond, out);
+                collect_bound_aggregates(result, out);
+            }
+            if let Some(expr) = else_expr {
+                collect_bound_aggregates(expr, out);
+            }
+        }
     }
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum AggKind {
-    CountStar,
-    Count,
-    Sum,
-    Min,
-    Max,
-    Avg,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq)]
 struct AggSpec {
     kind: AggKind,
-    arg_idx: Option<usize>,
+    arg: Option<Box<BoundScalarArg>>,
 }
 
 fn resolve_agg_spec(
@@ -5449,11 +5974,13 @@ fn resolve_agg_spec(
             ))
         }
     };
-    let arg_idx = match func.arg() {
-        Some(arg) => Some(resolve_joined_column(columns, arg)?),
+    let arg = match func.arg() {
+        Some(arg) => Some(Box::new(BoundScalarArg::Column(resolve_joined_column(
+            columns, arg,
+        )?))),
         None => None,
     };
-    Ok(AggSpec { kind, arg_idx })
+    Ok(AggSpec { kind, arg })
 }
 
 #[derive(Debug, Clone)]
@@ -5475,7 +6002,7 @@ enum AggAcc {
 }
 
 impl AggAcc {
-    fn new(spec: AggSpec) -> Self {
+    fn new(spec: &AggSpec) -> Self {
         match spec.kind {
             AggKind::CountStar => AggAcc::CountStar(0),
             AggKind::Count => AggAcc::Count(0),
@@ -5494,12 +6021,12 @@ impl AggAcc {
         }
     }
 
-    fn update_arg(&mut self, arg_idx: Option<usize>, row: &[Value]) {
+    fn update_value(&mut self, value: Option<&Value>) {
         match self {
             AggAcc::CountStar(count) => *count += 1,
             AggAcc::Count(count) => {
-                if let Some(idx) = arg_idx {
-                    if !row[idx].is_null() {
+                if let Some(value) = value {
+                    if !value.is_null() {
                         *count += 1;
                     }
                 }
@@ -5510,8 +6037,8 @@ impl AggAcc {
                 int_sum,
                 float_sum,
             } => {
-                if let Some(idx) = arg_idx {
-                    match &row[idx] {
+                if let Some(value) = value {
+                    match value {
                         Value::Null => {}
                         Value::Int(x) => {
                             *count += 1;
@@ -5531,8 +6058,7 @@ impl AggAcc {
                 }
             }
             AggAcc::Min(best) => {
-                if let Some(idx) = arg_idx {
-                    let value = &row[idx];
+                if let Some(value) = value {
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -5546,8 +6072,7 @@ impl AggAcc {
                 }
             }
             AggAcc::Max(best) => {
-                if let Some(idx) = arg_idx {
-                    let value = &row[idx];
+                if let Some(value) = value {
                     if !value.is_null() {
                         match best {
                             None => *best = Some(value.clone()),
@@ -5561,8 +6086,8 @@ impl AggAcc {
                 }
             }
             AggAcc::Avg { count, sum } => {
-                if let Some(idx) = arg_idx {
-                    match &row[idx] {
+                if let Some(value) = value {
+                    match value {
                         Value::Int(x) => {
                             *count += 1;
                             *sum += *x as f64;
@@ -5612,22 +6137,30 @@ impl AggAcc {
 struct GroupData {
     rep: Vec<Value>,
     accs: Vec<AggAcc>,
-    args: Vec<Option<usize>>,
 }
 
 impl GroupData {
     fn new(rep: &[Value], specs: &[AggSpec]) -> Self {
         Self {
             rep: rep.to_vec(),
-            accs: specs.iter().map(|spec| AggAcc::new(*spec)).collect(),
-            args: specs.iter().map(|spec| spec.arg_idx).collect(),
+            accs: specs.iter().map(AggAcc::new).collect(),
         }
     }
 
-    fn update(&mut self, row: &[Value]) {
-        for (acc, arg_idx) in self.accs.iter_mut().zip(&self.args) {
-            acc.update_arg(*arg_idx, row);
+    fn update(
+        &mut self,
+        row: &[Value],
+        specs: &[AggSpec],
+        funcs: &BTreeMap<String, FunctionDef>,
+    ) -> Result<(), SchemaError> {
+        for (acc, spec) in self.accs.iter_mut().zip(specs) {
+            let value = match &spec.arg {
+                Some(arg) => Some(eval_scalar_expr(arg, row, funcs, 0)?),
+                None => None,
+            };
+            acc.update_value(value.as_ref());
         }
+        Ok(())
     }
 
     fn finish(&self) -> Vec<Value> {
@@ -5706,7 +6239,7 @@ impl GroupTable {
                     group.rep = row.to_vec();
                     *seen = true;
                 }
-                group.update(row);
+                group.update(row, specs, funcs)?;
             }
             GroupTable::Int {
                 col_idx,
@@ -5716,10 +6249,10 @@ impl GroupTable {
                 if let Some(map) = fallback.as_mut() {
                     let key = &row[*col_idx];
                     if let Some(group) = map.get_mut(key) {
-                        group.update(row);
+                        group.update(row, specs, funcs)?;
                     } else {
                         let mut group = GroupData::new(row, specs);
-                        group.update(row);
+                        group.update(row, specs, funcs)?;
                         map.insert(key.clone(), group);
                     }
                     return Ok(());
@@ -5740,10 +6273,10 @@ impl GroupTable {
                                 })
                                 .collect();
                         if let Some(group) = migrated.get_mut(other) {
-                            group.update(row);
+                            group.update(row, specs, funcs)?;
                         } else {
                             let mut group = GroupData::new(row, specs);
-                            group.update(row);
+                            group.update(row, specs, funcs)?;
                             migrated.insert(other.clone(), group);
                         }
                         *fallback = Some(migrated);
@@ -5751,20 +6284,20 @@ impl GroupTable {
                     }
                 };
                 if let Some(group) = map.get_mut(&key) {
-                    group.update(row);
+                    group.update(row, specs, funcs)?;
                 } else {
                     let mut group = GroupData::new(row, specs);
-                    group.update(row);
+                    group.update(row, specs, funcs)?;
                     map.insert(key, group);
                 }
             }
             GroupTable::Single { col_idx, map } => {
                 let key = &row[*col_idx];
                 if let Some(group) = map.get_mut(key) {
-                    group.update(row);
+                    group.update(row, specs, funcs)?;
                 } else {
                     let mut group = GroupData::new(row, specs);
-                    group.update(row);
+                    group.update(row, specs, funcs)?;
                     map.insert(key.clone(), group);
                 }
             }
@@ -5776,7 +6309,7 @@ impl GroupTable {
                 let group = map
                     .entry(key)
                     .or_insert_with(|| GroupData::new(row, specs));
-                group.update(row);
+                group.update(row, specs, funcs)?;
             }
         }
         Ok(())
@@ -5855,6 +6388,14 @@ fn scalar_arg_type(
             }
             combined
         }
+        BoundScalarArg::Subquery(_) => None,
+        BoundScalarArg::Aggregate { func, arg } => match func {
+            AggKind::CountStar | AggKind::Count => Some(ColumnType::Int),
+            AggKind::Avg => Some(ColumnType::Float),
+            AggKind::Sum | AggKind::Min | AggKind::Max => arg
+                .as_deref()
+                .and_then(|arg| scalar_arg_type(arg, columns, funcs)),
+        },
         BoundScalarArg::Compare { .. }
         | BoundScalarArg::LogicalAnd(..)
         | BoundScalarArg::LogicalOr(..)
@@ -5864,6 +6405,138 @@ fn scalar_arg_type(
         | BoundScalarArg::Like { .. }
         | BoundScalarArg::InList { .. }
         | BoundScalarArg::Between { .. } => Some(ColumnType::Bool),
+    }
+}
+
+fn scalar_arg_contains_aggregate(arg: &ScalarArg) -> bool {
+    match arg {
+        ScalarArg::Aggregate { .. } => true,
+        ScalarArg::Column(_) | ScalarArg::Literal(_) | ScalarArg::Param(_) => false,
+        ScalarArg::Subquery(_) => false,
+        ScalarArg::Scalar { args, .. } => args.iter().any(scalar_arg_contains_aggregate),
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            scalar_arg_contains_aggregate(left) || scalar_arg_contains_aggregate(right)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            scalar_arg_contains_aggregate(left) || scalar_arg_contains_aggregate(right)
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => scalar_arg_contains_aggregate(expr),
+        ScalarArg::Like { expr, pattern, .. } => {
+            scalar_arg_contains_aggregate(expr) || scalar_arg_contains_aggregate(pattern)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            scalar_arg_contains_aggregate(expr)
+                || values.iter().any(scalar_arg_contains_aggregate)
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            scalar_arg_contains_aggregate(expr)
+                || scalar_arg_contains_aggregate(low)
+                || scalar_arg_contains_aggregate(high)
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(scalar_arg_contains_aggregate)
+                || whens.iter().any(|(c, r)| {
+                    scalar_arg_contains_aggregate(c) || scalar_arg_contains_aggregate(r)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(scalar_arg_contains_aggregate)
+        }
+    }
+}
+
+fn scalar_arg_contains_subquery(arg: &ScalarArg) -> bool {
+    match arg {
+        ScalarArg::Subquery(_) => true,
+        ScalarArg::Column(_) | ScalarArg::Literal(_) | ScalarArg::Param(_) => false,
+        ScalarArg::Scalar { args, .. } => args.iter().any(scalar_arg_contains_subquery),
+        ScalarArg::Aggregate { arg, .. } => arg
+            .as_deref()
+            .is_some_and(scalar_arg_contains_subquery),
+        ScalarArg::Binary { left, right, .. } | ScalarArg::Compare { left, right, .. } => {
+            scalar_arg_contains_subquery(left) || scalar_arg_contains_subquery(right)
+        }
+        ScalarArg::LogicalAnd(left, right) | ScalarArg::LogicalOr(left, right) => {
+            scalar_arg_contains_subquery(left) || scalar_arg_contains_subquery(right)
+        }
+        ScalarArg::Neg(expr)
+        | ScalarArg::Cast { expr, .. }
+        | ScalarArg::LogicalNot(expr)
+        | ScalarArg::IsNull { expr, .. }
+        | ScalarArg::IsBool { expr, .. } => scalar_arg_contains_subquery(expr),
+        ScalarArg::Like { expr, pattern, .. } => {
+            scalar_arg_contains_subquery(expr) || scalar_arg_contains_subquery(pattern)
+        }
+        ScalarArg::InList { expr, values, .. } => {
+            scalar_arg_contains_subquery(expr)
+                || values.iter().any(scalar_arg_contains_subquery)
+        }
+        ScalarArg::Between {
+            expr, low, high, ..
+        } => {
+            scalar_arg_contains_subquery(expr)
+                || scalar_arg_contains_subquery(low)
+                || scalar_arg_contains_subquery(high)
+        }
+        ScalarArg::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(scalar_arg_contains_subquery)
+                || whens.iter().any(|(c, r)| {
+                    scalar_arg_contains_subquery(c) || scalar_arg_contains_subquery(r)
+                })
+                || else_expr.as_deref().is_some_and(scalar_arg_contains_subquery)
+        }
+    }
+}
+
+fn select_item_has_subquery(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Scalar { args, .. } => args.iter().any(scalar_arg_contains_subquery),
+        SelectItem::Expr { expr, .. } => scalar_arg_contains_subquery(expr),
+        SelectItem::Column { .. }
+        | SelectItem::Aggregate { .. }
+        | SelectItem::Window { .. } => false,
+    }
+}
+
+fn projection_has_subquery(projection: &Projection) -> bool {
+    match projection {
+        Projection::Items(items) => items.iter().any(select_item_has_subquery),
+        _ => false,
+    }
+}
+
+fn key_expr_has_subquery(key: &KeyExpr) -> bool {
+    match key {
+        KeyExpr::Scalar { args, .. } => args.iter().any(scalar_arg_contains_subquery),
+        KeyExpr::Expr(expr) => scalar_arg_contains_subquery(expr),
+        KeyExpr::Column(_) | KeyExpr::Ordinal(_) => false,
+    }
+}
+
+fn having_pred_has_subquery(pred: &HavingPred) -> bool {
+    match pred {
+        HavingPred::ExprBool { expr } => scalar_arg_contains_subquery(expr),
+        HavingPred::Cmp { .. }
+        | HavingPred::AggCmp { .. }
+        | HavingPred::IsNull { .. }
+        | HavingPred::AggIsNull { .. }
+        | HavingPred::Like { .. } => false,
     }
 }
 
@@ -5918,6 +6591,10 @@ fn scalar_arg_resolvable(arg: &ScalarArg, columns: &[JoinedColumn]) -> bool {
                 && scalar_arg_resolvable(low, columns)
                 && scalar_arg_resolvable(high, columns)
         }
+        ScalarArg::Aggregate { arg, .. } => arg
+            .as_deref()
+            .is_none_or(|arg| scalar_arg_resolvable(arg, columns)),
+        ScalarArg::Subquery(_) => false,
     }
 }
 
@@ -6120,6 +6797,18 @@ fn bind_scalar_arg_with(
             )?),
             negated: *negated,
         }),
+        ScalarArg::Aggregate { func, arg } => Ok(BoundScalarArg::Aggregate {
+            func: *func,
+            arg: match arg {
+                Some(arg) => Some(Box::new(bind_scalar_arg_with(
+                    arg,
+                    &mut *bind_column,
+                    &mut *bind_param,
+                )?)),
+                None => None,
+            },
+        }),
+        ScalarArg::Subquery(stmt) => Ok(BoundScalarArg::Subquery(stmt.clone())),
     }
 }
 
@@ -6297,6 +6986,44 @@ fn validate_scalar_arg_node(
             let expr_ty = scalar_arg_type(expr, columns, funcs);
             ensure_comparable_types(expr_ty, scalar_arg_type(low, columns, funcs))?;
             ensure_comparable_types(expr_ty, scalar_arg_type(high, columns, funcs))
+        }
+        BoundScalarArg::Subquery(_) => Ok(()),
+        BoundScalarArg::Aggregate { func, arg } => {
+            match func {
+                AggKind::CountStar => {
+                    if arg.is_some() {
+                        return Err(SchemaError::ParseError(
+                            "COUNT(*) does not take an argument".to_string(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                AggKind::Count | AggKind::Sum | AggKind::Min | AggKind::Max | AggKind::Avg => {
+                    let Some(arg) = arg else {
+                        return Err(SchemaError::ParseError(format!(
+                            "{}() requires an argument",
+                            func.name()
+                        )));
+                    };
+                    if bound_arg_contains_aggregate(arg) {
+                        return Err(SchemaError::ParseError(
+                            "aggregate function calls cannot be nested".to_string(),
+                        ));
+                    }
+                    validate_scalar_arg_node(arg, columns, funcs)?;
+                    if matches!(func, AggKind::Sum | AggKind::Avg) {
+                        if let Some(ty) = scalar_arg_type(arg, columns, funcs) {
+                            if !matches!(ty, ColumnType::Int | ColumnType::Float) {
+                                return Err(SchemaError::TypeMismatch {
+                                    expected: ColumnType::Float,
+                                    got: format!("{ty:?}"),
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -6617,6 +7344,12 @@ fn validate_body_params(arg: &ScalarArg, def: &FunctionDef) -> Result<(), Schema
             validate_body_params(low, def)?;
             validate_body_params(high, def)
         }
+        ScalarArg::Aggregate { .. } => Err(SchemaError::ParseError(
+            "aggregate functions are not allowed in function bodies".to_string(),
+        )),
+        ScalarArg::Subquery(_) => Err(SchemaError::ParseError(
+            "subqueries are not allowed in function bodies".to_string(),
+        )),
         ScalarArg::Case {
             operand,
             whens,
@@ -6677,23 +7410,106 @@ fn bind_body_expr(
     bind_scalar_arg_with(arg, &mut bind_column, &mut bind_param)
 }
 
+trait ScalarSubqueryEvaluator {
+    fn eval_scalar_subquery(
+        &self,
+        stmt: &Stmt,
+        current_row: &[Value],
+    ) -> Result<Value, SchemaError>;
+}
+
+struct ScalarSubqueryCtx<'a, E: Environment> {
+    engine: &'a TableEngine<E>,
+    columns: &'a [JoinedColumn],
+    ctes: &'a BTreeMap<String, CteTable>,
+    filters: &'a [RowFilter],
+}
+
+impl<E: Environment> ScalarSubqueryEvaluator for ScalarSubqueryCtx<'_, E> {
+    fn eval_scalar_subquery(
+        &self,
+        stmt: &Stmt,
+        current_row: &[Value],
+    ) -> Result<Value, SchemaError> {
+        let outer = Some((self.columns, current_row));
+        let (columns, rows) =
+            self.engine
+                .eval_subquery(stmt, self.ctes, outer, self.filters)?;
+        if columns.len() != 1 {
+            return Err(SchemaError::ParseError(
+                "scalar subquery must return exactly one column".to_string(),
+            ));
+        }
+        if rows.len() > 1 {
+            return Err(SchemaError::ParseError(
+                "scalar subquery returned more than one row".to_string(),
+            ));
+        }
+        Ok(rows
+            .first()
+            .map(|row| row[0].clone())
+            .unwrap_or(Value::Null))
+    }
+}
+
 fn eval_scalar_expr(
     arg: &BoundScalarArg,
     row: &[Value],
     funcs: &BTreeMap<String, FunctionDef>,
     depth: usize,
 ) -> Result<Value, SchemaError> {
+    eval_scalar_expr_inner(arg, row, funcs, depth, None, None)
+}
+
+fn eval_scalar_expr_with_subquery(
+    arg: &BoundScalarArg,
+    row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+    subq: &dyn ScalarSubqueryEvaluator,
+) -> Result<Value, SchemaError> {
+    eval_scalar_expr_inner(arg, row, funcs, depth, None, Some(subq))
+}
+
+fn eval_scalar_expr_grouped_with_subquery(
+    arg: &BoundScalarArg,
+    row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+    specs: &[AggSpec],
+    results: &[Value],
+    subq: &dyn ScalarSubqueryEvaluator,
+) -> Result<Value, SchemaError> {
+    eval_scalar_expr_inner(
+        arg,
+        row,
+        funcs,
+        depth,
+        Some((specs, results)),
+        Some(subq),
+    )
+}
+
+fn eval_scalar_expr_inner(
+    arg: &BoundScalarArg,
+    row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+    aggs: Option<(&[AggSpec], &[Value])>,
+    subq: Option<&dyn ScalarSubqueryEvaluator>,
+) -> Result<Value, SchemaError> {
+
     match arg {
         BoundScalarArg::Column(idx) => Ok(row[*idx].clone()),
         BoundScalarArg::Literal(value) => Ok(value.clone()),
-        BoundScalarArg::Scalar { func, args } => eval_scalar(func, args, row, funcs, depth),
+        BoundScalarArg::Scalar { func, args } => eval_scalar_with_context(func, args, row, funcs, depth, aggs, subq),
         BoundScalarArg::Binary { op, left, right } => {
-            let left = eval_scalar_expr(left, row, funcs, depth)?;
-            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
+            let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             eval_arith(*op, &left, &right)
         }
         BoundScalarArg::Neg(expr) => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             match value {
                 Value::Null => Ok(Value::Null),
                 Value::Int(v) => v
@@ -6708,7 +7524,7 @@ fn eval_scalar_expr(
             }
         }
         BoundScalarArg::Cast { expr, target } => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             cast_value(&value, *target)
         }
         BoundScalarArg::Case {
@@ -6717,17 +7533,17 @@ fn eval_scalar_expr(
             else_expr,
         } => {
             let operand_value = match operand {
-                Some(expr) => Some(eval_scalar_expr(expr, row, funcs, depth)?),
+                Some(expr) => Some(eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?),
                 None => None,
             };
             for (cond, result) in whens {
                 let matched = if let Some(operand_value) = &operand_value {
-                    let cond_value = eval_scalar_expr(cond, row, funcs, depth)?;
+                    let cond_value = eval_scalar_expr_inner(cond, row, funcs, depth, aggs, subq)?;
                     !operand_value.is_null()
                         && !cond_value.is_null()
                         && cmp_value(operand_value, &cond_value) == Ordering::Equal
                 } else {
-                    let cond_value = eval_scalar_expr(cond, row, funcs, depth)?;
+                    let cond_value = eval_scalar_expr_inner(cond, row, funcs, depth, aggs, subq)?;
                     match cond_value {
                         Value::Null => false,
                         Value::Bool(true) => true,
@@ -6741,17 +7557,17 @@ fn eval_scalar_expr(
                     }
                 };
                 if matched {
-                    return eval_scalar_expr(result, row, funcs, depth);
+                    return eval_scalar_expr_inner(result, row, funcs, depth, aggs, subq);
                 }
             }
             match else_expr {
-                Some(expr) => eval_scalar_expr(expr, row, funcs, depth),
+                Some(expr) => eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq),
                 None => Ok(Value::Null),
             }
         }
         BoundScalarArg::Compare { left, op, right } => {
-            let left = eval_scalar_expr(left, row, funcs, depth)?;
-            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
+            let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             if left.is_null() || right.is_null() {
                 Ok(Value::Null)
             } else {
@@ -6759,31 +7575,31 @@ fn eval_scalar_expr(
             }
         }
         BoundScalarArg::LogicalAnd(left, right) => {
-            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
             let lt = value_to_tribool(&left)?;
             if lt == TriBool::False {
                 return Ok(Value::Bool(false));
             }
-            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             let rt = value_to_tribool(&right)?;
             Ok(tribool_to_value(lt.and(rt)))
         }
         BoundScalarArg::LogicalOr(left, right) => {
-            let left = eval_scalar_expr(left, row, funcs, depth)?;
+            let left = eval_scalar_expr_inner(left, row, funcs, depth, aggs, subq)?;
             let lt = value_to_tribool(&left)?;
             if lt == TriBool::True {
                 return Ok(Value::Bool(true));
             }
-            let right = eval_scalar_expr(right, row, funcs, depth)?;
+            let right = eval_scalar_expr_inner(right, row, funcs, depth, aggs, subq)?;
             let rt = value_to_tribool(&right)?;
             Ok(tribool_to_value(lt.or(rt)))
         }
         BoundScalarArg::LogicalNot(expr) => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             Ok(tribool_to_value(value_to_tribool(&value)?.not()))
         }
         BoundScalarArg::IsNull { expr, negated } => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             let is_null = value.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
@@ -6792,7 +7608,7 @@ fn eval_scalar_expr(
             value,
             negated,
         } => {
-            let actual = eval_scalar_expr(expr, row, funcs, depth)?;
+            let actual = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             let matched = match actual {
                 Value::Bool(b) => b == *value,
                 Value::Null => false,
@@ -6811,8 +7627,8 @@ fn eval_scalar_expr(
             case_insensitive,
             negated,
         } => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
-            let pattern = eval_scalar_expr(pattern, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
+            let pattern = eval_scalar_expr_inner(pattern, row, funcs, depth, aggs, subq)?;
             if value.is_null() || pattern.is_null() {
                 return Ok(Value::Null);
             }
@@ -6830,14 +7646,14 @@ fn eval_scalar_expr(
             values,
             negated,
         } => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
             if value.is_null() {
                 return Ok(Value::Null);
             }
             let mut has_null = false;
             let mut found = false;
             for item in values {
-                let item = eval_scalar_expr(item, row, funcs, depth)?;
+                let item = eval_scalar_expr_inner(item, row, funcs, depth, aggs, subq)?;
                 if item.is_null() {
                     has_null = true;
                 } else if cmp_value(&value, &item) == Ordering::Equal {
@@ -6859,9 +7675,9 @@ fn eval_scalar_expr(
             high,
             negated,
         } => {
-            let value = eval_scalar_expr(expr, row, funcs, depth)?;
-            let low = eval_scalar_expr(low, row, funcs, depth)?;
-            let high = eval_scalar_expr(high, row, funcs, depth)?;
+            let value = eval_scalar_expr_inner(expr, row, funcs, depth, aggs, subq)?;
+            let low = eval_scalar_expr_inner(low, row, funcs, depth, aggs, subq)?;
+            let high = eval_scalar_expr_inner(high, row, funcs, depth, aggs, subq)?;
             let ge = if value.is_null() || low.is_null() {
                 TriBool::Unknown
             } else {
@@ -6878,6 +7694,33 @@ fn eval_scalar_expr(
             } else {
                 in_range
             }))
+        }
+        BoundScalarArg::Subquery(stmt) => {
+            let Some(evaluator) = subq else {
+                return Err(SchemaError::ParseError(
+                    "scalar subquery is not allowed in this context".to_string(),
+                ));
+            };
+            evaluator.eval_scalar_subquery(stmt, row)
+        }
+        BoundScalarArg::Aggregate { func, arg } => {
+            let Some((specs, results)) = aggs else {
+                return Err(SchemaError::ParseError(format!(
+                    "aggregate function {}() is not allowed in this context",
+                    func.name()
+                )));
+            };
+            let spec = AggSpec {
+                kind: *func,
+                arg: arg.clone(),
+            };
+            let idx = specs.iter().position(|s| s == &spec).ok_or_else(|| {
+                SchemaError::ParseError(format!(
+                    "aggregate function {}() was not registered for grouped evaluation",
+                    func.name()
+                ))
+            })?;
+            Ok(results.get(idx).cloned().unwrap_or(Value::Null))
         }
     }
 }
@@ -7050,6 +7893,19 @@ fn eval_scalar(
     funcs: &BTreeMap<String, FunctionDef>,
     depth: usize,
 ) -> Result<Value, SchemaError> {
+    eval_scalar_with_context(func, args, row, funcs, depth, None, None)
+}
+
+fn eval_scalar_with_context(
+    func: &ScalarFunc,
+    args: &[BoundScalarArg],
+    row: &[Value],
+    funcs: &BTreeMap<String, FunctionDef>,
+    depth: usize,
+    aggs: Option<(&[AggSpec], &[Value])>,
+    subq: Option<&dyn ScalarSubqueryEvaluator>,
+) -> Result<Value, SchemaError> {
+
     if let ScalarFunc::User(name) = func {
         if depth >= MAX_UDF_DEPTH {
             return Err(SchemaError::ParseError(format!(
@@ -7068,7 +7924,7 @@ fn eval_scalar(
         }
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            values.push(eval_scalar_expr(arg, row, funcs, depth)?);
+            values.push(eval_scalar_expr_inner(arg, row, funcs, depth, aggs, subq)?);
         }
         let body = parse_body_expression(&def.body)?;
         let bound = bind_body_expr(&body, &def, &values)?;
@@ -7082,7 +7938,7 @@ fn eval_scalar(
     }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        values.push(eval_scalar_expr(arg, row, funcs, depth)?);
+        values.push(eval_scalar_expr_inner(arg, row, funcs, depth, aggs, subq)?);
     }
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper => match &values[0] {
@@ -7369,6 +8225,12 @@ fn validate_generated_expr_refs(
             validate_generated_expr_refs(low, schema, self_idx)?;
             validate_generated_expr_refs(high, schema, self_idx)
         }
+        ScalarArg::Aggregate { .. } => Err(SchemaError::ParseError(
+            "aggregate functions are not allowed in generated column expressions".to_string(),
+        )),
+        ScalarArg::Subquery(_) => Err(SchemaError::ParseError(
+            "subqueries are not allowed in generated column expressions".to_string(),
+        )),
         ScalarArg::Case {
             operand,
             whens,
@@ -7433,6 +8295,10 @@ pub(crate) fn generated_columns_reference(
                     })
                     || else_expr.as_ref().is_some_and(|e| expr_references(e, name))
             }
+            ScalarArg::Aggregate { arg, .. } => {
+                arg.as_deref().is_some_and(|e| expr_references(e, name))
+            }
+            ScalarArg::Subquery(_) => false,
         }
     }
     for col in &schema.columns {
@@ -8682,6 +9548,7 @@ impl<E: Environment> TableEngine<E> {
         filters: &[RowFilter],
     ) -> Result<QueryResult, SchemaError> {
         let funcs = self.all_functions_map()?;
+        let empty_ctes = BTreeMap::new();
         let columns = join_columns_from_schema(schema, alias.unwrap_or(table));
         validate_predicates_for_columns(&columns, None, predicates, &funcs)?;
         let (optimized_predicates, always_false) =
@@ -8726,6 +9593,8 @@ impl<E: Environment> TableEngine<E> {
                     offset,
                     plan,
                     &funcs,
+                    &empty_ctes,
+                    filters,
                 );
             }
         }
@@ -8770,6 +9639,8 @@ impl<E: Environment> TableEngine<E> {
             offset,
             plan,
             &funcs,
+            &empty_ctes,
+            filters,
         )
     }
 
@@ -9190,7 +10061,21 @@ impl<E: Environment> TableEngine<E> {
             } => {
                 let bound_args = bind_scalar_args(args, columns)?;
                 validate_scalar_arg_types(func, &bound_args, columns, funcs)?;
-                let value = eval_scalar(func, &bound_args, row, funcs, 0)?;
+                let subq_ctx = ScalarSubqueryCtx {
+                    engine: self,
+                    columns,
+                    ctes,
+                    filters,
+                };
+                let value = eval_scalar_with_context(
+                    func,
+                    &bound_args,
+                    row,
+                    funcs,
+                    0,
+                    None,
+                    Some(&subq_ctx),
+                )?;
                 if value.is_null() || val.is_null() {
                     return Ok(TriBool::Unknown);
                 }
@@ -9207,7 +10092,19 @@ impl<E: Environment> TableEngine<E> {
                     scalar_arg_type(&bound, columns, funcs),
                 )?;
                 validate_scalar_arg_node(&bound, columns, funcs)?;
-                let value = eval_scalar_expr(&bound, row, funcs, 0)?;
+                let subq_ctx = ScalarSubqueryCtx {
+                    engine: self,
+                    columns,
+                    ctes,
+                    filters,
+                };
+                let value = eval_scalar_expr_with_subquery(
+                    &bound,
+                    row,
+                    funcs,
+                    0,
+                    &subq_ctx,
+                )?;
                 value_to_tribool(&value)
             }
             Predicate::InList {
@@ -9715,10 +10612,9 @@ impl<E: Environment> TableEngine<E> {
         }
         if let Projection::Items(items) = projection {
             if items.iter().any(|item| {
-                matches!(
-                    item,
-                    SelectItem::Aggregate { .. } | SelectItem::Window { .. }
-                )
+                select_item_has_aggregate(item)
+                    || select_item_has_subquery(item)
+                    || matches!(item, SelectItem::Window { .. })
             }) {
                 return Ok(None);
             }
@@ -10470,12 +11366,9 @@ impl<E: Environment> TableEngine<E> {
         }
         let _ = optimization_report;
 
-        let has_aggregate = match &projection {
-            Projection::Items(items) => items
-                .iter()
-                .any(|item| matches!(item, SelectItem::Aggregate { .. })),
-            _ => false,
-        };
+        let has_aggregate = projection_has_aggregate(&projection)
+            || order_by.iter().any(|(key, _)| key_expr_has_aggregate(key))
+            || having.iter().any(having_pred_has_aggregate);
         if !group_by.is_empty() || has_aggregate || !having.is_empty() {
             return self.exec_grouped_select(
                 projection,
@@ -10489,6 +11382,8 @@ impl<E: Environment> TableEngine<E> {
                 offset,
                 join_plan,
                 &funcs,
+                ctes,
+                filters,
             );
         }
 
@@ -10502,6 +11397,8 @@ impl<E: Environment> TableEngine<E> {
             offset,
             result_plan,
             &funcs,
+            ctes,
+            filters,
         );
     }
 
@@ -10517,8 +11414,16 @@ impl<E: Environment> TableEngine<E> {
         offset: Option<usize>,
         result_plan: ScanPlan,
         funcs: &BTreeMap<String, FunctionDef>,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
     ) -> Result<QueryResult, SchemaError> {
         let mut matched = matched;
+        let subq_ctx = ScalarSubqueryCtx {
+            engine: self,
+            columns,
+            ctes,
+            filters,
+        };
         if !matches!(projection, Projection::Items(_)) && !order_by.is_empty() {
             enum SortSource {
                 Column(usize),
@@ -10577,10 +11482,10 @@ impl<E: Environment> TableEngine<E> {
                         let value = match source {
                             SortSource::Column(idx) => row[*idx].clone(),
                             SortSource::Scalar(func, args) => {
-                                eval_scalar(func, args, &row, &funcs, 0)?
+                                eval_scalar_with_context(func, args, &row, &funcs, 0, None, Some(&subq_ctx))?
                             }
                             SortSource::Expr(expr) => {
-                                eval_scalar_expr(expr, &row, &funcs, 0)?
+                                eval_scalar_expr_with_subquery(expr, &row, &funcs, 0, &subq_ctx)?
                             }
                         };
                         keys.push(value);
@@ -10680,7 +11585,7 @@ impl<E: Environment> TableEngine<E> {
                         let bound = bound_scalars[item_idx].as_ref().unwrap();
                         let mut vals = Vec::with_capacity(matched.len());
                         for row in &matched {
-                            vals.push(eval_scalar_expr(bound, row, &funcs, 0)?);
+                            vals.push(eval_scalar_expr_with_subquery(bound, row, &funcs, 0, &subq_ctx)?);
                         }
                         item_values.push(vals);
                     }
@@ -10749,11 +11654,11 @@ impl<E: Environment> TableEngine<E> {
                         SortTarget::Item(item_idx) => item_values[*item_idx].clone(),
                         SortTarget::Scalar(func, args) => matched
                             .iter()
-                            .map(|row| eval_scalar(func, args, row, &funcs, 0))
+                            .map(|row| eval_scalar_with_context(func, args, row, &funcs, 0, None, Some(&subq_ctx)))
                             .collect::<Result<Vec<_>, _>>()?,
                         SortTarget::Expr(expr) => matched
                             .iter()
-                            .map(|row| eval_scalar_expr(expr, row, &funcs, 0))
+                            .map(|row| eval_scalar_expr_with_subquery(expr, row, &funcs, 0, &subq_ctx))
                             .collect::<Result<Vec<_>, _>>()?,
                     };
                     order_values.push(values);
@@ -10827,15 +11732,17 @@ impl<E: Environment> TableEngine<E> {
         &self,
         func: &WindowFunc,
         columns: &[JoinedColumn],
-        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_specs: &[AggSpec],
         agg_results: &[Value],
     ) -> Result<Value, SchemaError> {
         let spec = resolve_agg_spec(func, columns)?;
-        Ok(agg_index
-            .get(&spec)
-            .and_then(|&idx| agg_results.get(idx))
-            .cloned()
-            .unwrap_or(Value::Null))
+        let idx = agg_specs.iter().position(|s| s == &spec).ok_or_else(|| {
+            SchemaError::ParseError(format!(
+                "aggregate function {}() was not registered for grouped evaluation",
+                func.name()
+            ))
+        })?;
+        Ok(agg_results.get(idx).cloned().unwrap_or(Value::Null))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10844,11 +11751,13 @@ impl<E: Environment> TableEngine<E> {
         col: &str,
         columns: &[JoinedColumn],
         items: &[SelectItem],
+        item_scalar_bounds: &[Option<BoundScalarArg>],
         rep: &[Value],
         group_keys: &[BoundGroupKey],
-        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_specs: &[AggSpec],
         agg_results: &[Value],
         funcs: &BTreeMap<String, FunctionDef>,
+        subq_ctx: &dyn ScalarSubqueryEvaluator,
     ) -> Result<Value, SchemaError> {
         match resolve_joined_column(columns, col) {
             Ok(idx) => {
@@ -10860,30 +11769,13 @@ impl<E: Environment> TableEngine<E> {
                 Ok(rep[idx].clone())
             }
             Err(SchemaError::ColumnNotFound(_)) => {
-                let item = items.iter().find(|item| {
-                    let name: Option<String> = match item {
-                        SelectItem::Column { name, alias } => {
-                            Some(alias.as_deref().unwrap_or(name.as_str()).to_string())
-                        }
-                        SelectItem::Aggregate { func, alias } => {
-                            Some(alias.as_deref().unwrap_or(func.name()).to_string())
-                        }
-                        SelectItem::Scalar { func, alias, .. } => {
-                            Some(alias.clone().unwrap_or_else(|| func.name()))
-                        }
-                        SelectItem::Expr { expr, alias } => Some(
-                            alias
-                                .clone()
-                                .unwrap_or_else(|| scalar_expr_default_name(expr)),
-                        ),
-                        SelectItem::Window { .. } => None,
-                    };
-                    name.as_deref() == Some(col)
+                let position = items.iter().position(|item| {
+                    select_item_output_name(item).as_deref() == Some(col)
                 });
-                let Some(item) = item else {
+                let Some(pos) = position else {
                     return Err(SchemaError::ColumnNotFound(col.to_string()));
                 };
-                match item {
+                match &items[pos] {
                     SelectItem::Column { name, .. } => {
                         let idx = resolve_joined_column(columns, name)?;
                         if !is_grouped_column(group_keys, idx) {
@@ -10896,23 +11788,24 @@ impl<E: Environment> TableEngine<E> {
                     SelectItem::Aggregate { func, .. } => self.aggregate_result_precomputed(
                         func,
                         columns,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                     ),
-                    SelectItem::Scalar { func, args, .. } => {
-                        let bound = bind_scalar_args(args, columns)?;
-                        eval_scalar(func, &bound, rep, funcs, 0)
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        let bound = bind_scalar_args(std::slice::from_ref(expr), columns)?
-                            .pop()
-                            .ok_or_else(|| {
-                                SchemaError::ParseError(
-                                    "empty HAVING expression".to_string(),
-                                )
-                            })?;
-                        bound_scalar_output_type(&bound, columns, funcs)?;
-                        eval_scalar_expr(&bound, rep, funcs, 0)
+                    SelectItem::Scalar { .. } | SelectItem::Expr { .. } => {
+                        let bound = item_scalar_bounds[pos].as_ref().ok_or_else(|| {
+                            SchemaError::ParseError(
+                                "empty HAVING expression".to_string(),
+                            )
+                        })?;
+                        eval_scalar_expr_grouped_with_subquery(
+                            bound,
+                            rep,
+                            funcs,
+                            0,
+                            agg_specs,
+                            agg_results,
+                            subq_ctx,
+                        )
                     }
                     SelectItem::Window { .. } => Err(SchemaError::ParseError(
                         "window functions cannot be used in HAVING".to_string(),
@@ -10927,21 +11820,24 @@ impl<E: Environment> TableEngine<E> {
     fn having_matches(
         &self,
         having: &[HavingPred],
+        having_bounds: &[Option<BoundScalarArg>],
         columns: &[JoinedColumn],
         items: &[SelectItem],
+        item_scalar_bounds: &[Option<BoundScalarArg>],
         rep: &[Value],
         group_keys: &[BoundGroupKey],
-        agg_index: &BTreeMap<AggSpec, usize>,
+        agg_specs: &[AggSpec],
         agg_results: &[Value],
         funcs: &BTreeMap<String, FunctionDef>,
+        subq_ctx: &dyn ScalarSubqueryEvaluator,
     ) -> Result<bool, SchemaError> {
-        for pred in having {
+        for (pred_idx, pred) in having.iter().enumerate() {
             match pred {
                 HavingPred::AggCmp { func, op, val } => {
                     let agg = self.aggregate_result_precomputed(
                         func,
                         columns,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                     )?;
                     if agg.is_null() || val.is_null() {
@@ -10955,7 +11851,7 @@ impl<E: Environment> TableEngine<E> {
                     let agg = self.aggregate_result_precomputed(
                         func,
                         columns,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                     )?;
                     let is_null = agg.is_null();
@@ -10968,11 +11864,13 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
+                        item_scalar_bounds,
                         rep,
                         group_keys,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                         funcs,
+                        subq_ctx,
                     )?;
                     if cell.is_null() || val.is_null() {
                         return Ok(false);
@@ -10986,11 +11884,13 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
+                        item_scalar_bounds,
                         rep,
                         group_keys,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                         funcs,
+                        subq_ctx,
                     )?;
                     let is_null = cell.is_null();
                     if *negated == is_null {
@@ -11007,17 +11907,36 @@ impl<E: Environment> TableEngine<E> {
                         col,
                         columns,
                         items,
+                        item_scalar_bounds,
                         rep,
                         group_keys,
-                        agg_index,
+                        agg_specs,
                         agg_results,
                         funcs,
+                        subq_ctx,
                     )?;
                     let Value::Text(text) = &cell else {
                         return Ok(false);
                     };
                     let ok = like_match(text, pattern, *case_insensitive);
                     if *negated == ok {
+                        return Ok(false);
+                    }
+                }
+                HavingPred::ExprBool { .. } => {
+                    let bound = having_bounds[pred_idx].as_ref().ok_or_else(|| {
+                        SchemaError::ParseError("unbound HAVING expression".to_string())
+                    })?;
+                    let value = eval_scalar_expr_grouped_with_subquery(
+                        bound,
+                        rep,
+                        funcs,
+                        0,
+                        agg_specs,
+                        agg_results,
+                        subq_ctx,
+                    )?;
+                    if value_to_tribool(&value)? != TriBool::True {
                         return Ok(false);
                     }
                 }
@@ -11039,7 +11958,15 @@ impl<E: Environment> TableEngine<E> {
         offset: Option<usize>,
         plan: ScanPlan,
         funcs: &BTreeMap<String, FunctionDef>,
+        ctes: &BTreeMap<String, CteTable>,
+        filters: &[RowFilter],
     ) -> Result<QueryResult, SchemaError> {
+        let subq_ctx = ScalarSubqueryCtx {
+            engine: self,
+            columns,
+            ctes,
+            filters,
+        };
         let projection_is_all = matches!(projection, Projection::All);
         let items = match projection {
             Projection::Items(items) => items,
@@ -11181,6 +12108,23 @@ impl<E: Environment> TableEngine<E> {
                     BoundGroupKey::Expr(bound)
                 }
             };
+            match &resolved {
+                BoundGroupKey::Scalar { args, .. } => {
+                    if args.iter().any(bound_arg_contains_aggregate) {
+                        return Err(SchemaError::ParseError(
+                            "aggregate functions are not allowed in GROUP BY".to_string(),
+                        ));
+                    }
+                }
+                BoundGroupKey::Expr(expr) => {
+                    if bound_arg_contains_aggregate(expr) {
+                        return Err(SchemaError::ParseError(
+                            "aggregate functions are not allowed in GROUP BY".to_string(),
+                        ));
+                    }
+                }
+                BoundGroupKey::Column(_) => {}
+            }
             group_keys.push(resolved);
         }
 
@@ -11345,31 +12289,64 @@ impl<E: Environment> TableEngine<E> {
             order_spec.push((target, *asc));
         }
 
-        // Collect every aggregate needed by projection and HAVING, then accumulate
-        // each group in a single pass over the matched rows (instead of retaining
-        // per-group row-index lists and re-scanning them for every aggregate).
-        let mut agg_specs: Vec<AggSpec> = Vec::new();
-        let mut agg_index: BTreeMap<AggSpec, usize> = BTreeMap::new();
-        let mut register_agg = |func: &WindowFunc| -> Result<(), SchemaError> {
-            let spec = resolve_agg_spec(func, columns)?;
-            if !agg_index.contains_key(&spec) {
-                agg_index.insert(spec, agg_specs.len());
-                agg_specs.push(spec);
+        let mut having_bounds: Vec<Option<BoundScalarArg>> = vec![None; having.len()];
+        for (pred_idx, pred) in having.iter().enumerate() {
+            if let HavingPred::ExprBool { expr } = pred {
+                let expanded = expand_having_aliases(expr, columns, &items)?;
+                let bound = bind_scalar_args(std::slice::from_ref(&expanded), columns)?
+                    .pop()
+                    .ok_or_else(|| {
+                        SchemaError::ParseError("empty HAVING expression".to_string())
+                    })?;
+                validate_scalar_arg_node(&bound, columns, funcs)?;
+                ensure_bool_type(
+                    "HAVING expression",
+                    scalar_arg_type(&bound, columns, funcs),
+                )?;
+                if !bound_arg_grouped(&bound, &group_keys) {
+                    return Err(SchemaError::ParseError(
+                        "HAVING expression columns must appear in GROUP BY or be aggregated"
+                            .to_string(),
+                    ));
+                }
+                having_bounds[pred_idx] = Some(bound);
             }
-            Ok(())
-        };
+        }
+
+        let mut agg_specs: Vec<AggSpec> = Vec::new();
         for item in &items {
             if let SelectItem::Aggregate { func, .. } = item {
-                register_agg(func)?;
+                push_agg_spec(&mut agg_specs, resolve_agg_spec(func, columns)?);
+            }
+        }
+        for bound in item_scalar_bounds.iter().flatten() {
+            collect_bound_aggregates(bound, &mut agg_specs);
+        }
+        for (target, _) in &order_spec {
+            match target {
+                GroupOrderTarget::Scalar(func, args) => {
+                    let wrapped = BoundScalarArg::Scalar {
+                        func: func.clone(),
+                        args: args.clone(),
+                    };
+                    collect_bound_aggregates(&wrapped, &mut agg_specs);
+                }
+                GroupOrderTarget::Expr(bound) => {
+                    collect_bound_aggregates(bound, &mut agg_specs);
+                }
+                GroupOrderTarget::Item(_) | GroupOrderTarget::Source(_) => {}
             }
         }
         for pred in having {
             match pred {
                 HavingPred::AggCmp { func, .. } | HavingPred::AggIsNull { func, .. } => {
-                    register_agg(func)?;
+                    push_agg_spec(&mut agg_specs, resolve_agg_spec(func, columns)?);
                 }
                 _ => {}
             }
+        }
+        for bound in having_bounds.iter().flatten() {
+            collect_bound_aggregates(bound, &mut agg_specs);
         }
 
         let mut builder = GroupTable::new(&group_keys, columns, &agg_specs);
@@ -11394,13 +12371,16 @@ impl<E: Environment> TableEngine<E> {
             let agg_results = group.finish();
             if !self.having_matches(
                 having,
+                &having_bounds,
                 columns,
                 &items,
+                &item_scalar_bounds,
                 rep,
                 &group_keys,
-                &agg_index,
+                &agg_specs,
                 &agg_results,
                 funcs,
+                &subq_ctx,
             )? {
                 continue;
             }
@@ -11415,13 +12395,21 @@ impl<E: Environment> TableEngine<E> {
                         out_row.push(self.aggregate_result_precomputed(
                             func,
                             columns,
-                            &agg_index,
+                            &agg_specs,
                             &agg_results,
                         )?);
                     }
                     SelectItem::Scalar { .. } | SelectItem::Expr { .. } => {
                         let bound = item_scalar_bounds[item_idx].as_ref().unwrap();
-                        out_row.push(eval_scalar_expr(bound, rep, funcs, 0)?);
+                        out_row.push(eval_scalar_expr_grouped_with_subquery(
+                            bound,
+                            rep,
+                            funcs,
+                            0,
+                            &agg_specs,
+                            &agg_results,
+                            &subq_ctx,
+                        )?);
                     }
                     SelectItem::Window { .. } => unreachable!(),
                 }
@@ -11431,12 +12419,24 @@ impl<E: Environment> TableEngine<E> {
                 let value = match target {
                     GroupOrderTarget::Item(idx) => out_row[*idx].clone(),
                     GroupOrderTarget::Source(idx) => rep[*idx].clone(),
-                    GroupOrderTarget::Scalar(func, args) => {
-                        eval_scalar(func, args, rep, funcs, 0)?
-                    }
-                    GroupOrderTarget::Expr(expr) => {
-                        eval_scalar_expr(expr, rep, funcs, 0)?
-                    }
+                    GroupOrderTarget::Scalar(func, args) => eval_scalar_with_context(
+                        func,
+                        args,
+                        rep,
+                        funcs,
+                        0,
+                        Some((&agg_specs, &agg_results)),
+                        Some(&subq_ctx),
+                    )?,
+                    GroupOrderTarget::Expr(expr) => eval_scalar_expr_grouped_with_subquery(
+                        expr,
+                        rep,
+                        funcs,
+                        0,
+                        &agg_specs,
+                        &agg_results,
+                        &subq_ctx,
+                    )?,
                 };
                 order_values.push(value);
             }
@@ -11589,11 +12589,28 @@ impl<E: Environment> TableEngine<E> {
                 let mut effective = predicates.clone();
                 effective.extend(table_filter_predicates(table, filters));
                 bind_predicates(&schema, &effective, &funcs)?;
-                for (col, val) in assignments {
+                let columns = join_columns_from_schema(&schema, table);
+                for (col, expr) in assignments {
                     let idx = schema
                         .column_index(col)
                         .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
-                    val.coerce_for_column(schema.columns[idx].col_type)?;
+                    if schema.columns[idx].generated.is_some() {
+                        return Err(SchemaError::ParseError(format!(
+                            "cannot update generated column \"{col}\""
+                        )));
+                    }
+                    if scalar_arg_contains_aggregate(expr) {
+                        return Err(SchemaError::ParseError(
+                            "aggregate functions are not allowed in UPDATE SET".to_string(),
+                        ));
+                    }
+                    let bound = bind_scalar_args(std::slice::from_ref(expr), &columns)?
+                        .pop()
+                        .ok_or_else(|| {
+                            SchemaError::ParseError("empty UPDATE assignment".to_string())
+                        })?;
+                    validate_scalar_arg_node(&bound, &columns, &funcs)?;
+                    bound_scalar_output_type(&bound, &columns, &funcs)?;
                 }
                 Ok(Some(ScanPlan::Update))
             }
@@ -11860,7 +12877,10 @@ impl<E: Environment> TableEngine<E> {
             } => {
                 let has_subquery = predicates
                     .iter()
-                    .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }));
+                    .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }))
+                    || projection_has_subquery(&projection)
+                    || order_by.iter().any(|(key, _)| key_expr_has_subquery(key))
+                    || having.iter().any(having_pred_has_subquery);
                 let has_qualified_pred = predicates
                     .iter()
                     .any(predicate_has_qualified_column);
@@ -11880,12 +12900,9 @@ impl<E: Environment> TableEngine<E> {
                 let has_valid_time = table_schema
                     .as_ref()
                     .is_some_and(|schema| schema.valid_time.is_some());
-                let has_aggregate = match &projection {
-                    Projection::Items(items) => items
-                        .iter()
-                        .any(|item| matches!(item, SelectItem::Aggregate { .. })),
-                    _ => false,
-                };
+                let has_aggregate = projection_has_aggregate(&projection)
+                    || order_by.iter().any(|(key, _)| key_expr_has_aggregate(key))
+                    || having.iter().any(having_pred_has_aggregate);
                 let is_grouped_query =
                     !group_by.is_empty() || !having.is_empty() || has_aggregate;
                 let has_table_filters = filters.iter().any(|f| f.table == table);
@@ -11950,6 +12967,7 @@ impl<E: Environment> TableEngine<E> {
                                 filters,
                             )?
                         {
+                            let empty_ctes = BTreeMap::new();
                             return self.finish_select_projection(
                                 projection,
                                 &columns,
@@ -11960,6 +12978,8 @@ impl<E: Environment> TableEngine<E> {
                                 offset,
                                 plan,
                                 &funcs,
+                                &empty_ctes,
+                                filters,
                             );
                         }
                     }
@@ -12190,8 +13210,9 @@ impl<E: Environment> TableEngine<E> {
                     matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
                 });
                 let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let columns = join_columns_from_schema(&schema, &table);
                 let mut bound_assigns = Vec::with_capacity(assignments.len());
-                for (col, val) in assignments {
+                for (col, expr) in assignments {
                     let idx = schema
                         .column_index(&col)
                         .ok_or_else(|| SchemaError::ColumnNotFound(col.clone()))?;
@@ -12200,8 +13221,19 @@ impl<E: Environment> TableEngine<E> {
                             "cannot update generated column \"{col}\""
                         )));
                     }
-                    let coerced = val.coerce_for_column(schema.columns[idx].col_type)?;
-                    bound_assigns.push((idx, coerced));
+                    if scalar_arg_contains_aggregate(&expr) {
+                        return Err(SchemaError::ParseError(
+                            "aggregate functions are not allowed in UPDATE SET".to_string(),
+                        ));
+                    }
+                    let bound_expr = bind_scalar_args(std::slice::from_ref(&expr), &columns)?
+                        .pop()
+                        .ok_or_else(|| {
+                            SchemaError::ParseError("empty UPDATE assignment".to_string())
+                        })?;
+                    validate_scalar_arg_node(&bound_expr, &columns, &funcs)?;
+                    bound_scalar_output_type(&bound_expr, &columns, &funcs)?;
+                    bound_assigns.push((idx, bound_expr));
                 }
 
                 let (candidates, _) = if optimized_false {
@@ -12209,13 +13241,28 @@ impl<E: Environment> TableEngine<E> {
                 } else {
                     self.fetch_candidates(&schema, &bound, None)?
                 };
+                let empty_ctes = BTreeMap::new();
+                let subq_ctx = ScalarSubqueryCtx {
+                    engine: &*self,
+                    columns: &columns,
+                    ctes: &empty_ctes,
+                    filters,
+                };
                 let mut updates = Vec::new();
                 for old_row in candidates {
                     if row_matches(&old_row, &bound, &funcs)? {
                         let mut new_row = old_row.clone();
-                        for (idx, val) in &bound_assigns {
-                            new_row[*idx] = val.clone();
+                        for (idx, expr) in &bound_assigns {
+                            let value = eval_scalar_expr_with_subquery(
+                                expr,
+                                &old_row,
+                                &funcs,
+                                0,
+                                &subq_ctx,
+                            )?;
+                            new_row[*idx] = value.coerce_for_column(schema.columns[*idx].col_type)?;
                         }
+                        compute_generated_columns(self, &schema, &mut new_row)?;
                         if !row_satisfies_filters(&table, &schema, &new_row, filters)? {
                             return Err(SchemaError::PermissionDenied(format!(
                                 "updated row violates row-level security policy for table \"{table}\""

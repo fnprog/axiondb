@@ -607,6 +607,11 @@ fn scalar_arg_key(arg: &ScalarArg) -> String {
             scalar_arg_key(low),
             scalar_arg_key(high)
         ),
+        ScalarArg::Aggregate { func, arg } => format!(
+            "agg:{func:?}:{}",
+            arg.as_ref().map_or_else(String::new, |a| scalar_arg_key(a))
+        ),
+        ScalarArg::Subquery(stmt) => format!("subq:{stmt:?}"),
     }
 }
 
@@ -1492,6 +1497,12 @@ fn collect_scalar_arg_columns(arg: &ScalarArg, out: &mut Vec<String>) {
             collect_scalar_arg_columns(low, out);
             collect_scalar_arg_columns(high, out);
         }
+        ScalarArg::Aggregate { arg, .. } => {
+            if let Some(arg) = arg {
+                collect_scalar_arg_columns(arg, out);
+            }
+        }
+        ScalarArg::Subquery(_) => {}
         ScalarArg::Case {
             operand,
             whens,
@@ -1543,6 +1554,7 @@ fn collect_having_columns(having: &HavingPred, out: &mut Vec<String>) {
         HavingPred::Cmp { col, .. }
         | HavingPred::IsNull { col, .. }
         | HavingPred::Like { col, .. } => out.push(col.clone()),
+        HavingPred::ExprBool { expr } => collect_scalar_arg_columns(expr, out),
     }
 }
 

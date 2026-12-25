@@ -32,9 +32,8 @@ Methodology:
 - Known dialect differences are skipped with an explicit reason and reported:
   ILIKE (SQLite lacks it), typed DATE/TIMESTAMP literals (SQLite rejects
   ``DATE '...'`` syntax), raw boolean literal output (PG ``t``/``f`` vs
-  SQLite ``1``/``0``), INTERSECT ALL/EXCEPT ALL, COLLATE NOCASE, and scalar
-  subqueries in the SELECT projection list. Portable alternatives are covered
-  in the main matrix.
+  SQLite ``1``/``0``), INTERSECT ALL/EXCEPT ALL, and COLLATE NOCASE. Scalar
+  subqueries in the SELECT projection list are covered in the main matrix.
 
 This is a focused, non-exhaustive differential matrix, not a complete SQL
 conformance suite.
@@ -841,6 +840,28 @@ def build_cases() -> list[Case]:
                    "SELECT dept_id, SUM(salary) AS total FROM employees "
                    "GROUP BY dept_id HAVING SUM(salary) > 50000 ORDER BY dept_id",
                    ordered=True),
+        query_case("group_aggregate_expressions", cat,
+                   "SELECT dept_id, SUM(salary) + 1 AS s1, COUNT(*) * 2 AS c2, "
+                   "COALESCE(SUM(bonus), 0) AS bonus_or_zero, "
+                   "CAST(SUM(salary) AS TEXT) AS sum_text, "
+                   "MIN(salary) + MAX(salary) AS min_max "
+                   "FROM employees GROUP BY dept_id ORDER BY dept_id",
+                   ordered=True),
+        query_case("group_having_aggregate_expression", cat,
+                   "SELECT dept_id, COUNT(*) AS n, SUM(salary) + 1 AS total_plus "
+                   "FROM employees GROUP BY dept_id "
+                   "HAVING COALESCE(SUM(bonus), 0) >= 0 AND COUNT(*) * 2 >= 2 "
+                   "ORDER BY SUM(salary) DESC, dept_id",
+                   ordered=True),
+        query_case("global_aggregate_expressions", cat,
+                   "SELECT COUNT(*) + 1 AS n1, SUM(salary) - COUNT(*) AS s_adjust, "
+                   "COALESCE(AVG(salary), 0) * 2 AS avg2 "
+                   "FROM employees WHERE id > 0",
+                   ordered=True),
+        query_case("aggregate_expression_case_argument", cat,
+                   "SELECT dept_id, SUM(CASE WHEN bonus IS NULL THEN 0 ELSE bonus END) AS bonus_sum "
+                   "FROM employees GROUP BY dept_id ORDER BY dept_id",
+                   ordered=True),
         query_case("group_multi_key", cat,
                    "SELECT dept_id, grade, COUNT(*) AS row_count FROM employees "
                    "GROUP BY dept_id, grade ORDER BY dept_id, grade",
@@ -1014,6 +1035,22 @@ def build_cases() -> list[Case]:
                    "FROM departments d LEFT JOIN dept_counts c ON c.dept_id = d.id "
                    "ORDER BY d.name",
                    ordered=True),
+        query_case("scalar_subquery_projection_uncorrelated", cat,
+                   "SELECT id, (SELECT MAX(salary) FROM employees) AS max_salary, "
+                   "(SELECT COUNT(*) FROM departments) + 1 AS dept_count_plus "
+                   "FROM employees ORDER BY id",
+                   ordered=True),
+        query_case("scalar_subquery_projection_correlated", cat,
+                   "SELECT e.id, "
+                   "(SELECT d.name FROM departments d WHERE d.id = e.dept_id) AS dept_name, "
+                   "COALESCE((SELECT SUM(x.salary) FROM employees x "
+                   "WHERE x.dept_id = e.dept_id), 0) AS dept_total "
+                   "FROM employees e ORDER BY e.id",
+                   ordered=True),
+        query_case("scalar_subquery_projection_empty", cat,
+                   "SELECT id, COALESCE((SELECT salary FROM employees WHERE 1 = 0), -1) AS missing "
+                   "FROM employees ORDER BY id",
+                   ordered=True),
     ]
 
     # -- Views -------------------------------------------------------------
@@ -1171,6 +1208,55 @@ def build_cases() -> list[Case]:
         ],
         ordered=True,
     ))
+    cases.append(Case(
+        name="update_set_expressions",
+        category=cat,
+        notes="UPDATE SET arithmetic/scalar/CASE/CAST/CASE expressions and swaps.",
+        steps=[
+            exec_step("CREATE TABLE cs_upd (id INT PRIMARY KEY, a INT, b INT, name TEXT)"),
+            exec_step(
+                "INSERT INTO cs_upd VALUES "
+                "(1, 10, NULL, 'Alice'), (2, 20, 5, 'bob'), (3, 0, -3, 'Carol')"
+            ),
+            exec_step(
+                "UPDATE cs_upd SET a = a + 1, b = COALESCE(b, 0) - 1 WHERE id = 1"
+            ),
+            Step(sql="SELECT id, a, b, name FROM cs_upd ORDER BY id"),
+            exec_step(
+                "UPDATE cs_upd SET a = ABS(a - 25), name = UPPER(name) WHERE a > 5"
+            ),
+            Step(sql="SELECT id, a, b, name FROM cs_upd ORDER BY id"),
+            exec_step(
+                "UPDATE cs_upd SET a = CASE WHEN b IS NULL THEN a * 2 ELSE a + b END, "
+                "b = a WHERE id = 2"
+            ),
+            Step(sql="SELECT id, a, b, name FROM cs_upd ORDER BY id"),
+            exec_step("UPDATE cs_upd SET a = b, b = a WHERE id = 3"),
+            Step(sql="SELECT id, a, b, name FROM cs_upd ORDER BY id"),
+            Step(sql="SELECT (SELECT MAX(a) FROM cs_upd) AS max_a FROM cs_upd WHERE id = 1"),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="self_referential_foreign_key_actions",
+        category=cat,
+        notes="Self-referential FKs: batch insert cycles, ON DELETE CASCADE, ON UPDATE CASCADE.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cs_self (id INT PRIMARY KEY, parent_id INT "
+                "REFERENCES cs_self(id) ON DELETE CASCADE ON UPDATE CASCADE)"
+            ),
+            exec_step(
+                "INSERT INTO cs_self VALUES (1, 1), (2, 1), (3, 2), (4, 5), (5, 4)"
+            ),
+            Step(sql="SELECT id, parent_id FROM cs_self ORDER BY id"),
+            exec_step("UPDATE cs_self SET id = id + 10 WHERE id = 1"),
+            Step(sql="SELECT id, parent_id FROM cs_self ORDER BY id"),
+            exec_step("DELETE FROM cs_self WHERE id = 11"),
+            Step(sql="SELECT id, parent_id FROM cs_self ORDER BY id"),
+        ],
+        ordered=True,
+    ))
 
     # -- Date / timestamp basic comparisons --------------------------------
     cat = "dates"
@@ -1304,13 +1390,6 @@ def build_cases() -> list[Case]:
             "SELECT id FROM employees ORDER BY name COLLATE NOCASE",
             "SQLite COLLATE NOCASE / locale collation differs from Axion; "
             "ASCII bytewise ordering is covered in collation category.",
-        ),
-        skip_case(
-            "scalar_subquery_projection",
-            "skipped",
-            "SELECT id, (SELECT COUNT(*) FROM departments) AS n FROM employees ORDER BY id",
-            "Axion SQL parser rejects scalar subqueries in SELECT projection; "
-            "scalar subqueries in WHERE are covered in subqueries_cte category.",
         ),
     ]
 
@@ -1460,13 +1539,19 @@ def _fuzz_scalar_agg(rng: random.Random) -> str:
         "MIN(salary) AS val", "MAX(salary) AS val", "SUM(bonus) AS val",
         "AVG(salary) AS val", "MIN(name) AS val", "MAX(grade) AS val",
         "MIN(bonus) AS val", "MAX(bonus) AS val",
+        "SUM(salary) + 1 AS val", "COUNT(*) * 2 AS val",
+        "COALESCE(SUM(bonus), 0) AS val",
+        "CAST(SUM(salary) AS TEXT) AS val",
+        "MIN(salary) + MAX(salary) AS val",
+        "SUM(CASE WHEN bonus IS NULL THEN 0 ELSE bonus END) AS val",
     ])
 
 
 def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
     kind = rng.choice([
         "project", "project", "filter", "filter", "filter", "group", "agg",
-        "join", "leftjoin", "distinct", "order", "in_subq", "cte", "setop",
+        "join", "leftjoin", "distinct", "order", "in_subq", "scalar_subq",
+        "cte", "setop",
     ])
     if kind == "project":
         parts = []
@@ -1496,6 +1581,7 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
             "SUM(salary) AS s, MIN(salary) AS mn, MAX(salary) AS mx",
             "SUM(bonus) AS sb, AVG(salary) AS av",
             "COUNT(bonus) AS cb, SUM(salary) AS s, MIN(bonus) AS mnb",
+            "SUM(salary) + 1 AS s1, COUNT(*) * 2 AS c2, COALESCE(SUM(bonus), 0) AS sb0",
         ])
         having = rng.choice([
             "",
@@ -1503,6 +1589,8 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
             f" HAVING SUM(salary) {rng.choice(['>=', '>', '<'])} {rng.randint(0, 120000)}",
             f" HAVING MIN(salary) {rng.choice(['>=', '<'])} {rng.randint(30000, 70000)}",
             f" HAVING COUNT(bonus) {rng.choice(['>=', '>', '<', '='])} {rng.randint(0, 4)}",
+            f" HAVING COALESCE(SUM(bonus), 0) {rng.choice(['>=', '>', '<'])} {rng.randint(-100, 100)}",
+            f" HAVING COUNT(*) * 2 {rng.choice(['>=', '>', '<'])} {rng.randint(0, 6)}",
         ])
         sql = (
             f"SELECT {group}, {agg} FROM employees WHERE {_fuzz_pred(rng)} "
@@ -1549,6 +1637,19 @@ def _fuzz_query_sql(rng: random.Random) -> tuple[str, str]:
             f"SELECT id FROM employees WHERE {pred} AND dept_id IN "
             f"(SELECT id FROM departments WHERE id {op} {rng.randint(1, 5)}) ORDER BY id"
         )
+    elif kind == "scalar_subq":
+        pred = _fuzz_pred(rng, 1, "e.")
+        pred2 = _fuzz_pred(rng, 1, "x.")
+        sql = (
+            "SELECT e.id, "
+            "(SELECT MAX(x.salary) FROM employees x) AS max_salary, "
+            "(SELECT COUNT(*) FROM employees x WHERE x.dept_id = e.dept_id) + 1 AS dept_n, "
+            "COALESCE((SELECT SUM(x.bonus) FROM employees x "
+            "WHERE x.dept_id = e.dept_id AND x.id <= e.id), 0) AS running_bonus "
+            "FROM employees e WHERE " + pred +
+            " ORDER BY e.id"
+        )
+        _ = pred2
     elif kind == "cte":
         pred1 = _fuzz_pred(rng)
         pred2 = _fuzz_pred(rng)
@@ -1675,11 +1776,23 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
                 sets = []
                 for col in cols:
                     if col in ("a", "b"):
-                        val = rng.choice(["NULL", str(rng.randint(-20, 20))])
+                        val = rng.choice([
+                            "NULL", str(rng.randint(-20, 20)),
+                            f"{col} + {rng.randint(-5, 5)}",
+                            f"COALESCE({col}, 0) - {rng.randint(1, 5)}",
+                            f"ABS({col})",
+                            f"CASE WHEN {col} > 0 THEN {col} - 1 ELSE COALESCE({col}, 0) + 1 END",
+                        ])
                     elif col == "c":
-                        val = rng.choice(_FUZZ_TEXTS)
+                        val = rng.choice([
+                            rng.choice(_FUZZ_TEXTS),
+                            "NULL",
+                            f"UPPER({col})",
+                            f"COALESCE({col}, 'none')",
+                            f"CASE WHEN {col} IS NULL THEN 'n' ELSE LOWER({col}) END",
+                        ])
                     else:
-                        val = rng.choice(["TRUE", "FALSE"])
+                        val = rng.choice(["TRUE", "FALSE", "NOT flag", "flag"])
                     sets.append(f"{col} = {val}")
                 sql = (
                     f"UPDATE {table} SET {', '.join(sets)} WHERE {_fuzz_state_pred(rng)}"

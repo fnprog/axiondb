@@ -1,4 +1,4 @@
-# Randomized / Property Bug Hunt (feat/bughunt1)
+# Randomized / Property Bug Hunt (feat/bughunt1 + feat/sqlgap)
 
 Deterministic fuzzing and property tests across SQL, search/vector, columnar,
 and lakehouse. All generators take an explicit seed; no wall-clock or
@@ -124,22 +124,71 @@ Matrix run (all PASS, 6 documented dialect skips per run):
 - Existing `axion-columnar/tests/vectorized_ops.rs` randomized oracle suite
   covers filter/projection/group/sort/join over all seven column types.
 
+## Follow-up feature gaps implemented (feat/sqlgap)
+
+- **`UPDATE ... SET col = <expression>`** now parses full scalar expressions
+  (column references, arithmetic, scalar functions, `CASE`, `CAST`, scalar
+  subqueries) and evaluates all assignments against the pre-update row.
+  Expression results are coerced/validated through the existing atomic
+  update planner, so CHECK/FK/generated columns, triggers, RLS on recomputed
+  generated columns, history/AS OF, CDC events, secondary indexes and
+  transaction rollback remain preserved. Coverage:
+  `crates/axion-schema/tests/sql_expression_gaps.rs`,
+  `scripts/sql_diff_sqlite.py` (`update_set_expressions` and expression update
+  fuzz steps), and `sql_property_fuzz.rs` randomized DML oracle.
+- **Aggregate expressions** are supported in SELECT/HAVING/ORDER BY with
+  GROUP BY, joins, aliases, LIMIT/OFFSET, and aggregate arguments over
+  scalar/CASE expressions (`SUM(x) + 1`, `COUNT(*) * 2`,
+  `COALESCE(SUM(x), 0)`, `CAST(SUM(x) AS TEXT)`, `SUM(CASE WHEN ...)`).
+  Nested aggregate calls and aggregates outside aggregate contexts are
+  rejected. Coverage: deterministic tests above, SQLite differential fixed
+  cases/`--fuzz`, optimizer-mode equivalence fuzz, and dataset-oracle
+  conformance test.
+- **Scalar subqueries in SELECT projection and UPDATE SET** (uncorrelated and
+  correlated via inner WHERE, including scalar functions/CASE/COALESCE around
+  them) return NULL for zero rows and error on multi-column or multi-row
+  results. Coverage: deterministic projection/update tests (including
+  affected-row constraints), SQLite differential fixed/fuzz cases, optimizer
+  equivalence fuzz, and conformance oracle.
+- **Self-referential foreign keys** are supported for own PRIMARY KEY/UNIQUE
+  targets, `ALTER TABLE ADD FOREIGN KEY`, batch/self-cycle inserts, recursive
+  `ON DELETE CASCADE`/`ON UPDATE CASCADE`, `SET NULL`, `RESTRICT`/`NO ACTION`,
+  cycle guards, `TRUNCATE`, `DROP TABLE`, and reopen persistence. The
+  existing catalog FK encoding already stores the referenced table name, so
+  legacy schema decoding is unchanged. Coverage:
+  `crates/axion-schema/tests/sql_self_fk.rs` and SQLite differential
+  `self_referential_foreign_key_actions`.
+
+SQLite differential verification after feat/sqlgap:
+- `python3 scripts/sql_diff_sqlite.py --self-check`: `self-check: OK`.
+- Fixed matrix (`--rows 64 --seed 42` and default `--rows 32 --seed 42`):
+  104 passed, 0 failed, 5 skipped; 180 checks passed.
+- `--fuzz 200` seeds 42 and 2026: 324 passed, 0 failed, 5 skipped per run
+  (819 and 796 checks passed respectively), including randomized aggregate
+  expressions, scalar-subquery projections, and expression UPDATE steps.
+- `cargo test --workspace`: passed (exit 0).
+- `cargo run -p axion-cli -- sim --cycles 100000 --seed 42`: WAL DST PASSED.
+
 ## Known limitations / not changed
 
 - Axion static typing rejects mixed-type `CASE` branches that SQLite accepts
   dynamically; generators keep branches type-consistent.
 - Unsupported/divergent SQL syntax observed during fuzzing (documented, not
-  fixed): `COUNT(DISTINCT col)`, aggregate expressions like `SUM(x) + 1`,
-  `CASE` inside aggregate arguments, `UPDATE ... SET col = expr/excluded.col`,
-  scalar subqueries in projection, division-by-zero error vs SQLite NULL, and
-  multi-condition `JOIN ON` conditions that are not cross-side column
-  equalities (e.g. `ON e.a = d.a AND e.b = e.b` fails with `column e.b does
-  not exist`).
+  fixed): `COUNT(DISTINCT col)`, `ON CONFLICT DO UPDATE SET` expressions and
+  `excluded.col`, `COLLATE NOCASE` / case-insensitive collation (comparison,
+  ordering, uniqueness, and index semantics all remain binary/case-sensitive),
+  division-by-zero error vs SQLite NULL, and multi-condition `JOIN ON`
+  conditions that are not cross-side column equalities (e.g.
+  `ON e.a = d.a AND e.b = e.b` fails with `column e.b does not exist`).
+- `SELECT ... (SELECT ...)` scalar subqueries correlate through the inner
+  query's WHERE; referencing an outer column directly in the inner projection
+  list is not supported. Subqueries inside aggregate arguments are rejected.
 - No `VACUUM` SQL/storage API exists in this tree; persistence/oracle checks
   cover analyze, delete, reopens, and lakehouse mutation history instead.
 - Randomized SQL differential does not cover Axion-only triggers/UDFs/
   generated columns/valid-time/bitemporal DDL; those remain covered by their
-  existing deterministic suites. RLS is covered by optimizer property fuzz.
+  existing deterministic suites. RLS is covered by optimizer property fuzz and
+  expression-gap determinism tests.
 - Lakehouse has no compaction API; branches/tags/time travel/delete/schema
   evolution are exercised. Randomized Parquet/DataFusion interop was not added
   beyond existing `axion-arrow` connector/bridge tests (features are

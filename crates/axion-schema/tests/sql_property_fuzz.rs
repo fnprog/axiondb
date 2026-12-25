@@ -445,6 +445,76 @@ fn randomized_optimizer_and_stats_equivalence_matches_unoptimized() {
 }
 
 #[test]
+fn aggregate_expressions_and_scalar_subqueries_match_across_optimizer_modes() {
+    let mut env = SimEnv::new(2026_1227, FaultConfig::lossless());
+    let mut engine = setup_readonly(&mut env, "sql_property_expr_gaps");
+    let mut rng = Lcg::new(0xA661_0E5);
+    for i in 0..120 {
+        let p = pred(&mut rng, 0, "", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+        let q = match i % 8 {
+            0 => format!(
+                "SELECT COUNT(*) * 2 + 1 AS c, COALESCE(SUM(a), 0) AS s, \
+                 SUM(a) - MIN(a) AS spread, CAST(SUM(b) AS TEXT) AS sb \
+                 FROM t WHERE {p}"
+            ),
+            1 => format!(
+                "SELECT c, SUM(a) + 1 AS sa, COUNT(*) * 2 AS cn, \
+                 COALESCE(SUM(b), 0) AS sb0, MIN(a) + MAX(b) AS mm \
+                 FROM t WHERE {p} GROUP BY c \
+                 HAVING COALESCE(SUM(a), 0) >= -50 AND COUNT(*) * 2 >= 0 \
+                 ORDER BY SUM(a) DESC, c ASC LIMIT 20"
+            ),
+            2 => format!(
+                "SELECT t.id, (SELECT MAX(x.amount) FROM u x) AS max_amount, \
+                 (SELECT COUNT(*) FROM u x WHERE x.tid = t.id) + 1 AS n_plus \
+                 FROM t WHERE {p} ORDER BY t.id"
+            ),
+            3 => format!(
+                "SELECT t.id, COALESCE((SELECT SUM(x.amount) FROM u x \
+                 WHERE x.tid = t.id), 0) AS total, \
+                 (SELECT MIN(x.label) FROM u x WHERE x.tid = t.id) AS label \
+                 FROM t WHERE {p} ORDER BY t.id DESC LIMIT 25"
+            ),
+            4 => {
+                let jp = pred(&mut rng, 0, "t.", &["id", "a", "b"], &["c"], &["flag"], &["c"]);
+                format!(
+                    "SELECT t.c, SUM(t.a) + SUM(u.amount) AS total, \
+                     COUNT(u.id) * 2 AS n2, COALESCE(AVG(t.a), 0) AS avg_a \
+                     FROM t LEFT JOIN u ON t.id = u.tid WHERE {jp} \
+                     GROUP BY t.c HAVING COALESCE(SUM(t.a), 0) + COUNT(*) > -100 \
+                     ORDER BY t.c"
+                )
+            }
+            5 => format!(
+                "SELECT t.id, CASE WHEN SUM(t.a) > 0 THEN 'pos' ELSE 'nonpos' END AS bucket \
+                 FROM t JOIN u ON t.id = u.tid GROUP BY t.id \
+                 HAVING SUM(t.a) * 2 >= -2000 ORDER BY t.id LIMIT 15"
+            ),
+            6 => format!(
+                "SELECT id, (SELECT COUNT(*) FROM t x WHERE x.a = t.a) AS same_a, \
+                 COALESCE((SELECT MAX(x.amount) FROM u x WHERE x.tid = t.id), -1) AS m \
+                 FROM t WHERE {p} ORDER BY id"
+            ),
+            _ => {
+                format!(
+                    "SELECT c, SUM(a) + 2 AS sa FROM t WHERE {p} GROUP BY c \
+                     HAVING SUM(a) + 2 IS NOT NULL ORDER BY SUM(a) + 2 DESC, c LIMIT 10 OFFSET 1"
+                )
+            }
+        };
+        assert_same(&mut engine, &q, &[]);
+        if i % 10 == 9 {
+            let filter = vec![RowFilter {
+                table: "t".to_string(),
+                column: "c".to_string(),
+                value: Value::Text("A".to_string()),
+            }];
+            assert_same(&mut engine, &q, &filter);
+        }
+    }
+}
+
+#[test]
 fn randomized_dml_matches_oracle_and_reopen_preserves_rows() {
     let mut env = SimEnv::new(2026_1226, FaultConfig::lossless());
     let prefix = "sql_property_dml";
@@ -518,36 +588,98 @@ fn randomized_dml_matches_oracle_and_reopen_preserves_rows() {
                 ],
             );
         } else if op < 7 {
-            // UPDATE with column comparison predicates, plus literal assignments.
+            // UPDATE with column comparison predicates and literal/expression assignments.
             if oracle.is_empty() {
                 continue;
             }
             let id = *oracle.keys().nth(rng.below(oracle.len() as u64) as usize).unwrap();
-            let new_a = if rng.below(4) == 0 { None } else { Some(rng.below(61) as i64 - 30) };
-            let new_c = if rng.below(4) == 0 { None } else { Some(texts[rng.below(texts.len() as u64) as usize]) };
             let cond = if rng.below(2) == 0 {
                 format!("id = {id}")
             } else {
                 "id > 0 AND a > b".to_string()
             };
-            let sql = format!(
-                "UPDATE d SET a = {}, c = {} WHERE {cond};",
-                new_a.map_or("NULL".to_string(), |v| v.to_string()),
-                new_c.map_or("NULL".to_string(), |s| format!("'{s}'")),
-            );
-            engine.execute_sql(&sql).unwrap();
-            for row in oracle.values_mut() {
-                let matches = if cond == format!("id = {id}") {
-                    true
+            let cond_matches = |row: &Vec<Value>| {
+                if cond == format!("id = {id}") {
+                    matches!(row[0], Value::Int(v) if v == id)
                 } else {
                     match (&row[1], &row[2]) {
                         (Value::Int(a), Value::Int(b)) => *a > *b,
                         _ => false,
                     }
-                };
-                if matches {
-                    row[1] = new_a.map_or(Value::Null, Value::Int);
-                    row[3] = new_c.map_or(Value::Null, |s| Value::Text(s.to_string()));
+                }
+            };
+            let variant = rng.below(4);
+            if variant == 0 {
+                let new_a = if rng.below(4) == 0 { None } else { Some(rng.below(61) as i64 - 30) };
+                let new_c = if rng.below(4) == 0 { None } else { Some(texts[rng.below(texts.len() as u64) as usize]) };
+                let sql = format!(
+                    "UPDATE d SET a = {}, c = {} WHERE {cond};",
+                    new_a.map_or("NULL".to_string(), |v| v.to_string()),
+                    new_c.map_or("NULL".to_string(), |s| format!("'{s}'")),
+                );
+                engine.execute_sql(&sql).unwrap();
+                for row in oracle.values_mut() {
+                    if cond_matches(row) {
+                        row[1] = new_a.map_or(Value::Null, Value::Int);
+                        row[3] = new_c.map_or(Value::Null, |s| Value::Text(s.to_string()));
+                    }
+                }
+            } else if variant == 1 {
+                let k = rng.below(7) as i64 + 1;
+                let sql = format!(
+                    "UPDATE d SET a = a + {k}, b = COALESCE(b, 0) - {k} WHERE {cond};"
+                );
+                engine.execute_sql(&sql).unwrap();
+                for row in oracle.values_mut() {
+                    if cond_matches(row) {
+                        row[1] = match row[1] {
+                            Value::Int(v) => Value::Int(v + k),
+                            _ => Value::Null,
+                        };
+                        let base = match row[2] {
+                            Value::Int(v) => v,
+                            _ => 0,
+                        };
+                        row[2] = Value::Int(base - k);
+                    }
+                }
+            } else if variant == 2 {
+                let k = rng.below(5) as i64 + 1;
+                let sql = format!(
+                    "UPDATE d SET a = ABS(a) + {k}, c = UPPER(c) WHERE {cond};"
+                );
+                engine.execute_sql(&sql).unwrap();
+                for row in oracle.values_mut() {
+                    if cond_matches(row) {
+                        row[1] = match row[1] {
+                            Value::Int(v) => Value::Int(v.abs() + k),
+                            _ => Value::Null,
+                        };
+                        row[3] = match &row[3] {
+                            Value::Text(text) => Value::Text(text.to_uppercase()),
+                            _ => Value::Null,
+                        };
+                    }
+                }
+            } else {
+                let sql = format!(
+                    "UPDATE d SET a = CASE WHEN a > b THEN a - b ELSE COALESCE(b, 0) + 1 END, \
+                     flag = NOT flag WHERE {cond};"
+                );
+                engine.execute_sql(&sql).unwrap();
+                for row in oracle.values_mut() {
+                    if cond_matches(row) {
+                        let new_a = match (&row[1], &row[2]) {
+                            (Value::Int(a), Value::Int(b)) if a > b => Some(a - b),
+                            (_, Value::Int(b)) => Some(b + 1),
+                            _ => Some(1),
+                        };
+                        row[1] = Value::Int(new_a.unwrap());
+                        row[4] = match row[4] {
+                            Value::Bool(v) => Value::Bool(!v),
+                            _ => Value::Null,
+                        };
+                    }
                 }
             }
         } else if op < 9 {
