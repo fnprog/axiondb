@@ -1,15 +1,18 @@
 //! Durable table catalog, constraint checks, and atomic secondary index maintenance.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axion_hal::{crc32c, Environment};
 use axion_storage::{
-    CheckpointStats, EncodedBatch, IsolationLevel, LsmConfig, LsmStore, StorageEngine, WriteBatch,
+    CheckpointStats, EncodedBatch, IsolationLevel, LsmConfig, LsmStore, StorageEngine,
+    TransactionOverlay, WriteBatch,
 };
 
 use crate::cdc::{
-    decode_cdc_meta, decode_change_event, decode_changefeed, encode_cdc_meta, encode_change_event,
-    encode_changefeed, CdcMeta, ChangeBatch, ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef,
+    decode_cdc_meta, decode_change_event, decode_changefeed, encode_cdc_meta,
+    encode_cdc_meta_into, encode_change_event, encode_changefeed, CdcMeta, ChangeBatch,
+    ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef, CDC_META_SIZE,
 };
 use crate::codec::{
     catalog_changefeed_bounds, catalog_changefeed_key, catalog_function_bounds,
@@ -754,6 +757,47 @@ fn decode_history_key(key: &[u8]) -> Result<(u64, &[u8]), SchemaError> {
     Ok((seq, &key[13..]))
 }
 
+struct CachedTableSchema {
+    name_bytes: Vec<u8>,
+    raw: Vec<u8>,
+    schema: Arc<TableSchema>,
+    value_order: Arc<Vec<usize>>,
+    value_names: Arc<Vec<u8>>,
+    session: u64,
+    epoch: u64,
+}
+
+impl CachedTableSchema {
+    fn new(
+        name_bytes: &[u8],
+        bytes: &[u8],
+        session: u64,
+        epoch: u64,
+    ) -> Result<Self, SchemaError> {
+        let schema = Arc::new(TableSchema::decode(bytes)?);
+        let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
+        value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
+        let value_names = crate::cdc::encode_insert_value_names(&schema.columns, &value_order);
+        Ok(Self {
+            name_bytes: name_bytes.to_vec(),
+            raw: bytes.to_vec(),
+            schema,
+            value_order: Arc::new(value_order),
+            value_names: Arc::new(value_names),
+            session,
+            epoch,
+        })
+    }
+}
+
+struct TxnMetaCache {
+    session: u64,
+    epoch: u64,
+    history_seq: u64,
+    cdc_meta: CdcMeta,
+    row_counts: BTreeMap<u32, u64>,
+}
+
 pub struct TableEngine<E: Environment> {
     store: LsmStore<E>,
     defer_flush: bool,
@@ -766,7 +810,8 @@ pub struct TableEngine<E: Environment> {
     has_functions: bool,
     has_triggers: bool,
     has_foreign_keys: bool,
-    schema_cache: std::cell::RefCell<Option<(String, Vec<u8>, TableSchema)>>,
+    schema_cache: std::cell::RefCell<Option<CachedTableSchema>>,
+    txn_meta_cache: Option<TxnMetaCache>,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -793,6 +838,7 @@ impl<E: Environment> TableEngine<E> {
             has_triggers: false,
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
+            txn_meta_cache: None,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -828,6 +874,7 @@ impl<E: Environment> TableEngine<E> {
             has_triggers: false,
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
+            txn_meta_cache: None,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -859,6 +906,7 @@ impl<E: Environment> TableEngine<E> {
             has_triggers: false,
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
+            txn_meta_cache: None,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -1123,7 +1171,7 @@ impl<E: Environment> TableEngine<E> {
     fn rebase_transaction_overlay(
         &self,
         session: u64,
-        overlay: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        overlay: &mut TransactionOverlay,
     ) -> Result<(), SchemaError> {
         let history_key: &[u8] = b"__cat:hseq";
         let cdc_meta: &[u8] = b"__cat:cdc:meta";
@@ -1246,7 +1294,7 @@ impl<E: Environment> TableEngine<E> {
                 {
                     match value {
                         Some(_) => {
-                            rows.insert(overlay_key.clone());
+                            rows.insert(overlay_key.to_vec());
                         }
                         None => {
                             rows.remove(overlay_key);
@@ -1273,7 +1321,7 @@ impl<E: Environment> TableEngine<E> {
                         let table_id = table_stats_key_id(key)?;
                         match row_counts.get(&table_id) {
                             Some(Some(count)) => {
-                                Some((key.clone(), count.to_le_bytes().to_vec()))
+                                Some((key.to_vec(), count.to_le_bytes().to_vec()))
                             }
                             _ => None,
                         }
@@ -1287,29 +1335,29 @@ impl<E: Environment> TableEngine<E> {
         }
 
         let cdc_prefix = b"__cdc:log:";
-        let mut out = BTreeMap::new();
+        let mut out = TransactionOverlay::new();
         for (key, value) in overlay.iter() {
-            if key.as_slice() == history_key {
+            if key == history_key {
                 let (_, new_local) = history_rebase.ok_or_else(|| {
                     SchemaError::CorruptCatalog(
                         "history sequence changed without base value".to_string(),
                     )
                 })?;
-                out.insert(key.clone(), Some(new_local.to_be_bytes().to_vec()));
-            } else if key.as_slice() == cdc_meta {
+                out.insert(key.to_vec(), Some(new_local.to_be_bytes().to_vec()));
+            } else if key == cdc_meta {
                 let (_, _, _, new_meta) = cdc_rebase.as_ref().ok_or_else(|| {
                     SchemaError::CorruptCatalog(
                         "CDC metadata changed without base value".to_string(),
                     )
                 })?;
-                out.insert(key.clone(), Some(encode_cdc_meta(new_meta)));
+                out.insert(key.to_vec(), Some(encode_cdc_meta(new_meta)));
             } else if let Some(table_id) = table_stats_key_id(key) {
                 match row_counts.get(&table_id).copied().flatten() {
                     Some(count) => {
-                        out.insert(key.clone(), Some(count.to_le_bytes().to_vec()));
+                        out.insert(key.to_vec(), Some(count.to_le_bytes().to_vec()));
                     }
                     None => {
-                        out.insert(key.clone(), value.clone());
+                        out.insert(key.to_vec(), value.clone());
                     }
                 }
             } else if let Some((delta, _)) = history_rebase {
@@ -1347,7 +1395,7 @@ impl<E: Environment> TableEngine<E> {
                         }
                     }
                 }
-                out.insert(key.clone(), value.clone());
+                out.insert(key.to_vec(), value.clone());
             } else if let Some((first_seq, cdc_delta, _, _)) = &cdc_rebase {
                 if *cdc_delta != 0 && key.len() == 18 && key.starts_with(cdc_prefix) {
                     let old_seq = u64::from_be_bytes(key[10..18].try_into().unwrap());
@@ -1367,9 +1415,9 @@ impl<E: Environment> TableEngine<E> {
                         continue;
                     }
                 }
-                out.insert(key.clone(), value.clone());
+                out.insert(key.to_vec(), value.clone());
             } else {
-                out.insert(key.clone(), value.clone());
+                out.insert(key.to_vec(), value.clone());
             }
         }
         *overlay = out;
@@ -1407,7 +1455,7 @@ impl<E: Environment> TableEngine<E> {
                 if !is_commit_derived_key(key)
                     && self.store.transaction_key_conflicts(session, key)
                 {
-                    Some(key.clone())
+                    Some(key.to_vec())
                 } else {
                     None
                 }
@@ -1614,7 +1662,13 @@ impl<E: Environment> TableEngine<E> {
         &self,
         event_count: usize,
     ) -> Result<(CdcMeta, u64, u64, u64), SchemaError> {
-        let mut meta = self.cdc_meta_state()?;
+        Self::advance_cdc_meta(self.cdc_meta_state()?, event_count)
+    }
+
+    fn advance_cdc_meta(
+        mut meta: CdcMeta,
+        event_count: usize,
+    ) -> Result<(CdcMeta, u64, u64, u64), SchemaError> {
         let original_pruned = meta.pruned_through;
         let original_head = meta.head_seq();
         let count = u64::try_from(event_count)
@@ -2038,8 +2092,32 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub(crate) fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, SchemaError> {
+        Ok(self
+            .table_schema_shared(name)?
+            .map(|schema| (*schema).clone()))
+    }
+
+    pub(crate) fn table_schema_shared(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<TableSchema>>, SchemaError> {
+        Ok(self
+            .table_schema_parts_bytes(name.as_bytes())?
+            .map(|(schema, _, _)| schema))
+    }
+
+    pub(crate) fn table_schema_shared_for_insert(
+        &self,
+        name_bytes: &[u8],
+    ) -> Result<Option<(Arc<TableSchema>, Arc<Vec<usize>>, Arc<Vec<u8>>)>, SchemaError> {
+        self.table_schema_parts_bytes(name_bytes)
+    }
+
+    fn table_schema_parts_bytes(
+        &self,
+        name_bytes: &[u8],
+    ) -> Result<Option<(Arc<TableSchema>, Arc<Vec<usize>>, Arc<Vec<u8>>)>, SchemaError> {
         let prefix = b"__cat:tbl:";
-        let name_bytes = name.as_bytes();
         let mut key_buf = [0u8; 96];
         let key: &[u8] = if prefix.len() + name_bytes.len() <= key_buf.len() {
             key_buf[..prefix.len()].copy_from_slice(prefix);
@@ -2047,30 +2125,67 @@ impl<E: Environment> TableEngine<E> {
                 .copy_from_slice(name_bytes);
             &key_buf[..prefix.len() + name_bytes.len()]
         } else {
-            // Extremely long table names fall back to the general get path.
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
+                return Ok(None);
+            };
             let key = catalog_table_key(name);
-            return self.table_schema_by_key(name, &key);
+            return self.table_schema_by_key_bytes(name_bytes, &key);
         };
-        self.table_schema_by_key(name, key)
+        self.table_schema_by_key_bytes(name_bytes, key)
     }
 
-    fn table_schema_by_key(
+    fn table_schema_by_key_bytes(
         &self,
-        name: &str,
+        name_bytes: &[u8],
         key: &[u8],
-    ) -> Result<Option<TableSchema>, SchemaError> {
-        self.store
-            .get_with::<TableSchema, SchemaError, _>(key, |bytes| {
-                let mut cache = self.schema_cache.borrow_mut();
-                if let Some((cached_name, raw, schema)) = cache.as_ref() {
-                    if cached_name == name && raw.as_slice() == bytes {
-                        return Ok(schema.clone());
-                    }
+    ) -> Result<Option<(Arc<TableSchema>, Arc<Vec<usize>>, Arc<Vec<u8>>)>, SchemaError> {
+        let epoch = self.store.mutation_epoch();
+        let session = self.store.active_session();
+        if let Some(entry) = self.schema_cache.borrow().as_ref() {
+            if entry.name_bytes == name_bytes && entry.epoch == epoch && entry.session == session
+            {
+                return Ok(Some((
+                    Arc::clone(&entry.schema),
+                    Arc::clone(&entry.value_order),
+                    Arc::clone(&entry.value_names),
+                )));
+            }
+        }
+        self.store.get_with::<(
+            Arc<TableSchema>,
+            Arc<Vec<usize>>,
+            Arc<Vec<u8>>,
+        ), SchemaError, _>(key, |bytes| {
+            let mut cache = self.schema_cache.borrow_mut();
+            if let Some(entry) = cache.as_mut() {
+                if entry.name_bytes == name_bytes && entry.raw.as_slice() == bytes {
+                    entry.epoch = epoch;
+                    entry.session = session;
+                    return Ok((
+                        Arc::clone(&entry.schema),
+                        Arc::clone(&entry.value_order),
+                        Arc::clone(&entry.value_names),
+                    ));
                 }
-                let schema = TableSchema::decode(bytes)?;
-                *cache = Some((name.to_string(), bytes.to_vec(), schema.clone()));
-                Ok(schema)
-            })
+            }
+            let entry = CachedTableSchema::new(name_bytes, bytes, session, epoch)?;
+            let out = (
+                Arc::clone(&entry.schema),
+                Arc::clone(&entry.value_order),
+                Arc::clone(&entry.value_names),
+            );
+            *cache = Some(entry);
+            Ok(out)
+        })
+    }
+
+    fn refresh_schema_cache_epoch(&self) {
+        let epoch = self.store.mutation_epoch();
+        let session = self.store.active_session();
+        if let Some(entry) = self.schema_cache.borrow_mut().as_mut() {
+            entry.epoch = epoch;
+            entry.session = session;
+        }
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, SchemaError> {
@@ -4228,6 +4343,15 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         rows: Vec<Vec<Value>>,
     ) -> Result<(), SchemaError> {
+        self.insert_rows_with_schema_plan(schema, rows, None)
+    }
+
+    pub(crate) fn insert_rows_with_schema_plan(
+        &mut self,
+        schema: &TableSchema,
+        rows: Vec<Vec<Value>>,
+        insert_plan: Option<(&[usize], &[u8])>,
+    ) -> Result<(), SchemaError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -4257,6 +4381,30 @@ impl<E: Environment> TableEngine<E> {
             out
         };
 
+        let fallback_order: Vec<usize>;
+        let fallback_names: Vec<u8>;
+        let (value_order, value_names): (&[usize], &[u8]) = match insert_plan {
+            Some(plan) => plan,
+            None => {
+                let mut order: Vec<usize> = (0..schema.columns.len()).collect();
+                order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
+                fallback_names = crate::cdc::encode_insert_value_names(&schema.columns, &order);
+                fallback_order = order;
+                (&fallback_order, &fallback_names)
+            }
+        };
+        if coerced_rows.len() == 1 && self.store.transaction_active_for(self.current_session) {
+            self.stage_single_row_insert_in_txn(schema, &coerced_rows[0], value_order, value_names)?;
+            self.finish_write()?;
+            self.fire_triggers(
+                &schema.name,
+                TriggerEvent::Insert,
+                None,
+                Some(&coerced_rows[0]),
+            )?;
+            return Ok(());
+        }
+
         let estimated_bytes = coerced_rows
             .len()
             .saturating_mul(300 + schema.columns.len() * 32 + schema.indexes.len() * 84)
@@ -4269,9 +4417,6 @@ impl<E: Environment> TableEngine<E> {
         batch
             .put(b"__cat:hseq", &history_seq.to_be_bytes())
             .map_err(SchemaError::Io)?;
-        let mut value_order: Vec<usize> = (0..schema.columns.len()).collect();
-        value_order.sort_by(|&a, &b| schema.columns[a].name.cmp(&schema.columns[b].name));
-        let value_names = crate::cdc::encode_insert_value_names(&schema.columns, &value_order);
         let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
             self.prepare_changes_begin(coerced_rows.len())?;
         let mut cdc_batch =
@@ -4351,8 +4496,8 @@ impl<E: Environment> TableEngine<E> {
                     &pk_arena[pk_start..pk_end],
                     row,
                     &row_buf,
-                    &value_order,
-                    &value_names,
+                    value_order,
+                    value_names,
                 );
                 cdc_batch
                     .put(&key_buf, &cdc_value_buf)
@@ -4397,10 +4542,153 @@ impl<E: Environment> TableEngine<E> {
             .map_err(SchemaError::Io)?;
         self.store
             .apply_encoded_batch_owned(batch.into_payload())?;
+        self.refresh_schema_cache_epoch();
         self.finish_write()?;
         for row in &coerced_rows {
             self.fire_triggers(&schema.name, TriggerEvent::Insert, None, Some(row))?;
         }
+        Ok(())
+    }
+
+    fn stage_single_row_insert_in_txn(
+        &mut self,
+        schema: &TableSchema,
+        row: &[Value],
+        value_order: &[usize],
+        value_names: &[u8],
+    ) -> Result<(), SchemaError> {
+        let session = self.current_session;
+        let epoch = self.store.mutation_epoch();
+        let mut meta_cache = match self.txn_meta_cache.take() {
+            Some(cache) if cache.session == session && cache.epoch == epoch => cache,
+            _ => TxnMetaCache {
+                session,
+                epoch,
+                history_seq: self.current_history_seq()?,
+                cdc_meta: self.cdc_meta_state()?,
+                row_counts: BTreeMap::new(),
+            },
+        };
+        let history_seq = meta_cache
+            .history_seq
+            .checked_add(1)
+            .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
+        let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
+            Self::advance_cdc_meta(meta_cache.cdc_meta, 1)?;
+
+        let mut pk_buf = Vec::with_capacity(16);
+        encode_key_value_into(&mut pk_buf, &row[schema.pk_idx]);
+        let mut rk_buf = Vec::with_capacity(40);
+        rk_buf.push(b'r');
+        rk_buf.extend_from_slice(&schema.id.to_be_bytes());
+        rk_buf.push(0x00);
+        rk_buf.extend_from_slice(&pk_buf);
+        if self.store.get(&rk_buf)?.is_some() {
+            return Err(SchemaError::PrimaryKeyViolation {
+                table: schema.name.clone(),
+            });
+        }
+
+        let mut uk_buf = Vec::with_capacity(40);
+        let mut key_buf = Vec::with_capacity(40);
+        for idx in &schema.indexes {
+            if idx.unique
+                && unique_key_for_row_into(&mut uk_buf, schema.id, idx, row)
+                && self.store.get(&uk_buf)?.is_some()
+            {
+                return Err(SchemaError::UniqueViolation {
+                    table: schema.name.clone(),
+                    index: idx.name.clone(),
+                });
+            }
+        }
+
+        let cached_row_count = meta_cache.row_counts.get(&schema.id).copied();
+        let current = match cached_row_count {
+            Some(count) => count,
+            None => self.table_row_count_by_schema(schema)?,
+        };
+        let updated = current.saturating_add(1);
+        let mut cdc_meta_buf = [0u8; CDC_META_SIZE];
+        encode_cdc_meta_into(&cdc_meta, &mut cdc_meta_buf);
+        let mut row_buf = Vec::with_capacity(64);
+        encode_row_into(&mut row_buf, row);
+
+        self.store
+            .with_transaction_stage(session, |stage| {
+                stage.put(b"__cat:hseq", Some(&history_seq.to_be_bytes()));
+                for idx in &schema.indexes {
+                    if idx.unique {
+                        if unique_key_for_row_into(&mut uk_buf, schema.id, idx, row) {
+                            stage.insert(&uk_buf, Some(&pk_buf));
+                        }
+                    } else {
+                        non_unique_key_for_row_into(
+                            &mut key_buf,
+                            schema.id,
+                            idx,
+                            row,
+                            &pk_buf,
+                        );
+                        stage.insert(&key_buf, Some(&[]));
+                    }
+                }
+                let seq = cdc_first_seq;
+                if seq > cdc_meta.pruned_through {
+                    key_buf.clear();
+                    key_buf.extend_from_slice(b"__cdc:log:");
+                    key_buf.extend_from_slice(&seq.to_be_bytes());
+                    let mut cdc_value_buf = Vec::with_capacity(240);
+                    crate::cdc::encode_insert_change_event_into(
+                        &mut cdc_value_buf,
+                        seq,
+                        &schema.name,
+                        schema.id,
+                        &pk_buf,
+                        row,
+                        &row_buf,
+                        value_order,
+                        value_names,
+                    );
+                    stage.insert(&key_buf, Some(&cdc_value_buf));
+                }
+                stage.insert(&rk_buf, Some(&row_buf));
+                key_buf.clear();
+                key_buf.push(b'h');
+                key_buf.extend_from_slice(&schema.id.to_be_bytes());
+                key_buf.extend_from_slice(&history_seq.to_be_bytes());
+                key_buf.extend_from_slice(&pk_buf);
+                let mut value_buf = Vec::with_capacity(1 + row_buf.len());
+                value_buf.push(1);
+                value_buf.extend_from_slice(&row_buf);
+                stage.insert(&key_buf, Some(&value_buf));
+                key_buf.clear();
+                key_buf.extend_from_slice(b"__cat:stat:");
+                key_buf.extend_from_slice(&schema.id.to_be_bytes());
+                stage.put(&key_buf, Some(&updated.to_le_bytes()));
+                if cached_row_count.is_none() {
+                    key_buf.clear();
+                    key_buf.extend_from_slice(b"__cat:cstat:");
+                    key_buf.extend_from_slice(&schema.id.to_be_bytes());
+                    stage.put(&key_buf, None);
+                }
+                if cdc_delete_through > cdc_original_pruned {
+                    for seq in (cdc_original_pruned + 1)..=cdc_delete_through {
+                        key_buf.clear();
+                        key_buf.extend_from_slice(b"__cdc:log:");
+                        key_buf.extend_from_slice(&seq.to_be_bytes());
+                        stage.put(&key_buf, None);
+                    }
+                }
+                stage.put(b"__cat:cdc:meta", Some(&cdc_meta_buf));
+            })
+            .map_err(SchemaError::Io)?;
+        meta_cache.history_seq = history_seq;
+        meta_cache.cdc_meta = cdc_meta;
+        meta_cache.row_counts.insert(schema.id, updated);
+        meta_cache.epoch = self.store.mutation_epoch();
+        self.txn_meta_cache = Some(meta_cache);
+        self.refresh_schema_cache_epoch();
         Ok(())
     }
 

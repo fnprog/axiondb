@@ -110,6 +110,12 @@ impl CdcMeta {
 
 pub fn encode_cdc_meta(meta: &CdcMeta) -> Vec<u8> {
     let mut buf = vec![0u8; CDC_META_SIZE];
+    encode_cdc_meta_into(meta, &mut buf);
+    buf
+}
+
+pub(crate) fn encode_cdc_meta_into(meta: &CdcMeta, buf: &mut [u8]) {
+    assert_eq!(buf.len(), CDC_META_SIZE);
     buf[0..4].copy_from_slice(&CDC_META_MAGIC.to_le_bytes());
     buf[4..8].copy_from_slice(&CDC_META_VERSION.to_le_bytes());
     buf[8..16].copy_from_slice(&meta.next_seq.to_le_bytes());
@@ -119,9 +125,10 @@ pub fn encode_cdc_meta(meta: &CdcMeta) -> Vec<u8> {
             buf[24] = 1;
             buf[25..33].copy_from_slice(&max.to_le_bytes());
         }
-        None => buf[24] = 0,
+        None => {
+            buf[24..33].fill(0);
+        }
     }
-    buf
 }
 
 pub fn decode_cdc_meta(bytes: &[u8]) -> Result<CdcMeta, SchemaError> {
