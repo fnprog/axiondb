@@ -2,6 +2,11 @@ name: Soak
 
 on:
   workflow_dispatch:
+    inputs:
+      long_soak_secs:
+        description: "Optional long axion serve soak duration in seconds (0 skips; hosted runners support < ~5h)"
+        required: false
+        default: "0"
   schedule:
     - cron: "17 3 * * *"
 
@@ -32,6 +37,8 @@ jobs:
         run: cargo build --release -p axion-cli -p axion-loadtest
       - name: Benchmark harness self-check
         run: python3 scripts/bench_compare.py --self-check
+      - name: Long soak harness self-check
+        run: python3 scripts/long_soak.py --self-check
       - name: SQL differential harness self-check
         run: python3 scripts/sql_diff_sqlite.py --self-check
       - name: SQL differential matrix (Axion vs SQLite, 64 rows)
@@ -63,6 +70,47 @@ jobs:
             soak-reports/*.json
             bench-soak.json
             bench-soak.md
+          if-no-files-found: ignore
+
+  long-soak:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.long_soak_secs != '' && github.event.inputs.long_soak_secs != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate requested duration
+        env:
+          LONG_SOAK_SECS: ${{ github.event.inputs.long_soak_secs }}
+        run: |
+          [[ "$LONG_SOAK_SECS" =~ ^[1-9][0-9]*$ ]] || { echo "error: long_soak_secs must be a positive integer" >&2; exit 2; }
+          if (( LONG_SOAK_SECS > 18000 )); then
+            echo "error: hosted runners are limited; keep long_soak_secs <= 18000 (for 24h run locally/self-hosted)" >&2
+            exit 2
+          fi
+      - name: Build release CLI and loadtest
+        run: cargo build --release -p axion-cli -p axion-loadtest
+      - name: Long serve soak
+        env:
+          LONG_SOAK_SECS: ${{ github.event.inputs.long_soak_secs }}
+        run: >-
+          python3 scripts/long_soak.py
+          --axion-bin target/release/axion
+          --loadtest-bin target/release/axion-loadtest
+          --duration-secs "$LONG_SOAK_SECS"
+          --phase-secs 60 --clients 8 --sample-secs 30
+          --backup-every-secs 900 --restart-every-secs 3600
+          --workloads mixed,read-only,aggregate,transaction-contention
+          --out-dir long-soak-out
+      - name: Upload long soak reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-soak-reports
+          path: |
+            long-soak-out/*.json
+            long-soak-out/*.md
           if-no-files-found: ignore
 
   soak-sim:
