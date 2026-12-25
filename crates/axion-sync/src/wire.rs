@@ -38,6 +38,11 @@ const VAL_TEXT: u8 = 4;
 const VAL_BLOB: u8 = 5;
 const VAL_DATE: u8 = 6;
 const VAL_TIMESTAMP: u8 = 7;
+const VAL_JSONB: u8 = 8;
+const VAL_TIMESTAMPTZ: u8 = 9;
+const VAL_UUID: u8 = 10;
+const VAL_ARRAY: u8 = 11;
+const VAL_INET: u8 = 12;
 
 const FATE_PENDING: u8 = 0;
 const FATE_ACCEPTED: u8 = 1;
@@ -104,6 +109,26 @@ fn put_value(buf: &mut Vec<u8>, value: &Value) {
         Value::Timestamp(v) => {
             buf.push(VAL_TIMESTAMP);
             put_i64(buf, *v);
+        }
+        Value::Jsonb(v) => {
+            buf.push(VAL_JSONB);
+            put_str(buf, &v.to_json_string());
+        }
+        Value::TimestampTz(v) => {
+            buf.push(VAL_TIMESTAMPTZ);
+            put_str(buf, &axion_schema::format_timestamptz(*v));
+        }
+        Value::Uuid(v) => {
+            buf.push(VAL_UUID);
+            put_str(buf, &axion_schema::format_uuid(v));
+        }
+        Value::Array(v) => {
+            buf.push(VAL_ARRAY);
+            put_str(buf, &axion_schema::format_array(v));
+        }
+        Value::Inet(v) => {
+            buf.push(VAL_INET);
+            put_str(buf, &axion_schema::format_inet(v));
         }
     }
 }
@@ -836,6 +861,36 @@ impl<'a> Reader<'a> {
             VAL_BLOB => Ok(Value::Blob(self.read_bytes()?)),
             VAL_DATE => Ok(Value::Date(self.read_u32()? as i32)),
             VAL_TIMESTAMP => Ok(Value::Timestamp(self.read_i64()?)),
+            VAL_JSONB => {
+                let text = self.read_str()?;
+                axion_json::parse(&text)
+                    .map(Value::Jsonb)
+                    .map_err(|e| SyncError::Codec(format!("invalid jsonb value: {e}")))
+            }
+            VAL_TIMESTAMPTZ => {
+                let text = self.read_str()?;
+                axion_schema::parse_timestamptz(&text)
+                    .map(Value::TimestampTz)
+                    .ok_or_else(|| SyncError::Codec("invalid timestamptz value".to_string()))
+            }
+            VAL_UUID => {
+                let text = self.read_str()?;
+                axion_schema::parse_uuid(&text)
+                    .map(Value::Uuid)
+                    .ok_or_else(|| SyncError::Codec("invalid uuid value".to_string()))
+            }
+            VAL_ARRAY => {
+                let text = self.read_str()?;
+                axion_schema::parse_array_text(&text)
+                    .map(|items| Value::Array(items.into_iter().map(Value::Text).collect()))
+                    .ok_or_else(|| SyncError::Codec("invalid array value".to_string()))
+            }
+            VAL_INET => {
+                let text = self.read_str()?;
+                axion_schema::parse_inet(&text)
+                    .map(Value::Inet)
+                    .ok_or_else(|| SyncError::Codec("invalid inet value".to_string()))
+            }
             other => Err(SyncError::Codec(format!(
                 "unknown sync value tag {other}"
             ))),

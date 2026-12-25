@@ -1283,7 +1283,23 @@ fn json_value_into(out: &mut String, value: &Value) {
         }
         Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
         Value::Text(v) => json_escape_into(out, v),
-        Value::Blob(_) | Value::Date(_) | Value::Timestamp(_) => {
+        Value::Jsonb(v) => out.push_str(&v.to_json_string()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_value_into(out, item);
+            }
+            out.push(']');
+        }
+        Value::Blob(_)
+        | Value::Date(_)
+        | Value::Timestamp(_)
+        | Value::TimestampTz(_)
+        | Value::Uuid(_)
+        | Value::Inet(_) => {
             json_escape_into(out, &value.format_pg_text().unwrap_or_default());
         }
     }
@@ -1298,6 +1314,11 @@ fn column_type_name(col_type: ColumnType) -> &'static str {
         ColumnType::Blob => "blob",
         ColumnType::Date => "date",
         ColumnType::Timestamp => "timestamp",
+        ColumnType::TimestampTz => "timestamptz",
+        ColumnType::Uuid => "uuid",
+        ColumnType::Jsonb => "jsonb",
+        ColumnType::Array => "array",
+        ColumnType::Inet => "inet",
     }
 }
 

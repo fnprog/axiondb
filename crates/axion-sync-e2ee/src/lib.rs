@@ -439,6 +439,36 @@ fn encode_value(value: &Value) -> Vec<u8> {
             buf.push(7);
             buf.extend_from_slice(&v.to_le_bytes());
         }
+        Value::Jsonb(v) => {
+            let text = v.to_json_string();
+            buf.push(8);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
+        Value::TimestampTz(v) => {
+            let text = axion_schema::format_timestamptz(*v);
+            buf.push(9);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
+        Value::Uuid(v) => {
+            let text = axion_schema::format_uuid(v);
+            buf.push(10);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
+        Value::Array(v) => {
+            let text = axion_schema::format_array(v);
+            buf.push(11);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
+        Value::Inet(v) => {
+            let text = axion_schema::format_inet(v);
+            buf.push(12);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
     }
     buf
 }
@@ -491,6 +521,55 @@ fn decode_value(bytes: &[u8]) -> IoResult<Value> {
         7 => Value::Timestamp(i64::from_le_bytes(
             read(bytes, &mut pos, 8)?.try_into().unwrap(),
         )),
+        8 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| IoError::InvalidInput("invalid encrypted jsonb UTF-8".to_string()))?;
+            let value = axion_json::parse(text)
+                .map_err(|e| IoError::InvalidInput(format!("invalid encrypted jsonb: {e}")))?;
+            Value::Jsonb(value)
+        }
+        9 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| IoError::InvalidInput("invalid encrypted timestamptz UTF-8".to_string()))?;
+            Value::TimestampTz(axion_schema::parse_timestamptz(text).ok_or_else(|| {
+                IoError::InvalidInput("invalid encrypted timestamptz".to_string())
+            })?)
+        }
+        10 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| IoError::InvalidInput("invalid encrypted uuid UTF-8".to_string()))?;
+            Value::Uuid(axion_schema::parse_uuid(text).ok_or_else(|| {
+                IoError::InvalidInput("invalid encrypted uuid".to_string())
+            })?)
+        }
+        11 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| IoError::InvalidInput("invalid encrypted array UTF-8".to_string()))?;
+            Value::Array(
+                axion_schema::parse_array_text(text)
+                    .ok_or_else(|| IoError::InvalidInput("invalid encrypted array".to_string()))?
+                    .into_iter()
+                    .map(Value::Text)
+                    .collect(),
+            )
+        }
+        12 => {
+            let len = read_u32(bytes, &mut pos)? as usize;
+            let raw = read(bytes, &mut pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| IoError::InvalidInput("invalid encrypted inet UTF-8".to_string()))?;
+            Value::Inet(axion_schema::parse_inet(text).ok_or_else(|| {
+                IoError::InvalidInput("invalid encrypted inet".to_string())
+            })?)
+        }
         other => {
             return Err(IoError::InvalidInput(format!(
                 "unknown encrypted value tag {other}"

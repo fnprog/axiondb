@@ -1209,6 +1209,11 @@ fn value_to_canonical(value: &Value) -> String {
         Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
         Value::Date(d) => d.to_string(),
         Value::Timestamp(t) => t.to_string(),
+        Value::Jsonb(v) => v.to_json_string(),
+        Value::TimestampTz(t) => t.to_string(),
+        Value::Uuid(bytes) => axion_schema::format_uuid(bytes),
+        Value::Array(items) => axion_schema::format_array(items),
+        Value::Inet(addr) => axion_schema::format_inet(addr),
     }
 }
 

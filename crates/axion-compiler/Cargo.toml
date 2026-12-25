@@ -1,6 +1,7 @@
 [package]
 name = "axion-compiler"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic .axion/SQL schema compiler, workload advisor, and manifest applier for AxionDB"
 

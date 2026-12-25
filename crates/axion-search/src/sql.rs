@@ -1363,6 +1363,11 @@ fn value_to_doc_id(value: &Value) -> String {
         }
         Value::Date(days) => format!("date:{days}"),
         Value::Timestamp(micros) => format!("timestamp:{micros}"),
+        Value::Jsonb(value) => format!("jsonb:{}", value.to_json_string()),
+        Value::TimestampTz(micros) => format!("timestamptz:{micros}"),
+        Value::Uuid(bytes) => format!("uuid:{}", axion_schema::format_uuid(bytes)),
+        Value::Array(items) => format!("array:{}", axion_schema::format_array(items)),
+        Value::Inet(addr) => format!("inet:{}", axion_schema::format_inet(addr)),
     }
 }
 

@@ -1,11 +1,13 @@
 [package]
 name = "axion-sync"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic local-first replica and authority sync foundation for AxionDB"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
 

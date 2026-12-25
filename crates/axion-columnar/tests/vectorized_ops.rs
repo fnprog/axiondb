@@ -142,6 +142,7 @@ fn make_batch(schema: &[(&str, ColumnType)], rows: &[Vec<Value>]) -> ColumnBatch
                 }
                 ColumnArray::Timestamp64 { values, validity }
             }
+            other => panic!("legacy test does not build column type {other:?}"),
         };
         columns.push(col);
     }
@@ -1489,6 +1490,7 @@ fn test_hash_join_inner_left_matches_oracle() {
             ColumnType::Timestamp => {
                 vec![Value::Timestamp(1), Value::Timestamp(2), Value::Null]
             }
+            other => panic!("legacy test does not cover {other:?}"),
         };
         let lrows: Vec<Vec<Value>> = vals
             .iter()
@@ -1643,6 +1645,7 @@ fn random_value(rng: &mut Lcg, ty: ColumnType) -> Value {
         }
         ColumnType::Date => Value::Date(rng.range(11) as i32 - 5),
         ColumnType::Timestamp => Value::Timestamp(rng.range(21) as i64 - 10),
+        other => panic!("legacy test does not generate {other:?}"),
     }
 }
 
@@ -1675,6 +1678,7 @@ fn random_pred(rng: &mut Lcg, schema: &[(&str, ColumnType)]) -> ColumnPredicate 
                 ColumnType::Blob => Value::Blob(vec![rng.range(3) as u8]),
                 ColumnType::Date => Value::Date(rng.range(11) as i32 - 5),
                 ColumnType::Timestamp => Value::Timestamp(rng.range(21) as i64 - 10),
+                other => panic!("legacy test does not generate {other:?}"),
             };
             match rng.range(6) {
                 0 => ColumnPredicate::Eq(col, rhs),

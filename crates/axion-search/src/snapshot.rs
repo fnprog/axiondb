@@ -52,6 +52,26 @@ fn push_value(buf: &mut Vec<u8>, value: &Value) {
             buf.push(7);
             buf.extend_from_slice(&micros.to_le_bytes());
         }
+        Value::Jsonb(value) => {
+            buf.push(8);
+            push_str(buf, &value.to_json_string());
+        }
+        Value::TimestampTz(value) => {
+            buf.push(9);
+            push_str(buf, &axion_schema::format_timestamptz(*value));
+        }
+        Value::Uuid(value) => {
+            buf.push(10);
+            push_str(buf, &axion_schema::format_uuid(value));
+        }
+        Value::Array(items) => {
+            buf.push(11);
+            push_str(buf, &axion_schema::format_array(items));
+        }
+        Value::Inet(addr) => {
+            buf.push(12);
+            push_str(buf, &axion_schema::format_inet(addr));
+        }
     }
 }
 
@@ -198,6 +218,36 @@ impl<'a> Reader<'a> {
             7 => Ok(Value::Timestamp(i64::from_le_bytes(
                 self.read_exact(8)?.try_into().unwrap(),
             ))),
+            8 => {
+                let text = self.read_string()?;
+                axion_json::parse(&text)
+                    .map(Value::Jsonb)
+                    .map_err(|e| SearchError::CorruptSnapshot(format!("invalid jsonb value: {e}")))
+            }
+            9 => {
+                let text = self.read_string()?;
+                axion_schema::parse_timestamptz(&text)
+                    .map(Value::TimestampTz)
+                    .ok_or_else(|| SearchError::CorruptSnapshot("invalid timestamptz value".to_string()))
+            }
+            10 => {
+                let text = self.read_string()?;
+                axion_schema::parse_uuid(&text)
+                    .map(Value::Uuid)
+                    .ok_or_else(|| SearchError::CorruptSnapshot("invalid uuid value".to_string()))
+            }
+            11 => {
+                let text = self.read_string()?;
+                axion_schema::parse_array_text(&text)
+                    .map(|items| Value::Array(items.into_iter().map(Value::Text).collect()))
+                    .ok_or_else(|| SearchError::CorruptSnapshot("invalid array value".to_string()))
+            }
+            12 => {
+                let text = self.read_string()?;
+                axion_schema::parse_inet(&text)
+                    .map(Value::Inet)
+                    .ok_or_else(|| SearchError::CorruptSnapshot("invalid inet value".to_string()))
+            }
             tag => Err(SearchError::CorruptSnapshot(format!(
                 "unknown value tag {tag}"
             ))),

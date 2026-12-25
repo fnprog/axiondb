@@ -1,8 +1,10 @@
 [package]
 name = "axion-metrics"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic std-only structured metrics registry with JSON rendering"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }

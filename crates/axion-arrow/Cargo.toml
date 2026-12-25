@@ -1,6 +1,7 @@
 [package]
 name = "axion-arrow"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Feature-gated Apache Arrow / DataFusion bridge for AxionDB (keeps kernel std-only)"
 

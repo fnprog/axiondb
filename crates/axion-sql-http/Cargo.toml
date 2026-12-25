@@ -1,6 +1,7 @@
 [package]
 name = "axion-sql-http"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Std-only JSON-over-HTTP SQL API over axion-schema TableEngine"
 
@@ -18,5 +19,6 @@ arrow = ["axion-arrow/arrow"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-arrow = { path = "../axion-arrow", default-features = false }

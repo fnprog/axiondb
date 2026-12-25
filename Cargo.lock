@@ -375,6 +375,7 @@ name = "axion-cdc-connectors"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-schema",
  "base64 0.22.1",
  "flate2",
@@ -462,6 +463,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-doc"
+version = "0.1.0"
+dependencies = [
+ "axion-hal",
+ "axion-json",
+ "axion-storage",
+]
+
+[[package]]
 name = "axion-dr-agent"
 version = "0.1.0"
 dependencies = [
@@ -490,6 +500,7 @@ name = "axion-graph"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-schema",
 ]
 
@@ -522,6 +533,10 @@ dependencies = [
  "axion-lakehouse",
  "axion-schema",
 ]
+
+[[package]]
+name = "axion-json"
+version = "0.1.0"
 
 [[package]]
 name = "axion-lakehouse"
@@ -557,6 +572,7 @@ name = "axion-metrics"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
 ]
 
 [[package]]
@@ -575,6 +591,7 @@ dependencies = [
  "axion-backup",
  "axion-crypto",
  "axion-hal",
+ "axion-json",
  "axion-metrics",
  "axion-schema",
  "axion-search",
@@ -591,6 +608,7 @@ name = "axion-schema"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-storage",
 ]
 
@@ -599,6 +617,7 @@ name = "axion-search"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-schema",
  "axion-storage",
 ]
@@ -627,6 +646,7 @@ version = "0.1.0"
 dependencies = [
  "axion-arrow",
  "axion-hal",
+ "axion-json",
  "axion-schema",
 ]
 
@@ -643,6 +663,7 @@ name = "axion-sync"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-schema",
  "axion-storage",
 ]
@@ -653,6 +674,7 @@ version = "0.1.0"
 dependencies = [
  "axion-crypto",
  "axion-hal",
+ "axion-json",
  "axion-schema",
  "axion-sync",
  "num-bigint 0.4.8",
@@ -677,6 +699,7 @@ name = "axion-sync-server"
 version = "0.1.0"
 dependencies = [
  "axion-hal",
+ "axion-json",
  "axion-schema",
  "axion-search",
  "axion-sync",

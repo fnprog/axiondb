@@ -10,6 +10,11 @@ const KEY_TEXT: u8 = 0x04;
 const KEY_BLOB: u8 = 0x05;
 const KEY_DATE: u8 = 0x06;
 const KEY_TIMESTAMP: u8 = 0x07;
+const KEY_JSONB: u8 = 0x08;
+const KEY_TIMESTAMPTZ: u8 = 0x09;
+const KEY_UUID: u8 = 0x0a;
+const KEY_ARRAY: u8 = 0x0b;
+const KEY_INET: u8 = 0x0c;
 
 pub fn catalog_next_id_key() -> Vec<u8> {
     b"__cat:next_id".to_vec()
@@ -327,6 +332,33 @@ pub fn encode_key_value_into(out: &mut Vec<u8>, val: &Value) {
             let ordered = (*micros as u64) ^ (1u64 << 63);
             out.extend_from_slice(&ordered.to_be_bytes());
         }
+        Value::Jsonb(value) => {
+            out.push(KEY_JSONB);
+            let bytes = value.to_jsonb().unwrap_or_else(|_| value.to_json_string().into_bytes());
+            push_escaped_bytes(out, &bytes);
+        }
+        Value::TimestampTz(micros) => {
+            out.push(KEY_TIMESTAMPTZ);
+            let ordered = (*micros as u64) ^ (1u64 << 63);
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        Value::Uuid(bytes) => {
+            out.push(KEY_UUID);
+            out.extend_from_slice(bytes);
+        }
+        Value::Array(items) => {
+            out.push(KEY_ARRAY);
+            out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+            for item in items {
+                encode_key_value_into(out, item);
+            }
+        }
+        Value::Inet(addr) => {
+            out.push(KEY_INET);
+            out.push(addr.family);
+            out.extend_from_slice(&addr.addr);
+            out.push(addr.prefix);
+        }
     }
 }
 
@@ -343,11 +375,31 @@ pub fn encoded_value_len(bytes: &[u8]) -> Result<usize, SchemaError> {
             }
             Ok(2)
         }
-        KEY_INT | KEY_FLOAT | KEY_TIMESTAMP => {
+        KEY_INT | KEY_FLOAT | KEY_TIMESTAMP | KEY_TIMESTAMPTZ => {
             if bytes.len() < 9 {
                 return Err(SchemaError::CorruptCatalog("truncated numeric key".to_string()));
             }
             Ok(9)
+        }
+        KEY_UUID => {
+            if bytes.len() < 17 {
+                return Err(SchemaError::CorruptCatalog("truncated uuid key".to_string()));
+            }
+            Ok(17)
+        }
+        KEY_ARRAY => {
+            if bytes.len() < 5 {
+                return Err(SchemaError::CorruptCatalog("truncated array key".to_string()));
+            }
+            let count = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+            let mut pos = 5usize;
+            for _ in 0..count {
+                if pos >= bytes.len() {
+                    return Err(SchemaError::CorruptCatalog("truncated array key".to_string()));
+                }
+                pos += encoded_value_len(&bytes[pos..])?;
+            }
+            Ok(pos)
         }
         KEY_DATE => {
             if bytes.len() < 5 {
@@ -355,7 +407,7 @@ pub fn encoded_value_len(bytes: &[u8]) -> Result<usize, SchemaError> {
             }
             Ok(5)
         }
-        KEY_TEXT | KEY_BLOB => {
+        KEY_TEXT | KEY_BLOB | KEY_JSONB => {
             let mut i = 1usize;
             while i < bytes.len() {
                 if bytes[i] == 0x00 {
@@ -416,7 +468,98 @@ fn push_encoded_value(buf: &mut Vec<u8>, v: &Value) {
             buf.push(KEY_TIMESTAMP);
             buf.extend_from_slice(&micros.to_le_bytes());
         }
+        Value::Jsonb(value) => {
+            buf.push(KEY_JSONB);
+            let bytes = value.to_jsonb().unwrap_or_else(|_| value.to_json_string().into_bytes());
+            buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+        Value::TimestampTz(micros) => {
+            buf.push(KEY_TIMESTAMPTZ);
+            buf.extend_from_slice(&micros.to_le_bytes());
+        }
+        Value::Uuid(bytes) => {
+            buf.push(KEY_UUID);
+            buf.extend_from_slice(bytes);
+        }
+        Value::Array(items) => {
+            buf.push(KEY_ARRAY);
+            buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                push_encoded_value(buf, item);
+            }
+        }
+        Value::Inet(addr) => {
+            buf.push(KEY_INET);
+            buf.push(addr.family);
+            buf.extend_from_slice(&addr.addr);
+            buf.push(addr.prefix);
+        }
     }
+}
+
+/// Decodes one row-encoded value starting at `*pos`.
+fn decode_row_value_at(bytes: &[u8], pos: &mut usize) -> Result<Value, SchemaError> {
+    let tag = read_u8(bytes, pos)?;
+    Ok(match tag {
+        KEY_NULL => Value::Null,
+        KEY_BOOL => Value::Bool(read_u8(bytes, pos)? != 0),
+        KEY_INT => Value::Int(i64::from_le_bytes(take(bytes, pos, 8)?.try_into().unwrap())),
+        KEY_FLOAT => Value::Float(f64::from_le_bytes(take(bytes, pos, 8)?.try_into().unwrap())),
+        KEY_TEXT => {
+            let len = read_u32(bytes, pos)? as usize;
+            Value::Text(
+                String::from_utf8(take(bytes, pos, len)?.to_vec()).map_err(|e| {
+                    SchemaError::CorruptCatalog(format!("invalid row UTF-8: {e}"))
+                })?,
+            )
+        }
+        KEY_BLOB => {
+            let len = read_u32(bytes, pos)? as usize;
+            Value::Blob(take(bytes, pos, len)?.to_vec())
+        }
+        KEY_DATE => Value::Date(i32::from_le_bytes(take(bytes, pos, 4)?.try_into().unwrap())),
+        KEY_TIMESTAMP => {
+            Value::Timestamp(i64::from_le_bytes(take(bytes, pos, 8)?.try_into().unwrap()))
+        }
+        KEY_TIMESTAMPTZ => {
+            Value::TimestampTz(i64::from_le_bytes(take(bytes, pos, 8)?.try_into().unwrap()))
+        }
+        KEY_UUID => Value::Uuid(take(bytes, pos, 16)?.try_into().unwrap()),
+        KEY_JSONB => {
+            let len = read_u32(bytes, pos)? as usize;
+            let raw = take(bytes, pos, len)?;
+            let value = axion_json::decode_jsonb(raw).or_else(|_| {
+                std::str::from_utf8(raw)
+                    .map_err(|e| SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}")))
+                    .and_then(|s| {
+                        axion_json::parse(s).map_err(|e| {
+                            SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}"))
+                        })
+                    })
+            })?;
+            Value::Jsonb(value)
+        }
+        KEY_ARRAY => {
+            let count = read_u32(bytes, pos)? as usize;
+            let mut items = Vec::with_capacity(count.min(256));
+            for _ in 0..count {
+                items.push(decode_row_value_at(bytes, pos)?);
+            }
+            Value::Array(items)
+        }
+        KEY_INET => {
+            let family = read_u8(bytes, pos)?;
+            let addr: [u8; 16] = take(bytes, pos, 16)?.try_into().unwrap();
+            let prefix = read_u8(bytes, pos)?;
+            Value::Inet(crate::types::InetAddr { family, addr, prefix })
+        }
+        other => {
+            return Err(SchemaError::CorruptCatalog(format!(
+                "unknown row value tag: {other}"
+            )))
+        }
+    })
 }
 
 /// Encodes a full row of typed `Value`s into compact little-endian bytes.
@@ -483,6 +626,41 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SchemaError> {
             KEY_TIMESTAMP => Value::Timestamp(i64::from_le_bytes(
                 take(bytes, &mut pos, 8)?.try_into().unwrap(),
             )),
+            KEY_JSONB => {
+                let len = read_u32(bytes, &mut pos)? as usize;
+                let raw = take(bytes, &mut pos, len)?;
+                let value = axion_json::decode_jsonb(raw).or_else(|_| {
+                    std::str::from_utf8(raw)
+                        .map_err(|e| SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}")))
+                        .and_then(|s| {
+                            axion_json::parse(s)
+                                .map_err(|e| SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}")))
+                        })
+                })?;
+                Value::Jsonb(value)
+            }
+            KEY_TIMESTAMPTZ => Value::TimestampTz(i64::from_le_bytes(
+                take(bytes, &mut pos, 8)?.try_into().unwrap(),
+            )),
+            KEY_UUID => {
+                let raw = take(bytes, &mut pos, 16)?;
+                let arr: [u8; 16] = raw.try_into().unwrap();
+                Value::Uuid(arr)
+            }
+            KEY_ARRAY => {
+                let count = read_u32(bytes, &mut pos)? as usize;
+                let mut items = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    items.push(decode_row_value_at(bytes, &mut pos)?);
+                }
+                Value::Array(items)
+            }
+            KEY_INET => {
+                let family = read_u8(bytes, &mut pos)?;
+                let addr: [u8; 16] = take(bytes, &mut pos, 16)?.try_into().unwrap();
+                let prefix = read_u8(bytes, &mut pos)?;
+                Value::Inet(crate::types::InetAddr { family, addr, prefix })
+            }
             other => {
                 return Err(SchemaError::CorruptCatalog(format!(
                     "unknown row value tag: {other}"
@@ -655,6 +833,87 @@ fn decode_row_projected_into_impl(
                 pos += len;
                 if wanted {
                     values[col_idx] = Value::Blob(b_bytes.to_vec());
+                }
+            }
+            KEY_JSONB => {
+                if bytes_len - pos < 4 {
+                    return Err(eof());
+                }
+                let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if bytes_len - pos < len {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + len];
+                pos += len;
+                if wanted {
+                    let value = axion_json::decode_jsonb(raw).or_else(|_| {
+                        std::str::from_utf8(raw)
+                            .map_err(|e| {
+                                SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}"))
+                            })
+                            .and_then(|s| {
+                                axion_json::parse(s).map_err(|e| {
+                                    SchemaError::CorruptCatalog(format!("invalid JSONB row: {e}"))
+                                })
+                            })
+                    })?;
+                    values[col_idx] = Value::Jsonb(value);
+                }
+            }
+            KEY_TIMESTAMPTZ => {
+                if bytes_len - pos < 8 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 8];
+                pos += 8;
+                if wanted {
+                    values[col_idx] =
+                        Value::TimestampTz(i64::from_le_bytes(raw.try_into().unwrap()));
+                }
+            }
+            KEY_UUID => {
+                if bytes_len - pos < 16 {
+                    return Err(eof());
+                }
+                let raw = &bytes[pos..pos + 16];
+                pos += 16;
+                if wanted {
+                    values[col_idx] = Value::Uuid(raw.try_into().unwrap());
+                }
+            }
+            KEY_ARRAY => {
+                if bytes_len - pos < 4 {
+                    return Err(eof());
+                }
+                let count =
+                    u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let mut items = Vec::with_capacity(if wanted { count.min(256) } else { 0 });
+                for _ in 0..count {
+                    let item = decode_row_value_at(bytes, &mut pos)?;
+                    if wanted {
+                        items.push(item);
+                    }
+                }
+                if wanted {
+                    values[col_idx] = Value::Array(items);
+                }
+            }
+            KEY_INET => {
+                if bytes_len - pos < 18 {
+                    return Err(eof());
+                }
+                let family = bytes[pos];
+                let addr: [u8; 16] = bytes[pos + 1..pos + 17].try_into().unwrap();
+                let prefix = bytes[pos + 17];
+                pos += 18;
+                if wanted {
+                    values[col_idx] = Value::Inet(crate::types::InetAddr {
+                        family,
+                        addr,
+                        prefix,
+                    });
                 }
             }
             KEY_DATE => {

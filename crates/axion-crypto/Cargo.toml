@@ -1,6 +1,7 @@
 [package]
 name = "axion-crypto"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "XChaCha20-Poly1305 and AES-256-GCM encryption at rest with deterministic environment-sourced nonces"
 

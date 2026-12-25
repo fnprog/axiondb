@@ -1,9 +1,11 @@
 [package]
 name = "axion-graph"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic std-only property graph, CSR adjacency, graph algorithms, and checksummed snapshots for AxionDB"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }

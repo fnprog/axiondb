@@ -152,6 +152,58 @@ pub fn pivot_rows_to_batch(
                 }
                 ColumnArray::Timestamp64 { values, validity }
             }
+            ColumnType::TimestampTz => {
+                let mut values = Vec::with_capacity(num_rows);
+                for row in rows {
+                    match &row[col_idx] {
+                        Value::Null => {
+                            validity.push(false);
+                            values.push(0);
+                        }
+                        Value::TimestampTz(v) => {
+                            validity.push(true);
+                            values.push(*v);
+                        }
+                        other => panic!("unexpected value {other:?} for TimestampTz column"),
+                    }
+                }
+                ColumnArray::Timestamp64 { values, validity }
+            }
+            ColumnType::Uuid | ColumnType::Jsonb | ColumnType::Array | ColumnType::Inet => {
+                let mut offsets = Vec::with_capacity(num_rows + 1);
+                let mut data = Vec::new();
+                offsets.push(0);
+                for row in rows {
+                    match &row[col_idx] {
+                        Value::Null => {
+                            validity.push(false);
+                        }
+                        Value::Jsonb(value) => {
+                            validity.push(true);
+                            data.extend_from_slice(value.to_json_string().as_bytes());
+                        }
+                        Value::Uuid(bytes) => {
+                            validity.push(true);
+                            data.extend_from_slice(axion_schema::format_uuid(bytes).as_bytes());
+                        }
+                        Value::Array(items) => {
+                            validity.push(true);
+                            data.extend_from_slice(axion_schema::format_array(items).as_bytes());
+                        }
+                        Value::Inet(addr) => {
+                            validity.push(true);
+                            data.extend_from_slice(axion_schema::format_inet(addr).as_bytes());
+                        }
+                        other => panic!("unexpected value {other:?} for Jsonb/Uuid column"),
+                    }
+                    offsets.push(data.len() as u32);
+                }
+                ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                }
+            }
         };
         columns.push(array);
     }

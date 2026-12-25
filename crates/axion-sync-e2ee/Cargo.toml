@@ -1,12 +1,14 @@
 [package]
 name = "axion-sync-e2ee"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Field-level end-to-end encryption helpers for axion-sync rows using axion-crypto"
 
 [dependencies]
 axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-sync = { path = "../axion-sync" }
 num-bigint = "0.4"

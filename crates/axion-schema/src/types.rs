@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use axion_hal::IoError;
+use axion_json::JsonValue;
 
 /// Equality row filter enforced on every statement touching `table`.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +50,11 @@ pub enum ColumnType {
     Blob,
     Date,
     Timestamp,
+    TimestampTz,
+    Uuid,
+    Jsonb,
+    Array,
+    Inet,
 }
 
 impl ColumnType {
@@ -61,6 +67,11 @@ impl ColumnType {
             ColumnType::Blob => 17,      // bytea
             ColumnType::Date => 1082,    // date
             ColumnType::Timestamp => 1114, // timestamp without time zone
+            ColumnType::TimestampTz => 1184, // timestamp with time zone
+            ColumnType::Uuid => 2950,    // uuid
+            ColumnType::Jsonb => 3802,   // jsonb
+            ColumnType::Array => 1009,   // generic array text protocol
+            ColumnType::Inet => 869,     // inet
         }
     }
 
@@ -73,6 +84,11 @@ impl ColumnType {
             ColumnType::Blob => -1,
             ColumnType::Date => 4,
             ColumnType::Timestamp => 8,
+            ColumnType::TimestampTz => 8,
+            ColumnType::Uuid => 16,
+            ColumnType::Jsonb => -1,
+            ColumnType::Array => -1,
+            ColumnType::Inet => -1,
         }
     }
 
@@ -85,6 +101,11 @@ impl ColumnType {
             ColumnType::Blob => 5,
             ColumnType::Date => 6,
             ColumnType::Timestamp => 7,
+            ColumnType::Jsonb => 8,
+            ColumnType::TimestampTz => 9,
+            ColumnType::Uuid => 10,
+            ColumnType::Array => 11,
+            ColumnType::Inet => 12,
         }
     }
 
@@ -97,6 +118,11 @@ impl ColumnType {
             5 => Ok(ColumnType::Blob),
             6 => Ok(ColumnType::Date),
             7 => Ok(ColumnType::Timestamp),
+            8 => Ok(ColumnType::Jsonb),
+            9 => Ok(ColumnType::TimestampTz),
+            10 => Ok(ColumnType::Uuid),
+            11 => Ok(ColumnType::Array),
+            12 => Ok(ColumnType::Inet),
             _ => Err(SchemaError::CorruptCatalog(format!(
                 "unknown ColumnType tag: {tag}"
             ))),
@@ -207,6 +233,294 @@ pub fn format_timestamp(micros: i64) -> String {
     out
 }
 
+/// Parses a timestamp with optional `Z` or numeric `±HH[:MM]` offset, normalized to UTC.
+pub fn parse_timestamptz(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (base, offset_secs) = if let Some(stripped) = text.strip_suffix(['Z', 'z']) {
+        (stripped, 0i64)
+    } else {
+        // Find a trailing numeric offset after the date/time body.
+        let bytes = text.as_bytes();
+        let mut split = None;
+        for i in (11..bytes.len()).rev() {
+            if matches!(bytes[i], b'+' | b'-') {
+                split = Some(i);
+                break;
+            }
+        }
+        match split {
+            Some(idx) => {
+                let off = &text[idx..];
+                let sign = if off.starts_with('-') { -1i64 } else { 1i64 };
+                let digits = off[1..].replace(':', "");
+                let (h, m) = match digits.len() {
+                    2 => (&digits[..2], "00"),
+                    4 => (&digits[..2], &digits[2..]),
+                    _ => return None,
+                };
+                let hours: i64 = h.parse().ok()?;
+                let mins: i64 = m.parse().ok()?;
+                if hours > 23 || mins > 59 {
+                    return None;
+                }
+                (text[..idx].trim_end(), sign * (hours * 3600 + mins * 60))
+            }
+            None => (text, 0),
+        }
+    };
+    let local = parse_timestamp(base)?;
+    let utc = local.checked_sub(offset_secs.checked_mul(1_000_000)?)?;
+    Some(utc)
+}
+
+/// Formats UTC microseconds as `YYYY-MM-DD HH:MM:SS[.ffffff]+00`.
+pub fn format_timestamptz(micros: i64) -> String {
+    format!("{}+00", format_timestamp(micros))
+}
+
+/// Parses a canonical UUID string (hyphenated or 32 hex digits) into 16 bytes.
+pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let text = text.trim();
+    let compact: String = if text.len() == 36
+        && text.as_bytes()[8] == b'-'
+        && text.as_bytes()[13] == b'-'
+        && text.as_bytes()[18] == b'-'
+        && text.as_bytes()[23] == b'-'
+    {
+        text.chars().filter(|c| *c != '-').collect()
+    } else if text.len() == 32 {
+        text.to_string()
+    } else {
+        return None;
+    };
+    if compact.len() != 32 || !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Declarative table partitioning strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionStrategy {
+    Range,
+    List,
+    Hash,
+}
+
+/// Bound of one partition child table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionBound {
+    Range { from: Option<Value>, to: Option<Value> },
+    List(Vec<Value>),
+    Hash { modulus: u32, remainder: u32 },
+}
+
+/// Parsed IPv4/IPv6 address with an optional network prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InetAddr {
+    pub family: u8,
+    pub addr: [u8; 16],
+    pub prefix: u8,
+}
+
+impl Ord for InetAddr {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.family
+            .cmp(&other.family)
+            .then_with(|| self.addr.cmp(&other.addr))
+            .then_with(|| self.prefix.cmp(&other.prefix))
+    }
+}
+
+impl PartialOrd for InetAddr {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parses IPv4/IPv6 text with an optional `/prefix` length.
+pub fn parse_inet(text: &str) -> Option<InetAddr> {
+    let text = text.trim();
+    let (addr_part, prefix_part) = match text.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (text, None),
+    };
+    let ip: std::net::IpAddr = addr_part.parse().ok()?;
+    let mut addr = [0u8; 16];
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            addr[..4].copy_from_slice(&v4.octets());
+            let prefix = match prefix_part {
+                Some(p) => p.parse::<u8>().ok()?,
+                None => 32,
+            };
+            if prefix > 32 {
+                return None;
+            }
+            Some(InetAddr {
+                family: 4,
+                addr,
+                prefix,
+            })
+        }
+        std::net::IpAddr::V6(v6) => {
+            addr.copy_from_slice(&v6.octets());
+            let prefix = match prefix_part {
+                Some(p) => p.parse::<u8>().ok()?,
+                None => 128,
+            };
+            if prefix > 128 {
+                return None;
+            }
+            Some(InetAddr {
+                family: 6,
+                addr,
+                prefix,
+            })
+        }
+    }
+}
+
+/// Formats an inet value; the prefix is shown unless it is a full host address.
+pub fn format_inet(value: &InetAddr) -> String {
+    let base = if value.family == 4 {
+        let v4 = std::net::Ipv4Addr::new(
+            value.addr[0],
+            value.addr[1],
+            value.addr[2],
+            value.addr[3],
+        );
+        v4.to_string()
+    } else {
+        let v6 = std::net::Ipv6Addr::from(value.addr);
+        v6.to_string()
+    };
+    let full = if value.family == 4 { 32 } else { 128 };
+    if value.prefix == full {
+        base
+    } else {
+        format!("{base}/{}", value.prefix)
+    }
+}
+
+/// Formats an array as PostgreSQL-like `{a,b,...}` text.
+pub fn format_array(values: &[Value]) -> String {
+    let mut out = String::from("{");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match value {
+            Value::Array(_) => out.push_str(&format_array(value.as_array().unwrap())),
+            other => {
+                let text = other.format_pg_text().unwrap_or_else(|| "NULL".to_string());
+                let needs_quote = text.is_empty()
+                    || text.contains([',', '{', '}', '"', ' ']);
+                if needs_quote {
+                    out.push('"');
+                    for ch in text.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(&text);
+                }
+            }
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// Parses a simple `{a,b,...}` array literal into string elements.
+pub fn parse_array_text(text: &str) -> Option<Vec<String>> {
+    let text = text.trim();
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut chars = inner.chars().peekable();
+    loop {
+        let mut item = String::new();
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        item.push(next);
+                    }
+                } else if ch == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    item.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            if let Some(c) = chars.next() {
+                if c != ',' {
+                    return None;
+                }
+                out.push(item);
+                continue;
+            }
+            out.push(item);
+            break;
+        }
+        let mut done = false;
+        while let Some(&ch) = chars.peek() {
+            if ch == ',' {
+                chars.next();
+                break;
+            }
+            chars.next();
+            item.push(ch);
+            if chars.peek().is_none() {
+                done = true;
+                break;
+            }
+        }
+        let trimmed = item.trim().to_string();
+        out.push(trimmed);
+        if done {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Formats 16 UUID bytes in canonical lowercase hyphenated form.
+pub fn format_uuid(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
@@ -254,11 +568,42 @@ pub enum Value {
     Blob(Vec<u8>),
     Date(i32),
     Timestamp(i64),
+    TimestampTz(i64),
+    Uuid([u8; 16]),
+    Jsonb(JsonValue),
+    Array(Vec<Value>),
+    Inet(InetAddr),
 }
 
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn text_to_array(&self, element: Option<&ColumnType>) -> Option<Value> {
+        let Value::Text(text) = self else {
+            return None;
+        };
+        let raw = parse_array_text(text)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for item in raw {
+            if item.eq_ignore_ascii_case("null") {
+                out.push(Value::Null);
+            } else if let Some(element) = element {
+                let parsed = Value::Text(item).coerce_for_column(*element).ok()?;
+                out.push(parsed);
+            } else {
+                out.push(Value::Text(item));
+            }
+        }
+        Some(Value::Array(out))
     }
 
     pub fn matches_type(&self, col_type: ColumnType) -> bool {
@@ -272,6 +617,11 @@ impl Value {
                 | (Value::Blob(_), ColumnType::Blob)
                 | (Value::Date(_), ColumnType::Date)
                 | (Value::Timestamp(_), ColumnType::Timestamp)
+                | (Value::TimestampTz(_), ColumnType::TimestampTz)
+                | (Value::Uuid(_), ColumnType::Uuid)
+                | (Value::Jsonb(_), ColumnType::Jsonb)
+                | (Value::Array(_), ColumnType::Array)
+                | (Value::Inet(_), ColumnType::Inet)
         )
     }
 
@@ -291,6 +641,44 @@ impl Value {
                         expected: ColumnType::Timestamp,
                         got: format!("{self:?}"),
                     }
+                })
+            }
+            (Value::Text(s), ColumnType::Jsonb) => {
+                axion_json::parse(s).map(Value::Jsonb).map_err(|_| {
+                    SchemaError::TypeMismatch {
+                        expected: ColumnType::Jsonb,
+                        got: format!("{self:?}"),
+                    }
+                })
+            }
+            (Value::Text(s), ColumnType::TimestampTz) => {
+                parse_timestamptz(s).map(Value::TimestampTz).ok_or_else(|| {
+                    SchemaError::TypeMismatch {
+                        expected: ColumnType::TimestampTz,
+                        got: format!("{self:?}"),
+                    }
+                })
+            }
+            (Value::Text(s), ColumnType::Uuid) => {
+                parse_uuid(s).map(Value::Uuid).ok_or_else(|| {
+                    SchemaError::TypeMismatch {
+                        expected: ColumnType::Uuid,
+                        got: format!("{self:?}"),
+                    }
+                })
+            }
+            (Value::Timestamp(us), ColumnType::TimestampTz) => Ok(Value::TimestampTz(*us)),
+            (Value::TimestampTz(us), ColumnType::Timestamp) => Ok(Value::Timestamp(*us)),
+            (Value::Text(_), ColumnType::Array) => self
+                .text_to_array(None)
+                .ok_or_else(|| SchemaError::TypeMismatch {
+                    expected: ColumnType::Array,
+                    got: format!("{self:?}"),
+                }),
+            (Value::Text(s), ColumnType::Inet) => {
+                parse_inet(s).map(Value::Inet).ok_or_else(|| SchemaError::TypeMismatch {
+                    expected: ColumnType::Inet,
+                    got: format!("{self:?}"),
                 })
             }
             (v, expected) if v.matches_type(expected) => Ok(v.clone()),
@@ -321,6 +709,55 @@ impl Value {
                         got: format!("{:?}", Value::Text(s)),
                     })
             }
+            Value::Text(s) if col_type == ColumnType::Jsonb => {
+                let parsed = axion_json::parse(&s);
+                let got = format!("{:?}", Value::Text(s));
+                parsed
+                    .map(Value::Jsonb)
+                    .map_err(|_| SchemaError::TypeMismatch {
+                        expected: ColumnType::Jsonb,
+                        got,
+                    })
+            }
+            Value::Text(s) if col_type == ColumnType::TimestampTz => {
+                let got = format!("{:?}", Value::Text(s.clone()));
+                parse_timestamptz(&s)
+                    .map(Value::TimestampTz)
+                    .ok_or_else(|| SchemaError::TypeMismatch {
+                        expected: ColumnType::TimestampTz,
+                        got,
+                    })
+            }
+            Value::Text(s) if col_type == ColumnType::Uuid => {
+                let got = format!("{:?}", Value::Text(s.clone()));
+                parse_uuid(&s)
+                    .map(Value::Uuid)
+                    .ok_or_else(|| SchemaError::TypeMismatch {
+                        expected: ColumnType::Uuid,
+                        got,
+                    })
+            }
+            Value::Timestamp(us) if col_type == ColumnType::TimestampTz => {
+                Ok(Value::TimestampTz(us))
+            }
+            Value::TimestampTz(us) if col_type == ColumnType::Timestamp => {
+                Ok(Value::Timestamp(us))
+            }
+            Value::Text(_) if col_type == ColumnType::Array => self
+                .text_to_array(None)
+                .ok_or_else(|| SchemaError::TypeMismatch {
+                    expected: ColumnType::Array,
+                    got: format!("{self:?}"),
+                }),
+            Value::Text(s) if col_type == ColumnType::Inet => {
+                let got = format!("{:?}", Value::Text(s.clone()));
+                parse_inet(&s)
+                    .map(Value::Inet)
+                    .ok_or_else(|| SchemaError::TypeMismatch {
+                        expected: ColumnType::Inet,
+                        got,
+                    })
+            }
             other if other.matches_type(col_type) => Ok(other),
             other => Err(SchemaError::TypeMismatch {
                 expected: col_type,
@@ -349,6 +786,11 @@ impl Value {
             }
             Value::Date(days) => Some(format_date(*days)),
             Value::Timestamp(micros) => Some(format_timestamp(*micros)),
+            Value::TimestampTz(micros) => Some(format_timestamptz(*micros)),
+            Value::Uuid(bytes) => Some(format_uuid(bytes)),
+            Value::Jsonb(value) => Some(value.to_json_string()),
+            Value::Array(items) => Some(format_array(items)),
+            Value::Inet(addr) => Some(format_inet(addr)),
         }
     }
 }
@@ -376,7 +818,27 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
         (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => x.cmp(y),
+        (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (Value::Jsonb(x), Value::Jsonb(y)) => jsonb_cmp(x, y),
+        (Value::Inet(x), Value::Inet(y)) => x.cmp(y),
+        (Value::Array(x), Value::Array(y)) => {
+            for (a, b) in x.iter().zip(y.iter()) {
+                let ord = cmp_value(a, b);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
         _ => variant_rank(a).cmp(&variant_rank(b)),
+    }
+}
+
+fn jsonb_cmp(a: &JsonValue, b: &JsonValue) -> Ordering {
+    match (a.to_jsonb(), b.to_jsonb()) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        _ => a.to_json_string().cmp(&b.to_json_string()),
     }
 }
 
@@ -390,6 +852,11 @@ fn variant_rank(v: &Value) -> u8 {
         Value::Blob(_) => 5,
         Value::Date(_) => 6,
         Value::Timestamp(_) => 7,
+        Value::Jsonb(_) => 8,
+        Value::TimestampTz(_) => 9,
+        Value::Uuid(_) => 10,
+        Value::Array(_) => 11,
+        Value::Inet(_) => 12,
     }
 }
 
@@ -505,6 +972,14 @@ pub struct IndexDef {
     /// Additional key columns after `column_idx` (empty for single-column indexes).
     pub extra_column_indices: Vec<usize>,
     pub unique: bool,
+    /// When set, indexes the JSONB value at this dotted path inside `column_idx`
+    /// instead of the whole column; documents without the path are not indexed.
+    pub jsonb_path: Option<String>,
+    /// When set, indexes a built-in scalar expression (`lower`/`upper`) applied to
+    /// `column_idx` instead of the raw column value.
+    pub expr_func: Option<String>,
+    /// True for BRIN-like min/max skip indexes (no key entries; uses persisted stats).
+    pub zone_map: bool,
 }
 
 impl IndexDef {
@@ -662,7 +1137,7 @@ pub struct TableSchema {
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 8;
+const SCHEMA_VERSION: u8 = 11;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
@@ -671,6 +1146,9 @@ const SCHEMA_VERSION_V5: u8 = 5;
 const SCHEMA_VERSION_V6: u8 = 6;
 const SCHEMA_VERSION_V7: u8 = 7;
 const SCHEMA_VERSION_V8: u8 = 8;
+const SCHEMA_VERSION_V9: u8 = 9;
+const SCHEMA_VERSION_V10: u8 = 10;
+const SCHEMA_VERSION_V11: u8 = 11;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyV5Layout {
@@ -812,6 +1290,27 @@ impl TableSchema {
                 buf.extend_from_slice(&(idx.column_idx as u32).to_le_bytes());
             }
             buf.push(u8::from(idx.unique));
+            if version >= SCHEMA_VERSION_V9 {
+                match &idx.jsonb_path {
+                    None => buf.push(0),
+                    Some(path) => {
+                        buf.push(1);
+                        write_str(&mut buf, path);
+                    }
+                }
+            }
+            if version >= SCHEMA_VERSION_V10 {
+                match &idx.expr_func {
+                    None => buf.push(0),
+                    Some(func) => {
+                        buf.push(1);
+                        write_str(&mut buf, func);
+                    }
+                }
+            }
+            if version >= SCHEMA_VERSION_V11 {
+                buf.push(u8::from(idx.zone_map));
+            }
         }
 
         if version >= SCHEMA_VERSION_V2 {
@@ -926,7 +1425,7 @@ impl TableSchema {
                 }))
             }
             SCHEMA_VERSION_V6 => Self::decode_with_layout(bytes, V6_LAYOUT),
-            SCHEMA_VERSION_V7 | SCHEMA_VERSION_V8 => {
+            SCHEMA_VERSION_V7 | SCHEMA_VERSION_V8 | SCHEMA_VERSION_V9 | SCHEMA_VERSION_V10 | SCHEMA_VERSION_V11 => {
                 Self::decode_with_layout(bytes, CURRENT_LAYOUT)
             }
             _ => Err(SchemaError::CorruptCatalog(
@@ -1025,12 +1524,46 @@ impl TableSchema {
                 (r.read_u32()? as usize, Vec::new())
             };
             let unique = r.read_u8()? != 0;
+            let jsonb_path = if version >= SCHEMA_VERSION_V9 {
+                match r.read_u8()? {
+                    0 => None,
+                    1 => Some(r.read_str()?),
+                    tag => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "invalid index jsonb path tag {tag}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
+            let expr_func = if version >= SCHEMA_VERSION_V10 {
+                match r.read_u8()? {
+                    0 => None,
+                    1 => Some(r.read_str()?),
+                    tag => {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "invalid index expression tag {tag}"
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
+            let zone_map = if version >= SCHEMA_VERSION_V11 {
+                r.read_u8()? != 0
+            } else {
+                false
+            };
             indexes.push(IndexDef {
                 id: idx_id,
                 name: idx_name,
                 column_idx,
                 extra_column_indices,
                 unique,
+                jsonb_path,
+                expr_func,
+                zone_map,
             });
         }
 
@@ -1434,6 +1967,9 @@ mod tests {
                 column_idx: 0,
                 extra_column_indices: Vec::new(),
                 unique: true,
+                jsonb_path: None,
+                expr_func: None,
+                zone_map: false,
             }],
             next_index_id: 2,
             checks: Vec::new(),

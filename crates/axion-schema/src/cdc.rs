@@ -530,6 +530,20 @@ fn json_value(value: &Value, out: &mut String) {
         }
         Value::Date(days) => out.push_str(&format!("{{\"$date\":{days}}}")),
         Value::Timestamp(micros) => out.push_str(&format!("{{\"$timestamp\":{micros}}}")),
+        Value::TimestampTz(micros) => out.push_str(&format!("{{\"$timestamptz\":{micros}}}")),
+        Value::Uuid(bytes) => out.push_str(&format!("{{\"$uuid\":\"{}\"}}", crate::types::format_uuid(bytes))),
+        Value::Jsonb(value) => out.push_str(&value.to_json_string()),
+        Value::Inet(addr) => json_escape(&crate::types::format_inet(addr), out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_value(item, out);
+            }
+            out.push(']');
+        }
     }
 }
 

@@ -153,6 +153,26 @@ pub(crate) fn put_policy_value(buf: &mut Vec<u8>, value: &Value) {
             buf.push(7);
             buf.extend_from_slice(&v.to_le_bytes());
         }
+        Value::Jsonb(v) => {
+            buf.push(8);
+            put_str(buf, &v.to_json_string());
+        }
+        Value::TimestampTz(v) => {
+            buf.push(9);
+            put_str(buf, &axion_schema::format_timestamptz(*v));
+        }
+        Value::Uuid(v) => {
+            buf.push(10);
+            put_str(buf, &axion_schema::format_uuid(v));
+        }
+        Value::Array(v) => {
+            buf.push(11);
+            put_str(buf, &axion_schema::format_array(v));
+        }
+        Value::Inet(v) => {
+            buf.push(12);
+            put_str(buf, &axion_schema::format_inet(v));
+        }
     }
 }
 
@@ -231,6 +251,36 @@ impl<'a> PolicyReader<'a> {
             }
             6 => Ok(Value::Date(self.u32()? as i32)),
             7 => Ok(Value::Timestamp(self.i64()?)),
+            8 => {
+                let text = self.string()?;
+                axion_json::parse(&text)
+                    .map(Value::Jsonb)
+                    .map_err(|e| SyncError::Codec(format!("invalid jsonb value: {e}")))
+            }
+            9 => {
+                let text = self.string()?;
+                axion_schema::parse_timestamptz(&text)
+                    .map(Value::TimestampTz)
+                    .ok_or_else(|| SyncError::Codec("invalid timestamptz value".to_string()))
+            }
+            10 => {
+                let text = self.string()?;
+                axion_schema::parse_uuid(&text)
+                    .map(Value::Uuid)
+                    .ok_or_else(|| SyncError::Codec("invalid uuid value".to_string()))
+            }
+            11 => {
+                let text = self.string()?;
+                axion_schema::parse_array_text(&text)
+                    .map(|items| Value::Array(items.into_iter().map(Value::Text).collect()))
+                    .ok_or_else(|| SyncError::Codec("invalid array value".to_string()))
+            }
+            12 => {
+                let text = self.string()?;
+                axion_schema::parse_inet(&text)
+                    .map(Value::Inet)
+                    .ok_or_else(|| SyncError::Codec("invalid inet value".to_string()))
+            }
             other => Err(SyncError::Codec(format!(
                 "unknown policy value tag {other}"
             ))),

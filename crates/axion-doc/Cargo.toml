@@ -1,0 +1,11 @@
+[package]
+name = "axion-doc"
+version = "0.1.0"
+publish = false
+edition = "2021"
+description = "Embedded document database over AxionDB LsmStore: JSONB collections, auto IDs, and path indexes"
+
+[dependencies]
+axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
+axion-storage = { path = "../axion-storage" }

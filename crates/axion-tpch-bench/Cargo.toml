@@ -1,6 +1,7 @@
 [package]
 name = "axion-tpch-bench"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic TPC-H-style SQL benchmark and validation harness for AxionDB"
 

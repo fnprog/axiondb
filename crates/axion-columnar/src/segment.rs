@@ -97,14 +97,17 @@ fn decode_column_payload(
             let values = raw.iter().map(|&b| b != 0).collect();
             ColumnArray::Bool { values, validity }
         }
-        ColumnType::Text | ColumnType::Blob => {
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet | ColumnType::Blob => {
             let mut offsets = Vec::with_capacity(num_rows + 1);
             for _ in 0..(num_rows + 1) {
                 offsets.push(read_u32(slice, &mut pos)?);
             }
             let data_len = read_u32(slice, &mut pos)? as usize;
             let data = take(slice, &mut pos, data_len)?.to_vec();
-            if col_type == ColumnType::Text {
+            if matches!(
+                col_type,
+                ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet
+            ) {
                 ColumnArray::Utf8 {
                     offsets,
                     data,
@@ -126,7 +129,7 @@ fn decode_column_payload(
             }
             ColumnArray::Date32 { values, validity }
         }
-        ColumnType::Timestamp => {
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
             let mut values = Vec::with_capacity(num_rows);
             for _ in 0..num_rows {
                 let raw = take(slice, &mut pos, 8)?;

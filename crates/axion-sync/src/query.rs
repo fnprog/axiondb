@@ -613,6 +613,26 @@ fn put_value(buf: &mut Vec<u8>, value: &Value) {
             buf.push(7);
             buf.extend_from_slice(&v.to_le_bytes());
         }
+        Value::Jsonb(v) => {
+            buf.push(8);
+            put_str(buf, &v.to_json_string());
+        }
+        Value::TimestampTz(v) => {
+            buf.push(9);
+            put_str(buf, &axion_schema::format_timestamptz(*v));
+        }
+        Value::Uuid(v) => {
+            buf.push(10);
+            put_str(buf, &axion_schema::format_uuid(v));
+        }
+        Value::Array(v) => {
+            buf.push(11);
+            put_str(buf, &axion_schema::format_array(v));
+        }
+        Value::Inet(v) => {
+            buf.push(12);
+            put_str(buf, &axion_schema::format_inet(v));
+        }
     }
 }
 

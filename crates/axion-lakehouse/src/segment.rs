@@ -95,6 +95,24 @@ pub fn batch_from_rows(
                     validity,
                 }
             }
+            ColumnType::Jsonb => {
+                let mut offsets = vec![0u32];
+                let mut data = Vec::new();
+                for row in rows {
+                    if let Value::Jsonb(v) = &row[col_idx] {
+                        data.extend_from_slice(v.to_json_string().as_bytes());
+                    }
+                    let off = u32::try_from(data.len()).map_err(|_| {
+                        LakehouseError::InvalidInput("jsonb column exceeds u32 offsets".to_string())
+                    })?;
+                    offsets.push(off);
+                }
+                ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                }
+            }
             ColumnType::Blob => {
                 let mut offsets = vec![0u32];
                 let mut data = Vec::new();
@@ -132,6 +150,43 @@ pub fn batch_from_rows(
                     });
                 }
                 ColumnArray::Timestamp64 { values, validity }
+            }
+            ColumnType::TimestampTz => {
+                let mut values = Vec::with_capacity(rows.len());
+                for row in rows {
+                    values.push(match &row[col_idx] {
+                        Value::TimestampTz(v) => *v,
+                        _ => 0,
+                    });
+                }
+                ColumnArray::Timestamp64 { values, validity }
+            }
+            ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
+                let mut offsets = vec![0u32];
+                let mut data = Vec::new();
+                for row in rows {
+                    match &row[col_idx] {
+                        Value::Uuid(bytes) => {
+                            data.extend_from_slice(axion_schema::format_uuid(bytes).as_bytes());
+                        }
+                        Value::Array(items) => {
+                            data.extend_from_slice(axion_schema::format_array(items).as_bytes());
+                        }
+                        Value::Inet(addr) => {
+                            data.extend_from_slice(axion_schema::format_inet(addr).as_bytes());
+                        }
+                        _ => {}
+                    }
+                    let off = u32::try_from(data.len()).map_err(|_| {
+                        LakehouseError::InvalidInput("uuid column exceeds u32 offsets".to_string())
+                    })?;
+                    offsets.push(off);
+                }
+                ColumnArray::Utf8 {
+                    offsets,
+                    data,
+                    validity,
+                }
             }
         };
         columns.push(arr);
@@ -238,7 +293,7 @@ fn decode_column(
             }
             ColumnArray::Bool { values, validity }
         }
-        ColumnType::Text | ColumnType::Blob => {
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet | ColumnType::Blob => {
             let mut offsets = Vec::with_capacity(num_rows + 1);
             for _ in 0..=num_rows {
                 offsets.push(reader.u32()?);
@@ -253,12 +308,14 @@ fn decode_column(
                     "invalid string/binary offsets".to_string(),
                 ));
             }
-            if ty == ColumnType::Text && std::str::from_utf8(&data).is_err() {
+            if matches!(ty, ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array)
+                && std::str::from_utf8(&data).is_err()
+            {
                 return Err(LakehouseError::Corrupt(
                     "invalid UTF-8 in text column".to_string(),
                 ));
             }
-            if ty == ColumnType::Text {
+            if matches!(ty, ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array) {
                 ColumnArray::Utf8 {
                     offsets,
                     data,
@@ -280,7 +337,7 @@ fn decode_column(
             }
             ColumnArray::Date32 { values, validity }
         }
-        ColumnType::Timestamp => {
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
             let mut values = Vec::with_capacity(num_rows);
             for _ in 0..num_rows {
                 let raw = reader.take(8)?;

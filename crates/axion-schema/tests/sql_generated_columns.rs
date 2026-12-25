@@ -246,7 +246,7 @@ fn schema_roundtrips_and_decodes_v1_through_v4() {
         .unwrap();
     let schema = engine.get_table("t").unwrap();
     let encoded = schema.encode();
-    assert_eq!(encoded[4], 8);
+    assert_eq!(encoded[4], 11);
     let decoded = TableSchema::decode(&encoded).unwrap();
     assert_eq!(decoded, schema);
     assert_eq!(

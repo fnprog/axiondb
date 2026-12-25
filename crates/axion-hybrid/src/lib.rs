@@ -1753,10 +1753,14 @@ fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<
             }
             Ok(ColumnArray::Bool { values, validity })
         }
-        ColumnType::Text | ColumnType::Blob => {
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet | ColumnType::Blob => {
             let mut offsets = vec![0u32];
             let mut data = Vec::new();
             let mut validity = NullBitmap::new_empty();
+            let expect_utf8 = matches!(
+                col_type,
+                ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet
+            );
             for arr in arrays {
                 let (is_utf8, offs, src_data, val) = match arr {
                     ColumnArray::Utf8 {
@@ -1771,7 +1775,7 @@ fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<
                     } => (false, offsets, data, validity),
                     _ => return Err(mismatch()),
                 };
-                if (col_type == ColumnType::Text) != is_utf8 {
+                if expect_utf8 != is_utf8 {
                     return Err(mismatch());
                 }
                 for row in 0..val.len() {
@@ -1794,7 +1798,10 @@ fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<
                     })?);
                 }
             }
-            if col_type == ColumnType::Text {
+            if matches!(
+                col_type,
+                ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet
+            ) {
                 Ok(ColumnArray::Utf8 {
                     offsets,
                     data,
@@ -1826,7 +1833,7 @@ fn concat_arrays(arrays: &[&ColumnArray], col_type: ColumnType) -> HybridResult<
             }
             Ok(ColumnArray::Date32 { values, validity })
         }
-        ColumnType::Timestamp => {
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
             let mut values = Vec::new();
             let mut validity = NullBitmap::new_empty();
             for arr in arrays {

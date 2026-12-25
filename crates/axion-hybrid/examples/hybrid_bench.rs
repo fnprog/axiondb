@@ -60,6 +60,37 @@ fn rows_checksum(rows: &[Vec<Value>]) -> u64 {
                 }
                 Value::Date(v) => fnv_u64(&mut hash, *v as u32 as u64),
                 Value::Timestamp(v) => fnv_u64(&mut hash, *v as u64),
+                Value::TimestampTz(v) => fnv_u64(&mut hash, *v as u64),
+                Value::Uuid(v) => {
+                    for b in v {
+                        hash ^= *b as u64;
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
+                }
+                Value::Jsonb(v) => {
+                    let s = v.to_json_string();
+                    fnv_u64(&mut hash, s.len() as u64);
+                    for b in s.as_bytes() {
+                        hash ^= *b as u64;
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
+                }
+                Value::Array(items) => {
+                    let s = format!("{items:?}");
+                    fnv_u64(&mut hash, s.len() as u64);
+                    for b in s.as_bytes() {
+                        hash ^= *b as u64;
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
+                }
+                Value::Inet(a) => {
+                    fnv_u64(&mut hash, a.family as u64);
+                    for b in a.addr {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
+                    fnv_u64(&mut hash, a.prefix as u64);
+                }
             }
         }
     }

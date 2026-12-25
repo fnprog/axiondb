@@ -433,6 +433,15 @@ fn append_pg_text_value(value: &Value, out: &mut Vec<u8>) {
         Value::Timestamp(micros) => {
             out.extend_from_slice(format_timestamp(*micros).as_bytes())
         }
+        Value::TimestampTz(micros) => {
+            out.extend_from_slice(axion_schema::format_timestamptz(*micros).as_bytes())
+        }
+        Value::Uuid(bytes) => out.extend_from_slice(axion_schema::format_uuid(bytes).as_bytes()),
+        Value::Jsonb(value) => out.extend_from_slice(value.to_json_string().as_bytes()),
+        Value::Array(items) => {
+            out.extend_from_slice(axion_schema::format_array(items).as_bytes())
+        }
+        Value::Inet(addr) => out.extend_from_slice(axion_schema::format_inet(addr).as_bytes()),
     }
 }
 
@@ -522,6 +531,64 @@ fn append_pg_binary_value(
             }
             other => Err(format!(
                 "cannot encode TIMESTAMP value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::TimestampTz(micros) => match column_type {
+            ColumnType::TimestampTz => {
+                let pg_micros = micros.checked_sub(PG_EPOCH_MICROS).ok_or_else(|| {
+                    "timestamptz out of range for PostgreSQL binary format".to_string()
+                })?;
+                out.extend_from_slice(&pg_micros.to_be_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode TIMESTAMPTZ value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Uuid(bytes) => match column_type {
+            ColumnType::Uuid => {
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode UUID value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Array(_) => match column_type {
+            ColumnType::Array => Err("ARRAY binary encoding is not supported".to_string()),
+            other => Err(format!(
+                "cannot encode ARRAY value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Inet(addr) => match column_type {
+            ColumnType::Inet => {
+                let text = axion_schema::format_inet(addr);
+                out.push(if addr.family == 4 { 2 } else { 3 });
+                out.extend_from_slice(&addr.prefix.to_be_bytes());
+                let len = if addr.family == 4 { 4 } else { 16 };
+                out.push(if addr.family == 4 { 4 } else { 16 });
+                out.push(0); // is_cidr = false
+                out.extend_from_slice(&addr.addr[..len]);
+                let _ = text;
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode INET value in binary for OID {}",
+                other.pg_oid()
+            )),
+        },
+        Value::Jsonb(v) => match column_type {
+            ColumnType::Jsonb => {
+                out.push(1); // jsonb binary format version
+                out.extend_from_slice(v.to_json_string().as_bytes());
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot encode JSONB value in binary for OID {}",
                 other.pg_oid()
             )),
         },

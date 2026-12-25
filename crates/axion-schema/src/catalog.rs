@@ -30,6 +30,7 @@ use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
 use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
+    PartitionBound, PartitionStrategy,
     cmp_value, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, IndexDef,
     MaterializedViewDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent,
     ValidTimeDef, Value,
@@ -448,16 +449,99 @@ fn decode_row_for_schema_selected(
     }
 }
 
-fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(idx.column_count() * 16);
-    for col_idx in idx.all_column_indices() {
-        encode_key_value_into(&mut out, &row[col_idx]);
+/// Values this index stores for `row`, or `None` when a JSONB path index has no
+/// value at its path (such rows are not indexed).
+fn index_row_values(idx: &IndexDef, row: &[Value]) -> Option<Vec<Value>> {
+    let mut values = Vec::with_capacity(idx.column_count());
+    if idx.zone_map {
+        return None;
     }
-    out
+    for (pos, col_idx) in idx.all_column_indices().enumerate() {
+        if pos == 0 {
+            if let Some(func) = &idx.expr_func {
+                let value = &row[col_idx];
+                let Value::Text(text) = value else {
+                    return None;
+                };
+                values.push(Value::Text(match func.as_str() {
+                    "lower" => text.to_lowercase(),
+                    "upper" => text.to_uppercase(),
+                    _ => return None,
+                }));
+                continue;
+            }
+            if let Some(path) = &idx.jsonb_path {
+                let Value::Jsonb(doc) = &row[col_idx] else {
+                    return None;
+                };
+                let found = doc.get_path(path)?;
+                values.push(Value::Jsonb(found.clone()));
+                continue;
+            }
+        }
+        values.push(row[col_idx].clone());
+    }
+    Some(values)
+}
+
+/// Multikey index: a single-column index on an Array column produces one key set
+/// per distinct non-null element. Other indexes produce one key set per row.
+fn index_row_value_sets(idx: &IndexDef, row: &[Value]) -> Option<Vec<Vec<Value>>> {
+    if idx.jsonb_path.is_none() && idx.extra_column_indices.is_empty() {
+        if let Value::Array(items) = &row[idx.column_idx] {
+            let mut seen = BTreeSet::new();
+            let mut sets = Vec::new();
+            for item in items {
+                if item.is_null() {
+                    continue;
+                }
+                if seen.insert(encode_key_value(item)) {
+                    sets.push(vec![item.clone()]);
+                }
+            }
+            return if sets.is_empty() { None } else { Some(sets) };
+        }
+    }
+    index_row_values(idx, row).map(|values| vec![values])
+}
+
+fn non_unique_keys_for_row(
+    table_id: u32,
+    idx: &IndexDef,
+    row: &[Value],
+    encoded_pk: &[u8],
+) -> Vec<Vec<u8>> {
+    let Some(sets) = index_row_value_sets(idx, row) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::with_capacity(sets.len());
+    for values in sets {
+        let mut out = Vec::with_capacity(8 + values.len() * 16 + encoded_pk.len());
+        out.push(b'i');
+        out.extend_from_slice(&table_id.to_be_bytes());
+        out.extend_from_slice(&idx.id.to_be_bytes());
+        out.push(0x00);
+        for value in &values {
+            encode_key_value_into(&mut out, value);
+        }
+        out.extend_from_slice(encoded_pk);
+        keys.push(out);
+    }
+    keys
+}
+
+fn index_key_bytes(idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
+    let values = index_row_values(idx, row)?;
+    let mut out = Vec::with_capacity(idx.column_count() * 16);
+    for value in &values {
+        encode_key_value_into(&mut out, value);
+    }
+    Some(out)
 }
 
 fn unique_key_for_row(table_id: u32, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
-    if idx.all_column_indices().any(|col_idx| row[col_idx].is_null()) {
+    let values = index_row_values(idx, row)?;
+    if values.iter().any(|value| value.is_null()) {
         return None;
     }
     let mut out = Vec::with_capacity(8 + idx.column_count() * 16);
@@ -465,28 +549,10 @@ fn unique_key_for_row(table_id: u32, idx: &IndexDef, row: &[Value]) -> Option<Ve
     out.extend_from_slice(&table_id.to_be_bytes());
     out.extend_from_slice(&idx.id.to_be_bytes());
     out.push(0x00);
-    for col_idx in idx.all_column_indices() {
-        encode_key_value_into(&mut out, &row[col_idx]);
+    for value in &values {
+        encode_key_value_into(&mut out, value);
     }
     Some(out)
-}
-
-fn non_unique_key_for_row(
-    table_id: u32,
-    idx: &IndexDef,
-    row: &[Value],
-    encoded_pk: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + idx.column_count() * 16 + encoded_pk.len());
-    out.push(b'i');
-    out.extend_from_slice(&table_id.to_be_bytes());
-    out.extend_from_slice(&idx.id.to_be_bytes());
-    out.push(0x00);
-    for col_idx in idx.all_column_indices() {
-        encode_key_value_into(&mut out, &row[col_idx]);
-    }
-    out.extend_from_slice(encoded_pk);
-    out
 }
 
 fn unique_key_for_row_into(
@@ -495,7 +561,10 @@ fn unique_key_for_row_into(
     idx: &IndexDef,
     row: &[Value],
 ) -> bool {
-    if idx.all_column_indices().any(|col_idx| row[col_idx].is_null()) {
+    let Some(values) = index_row_values(idx, row) else {
+        return false;
+    };
+    if values.iter().any(|value| value.is_null()) {
         return false;
     }
     out.clear();
@@ -503,29 +572,12 @@ fn unique_key_for_row_into(
     out.extend_from_slice(&table_id.to_be_bytes());
     out.extend_from_slice(&idx.id.to_be_bytes());
     out.push(0x00);
-    for col_idx in idx.all_column_indices() {
-        encode_key_value_into(out, &row[col_idx]);
+    for value in &values {
+        encode_key_value_into(out, value);
     }
     true
 }
 
-fn non_unique_key_for_row_into(
-    out: &mut Vec<u8>,
-    table_id: u32,
-    idx: &IndexDef,
-    row: &[Value],
-    encoded_pk: &[u8],
-) {
-    out.clear();
-    out.push(b'i');
-    out.extend_from_slice(&table_id.to_be_bytes());
-    out.extend_from_slice(&idx.id.to_be_bytes());
-    out.push(0x00);
-    for col_idx in idx.all_column_indices() {
-        encode_key_value_into(out, &row[col_idx]);
-    }
-    out.extend_from_slice(encoded_pk);
-}
 
 fn pk_hash(bytes: &[u8]) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -812,6 +864,8 @@ pub struct TableEngine<E: Environment> {
     has_foreign_keys: bool,
     schema_cache: std::cell::RefCell<Option<CachedTableSchema>>,
     txn_meta_cache: Option<TxnMetaCache>,
+    pub(crate) sql_now_micros: i64,
+    pub(crate) sql_seed_seq: u64,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -824,6 +878,7 @@ impl<E: Environment> TableEngine<E> {
     }
 
     pub fn open(env: &mut E, prefix: &str) -> Result<Self, SchemaError> {
+        let sql_now_micros = i64::try_from(env.now().as_ticks() / 1000).unwrap_or(i64::MAX);
         let store = LsmStore::open(env, prefix)?;
         let mut engine = Self {
             store,
@@ -839,6 +894,8 @@ impl<E: Environment> TableEngine<E> {
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
             txn_meta_cache: None,
+            sql_now_micros,
+            sql_seed_seq: 0,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -859,6 +916,7 @@ impl<E: Environment> TableEngine<E> {
         prefix: &str,
         auto_flush_threshold_bytes: usize,
     ) -> Result<Self, SchemaError> {
+        let sql_now_micros = i64::try_from(env.now().as_ticks() / 1000).unwrap_or(i64::MAX);
         let mut store = LsmStore::open(&mut env, prefix)?;
         store.set_auto_flush_threshold(Some(auto_flush_threshold_bytes.max(1)));
         let mut engine = Self {
@@ -875,6 +933,8 @@ impl<E: Environment> TableEngine<E> {
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
             txn_meta_cache: None,
+            sql_now_micros,
+            sql_seed_seq: 0,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -891,6 +951,7 @@ impl<E: Environment> TableEngine<E> {
         config: LsmConfig,
     ) -> Result<Self, SchemaError> {
         let threshold = LsmStore::<E>::default_auto_flush_threshold();
+        let sql_now_micros = i64::try_from(env.now().as_ticks() / 1000).unwrap_or(i64::MAX);
         let mut store = LsmStore::open_with_config(&mut env, prefix, config)?;
         store.set_auto_flush_threshold(Some(threshold.max(1)));
         let mut engine = Self {
@@ -907,6 +968,8 @@ impl<E: Environment> TableEngine<E> {
             has_foreign_keys: false,
             schema_cache: std::cell::RefCell::new(None),
             txn_meta_cache: None,
+            sql_now_micros,
+            sql_seed_seq: 0,
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
@@ -2438,6 +2501,9 @@ impl<E: Environment> TableEngine<E> {
                     column_idx: i,
                     extra_column_indices: Vec::new(),
                     unique: true,
+                    jsonb_path: None,
+                    expr_func: None,
+                    zone_map: false,
                 });
                 next_index_id += 1;
             }
@@ -2482,6 +2548,9 @@ impl<E: Environment> TableEngine<E> {
                 column_idx: col_indices[0],
                 extra_column_indices: col_indices[1..].to_vec(),
                 unique: true,
+                jsonb_path: None,
+                expr_func: None,
+                zone_map: false,
             });
             next_index_id += 1;
         }
@@ -3577,7 +3646,9 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    batch.delete(non_unique_key_for_row(schema.id, idx, row, &encoded_pk));
+                    for key in non_unique_keys_for_row(schema.id, idx, row, &encoded_pk) {
+                        batch.delete(key);
+                    }
                 }
             }
         }
@@ -3610,11 +3681,334 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
+    fn partition_parent_key(name: &str) -> Vec<u8> {
+        let mut key = b"__cat:part:".to_vec();
+        key.extend_from_slice(name.as_bytes());
+        key
+    }
+
+    fn partition_child_key(name: &str) -> Vec<u8> {
+        let mut key = b"__cat:partc:".to_vec();
+        key.extend_from_slice(name.as_bytes());
+        key
+    }
+
+    fn encode_partition_bound(bound: &PartitionBound) -> Vec<u8> {
+        let mut out = Vec::new();
+        match bound {
+            PartitionBound::Range { from, to } => {
+                out.push(0);
+                for value in [from, to] {
+                    match value {
+                        None => out.push(0),
+                        Some(v) => {
+                            out.push(1);
+                            let encoded = crate::codec::encode_row(std::slice::from_ref(v));
+                            out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&encoded);
+                        }
+                    }
+                }
+            }
+            PartitionBound::List(values) => {
+                out.push(1);
+                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                for value in values {
+                    out.push(1);
+                    let encoded = crate::codec::encode_row(std::slice::from_ref(value));
+                    out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            PartitionBound::Hash { modulus, remainder } => {
+                out.push(2);
+                out.extend_from_slice(&modulus.to_le_bytes());
+                out.extend_from_slice(&remainder.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn decode_partition_bound(bytes: &[u8]) -> Result<PartitionBound, SchemaError> {
+        let bad = || SchemaError::CorruptCatalog("corrupt partition bound".to_string());
+        let tag = *bytes.first().ok_or_else(bad)?;
+        let mut pos = 1usize;
+        let read_u32 = |bytes: &[u8], pos: &mut usize| -> Result<u32, SchemaError> {
+            if *pos + 4 > bytes.len() {
+                return Err(bad());
+            }
+            let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
+        };
+        let read_value = |bytes: &[u8], pos: &mut usize| -> Result<Option<Value>, SchemaError> {
+            let present = *bytes.get(*pos).ok_or_else(bad)?;
+            *pos += 1;
+            if present == 0 {
+                return Ok(None);
+            }
+            let len = read_u32(bytes, pos)? as usize;
+            if *pos + len > bytes.len() {
+                return Err(bad());
+            }
+            let mut values = crate::codec::decode_row(&bytes[*pos..*pos + len])?;
+            *pos += len;
+            Ok(values.pop())
+        };
+        let bound = match tag {
+            0 => {
+                let from = read_value(bytes, &mut pos)?;
+                let to = read_value(bytes, &mut pos)?;
+                PartitionBound::Range { from, to }
+            }
+            1 => {
+                let count = read_u32(bytes, &mut pos)? as usize;
+                let mut values = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    let present = read_value(bytes, &mut pos)?;
+                    if let Some(v) = present {
+                        values.push(v);
+                    }
+                }
+                PartitionBound::List(values)
+            }
+            2 => {
+                let modulus = read_u32(bytes, &mut pos)?;
+                let remainder = read_u32(bytes, &mut pos)?;
+                PartitionBound::Hash { modulus, remainder }
+            }
+            _ => return Err(bad()),
+        };
+        Ok(bound)
+    }
+
+    pub fn mark_partitioned_table(
+        &mut self,
+        table: &str,
+        strategy: PartitionStrategy,
+        column: &str,
+    ) -> Result<(), SchemaError> {
+        let schema = self.get_table(table)?;
+        if schema.column_index(column).is_none() {
+            return Err(SchemaError::ColumnNotFound(column.to_string()));
+        }
+        let tag = match strategy {
+            PartitionStrategy::Range => b'R',
+            PartitionStrategy::List => b'L',
+            PartitionStrategy::Hash => b'H',
+        };
+        let mut value = vec![tag];
+        value.extend_from_slice(&(column.len() as u32).to_le_bytes());
+        value.extend_from_slice(column.as_bytes());
+        let mut batch = WriteBatch::new();
+        batch.put(Self::partition_parent_key(table), value);
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    pub fn partition_parent(&self, table: &str) -> Result<Option<(PartitionStrategy, String)>, SchemaError> {
+        let Some(bytes) = self.store.get(&Self::partition_parent_key(table))? else {
+            return Ok(None);
+        };
+        if bytes.len() < 5 {
+            return Err(SchemaError::CorruptCatalog("corrupt partition parent".to_string()));
+        }
+        let strategy = match bytes[0] {
+            b'R' => PartitionStrategy::Range,
+            b'L' => PartitionStrategy::List,
+            b'H' => PartitionStrategy::Hash,
+            _ => return Err(SchemaError::CorruptCatalog("unknown partition strategy".to_string())),
+        };
+        let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        if bytes.len() < 5 + len {
+            return Err(SchemaError::CorruptCatalog("corrupt partition parent column".to_string()));
+        }
+        Ok(Some((
+            strategy,
+            String::from_utf8(bytes[5..5 + len].to_vec())
+                .map_err(|_| SchemaError::CorruptCatalog("corrupt partition column UTF-8".to_string()))?,
+        )))
+    }
+
+    pub fn create_partition(
+        &mut self,
+        child: &str,
+        parent: &str,
+        bound: PartitionBound,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        let Some((strategy, _)) = self.partition_parent(parent)? else {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{parent}\" is not partitioned"
+            )));
+        };
+        let parent_schema = self.get_table(parent)?;
+        let child_schema = if self.store.get(&catalog_table_key(child))?.is_some() {
+            if if_not_exists {
+                self.get_table(child)?
+            } else {
+                return Err(SchemaError::TableAlreadyExists(child.to_string()));
+            }
+        } else {
+            self.create_table(child, parent_schema.columns.clone(), if_not_exists)?
+        };
+        let mut value = Vec::new();
+        value.extend_from_slice(&(parent.len() as u16).to_le_bytes());
+        value.extend_from_slice(parent.as_bytes());
+        value.push(match strategy {
+            PartitionStrategy::Range => b'R',
+            PartitionStrategy::List => b'L',
+            PartitionStrategy::Hash => b'H',
+        });
+        value.extend_from_slice(&Self::encode_partition_bound(&bound));
+        let mut batch = WriteBatch::new();
+        batch.put(Self::partition_child_key(child), value);
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(child_schema)
+    }
+
+    pub fn partition_children(
+        &self,
+        parent: &str,
+    ) -> Result<Vec<(String, PartitionBound)>, SchemaError> {
+        let entries = self.store.scan(b"__cat:partc:", b"__cat:partc;")?;
+        let mut out = Vec::new();
+        for (key, value) in entries {
+            if value.len() < 3 {
+                continue;
+            }
+            let plen = u16::from_le_bytes(value[0..2].try_into().unwrap()) as usize;
+            if value.len() < 3 + plen {
+                continue;
+            }
+            if &value[2..2 + plen] != parent.as_bytes() {
+                continue;
+            }
+            let child = String::from_utf8(key[b"__cat:partc:".len()..].to_vec())
+                .map_err(|_| SchemaError::CorruptCatalog("corrupt partition child name".to_string()))?;
+            let bound = Self::decode_partition_bound(&value[3 + plen..])?;
+            out.push((child, bound));
+        }
+        Ok(out)
+    }
+
+    pub fn partition_child_of(&self, table: &str) -> Result<Option<String>, SchemaError> {
+        let Some(value) = self.store.get(&Self::partition_child_key(table))? else {
+            return Ok(None);
+        };
+        if value.len() < 2 {
+            return Err(SchemaError::CorruptCatalog("corrupt partition child".to_string()));
+        }
+        let plen = u16::from_le_bytes(value[0..2].try_into().unwrap()) as usize;
+        if value.len() < 2 + plen {
+            return Err(SchemaError::CorruptCatalog("corrupt partition child".to_string()));
+        }
+        Ok(Some(String::from_utf8(value[2..2 + plen].to_vec()).map_err(|_| {
+            SchemaError::CorruptCatalog("corrupt partition child parent".to_string())
+        })?))
+    }
+
     pub fn create_index(
         &mut self,
         table: &str,
         index_name: &str,
         column_name: &str,
+        unique: bool,
+        if_not_exists: bool,
+    ) -> Result<IndexDef, SchemaError> {
+        self.create_index_with_path(
+            table,
+            index_name,
+            column_name,
+            None,
+            None,
+            false,
+            unique,
+            if_not_exists,
+        )
+    }
+
+    pub fn create_jsonb_path_index(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        column_name: &str,
+        path: &str,
+        unique: bool,
+        if_not_exists: bool,
+    ) -> Result<IndexDef, SchemaError> {
+        if path.is_empty() {
+            return Err(SchemaError::ParseError(
+                "JSONB index path must not be empty".to_string(),
+            ));
+        }
+        self.create_index_with_path(
+            table,
+            index_name,
+            column_name,
+            Some(path.to_string()),
+            None,
+            false,
+            unique,
+            if_not_exists,
+        )
+    }
+
+    pub fn create_zone_map_index(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        column_name: &str,
+        if_not_exists: bool,
+    ) -> Result<IndexDef, SchemaError> {
+        self.create_index_with_path(
+            table,
+            index_name,
+            column_name,
+            None,
+            None,
+            true,
+            false,
+            if_not_exists,
+        )
+    }
+
+    pub fn create_expression_index(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        column_name: &str,
+        func: &str,
+        unique: bool,
+        if_not_exists: bool,
+    ) -> Result<IndexDef, SchemaError> {
+        if !matches!(func, "lower" | "upper") {
+            return Err(SchemaError::ParseError(format!(
+                "unsupported index expression function '{func}' (supported: lower, upper)"
+            )));
+        }
+        self.create_index_with_path(
+            table,
+            index_name,
+            column_name,
+            None,
+            Some(func.to_string()),
+            false,
+            unique,
+            if_not_exists,
+        )
+    }
+
+    fn create_index_with_path(
+        &mut self,
+        table: &str,
+        index_name: &str,
+        column_name: &str,
+        jsonb_path: Option<String>,
+        expr_func: Option<String>,
+        zone_map: bool,
         unique: bool,
         if_not_exists: bool,
     ) -> Result<IndexDef, SchemaError> {
@@ -3629,13 +4023,38 @@ impl<E: Environment> TableEngine<E> {
         let col_idx = schema
             .column_index(column_name)
             .ok_or_else(|| SchemaError::ColumnNotFound(column_name.to_string()))?;
+        if jsonb_path.is_some() && schema.columns[col_idx].col_type != ColumnType::Jsonb {
+            return Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Jsonb,
+                got: format!("{:?}", schema.columns[col_idx].col_type),
+            });
+        }
+        if zone_map && (unique || jsonb_path.is_some() || expr_func.is_some()) {
+            return Err(SchemaError::ParseError(
+                "zone-map indexes must be non-unique single-column indexes".to_string(),
+            ));
+        }
+        if unique && schema.columns[col_idx].col_type == ColumnType::Array {
+            return Err(SchemaError::ParseError(
+                "unique multikey array indexes are not supported".to_string(),
+            ));
+        }
 
+        if expr_func.is_some() && schema.columns[col_idx].col_type != ColumnType::Text {
+            return Err(SchemaError::TypeMismatch {
+                expected: ColumnType::Text,
+                got: format!("{:?}", schema.columns[col_idx].col_type),
+            });
+        }
         let idx_def = IndexDef {
             id: schema.next_index_id,
             name: index_name.to_string(),
             column_idx: col_idx,
             extra_column_indices: Vec::new(),
             unique,
+            jsonb_path,
+            expr_func,
+            zone_map,
         };
         schema.next_index_id = schema
             .next_index_id
@@ -3649,7 +4068,7 @@ impl<E: Environment> TableEngine<E> {
         for row in existing_rows {
             if idx_def.unique {
                 if let Some(uk) = unique_key_for_row(schema.id, &idx_def, &row) {
-                    let key_bytes = index_key_bytes(&idx_def, &row);
+                    let key_bytes = index_key_bytes(&idx_def, &row).unwrap_or_default();
                     if !seen_unique.insert(key_bytes) {
                         return Err(SchemaError::UniqueViolation {
                             table: schema.name.clone(),
@@ -3660,11 +4079,14 @@ impl<E: Environment> TableEngine<E> {
                     batch.put(uk, encoded_pk);
                 }
             } else {
-                let encoded_pk = encode_key_value(&row[schema.pk_idx]);
-                batch.put(
-                    non_unique_key_for_row(schema.id, &idx_def, &row, &encoded_pk),
-                    Vec::new(),
-                );
+                for key in non_unique_keys_for_row(
+                    schema.id,
+                    &idx_def,
+                    &row,
+                    &encode_key_value(&row[schema.pk_idx]),
+                ) {
+                    batch.put(key, Vec::new());
+                }
             }
         }
 
@@ -4604,14 +5026,14 @@ impl<E: Environment> TableEngine<E> {
                             .map_err(SchemaError::Io)?;
                     }
                 } else {
-                    non_unique_key_for_row_into(
-                        &mut key_buf,
+                    for key in non_unique_keys_for_row(
                         schema.id,
                         idx,
                         row,
                         &pk_arena[pk_start..pk_end],
-                    );
-                    batch.put(&key_buf, &[]).map_err(SchemaError::Io)?;
+                    ) {
+                        batch.put(&key, &[]).map_err(SchemaError::Io)?;
+                    }
                 }
             }
 
@@ -4756,14 +5178,9 @@ impl<E: Environment> TableEngine<E> {
                             stage.insert(&uk_buf, Some(&pk_buf));
                         }
                     } else {
-                        non_unique_key_for_row_into(
-                            &mut key_buf,
-                            schema.id,
-                            idx,
-                            row,
-                            &pk_buf,
-                        );
-                        stage.insert(&key_buf, Some(&[]));
+                        for key in non_unique_keys_for_row(schema.id, idx, row, &pk_buf) {
+                            stage.insert(&key, Some(&[]));
+                        }
                     }
                 }
                 let seq = cdc_first_seq;
@@ -4877,7 +5294,16 @@ impl<E: Environment> TableEngine<E> {
         index_id: u16,
         val: &Value,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
-        self.lookup_by_index_by_schema_selected(schema, index_id, val, None)
+        self.lookup_by_index_by_schema_selected(schema, index_id, val, None, false)
+    }
+
+    pub(crate) fn lookup_by_index_raw_by_schema(
+        &self,
+        schema: &TableSchema,
+        index_id: u16,
+        val: &Value,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        self.lookup_by_index_by_schema_selected(schema, index_id, val, None, true)
     }
 
     pub(crate) fn lookup_by_index_by_schema_projected(
@@ -4887,7 +5313,7 @@ impl<E: Environment> TableEngine<E> {
         val: &Value,
         selected: &[usize],
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
-        self.lookup_by_index_by_schema_selected(schema, index_id, val, Some(selected))
+        self.lookup_by_index_by_schema_selected(schema, index_id, val, Some(selected), false)
     }
 
     fn lookup_by_index_by_schema_selected(
@@ -4896,13 +5322,18 @@ impl<E: Environment> TableEngine<E> {
         index_id: u16,
         val: &Value,
         selected: Option<&[usize]>,
+        raw: bool,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let idx = schema
             .indexes
             .iter()
             .find(|i| i.id == index_id)
             .ok_or_else(|| SchemaError::CorruptCatalog(format!("missing index {index_id}")))?;
-        let coerced = val.coerce_for_column(schema.columns[idx.column_idx].col_type)?;
+        let coerced = if raw {
+            val.clone()
+        } else {
+            val.coerce_for_column(schema.columns[idx.column_idx].col_type)?
+        };
         let encoded_col = encode_key_value(&coerced);
 
         if idx.unique {
@@ -5363,7 +5794,9 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    batch.delete(non_unique_key_for_row(schema.id, idx, old_row, &old_pk));
+                    for key in non_unique_keys_for_row(schema.id, idx, old_row, &old_pk) {
+                        batch.delete(key);
+                    }
                 }
             }
         }
@@ -5377,10 +5810,9 @@ impl<E: Environment> TableEngine<E> {
                         batch.put(uk, new_pk.clone());
                     }
                 } else {
-                    batch.put(
-                        non_unique_key_for_row(schema.id, idx, new_row, &new_pk),
-                        Vec::new(),
-                    );
+                    for key in non_unique_keys_for_row(schema.id, idx, new_row, &new_pk) {
+                        batch.put(key, Vec::new());
+                    }
                 }
             }
             let old_pk = encode_key_value(&old_row[schema.pk_idx]);
@@ -5477,7 +5909,9 @@ impl<E: Environment> TableEngine<E> {
                         batch.delete(uk);
                     }
                 } else {
-                    batch.delete(non_unique_key_for_row(schema.id, idx, row, &encoded_pk));
+                    for key in non_unique_keys_for_row(schema.id, idx, row, &encoded_pk) {
+                        batch.delete(key);
+                    }
                 }
             }
             Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, row);

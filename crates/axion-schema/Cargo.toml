@@ -1,11 +1,13 @@
 [package]
 name = "axion-schema"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Durable table catalog, typed rows, secondary indexes, and SQL engine for AxionDB"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-storage = { path = "../axion-storage" }
 
 [lints.rust]

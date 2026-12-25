@@ -1,6 +1,7 @@
 [package]
 name = "axion-pgwire"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "PostgreSQL Wire Protocol v3 frontend for AxionDB"
 
@@ -8,6 +9,7 @@ description = "PostgreSQL Wire Protocol v3 frontend for AxionDB"
 axion-backup = { path = "../axion-backup" }
 axion-crypto = { path = "../axion-crypto" }
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-metrics = { path = "../axion-metrics" }
 axion-schema = { path = "../axion-schema" }
 axion-search = { path = "../axion-search" }

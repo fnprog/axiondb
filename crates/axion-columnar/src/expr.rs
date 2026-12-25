@@ -132,6 +132,11 @@ fn value_col_type(value: &Value) -> IoResult<ColumnType> {
         Value::Blob(_) => Ok(ColumnType::Blob),
         Value::Date(_) => Ok(ColumnType::Date),
         Value::Timestamp(_) => Ok(ColumnType::Timestamp),
+        Value::TimestampTz(_) => Ok(ColumnType::TimestampTz),
+        Value::Uuid(_) => Ok(ColumnType::Uuid),
+        Value::Jsonb(_) => Ok(ColumnType::Jsonb),
+        Value::Array(_) => Ok(ColumnType::Array),
+        Value::Inet(_) => Ok(ColumnType::Inet),
     }
 }
 
@@ -170,6 +175,15 @@ fn null_column(col_type: ColumnType, n: usize) -> ColumnArray {
         },
         ColumnType::Timestamp => ColumnArray::Timestamp64 {
             values: vec![0; n],
+            validity,
+        },
+        ColumnType::TimestampTz => ColumnArray::Timestamp64 {
+            values: vec![0; n],
+            validity,
+        },
+        ColumnType::Uuid | ColumnType::Jsonb | ColumnType::Array | ColumnType::Inet => ColumnArray::Utf8 {
+            offsets: vec![0; n + 1],
+            data: Vec::new(),
             validity,
         },
     }
@@ -231,6 +245,66 @@ fn constant_column(value: &Value, col_type: ColumnType, n: usize) -> IoResult<Co
             values: vec![*v; n],
             validity,
         }),
+        (Value::TimestampTz(v), ColumnType::TimestampTz) => Ok(ColumnArray::Timestamp64 {
+            values: vec![*v; n],
+            validity,
+        }),
+        (Value::Uuid(bytes), ColumnType::Uuid) => {
+            let text = axion_schema::format_uuid(bytes);
+            let len = text.len();
+            let mut data = Vec::with_capacity(len.saturating_mul(n));
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            for _ in 0..n {
+                data.extend_from_slice(text.as_bytes());
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Utf8 {
+                offsets,
+                data,
+                validity,
+            })
+        }
+        (Value::Inet(addr), ColumnType::Inet) => {
+            let text = axion_schema::format_inet(addr);
+            let len = text.len();
+            let mut data = Vec::with_capacity(len.saturating_mul(n));
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            for _ in 0..n {
+                data.extend_from_slice(text.as_bytes());
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Utf8 { offsets, data, validity })
+        }
+        (Value::Array(v), ColumnType::Array) => {
+            let text = axion_schema::format_array(v);
+            let len = text.len();
+            let mut data = Vec::with_capacity(len.saturating_mul(n));
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            for _ in 0..n {
+                data.extend_from_slice(text.as_bytes());
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Utf8 { offsets, data, validity })
+        }
+        (Value::Jsonb(v), ColumnType::Jsonb) => {
+            let text = v.to_json_string();
+            let len = text.len();
+            let mut data = Vec::with_capacity(len.saturating_mul(n));
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            for _ in 0..n {
+                data.extend_from_slice(text.as_bytes());
+                push_offset(&mut offsets, data.len())?;
+            }
+            Ok(ColumnArray::Utf8 {
+                offsets,
+                data,
+                validity,
+            })
+        }
         (v, t) => Err(invalid(format!(
             "literal {v:?} does not match column type {t:?}"
         ))),
@@ -1160,7 +1234,7 @@ fn coalesce_arrays(args: &[ColumnArray]) -> IoResult<ColumnArray> {
             }
             Ok(ColumnArray::Bool { values, validity })
         }
-        ColumnType::Text => {
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
             let parts = args.iter().map(utf8_parts).collect::<IoResult<Vec<_>>>()?;
             build_coalesced_bytes(&parts, n, true)
         }
@@ -1199,7 +1273,7 @@ fn coalesce_arrays(args: &[ColumnArray]) -> IoResult<ColumnArray> {
             }
             Ok(ColumnArray::Date32 { values, validity })
         }
-        ColumnType::Timestamp => {
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
             let parts = args
                 .iter()
                 .map(|a| match a {

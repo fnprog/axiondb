@@ -1,6 +1,7 @@
 [package]
 name = "helpdesk-pgwire"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Multi-tenant helpdesk example over AxionDB PGWire with auth, RLS, RBAC, and audit logs"
 

@@ -501,11 +501,18 @@ fn numeric_value(value: &Value) -> Option<f64> {
 fn value_width(value: &Value) -> usize {
     match value {
         Value::Null => 0,
-        Value::Int(_) | Value::Float(_) | Value::Timestamp(_) => 8,
+        Value::Int(_) | Value::Float(_) | Value::Timestamp(_) | Value::TimestampTz(_) => 8,
         Value::Bool(_) => 1,
         Value::Date(_) => 4,
+        Value::Uuid(_) => 16,
         Value::Text(text) => text.len(),
         Value::Blob(bytes) => bytes.len(),
+        Value::Jsonb(value) => value.to_json_string().len(),
+        Value::Inet(_) => 18,
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.format_pg_text().map(|s| s.len()).unwrap_or(0))
+            .sum(),
     }
 }
 

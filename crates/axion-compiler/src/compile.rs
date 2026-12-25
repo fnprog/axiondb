@@ -411,6 +411,9 @@ impl<'a> TableBuilder<'a> {
             column_idx: columns[0],
             extra_column_indices: columns[1..].to_vec(),
             unique,
+            jsonb_path: None,
+            expr_func: None,
+            zone_map: false,
         });
         Ok(())
     }

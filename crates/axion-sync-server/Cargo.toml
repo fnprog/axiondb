@@ -1,6 +1,7 @@
 [package]
 name = "axion-sync-server"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Example HTTP sync authority server for AxionDB local-first apps"
 
@@ -14,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-search = { path = "../axion-search" }
 axion-sync = { path = "../axion-sync" }

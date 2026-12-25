@@ -1,11 +1,13 @@
 [package]
 name = "axion-cdc-connectors"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Blocking external CDC source and durable sink connectors for AxionDB"
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
+axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

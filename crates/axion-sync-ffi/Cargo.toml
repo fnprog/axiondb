@@ -1,6 +1,7 @@
 [package]
 name = "axion-sync-ffi"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Std-only C ABI / WASM-compatible FFI bindings for axion-sync wire codec and authority"
 

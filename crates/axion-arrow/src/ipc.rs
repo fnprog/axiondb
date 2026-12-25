@@ -163,6 +163,91 @@ fn encode_column(
             buffers.push(offsets);
             buffers.push(data);
         }
+        ColumnType::TimestampTz => {
+            let mut values = Vec::with_capacity(rows.len() * 8);
+            for (row_idx, row) in rows.iter().enumerate() {
+                match &row[col_idx] {
+                    Value::Null => {
+                        set_valid(row_idx, false);
+                        values.extend_from_slice(&0i64.to_le_bytes());
+                    }
+                    Value::TimestampTz(v) => {
+                        set_valid(row_idx, true);
+                        values.extend_from_slice(&v.to_le_bytes());
+                    }
+                    other => return Err(mismatch(row_idx, other)),
+                }
+            }
+            buffers.push(validity);
+            buffers.push(values);
+        }
+        ColumnType::Uuid => {
+            let mut offsets = Vec::with_capacity((rows.len() + 1) * 4);
+            let mut data = Vec::new();
+            offsets.extend_from_slice(&0i32.to_le_bytes());
+            for (row_idx, row) in rows.iter().enumerate() {
+                match &row[col_idx] {
+                    Value::Null => set_valid(row_idx, false),
+                    Value::Uuid(bytes) => {
+                        set_valid(row_idx, true);
+                        data.extend_from_slice(axion_schema::format_uuid(bytes).as_bytes());
+                    }
+                    other => return Err(mismatch(row_idx, other)),
+                }
+                let offset = i32::try_from(data.len())
+                    .map_err(|_| IoError::InvalidInput("uuid column exceeds IPC limit".into()))?;
+                offsets.extend_from_slice(&offset.to_le_bytes());
+            }
+            buffers.push(validity);
+            buffers.push(offsets);
+            buffers.push(data);
+        }
+        ColumnType::Array | ColumnType::Inet => {
+            let mut offsets = Vec::with_capacity((rows.len() + 1) * 4);
+            let mut data = Vec::new();
+            offsets.extend_from_slice(&0i32.to_le_bytes());
+            for (row_idx, row) in rows.iter().enumerate() {
+                match &row[col_idx] {
+                    Value::Null => set_valid(row_idx, false),
+                    Value::Array(items) => {
+                        set_valid(row_idx, true);
+                        data.extend_from_slice(axion_schema::format_array(items).as_bytes());
+                    }
+                    Value::Inet(addr) => {
+                        set_valid(row_idx, true);
+                        data.extend_from_slice(axion_schema::format_inet(addr).as_bytes());
+                    }
+                    other => return Err(mismatch(row_idx, other)),
+                }
+                let offset = i32::try_from(data.len())
+                    .map_err(|_| IoError::InvalidInput("array column exceeds IPC limit".into()))?;
+                offsets.extend_from_slice(&offset.to_le_bytes());
+            }
+            buffers.push(validity);
+            buffers.push(offsets);
+            buffers.push(data);
+        }
+        ColumnType::Jsonb => {
+            let mut offsets = Vec::with_capacity((rows.len() + 1) * 4);
+            let mut data = Vec::new();
+            offsets.extend_from_slice(&0i32.to_le_bytes());
+            for (row_idx, row) in rows.iter().enumerate() {
+                match &row[col_idx] {
+                    Value::Null => set_valid(row_idx, false),
+                    Value::Jsonb(value) => {
+                        set_valid(row_idx, true);
+                        data.extend_from_slice(value.to_json_string().as_bytes());
+                    }
+                    other => return Err(mismatch(row_idx, other)),
+                }
+                let offset = i32::try_from(data.len())
+                    .map_err(|_| IoError::InvalidInput("jsonb column exceeds IPC limit".into()))?;
+                offsets.extend_from_slice(&offset.to_le_bytes());
+            }
+            buffers.push(validity);
+            buffers.push(offsets);
+            buffers.push(data);
+        }
         ColumnType::Blob => {
             let mut offsets = Vec::with_capacity((rows.len() + 1) * 4);
             let mut data = Vec::new();
@@ -275,10 +360,14 @@ fn write_field(fb: &mut Fb, name: &str, col_type: ColumnType) -> TableRef {
         ColumnType::Int => fb.write_table(&[(4, FVal::I32(64)), (6, FVal::U8(1))]),
         ColumnType::Float => fb.write_table(&[(4, FVal::I16(2))]), // DOUBLE
         ColumnType::Bool => fb.write_table(&[]),
-        ColumnType::Text => fb.write_table(&[]),
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => {
+            fb.write_table(&[])
+        }
         ColumnType::Blob => fb.write_table(&[]),
         ColumnType::Date => fb.write_table(&[(4, FVal::I16(0))]), // DAY
-        ColumnType::Timestamp => fb.write_table(&[(4, FVal::I16(2))]), // MICROSECOND
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
+            fb.write_table(&[(4, FVal::I16(2))]) // MICROSECOND
+        }
     };
     fb.set_offset(field.slot(10), type_table.pos);
     let children = fb.write_offset_vector(0);
@@ -291,10 +380,10 @@ fn type_tag(col_type: ColumnType) -> u8 {
         ColumnType::Int => 2,
         ColumnType::Float => 3,
         ColumnType::Blob => 4,
-        ColumnType::Text => 5,
+        ColumnType::Text | ColumnType::Jsonb | ColumnType::Uuid | ColumnType::Array | ColumnType::Inet => 5,
         ColumnType::Bool => 6,
         ColumnType::Date => 8,
-        ColumnType::Timestamp => 10,
+        ColumnType::Timestamp | ColumnType::TimestampTz => 10,
     }
 }
 

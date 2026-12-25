@@ -1,6 +1,7 @@
 [package]
 name = "axion-wal"
 version = "0.1.0"
+publish = false
 edition = "2021"
 description = "Deterministic Write-Ahead Log with Castagnoli CRC32C framing and torn-tail recovery"
 

@@ -746,6 +746,39 @@ pub fn copy_field_literal(
         ColumnType::Timestamp => parse_timestamp(text)
             .map(|t| format!("TIMESTAMP '{}'", format_timestamp(t)))
             .ok_or_else(|| bad(format!("invalid timestamp COPY value \"{text}\""))),
+        ColumnType::TimestampTz => axion_schema::parse_timestamptz(text)
+            .map(|t| format!("TIMESTAMPTZ '{}'", axion_schema::format_timestamptz(t)))
+            .ok_or_else(|| bad(format!("invalid timestamptz COPY value \"{text}\""))),
+        ColumnType::Uuid => axion_schema::parse_uuid(text)
+            .map(|u| format!("UUID '{}'", axion_schema::format_uuid(&u)))
+            .ok_or_else(|| bad(format!("invalid uuid COPY value \"{text}\""))),
+        ColumnType::Inet => axion_schema::parse_inet(text)
+            .map(|addr| format!("INET '{}'", axion_schema::format_inet(&addr)))
+            .ok_or_else(|| bad(format!("invalid inet COPY value \"{text}\""))),
+        ColumnType::Array => axion_schema::parse_array_text(text)
+            .map(|items| {
+                let rendered = items
+                    .into_iter()
+                    .map(|item| {
+                        if item.eq_ignore_ascii_case("null") {
+                            "NULL".to_string()
+                        } else {
+                            format!("'{}'", item.replace('\'', "''"))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("ARRAY[{rendered}]")
+            })
+            .ok_or_else(|| bad(format!("invalid array COPY value \"{text}\""))),
+        ColumnType::Jsonb => {
+            if text.contains('\0') {
+                return Err(bad("NUL byte in COPY jsonb field".to_string()));
+            }
+            axion_json::parse(text)
+                .map_err(|e| bad(format!("invalid jsonb COPY value: {e}")))?;
+            Ok(format!("'{}'::jsonb", text.replace('\'', "''")))
+        }
         ColumnType::Blob => Err((
             "0A000".to_string(),
             "COPY FROM STDIN does not support bytea columns".to_string(),

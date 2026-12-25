@@ -1,10 +1,12 @@
 //! SQL tokenizer, recursive-descent parser, index-aware planner, and executor.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use axion_hal::DeterministicRng;
 use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::Environment;
+use axion_json::JsonValue;
 use axion_storage::IsolationLevel;
 
 use crate::catalog::TableEngine;
@@ -13,10 +15,45 @@ use crate::optimizer::{
     JoinNode, LogicalPlan, OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
 };
 use crate::stats::{like_shape, LikeShape};
+thread_local! {
+    static SQL_RNG: RefCell<Option<DeterministicRng>> = RefCell::new(None);
+    static SQL_NOW_MICROS: Cell<i64> = Cell::new(0);
+}
+
+/// Installs the deterministic HAL RNG seed and virtual clock snapshot for one statement.
+pub(crate) fn with_sql_context<R>(
+    seed: u64,
+    now_micros: i64,
+    f: impl FnOnce() -> R,
+) -> R {
+    let previous_rng = SQL_RNG.with(|cell| cell.borrow_mut().replace(DeterministicRng::new(seed)));
+    let previous_now = SQL_NOW_MICROS.with(|cell| cell.replace(now_micros));
+    let result = f();
+    SQL_RNG.with(|cell| {
+        *cell.borrow_mut() = previous_rng;
+    });
+    SQL_NOW_MICROS.with(|cell| cell.set(previous_now));
+    result
+}
+
+fn next_sql_uuid() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    SQL_RNG.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let rng = guard.get_or_insert_with(|| DeterministicRng::new(0));
+        bytes[..8].copy_from_slice(&rng.next_u64().to_be_bytes());
+        bytes[8..].copy_from_slice(&rng.next_u64().to_be_bytes());
+    });
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // RFC 4122 version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    bytes
+}
+
 use crate::types::{
-    cmp_value, format_date, format_timestamp, parse_date, parse_timestamp, CheckDef, CheckOp,
-    ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter,
-    SchemaError, TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    cmp_value, PartitionBound, PartitionStrategy, format_date, format_timestamp, format_timestamptz, format_uuid, format_inet, parse_date,
+    parse_timestamp, parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType,
+    FkAction, ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema,
+    TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +64,7 @@ pub enum ScanPlan {
     IndexRangeScan(String),
     FullTableScan,
     JoinScan,
+    ZoneMapSkip,
     EmptyResult,
     IndexJoinScan,
     NestedLoopJoinScan,
@@ -60,6 +98,8 @@ enum Token {
     Semicolon,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Star,
     Plus,
     Minus,
@@ -71,6 +111,12 @@ enum Token {
     Le,
     Gt,
     Ge,
+    Arrow,
+    ArrowText,
+    HashArrow,
+    HashArrowText,
+    Contains,
+    Question,
 }
 
 fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
@@ -124,6 +170,14 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
                 tokens.push(Token::RParen);
                 i += 1;
             }
+            b'[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
             b'*' => {
                 tokens.push(Token::Star);
                 i += 1;
@@ -133,7 +187,34 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, SchemaError> {
                 i += 1;
             }
             b'-' => {
-                tokens.push(Token::Minus);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'>' {
+                        tokens.push(Token::ArrowText);
+                        i += 3;
+                    } else {
+                        tokens.push(Token::Arrow);
+                        i += 2;
+                    }
+                } else {
+                    tokens.push(Token::Minus);
+                    i += 1;
+                }
+            }
+            b'#' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'>' {
+                    tokens.push(Token::HashArrowText);
+                    i += 3;
+                } else {
+                    tokens.push(Token::HashArrow);
+                    i += 2;
+                }
+            }
+            b'@' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                tokens.push(Token::Contains);
+                i += 2;
+            }
+            b'?' => {
+                tokens.push(Token::Question);
                 i += 1;
             }
             b'/' => {
@@ -742,6 +823,15 @@ pub(crate) enum ScalarFunc {
     Trim,
     Ltrim,
     Rtrim,
+    JsonbGet,
+    JsonbGetText,
+    JsonbPath,
+    JsonbPathText,
+    JsonbContains,
+    JsonbExists,
+    Now,
+    GenRandomUuid,
+    MakeArray,
     User(String),
 }
 
@@ -759,6 +849,15 @@ impl ScalarFunc {
             ScalarFunc::Trim => "trim".to_string(),
             ScalarFunc::Ltrim => "ltrim".to_string(),
             ScalarFunc::Rtrim => "rtrim".to_string(),
+            ScalarFunc::JsonbGet => "->".to_string(),
+            ScalarFunc::JsonbGetText => "->>".to_string(),
+            ScalarFunc::JsonbPath => "#>".to_string(),
+            ScalarFunc::JsonbPathText => "#>>".to_string(),
+            ScalarFunc::JsonbContains => "@>".to_string(),
+            ScalarFunc::JsonbExists => "?".to_string(),
+            ScalarFunc::Now => "now".to_string(),
+            ScalarFunc::GenRandomUuid => "gen_random_uuid".to_string(),
+            ScalarFunc::MakeArray => "array".to_string(),
             ScalarFunc::User(name) => name.clone(),
         }
     }
@@ -1272,12 +1371,19 @@ pub(crate) enum Stmt {
         unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         valid_time: Option<ValidTimeDef>,
+        partition_by: Option<(PartitionStrategy, String)>,
+        partition_of: Option<(String, PartitionBound)>,
         if_not_exists: bool,
     },
     CreateIndex {
         name: String,
         table: String,
         column: String,
+        /// Optional JSONB dotted path for `CREATE INDEX ... (col, 'path')`.
+        jsonb_path: Option<String>,
+        /// Optional expression function for `CREATE INDEX ... (lower(col))`.
+        expr_func: Option<String>,
+        zone_map: bool,
         unique: bool,
         if_not_exists: bool,
     },
@@ -1487,6 +1593,8 @@ fn render_sql_tokens(tokens: &[Token]) -> String {
             Token::Semicolon => out.push(';'),
             Token::LParen => out.push('('),
             Token::RParen => out.push(')'),
+            Token::LBracket => out.push('['),
+            Token::RBracket => out.push(']'),
             Token::Star => out.push('*'),
             Token::Plus => out.push('+'),
             Token::Minus => out.push('-'),
@@ -1498,6 +1606,12 @@ fn render_sql_tokens(tokens: &[Token]) -> String {
             Token::Le => out.push_str("<="),
             Token::Gt => out.push('>'),
             Token::Ge => out.push_str(">="),
+            Token::Arrow => out.push_str("->"),
+            Token::ArrowText => out.push_str("->>"),
+            Token::HashArrow => out.push_str("#>"),
+            Token::HashArrowText => out.push_str("#>>"),
+            Token::Contains => out.push_str("@>"),
+            Token::Question => out.push('?'),
         }
     }
     out
@@ -1980,6 +2094,72 @@ impl<'a> Parser<'a> {
         if self.eat_ident("table") {
             let if_not_exists = self.eat_if_not_exists()?;
             let name = self.expect_ident()?;
+            if self.eat_ident("partition") {
+                self.expect_kw("of")?;
+                let parent = self.expect_ident()?;
+                self.expect_kw("for")?;
+                self.expect_kw("values")?;
+                let bound = if self.eat_ident("from") {
+                    self.expect(&Token::LParen)?;
+                    let from = if self.eat_ident("minvalue") {
+                        None
+                    } else {
+                        Some(self.parse_value()?)
+                    };
+                    self.expect(&Token::RParen)?;
+                    self.expect_kw("to")?;
+                    self.expect(&Token::LParen)?;
+                    let to = if self.eat_ident("maxvalue") {
+                        None
+                    } else {
+                        Some(self.parse_value()?)
+                    };
+                    self.expect(&Token::RParen)?;
+                    PartitionBound::Range { from, to }
+                } else if self.eat_ident("in") {
+                    self.expect(&Token::LParen)?;
+                    let mut values = Vec::new();
+                    loop {
+                        values.push(self.parse_value()?);
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect(&Token::RParen)?;
+                    PartitionBound::List(values)
+                } else if self.eat_ident("with") {
+                    self.expect(&Token::LParen)?;
+                    self.expect_kw("modulus")?;
+                    let modulus = match self.next().cloned() {
+                        Some(Token::Int(v)) if v > 0 => v as u32,
+                        _ => return Err(SchemaError::ParseError("MODULUS must be a positive integer".to_string())),
+                    };
+                    self.expect(&Token::Comma)?;
+                    self.expect_kw("remainder")?;
+                    let remainder = match self.next().cloned() {
+                        Some(Token::Int(v)) if v >= 0 => v as u32,
+                        _ => return Err(SchemaError::ParseError("REMAINDER must be a non-negative integer".to_string())),
+                    };
+                    self.expect(&Token::RParen)?;
+                    PartitionBound::Hash { modulus, remainder }
+                } else {
+                    return Err(SchemaError::ParseError(
+                        "expected FROM, IN, or WITH after PARTITION OF parent FOR VALUES".to_string(),
+                    ));
+                };
+                return Ok(Stmt::CreateTable {
+                    name,
+                    columns: Vec::new(),
+                    checks: Vec::new(),
+                    unique_constraints: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    valid_time: None,
+                    partition_by: None,
+                    partition_of: Some((parent, bound)),
+                    if_not_exists,
+                });
+            }
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
             let mut checks = Vec::new();
@@ -2059,6 +2239,29 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.expect(&Token::RParen)?;
+            let partition_by = if self.eat_ident("partition") {
+                self.expect_kw("by")?;
+                let strategy_name = self.expect_ident()?;
+                let strategy = match strategy_name.as_str() {
+                    "range" => PartitionStrategy::Range,
+                    "list" => PartitionStrategy::List,
+                    "hash" => PartitionStrategy::Hash,
+                    other => {
+                        return Err(SchemaError::ParseError(format!(
+                            "unsupported partition strategy '{other}'"
+                        )))
+                    }
+                };
+                let cols = self.parse_ident_list()?;
+                if cols.len() != 1 {
+                    return Err(SchemaError::ParseError(
+                        "partition by supports exactly one key column".to_string(),
+                    ));
+                }
+                Some((strategy, cols.into_iter().next().unwrap()))
+            } else {
+                None
+            };
             return Ok(Stmt::CreateTable {
                 name,
                 columns,
@@ -2066,6 +2269,8 @@ impl<'a> Parser<'a> {
                 unique_constraints,
                 foreign_keys,
                 valid_time,
+                partition_by,
+                partition_of: None,
                 if_not_exists,
             });
         }
@@ -2076,19 +2281,65 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             self.expect_kw("on")?;
             let table = self.expect_ident()?;
+            let zone_map = if self.eat_ident("using") {
+                let kind = self.expect_ident()?;
+                if kind != "zonemap" {
+                    return Err(SchemaError::ParseError(format!(
+                        "unsupported index method '{kind}' (supported: zonemap)"
+                    )));
+                }
+                true
+            } else {
+                false
+            };
             self.expect(&Token::LParen)?;
-            let column = self.expect_ident()?;
-            if self.eat_ident("collate") {
+            let first = self.expect_ident()?;
+            let (column, expr_func) = if self.eat(&Token::LParen) {
+                let arg = self.expect_ident()?;
+                self.expect(&Token::RParen)?;
+                if !matches!(first.as_str(), "lower" | "upper") {
+                    return Err(SchemaError::ParseError(format!(
+                        "unsupported index expression function '{first}'"
+                    )));
+                }
+                (arg, Some(first))
+            } else {
+                (first, None)
+            };
+            let jsonb_path = if expr_func.is_some() {
+                None
+            } else if self.eat(&Token::Comma) {
+                let path = match self.next().cloned() {
+                    Some(Token::Str(path)) if !path.is_empty() => path,
+                    _ => {
+                        return Err(SchemaError::ParseError(
+                            "expected JSONB index path string, e.g. CREATE INDEX i ON t (doc, 'a.b')"
+                                .to_string(),
+                        ))
+                    }
+                };
+                if self.eat(&Token::Comma) {
+                    return Err(SchemaError::ParseError(
+                        "JSONB path index accepts exactly one path".to_string(),
+                    ));
+                }
+                Some(path)
+            } else if self.eat_ident("collate") {
                 let collation = self.expect_ident()?;
                 return Err(SchemaError::ParseError(format!(
                     "COLLATE {collation} index specifications are not supported; use expression COLLATE NOCASE"
                 )));
-            }
+            } else {
+                None
+            };
             self.expect(&Token::RParen)?;
             return Ok(Stmt::CreateIndex {
                 name,
                 table,
                 column,
+                jsonb_path,
+                expr_func,
+                zone_map,
                 unique,
                 if_not_exists,
             });
@@ -2264,6 +2515,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_name(&mut self) -> Result<ColumnType, SchemaError> {
+        let base = self.parse_base_type_name()?;
+        let mut is_array = false;
+        while self.eat(&Token::LBracket) {
+            self.expect(&Token::RBracket)?;
+            is_array = true;
+        }
+        if is_array {
+            Ok(ColumnType::Array)
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_base_type_name(&mut self) -> Result<ColumnType, SchemaError> {
         let type_kw = self.expect_ident()?;
         match type_kw.as_str() {
             "int" | "integer" | "bigint" | "smallint" | "int8" | "int4" => Ok(ColumnType::Int),
@@ -2278,7 +2543,23 @@ impl<'a> Parser<'a> {
             }
             "blob" | "bytea" => Ok(ColumnType::Blob),
             "date" => Ok(ColumnType::Date),
-            "timestamp" => Ok(ColumnType::Timestamp),
+            "timestamp" => {
+                if self.eat_ident("with") {
+                    self.expect_kw("time")?;
+                    self.expect_kw("zone")?;
+                    Ok(ColumnType::TimestampTz)
+                } else if self.eat_ident("without") {
+                    self.expect_kw("time")?;
+                    self.expect_kw("zone")?;
+                    Ok(ColumnType::Timestamp)
+                } else {
+                    Ok(ColumnType::Timestamp)
+                }
+            }
+            "timestamptz" => Ok(ColumnType::TimestampTz),
+            "uuid" => Ok(ColumnType::Uuid),
+            "inet" | "cidr" => Ok(ColumnType::Inet),
+            "jsonb" | "json" => Ok(ColumnType::Jsonb),
             other => Err(SchemaError::ParseError(format!(
                 "unsupported column type '{other}'"
             ))),
@@ -2375,21 +2656,46 @@ impl<'a> Parser<'a> {
             };
         }
         if let Some(Token::Ident(kw)) = self.peek().cloned() {
-            if kw == "date" || kw == "timestamp" {
+            if kw == "array" && matches!(self.tokens.get(self.pos + 1), Some(Token::LBracket)) {
+                self.pos += 2;
+                let mut items = Vec::new();
+                if self.peek() != Some(&Token::RBracket) {
+                    loop {
+                        items.push(self.parse_value()?);
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&Token::RBracket)?;
+                return Ok(Value::Array(items));
+            }
+            if matches!(kw.as_str(), "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr") {
                 self.pos += 1;
                 let Some(Token::Str(s)) = self.next().cloned() else {
                     return Err(SchemaError::ParseError(format!(
                         "expected string literal after {kw}"
                     )));
                 };
-                return if kw == "date" {
-                    parse_date(&s).map(Value::Date).ok_or_else(|| {
+                return match kw.as_str() {
+                    "date" => parse_date(&s).map(Value::Date).ok_or_else(|| {
                         SchemaError::ParseError(format!("invalid DATE literal '{s}'"))
-                    })
-                } else {
-                    parse_timestamp(&s).map(Value::Timestamp).ok_or_else(|| {
+                    }),
+                    "timestamp" => parse_timestamp(&s).map(Value::Timestamp).ok_or_else(|| {
                         SchemaError::ParseError(format!("invalid TIMESTAMP literal '{s}'"))
-                    })
+                    }),
+                    "timestamptz" => {
+                        parse_timestamptz(&s).map(Value::TimestampTz).ok_or_else(|| {
+                            SchemaError::ParseError(format!("invalid TIMESTAMPTZ literal '{s}'"))
+                        })
+                    }
+                    "inet" | "cidr" => crate::types::parse_inet(&s)
+                        .map(Value::Inet)
+                        .ok_or_else(|| SchemaError::ParseError(format!("invalid INET literal '{s}'"))),
+                    _ => parse_uuid(&s).map(Value::Uuid).ok_or_else(|| {
+                        SchemaError::ParseError(format!("invalid UUID literal '{s}'"))
+                    }),
                 };
             }
         }
@@ -2719,6 +3025,22 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
+            if self.eat(&Token::Contains) {
+                let right = self.parse_additive_expr()?;
+                left = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbContains,
+                    args: vec![left, right],
+                };
+                continue;
+            }
+            if self.eat(&Token::Question) {
+                let right = self.parse_additive_expr()?;
+                left = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbExists,
+                    args: vec![left, right],
+                };
+                continue;
+            }
             break;
         }
         Ok(left)
@@ -2830,6 +3152,38 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
+            if self.eat(&Token::Arrow) {
+                let right = self.parse_primary_expr()?;
+                expr = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbGet,
+                    args: vec![expr, right],
+                };
+                continue;
+            }
+            if self.eat(&Token::ArrowText) {
+                let right = self.parse_primary_expr()?;
+                expr = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbGetText,
+                    args: vec![expr, right],
+                };
+                continue;
+            }
+            if self.eat(&Token::HashArrow) {
+                let right = self.parse_primary_expr()?;
+                expr = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbPath,
+                    args: vec![expr, right],
+                };
+                continue;
+            }
+            if self.eat(&Token::HashArrowText) {
+                let right = self.parse_primary_expr()?;
+                expr = ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbPathText,
+                    args: vec![expr, right],
+                };
+                continue;
+            }
             break;
         }
         Ok(expr)
@@ -2898,7 +3252,7 @@ impl<'a> Parser<'a> {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
             Some(Token::Ident(s))
-                if matches!(s.as_str(), "date" | "timestamp")
+                if matches!(s.as_str(), "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr")
                     && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_))) =>
             {
                 Ok(ScalarArg::Literal(self.parse_value()?))
@@ -2906,6 +3260,27 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(s)) if s == "case" => {
                 self.pos += 1;
                 self.parse_case_expr()
+            }
+            Some(Token::Ident(s))
+                if s == "array"
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::LBracket)) =>
+            {
+                self.pos += 2;
+                let mut args = Vec::new();
+                if self.peek() != Some(&Token::RBracket) {
+                    loop {
+                        args.push(self.parse_scalar_arg()?);
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&Token::RBracket)?;
+                Ok(ScalarArg::Scalar {
+                    func: ScalarFunc::MakeArray,
+                    args,
+                })
             }
             Some(Token::Ident(name)) => {
                 self.pos += 1;
@@ -2994,6 +3369,8 @@ impl<'a> Parser<'a> {
             "trim" => ScalarFunc::Trim,
             "ltrim" => ScalarFunc::Ltrim,
             "rtrim" => ScalarFunc::Rtrim,
+            "now" => ScalarFunc::Now,
+            "gen_random_uuid" => ScalarFunc::GenRandomUuid,
             other => ScalarFunc::User(other.to_string()),
         };
         self.expect(&Token::LParen)?;
@@ -3015,6 +3392,14 @@ impl<'a> Parser<'a> {
             ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
                 args.len() == 1 || args.len() == 2
             }
+            ScalarFunc::JsonbGet
+            | ScalarFunc::JsonbGetText
+            | ScalarFunc::JsonbPath
+            | ScalarFunc::JsonbPathText
+            | ScalarFunc::JsonbContains
+            | ScalarFunc::JsonbExists => args.len() == 2,
+            ScalarFunc::Now | ScalarFunc::GenRandomUuid => args.is_empty(),
+            ScalarFunc::MakeArray => true,
             ScalarFunc::User(_) => true,
             _ => args.len() == 1,
         };
@@ -4169,6 +4554,24 @@ impl<'a> Parser<'a> {
                 "expected IN or BETWEEN after NOT".to_string(),
             ));
         }
+        if self.eat(&Token::Contains) {
+            let right = self.parse_scalar_operand()?;
+            return Ok(Predicate::ExprBool {
+                expr: ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbContains,
+                    args: vec![left, right],
+                },
+            });
+        }
+        if self.eat(&Token::Question) {
+            let right = self.parse_scalar_operand()?;
+            return Ok(Predicate::ExprBool {
+                expr: ScalarArg::Scalar {
+                    func: ScalarFunc::JsonbExists,
+                    args: vec![left, right],
+                },
+            });
+        }
         let op = match self.peek().cloned() {
             Some(Token::Eq) => {
                 self.pos += 1;
@@ -4454,13 +4857,19 @@ fn bind_predicates(
                     })
                     .collect();
                 validate_scalar_arg_types(func, &bound_args, &joined, funcs)?;
+                let coerced_val = if matches!(func, ScalarFunc::JsonbGet | ScalarFunc::JsonbPath)
+                {
+                    val.coerce_for_column(ColumnType::Jsonb)?
+                } else {
+                    val.clone()
+                };
                 out.push(BoundPred {
                     col_idx: 0,
                     kind: BoundPredKind::ScalarCmp {
                         func: func.clone(),
                         args: bound_args,
                         op: op.clone(),
-                        val: val.clone(),
+                        val: coerced_val,
                     },
                 });
             }
@@ -4554,6 +4963,277 @@ fn bind_predicates(
     Ok(out)
 }
 
+
+fn partition_hash_key(value: &Value, modulus: u32) -> u32 {
+    let bytes = crate::codec::encode_key_value(value);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash % u64::from(modulus.max(1))) as u32
+}
+
+fn partition_child_for(
+    strategy: PartitionStrategy,
+    key: &Value,
+    children: &[(String, PartitionBound)],
+) -> Option<String> {
+    for (child, bound) in children {
+        let matched = match (strategy, bound) {
+            (PartitionStrategy::Range, PartitionBound::Range { from, to }) => {
+                let ge_from = from
+                    .as_ref()
+                    .map_or(true, |f| cmp_value(key, f) != Ordering::Less);
+                let lt_to = to
+                    .as_ref()
+                    .map_or(true, |t| cmp_value(key, t) == Ordering::Less);
+                ge_from && lt_to
+            }
+            (PartitionStrategy::List, PartitionBound::List(values)) => values
+                .iter()
+                .any(|v| cmp_value(key, v) == Ordering::Equal),
+            (PartitionStrategy::Hash, PartitionBound::Hash { modulus, remainder }) => {
+                partition_hash_key(key, *modulus) == *remainder
+            }
+            _ => false,
+        };
+        if matched {
+            return Some(child.clone());
+        }
+    }
+    None
+}
+
+fn partition_predicate_bounds(
+    col: &str,
+    predicates: &[Predicate],
+) -> (Option<Value>, Option<(Value, bool)>, Option<(Value, bool)>) {
+    fn collect(
+        col: &str,
+        pred: &Predicate,
+        eq: &mut Option<Value>,
+        lower: &mut Option<(Value, bool)>,
+        upper: &mut Option<(Value, bool)>,
+    ) {
+        match pred {
+            Predicate::And(subs) => {
+                for sub in subs {
+                    collect(col, sub, eq, lower, upper);
+                }
+            }
+            Predicate::Cmp { col: c, op, val } if c == col && !val.is_null() => match op {
+                CmpOp::Eq => *eq = Some(val.clone()),
+                CmpOp::Lt => {
+                    if upper.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less) {
+                        *upper = Some((val.clone(), false));
+                    }
+                }
+                CmpOp::Le => {
+                    if upper.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Less) {
+                        *upper = Some((val.clone(), true));
+                    }
+                }
+                CmpOp::Gt => {
+                    if lower.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater) {
+                        *lower = Some((val.clone(), false));
+                    }
+                }
+                CmpOp::Ge => {
+                    if lower.as_ref().map_or(true, |(cur, _)| cmp_value(val, cur) == Ordering::Greater) {
+                        *lower = Some((val.clone(), true));
+                    }
+                }
+                CmpOp::Neq => {}
+            },
+            _ => {}
+        }
+    }
+    let mut eq = None;
+    let mut lower = None;
+    let mut upper = None;
+    for pred in predicates {
+        collect(col, pred, &mut eq, &mut lower, &mut upper);
+    }
+    (eq, lower, upper)
+}
+
+fn partition_child_may_match(
+    strategy: PartitionStrategy,
+    col: &str,
+    bound: &PartitionBound,
+    predicates: &[Predicate],
+) -> bool {
+    let (eq, lower, upper) = partition_predicate_bounds(col, predicates);
+    match (strategy, bound) {
+        (PartitionStrategy::Range, PartitionBound::Range { from, to }) => {
+            if let Some(val) = &eq {
+                let ge = from.as_ref().map_or(true, |f| cmp_value(val, f) != Ordering::Less);
+                let lt = to.as_ref().map_or(true, |t| cmp_value(val, t) == Ordering::Less);
+                return ge && lt;
+            }
+            if let (Some((lo, lo_inc)), Some(to)) = (&lower, to) {
+                let ord = cmp_value(lo, to);
+                if ord == Ordering::Greater || (ord == Ordering::Equal && !*lo_inc) {
+                    return false;
+                }
+            }
+            if let (Some((hi, hi_inc)), Some(from)) = (&upper, from) {
+                let ord = cmp_value(hi, from);
+                if ord == Ordering::Less || (ord == Ordering::Equal && !*hi_inc) {
+                    return false;
+                }
+            }
+            true
+        }
+        (PartitionStrategy::List, PartitionBound::List(values)) => {
+            if let Some(val) = &eq {
+                return values.iter().any(|v| cmp_value(val, v) == Ordering::Equal);
+            }
+            values.iter().any(|v| {
+                let ge = lower.as_ref().map_or(true, |(lo, inc)| {
+                    let ord = cmp_value(v, lo);
+                    ord == Ordering::Greater || (*inc && ord == Ordering::Equal)
+                });
+                let le = upper.as_ref().map_or(true, |(hi, inc)| {
+                    let ord = cmp_value(v, hi);
+                    ord == Ordering::Less || (*inc && ord == Ordering::Equal)
+                });
+                ge && le
+            })
+        }
+        (PartitionStrategy::Hash, PartitionBound::Hash { modulus, remainder }) => {
+            if let Some(val) = &eq {
+                return partition_hash_key(val, *modulus) == *remainder;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Recognizes equality/containment predicates that can be answered from a JSONB
+/// path index, returning `(index id, JSONB value to look up)`.
+fn jsonb_index_eq_candidate(schema: &TableSchema, pred: &BoundPred) -> Option<(u16, Value)> {
+    match &pred.kind {
+        BoundPredKind::And(subs) => subs
+            .iter()
+            .find_map(|sub| jsonb_index_eq_candidate(schema, sub)),
+        BoundPredKind::ScalarCmp {
+            func,
+            args,
+            op: CmpOp::Eq,
+            val,
+        } => {
+            if matches!(func, ScalarFunc::Lower | ScalarFunc::Upper) {
+                if args.len() != 1 {
+                    return None;
+                }
+                let BoundScalarArg::Column(col_idx) = &args[0] else {
+                    return None;
+                };
+                let Value::Text(text) = val else {
+                    return None;
+                };
+                let name = if matches!(func, ScalarFunc::Lower) {
+                    "lower"
+                } else {
+                    "upper"
+                };
+                let idx = schema.indexes.iter().find(|idx| {
+                    idx.column_idx == *col_idx
+                        && idx.jsonb_path.is_none()
+                        && idx.expr_func.as_deref() == Some(name)
+                })?;
+                return Some((idx.id, Value::Text(text.clone())));
+            }
+            if args.len() != 2 {
+                return None;
+            }
+            let BoundScalarArg::Column(col_idx) = &args[0] else {
+                return None;
+            };
+            let BoundScalarArg::Literal(Value::Text(path)) = &args[1] else {
+                return None;
+            };
+            let idx = schema.indexes.iter().find(|idx| {
+                idx.column_idx == *col_idx && idx.jsonb_path.as_deref() == Some(path.as_str())
+            })?;
+            let lookup = match func {
+                ScalarFunc::JsonbGet | ScalarFunc::JsonbPath => val.clone(),
+                ScalarFunc::JsonbGetText | ScalarFunc::JsonbPathText => {
+                    let Value::Text(text) = val else {
+                        return None;
+                    };
+                    // `->>` is ambiguous for numbers/bools/null/containers, so only use
+                    // the index when the text cannot have come from another JSON type.
+                    match axion_json::parse(text) {
+                        Err(_) => Value::Jsonb(JsonValue::String(text.clone())),
+                        Ok(JsonValue::String(s)) if s != *text => {
+                            Value::Jsonb(JsonValue::String(text.clone()))
+                        }
+                        Ok(_) => return None,
+                    }
+                }
+                _ => return None,
+            };
+            Some((idx.id, lookup))
+        }
+        BoundPredKind::ExprBool(BoundScalarArg::Scalar {
+            func: ScalarFunc::JsonbContains,
+            args,
+        }) if args.len() == 2 => {
+            let BoundScalarArg::Column(col_idx) = &args[0] else {
+                return None;
+            };
+            let value = match &args[1] {
+                BoundScalarArg::Literal(value) => value.clone(),
+                BoundScalarArg::Scalar {
+                    func: ScalarFunc::MakeArray,
+                    args,
+                } => {
+                    let mut items = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let BoundScalarArg::Literal(item) = arg else {
+                            return None;
+                        };
+                        items.push(item.clone());
+                    }
+                    Value::Array(items)
+                }
+                _ => return None,
+            };
+            if let Value::Array(elems) = &value {
+                let idx = schema.indexes.iter().find(|idx| {
+                    idx.column_idx == *col_idx
+                        && idx.jsonb_path.is_none()
+                        && schema.columns[*col_idx].col_type == ColumnType::Array
+                })?;
+                let first = elems.iter().find(|item| !item.is_null())?;
+                return Some((idx.id, first.clone()));
+            }
+            let json = match &value {
+                Value::Jsonb(json) => json.clone(),
+                Value::Text(text) => axion_json::parse(text).ok()?,
+                _ => return None,
+            };
+            for idx in &schema.indexes {
+                if idx.column_idx != *col_idx {
+                    continue;
+                }
+                let Some(path) = &idx.jsonb_path else {
+                    continue;
+                };
+                if let Some(found) = json.get_path(path) {
+                    return Some((idx.id, Value::Jsonb(found.clone())));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
     match pred {
         Predicate::Const(_) => true,
@@ -4564,6 +5244,7 @@ fn is_inner_bindable(columns: &[JoinedColumn], pred: &Predicate) -> bool {
         | Predicate::InList { col, .. }
         | Predicate::Between { col, .. } => resolve_joined_column(columns, col).is_ok(),
         Predicate::ScalarCmp { args, .. } => scalar_args_resolvable(args, columns),
+        Predicate::ExprBool { expr } => scalar_arg_resolvable(expr, columns),
         _ => false,
     }
 }
@@ -5585,13 +6266,19 @@ fn bind_predicates_joined(
                 }
                 let bound_args = bind_scalar_args(args, columns)?;
                 validate_scalar_arg_types(func, &bound_args, columns, funcs)?;
+                let coerced_val = if matches!(func, ScalarFunc::JsonbGet | ScalarFunc::JsonbPath)
+                {
+                    val.coerce_for_column(ColumnType::Jsonb)?
+                } else {
+                    val.clone()
+                };
                 out.push(BoundPred {
                     col_idx: 0,
                     kind: BoundPredKind::ScalarCmp {
                         func: func.clone(),
                         args: bound_args,
                         op: op.clone(),
-                        val: val.clone(),
+                        val: coerced_val,
                     },
                 });
             }
@@ -5631,11 +6318,37 @@ fn bind_predicates_joined(
                     },
                 });
             }
+            Predicate::ExprBool { expr } => {
+                if scalar_arg_contains_aggregate(expr) {
+                    return Err(SchemaError::ParseError(
+                        "aggregate functions are not allowed in WHERE".to_string(),
+                    ));
+                }
+                let bound = bind_scalar_arg_with(
+                    expr,
+                    &mut |name: &str| {
+                        resolve_joined_column(columns, name).map(BoundScalarArg::Column)
+                    },
+                    &mut |n: usize| {
+                        Err(SchemaError::ParseError(format!(
+                            "parameter placeholder ${n} is only allowed in function bodies"
+                        )))
+                    },
+                )?;
+                ensure_bool_type(
+                    "WHERE expression",
+                    scalar_arg_type(&bound, columns, funcs),
+                )?;
+                validate_scalar_arg_node(&bound, columns, funcs)?;
+                out.push(BoundPred {
+                    col_idx: 0,
+                    kind: BoundPredKind::ExprBool(bound),
+                });
+            }
             Predicate::CmpColumn { .. }
             | Predicate::InSubquery { .. }
             | Predicate::CmpSubquery { .. }
             | Predicate::Exists { .. }
-            | Predicate::ExprBool { .. }
             | Predicate::And(_)
             | Predicate::Or(_)
             | Predicate::Not(_) => {
@@ -6489,6 +7202,11 @@ fn scalar_arg_type(
             Value::Blob(_) => Some(ColumnType::Blob),
             Value::Date(_) => Some(ColumnType::Date),
             Value::Timestamp(_) => Some(ColumnType::Timestamp),
+            Value::TimestampTz(_) => Some(ColumnType::TimestampTz),
+            Value::Uuid(_) => Some(ColumnType::Uuid),
+            Value::Jsonb(_) => Some(ColumnType::Jsonb),
+            Value::Array(_) => Some(ColumnType::Array),
+            Value::Inet(_) => Some(ColumnType::Inet),
         },
         BoundScalarArg::Scalar { func, args } => {
             scalar_output_type(func, args, columns, funcs).ok()
@@ -7372,6 +8090,92 @@ fn validate_scalar_arg_types(
                 }
             }
         }
+        ScalarFunc::JsonbGet | ScalarFunc::JsonbGetText => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
+                if ty != ColumnType::Jsonb {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Jsonb,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+            if let Some(ty) = scalar_arg_type(&args[1], columns, funcs) {
+                if !matches!(ty, ColumnType::Text | ColumnType::Int) {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::JsonbPath | ScalarFunc::JsonbPathText => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
+                if ty != ColumnType::Jsonb {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Jsonb,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+            if let Some(ty) = scalar_arg_type(&args[1], columns, funcs) {
+                if ty != ColumnType::Text {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::JsonbContains => {
+            let left = scalar_arg_type(&args[0], columns, funcs);
+            let right = scalar_arg_type(&args[1], columns, funcs);
+            if left == Some(ColumnType::Array) {
+                if let Some(ty) = right {
+                    if ty != ColumnType::Array {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Array,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+            } else {
+                if let Some(ty) = left {
+                    if ty != ColumnType::Jsonb {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Jsonb,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+                if let Some(ty) = right {
+                    if !matches!(ty, ColumnType::Jsonb | ColumnType::Text) {
+                        return Err(SchemaError::TypeMismatch {
+                            expected: ColumnType::Jsonb,
+                            got: format!("{ty:?}"),
+                        });
+                    }
+                }
+            }
+        }
+        ScalarFunc::JsonbExists => {
+            if let Some(ty) = scalar_arg_type(&args[0], columns, funcs) {
+                if ty != ColumnType::Jsonb {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Jsonb,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+            if let Some(ty) = scalar_arg_type(&args[1], columns, funcs) {
+                if ty != ColumnType::Text {
+                    return Err(SchemaError::TypeMismatch {
+                        expected: ColumnType::Text,
+                        got: format!("{ty:?}"),
+                    });
+                }
+            }
+        }
+        ScalarFunc::Now | ScalarFunc::GenRandomUuid | ScalarFunc::MakeArray => {}
         ScalarFunc::User(_) => unreachable!(),
     }
     Ok(())
@@ -7407,7 +8211,14 @@ fn scalar_output_type(
         | ScalarFunc::Substr
         | ScalarFunc::Trim
         | ScalarFunc::Ltrim
-        | ScalarFunc::Rtrim => Ok(ColumnType::Text),
+        | ScalarFunc::Rtrim
+        | ScalarFunc::JsonbGetText
+        | ScalarFunc::JsonbPathText => Ok(ColumnType::Text),
+        ScalarFunc::JsonbGet | ScalarFunc::JsonbPath => Ok(ColumnType::Jsonb),
+        ScalarFunc::JsonbContains | ScalarFunc::JsonbExists => Ok(ColumnType::Bool),
+        ScalarFunc::Now => Ok(ColumnType::TimestampTz),
+        ScalarFunc::GenRandomUuid => Ok(ColumnType::Uuid),
+        ScalarFunc::MakeArray => Ok(ColumnType::Array),
         ScalarFunc::User(name) => Ok(funcs
             .get(name)
             .ok_or_else(|| SchemaError::ParseError(format!("unknown function '{name}'")))?
@@ -8048,6 +8859,11 @@ fn cast_value(value: &Value, target: ColumnType) -> Result<Value, SchemaError> {
             Value::Bool(v) => Ok(Value::Text(if *v { "true" } else { "false" }.to_string())),
             Value::Date(days) => Ok(Value::Text(format_date(*days))),
             Value::Timestamp(micros) => Ok(Value::Text(format_timestamp(*micros))),
+            Value::TimestampTz(micros) => Ok(Value::Text(format_timestamptz(*micros))),
+            Value::Uuid(bytes) => Ok(Value::Text(format_uuid(bytes))),
+            Value::Jsonb(v) => Ok(Value::Text(v.to_json_string())),
+            Value::Array(items) => Ok(Value::Text(crate::types::format_array(items))),
+            Value::Inet(addr) => Ok(Value::Text(format_inet(addr))),
             Value::Blob(_) => Err(cast_type_error(target, value)),
         },
         ColumnType::Date => match value {
@@ -8062,15 +8878,66 @@ fn cast_value(value: &Value, target: ColumnType) -> Result<Value, SchemaError> {
         },
         ColumnType::Timestamp => match value {
             Value::Timestamp(micros) => Ok(Value::Timestamp(*micros)),
+            Value::TimestampTz(micros) => Ok(Value::Timestamp(*micros)),
             Value::Date(days) => Ok(Value::Timestamp((*days as i64) * 86_400_000_000)),
             Value::Text(s) => parse_timestamp(s)
                 .map(Value::Timestamp)
                 .ok_or_else(|| cast_type_error(target, value)),
             _ => Err(cast_type_error(target, value)),
         },
+        ColumnType::TimestampTz => match value {
+            Value::TimestampTz(micros) => Ok(Value::TimestampTz(*micros)),
+            Value::Timestamp(micros) => Ok(Value::TimestampTz(*micros)),
+            Value::Date(days) => Ok(Value::TimestampTz((*days as i64) * 86_400_000_000)),
+            Value::Text(s) => parse_timestamptz(s)
+                .map(Value::TimestampTz)
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Uuid => match value {
+            Value::Uuid(bytes) => Ok(Value::Uuid(*bytes)),
+            Value::Text(s) => parse_uuid(s)
+                .map(Value::Uuid)
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Inet => match value {
+            Value::Inet(addr) => Ok(Value::Inet(*addr)),
+            Value::Text(s) => crate::types::parse_inet(s)
+                .map(Value::Inet)
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Array => match value {
+            Value::Array(items) => Ok(Value::Array(items.clone())),
+            Value::Text(s) => crate::types::parse_array_text(s)
+                .map(|items| {
+                    Value::Array(
+                        items
+                            .into_iter()
+                            .map(|item| {
+                                if item.eq_ignore_ascii_case("null") {
+                                    Value::Null
+                                } else {
+                                    Value::Text(item)
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .ok_or_else(|| cast_type_error(target, value)),
+            _ => Err(cast_type_error(target, value)),
+        },
         ColumnType::Blob => match value {
             Value::Blob(bytes) => Ok(Value::Blob(bytes.clone())),
             Value::Text(s) => Ok(Value::Blob(s.as_bytes().to_vec())),
+            _ => Err(cast_type_error(target, value)),
+        },
+        ColumnType::Jsonb => match value {
+            Value::Jsonb(v) => Ok(Value::Jsonb(v.clone())),
+            Value::Text(s) => axion_json::parse(s)
+                .map(Value::Jsonb)
+                .map_err(|_| cast_type_error(target, value)),
             _ => Err(cast_type_error(target, value)),
         },
     }
@@ -8310,8 +9177,182 @@ fn eval_scalar_with_context(
             }
             Ok(Value::Text(chars.into_iter().collect()))
         }
+        ScalarFunc::JsonbGet
+        | ScalarFunc::JsonbGetText
+        | ScalarFunc::JsonbPath
+        | ScalarFunc::JsonbPathText
+        | ScalarFunc::JsonbContains
+        | ScalarFunc::JsonbExists => eval_jsonb_func(func, &values),
+        ScalarFunc::Now => {
+            let micros = SQL_NOW_MICROS.with(|cell| cell.get());
+            Ok(Value::TimestampTz(micros))
+        }
+        ScalarFunc::GenRandomUuid => Ok(Value::Uuid(next_sql_uuid())),
+        ScalarFunc::MakeArray => Ok(Value::Array(values)),
         ScalarFunc::User(_) => unreachable!(),
     }
+}
+
+fn jsonb_arg<'a>(value: &'a Value, expected: ColumnType) -> Result<Option<&'a JsonValue>, SchemaError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Jsonb(v) => Ok(Some(v)),
+        other => Err(SchemaError::TypeMismatch {
+            expected,
+            got: format!("{other:?}"),
+        }),
+    }
+}
+
+fn jsonb_text_arg<'a>(value: &'a Value) -> Result<Option<&'a str>, SchemaError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Text(s) => Ok(Some(s.as_str())),
+        other => Err(SchemaError::TypeMismatch {
+            expected: ColumnType::Text,
+            got: format!("{other:?}"),
+        }),
+    }
+}
+
+fn jsonb_key_lookup<'a>(value: &'a JsonValue, key: &'a Value) -> Option<&'a JsonValue> {
+    match key {
+        Value::Text(k) => match value {
+            JsonValue::Object(map) => map.get(k),
+            _ => None,
+        },
+        Value::Int(i) => match value {
+            JsonValue::Array(items) => usize::try_from(*i).ok().and_then(|idx| items.get(idx)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn jsonb_scalar_text(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::String(s) => Value::Text(s.clone()),
+        other => Value::Text(other.to_json_string()),
+    }
+}
+
+fn jsonb_contains(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Object(am), JsonValue::Object(bm)) => bm
+            .iter()
+            .all(|(k, bv)| am.get(k).is_some_and(|av| jsonb_contains(av, bv))),
+        (JsonValue::Array(aa), JsonValue::Array(ba)) => ba
+            .iter()
+            .all(|bv| aa.iter().any(|av| jsonb_contains(av, bv))),
+        _ => a == b,
+    }
+}
+
+fn array_contains(left: &[Value], right: &[Value]) -> bool {
+    right.iter().all(|candidate| {
+        left.iter().any(|item| {
+            cmp_value(item, candidate) == Ordering::Equal
+                || match (item, candidate) {
+                    (Value::Array(a), Value::Array(b)) => array_contains(a, b),
+                    _ => false,
+                }
+        })
+    })
+}
+
+fn eval_jsonb_func(func: &ScalarFunc, values: &[Value]) -> Result<Value, SchemaError> {
+    if matches!(func, ScalarFunc::JsonbGet | ScalarFunc::JsonbGetText) {
+        let Some(base) = jsonb_arg(&values[0], ColumnType::Jsonb)? else {
+            return Ok(Value::Null);
+        };
+        if values[1].is_null() {
+            return Ok(Value::Null);
+        }
+        let found = jsonb_key_lookup(base, &values[1]);
+        return Ok(match func {
+            ScalarFunc::JsonbGet => found
+                .map(|v| Value::Jsonb(v.clone()))
+                .unwrap_or(Value::Null),
+            ScalarFunc::JsonbGetText => found.map(jsonb_scalar_text).unwrap_or(Value::Null),
+            _ => unreachable!(),
+        });
+    }
+    if matches!(func, ScalarFunc::JsonbPath | ScalarFunc::JsonbPathText) {
+        let Some(base) = jsonb_arg(&values[0], ColumnType::Jsonb)? else {
+            return Ok(Value::Null);
+        };
+        let Some(path) = jsonb_text_arg(&values[1])? else {
+            return Ok(Value::Null);
+        };
+        let found = if path.is_empty() { Some(base) } else { base.get_path(path) };
+        return Ok(match found {
+            Some(value) if matches!(func, ScalarFunc::JsonbPathText) => jsonb_scalar_text(value),
+            Some(value) => Value::Jsonb(value.clone()),
+            None => Value::Null,
+        });
+    }
+    if matches!(func, ScalarFunc::JsonbContains) {
+        if let Value::Array(left) = &values[0] {
+            if values[1].is_null() {
+                return Ok(Value::Null);
+            }
+            let Value::Array(right) = &values[1] else {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Array,
+                    got: format!("{:?}", values[1]),
+                });
+            };
+            let contained = right.iter().all(|candidate| {
+                left.iter().any(|item| {
+                    cmp_value(item, candidate) == Ordering::Equal
+                        || match (item, candidate) {
+                            (Value::Array(a), Value::Array(b)) => array_contains(a, b),
+                            _ => false,
+                        }
+                })
+            });
+            return Ok(Value::Bool(contained));
+        }
+        let Some(left) = jsonb_arg(&values[0], ColumnType::Jsonb)? else {
+            return Ok(Value::Null);
+        };
+        if values[1].is_null() {
+            return Ok(Value::Null);
+        }
+        let owned;
+        let right = match &values[1] {
+            Value::Jsonb(v) => v,
+            Value::Text(s) => {
+                owned = axion_json::parse(s).map_err(|e| {
+                    SchemaError::ParseError(format!("invalid JSONB literal for @>: {e}"))
+                })?;
+                &owned
+            }
+            other => {
+                return Err(SchemaError::TypeMismatch {
+                    expected: ColumnType::Jsonb,
+                    got: format!("{other:?}"),
+                })
+            }
+        };
+        return Ok(Value::Bool(jsonb_contains(left, right)));
+    }
+    // JsonbExists (`?`)
+    let Some(base) = jsonb_arg(&values[0], ColumnType::Jsonb)? else {
+        return Ok(Value::Null);
+    };
+    let Some(key) = jsonb_text_arg(&values[1])? else {
+        return Ok(Value::Null);
+    };
+    let exists = match base {
+        JsonValue::Object(map) => map.contains_key(key),
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|item| matches!(item, JsonValue::String(s) if s == key)),
+        _ => false,
+    };
+    Ok(Value::Bool(exists))
 }
 
 /// Generated column expressions use the same scalar expression grammar as UDF
@@ -8791,6 +9832,17 @@ fn render_trigger_literal(value: &Value) -> Result<String, SchemaError> {
         }
         Value::Date(days) => format!("DATE '{}'", format_date(*days)),
         Value::Timestamp(us) => format!("TIMESTAMP '{}'", format_timestamp(*us)),
+        Value::TimestampTz(us) => format!("TIMESTAMPTZ '{}'", format_timestamptz(*us)),
+        Value::Uuid(bytes) => format!("UUID '{}'", format_uuid(bytes)),
+        Value::Array(items) => format!(
+            "'{}'::text[]",
+            crate::types::format_array(items).replace('\'', "''")
+        ),
+        Value::Inet(addr) => format!("INET '{}'", format_inet(addr)),
+        Value::Jsonb(value) => {
+            let text = value.to_json_string().replace('\'', "''");
+            format!("'{text}'::jsonb")
+        }
         Value::Blob(_) => {
             return Err(SchemaError::ParseError(
                 "BLOB values are not supported in trigger placeholders".to_string(),
@@ -9093,6 +10145,10 @@ impl<E: Environment> TableEngine<E> {
             dst.make_ascii_lowercase();
         }
         let table_lower: &[u8] = &lower_buf[..table_raw.len()];
+        let table_name = std::str::from_utf8(table_lower).ok()?;
+        if self.partition_parent(table_name).ok()?.is_some() {
+            return None;
+        }
         let (schema, value_order, value_names) =
             match self.table_schema_shared_for_insert(table_lower) {
                 Ok(Some(plan)) => plan,
@@ -9173,7 +10229,10 @@ impl<E: Environment> TableEngine<E> {
             &mut self.active_row_filters,
             row_filters.to_vec(),
         );
-        let result = (|| {
+        let seed = 0xA710_5EED_0000_0000u64 ^ self.sql_seed_seq;
+        self.sql_seed_seq = self.sql_seed_seq.wrapping_add(1);
+        let now_micros = self.sql_now_micros;
+        let result = with_sql_context(seed, now_micros, || {
             if row_filters.is_empty() && !self.transaction_aborted() {
                 if let Some(outcome) = self.try_exec_fast_insert(sql) {
                     return match outcome {
@@ -9237,7 +10296,7 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
             Ok(results)
-        })();
+        });
         self.active_row_filters = previous_filters;
         result
     }
@@ -9401,7 +10460,10 @@ impl<E: Environment> TableEngine<E> {
         for p in bound {
             collect_narrowing(p, &mut bounds);
         }
-        if bounds.is_empty() {
+        let jsonb_eq = bound
+            .iter()
+            .find_map(|p| jsonb_index_eq_candidate(schema, p));
+        if bounds.is_empty() && jsonb_eq.is_none() {
             let rows = self.scan_rows_by_schema(schema, selected)?;
             return Ok((rows, ScanPlan::FullTableScan));
         }
@@ -9421,6 +10483,10 @@ impl<E: Environment> TableEngine<E> {
                 col_idx: usize,
                 lower: Option<(Value, bool)>,
                 upper: Option<(Value, bool)>,
+            },
+            JsonbIndexEq {
+                index_id: u16,
+                val: Value,
             },
             FullScan,
         }
@@ -9446,9 +10512,67 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         let stats = self.load_table_stats_by_schema(schema)?;
+        if let Some(stats) = &stats {
+            for (&col_idx, col) in &bounds {
+                if !schema
+                    .indexes
+                    .iter()
+                    .any(|idx| idx.zone_map && idx.column_idx == col_idx)
+                {
+                    continue;
+                }
+                let col_name = &schema.columns[col_idx].name;
+                let Some(column_stats) = stats.columns.get(col_name) else {
+                    continue;
+                };
+                if let (Some(min), Some(max)) = (&column_stats.min, &column_stats.max) {
+                    let mut impossible = false;
+                    if let Some(val) = &col.eq {
+                        if !val.is_null()
+                            && (cmp_value(val, min) == Ordering::Less
+                                || cmp_value(val, max) == Ordering::Greater)
+                        {
+                            impossible = true;
+                        }
+                    }
+                    if let Some((lower, inclusive)) = &col.lower {
+                        let ord = cmp_value(lower, max);
+                        if ord == Ordering::Greater
+                            || (!*inclusive && ord == Ordering::Equal)
+                        {
+                            impossible = true;
+                        }
+                    }
+                    if let Some((upper, inclusive)) = &col.upper {
+                        let ord = cmp_value(upper, min);
+                        if ord == Ordering::Less || (!*inclusive && ord == Ordering::Equal) {
+                            impossible = true;
+                        }
+                    }
+                    if let Some(values) = &col.in_values {
+                        if values.iter().all(|v| {
+                            v.is_null()
+                                || cmp_value(v, min) == Ordering::Less
+                                || cmp_value(v, max) == Ordering::Greater
+                        }) {
+                            impossible = true;
+                        }
+                    }
+                    if impossible {
+                        return Ok((Vec::new(), ScanPlan::ZoneMapSkip));
+                    }
+                }
+            }
+        }
         let full_cost = total_rows;
         let mut best: (f64, AccessPath) = (full_cost, AccessPath::FullScan);
         let index_batch_cost = 1.5;
+        if let Some((index_id, val)) = jsonb_eq {
+            let cost = 1.0 + index_batch_cost;
+            if cost < best.0 {
+                best = (cost, AccessPath::JsonbIndexEq { index_id, val });
+            }
+        }
 
         for (&col_idx, col) in &bounds {
             let col_name = &schema.columns[col_idx].name;
@@ -9648,6 +10772,17 @@ impl<E: Environment> TableEngine<E> {
                     }
                 };
                 Ok((rows, ScanPlan::IndexRangeScan(idx_def.name.clone())))
+            }
+            AccessPath::JsonbIndexEq { index_id, val } => {
+                let idx_def = schema
+                    .indexes
+                    .iter()
+                    .find(|idx| idx.id == index_id)
+                    .ok_or_else(|| {
+                        SchemaError::CorruptCatalog("JSONB index disappeared".to_string())
+                    })?;
+                let rows = self.lookup_by_index_raw_by_schema(schema, index_id, &val)?;
+                Ok((rows, ScanPlan::IndexScan(idx_def.name.clone())))
             }
             AccessPath::FullScan => {
                 let rows = self.scan_rows_by_schema(schema, selected)?;
@@ -12882,17 +14017,26 @@ impl<E: Environment> TableEngine<E> {
                 unique_constraints,
                 foreign_keys,
                 valid_time,
+                partition_by,
+                partition_of,
                 if_not_exists,
             } => {
-                self.create_table_with_valid_time_and_constraints(
-                    &name,
-                    columns,
-                    checks,
-                    unique_constraints,
-                    foreign_keys,
-                    valid_time,
-                    if_not_exists,
-                )?;
+                if let Some((parent, bound)) = partition_of {
+                    self.create_partition(&name, &parent, bound, if_not_exists)?;
+                } else {
+                    self.create_table_with_valid_time_and_constraints(
+                        &name,
+                        columns,
+                        checks,
+                        unique_constraints,
+                        foreign_keys,
+                        valid_time,
+                        if_not_exists,
+                    )?;
+                    if let Some((strategy, column)) = partition_by {
+                        self.mark_partitioned_table(&name, strategy, &column)?;
+                    }
+                }
                 Ok(QueryResult::Command {
                     tag: "CREATE TABLE".to_string(),
                 })
@@ -12901,10 +14045,40 @@ impl<E: Environment> TableEngine<E> {
                 name,
                 table,
                 column,
+                jsonb_path,
+                expr_func,
+                zone_map,
                 unique,
                 if_not_exists,
             } => {
-                self.create_index(&table, &name, &column, unique, if_not_exists)?;
+                if zone_map {
+                    if unique {
+                        return Err(SchemaError::ParseError(
+                            "zone-map indexes must be non-unique".to_string(),
+                        ));
+                    }
+                    self.create_zone_map_index(&table, &name, &column, if_not_exists)?;
+                } else if let Some(func) = expr_func {
+                    self.create_expression_index(
+                        &table,
+                        &name,
+                        &column,
+                        &func,
+                        unique,
+                        if_not_exists,
+                    )?;
+                } else if let Some(path) = jsonb_path {
+                    self.create_jsonb_path_index(
+                        &table,
+                        &name,
+                        &column,
+                        &path,
+                        unique,
+                        if_not_exists,
+                    )?;
+                } else {
+                    self.create_index(&table, &name, &column, unique, if_not_exists)?;
+                }
                 Ok(QueryResult::Command {
                     tag: "CREATE INDEX".to_string(),
                 })
@@ -13023,6 +14197,36 @@ impl<E: Environment> TableEngine<E> {
                             )));
                         }
                     }
+                }
+                if let Some((strategy, part_col)) = self.partition_parent(&table)? {
+                    let key_idx = schema
+                        .column_index(&part_col)
+                        .ok_or_else(|| SchemaError::ColumnNotFound(part_col.clone()))?;
+                    let children = self.partition_children(&table)?;
+                    if children.is_empty() {
+                        return Err(SchemaError::ParseError(format!(
+                            "partitioned table \"{table}\" has no partitions"
+                        )));
+                    }
+                    let mut by_child: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+                    for row in mapped_rows {
+                        let key = &row[key_idx];
+                        let Some(child) = partition_child_for(strategy, key, &children) else {
+                            return Err(SchemaError::ParseError(format!(
+                                "no partition of \"{table}\" matches key {key:?}"
+                            )));
+                        };
+                        by_child.entry(child).or_default().push(row);
+                    }
+                    let mut affected = 0usize;
+                    for (child, rows) in by_child {
+                        let count = rows.len();
+                        self.insert_rows(&child, rows)?;
+                        affected += count;
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("INSERT 0 {affected}"),
+                    });
                 }
                 if let Some(conflict) = on_conflict {
                     let funcs = self.all_functions_map()?;
@@ -13201,6 +14405,119 @@ impl<E: Environment> TableEngine<E> {
                 limit,
                 offset,
             } => {
+                if let Some((strategy, part_col)) = self.partition_parent(&table)? {
+                    if !joins.is_empty()
+                        || !group_by.is_empty()
+                        || !having.is_empty()
+                        || distinct
+                        || as_of.is_some()
+                        || valid_time.is_some()
+                        || projection_has_aggregate(&projection)
+                        || order_by.iter().any(|(key, _)| key_expr_has_aggregate(key))
+                    {
+                        return Err(SchemaError::ParseError(
+                            "partitioned parent queries support simple scans without aggregates, joins, grouping, DISTINCT, or temporal clauses".to_string(),
+                        ));
+                    }
+                    let children = self.partition_children(&table)?;
+                    if children.is_empty() {
+                        return Err(SchemaError::ParseError(format!(
+                            "partitioned table \"{table}\" has no partitions"
+                        )));
+                    }
+                    let mut chosen: Vec<String> = children
+                        .iter()
+                        .filter(|(_, bound)| {
+                            partition_child_may_match(strategy, &part_col, bound, &predicates)
+                        })
+                        .map(|(child, _)| child.clone())
+                        .collect();
+                    if chosen.is_empty() {
+                        chosen.push(children[0].0.clone());
+                        let mut dead: Vec<Predicate> = predicates.clone();
+                        dead.push(Predicate::Const(Some(false)));
+                        let _ = dead;
+                        let stmt = Stmt::Select {
+                            projection: projection.clone(),
+                            table: chosen.pop().unwrap(),
+                            alias: alias.clone(),
+                            as_of: None,
+                            valid_time: None,
+                            joins: Vec::new(),
+                            predicates: vec![Predicate::Const(Some(false))],
+                            group_by: Vec::new(),
+                            having: Vec::new(),
+                            distinct: false,
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        };
+                        return self.exec_stmt(stmt, filters);
+                    }
+                    let mut child_stmts: Vec<Stmt> = chosen
+                        .into_iter()
+                        .map(|child| Stmt::Select {
+                            projection: projection.clone(),
+                            table: child,
+                            alias: alias.clone(),
+                            as_of: None,
+                            valid_time: None,
+                            joins: Vec::new(),
+                            predicates: predicates.clone(),
+                            group_by: Vec::new(),
+                            having: Vec::new(),
+                            distinct: false,
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        })
+                        .collect();
+                    let stmt = if child_stmts.len() == 1 {
+                        let mut only = child_stmts.pop().unwrap();
+                        if let Stmt::Select {
+                            order_by: ob,
+                            limit: lim,
+                            offset: off,
+                            ..
+                        } = &mut only
+                        {
+                            *ob = order_by.clone();
+                            *lim = limit;
+                            *off = offset;
+                        }
+                        only
+                    } else {
+                        let last = child_stmts.pop().unwrap();
+                        let mut left = child_stmts.remove(0);
+                        for right in child_stmts {
+                            left = Stmt::SetOp {
+                                op: SetOpKind::Union,
+                                all: true,
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                order_by: Vec::new(),
+                                limit: None,
+                                offset: None,
+                            };
+                        }
+                        Stmt::SetOp {
+                            op: SetOpKind::Union,
+                            all: true,
+                            left: Box::new(left),
+                            right: Box::new(last),
+                            order_by: order_by.clone(),
+                            limit,
+                            offset,
+                        }
+                    };
+                    let (columns, rows) =
+                        self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+                    return Ok(QueryResult::Rows {
+                        columns,
+                        rows,
+                        plan: ScanPlan::FullTableScan,
+                    });
+                }
                 let has_subquery = predicates
                     .iter()
                     .any(|p| predicate_has_subquery(p) || matches!(p, Predicate::CmpColumn { .. }))

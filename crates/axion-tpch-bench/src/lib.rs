@@ -644,6 +644,11 @@ fn format_sql_value(value: &Value) -> String {
         Value::Text(v) => format!("'{}'", v.replace('\'', "''")),
         Value::Date(d) => format!("DATE '{}'", format_date(*d)),
         Value::Timestamp(t) => format!("TIMESTAMP '{}'", format_timestamp(*t)),
+        Value::Jsonb(v) => format!("'{}'::jsonb", v.to_json_string().replace('\'', "''")),
+        Value::TimestampTz(us) => format!("TIMESTAMPTZ '{}'", axion_schema::format_timestamptz(*us)),
+        Value::Uuid(bytes) => format!("UUID '{}'", axion_schema::format_uuid(bytes)),
+        Value::Array(items) => format!("'{}'::text[]", axion_schema::format_array(items).replace('\'', "''")),
+        Value::Inet(addr) => format!("INET '{}'", axion_schema::format_inet(addr)),
         Value::Blob(bytes) => {
             let mut out = String::from("'\\x");
             for b in bytes {
@@ -840,6 +845,32 @@ impl Checksum {
             Value::Timestamp(t) => {
                 self.write_bytes(&[7]);
                 self.write_u64(*t as u64);
+            }
+            Value::Jsonb(v) => {
+                let bytes = v.to_json_string();
+                self.write_bytes(&[8]);
+                self.write_u64(bytes.len() as u64);
+                self.write_bytes(bytes.as_bytes());
+            }
+            Value::TimestampTz(t) => {
+                self.write_bytes(&[9]);
+                self.write_u64(*t as u64);
+            }
+            Value::Uuid(bytes) => {
+                self.write_bytes(&[10]);
+                self.write_bytes(bytes);
+            }
+            Value::Array(items) => {
+                let text = axion_schema::format_array(items);
+                self.write_bytes(&[11]);
+                self.write_u64(text.len() as u64);
+                self.write_bytes(text.as_bytes());
+            }
+            Value::Inet(addr) => {
+                let text = axion_schema::format_inet(addr);
+                self.write_bytes(&[12]);
+                self.write_u64(text.len() as u64);
+                self.write_bytes(text.as_bytes());
             }
         }
     }

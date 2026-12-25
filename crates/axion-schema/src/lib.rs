@@ -19,9 +19,12 @@ pub use stats::{
     estimate_join_rows, ColumnStats, HistogramBucket, TableStats,
 };
 pub use types::{
-    cmp_value, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction, ForeignKeyDef, FunctionDef,
-    IndexDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema, TriggerDef, TriggerEvent,
-    ValidTimeDef, Value,
+    cmp_value, format_array, format_date, format_inet, format_timestamp, format_timestamptz, format_uuid,
+    parse_array_text, parse_date, parse_inet, parse_timestamp, parse_timestamptz, parse_uuid, CheckDef,
+    CheckOp, ColumnDef, ColumnType,
+    FkAction, ForeignKeyDef, FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError,
+    TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value, InetAddr, PartitionBound,
+    PartitionStrategy,
 };
 pub use axion_storage::IsolationLevel;
 

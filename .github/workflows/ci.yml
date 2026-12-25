@@ -16,10 +16,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Workspace tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace
+      - name: Workspace doctests
+        run: cargo test --workspace --doc
       - name: CLI deterministic simulation (100k ops, seed 42)
         run: cargo run -p axion-cli -- sim --cycles 100000 --seed 42
+
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Supply-chain policy check
+        run: cargo deny check
 
   qa-tools:
     runs-on: ubuntu-latest
@@ -28,6 +47,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Build CLI and loadtest
         run: cargo build -p axion-cli -p axion-loadtest
       - name: Benchmark harness self-check
@@ -213,7 +234,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install smoke prerequisites
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client openssl
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client openssl lld
       - name: Build release CLI
         run: cargo build --release --locked -p axion-cli --bin axion
       - name: Dockerfile check, Compose config, and prebuilt runtime smoke
@@ -231,6 +252,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Arrow bridge
         run: cargo test -p axion-arrow --features arrow
       - name: Parquet connector
@@ -251,6 +274,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Install Kani
         run: |
           cargo install --locked --version 0.68.0 kani-verifier
