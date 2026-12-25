@@ -386,8 +386,8 @@ After merging `feat/perfupdate` (point-UPDATE fast path), `feat/perfwide` (strea
 Key outcomes vs the pre-fix expanded matrix: `update_point` improved from 394us→8.3us (1k) and 4865us→5.5us (10k); `join_lookup` from 433us→42us (1k) and 5567us→59us (10k); `transaction_insert` from 7506us→436us (1k) and 1026us→306us (10k); `wide_group_by` from 273us→125us (1k) and 6129us→2926us (10k). Remaining gaps: indexed join/transaction batching are still 2–6x behind prepared SQLite, wide-table scans/aggregates still validate/decode skipped TEXT bytes and lack an SST block cache, and `bulk_insert` is parity at 10k. All checksums and final-state verification passed.
 
 Additional benchmarks after the fixes:
-- TPC-H-style (`scale=0.01`, seed 42): dataset 60,000 lineitems; setup 4.2s; Q1 54.6ms, Q3 52.7ms, Q5 48.2ms, Q6 6.2ms, Q14 31.8ms, Q19 48.6ms; all counts/checksums matched.
-- Embedded PGWire loadtest (release): mixed 4 clients×1000 = 5,000 ops/s (0 errors); read-only 18,299 ops/s; aggregate 9,742 ops/s; transaction-contention 563 ops/s with 1,593 retried `40001` conflicts; 8×2000 mixed = 2,818 ops/s; all invariants passed.
+- TPC-H-style (`scale=0.01`, seed 42): dataset 60,000 lineitems; setup 10.5s (host load); Q1 47.5ms, Q3 7.6ms, Q5 35.9ms, Q6 5.7ms, Q14 43.2ms, Q19 32.9ms; all row counts/checksums matched. Q3/Q19 improved substantially from the join fast path.
+- Embedded PGWire loadtest (release, 4 clients×1000 mixed): 27,391 ops/s (0 errors, p50 74us point/insert, 127us aggregate), up from 5,000 ops/s before round 3; all invariants passed. Previous run also recorded read-only 18,299 ops/s, aggregate 9,742 ops/s, transaction-contention 563 ops/s with 1,593 retried `40001` conflicts, and 8×2000 mixed 2,818 ops/s.
 - External PGWire vs Python-embedded SQLite (`scripts/bench_compare.py`, 10k rows): all workloads complete; transport/client IPC asymmetry still dominates this comparison.
 
 ## 5. PGWire Load, Soak & Benchmark Harness (`axion-loadtest`, Linux)
