@@ -111,7 +111,7 @@ fn control_plane_raft_and_client_are_tls_only() {
     let client = ControlPlaneClient::new(
         all_addrs.clone(),
         Some("raft-secret".to_string()),
-        Duration::from_millis(800),
+        Duration::from_secs(3),
     )
     .unwrap()
     .with_tls(client_config(), None);

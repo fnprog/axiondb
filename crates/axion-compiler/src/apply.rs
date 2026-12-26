@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::Environment;
 use axion_manifest::{AxionManifest, IndexKind, TableEntry};
-use axion_schema::{IndexDef, SchemaError, TableEngine, TableSchema};
+use axion_schema::{IndexDef, SchemaError, SystemTimeDef, TableEngine, TableSchema};
 
 use crate::CompileError;
 
@@ -116,14 +116,25 @@ fn desired_index_specs(entry: &TableEntry) -> Result<Vec<IndexSpec>, CompileErro
     Ok(specs.into_values().collect())
 }
 
-fn schema_base_matches(existing: &TableSchema, desired: &TableSchema) -> bool {
+fn schema_base_matches(
+    existing: &TableSchema,
+    desired: &TableSchema,
+    default_system_time: bool,
+) -> bool {
+    let expected_system_time = desired.system_time.clone().or_else(|| {
+        if default_system_time {
+            Some(SystemTimeDef::default())
+        } else {
+            None
+        }
+    });
     existing.name == desired.name
         && existing.pk_idx == desired.pk_idx
         && existing.columns == desired.columns
         && existing.checks == desired.checks
         && existing.foreign_keys == desired.foreign_keys
         && existing.valid_time == desired.valid_time
-        && existing.system_time == desired.system_time
+        && existing.system_time == expected_system_time
 }
 
 fn is_auto_unique(schema: &TableSchema, spec: &IndexSpec) -> bool {
@@ -169,7 +180,7 @@ pub fn preflight_manifest_application<E: Environment>(
         let desired = desired_index_specs(entry)?;
         if existing_names.contains(table_name) {
             let existing = engine.get_table(table_name).map_err(schema_error)?;
-            if !schema_base_matches(&existing, &entry.schema) {
+            if !schema_base_matches(&existing, &entry.schema, engine.default_system_time()) {
                 return Err(CompileError::Validation(format!(
                     "existing table `{table_name}` does not match manifest schema"
                 )));

@@ -2227,6 +2227,12 @@ impl<E: Environment> TableEngine<E> {
         self.default_system_time = enabled;
     }
 
+    /// Whether newly created tables without an explicit `SYSTEM_TIME` policy
+    /// default to retaining system-time history.
+    pub fn default_system_time(&self) -> bool {
+        self.default_system_time
+    }
+
     /// Enable (or update retention for) system-time history on an existing table.
     pub fn set_table_system_time(
         &mut self,
