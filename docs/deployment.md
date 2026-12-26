@@ -151,13 +151,17 @@ scripts/docker_smoke.sh --prebuilt /tmp/opencode/axion-target/release/axion
 # passes; compose stack itself was not launched from this host.
 ```
 
-The full source-build `docker build .` was **not** run here: the host root
-filesystem had ~828 MB free, while the amd64 `rust:1.85-bookworm` builder image
-is 541.9 MB compressed across 5 layers, `debian:bookworm-slim` is 28.3 MB
-compressed, and the uncompressed builder + Cargo target tree needs several GB.
-Run the full build on a host/CI with ≥5 GB free Docker storage; `--prebuilt`
-uses the same runtime base/packages/user/entrypoint/healthcheck from the
-Dockerfile runtime stage and validated the runtime behavior end-to-end.
+The exact `docker build .` Dockerfile with `rust:1.85-bookworm` was still not
+completed (the builder image pull was cancelled under the session's host/disk
+constraints), but on 2026-12-26 the release `axion` binary was compiled from
+source inside an Ubuntu 24.04 Docker container (host rustup toolchain mounted,
+target on tmpfs; static musl build unavailable because `x86_64-linux-musl-gcc`
+is not installed), and `scripts/docker_smoke.sh --prebuilt` passed end-to-end
+against `AXION_RUNTIME_IMAGE=ubuntu:24.04` (admin HTTPS/auth, real `psql` TLS
+SQL, persisted volume reopen, SIGTERM drain, state files, no baked secrets).
+`--prebuilt` uses the same runtime user/entrypoint/healthcheck structure as
+the Dockerfile runtime stage; run the exact Dockerfile build in CI with ≥5 GB
+free Docker storage when registry access is available.
 
 **Integration re-validation after the libpq/psql SCRAM fixes** (`feat/integrate17`,
 2026-12-25; debug binary at `/dev/shm/axion-t-integrate17/debug/axion`):
@@ -1575,11 +1579,12 @@ restart window, and test client retry/reconnect behavior.
 - **Packaging/runtime-validation limits**: the Dockerfile builds from source (needs
   registry/cargo network access and several GB free Docker storage at build time); base
   images default to tags and should be pinned to digests via `RUST_IMAGE`/`DEBIAN_IMAGE`
-  build args, and image builds are not bit-reproducible across apt updates. The
-  `--prebuilt` runtime smoke was exercised end-to-end in this workspace, but the full
-  source-build `docker build .` was not due to host disk; `kubectl` client dry-run,
-  live cluster rollout/probes/PVC/NetworkPolicy, real systemd PID1/runuser/timer/journald,
-  and Compose `up` were also not exercised on this host. `scripts/docker_smoke.sh
+  build args, and image builds are not bit-reproducible across apt updates. On 2026-12-26
+  a source release build inside an Ubuntu 24.04 container and the `--prebuilt` runtime
+  smoke on `ubuntu:24.04` passed end-to-end; the exact default `docker build .` with
+  `rust:1.85-bookworm`/`debian:bookworm-slim` was not completed. `kubectl` client
+  dry-run, live cluster rollout/probes/PVC/NetworkPolicy, real systemd
+  PID1/runuser/timer/journald, and Compose `up` were also not exercised on this host. `scripts/docker_smoke.sh
   --dry-run` performs static checks only; a full Docker build/smoke needs a reachable
   Docker daemon plus `openssl`/`psql`. Helm chart lint/template/kubeconform validation
   runs in CI and locally; live Helm install needs a cluster. Standard `psql`/libpq
