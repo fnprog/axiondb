@@ -71,17 +71,6 @@
   background-size: 22px 22px;
 }
 
-.term-line {
-  opacity: 0;
-  animation: term-in 420ms ease-out forwards;
-}
-
-@keyframes term-in {
-  to {
-    opacity: 1;
-  }
-}
-
 .code-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--color-line-strong) transparent;
@@ -89,5 +78,4 @@
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .term-line { animation: none; opacity: 1; }
 }

@@ -511,7 +511,9 @@ Each script supports `--self-check`, `--json-out`, and `--markdown-out`.
 `release.yml` builds and packages tagged `v*` releases (release archive, checksums, CycloneDX
 SBOM, GitHub Release) and publishes `ghcr.io/fnprog/axiondb` container images. `pages.yml`
 builds the Astro landing website (`website/`) and Astro Starlight documentation site
-(`docs-site/`) and deploys them to GitHub Pages. See [CHANGELOG.md](CHANGELOG.md).
+(`docs-site/`) and deploys them to GitHub Pages; when Actions is unavailable, Pages can be
+served from the `gh-pages` branch built and pushed by `scripts/deploy_pages.sh`. See
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Deployment
 

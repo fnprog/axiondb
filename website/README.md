@@ -11,7 +11,9 @@ npm run preview  # preview the production build
 
 The documentation site lives separately in `../docs-site/` (Astro Starlight, base
 `/axiondb/docs`). The GitHub Pages workflow builds both apps, then copies the docs
-build into `website/dist/docs/` so they deploy as one site:
+build into `website/dist/docs/` so they deploy as one site. If Actions is unavailable,
+`../scripts/deploy_pages.sh` builds both and force-pushes the combined output to the
+`gh-pages` branch (which Pages is currently configured to serve):
 
 - Landing page: <https://fnprog.github.io/axiondb/>
 - Documentation: <https://fnprog.github.io/axiondb/docs/>
