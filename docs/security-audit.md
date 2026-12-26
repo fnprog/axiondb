@@ -178,13 +178,16 @@ This audit does **not** constitute or imply independent certification. In partic
   are not globally/peer-rate-limited. No MFA, password history/complexity policy, or
   breach-list checks.
 - **Admin HTTP:** route-level scopes (`read`/`ops`/`keys`/`backup`/`full`) exist, but there
-  are no per-resource/per-key ACLs; admin failed-auth attempts are not rate-limited/locked
-  out; plaintext admin HTTP remains possible when TLS is not configured (non-loopback bind
-  without token/TLS is refused, loopback plaintext with token remains allowed); no mTLS or
-  HSTS/browser session features.
-- **SQL HTTP / sync server:** SQL HTTP auth is a single shared bearer token/API-key header
-  (no multi-user roles/scopes); CORS headers remain `Access-Control-Allow-Origin: *` and
-  plaintext HTTP is allowed when configured. `axion-sync-server` supports a single shared
+  are no per-resource/per-key ACLs; admin failed-auth attempts are now rate-limited/locked
+  out per peer IP with the shared auth rate-limit settings (in-memory per process; `429` with
+  `retry_after`), and plaintext admin HTTP remains possible when TLS is not configured
+  (non-loopback bind without token/TLS is refused, loopback plaintext with token remains
+  allowed); no mTLS or HSTS/browser session features.
+- **SQL HTTP / analytics / sync server:** SQL HTTP and analytics auth use a single shared
+  bearer token/API-key header (no multi-user roles/scopes); CORS headers remain
+  `Access-Control-Allow-Origin: *`; both listeners can be TLS-only via the shared
+  `tls_cert`/`tls_key` pair, and otherwise plaintext HTTP is allowed when configured.
+  `axion-sync-server` supports a single shared
   bearer token, rustls TLS with optional client-certificate verification/mTLS against a
   configured CA, bounded per-peer failed-auth rate limiting/lockout (in-memory, per process,
   not shared across nodes, resets on restart; can lock a shared peer IP), TLS hot reload for

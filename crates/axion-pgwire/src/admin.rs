@@ -12,7 +12,9 @@ use axion_metrics::{Metrics, QosRegistry, QuotaRegistry};
 
 use crate::audit::AuditLog;
 use crate::admin_auth::{match_admin_token, AdminScopes, AdminTokenEntry};
-use crate::auth::{ApiKeyError, ApiKeySpec, ApiKeyStore, PgRole, PgServerConfig};
+use crate::auth::{
+    ApiKeyError, ApiKeySpec, ApiKeyStore, AuthRateLimiter, PgRole, PgServerConfig,
+};
 use crate::json::{parse_json, JsonValue};
 use crate::online_backup::{OnlineBackupError, OnlineBackupHook};
 
@@ -38,6 +40,7 @@ pub struct AdminState {
     pub authenticator_method: Option<&'static str>,
     pub(crate) online_backup: Option<Arc<dyn OnlineBackupHook>>,
     shared_config: Arc<RwLock<PgServerConfig>>,
+    auth_limiter: Arc<AuthRateLimiter>,
 }
 
 impl AdminState {
@@ -77,6 +80,11 @@ impl AdminState {
             jwt_enabled: config.jwt.is_some(),
             authenticator_method: config.authenticator.as_ref().map(|a| a.method()),
             online_backup: None,
+            auth_limiter: Arc::new(AuthRateLimiter::new(
+                config.auth_max_failures,
+                config.auth_failure_window_secs,
+                config.auth_lockout_secs,
+            )),
             shared_config,
         }
     }
@@ -763,7 +771,18 @@ fn required_admin_scope(method: &str, path: &str) -> Option<AdminScopes> {
     }
 }
 
-fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>) {
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn handle_connection<S: Read + Write>(
+    mut stream: &mut S,
+    state: Arc<AdminState>,
+    peer_key: &str,
+) {
     let (text, body) = match read_request(&mut stream) {
         Ok(request) => request,
         Err((status, body)) => {
@@ -819,11 +838,30 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
     if path != "/health" {
         let (legacy_token, scoped_tokens) = state.current_admin_auth();
         if legacy_token.is_some() || !scoped_tokens.is_empty() {
+            let now = unix_now_secs();
+            if let Some(retry_after) = state.auth_limiter.retry_after(peer_key, now) {
+                state.audit.record(
+                    "admin:unauthenticated",
+                    PgRole::Admin,
+                    route,
+                    false,
+                    format!("too many failed admin authentication attempts; retry after {retry_after}s"),
+                );
+                reply.send(
+                    "429 Too Many Requests",
+                    "application/json",
+                    &format!(
+                        "{{\"error\":\"too many failed authentication attempts\",\"retry_after\":{retry_after}}}"
+                    ),
+                );
+                return;
+            }
             let Some(identity) = match_admin_token(
                 legacy_token.as_deref(),
                 &scoped_tokens,
                 authorization.as_deref(),
             ) else {
+                let _ = state.auth_limiter.record_failure(peer_key, now);
                 state.audit.record(
                     "admin:unauthenticated",
                     PgRole::Admin,
@@ -838,6 +876,7 @@ fn handle_connection<S: Read + Write>(mut stream: &mut S, state: Arc<AdminState>
                 );
                 return;
             };
+            state.auth_limiter.record_success(peer_key);
             if let Some(required) = required_admin_scope(method, path) {
                 if !identity.scopes.contains(required) {
                     state.audit.record(
@@ -1273,17 +1312,21 @@ impl Drop for AdminConnectionGuard {
 fn serve_admin_stream(stream: TcpStream, state: Arc<AdminState>) {
     let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
+    let peer_key = stream
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     if let Some(tls_config) = state.current_admin_tls() {
         let Ok(conn) = rustls::ServerConnection::new(tls_config) else {
             return;
         };
         let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-        handle_connection(&mut tls_stream, state);
+        handle_connection(&mut tls_stream, state, &peer_key);
         tls_stream.conn.send_close_notify();
         let _ = tls_stream.flush();
     } else {
         let mut stream = stream;
-        handle_connection(&mut stream, state);
+        handle_connection(&mut stream, state, &peer_key);
     }
 }
 
