@@ -1284,6 +1284,41 @@ struct Worker {
 
 impl Worker {
     fn apply_committed(&mut self) {
+        // An InstallSnapshot received from the leader advances the Raft log
+        // baseline; materialize its metadata state before applying any suffix
+        // entries, otherwise the worker's metadata would stay stale forever.
+        if let Some((snap_index, snap_data)) = self.node.take_pending_snapshot() {
+            match ClusterMetadata::decode(&snap_data) {
+                Ok(meta) => {
+                    self.meta = meta;
+                    self.applied = snap_index;
+                }
+                Err(err) => {
+                    self.fatal = Some(format!(
+                        "corrupt control plane snapshot at index {snap_index}: {err}"
+                    ));
+                    self.fail_pending(&format!(
+                        "control plane fatal error: {}",
+                        self.fatal.clone().unwrap()
+                    ));
+                    return;
+                }
+            }
+            let stale: Vec<u64> = self
+                .pending
+                .keys()
+                .copied()
+                .filter(|idx| *idx <= snap_index)
+                .collect();
+            for idx in stale {
+                if let Some(pending) = self.pending.remove(&idx) {
+                    pending.kind_reply(ControlResponse::Error(
+                        "control plane installed a snapshot past this pending request"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         let entries: Vec<LogEntry> = self
             .node
             .committed_entries_since(self.applied)

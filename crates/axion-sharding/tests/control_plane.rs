@@ -502,3 +502,51 @@ fn sharded_sql_cluster_uses_network_coordinator_across_failover_and_restart() {
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[test]
+fn lagging_follower_applies_installed_snapshot_metadata() {
+    let mut cluster = TestCluster::start(3, Some("cluster-secret"));
+    let client = cluster.client();
+    let leader = wait_leader(&client, Duration::from_secs(6));
+    let follower_id = (1..=3).find(|id| *id != leader).unwrap();
+    let follower_idx = (follower_id - 1) as usize;
+    cluster.nodes[follower_idx] = None;
+    for _ in 0..12 {
+        client.allocate_txn_id().unwrap();
+    }
+    let expected = client.metadata().unwrap();
+    assert!(expected.high_water >= 12);
+    let leader_status = cluster.nodes[(leader - 1) as usize]
+        .as_ref()
+        .unwrap()
+        .status()
+        .unwrap();
+    assert!(
+        leader_status.snapshot_index > 0,
+        "leader must compact to trigger InstallSnapshot: {leader_status:?}"
+    );
+
+    cluster.restart(follower_id);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = cluster.nodes[follower_idx]
+            .as_ref()
+            .unwrap()
+            .status();
+        if let Some(st) = &st {
+            if st.metadata_revision == expected.revision
+                && st.high_water == expected.high_water
+                && st.snapshot_index > 0
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted follower did not apply installed snapshot: {st:?}, expected revision {} high_water {}",
+            expected.revision,
+            expected.high_water
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
