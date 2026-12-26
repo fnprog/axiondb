@@ -265,7 +265,9 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
   lookups and hybrid cold SQL routed to matching lakehouse snapshots
   (`AS OF <seq|TIMESTAMP>` / `FOR SYSTEM_TIME AS OF <seq|TIMESTAMP>`),
   including multi-table JOINs and simple CTEs when every referenced base table
-  has a recorded cold snapshot for that sequence. `BETWEEN`, `ONLY FROM...TO`,
+  has a recorded cold snapshot for that sequence; matching warm columnar
+  manifests also serve single-table historical analytical queries via
+  `RouteReason::ColumnarHistory`. `BETWEEN`, `ONLY FROM...TO`,
   non-matching snapshots, and unsupported cross-tier shapes fall back to row
   history; lakehouse/sync tiers otherwise expose their own snapshot APIs.
 - Valid-time table unique indexes are split-safe and keyed per stored version

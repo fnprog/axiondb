@@ -1855,3 +1855,57 @@ fn auto_refresh_incremental_writes_compaction_heuristic_and_stats() {
         axion_hybrid::ProjectionStatus::Fresh { row_count: 8, .. }
     ));
 }
+
+#[test]
+fn historical_sql_routes_to_matching_warm_columnar_snapshot() {
+    let env = sim_env(943);
+    let mut hybrid = HybridTable::open(env, "db", "events").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE events (id INT PRIMARY KEY, val INT NOT NULL);
+             INSERT INTO events VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+    let manifest = hybrid.refresh().unwrap();
+    assert_eq!(manifest.history_seq, 1);
+    hybrid
+        .execute_sql("UPDATE events SET val = 11 WHERE id = 1;")
+        .unwrap();
+
+    let historical = "SELECT id, val FROM events AS OF 1 ORDER BY id;";
+    let warm = hybrid
+        .query_sql_with_consistency(historical, ReadConsistency::Columnar)
+        .unwrap();
+    assert_eq!(warm.path, ReadPath::Columnar);
+    assert_eq!(warm.reason, RouteReason::ColumnarHistory);
+    assert_eq!(warm.snapshot_seq, 1);
+    assert_eq!(
+        warm.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)]
+        ]
+    );
+    // Auto prefers the matching warm snapshot too.
+    let auto = hybrid.query_sql(historical).unwrap();
+    assert_eq!(auto.path, ReadPath::Columnar);
+    assert_eq!(auto.reason, RouteReason::ColumnarHistory);
+    assert_eq!(auto.rows, warm.rows);
+    // Non-matching history falls back to row in Auto and errors under strict Columnar.
+    let current = "SELECT id, val FROM events AS OF 2 ORDER BY id;";
+    let fallback = hybrid.query_sql(current).unwrap();
+    assert_eq!(fallback.path, ReadPath::Row);
+    assert_eq!(fallback.reason, RouteReason::ColdHistoryMissing);
+    assert_eq!(fallback.snapshot_seq, 2);
+    assert_eq!(
+        fallback.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(11)],
+            vec![Value::Int(2), Value::Int(20)]
+        ]
+    );
+    assert!(matches!(
+        hybrid.query_sql_with_consistency(current, ReadConsistency::Columnar),
+        Err(HybridError::StaleProjection(_))
+    ));
+}

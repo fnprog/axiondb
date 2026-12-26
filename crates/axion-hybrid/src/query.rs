@@ -122,6 +122,10 @@ pub enum RouteReason {
     ColdHistory,
     /// No cold snapshot matched the requested historical system-time sequence.
     ColdHistoryMissing,
+    /// A warm columnar projection at the requested historical sequence served the read.
+    ColumnarHistory,
+    /// No warm columnar projection matched the requested historical sequence.
+    ColumnarHistoryMissing,
     /// The cold lakehouse snapshot failed verification/read and Auto fell back.
     ColdCorrupt,
 }

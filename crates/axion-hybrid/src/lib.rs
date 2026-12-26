@@ -56,7 +56,9 @@ use query::{
     row_matches_filter, scalar_columns, sort_rows, validate_filter_indices, validate_query,
     QueryMeta,
 };
-use sql::{historical_select_info, plan_sql as build_sql_plan, strip_historical_clauses, HistoricalBasis};
+use sql::{plan_sql as build_sql_plan, HistoricalBasis};
+#[cfg(feature = "lakehouse")]
+use sql::{historical_select_info, strip_historical_clauses};
 
 /// Automatic refresh triggers evaluated on analytical reads / `refresh_if_due`.
 ///
@@ -1313,11 +1315,6 @@ impl<E: Environment> HybridTable<E> {
                     );
                 }
                 if let Some(seq) = as_of_seq {
-                    if consistency == ReadConsistency::Columnar {
-                        return Err(HybridError::Unsupported(
-                            "historical SQL requires row or cold snapshot execution".to_string(),
-                        ));
-                    }
                     if self.engine.any_transaction_active() {
                         if consistency == ReadConsistency::Cold {
                             return Err(HybridError::TransactionActive);
@@ -1331,67 +1328,129 @@ impl<E: Environment> HybridTable<E> {
                         );
                     }
                     let meta = validate_query(&schema, &query)?;
-                    let _ = &meta;
-                    let snapshot_id: Option<u64> = {
-                        #[cfg(feature = "lakehouse")]
-                        {
-                            self.cold_snapshot_for_history_seq(seq, &schema)?
+                    let mut warm_history_tried = false;
+                    let mut warm_error: Option<HybridError> = None;
+                    let try_warm_history = |this: &mut Self,
+                                            schema: &TableSchema,
+                                            meta: &QueryMeta,
+                                            query: &AnalyticalQuery|
+                     -> Option<HybridResult<Vec<Vec<Value>>>> {
+                        let manifest = this.manifest.clone()?;
+                        if manifest.history_seq != seq {
+                            return None;
                         }
-                        #[cfg(not(feature = "lakehouse"))]
-                        {
-                            None
-                        }
+                        Some(this.columnar_eval_with_manifest(manifest, schema, meta, query))
                     };
-                    if let Some(snapshot_id) = snapshot_id {
-                        let _ = snapshot_id;
-                        let eval = {
+                    if consistency != ReadConsistency::Cold {
+                        if let Some(eval) = try_warm_history(self, &schema, &meta, &query) {
+                            warm_history_tried = true;
+                            match eval {
+                                Ok(rows) => {
+                                    return Ok(SqlQueryResult {
+                                        columns: output_columns,
+                                        rows,
+                                        path: ReadPath::Columnar,
+                                        reason: RouteReason::ColumnarHistory,
+                                        snapshot_seq: seq,
+                                        fallback_reason: None,
+                                    })
+                                }
+                                Err(err) => warm_error = Some(err),
+                            }
+                        }
+                    }
+                    if consistency != ReadConsistency::Columnar {
+                        let snapshot_id: Option<u64> = {
                             #[cfg(feature = "lakehouse")]
                             {
-                                self.cold_eval_at_snapshot(snapshot_id, &schema, &meta, &query)
+                                self.cold_snapshot_for_history_seq(seq, &schema)?
                             }
                             #[cfg(not(feature = "lakehouse"))]
                             {
-                                Err(HybridError::ColdMissing)
+                                None
                             }
                         };
-                        match eval {
-                            Ok(rows) => {
-                                return Ok(SqlQueryResult {
-                                    columns: output_columns,
-                                    rows,
-                                    path: ReadPath::Cold,
-                                    reason: RouteReason::ColdHistory,
-                                    snapshot_seq: seq,
-                                    fallback_reason: None,
-                                })
+                        if let Some(snapshot_id) = snapshot_id {
+                            let _ = snapshot_id;
+                            let eval = {
+                                #[cfg(feature = "lakehouse")]
+                                {
+                                    self.cold_eval_at_snapshot(snapshot_id, &schema, &meta, &query)
+                                }
+                                #[cfg(not(feature = "lakehouse"))]
+                                {
+                                    Err(HybridError::ColdMissing)
+                                }
+                            };
+                            match eval {
+                                Ok(rows) => {
+                                    return Ok(SqlQueryResult {
+                                        columns: output_columns,
+                                        rows,
+                                        path: ReadPath::Cold,
+                                        reason: RouteReason::ColdHistory,
+                                        snapshot_seq: seq,
+                                        fallback_reason: None,
+                                    })
+                                }
+                                Err(err)
+                                    if consistency == ReadConsistency::Auto
+                                        && err.is_projection_error() =>
+                                {
+                                    return self.row_query(
+                                        sql,
+                                        &[],
+                                        RouteReason::ColdCorrupt,
+                                        Some(seq),
+                                        Some(err.to_string()),
+                                    )
+                                }
+                                Err(err) => return Err(err),
                             }
-                            Err(err)
-                                if consistency == ReadConsistency::Auto
-                                    && err.is_projection_error() =>
-                            {
+                        }
+                    }
+                    if consistency == ReadConsistency::Columnar {
+                        if let Some(err) = warm_error {
+                            return Err(err);
+                        }
+                        return Err(HybridError::StaleProjection(format!(
+                            "no warm columnar projection for history sequence {seq}"
+                        )));
+                    }
+                    if consistency == ReadConsistency::Cold {
+                        return Err(HybridError::ColdMissing);
+                    }
+                    if warm_history_tried {
+                        if let Some(err) = warm_error {
+                            if err.is_projection_error() {
                                 return self.row_query(
                                     sql,
                                     &[],
-                                    RouteReason::ColdCorrupt,
+                                    RouteReason::ProjectionCorrupt,
                                     Some(seq),
                                     Some(err.to_string()),
-                                )
+                                );
                             }
-                            Err(err) => return Err(err),
+                            return Err(err);
                         }
                     }
-                    return match consistency {
-                        ReadConsistency::Cold => Err(HybridError::ColdMissing),
-                        _ => self.row_query(
-                            sql,
-                            &[],
-                            RouteReason::ColdHistoryMissing,
-                            Some(seq),
-                            Some(format!(
-                                "no cold snapshot for history sequence {seq}"
-                            )),
-                        ),
+                    let fallback_reason = if warm_history_tried {
+                        format!("warm columnar history for sequence {seq} unavailable")
+                    } else {
+                        format!("no cold snapshot for history sequence {seq}")
                     };
+                    let reason = if warm_history_tried {
+                        RouteReason::ColumnarHistoryMissing
+                    } else {
+                        RouteReason::ColdHistoryMissing
+                    };
+                    return self.row_query(
+                        sql,
+                        &[],
+                        reason,
+                        Some(seq),
+                        Some(fallback_reason),
+                    );
                 }
                 let meta = validate_query(&schema, &query)?;
                 let route = self.choose_path(consistency, true)?;
@@ -1721,6 +1780,16 @@ impl<E: Environment> HybridTable<E> {
             .manifest
             .clone()
             .ok_or(HybridError::MissingProjection)?;
+        self.columnar_eval_with_manifest(manifest, schema, meta, query)
+    }
+
+    fn columnar_eval_with_manifest(
+        &mut self,
+        manifest: ProjectionManifest,
+        schema: &TableSchema,
+        meta: &QueryMeta,
+        query: &AnalyticalQuery,
+    ) -> HybridResult<Vec<Vec<Value>>> {
         let mut needed = BTreeSet::new();
         if meta.aggregation {
             for &c in &query.group_by {

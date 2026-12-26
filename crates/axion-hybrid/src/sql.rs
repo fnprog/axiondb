@@ -9,6 +9,7 @@
 //! expressions and HAVING over selected group/aggregate outputs, DISTINCT, ORDER BY aliases/
 //! ordinals/source columns/expressions, LIMIT and OFFSET.
 
+#[cfg(feature = "lakehouse")]
 use std::collections::BTreeSet;
 
 use axion_schema::types::{
@@ -2513,16 +2514,19 @@ pub fn single_select_table(sql: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(feature = "lakehouse")]
 pub(crate) struct HistoricalSqlInfo {
     pub tables: Vec<String>,
     pub basis: HistoricalBasis,
     pub has_cte: bool,
 }
 
+#[cfg(feature = "lakehouse")]
 fn is_token_ident(tokens: &[Token], idx: usize, kw: &str) -> bool {
     matches!(tokens.get(idx), Some(Token::Ident(s)) if s == kw)
 }
 
+#[cfg(feature = "lakehouse")]
 fn parse_basis_tokens(tokens: &[Token], pos: usize) -> Option<(HistoricalBasis, usize)> {
     match tokens.get(pos)? {
         Token::Int(n) if *n >= 0 => Some((HistoricalBasis::Seq(*n as u64), pos + 1)),
@@ -2543,6 +2547,7 @@ fn parse_basis_tokens(tokens: &[Token], pos: usize) -> Option<(HistoricalBasis, 
 
 /// Extracts referenced base tables and a single uniform historical basis from
 /// a SELECT/WITH statement, returning `None` for unsupported temporal forms.
+#[cfg(feature = "lakehouse")]
 pub(crate) fn historical_select_info(sql: &str) -> Option<HistoricalSqlInfo> {
     let tokens = tokenize(sql).ok()?;
     if tokens.is_empty() {
@@ -2668,6 +2673,7 @@ pub(crate) fn historical_select_info(sql: &str) -> Option<HistoricalSqlInfo> {
     })
 }
 
+#[cfg(feature = "lakehouse")]
 fn ascii_kw_at(bytes: &[u8], pos: usize, kw: &str) -> bool {
     let end = pos + kw.len();
     if end > bytes.len() || !bytes[pos..end].eq_ignore_ascii_case(kw.as_bytes()) {
@@ -2683,12 +2689,14 @@ fn ascii_kw_at(bytes: &[u8], pos: usize, kw: &str) -> bool {
     true
 }
 
+#[cfg(feature = "lakehouse")]
 fn skip_sql_ws(bytes: &[u8], p: &mut usize) {
     while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
         *p += 1;
     }
 }
 
+#[cfg(feature = "lakehouse")]
 fn consume_quoted(bytes: &[u8], p: &mut usize) -> Option<()> {
     if *p >= bytes.len() || bytes[*p] != b'\'' {
         return None;
@@ -2708,6 +2716,7 @@ fn consume_quoted(bytes: &[u8], p: &mut usize) -> Option<()> {
     None
 }
 
+#[cfg(feature = "lakehouse")]
 fn parse_basis_span(bytes: &[u8], start: usize) -> Option<usize> {
     let mut p = start;
     skip_sql_ws(bytes, &mut p);
@@ -2745,6 +2754,7 @@ fn parse_basis_span(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Removes system-time `AS OF` clauses from SQL so a materialized snapshot can
 /// be queried with the ordinary row SQL engine.
+#[cfg(feature = "lakehouse")]
 pub(crate) fn strip_historical_clauses(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
