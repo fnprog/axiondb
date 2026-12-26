@@ -205,9 +205,9 @@ This audit does **not** constitute or imply independent certification. In partic
 - **LDAP/OIDC limitations:** LDAP supports simple bind and SASL PLAIN only over
   StartTLS/LDAPS; SASL EXTERNAL (client-certificate identity mapping), other SASL
   mechanisms and password change are not implemented; referrals follow recursively only
-  when opted in, with anonymous binds, loop detection, and bounded hops/entries. OIDC supports
-  plain HTTP proxies (`CONNECT` for HTTPS) only — no HTTPS proxy endpoints, proxy
-  authentication, HTTP/2, or certificate revocation checking; discovery/JWKS cache is
+  when opted in, with anonymous binds, loop detection, and bounded hops/entries. OIDC
+  supports `http://` and `https://` proxies (`CONNECT` for HTTPS) with optional basic proxy
+  authentication, but no HTTP/2 or certificate revocation checking; discovery/JWKS cache is
   in-process only. LDAP shadows SCRAM password login when both are configured.
 - **Authorization model:** static `read_only`/`read_write`/`admin` roles plus lexical
   table/index scopes, equality RLS policies/tenant policies; no arbitrary SQL RLS,

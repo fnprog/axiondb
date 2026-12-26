@@ -47,9 +47,12 @@ dependency in `axion-crypto`.
       target URL is identical.
     - Proxies: `HTTP_PROXY`/`http_proxy` and `HTTPS_PROXY`/`https_proxy` env vars (or
       explicit config, which overrides env; lowercase aliases and `NO_PROXY`/`no_proxy`
-      suffix/`host:port`/`*` bypass for env proxies) are supported as plain HTTP proxies:
-      `http://` targets use absolute-form GET, `https://` targets use `CONNECT` then TLS.
-      Proxy URLs must be `http://` (no HTTPS proxies or proxy authentication); no HTTP/2.
+      suffix/`host:port`/`*` bypass for env proxies) support `http://` and `https://`
+      proxies: `http://` targets use absolute-form GET, `https://` targets use `CONNECT`
+      then target TLS (TLS-over-TLS when the proxy itself is `https://`), and proxy URLs
+      may include `user:password@` basic proxy authentication (percent-encoded). Proxy
+      credentials are sent only to the proxy, never inside the tunneled target request,
+      and HTTPS proxies are verified with the configured rustls client roots; no HTTP/2.
   - Deterministic cache/refresh (`JwtConfig::validate(token, now)` accepts caller Unix
     seconds; no wall clock inside the cache):
     - discovery/JWKS responses are cached until `expires_at = now + ttl`, where `ttl` is
@@ -266,8 +269,8 @@ evidence, and limitations. Summary:
   cached keys are not blocked by background HTTP I/O), and a background refresh failure is
   retried on the next interval (stale keys are never served past expiry). Background
   refresh uses wall-clock time while `validate(token, now)` uses caller time. Proxy support
-  is plain HTTP only (`CONNECT` for HTTPS), with no HTTPS proxy endpoints, proxy auth, or
-  HTTP/2. System roots read `SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt` (other
+  covers `http://` and `https://` proxies with `CONNECT` for HTTPS targets and optional
+  basic proxy auth, with no HTTP/2. System roots read `SSL_CERT_FILE` or `/etc/ssl/certs/ca-certificates.crt` (other
   OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
   documents are cached separately; discovery expiry alone does not force a JWKS refresh
   while the cached JWKS is still fresh.

@@ -66,7 +66,7 @@ Authorization layers:
 Limits to know: failed-login lockout is an in-memory per-process map; revoking a key blocks new
 logins but does not terminate already-authenticated sessions; admin tokens are route-level
 scopes, not per-resource ACLs; LDAP SASL EXTERNAL is unsupported (recursive referrals are loop/hop bounded); OIDC
-does not implement revocation checks or HTTPS proxy CONNECT authentication.
+supports HTTP(S) proxies with optional basic proxy auth but does not implement revocation checks or HTTP/2.
 
 ## Encryption at rest & keys
 

@@ -78,7 +78,7 @@ snapshot. The repository holds the exhaustive engineering record:
 - HA payloads are plaintext on the wire unless TLS/mTLS is enabled; snapshots transfer
   in-memory (512 MiB cap); follower reads are asynchronous and not linearizable; 2-node
   auto-election is rejected (use explicit promotion with external fencing).
-- OIDC lacks revocation checks, HTTPS proxy support and proxy auth; LDAP supports simple bind +
+- OIDC supports HTTP(S) proxies with optional basic proxy auth but lacks revocation checks and HTTP/2; LDAP supports simple bind +
   SASL PLAIN over TLS only and bounded recursive anonymous referrals with loop detection (no
   SASL EXTERNAL); failed-login lockout is
   in-memory per process; revoking/expiring a key causes subsequent queries on existing

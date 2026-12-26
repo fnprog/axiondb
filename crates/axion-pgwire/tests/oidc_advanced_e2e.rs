@@ -10,7 +10,7 @@ use axion_pgwire::{
     load_client_tls_config, load_client_tls_config_with_identity, JwtConfig, OidcConfig,
     OidcHttpTransport, OidcRuntime, StdOidcHttpTransport,
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{self, EcdsaKeyPair, KeyPair};
@@ -475,4 +475,156 @@ fn oidc_http_proxy_absolute_form_and_https_connect() {
         "{connect_head}"
     );
     tls_server.join().unwrap();
+}
+
+#[test]
+fn oidc_https_proxy_absolute_form_with_basic_auth() {
+    let k1 = ec_key("k1");
+    let body = jwks(&[&k1]);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_tls = axion_pgwire::load_tls_config(
+        include_bytes!("fixtures/server_cert.pem"),
+        include_bytes!("fixtures/server_key.pem"),
+    )
+    .unwrap();
+    let proxy = thread::spawn(move || {
+        let (tcp, _) = proxy_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(proxy_tls).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let head = read_http_head(&mut tls);
+        let response = http_response("200 OK", &[("Cache-Control", "max-age=60")], &body);
+        tls.write_all(response.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        head
+    });
+    let oidc = OidcConfig::jwks("http://idp.invalid/jwks")
+        .with_tls_ca_pem(include_bytes!("fixtures/ca_cert.pem"))
+        .unwrap()
+        .with_http_proxy(format!("https://alice:p%40ss@127.0.0.1:{}", proxy_addr.port()))
+        .with_timeout(Duration::from_secs(2));
+    let cfg = JwtConfig::new().with_oidc(oidc);
+    assert_eq!(
+        cfg.validate(&token(&k1, "alice", 4000), 1000).unwrap().user,
+        "alice"
+    );
+    let head = proxy.join().unwrap();
+    assert!(head.starts_with("GET http://idp.invalid/jwks HTTP/1.1"), "{head}");
+    let expected = format!("Proxy-Authorization: Basic {}", STANDARD.encode("alice:p@ss"));
+    assert!(head.contains(&expected), "{head}");
+}
+
+#[test]
+fn oidc_https_proxy_connect_tunnels_nested_tls_with_basic_auth() {
+    let k1 = ec_key("k1");
+    let body = jwks(&[&k1]);
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let server_tls = axion_pgwire::load_tls_config(
+        include_bytes!("fixtures/server_cert.pem"),
+        include_bytes!("fixtures/server_key.pem"),
+    )
+    .unwrap();
+    let tls_body = body.clone();
+    let tls_server = thread::spawn(move || {
+        let (tcp, _) = tls_listener.accept().unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+        let conn = rustls::ServerConnection::new(server_tls).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let head = read_http_head(&mut tls);
+        let response = http_response("200 OK", &[("Cache-Control", "max-age=60")], &tls_body);
+        let _ = tls.write_all(response.as_bytes());
+        let _ = tls.flush();
+        head
+    });
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_tls = axion_pgwire::load_tls_config(
+        include_bytes!("fixtures/server_cert.pem"),
+        include_bytes!("fixtures/server_key.pem"),
+    )
+    .unwrap();
+    let proxy = thread::spawn(move || {
+        let (tcp, _) = proxy_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(proxy_tls).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(3)));
+        let head = read_http_head(&mut tls);
+        let target = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("")
+            .to_string();
+        let mut upstream = TcpStream::connect(&target).unwrap();
+        tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        // Relay the inner TLS tunnel using short blocking read timeouts so both
+        // directions make progress without splitting the rustls connection.
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = upstream.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = upstream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 16 * 1024];
+        let mut client_open = true;
+        let mut upstream_open = true;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while (client_open || upstream_open) && Instant::now() < deadline {
+            if client_open {
+                match tls.read(&mut buf) {
+                    Ok(0) => client_open = false,
+                    Ok(n) => {
+                        upstream.write_all(&buf[..n]).unwrap();
+                        upstream.flush().unwrap();
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => client_open = false,
+                }
+            }
+            if upstream_open {
+                match upstream.read(&mut buf) {
+                    Ok(0) => upstream_open = false,
+                    Ok(n) => {
+                        tls.write_all(&buf[..n]).unwrap();
+                        tls.flush().unwrap();
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => upstream_open = false,
+                }
+            }
+        }
+        head
+    });
+    let oidc = OidcConfig::jwks(format!("https://127.0.0.1:{}/jwks", tls_addr.port()))
+        .with_tls_ca_pem(include_bytes!("fixtures/ca_cert.pem"))
+        .unwrap()
+        .with_https_proxy(format!("https://alice:secret@127.0.0.1:{}", proxy_addr.port()))
+        .with_timeout(Duration::from_secs(3));
+    let cfg = JwtConfig::new().with_oidc(oidc);
+    assert_eq!(
+        cfg.validate(&token(&k1, "alice", 4000), 1000).unwrap().user,
+        "alice"
+    );
+    let head = proxy.join().unwrap();
+    assert!(
+        head.starts_with(&format!("CONNECT 127.0.0.1:{}", tls_addr.port())),
+        "{head}"
+    );
+    let expected = format!("Proxy-Authorization: Basic {}", STANDARD.encode("alice:secret"));
+    assert!(head.contains(&expected), "{head}");
+    let target_head = tls_server.join().unwrap();
+    assert!(target_head.starts_with("GET /jwks HTTP/1.1"), "{target_head}");
+    assert!(
+        !target_head.to_ascii_lowercase().contains("proxy-authorization"),
+        "proxy credentials leaked to target: {target_head}"
+    );
 }

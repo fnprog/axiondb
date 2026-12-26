@@ -2,7 +2,8 @@
 //!
 //! No async runtime is used: the default transport is a blocking HTTP/1.1 client over
 //! `std::net::TcpStream` (plain HTTP) or `rustls` (HTTPS, requires a configured client
-//! `ClientConfig` with trusted CA(s)). Tests can inject an `OidcHttpTransport`.
+//! `ClientConfig` with trusted CA(s)), with `http://`/`https://` proxy and basic proxy-auth
+//! support. Tests can inject an `OidcHttpTransport`.
 //!
 //! Cache semantics are driver-provided (`now` Unix seconds, never wall-clock inside):
 //! - discovery and JWKS responses are cached until `expires_at`, derived from
@@ -21,6 +22,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
 
 use crate::jwt::{parse_jwks, JwkKeys, JwtError};
 
@@ -45,7 +48,8 @@ pub trait OidcHttpTransport: Send + Sync {
 /// Supports bounded HTTP redirects (301/302/303/307/308), rejects HTTPS->HTTP
 /// downgrades, strips `Authorization`/`Cookie`/`Proxy-Authorization` across
 /// authority changes and conditional headers when the URL changes, and supports
-/// plain HTTP proxies for `http://` (absolute-form) and `https://` (CONNECT).
+/// `http://` and `https://` proxies for `http://` (absolute-form) and `https://`
+/// (CONNECT) with optional `user:password@` proxy basic authentication.
 #[derive(Clone, Debug)]
 pub struct StdOidcHttpTransport {
     pub timeout: Duration,
@@ -252,6 +256,54 @@ impl OidcHttpTransport for StdOidcHttpTransport {
     }
 }
 
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+    TlsOverTls(
+        rustls::StreamOwned<rustls::ClientConnection, rustls::StreamOwned<rustls::ClientConnection, TcpStream>>,
+    ),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+            Self::TlsOverTls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+            Self::TlsOverTls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+            Self::TlsOverTls(s) => s.flush(),
+        }
+    }
+}
+
+fn tls_wrap<S: Read + Write>(
+    stream: S,
+    config: &Arc<rustls::ClientConfig>,
+    host: &str,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, S>, String> {
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid TLS server name {host}: {e}"))?;
+    let conn = rustls::ClientConnection::new(Arc::clone(config), server_name)
+        .map_err(|e| format!("TLS client setup: {e}"))?;
+    Ok(rustls::StreamOwned::new(conn, stream))
+}
+
 impl StdOidcHttpTransport {
     fn request_once(
         &self,
@@ -265,47 +317,74 @@ impl StdOidcHttpTransport {
             );
         }
         let proxy = self.proxy_for(parsed.https, &parsed.host, parsed.port);
-        let (tcp, target_request_path, through_proxy) = if let Some(proxy_url) = proxy {
-            let proxy = parse_http_url(&proxy_url)
+        let (mut stream, target_request_path, through_proxy, proxy_auth) = if let Some(proxy_url) =
+            proxy
+        {
+            let (proxy, proxy_auth) = parse_proxy_url(&proxy_url)
                 .map_err(|e| format!("invalid proxy URL {proxy_url:?}: {e}"))?;
-            if proxy.https {
-                return Err(
-                    "HTTPS proxy URLs are not supported (plain HTTP proxy with CONNECT only)"
-                        .to_string(),
-                );
-            }
             let tcp = connect_tcp(&proxy.host, proxy.port, self.timeout)
                 .map_err(|e| format!("connect proxy {}:{}: {e}", proxy.host, proxy.port))?;
+            let mut proxy_stream = if proxy.https {
+                let config = self.tls_config.as_ref().ok_or_else(|| {
+                    "HTTPS proxy requires a rustls ClientConfig with trusted CA(s)".to_string()
+                })?;
+                HttpStream::Tls(tls_wrap(tcp, config, &proxy.host)?)
+            } else {
+                HttpStream::Plain(tcp)
+            };
             if parsed.https {
                 let authority = parsed.connect_authority();
-                let connect = format!(
-                    "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+                let mut connect = format!(
+                    "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
                 );
-                let mut stream = tcp;
-                stream
+                if let Some(auth) = &proxy_auth {
+                    connect.push_str("Proxy-Authorization: ");
+                    connect.push_str(auth);
+                    connect.push_str("\r\n");
+                }
+                connect.push_str("\r\n");
+                proxy_stream
                     .write_all(connect.as_bytes())
                     .map_err(|e| format!("proxy CONNECT write: {e}"))?;
-                stream
+                proxy_stream
                     .flush()
                     .map_err(|e| format!("proxy CONNECT flush: {e}"))?;
-                let (status, _) = read_response_head(&mut stream)
+                let (status, _) = read_response_head(&mut proxy_stream)
                     .map_err(|e| format!("proxy CONNECT response: {e}"))?;
                 if !(200..=299).contains(&status) {
                     return Err(format!("proxy CONNECT to {authority} failed with HTTP {status}"));
                 }
-                (stream, parsed.path.clone(), false)
+                let config = self.tls_config.as_ref().ok_or_else(|| {
+                    "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string()
+                })?;
+                let target_stream = match proxy_stream {
+                    HttpStream::Plain(inner) => {
+                        HttpStream::Tls(tls_wrap(inner, config, &parsed.host)?)
+                    }
+                    HttpStream::Tls(inner) => {
+                        HttpStream::TlsOverTls(tls_wrap(inner, config, &parsed.host)?)
+                    }
+                    HttpStream::TlsOverTls(_) => {
+                        return Err("unexpected nested proxy TLS stream".to_string())
+                    }
+                };
+                (target_stream, parsed.path.clone(), false, None)
             } else {
-                let absolute = url.to_string();
-                (tcp, absolute, true)
+                (proxy_stream, url.to_string(), true, proxy_auth)
             }
         } else {
             let tcp = connect_tcp(&parsed.host, parsed.port, self.timeout)
                 .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?;
-            (tcp, parsed.path.clone(), false)
+            let stream = if parsed.https {
+                let config = self.tls_config.as_ref().ok_or_else(|| {
+                    "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string()
+                })?;
+                HttpStream::Tls(tls_wrap(tcp, config, &parsed.host)?)
+            } else {
+                HttpStream::Plain(tcp)
+            };
+            (stream, parsed.path.clone(), false, None)
         };
-        let tcp = tcp;
-        let _ = tcp.set_read_timeout(Some(self.timeout));
-        let _ = tcp.set_write_timeout(Some(self.timeout));
 
         let mut request = String::new();
         request.push_str(&format!(
@@ -315,6 +394,11 @@ impl StdOidcHttpTransport {
         if through_proxy {
             request.push_str("Proxy-Connection: close\r\n");
         }
+        if let Some(auth) = &proxy_auth {
+            request.push_str("Proxy-Authorization: ");
+            request.push_str(auth);
+            request.push_str("\r\n");
+        }
         for (name, value) in headers {
             request.push_str(name);
             request.push_str(": ");
@@ -323,20 +407,11 @@ impl StdOidcHttpTransport {
         }
         request.push_str("\r\n");
 
+        let result = exchange_http(&mut stream, request.as_bytes());
         if parsed.https {
-            let tls_config = self.tls_config.as_ref().ok_or_else(|| {
-                "HTTPS OIDC URL requires a rustls ClientConfig with trusted CA(s)".to_string()
-            })?;
-            let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
-                .map_err(|e| format!("invalid TLS server name {}: {e}", parsed.host))?;
-            let conn = rustls::ClientConnection::new(Arc::clone(tls_config), server_name)
-                .map_err(|e| format!("TLS client setup: {e}"))?;
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            exchange_http(&mut tls, request.as_bytes()).map_err(|e| format!("HTTPS GET {url}: {e}"))
+            result.map_err(|e| format!("HTTPS GET {url}: {e}"))
         } else {
-            let mut stream = tcp;
-            exchange_http(&mut stream, request.as_bytes())
-                .map_err(|e| format!("HTTP GET {url}: {e}"))
+            result.map_err(|e| format!("HTTP GET {url}: {e}"))
         }
     }
 }
@@ -348,7 +423,11 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, St
     let mut last_err = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                return Ok(stream);
+            }
             Err(err) => last_err = Some(err),
         }
     }
@@ -409,6 +488,62 @@ fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<String, Stri
 }
 
 fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
+    parse_http_url_inner(url, false).map(|(parsed, _)| parsed)
+}
+
+fn parse_proxy_url(url: &str) -> Result<(ParsedUrl, Option<String>), String> {
+    let (parsed, userinfo) = parse_http_url_inner(url, true)?;
+    let auth = match userinfo {
+        Some(info) => Some(proxy_authorization_header(&info)?),
+        None => None,
+    };
+    Ok((parsed, auth))
+}
+
+fn percent_decode_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape in proxy credentials".to_string());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid percent escape in proxy credentials".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid percent escape in proxy credentials".to_string())?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "proxy credentials are not valid UTF-8".to_string())
+}
+
+fn proxy_authorization_header(userinfo: &str) -> Result<String, String> {
+    let (user_raw, pass_raw) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let user = percent_decode_component(user_raw)?;
+    let pass = percent_decode_component(pass_raw)?;
+    if user
+        .bytes()
+        .chain(pass.bytes())
+        .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("proxy credentials contain control characters".to_string());
+    }
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    Ok(format!("Basic {token}"))
+}
+
+fn parse_http_url_inner(
+    url: &str,
+    allow_userinfo: bool,
+) -> Result<(ParsedUrl, Option<String>), String> {
     if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err("invalid URL characters".to_string());
     }
@@ -420,11 +555,27 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
         "https" => (true, 443u16),
         _ => return Err(format!("unsupported URL scheme {scheme:?}")),
     };
-    let (authority, path) = match rest.split_once('/') {
+    let (authority_raw, path) = match rest.split_once('/') {
         Some((authority, tail)) => (authority, format!("/{tail}")),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() || authority.contains('@') {
+    let (authority, userinfo) = if allow_userinfo {
+        match authority_raw.rsplit_once('@') {
+            Some((info, authority)) => {
+                if info.contains('@') {
+                    return Err("URL authority contains multiple userinfo separators".to_string());
+                }
+                (authority, Some(info.to_string()))
+            }
+            None => (authority_raw, None),
+        }
+    } else {
+        if authority_raw.contains('@') {
+            return Err("URL authority missing or contains userinfo".to_string());
+        }
+        (authority_raw, None)
+    };
+    if authority.is_empty() {
         return Err("URL authority missing or contains userinfo".to_string());
     }
     let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
@@ -462,13 +613,18 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     } else {
         format!("{host}:{port}")
     };
-    Ok(ParsedUrl {
+    let parsed = ParsedUrl {
         https,
         host,
         port,
         host_header,
         path,
-    })
+    };
+    if allow_userinfo {
+        Ok((parsed, userinfo))
+    } else {
+        Ok((parsed, None))
+    }
 }
 
 fn exchange_http<S: Read + Write>(stream: &mut S, request: &[u8]) -> Result<HttpResponse, String> {
@@ -647,9 +803,11 @@ pub struct OidcConfig {
     pub timeout: Duration,
     /// rustls client config for HTTPS (trusted roots and optional client certificate).
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
-    /// Explicit HTTP proxy URL for `http://` OIDC/JWKS requests.
+    /// Explicit `http://` or `https://` proxy URL for `http://` OIDC/JWKS
+    /// requests (absolute-form), optionally with `user:password@` auth.
     pub http_proxy: Option<String>,
-    /// Explicit HTTP proxy URL (absolute-form) for `https://` via CONNECT.
+    /// Explicit `http://` or `https://` proxy URL for `https://` via CONNECT,
+    /// optionally with `user:password@` auth.
     pub https_proxy: Option<String>,
     /// Maximum HTTP redirect hops (default 5).
     pub max_redirects: usize,

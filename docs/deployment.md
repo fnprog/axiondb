@@ -560,9 +560,10 @@ Example config shape:
   validated with synchronous refresh on the auth path unless
   `oidc_background_refresh_secs` enables the background refresh worker (`0` disables).
   OIDC transport supports bounded HTTP redirects (default 5), rejects HTTPS->HTTP
-  downgrades, strips credentials across authority changes, and supports plain-HTTP proxy
+  downgrades, strips credentials across authority changes, and supports HTTP(S) proxy
   overrides `oidc_http_proxy`/`oidc_https_proxy` (`""` disables env proxy; `CONNECT` for
-  HTTPS; no HTTPS proxy URLs or proxy auth). All `oidc_*` transport keys require
+  HTTPS; `https://` proxies verify with the configured OIDC TLS roots and support optional
+  `user:pass@` basic proxy auth). All `oidc_*` transport keys require
   `oidc_discovery_url`. `jwt_hs256_secret` and `jwt_hs256_secret_file` are mutually
   exclusive. Put HMAC secrets in an env/file-backed secret, not in source control.
   `jwt_*` is an alternative or complement to SCRAM and LDAP. Remove fields your build does
@@ -1541,8 +1542,8 @@ restart window, and test client retry/reconnect behavior.
   outbound mTLS client identity exists via library config only).
 - **JWT/LDAP limits** (see `docs/enterprise.md`): no EdDSA/PS256, no JWE/JTI replay cache;
   OIDC cache is per-process, background refresh uses wall clock and a failed refresh retries
-  on the next interval, proxy support is plain HTTP only (`CONNECT` for HTTPS) with no HTTPS
-  proxy endpoint, proxy auth, HTTP/2, or certificate revocation checking; LDAP supports simple
+  on the next interval, proxy support covers `http://`/`https://` proxies with `CONNECT`
+  and optional basic proxy auth but no HTTP/2 or certificate revocation checking; LDAP supports simple
   bind, StartTLS/LDAPS, search/bind-or-search, compound filters, RFC 2696 paged search, and
   opt-in anonymous recursive referrals (bounded hops, per-response limits, and loop
   detection), and optional SASL PLAIN over StartTLS/LDAPS (`ldap_sasl: "plain"`), but no
