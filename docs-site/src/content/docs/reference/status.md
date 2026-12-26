@@ -62,8 +62,8 @@ snapshot. The repository holds the exhaustive engineering record:
   real systemd-PID1 validation, and full source-build Docker runs remain host/cluster-only or
   not executed in hosted CI (artifacts were validated via prebuilt Docker smoke, Helm
   lint/template/kubeconform and rendered-config startup).
-- `OsEnv` fsyncs affected parent directories after rename/unlink; creating new nested
-  directories still relies on the filesystem journal.
+- `OsEnv` fsyncs affected parent directories after rename/unlink and for newly created
+  files/directories on Unix (non-Unix relies on the OS filesystem semantics).
 
 **Server, protocols & security**
 

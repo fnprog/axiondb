@@ -1235,7 +1235,7 @@ impl OsEnv {
     }
 
     pub fn new_with_backend(root: PathBuf, backend: OsIoBackend) -> IoResult<Self> {
-        fs::create_dir_all(&root).map_err(map_io_err)?;
+        create_dir_all_durable(&root)?;
 
         #[cfg(target_os = "linux")]
         let io = match backend {
@@ -1287,8 +1287,9 @@ impl Environment for OsEnv {
 
     fn open_file(&mut self, path: &str) -> IoResult<Self::File> {
         let full = self.resolve(path);
+        let existed = full.exists();
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(map_io_err)?;
+            create_dir_all_durable(parent)?;
         }
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);
@@ -1328,6 +1329,11 @@ impl Environment for OsEnv {
                 OsFileAsync::sync()
             }
         };
+        if !existed {
+            if let Some(parent) = full.parent() {
+                sync_directory(parent)?;
+            }
+        }
         Ok(OsFile {
             file,
             async_io,
@@ -1352,7 +1358,7 @@ impl Environment for OsEnv {
         let src = self.resolve(from);
         let dst = self.resolve(to);
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(map_io_err)?;
+            create_dir_all_durable(parent)?;
         }
         fs::rename(&src, &dst).map_err(map_io_err)?;
         if let Some(parent) = dst.parent() {
@@ -1379,6 +1385,30 @@ impl Environment for OsEnv {
 
     fn network(&mut self) -> &mut dyn Network {
         &mut self.network
+    }
+}
+
+/// Creates `dir` and missing parents, fsyncing each newly created directory's parent entry.
+fn create_dir_all_durable(dir: &std::path::Path) -> IoResult<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all_durable(parent)?;
+        }
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            if let Some(parent) = dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    sync_directory(parent)?;
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(err) => Err(map_io_err(err)),
     }
 }
 

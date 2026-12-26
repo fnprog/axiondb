@@ -416,7 +416,7 @@ loopback TCP PGWire; and the shared-host soak results are wall-clock/load depend
 for methodology, exact commands, full result tables, contention observations, and caveats.
 Real-filesystem fsync/durability, SIGKILL/torn-WAL repair, adversarial power-loss DST, and a
 bounded QEMU VM power-cut run are in [docs/durability-physical.md](docs/durability-physical.md)
-(`OsEnv` now fsyncs affected parent directories after rename/unlink; new nested-directory creation still relies on the filesystem journal).
+(`OsEnv` fsyncs affected parent directories after rename/unlink and durable directory/file creation).
 
 Compare relational SQL against PostgreSQL, SQLite, Turso, and DuckDB with the deterministic
 cross-engine harness (`psycopg`/`turso`/`duckdb` modules are optional; missing engines skip cleanly):

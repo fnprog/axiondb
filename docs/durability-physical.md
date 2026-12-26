@@ -269,13 +269,12 @@ were already synced before the host observed the ACK pipe (allowed). Full output
   modeled beyond `fsync` and SimEnv's partial-sync model.
 
 ### Directory fsync and rename atomicity
-- `OsEnv::rename_file` and `OsEnv::remove_file` now fsync every affected parent directory after
-  the OS rename/unlink succeeds (both source and destination parents for a cross-directory
-  rename, retrying `Interrupted`). File contents are synced and same-directory `rename` is atomic
-  on the OS; directory entries for manifest/SST/backup replacements and deletions are now durable
-  before success is returned. Creating new nested directories via `open_file`/target-parent
-  `create_dir_all` still does not fsync every ancestor directory; those entries rely on the
-  filesystem journal until a later rename/unlink or explicit sync.
+- `OsEnv::rename_file`, `OsEnv::remove_file`, new-file creation in `open_file`, and missing
+  parent-directory creation now fsync the affected parent entries (`rename` fsyncs both source
+  and destination parents when they differ, retrying `Interrupted`). File contents are synced
+  by the caller and same-directory `rename` is atomic on the OS; manifest/SST/backup
+  replacements, deletions, new file entries and new directory entries are durable before a
+  successful return on Unix.
 - `Backup` helpers retry `Interrupted` renames; LSM `write_manifest_atomic`/`write_flush_sst`
   currently surface `Interrupted`/rename errors to the caller (checkpoint may fail transiently
   and be retried). SimEnv's rename fault injection validates failure without partial mutation.
