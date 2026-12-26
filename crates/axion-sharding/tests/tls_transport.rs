@@ -102,6 +102,10 @@ fn control_plane_raft_and_client_are_tls_only() {
             None,
         );
         cfg.snapshot_after_entries = 8;
+        // Keep leadership stable when the full workspace suite saturates CPU;
+        // stagger per-node deadlines because OsEnv RNG seeds are deterministic.
+        cfg.election_timeout_min_ms = 1000 + id * 300;
+        cfg.election_timeout_max_ms = cfg.election_timeout_min_ms + 200;
         let node =
             ControlPlaneNode::start_on(cfg, listeners.remove(0), Arc::new(AtomicBool::new(false)))
                 .expect("start TLS control node");
