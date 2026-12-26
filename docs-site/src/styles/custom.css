@@ -1,48 +1,54 @@
 @import "@fontsource-variable/instrument-sans";
 @import "@fontsource-variable/jetbrains-mono";
 
-/* Warm paper / moss palette matched to the landing website. */
-:root {
+/* Simple dark theme matched to the landing site. */
+:root,
+:root[data-theme="light"],
+:root[data-theme="dark"] {
   --sl-font: "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, sans-serif;
   --sl-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
-  --sl-color-accent-low: #f1d4c7;
-  --sl-color-accent: #c84a25;
-  --sl-color-accent-high: #8f2e12;
-  --sl-color-text-accent: #9e3517;
+
+  --sl-color-bg: #090a09;
+  --sl-color-bg-nav: #090a09;
+  --sl-color-bg-sidebar: #0c0e0c;
+  --sl-color-bg-inline-code: #141714;
+  --sl-color-hairline: rgba(236, 235, 229, 0.14);
+  --sl-color-hairline-light: rgba(236, 235, 229, 0.09);
+  --sl-color-text: #ecebe5;
+  --sl-color-text-accent: #df6a45;
+  --sl-color-white: #f4f3ee;
+  --sl-color-black: #090a09;
+
+  --sl-color-accent-low: #35180f;
+  --sl-color-accent: #df6a45;
+  --sl-color-accent-high: #f4c4b4;
+
+  --sl-color-gray-1: #ecebe5;
+  --sl-color-gray-2: #c9cbc5;
+  --sl-color-gray-3: #a0a39c;
+  --sl-color-gray-4: #70746d;
+  --sl-color-gray-5: #3d423d;
+  --sl-color-gray-6: #1a1e1a;
+  --sl-color-gray-7: #111411;
 }
 
-:root[data-theme="light"] {
-  --sl-color-bg: #f4eee1;
-  --sl-color-bg-nav: #f4eee1;
-  --sl-color-bg-sidebar: #ebe3d3;
-  --sl-color-bg-inline-code: #e9dfcc;
-  --sl-color-hairline: #c9bda7;
-  --sl-color-hairline-light: #dcd2bf;
-  --sl-color-text: #172019;
-  --sl-color-text-accent: #9e3517;
-  --sl-color-white: #fbf8f1;
+html {
+  color-scheme: dark;
 }
 
-:root[data-theme="dark"] {
-  --sl-color-bg: #121914;
-  --sl-color-bg-nav: #172019;
-  --sl-color-bg-sidebar: #172019;
-  --sl-color-bg-inline-code: #223027;
-  --sl-color-accent-low: #4a1f12;
-  --sl-color-accent: #e7754b;
-  --sl-color-accent-high: #f7c4af;
-  --sl-color-text-accent: #f7c4af;
-  --sl-color-hairline: #31443a;
-  --sl-color-hairline-light: #24342b;
+/* Keep the site consistently dark and quiet: no theme picker. */
+starlight-theme-select {
+  display: none;
 }
 
 .site-title {
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  letter-spacing: -0.03em;
 }
 
 .sl-markdown-content :is(h1, h2, h3, h4) {
-  letter-spacing: -0.025em;
+  letter-spacing: -0.035em;
+  font-weight: 500;
 }
 
 .sl-markdown-content table {
@@ -53,29 +59,48 @@
   border-inline-start-color: var(--sl-color-accent);
 }
 
-/* Splash hero: warm editorial first impression. */
+/* Splash hero: quiet grid, lots of air. */
 .hero {
   background-image:
-    linear-gradient(to right, color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px),
-    linear-gradient(to bottom, color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px);
-  background-size: 48px 48px;
+    linear-gradient(to right, rgba(236, 235, 229, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(236, 235, 229, 0.05) 1px, transparent 1px);
+  background-size: 72px 72px;
 }
 
 .hero .title {
-  letter-spacing: -0.045em;
+  letter-spacing: -0.055em;
+  font-weight: 500;
+  font-size: clamp(2.6rem, 5vw, 4.4rem) !important;
   text-wrap: balance;
 }
 
+.hero .tagline {
+  color: var(--sl-color-gray-3);
+}
+
+/* Flat, thin-bordered emphasis instead of cards with shadows/rounding. */
 .card {
   border-radius: 0 !important;
-  box-shadow: 4px 4px 0 0 var(--sl-color-hairline) !important;
+  box-shadow: none !important;
+  background-color: var(--sl-color-bg) !important;
+}
+
+.sl-link-card {
+  border-radius: 0 !important;
+  box-shadow: none !important;
 }
 
 .sl-link-card:hover {
   border-color: var(--sl-color-accent) !important;
 }
 
-/* Code blocks inherit our warm dark green instead of pure black. */
-:root[data-theme="dark"] .expressive-code .frame pre {
-  background-color: #172019 !important;
+/* Code frames stay near-black instead of pure black. */
+.expressive-code .frame pre {
+  background-color: #0f110f !important;
+  border: 1px solid rgba(236, 235, 229, 0.1);
+}
+
+/* Make the right-hand "on this page" and sidebar blend into the background. */
+starlight-toc a {
+  letter-spacing: 0;
 }

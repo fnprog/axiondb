@@ -10,7 +10,7 @@ export default defineConfig({
     starlight({
       title: "AxionDB Docs",
       description:
-        "Documentation for AxionDB — an alpha, deterministically tested Rust database engine: SQL, PGWire, local-first sync, search, graph, hybrid analytics, HA and backup.",
+        "Start with one embedded SQL file and add Postgres wire serving, offline-first sync, search, graph, analytics and HA as your product grows — one engine, no rewrite.",
       logo: {
         src: "./src/assets/logo.svg",
         alt: "AxionDB",
@@ -37,7 +37,12 @@ export default defineConfig({
         },
         {
           tag: "meta",
-          attrs: { name: "theme-color", content: "#f4eee1" },
+          attrs: { name: "theme-color", content: "#090a09" },
+        },
+        {
+          tag: "script",
+          content:
+            "try{localStorage.setItem('starlight-theme','dark')}catch{};document.documentElement.dataset.theme='dark';",
         },
       ],
       sidebar: [

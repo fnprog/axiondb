@@ -13,67 +13,104 @@ const repoUrl = "https://github.com/fnprog/axiondb";
 const releasesUrl = `${repoUrl}/releases`;
 const limitationsUrl = `${docsUrl}reference/status/`;
 
-const tickerItems = [
-  "Deterministic simulation testing",
-  "PostgreSQL wire protocol v3",
-  "Embedded Rust · std-only kernel",
-  "Local-first sync",
-  "BM25 + vector + hybrid search",
-  "Property graph + SQL/PGQ",
-  "Synchronous HA + fencing",
-  "Hybrid row / columnar / lakehouse",
-  "Backup · PITR · rekey · DR",
-  "Apache-2.0",
-];
-
 const capabilities = [
   {
     n: "01",
-    title: "One SQL engine, grown in layers",
+    title: "Start as a library. Ship as a server.",
     tags: ["embedded", "server", "pgwire", "sql"],
-    body: "Start with Axion::open in-process. Add PGWire v3, SQL-over-HTTP, Arrow IPC, or the sharded cluster frontend over the same disk engine. Transactions, savepoints, isolation levels, joins, CTEs, windows, set operations, views, triggers, foreign keys, generated columns, rich types, JSONB, and bitemporal history are built in.",
+    body: "Open a local file in Rust and get SQL, transactions, indexes and constraints with no service to run. When your app needs the network, turn on the Postgres wire protocol — the same data is reachable from psql, drivers and SQL-over-HTTP. One engine, one data directory, no export.",
   },
   {
     n: "02",
-    title: "Deterministic from the storage block up",
-    tags: ["SimEnv", "DST", "WAL", "LSM"],
-    body: "The kernel talks to an injectable Environment for time, entropy, files, scheduling, and network. Lawful SimEnv schedules reproduce torn writes, bit-flips, I/O errors, and crashes from a seed. The same seed replays the same history; invariants are asserted inline.",
+    title: "Offline isn't a special case.",
+    tags: ["sync", "E2EE", "TypeScript"],
+    body: "Give users local writes that show up instantly and sync when a connection returns. Query subscriptions, conflict merge strategies, offline pending commits, retries, row-level permissions, schema migrations, end-to-end encryption and a browser client are built into the engine — not bolted on as a second database.",
   },
   {
     n: "03",
-    title: "Local-first sync without a second database",
-    tags: ["sync", "E2EE", "TypeScript"],
-    body: "Query-driven sync with content-addressed shapes, persisted pending commits, HLC transaction ids, idempotent replay, serializable read proofs, RLS policies, migration lenses, field-level E2EE, blind indexes, and multi-authority sharding — with HTTP/WS/SSE transports and a TypeScript client package.",
+    title: "Search, vectors and relationships are part of the query.",
+    tags: ["BM25", "HNSW", "SQL/PGQ"],
+    body: "Full-text search, vector similarity, hybrid ranking, filters, facets and a property graph live next to the rows they describe. Ask for them in SQL or HTTP instead of wiring up a separate search cluster and keeping it in sync by hand.",
   },
   {
     n: "04",
-    title: "Search, vectors, and graph inside SQL",
-    tags: ["BM25", "HNSW", "SQL/PGQ"],
-    body: "Deterministic BM25 with phrase/prefix/trigram boosts, IVF/HNSW-style vector search, hybrid RRF fusion, facets, geo, regex, and filters over SQL tables, files, HTTP, and CLI. The property-graph capability ships CSR adjacency, shortest paths, PageRank, triangles, snapshots, and a bounded SQL/PGQ subset with mutations and transactions.",
+    title: "Queries stay fast as data gets older.",
+    tags: ["HybridTable", "columnar", "lakehouse"],
+    body: "Keep writes in a hot row store, materialize columnar projections for analytics, and tier cold history into a versioned lakehouse. Eligible SQL reads route across the tiers automatically and fall back to rows if a projection is stale or corrupt. You keep writing normal SQL; the engine changes shape underneath.",
   },
   {
     n: "05",
-    title: "One logical table across hot, warm, and cold",
-    tags: ["HybridTable", "columnar", "lakehouse"],
-    body: "HybridTable keeps an authoritative row store hot, materializes checksummed .axcol projections warm, and optionally tiers cold data into a versioned lakehouse with time travel, schema evolution, cache and zone-map pruning. Eligible SQL SELECTs route across tiers automatically with fallback when stale or corrupt.",
+    title: "High availability is a capability, not a rewrite.",
+    tags: ["HA", "backup", "DR", "cluster"],
+    body: "When downtime starts to matter, add synchronous replication with quorum commit, automatic failover, encrypted nodes and read-only standbys. Backup, point-in-time restore and key rotation are part of the same toolchain. The schemas and queries you wrote on day one still apply.",
   },
   {
     n: "06",
-    title: "Availability spine for the day you need it",
-    tags: ["HA", "backup", "DR", "cluster"],
-    body: "Synchronous majority-quorum WAL replication with epoch fencing, fail-closed TLS/mTLS, encrypted HA files, snapshot bootstrap, opt-in election and leases, dynamic membership, and read-only standbys. Backup/PITR/rekey tooling, remote backup DR, and a deterministic multi-Raft sharding simulator round out the operations story.",
+    title: "A serious security surface when you go on the network.",
+    tags: ["SCRAM", "JWT/OIDC", "LDAP", "RLS"],
+    body: "TLS, SCRAM, JWT/OIDC and LDAP login, scoped API keys, role-based access and row-level security are available when you expose the database. Add quotas, audit logs, admin endpoints and encryption at rest with KMS hooks without adopting a new engine.",
   },
   {
     n: "07",
-    title: "Security surface built for real deployments",
-    tags: ["SCRAM", "JWT/OIDC", "LDAP", "RLS"],
-    body: "SCRAM-SHA-256, TLS/mTLS, JWT/OIDC discovery and JWKS, LDAP bind/search with TLS, scoped API keys and tenant tokens, RBAC, claim-bound row-level security, quotas, QoS classes, audit logs, admin HTTP(S) with scoped tokens, rate-limited logins, and XChaCha20-Poly1305 / AES-256-GCM encryption at rest with KMS and rekey workflows.",
+    title: "Your schema, compiled into the design.",
+    tags: ["manifest", "codegen", "advisor"],
+    body: "Describe tables, indexes, projections, policies and retention once. AxionDB compiles the schema into a versioned manifest, typed Rust and validated capability requirements, then recommends layout and index changes from real query workloads. The schema is an artifact you can review, not a pile of runtime guesswork.",
   },
   {
     n: "08",
-    title: "A schema/workload compiler, not just DDL",
-    tags: ["manifest", "codegen", "advisor"],
-    body: "Compile .axion annotations or SQL DDL into a canonical, versioned AxionManifest v1 with layout, index, projection, policy, replication, tiering, and retention descriptors; emit typed Rust through axion-codegen; validate capabilities and profiles; and run durable advisor jobs with query history and migration reporting.",
+    title: "Built to be trusted before it's popular.",
+    tags: ["SimEnv", "DST", "WAL", "LSM"],
+    body: "Crashes, torn writes, bit-flips, network partitions and malformed input are simulated on purpose, from a seed, before release. Decoders are fuzzed, SQL is checked against SQLite, and storage invariants carry proofs. That is the engineering behind the promise: grow without surprises.",
+  },
+];
+
+const evidence = [
+  {
+    label: "Crashes you can replay",
+    body: "Torn writes, corrupted tails, bit-flips and I/O errors are injected on a schedule from a seed. Recovery either holds, or the exact seed becomes a regression test.",
+  },
+  {
+    label: "Networks that misbehave",
+    body: "Partitions, drops, duplicates, delays and reordering across simulated nodes — from storage recovery to Raft, sharding and sync.",
+  },
+  {
+    label: "Garbage input",
+    body: "Fuzzers throw malformed WAL frames, rows, schemas, snapshots, manifests, search segments, Raft messages and sync messages at every decoder. Bad bytes fail closed; they never panic.",
+  },
+  {
+    label: "Answers checked twice",
+    body: "SQL results are compared against SQLite. Sync answers are compared against the authority. Optimizer-on and optimizer-off results must agree. Row, columnar and cold checksums must match.",
+  },
+  {
+    label: "Load, soak & recovery",
+    body: "Postgres wire-protocol load tests, durability sync-policy matrices, mixed soak workloads, and backup → verify → restore drills — bounded CI checks, with their limits stated openly.",
+  },
+  {
+    label: "Proofs & supply chain",
+    body: "Kani proofs for kernel invariants, cargo-deny policy checks, deterministic SBOMs and optional signing hooks for release artifacts.",
+  },
+];
+
+const modes = [
+  {
+    n: "01",
+    title: "Embedded",
+    body: "One file, one API. SQL, transactions and indexes with no server to run.",
+  },
+  {
+    n: "02",
+    title: "Server",
+    body: "Postgres clients connect. HTTP/JSON and Arrow endpoints add programmatic access.",
+  },
+  {
+    n: "03",
+    title: "Replicated",
+    body: "Synchronous replication, failover, encrypted storage, backup and point-in-time restore.",
+  },
+  {
+    n: "04",
+    title: "Cluster",
+    body: "Sharded SQL, cross-shard coordination and online resharding paths.",
   },
 ];
 
@@ -97,137 +134,174 @@ const statusOpen = [
 ---
 
 <Base
-  title="AxionDB — the database built from the simulator outward"
-  description="AxionDB is an alpha, embedded-first Rust database engine with deterministic simulation testing at its kernel: SQL, PGWire serving, local-first sync, search/vector, graph, hybrid analytics, HA and backup as compiled capabilities."
+  title="AxionDB — Start with one file. Grow into the database you need."
+  description="AxionDB starts as a single embedded SQL file and grows with your product: Postgres wire serving, local-first sync, search and vectors, graph, analytics and high availability — compiled in only when you need them."
 >
   <Header />
 
   <main>
     <!-- HERO -->
-    <section class="paper-grid relative overflow-hidden border-b border-ink">
-      <div class="mx-auto grid max-w-7xl gap-12 px-4 pb-16 pt-12 sm:px-6 sm:pb-20 sm:pt-16 lg:grid-cols-12 lg:gap-8 lg:pb-24 lg:pt-20">
-        <div class="relative lg:col-span-7">
-          <div class="flex flex-wrap items-center gap-3">
-            <span class="stamp bg-paper-light px-2.5 py-1.5">Alpha / developer preview</span>
-            <span class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
-              v0.1.0-alpha.1 · Apache-2.0
-            </span>
-          </div>
+    <section class="relative overflow-hidden">
+      <div class="mx-auto grid max-w-6xl gap-14 px-5 pb-20 pt-16 sm:px-8 sm:pb-28 sm:pt-24 lg:grid-cols-[1.15fr_0.85fr] lg:items-center lg:gap-8">
+        <div class="relative z-10">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            <span class="text-accent">●</span> Alpha / developer preview · Apache-2.0
+          </p>
 
-          <h1 class="mt-7 max-w-[12ch] text-[clamp(3.2rem,8.6vw,6.9rem)] font-bold leading-[0.88] tracking-[-0.055em] text-ink">
-            A database built from the <span class="text-vermilion">simulator</span> outward.
+          <h1 class="mt-8 text-[clamp(2.9rem,5vw,4.4rem)] font-medium leading-[1.02] tracking-[-0.055em]">
+            <span class="block text-muted">Start with one file.</span>
+            <span class="mt-2 block text-ink">Grow into whatever you need.</span>
           </h1>
 
-          <p class="mt-7 max-w-xl text-lg leading-relaxed text-ink-soft sm:text-xl">
-            AxionDB is an embedded-first Rust engine where deterministic simulation testing is the
-            kernel — not an afterthought. Start with SQL, then turn on PGWire serving, local-first
-            sync, analytics, search, vector, graph, and HA as compiled capabilities.
+          <p class="mt-8 max-w-xl text-lg leading-relaxed text-muted sm:text-xl">
+            Most databases make you choose your architecture before you know the problem: an
+            embedded library that hits a wall, or a server stack you have to run from day one.
+            AxionDB starts as one embedded SQL file and grows with you — Postgres wire serving,
+            offline-first sync, search, analytics, high availability — turned on only when your
+            app actually needs them. Same engine. Same data. No rewrite.
           </p>
 
-          <div class="mt-8 flex flex-wrap items-center gap-3">
+          <div class="mt-9 flex flex-wrap items-center gap-3">
             <a
               href={docsUrl}
-              class="inline-flex items-center gap-2 border border-ink bg-ink px-5 py-3 text-sm font-semibold text-paper ink-shadow-sm transition-transform hover:-translate-x-0.5 hover:-translate-y-0.5"
+              class="inline-flex items-center gap-2 bg-ink px-5 py-3 text-sm font-medium text-bg transition-opacity hover:opacity-85"
             >
-              Read the docs <span aria-hidden="true">→</span>
+              Get started <span aria-hidden="true">→</span>
             </a>
             <a
-              href="#quickstart"
-              class="inline-flex items-center gap-2 border border-ink bg-paper-light px-5 py-3 text-sm font-semibold text-ink transition-colors hover:bg-paper-deep"
+              href="#capabilities"
+              class="inline-flex items-center gap-2 border border-line-strong px-5 py-3 text-sm font-medium text-ink transition-colors hover:border-ink"
             >
-              Quickstart
+              See how it adapts
             </a>
             <a
+              class="px-2 py-3 font-mono text-[11px] uppercase tracking-[0.12em] text-accent transition-colors hover:text-ink"
               href={repoUrl}
-              class="inline-flex items-center gap-2 px-2 py-3 text-sm font-semibold text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark"
             >
-              GitHub <span aria-hidden="true">↗</span>
+              GitHub ↗
             </a>
           </div>
 
-          <div class="mt-10 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
-            <span>std-only kernel</span>
-            <span class="text-rule-dark">/</span>
-            <span>seed-reproducible crashes</span>
-            <span class="text-rule-dark">/</span>
-            <span>fails closed by default</span>
-          </div>
+          <p class="mt-8 max-w-xl text-xs leading-relaxed text-faint">
+            Early software, stated plainly:{" "}
+            <a
+              class="underline decoration-line-strong underline-offset-4 transition-colors hover:text-muted hover:decoration-accent"
+              href={limitationsUrl}
+            >
+              read what works and what is still open
+            </a>
+            .
+          </p>
         </div>
 
-        <div class="relative lg:col-span-5">
-          <div class="mb-3 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
-            <span>Fig. 01 — crash replay</span>
-            <span>deterministic / replayable</span>
-          </div>
-          <SimTerminal client:visible />
-          <p class="mt-4 max-w-md border-l-2 border-vermilion pl-3 text-xs leading-relaxed text-ink-soft">
-            A real <code class="font-mono">axion sim</code> run from the repository: 100,000
-            operations, 13,102 injected crashes, 3,270 torn writes and 1,013 corrupted tails
-            recovered. Try another seed yourself — same seed, same schedule.
-          </p>
+        <!-- Calm capability map -->
+        <div class="relative hidden items-center justify-center lg:flex">
+          <svg
+            viewBox="0 0 520 520"
+            class="h-auto w-full max-w-[470px]"
+            role="img"
+            aria-label="One AxionDB engine with optional capabilities around it: embedded, server, search, graph, analytics, high availability, backup and sync."
+          >
+            <g fill="none" stroke="#ecebe5" stroke-opacity="0.1" stroke-width="1">
+              <circle cx="260" cy="260" r="212" stroke-dasharray="2 8" />
+              <circle cx="260" cy="260" r="150" />
+              <circle cx="260" cy="260" r="88" stroke-dasharray="2 8" />
+              <line x1="260" y1="48" x2="260" y2="472" />
+              <line x1="48" y1="260" x2="472" y2="260" />
+              <line x1="110" y1="110" x2="410" y2="410" stroke-opacity="0.06" />
+              <line x1="410" y1="110" x2="110" y2="410" stroke-opacity="0.06" />
+            </g>
+
+            <g stroke="#ecebe5" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 6">
+              <line x1="260" y1="260" x2="260" y2="76" />
+              <line x1="260" y1="260" x2="390" y2="130" />
+              <line x1="260" y1="260" x2="444" y2="260" />
+              <line x1="260" y1="260" x2="390" y2="390" />
+              <line x1="260" y1="260" x2="260" y2="444" />
+              <line x1="260" y1="260" x2="130" y2="390" />
+              <line x1="260" y1="260" x2="76" y2="260" />
+              <line x1="260" y1="260" x2="130" y2="130" />
+            </g>
+
+            <circle cx="260" cy="260" r="4" fill="#df6a45" />
+            <text x="260" y="286" text-anchor="middle" fill="#ecebe5" font-family="JetBrains Mono Variable, monospace" font-size="11" letter-spacing="1.5">
+              ONE ENGINE
+            </text>
+            <text x="260" y="303" text-anchor="middle" fill="#70746d" font-family="JetBrains Mono Variable, monospace" font-size="9" letter-spacing="1.2">
+              CAPABILITIES ON DEMAND
+            </text>
+
+            <g font-family="JetBrains Mono Variable, monospace" font-size="10" letter-spacing="1.2" fill="#a0a39c">
+              <circle cx="260" cy="76" r="3" fill="#a0a39c" />
+              <text x="260" y="58" text-anchor="middle">SERVER</text>
+
+              <circle cx="390" cy="130" r="3" fill="#a0a39c" />
+              <text x="400" y="122" text-anchor="start">SEARCH</text>
+
+              <circle cx="444" cy="260" r="3" fill="#a0a39c" />
+              <text x="455" y="264" text-anchor="start">GRAPH</text>
+
+              <circle cx="390" cy="390" r="3" fill="#a0a39c" />
+              <text x="400" y="410" text-anchor="start">ANALYTICS</text>
+
+              <circle cx="260" cy="444" r="3" fill="#a0a39c" />
+              <text x="260" y="466" text-anchor="middle">HA</text>
+
+              <circle cx="130" cy="390" r="3" fill="#a0a39c" />
+              <text x="120" y="410" text-anchor="end">BACKUP</text>
+
+              <circle cx="76" cy="260" r="3" fill="#a0a39c" />
+              <text x="65" y="264" text-anchor="end">SYNC</text>
+
+              <circle cx="130" cy="130" r="3" fill="#a0a39c" />
+              <text x="120" y="122" text-anchor="end">EMBEDDED</text>
+            </g>
+          </svg>
         </div>
       </div>
     </section>
 
-    <!-- TICKER -->
-    <div class="overflow-hidden border-b border-ink bg-paper-deep py-2.5" aria-hidden="true">
-      <div class="ticker font-mono text-[11px] uppercase tracking-[0.14em] text-ink-soft">
-        {[0, 1].map((copy) => (
-          <div class="flex shrink-0 items-center" aria-hidden={copy === 1 ? "true" : undefined}>
-            {tickerItems.map((item) => (
-              <span class="flex shrink-0 items-center">
-                <span class="px-4">{item}</span>
-                <span class="text-vermilion">✳</span>
-              </span>
-            ))}
+    <!-- PROBLEM -->
+    <section class="border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
+        <div class="grid gap-10 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            01 / The problem
+          </p>
+          <div>
+            <h2 class="max-w-3xl text-[clamp(2rem,4.5vw,3.7rem)] font-medium leading-[1.02] tracking-[-0.045em]">
+              You shouldn't have to bet on your final architecture on day one.
+            </h2>
+            <div class="mt-8 grid max-w-4xl gap-6 text-base leading-relaxed text-muted md:grid-cols-2">
+              <p>
+                Embedded is fast to start — until you need a server, sync, search, analytics or a
+                failover plan. Then you are running four more systems and keeping them in sync.
+              </p>
+              <p>
+                AxionDB flips the order: start with the simplest thing that works, then turn on
+                capabilities as your needs arrive. Same engine, same data, same SQL.
+              </p>
+            </div>
           </div>
-        ))}
-      </div>
-    </div>
+        </div>
 
-    <!-- THESIS -->
-    <section class="border-b border-ink bg-paper-light">
-      <div class="mx-auto grid max-w-7xl gap-10 px-4 py-16 sm:px-6 sm:py-20 lg:grid-cols-12 lg:gap-8">
-        <div class="lg:col-span-3">
-          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
-            01 / The idea
-          </p>
-        </div>
-        <div class="lg:col-span-6">
-          <h2 class="max-w-3xl text-[clamp(2.2rem,5vw,4.2rem)] font-bold leading-[0.94] tracking-[-0.045em]">
-            SQLite-like simplicity. A full database surface area. Failures simulated before they ship.
-          </h2>
-        </div>
-        <div class="lg:col-span-3">
-          <p class="text-base leading-relaxed text-ink-soft">
-            Most databases bolt reliability on at the edge. AxionDB starts with an injectable
-            storage, clock, entropy, scheduler, and network layer, then grows the engine on top.
-          </p>
-          <p class="mt-4 text-base leading-relaxed text-ink-soft">
-            Every capability is a crate and a profile gate. If a feature is not compiled or a
-            boundary is misconfigured, the process refuses to start.
-          </p>
-        </div>
-      </div>
-
-      <div class="border-t border-ink">
-        <div class="mx-auto grid max-w-7xl divide-y divide-rule px-4 sm:px-6 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
-          <div class="py-8 lg:pr-8">
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Kernel rule</p>
-            <p class="mt-3 font-display text-2xl font-bold leading-tight">
-              No hidden time, entropy, I/O, or async runtime in kernel code.
+        <div class="mt-16 grid border-t border-line md:grid-cols-3 md:divide-x md:divide-line">
+          <div class="py-7 md:pr-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.15em] text-faint">Start embedded</p>
+            <p class="mt-3 max-w-xs text-xl leading-snug tracking-[-0.02em] text-ink">
+              One file on disk. SQL, transactions, indexes. No service to run.
             </p>
           </div>
-          <div class="py-8 lg:px-8">
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Failure model</p>
-            <p class="mt-3 font-display text-2xl font-bold leading-tight">
-              Torn writes, crashes, partitions, drops and bit-flips are first-class test inputs.
+          <div class="border-t border-line py-7 md:border-t-0 md:px-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.15em] text-faint">Turn on what you need</p>
+            <p class="mt-3 max-w-xs text-xl leading-snug tracking-[-0.02em] text-ink">
+              A Postgres wire server. Offline sync. Search. Analytics. High availability.
             </p>
           </div>
-          <div class="py-8 lg:pl-8">
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Boundary model</p>
-            <p class="mt-3 font-display text-2xl font-bold leading-tight">
-              Capabilities compile in or fail closed. Optional stacks never leak into the kernel.
+          <div class="border-t border-line py-7 md:border-t-0 md:pl-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.15em] text-faint">Keep one source of truth</p>
+            <p class="mt-3 max-w-xs text-xl leading-snug tracking-[-0.02em] text-ink">
+              Capabilities compile into one process over one engine. No re-import, no rewrite.
             </p>
           </div>
         </div>
@@ -235,143 +309,96 @@ const statusOpen = [
     </section>
 
     <!-- VERIFICATION -->
-    <section id="verification" class="scroll-mt-24 border-b border-ink bg-moss-dark text-paper">
-      <div class="mx-auto grid max-w-7xl gap-12 px-4 py-16 sm:px-6 sm:py-24 lg:grid-cols-12 lg:gap-8">
-        <div class="lg:col-span-5">
-          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-gold">
-            02 / Verification
+    <section id="verification" class="scroll-mt-20 border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
+        <div class="grid gap-10 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            02 / Why trust it
           </p>
-          <h2 class="mt-5 text-[clamp(2.4rem,5.5vw,4.8rem)] font-bold leading-[0.92] tracking-[-0.045em] text-paper">
-            Failures belong in the test schedule, not in an incident channel.
-          </h2>
-          <p class="mt-6 max-w-lg text-base leading-relaxed text-paper/70">
-            Reliability claims need evidence, not adjectives. AxionDB carries a layered evidence
-            battery across storage, network, SQL, protocols, sync and edge inputs — and its docs
-            state where that evidence ends.
-          </p>
-          <div class="mt-8 border border-paper/20 bg-black/15 p-5">
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-gold">No fake badges</p>
-            <p class="mt-2 text-sm leading-relaxed text-paper/65">
-              This is alpha software. Deterministic tests are not an external security audit or a
-              certification. There is no FIPS 140 certification, no promise of 24/7 support, and
-              no claim that every listed capability is production-grade today.
+          <div>
+            <h2 class="max-w-3xl text-[clamp(2rem,4.5vw,3.7rem)] font-medium leading-[1.02] tracking-[-0.045em]">
+              We break it on purpose, so you don't find out the hard way.
+            </h2>
+            <p class="mt-6 max-w-2xl text-base leading-relaxed text-muted">
+              Databases fail in ugly ways: a half-written page after a power cut, a dropped packet
+              during failover, a decoder fed garbage. AxionDB treats those as test inputs. Storage,
+              network, clock and entropy are injectable, so an entire failure schedule replays from
+              a single seed.
             </p>
           </div>
         </div>
 
-        <div class="lg:col-span-7 lg:pt-10">
-          <dl class="divide-y divide-paper/15 border-y border-paper/15">
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Deterministic simulator</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                SimEnv and SimNetwork inject crashes, torn writes, bit-flips, I/O errors, packet
-                loss, duplication, reordering, partitions and asymmetric links under a seed.
-              </dd>
-            </div>
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Crash &amp; recovery DST</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                WAL torn-tail truncation, LSM/journal crash recovery, checkpoint/PITR replay,
-                per-seed regression tests and a 100,000+ operation CLI simulator schedule.
-              </dd>
-            </div>
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Decoder fuzzing</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                Malformed WAL frames, row/schema bytes, snapshots, LSM manifests/SSTs, .axcol
-                segments, Raft messages and sync wire fixtures are rejected without panics.
-              </dd>
-            </div>
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Differential oracles</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                SQL results compared against SQLite through a Python harness; sync local-query
-                evaluation compared against authority output; optimizer-on vs optimizer-off checks.
-              </dd>
-            </div>
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Load, soak, durability</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                PGWire loadtest workloads, sync-policy durability matrices, embedded mixed soak
-                scripts, online backup/verify/restore drills and nightly multi-seed simulations in CI.
-              </dd>
-            </div>
-            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
-              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Proof &amp; supply chain</dt>
-              <dd class="text-sm leading-relaxed text-paper/75">
-                Kani proofs for kernel invariants, cargo-deny policy checks, deterministic
-                CycloneDX SBOM generation and optional detached release signing hooks.
-              </dd>
-            </div>
+        <div class="mt-14 grid gap-12 lg:grid-cols-2 lg:gap-16">
+          <dl class="divide-y divide-line border-t border-line">
+            {evidence.map((item) => (
+              <div class="grid gap-2 py-5 sm:grid-cols-[180px_1fr] sm:gap-6">
+                <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-ink">{item.label}</dt>
+                <dd class="text-sm leading-relaxed text-muted">{item.body}</dd>
+              </div>
+            ))}
           </dl>
-          <p class="mt-5 font-mono text-[10px] uppercase tracking-[0.12em] text-paper/40">
-            Details, exact counts and caveats: docs → testing &amp; benchmarks
-          </p>
+
+          <div>
+            <SimTerminal client:visible />
+            <p class="mt-6 max-w-lg border-l border-line-strong pl-4 text-xs leading-relaxed text-faint">
+              <span class="text-muted">No fake badges.</span> This is alpha software. Passing
+              deterministic tests is not an external security audit or a certification. There is no
+              FIPS 140 certification, no 24/7 support promise, and no claim that every capability is
+              production-grade today.
+            </p>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- CAPABILITIES -->
-    <section id="capabilities" class="scroll-mt-24 border-b border-ink">
-      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
-        <div class="grid gap-6 lg:grid-cols-12 lg:items-end">
-          <div class="lg:col-span-3">
-            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
-              03 / Capabilities
-            </p>
-          </div>
-          <div class="lg:col-span-6">
-            <h2 class="text-[clamp(2.3rem,5vw,4.3rem)] font-bold leading-[0.93] tracking-[-0.045em]">
-              One engine that grows with the problem.
+    <section id="capabilities" class="scroll-mt-20 border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
+        <div class="grid gap-10 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            03 / Capabilities
+          </p>
+          <div class="grid gap-6 md:grid-cols-[1.1fr_0.9fr] md:items-end">
+            <h2 class="text-[clamp(2rem,4.5vw,3.7rem)] font-medium leading-[1.02] tracking-[-0.045em]">
+              Pick your shape. Keep the same engine.
             </h2>
-          </div>
-          <div class="lg:col-span-3">
-            <p class="text-base leading-relaxed text-ink-soft">
-              Each row below is a real crate or capability surface in this repository. The docs
-              site covers the exact SQL, config, CLI and limits.
+            <p class="max-w-md text-base leading-relaxed text-muted">
+              Each capability below can be left out at the start and turned on when your app
+              needs it. The data, queries and schemas you already have stay put.
             </p>
           </div>
         </div>
 
-        <div class="mt-12 border-t border-ink">
-          {capabilities.map((cap, index) => (
-            <article
-              class:list={[
-                "group grid gap-4 border-b border-ink px-1 py-8 transition-colors hover:bg-paper-light sm:gap-6 sm:px-3 md:grid-cols-[64px_1.05fr_1.5fr] md:items-start",
-                index % 2 === 1 ? "bg-paper-light/45" : "",
-              ]}
-            >
-              <div class="font-mono text-sm font-semibold text-vermilion-dark">{cap.n}</div>
+        <div class="mt-14 border-t border-line">
+          {capabilities.map((cap) => (
+            <article class="grid gap-4 border-b border-line py-8 md:grid-cols-[52px_1.05fr_1.4fr] md:gap-6">
+              <div class="font-mono text-[11px] text-faint">{cap.n}</div>
               <div>
-                <h3 class="max-w-md text-2xl font-bold leading-[1.05] tracking-[-0.025em] sm:text-3xl">
+                <h3 class="max-w-md text-xl font-medium leading-snug tracking-[-0.025em] text-ink sm:text-2xl">
                   {cap.title}
                 </h3>
-                <div class="mt-3 flex flex-wrap gap-1.5">
-                  {cap.tags.map((tag) => (
-                    <span class="border border-rule-dark px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.08em] text-ink-faint">
-                      {tag}
-                    </span>
-                  ))}
-                </div>
+                <p class="mt-3 font-mono text-[10px] uppercase tracking-[0.1em] text-faint">
+                  {cap.tags.join(" · ")}
+                </p>
               </div>
-              <p class="max-w-2xl text-[15px] leading-relaxed text-ink-soft">{cap.body}</p>
+              <p class="max-w-2xl text-[15px] leading-relaxed text-muted">{cap.body}</p>
             </article>
           ))}
         </div>
 
         <div class="mt-16">
-          <div class="mb-5 flex flex-wrap items-end justify-between gap-4">
+          <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
             <div>
-              <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
-                Try the profile gate
+              <p class="font-mono text-[10px] uppercase tracking-[0.15em] text-faint">
+                Try it: compose your database
               </p>
-              <h3 class="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                Build your own axion serve command
+              <h3 class="mt-2 text-2xl font-medium tracking-[-0.03em]">
+                Toggle what your app needs right now
               </h3>
             </div>
             <a
               href={`${docsUrl}reference/cli/`}
-              class="font-mono text-[11px] uppercase tracking-[0.12em] text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark"
+              class="font-mono text-[11px] uppercase tracking-[0.12em] text-muted transition-colors hover:text-ink"
             >
               Full CLI reference →
             </a>
@@ -381,29 +408,30 @@ const statusOpen = [
       </div>
     </section>
 
-    <!-- MODES BAND -->
-    <section class="border-b border-ink bg-ink text-paper">
-      <div class="mx-auto max-w-7xl px-4 py-12 sm:px-6 sm:py-16">
-        <div class="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-          <h2 class="max-w-xl text-[clamp(2rem,4vw,3.4rem)] font-bold leading-[0.95] tracking-[-0.04em]">
-            From one embedded file to a replicated cluster.
-          </h2>
-          <p class="max-w-sm text-sm leading-relaxed text-paper/60">
-            Same conceptual model, different compiled surface. Nothing is silently downgraded —
-            consistency and durability choices are documented per mode.
+    <!-- SHAPES -->
+    <section class="border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-24">
+        <div class="grid gap-8 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            Same engine, four shapes
           </p>
+          <div>
+            <h2 class="max-w-2xl text-[clamp(1.8rem,3.8vw,3rem)] font-medium leading-[1.05] tracking-[-0.04em]">
+              From one file on your laptop to a replicated cluster.
+            </h2>
+            <p class="mt-5 max-w-lg text-base leading-relaxed text-muted">
+              Same data model. Same SQL. Capabilities that turn on as your needs change — not a
+              new database for every stage of the product.
+            </p>
+          </div>
         </div>
-        <ol class="mt-10 grid gap-px border border-paper/20 bg-paper/20 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            ["01", "Embedded", "axion::open — SQL, MVCC, WAL/LSM, bitemporal, sync primitives"],
-            ["02", "Server", "PGWire v3 + SQL HTTP + admin + optional analytics/sync over one engine"],
-            ["03", "Replicated", "Synchronous HA quorum, fencing, standby reads, backup/PITR/DR"],
-            ["04", "Cluster", "Sharded SQL HTTP, multi-Raft simulation, cross-shard coordination"],
-          ].map(([n, title, body]) => (
-            <li class="bg-ink p-5">
-              <span class="font-mono text-[10px] tracking-[0.14em] text-vermilion">{n}</span>
-              <h3 class="mt-3 font-display text-2xl font-bold">{title}</h3>
-              <p class="mt-2 text-sm leading-relaxed text-paper/60">{body}</p>
+
+        <ol class="mt-12 grid gap-x-8 gap-y-8 border-t border-line pt-8 sm:grid-cols-2 lg:grid-cols-4">
+          {modes.map((mode) => (
+            <li>
+              <span class="font-mono text-[10px] tracking-[0.14em] text-faint">{mode.n}</span>
+              <h3 class="mt-2 text-xl font-medium tracking-[-0.02em] text-ink">{mode.title}</h3>
+              <p class="mt-2 text-sm leading-relaxed text-muted">{mode.body}</p>
             </li>
           ))}
         </ol>
@@ -411,119 +439,123 @@ const statusOpen = [
     </section>
 
     <!-- QUICKSTART -->
-    <section id="quickstart" class="scroll-mt-24 border-b border-ink paper-grid-fine">
-      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
-        <div class="grid gap-8 lg:grid-cols-12">
-          <div class="lg:col-span-4">
-            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
-              04 / Quickstart
-            </p>
-            <h2 class="mt-5 text-[clamp(2.4rem,5vw,4.4rem)] font-bold leading-[0.92] tracking-[-0.045em]">
+    <section id="quickstart" class="scroll-mt-20 border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
+        <div class="grid gap-10 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            04 / Quickstart
+          </p>
+          <div>
+            <h2 class="max-w-2xl text-[clamp(2rem,4.5vw,3.7rem)] font-medium leading-[1.02] tracking-[-0.045em]">
               Start in minutes. Read the fine print.
             </h2>
-            <p class="mt-5 text-base leading-relaxed text-ink-soft">
-              Build from source today, or grab the latest Linux archive from GitHub Releases.
-              For TLS, auth, encrypted storage and HA, follow the production runbook instead of
+            <p class="mt-6 max-w-2xl text-base leading-relaxed text-muted">
+              Build from source today, or grab the latest Linux archive from GitHub Releases. For
+              TLS, auth, encrypted storage and HA, follow the production runbook instead of
               exposing the loopback examples.
             </p>
-            <div class="mt-7 flex flex-wrap gap-x-5 gap-y-2 text-sm font-semibold">
-              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={`${docsUrl}start/quickstart/`}>
-                Full quickstart
+            <div class="mt-6 flex flex-wrap gap-x-5 gap-y-2 font-mono text-[11px] uppercase tracking-[0.1em]">
+              <a class="text-muted transition-colors hover:text-ink" href={`${docsUrl}start/quickstart/`}>
+                Full quickstart ↗
               </a>
-              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={`${docsUrl}start/install/`}>
-                Install &amp; deploy
+              <a class="text-muted transition-colors hover:text-ink" href={`${docsUrl}start/install/`}>
+                Install &amp; deploy ↗
               </a>
-              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={releasesUrl}>
-                Downloads
+              <a class="text-muted transition-colors hover:text-ink" href={releasesUrl}>
+                Downloads ↗
               </a>
             </div>
           </div>
-          <div class="min-w-0 lg:col-span-8">
-            <CommandDeck client:visible />
-          </div>
+        </div>
+
+        <div class="mt-12">
+          <CommandDeck client:visible />
         </div>
       </div>
     </section>
 
     <!-- STATUS -->
-    <section id="status" class="scroll-mt-24 border-b border-ink bg-paper-deep">
-      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
-        <div class="grid gap-8 lg:grid-cols-12">
-          <div class="lg:col-span-4">
-            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
-              05 / Status
-            </p>
-            <h2 class="mt-5 text-[clamp(2.5rem,5.5vw,4.8rem)] font-bold leading-[0.9] tracking-[-0.05em]">
+    <section id="status" class="scroll-mt-20 border-t border-line">
+      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
+        <div class="grid gap-10 lg:grid-cols-[180px_1fr]">
+          <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">
+            05 / Status
+          </p>
+          <div class="grid gap-6 md:grid-cols-[1.1fr_0.9fr] md:items-end">
+            <h2 class="text-[clamp(2rem,4.5vw,3.7rem)] font-medium leading-[1.02] tracking-[-0.045em]">
               Alpha, and honest about it.
             </h2>
-            <p class="mt-5 max-w-md text-base leading-relaxed text-ink-soft">
-              We would rather you know the edges before you trust it with data. Everything here is
-              the current snapshot of a fast-moving developer preview.
-            </p>
-            <a
-              href={limitationsUrl}
-              class="mt-7 inline-flex items-center gap-2 border border-ink bg-paper-light px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-ink hover:text-paper"
-            >
-              Read full status &amp; limitations <span aria-hidden="true">→</span>
-            </a>
-          </div>
-
-          <div class="grid gap-8 lg:col-span-8 md:grid-cols-2">
-            <div class="border-t-2 border-moss pt-5">
-              <h3 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-moss">
-                Ready to try today
-              </h3>
-              <ul class="mt-4 space-y-3">
-                {statusReady.map((item) => (
-                  <li class="flex gap-3 text-sm leading-relaxed text-ink-soft">
-                    <span class="mt-0.5 font-mono text-moss" aria-hidden="true">+</span>
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div class="border-t-2 border-vermilion pt-5">
-              <h3 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-vermilion-dark">
-                Still open / not production-proven
-              </h3>
-              <ul class="mt-4 space-y-3">
-                {statusOpen.map((item) => (
-                  <li class="flex gap-3 text-sm leading-relaxed text-ink-soft">
-                    <span class="mt-0.5 font-mono text-vermilion-dark" aria-hidden="true">−</span>
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
+            <div>
+              <p class="max-w-md text-base leading-relaxed text-muted">
+                We would rather earn trust than oversell. Here is what you can try today — and
+                exactly where the edges still are. No production-readiness claims until the
+                evidence is there.
+              </p>
+              <a
+                href={limitationsUrl}
+                class="mt-5 inline-flex font-mono text-[11px] uppercase tracking-[0.1em] text-muted transition-colors hover:text-ink"
+              >
+                Full status &amp; limitations →
+              </a>
             </div>
           </div>
         </div>
 
-        <div class="mt-14 grid gap-4 border-t border-rule-dark pt-8 sm:grid-cols-3">
+        <div class="mt-14 grid gap-10 border-t border-line pt-10 md:grid-cols-2 md:gap-16">
           <div>
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Next architecture plan</p>
+            <h3 class="font-mono text-[11px] uppercase tracking-[0.14em] text-ink">
+              Ready to try today
+            </h3>
+            <ul class="mt-5 space-y-3.5">
+              {statusReady.map((item) => (
+                <li class="flex gap-3 text-sm leading-relaxed text-muted">
+                  <span class="mt-0.5 font-mono text-accent" aria-hidden="true">+</span>
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <h3 class="font-mono text-[11px] uppercase tracking-[0.14em] text-ink">
+              Still open / not production-proven
+            </h3>
+            <ul class="mt-5 space-y-3.5">
+              {statusOpen.map((item) => (
+                <li class="flex gap-3 text-sm leading-relaxed text-muted">
+                  <span class="mt-0.5 font-mono text-faint" aria-hidden="true">−</span>
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+
+        <div class="mt-14 grid gap-8 border-t border-line pt-8 sm:grid-cols-3">
+          <div>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-faint">Next architecture plan</p>
             <a
-              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              class="mt-2 block text-sm text-muted underline decoration-line underline-offset-4 transition-colors hover:text-ink hover:decoration-accent"
               href={`${repoUrl}/blob/main/docs/adaptive-plan.md`}
             >
-              Read docs/adaptive-plan.md →
+              Read docs/adaptive-plan.md ↗
             </a>
           </div>
           <div>
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Security disclosure</p>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-faint">Security disclosure</p>
             <a
-              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              class="mt-2 block text-sm text-muted underline decoration-line underline-offset-4 transition-colors hover:text-ink hover:decoration-accent"
               href={`${repoUrl}/blob/main/SECURITY.md`}
             >
-              Report vulnerabilities privately →
+              Report vulnerabilities privately ↗
             </a>
           </div>
           <div>
-            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Open source</p>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-faint">Open source</p>
             <a
-              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              class="mt-2 block text-sm text-muted underline decoration-line underline-offset-4 transition-colors hover:text-ink hover:decoration-accent"
               href={`${repoUrl}/blob/main/CONTRIBUTING.md`}
             >
-              Contribute under Apache-2.0 →
+              Contribute under Apache-2.0 ↗
             </a>
           </div>
         </div>

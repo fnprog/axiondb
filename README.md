@@ -8,7 +8,9 @@
 
 **Website:** <https://fnprog.github.io/axiondb/> · **Documentation:** <https://fnprog.github.io/axiondb/docs/> · **Releases:** <https://github.com/fnprog/axiondb/releases>
 
-A modular, deterministically tested Rust database engine built from the simulator outward.
+One database that starts as a single embedded file and grows with your needs — SQL server,
+local-first sync, search and vectors, graph, analytics and high availability as compiled
+capabilities, verified in deterministic simulation.
 
 > [!WARNING]
 > **AxionDB is alpha / developer-preview software.** Do not use it as the only copy of

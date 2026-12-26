@@ -5,61 +5,26 @@ const docsUrl = `${base}docs/`;
 const year = new Date().getFullYear();
 ---
 
-<footer class="border-t border-ink bg-moss-dark text-paper">
-  <div class="mx-auto grid max-w-7xl gap-10 px-4 py-14 sm:px-6 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
-    <div>
-      <div class="flex items-center gap-3">
-        <svg viewBox="0 0 64 64" class="h-9 w-9 border border-paper/30" aria-hidden="true">
-          <rect width="64" height="64" fill="#f4eee1" />
-          <path d="M14 48 L32 14 L50 48" stroke="#172019" stroke-width="6" fill="none" />
-          <rect x="26" y="35" width="20" height="6" fill="#c84a25" />
-        </svg>
-        <span class="font-display text-xl font-bold">AxionDB</span>
-      </div>
-      <p class="mt-4 max-w-sm text-sm leading-relaxed text-paper/70">
-        An embedded-first, deterministically tested Rust database engine. Alpha software,
-        built in the open under Apache-2.0.
-      </p>
-      <p class="mt-5 font-mono text-[11px] uppercase tracking-[0.14em] text-paper/45">
-        Simulate first. Commit second.
-      </p>
+<footer class="border-t border-line">
+  <div class="mx-auto flex max-w-6xl flex-col gap-5 px-5 py-10 sm:px-8 md:flex-row md:items-center md:justify-between">
+    <div class="flex items-center gap-3">
+      <svg viewBox="0 0 64 64" class="h-5 w-5" aria-hidden="true">
+        <rect width="64" height="64" fill="#ecebe5" />
+        <path d="M14 48 L32 14 L50 48" stroke="#090a09" stroke-width="6" fill="none" />
+        <rect x="26" y="35" width="20" height="6" fill="#df6a45" />
+      </svg>
+      <span class="font-mono text-[11px] uppercase tracking-[0.14em] text-faint">
+        AxionDB · alpha / developer preview · Apache-2.0
+      </span>
     </div>
 
-    <div>
-      <h2 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-gold">Product</h2>
-      <ul class="mt-4 space-y-2.5 text-sm text-paper/75">
-        <li><a class="hover:text-paper hover:underline" href="#capabilities">Capabilities</a></li>
-        <li><a class="hover:text-paper hover:underline" href="#verification">Deterministic testing</a></li>
-        <li><a class="hover:text-paper hover:underline" href="#quickstart">Quickstart</a></li>
-        <li><a class="hover:text-paper hover:underline" href="#status">Alpha status</a></li>
-      </ul>
-    </div>
-
-    <div>
-      <h2 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-gold">Resources</h2>
-      <ul class="mt-4 space-y-2.5 text-sm text-paper/75">
-        <li><a class="hover:text-paper hover:underline" href={docsUrl}>Documentation</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/releases">Releases</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/tree/main/examples">Examples</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/blob/main/docs/adaptive-plan.md">Architecture plan</a></li>
-      </ul>
-    </div>
-
-    <div>
-      <h2 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-gold">Project</h2>
-      <ul class="mt-4 space-y-2.5 text-sm text-paper/75">
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb">GitHub</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/blob/main/CONTRIBUTING.md">Contributing</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/blob/main/SECURITY.md">Security policy</a></li>
-        <li><a class="hover:text-paper hover:underline" href="https://github.com/fnprog/axiondb/blob/main/LICENSE">Apache-2.0 license</a></li>
-      </ul>
-    </div>
-  </div>
-
-  <div class="border-t border-paper/15">
-    <div class="mx-auto flex max-w-7xl flex-col justify-between gap-3 px-4 py-6 font-mono text-[11px] uppercase tracking-[0.12em] text-paper/45 sm:flex-row sm:px-6">
-      <span>© {year} AxionDB contributors · Apache-2.0</span>
-      <span>Alpha / developer preview · Not production-ready yet</span>
-    </div>
+    <nav class="flex flex-wrap gap-x-5 gap-y-2 font-mono text-[11px] uppercase tracking-[0.12em] text-faint" aria-label="Footer">
+      <a class="transition-colors hover:text-ink" href={docsUrl}>Docs</a>
+      <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb">GitHub</a>
+      <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/releases">Releases</a>
+      <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/blob/main/LICENSE">License</a>
+      <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/blob/main/SECURITY.md">Security</a>
+      <span class="text-faint/70">© {year}</span>
+    </nav>
   </div>
 </footer>

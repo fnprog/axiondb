@@ -28,8 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   {
     id: "server",
     label: "Server + psql",
-    kicker: "02 · PGWire",
-    note: "From the repository root. This loopback example is plaintext and unauthenticated; for production use the strict JSON config with TLS and auth in the deployment docs.",
+    kicker: "02 · PostgreSQL wire",
+    note: "From the repository root. This loopback example is plaintext and unauthenticated; for production, use the strict JSON config with TLS and auth in the deployment docs.",
     code: `# terminal 1 — start a local PGWire + SQL HTTP server
 cargo run -p axion-cli -- serve \\
   --addr 127.0.0.1:5432 \\
@@ -48,7 +48,7 @@ psql "host=127.0.0.1 port=5432" \\
   {
     id: "sim",
     label: "Simulator",
-    kicker: "03 · DST",
+    kicker: "03 · Deterministic tests",
     note: "Replay a deterministic crash-recovery schedule: 100,000 operations, injected crashes, torn writes, corrupted tails, and I/O errors. Same seed, same counts every time.",
     code: `cargo run -p axion-cli -- sim --cycles 100000 --seed 42
 
@@ -88,9 +88,9 @@ export default function CommandDeck() {
   }
 
   return (
-    <div className="border border-ink bg-paper-light ink-shadow">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ink bg-paper-deep px-4 py-3 sm:px-5">
-        <div className="flex flex-wrap gap-2" role="tablist" aria-label="Quickstart recipes">
+    <div className="border border-line">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line px-4 py-3 sm:px-5">
+        <div className="flex flex-wrap gap-x-5 gap-y-2" role="tablist" aria-label="Quickstart recipes">
           {TABS.map((item) => {
             const selected = item.id === active;
             return (
@@ -105,10 +105,10 @@ export default function CommandDeck() {
                   setActive(item.id);
                   setCopied(false);
                 }}
-                className={`border px-3 py-2 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors ${
+                className={`border-b pb-1 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors ${
                   selected
-                    ? "border-ink bg-ink text-paper"
-                    : "border-rule-dark bg-paper-light text-ink-soft hover:border-ink hover:text-ink"
+                    ? "border-accent text-ink"
+                    : "border-transparent text-faint hover:text-muted"
                 }`}
               >
                 {item.label}
@@ -116,7 +116,7 @@ export default function CommandDeck() {
             );
           })}
         </div>
-        <span className="hidden font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint md:inline">
+        <span className="hidden font-mono text-[10px] uppercase tracking-[0.14em] text-faint md:inline">
           {tab.kicker}
         </span>
       </div>
@@ -125,35 +125,35 @@ export default function CommandDeck() {
         id={`panel-${tab.id}`}
         role="tabpanel"
         aria-labelledby={`tab-${tab.id}`}
-        className="grid gap-0 lg:grid-cols-[1.55fr_1fr]"
+        className="grid lg:grid-cols-[1.55fr_1fr]"
       >
-        <div className="relative min-w-0 border-b border-ink bg-moss-dark lg:border-b-0 lg:border-r">
-          <pre className="code-scroll max-h-[420px] overflow-auto p-5 font-mono text-[12px] leading-relaxed text-paper/90 sm:p-6 sm:text-[13px]">
+        <div className="relative min-w-0 border-b border-line bg-surface lg:border-b-0 lg:border-r">
+          <pre className="code-scroll max-h-[420px] overflow-auto p-5 font-mono text-[12px] leading-relaxed text-muted sm:p-6 sm:text-[13px]">
             <code>{tab.code}</code>
           </pre>
           <button
             type="button"
             onClick={copy}
-            className="absolute right-4 top-4 border border-paper/25 bg-moss-dark/90 px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-paper/75 transition-colors hover:border-paper hover:text-paper"
+            className="absolute right-4 top-4 font-mono text-[10px] uppercase tracking-[0.12em] text-faint transition-colors hover:text-ink"
           >
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
-        <div className="flex flex-col justify-between gap-6 p-5 sm:p-6">
+        <div className="flex flex-col justify-between gap-8 p-5 sm:p-6">
           <div>
-            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-vermilion">
+            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-accent">
               {tab.kicker}
             </p>
-            <p className="mt-3 text-sm leading-relaxed text-ink-soft">{tab.note}</p>
+            <p className="mt-3 text-sm leading-relaxed text-muted">{tab.note}</p>
           </div>
-          <div className="border-t border-rule pt-4">
-            <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
+          <div className="border-t border-line pt-4">
+            <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-faint">
               Running from the repo
             </p>
-            <p className="mt-1.5 text-sm leading-relaxed text-ink-soft">
+            <p className="mt-2 text-sm leading-relaxed text-muted">
               Clone the repository first, or download the latest Linux archive from{" "}
               <a
-                className="font-medium text-ink underline decoration-vermilion decoration-2 underline-offset-2 hover:text-vermilion-dark"
+                className="text-ink underline decoration-line-strong underline-offset-4 transition-colors hover:decoration-accent"
                 href="https://github.com/fnprog/axiondb/releases"
               >
                 GitHub Releases
