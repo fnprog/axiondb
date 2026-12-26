@@ -2499,6 +2499,113 @@ impl<E: Environment> HybridTable<E> {
         self.cold.manifest.as_ref()
     }
 
+    /// Finds any recorded cold snapshot id for a table/history sequence
+    /// (cross-table historical routing), using the history map or sidecar manifest.
+    pub(crate) fn cold_snapshot_for_table_history_seq(
+        &mut self,
+        table: &str,
+        history_seq: u64,
+    ) -> HybridResult<Option<u64>> {
+        let path = cold_history_map_path(&self.prefix, table);
+        let bytes = self.with_env(move |env| read_env_file(env, &path))?;
+        if let Some(bytes) = bytes {
+            let entries = decode_cold_history(&bytes)?;
+            if let Some(entry) = entries
+                .into_iter()
+                .rev()
+                .find(|entry| entry.history_seq == history_seq)
+            {
+                return Ok(Some(entry.snapshot_id));
+            }
+        }
+        if table == self.table {
+            if let Some(manifest) = &self.cold.manifest {
+                if manifest.history_seq == history_seq {
+                    return Ok(Some(manifest.snapshot_id));
+                }
+            }
+        }
+        let manifest_path = cold_manifest_path(&self.prefix, table);
+        let bytes = self.with_env(move |env| read_env_file(env, &manifest_path))?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let manifest = ColdManifest::decode(&bytes)?;
+        Ok((manifest.history_seq == history_seq).then_some(manifest.snapshot_id))
+    }
+
+    /// Loads schema and rows for an arbitrary table's cold snapshot at a history sequence.
+    pub(crate) fn cold_table_snapshot_at_seq(
+        &mut self,
+        table: &str,
+        history_seq: u64,
+    ) -> HybridResult<Option<(axion_schema::TableSchema, Vec<Vec<Value>>)>> {
+        let Some(snapshot_id) = self.cold_snapshot_for_table_history_seq(table, history_seq)? else {
+            return Ok(None);
+        };
+        let prefix = self.prefix.clone();
+        let table_name = table.to_string();
+        let mut cache = ColdCache::default();
+        let cache_ref = &mut cache;
+        let result = self.with_env(move |env| -> HybridResult<Option<(axion_schema::TableSchema, Vec<Vec<Value>>)>> {
+            let root = env_cold_root(&prefix, &table_name);
+            let store = EnvColdStore::new(env, root);
+            let mut lh = Lakehouse::new(store);
+            let manifest = match lh.manifest_at(COLD_TABLE, snapshot_id) {
+                Ok(manifest) => manifest,
+                Err(LakehouseError::NotFound(_))
+                | Err(LakehouseError::Store(StoreError::NotFound)) => return Ok(None),
+                Err(err) => return Err(cold_error(err)),
+            };
+            let pk_idx = manifest.primary_key_index().map_err(cold_error)?;
+            let columns_pairs: Vec<(String, ColumnType)> = manifest
+                .schema
+                .iter()
+                .map(|c| (c.name.clone(), c.col_type))
+                .collect();
+            let columns: Vec<axion_schema::ColumnDef> = manifest
+                .schema
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| axion_schema::ColumnDef {
+                    name: spec.name.clone(),
+                    col_type: spec.col_type,
+                    nullable: if idx == pk_idx { false } else { spec.nullable },
+                    primary_key: idx == pk_idx,
+                    unique: idx == pk_idx,
+                    default: spec.default.clone(),
+                    generated: None,
+                    collation: axion_schema::TextCollation::Binary,
+                })
+                .collect();
+            let schema = axion_schema::TableSchema {
+                id: 0,
+                name: table_name.clone(),
+                columns,
+                pk_idx,
+                indexes: Vec::new(),
+                next_index_id: 1,
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+                valid_time: None,
+                system_time: None,
+            };
+            let all_cols: Vec<usize> = (0..columns_pairs.len()).collect();
+            let batch = scan_cold_snapshot(
+                &mut lh,
+                cache_ref,
+                &manifest,
+                snapshot_id,
+                &columns_pairs,
+                pk_idx,
+                &all_cols,
+                None,
+            )?;
+            Ok(Some((schema, crate::query::batch_to_rows(&batch))))
+        });
+        result
+    }
+
     /// Finds an immutable cold snapshot recorded for a history sequence and
     /// matching the current schema CRC. Returns `None` when unavailable.
     pub(crate) fn cold_snapshot_for_history_seq(

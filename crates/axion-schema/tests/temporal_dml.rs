@@ -583,3 +583,90 @@ fn temporal_dml_enforces_parent_foreign_keys_and_actions_atomically() {
         Err(SchemaError::ForeignKeyViolation { .. })
     ));
 }
+
+#[test]
+fn split_safe_temporal_unique_columns_allow_versions_but_block_other_entities() {
+    let mut env = SimEnv::new(8807, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "temporal_dml_unique").unwrap();
+    exec(
+        &mut engine,
+        "CREATE TABLE rates (
+            id INT PRIMARY KEY,
+            code TEXT UNIQUE NOT NULL,
+            price INT NOT NULL,
+            vf TIMESTAMP NOT NULL,
+            vt TIMESTAMP,
+            WITH VALID TIME (vf, vt)
+         );
+         INSERT INTO rates VALUES
+            (1, 'A', 10, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-12-01 00:00:00');",
+    );
+    // Splitting one entity into multiple versions with the same unique value is allowed.
+    assert_eq!(
+        exec(
+            &mut engine,
+            "UPDATE rates FOR PORTION OF VALID_TIME
+                FROM TIMESTAMP '2024-03-01 00:00:00'
+                TO   TIMESTAMP '2024-06-01 00:00:00'
+             SET price = 20 WHERE id = 1;"
+        ),
+        "UPDATE 1"
+    );
+    assert_eq!(
+        rows(&mut engine, "SELECT id, price, vf, vt FROM rates FOR VALID_TIME ALL ORDER BY vf;"),
+        vec![
+            vec![Value::Int(1), Value::Int(10), ts("2024-01-01 00:00:00"), ts("2024-03-01 00:00:00")],
+            vec![Value::Int(1), Value::Int(20), ts("2024-03-01 00:00:00"), ts("2024-06-01 00:00:00")],
+            vec![Value::Int(1), Value::Int(10), ts("2024-06-01 00:00:00"), ts("2024-12-01 00:00:00")],
+        ]
+    );
+    // Another logical entity cannot reuse the unique value.
+    assert!(matches!(
+        engine.execute_sql(
+            "INSERT INTO rates VALUES
+                (2, 'A', 30, TIMESTAMP '2024-01-01 00:00:00', NULL);"
+        ),
+        Err(SchemaError::UniqueViolation { .. })
+    ));
+    // Deleting all versions frees the value for another entity.
+    exec(&mut engine, "DELETE FROM rates WHERE id = 1;");
+    exec(
+        &mut engine,
+        "INSERT INTO rates VALUES
+            (2, 'A', 30, TIMESTAMP '2024-01-01 00:00:00', NULL);",
+    );
+    // Updating a version to a conflicting unique value is rejected atomically.
+    exec(
+        &mut engine,
+        "INSERT INTO rates VALUES
+            (3, 'B', 40, TIMESTAMP '2024-01-01 00:00:00', NULL);",
+    );
+    assert!(matches!(
+        engine.execute_sql(
+            "UPDATE rates SET code = 'A' WHERE id = 3;"
+        ),
+        Err(SchemaError::UniqueViolation { .. })
+    ));
+    // A temporal unique index created after versions already share a value works.
+    exec(
+        &mut engine,
+        "CREATE TABLE later (
+            id INT PRIMARY KEY,
+            tag TEXT NOT NULL,
+            vf TIMESTAMP NOT NULL,
+            vt TIMESTAMP,
+            WITH VALID TIME (vf, vt)
+         );
+         INSERT INTO later VALUES
+            (1, 'x', TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-02-01 00:00:00'),
+            (1, 'x', TIMESTAMP '2024-02-01 00:00:00', TIMESTAMP '2024-03-01 00:00:00');",
+    );
+    exec(&mut engine, "CREATE UNIQUE INDEX uq_later_tag ON later (tag);");
+    assert!(matches!(
+        engine.execute_sql(
+            "INSERT INTO later VALUES
+                (2, 'x', TIMESTAMP '2024-01-01 00:00:00', NULL);"
+        ),
+        Err(SchemaError::UniqueViolation { .. })
+    ));
+}

@@ -587,6 +587,13 @@ impl Value {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn text_to_array(&self, element: Option<&ColumnType>) -> Option<Value> {
         let Value::Text(text) = self else {
             return None;
@@ -990,11 +997,13 @@ pub struct ColumnDef {
 }
 
 /// Catalog definition of a materialized SQL query and its column schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaterializedViewDef {
     pub name: String,
     pub query_sql: String,
     pub columns: Vec<(String, ColumnType)>,
+    /// Row-level filters active when the view was created; reused on maintenance.
+    pub filters: Vec<RowFilter>,
 }
 
 /// Catalog definition of a SQL user-defined function.

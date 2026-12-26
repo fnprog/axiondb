@@ -9,6 +9,8 @@
 //! expressions and HAVING over selected group/aggregate outputs, DISTINCT, ORDER BY aliases/
 //! ordinals/source columns/expressions, LIMIT and OFFSET.
 
+use std::collections::BTreeSet;
+
 use axion_schema::types::{
     parse_date, parse_inet, parse_timestamp, parse_timestamptz, parse_uuid,
 };
@@ -19,6 +21,13 @@ use crate::query::{
     ScalarFunc, SortKey,
 };
 
+/// Historical SQL basis accepted by the conservative planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoricalBasis {
+    Seq(u64),
+    Timestamp(i64),
+}
+
 /// Result of planning one SQL text against a hybrid table.
 #[derive(Debug, Clone)]
 pub enum SqlPlan {
@@ -26,8 +35,8 @@ pub enum SqlPlan {
         query: AnalyticalQuery,
         /// Output column names/types as the row SQL engine reports them.
         output_columns: Vec<(String, ColumnType)>,
-        /// Explicit integer system-time basis (`AS OF n` / `FOR SYSTEM_TIME AS OF n`).
-        as_of_seq: Option<u64>,
+        /// Explicit system-time basis (`AS OF n` / `FOR SYSTEM_TIME AS OF n` or timestamp).
+        as_of: Option<HistoricalBasis>,
     },
     RowFallback {
         reason: String,
@@ -322,7 +331,7 @@ struct RawSelect {
     distinct: bool,
     items: Vec<RawItem>,
     table: String,
-    as_of_seq: Option<u64>,
+    as_of: Option<HistoricalBasis>,
     where_expr: Option<Cond>,
     group_by: Vec<RawKey>,
     having: Option<Cond>,
@@ -444,6 +453,32 @@ impl Parser {
         }
     }
 
+    fn parse_historical_basis(&mut self) -> Result<HistoricalBasis, String> {
+        match self.next() {
+            Some(Token::Int(n)) if n >= 0 => Ok(HistoricalBasis::Seq(n as u64)),
+            Some(Token::Ident(kind))
+                if matches!(kind.as_str(), "timestamp" | "timestamptz" | "date") =>
+            {
+                let Some(Token::Str(text)) = self.next() else {
+                    return Err(format!("expected string literal after {kind}"));
+                };
+                let micros = match kind.as_str() {
+                    "date" => parse_date(&text)
+                        .map(|days| i64::from(days) * 86_400_000_000)
+                        .ok_or_else(|| format!("invalid DATE literal '{text}'"))?,
+                    "timestamptz" => parse_timestamptz(&text)
+                        .ok_or_else(|| format!("invalid TIMESTAMPTZ literal '{text}'"))?,
+                    _ => parse_timestamp(&text)
+                        .ok_or_else(|| format!("invalid TIMESTAMP literal '{text}'"))?,
+                };
+                Ok(HistoricalBasis::Timestamp(micros))
+            }
+            other => Err(format!(
+                "historical SQL requires integer sequence or TIMESTAMP/DATE literal, got {other:?}"
+            )),
+        }
+    }
+
     fn parse_select(&mut self) -> Result<RawSelect, String> {
         self.expect_kw("select")?;
         let distinct = self.eat_ident("distinct");
@@ -467,12 +502,9 @@ impl Parser {
         }
         self.expect_kw("from")?;
         let table = self.expect_ident("table name")?;
-        let as_of_seq = if self.eat_ident("as") {
+        let as_of = if self.eat_ident("as") {
             if self.eat_ident("of") {
-                match self.next() {
-                    Some(Token::Int(n)) if n >= 0 => Some(n as u64),
-                    _ => return Err("historical SQL requires integer AS OF sequence".to_string()),
-                }
+                Some(self.parse_historical_basis()?)
             } else {
                 return Err("table aliases are not eligible".to_string());
             }
@@ -480,17 +512,20 @@ impl Parser {
             if self.eat_ident("system_time")
                 || (self.eat_ident("system") && self.eat_ident("time"))
             {
+                if self.eat_ident("only") {
+                    if self.eat_ident("from") {
+                        return Err(
+                            "FOR SYSTEM_TIME ONLY requires row history".to_string()
+                        );
+                    }
+                } else if self.eat_ident("between") {
+                    return Err("FOR SYSTEM_TIME BETWEEN requires row history".to_string());
+                } else if self.eat_ident("all") {
+                    return Err("FOR SYSTEM_TIME ALL requires row history".to_string());
+                }
                 self.expect_kw("as")?;
                 self.expect_kw("of")?;
-                match self.next() {
-                    Some(Token::Int(n)) if n >= 0 => Some(n as u64),
-                    _ => {
-                        return Err(
-                            "historical SQL requires integer FOR SYSTEM_TIME AS OF sequence"
-                                .to_string(),
-                        )
-                    }
-                }
+                Some(self.parse_historical_basis()?)
             } else {
                 return Err("unsupported FROM clause after FOR".to_string());
             }
@@ -606,7 +641,7 @@ impl Parser {
             distinct,
             items,
             table,
-            as_of_seq,
+            as_of,
             where_expr,
             group_by,
             having,
@@ -2018,7 +2053,7 @@ fn plan_sql_inner(
     schema: &TableSchema,
     table: &str,
     sql: &str,
-) -> Result<(AnalyticalQuery, Vec<(String, ColumnType)>, Option<u64>), String> {
+) -> Result<(AnalyticalQuery, Vec<(String, ColumnType)>, Option<HistoricalBasis>), String> {
     let tokens = tokenize(sql)?;
     if tokens.is_empty() {
         return Err("empty SQL".to_string());
@@ -2391,15 +2426,15 @@ fn plan_sql_inner(
     }
 
     validate_query(schema, &query).map_err(|e| format!("validation: {e}"))?;
-    Ok((query, output_columns, raw.as_of_seq))
+    Ok((query, output_columns, raw.as_of))
 }
 
 pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
     match plan_sql_inner(schema, table, sql) {
-        Ok((query, output_columns, as_of_seq)) => SqlPlan::Analytical {
+        Ok((query, output_columns, as_of)) => SqlPlan::Analytical {
             query,
             output_columns,
-            as_of_seq,
+            as_of,
         },
         Err(reason) => fallback(reason),
     }
@@ -2475,4 +2510,354 @@ pub fn single_select_table(sql: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HistoricalSqlInfo {
+    pub tables: Vec<String>,
+    pub basis: HistoricalBasis,
+    pub has_cte: bool,
+}
+
+fn is_token_ident(tokens: &[Token], idx: usize, kw: &str) -> bool {
+    matches!(tokens.get(idx), Some(Token::Ident(s)) if s == kw)
+}
+
+fn parse_basis_tokens(tokens: &[Token], pos: usize) -> Option<(HistoricalBasis, usize)> {
+    match tokens.get(pos)? {
+        Token::Int(n) if *n >= 0 => Some((HistoricalBasis::Seq(*n as u64), pos + 1)),
+        Token::Ident(kind) if matches!(kind.as_str(), "timestamp" | "timestamptz" | "date") => {
+            let Some(Token::Str(text)) = tokens.get(pos + 1) else {
+                return None;
+            };
+            let micros = match kind.as_str() {
+                "date" => parse_date(text).map(|days| i64::from(days) * 86_400_000_000)?,
+                "timestamptz" => parse_timestamptz(text)?,
+                _ => parse_timestamp(text)?,
+            };
+            Some((HistoricalBasis::Timestamp(micros), pos + 2))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts referenced base tables and a single uniform historical basis from
+/// a SELECT/WITH statement, returning `None` for unsupported temporal forms.
+pub(crate) fn historical_select_info(sql: &str) -> Option<HistoricalSqlInfo> {
+    let tokens = tokenize(sql).ok()?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let starts_select = matches!(tokens.first(), Some(Token::Ident(s)) if s == "select");
+    let starts_with = matches!(tokens.first(), Some(Token::Ident(s)) if s == "with");
+    if !starts_select && !starts_with {
+        return None;
+    }
+    let mut has_cte = false;
+    let mut cte_names: BTreeSet<String> = BTreeSet::new();
+    if starts_with {
+        has_cte = true;
+        let mut idx = 1usize;
+        loop {
+            let name = match tokens.get(idx) {
+                Some(Token::Ident(name)) if name != "recursive" => name.clone(),
+                _ => return None,
+            };
+            if matches!(tokens.get(idx), Some(Token::Ident(name)) if name == "recursive") {
+                return None;
+            }
+            cte_names.insert(name);
+            idx += 1;
+            if !is_token_ident(&tokens, idx, "as") {
+                return None;
+            }
+            idx += 1;
+            if !matches!(tokens.get(idx), Some(Token::LParen)) {
+                return None;
+            }
+            idx += 1;
+            let mut depth = 0usize;
+            loop {
+                match tokens.get(idx)? {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => {
+                        idx += 1;
+                        break;
+                    }
+                    Token::RParen => depth -= 1,
+                    _ => {}
+                }
+                idx += 1;
+            }
+            if matches!(tokens.get(idx), Some(Token::Comma)) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    let mut tables = Vec::new();
+    let mut seen_tables = BTreeSet::new();
+    for i in 0..tokens.len() {
+        let is_ref = matches!(tokens.get(i), Some(Token::Ident(s)) if s == "from" || s == "join");
+        if !is_ref {
+            continue;
+        }
+        if let Some(Token::Ident(name)) = tokens.get(i + 1) {
+            if !cte_names.contains(name) && seen_tables.insert(name.clone()) {
+                tables.push(name.clone());
+            }
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+
+    let mut basis: Option<HistoricalBasis> = None;
+    let mut saw_temporal = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let mut clause_start = None;
+        let mut after = 0usize;
+        if is_token_ident(&tokens, i, "for") {
+            if is_token_ident(&tokens, i + 1, "system_time") {
+                clause_start = Some(i + 2);
+            } else if is_token_ident(&tokens, i + 1, "system")
+                && is_token_ident(&tokens, i + 2, "time")
+            {
+                clause_start = Some(i + 3);
+            }
+        } else if is_token_ident(&tokens, i, "as") && is_token_ident(&tokens, i + 1, "of") {
+            clause_start = Some(i);
+        }
+        if let Some(mut j) = clause_start {
+            if is_token_ident(&tokens, j, "only") {
+                if is_token_ident(&tokens, j + 1, "as") && is_token_ident(&tokens, j + 2, "of") {
+                    j += 3;
+                } else {
+                    return None;
+                }
+            } else if is_token_ident(&tokens, j, "as") && is_token_ident(&tokens, j + 1, "of") {
+                j += 2;
+            } else {
+                return None;
+            }
+            let (found, next) = parse_basis_tokens(&tokens, j)?;
+            if let Some(existing) = basis {
+                if existing != found {
+                    return None;
+                }
+            } else {
+                basis = Some(found);
+            }
+            saw_temporal = true;
+            after = next;
+        }
+        if after > 0 {
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    let basis = if saw_temporal { basis? } else { return None };
+    Some(HistoricalSqlInfo {
+        tables,
+        basis,
+        has_cte,
+    })
+}
+
+fn ascii_kw_at(bytes: &[u8], pos: usize, kw: &str) -> bool {
+    let end = pos + kw.len();
+    if end > bytes.len() || !bytes[pos..end].eq_ignore_ascii_case(kw.as_bytes()) {
+        return false;
+    }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if pos > 0 && ident(bytes[pos - 1]) {
+        return false;
+    }
+    if end < bytes.len() && ident(bytes[end]) {
+        return false;
+    }
+    true
+}
+
+fn skip_sql_ws(bytes: &[u8], p: &mut usize) {
+    while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+        *p += 1;
+    }
+}
+
+fn consume_quoted(bytes: &[u8], p: &mut usize) -> Option<()> {
+    if *p >= bytes.len() || bytes[*p] != b'\'' {
+        return None;
+    }
+    *p += 1;
+    while *p < bytes.len() {
+        if bytes[*p] == b'\'' {
+            if *p + 1 < bytes.len() && bytes[*p + 1] == b'\'' {
+                *p += 2;
+                continue;
+            }
+            *p += 1;
+            return Some(());
+        }
+        *p += 1;
+    }
+    None
+}
+
+fn parse_basis_span(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut p = start;
+    skip_sql_ws(bytes, &mut p);
+    if p >= bytes.len() {
+        return None;
+    }
+    if bytes[p] == b'-' || bytes[p] == b'+' || bytes[p].is_ascii_digit() {
+        if bytes[p] == b'-' || bytes[p] == b'+' {
+            p += 1;
+        }
+        let digits_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == digits_start {
+            return None;
+        }
+        return Some(p);
+    }
+    for kw in ["timestamp", "timestamptz", "date"] {
+        if ascii_kw_at(bytes, p, kw) {
+            p += kw.len();
+            skip_sql_ws(bytes, &mut p);
+            consume_quoted(bytes, &mut p)?;
+            return Some(p);
+        }
+    }
+    for kw in ["current_timestamp", "now"] {
+        if ascii_kw_at(bytes, p, kw) {
+            return Some(p + kw.len());
+        }
+    }
+    None
+}
+
+/// Removes system-time `AS OF` clauses from SQL so a materialized snapshot can
+/// be queried with the ordinary row SQL engine.
+pub(crate) fn strip_historical_clauses(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut removed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 2;
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if ascii_kw_at(bytes, i, "for") {
+            let mut p = i + 3;
+            skip_sql_ws(bytes, &mut p);
+            let is_system = if ascii_kw_at(bytes, p, "system_time") {
+                p += "system_time".len();
+                true
+            } else if ascii_kw_at(bytes, p, "system") {
+                p += "system".len();
+                skip_sql_ws(bytes, &mut p);
+                if ascii_kw_at(bytes, p, "time") {
+                    p += 4;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_system {
+                skip_sql_ws(bytes, &mut p);
+                if ascii_kw_at(bytes, p, "only") {
+                    p += 4;
+                    skip_sql_ws(bytes, &mut p);
+                    if !ascii_kw_at(bytes, p, "as") {
+                        return None;
+                    }
+                    p += 2;
+                    skip_sql_ws(bytes, &mut p);
+                }
+                if ascii_kw_at(bytes, p, "as") {
+                    p += 2;
+                    skip_sql_ws(bytes, &mut p);
+                    if ascii_kw_at(bytes, p, "of") {
+                        p += 2;
+                        if let Some(end) = parse_basis_span(bytes, p) {
+                            removed = true;
+                            out.push(' ');
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        if ascii_kw_at(bytes, i, "as") {
+            let mut p = i + 2;
+            skip_sql_ws(bytes, &mut p);
+            if ascii_kw_at(bytes, p, "of") {
+                p += 2;
+                if let Some(end) = parse_basis_span(bytes, p) {
+                    removed = true;
+                    out.push(' ');
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = sql[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    removed.then_some(out)
 }

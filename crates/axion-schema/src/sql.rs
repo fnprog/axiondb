@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axion_hal::Environment;
 use axion_json::JsonValue;
-use axion_storage::IsolationLevel;
+use axion_storage::{IsolationLevel, StorageEngine, WriteBatch};
 
-use crate::catalog::TableEngine;
+use crate::catalog::{HistoryOp, TableEngine};
 use crate::optimizer::{
     estimate_source_rows, make_source_node, optimize_select_plan, simplify_filter_predicates,
     JoinNode, LogicalPlan, OptimizationReport, OptimizerConfig, PlanShape, SourceNode,
@@ -18,6 +18,322 @@ use crate::stats::{like_shape, LikeShape};
 thread_local! {
     static SQL_RNG: RefCell<Option<DeterministicRng>> = RefCell::new(None);
     static SQL_NOW_MICROS: Cell<i64> = Cell::new(0);
+    static SQL_HIDDEN_COLUMNS: Cell<bool> = const { Cell::new(false) };
+}
+
+static SQL_SORT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Sorts keyed rows in memory or through a HAL external run-merge sort when a
+/// byte budget is configured. Used by `&self` execution paths (GROUP BY, joins,
+/// set operations, projections) that cannot borrow `TableEngine` mutably.
+fn sort_keyed_rows_with_budget(
+    mut keyed: Vec<(Vec<Value>, Vec<Value>)>,
+    order_spec: &[(bool, TextCollation)],
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, SchemaError> {
+    let sort_in_memory = |keyed: &mut Vec<(Vec<Value>, Vec<Value>)>| {
+        keyed.sort_by(|(_, a), (_, b)| {
+            for (term, (asc, collation)) in order_spec.iter().enumerate() {
+                let ord = cmp_values_collated(&a[term], &b[term], *collation);
+                if ord != Ordering::Equal {
+                    return if *asc { ord } else { ord.reverse() };
+                }
+            }
+            Ordering::Equal
+        });
+    };
+    let Some(limit) = limit else {
+        sort_in_memory(&mut keyed);
+        return Ok(keyed.into_iter().map(|(row, _)| row).collect());
+    };
+    let estimated: usize = keyed
+        .iter()
+        .map(|(row, keys)| row.len().saturating_mul(16) + keys.len().saturating_mul(16) + 64)
+        .sum();
+    if estimated <= limit {
+        sort_in_memory(&mut keyed);
+        return Ok(keyed.into_iter().map(|(row, _)| row).collect());
+    }
+    let item_count = keyed.len().max(1);
+    let avg_item = (estimated / item_count).max(1);
+    let max_items = (limit / avg_item).max(1);
+    let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(keyed.len());
+    for (orig_idx, (row, keys)) in keyed.drain(..).enumerate() {
+        let mut sort_key = Vec::new();
+        for (term, (asc, collation)) in order_spec.iter().enumerate() {
+            let mut part = crate::codec::encode_key_value_collated(&keys[term], *collation);
+            if !*asc {
+                for byte in &mut part {
+                    *byte = 255 - *byte;
+                }
+            }
+            sort_key.extend_from_slice(&part);
+        }
+        let row_bytes = crate::codec::encode_row(&row);
+        let mut value = Vec::with_capacity(8 + row_bytes.len());
+        value.extend_from_slice(&(orig_idx as u64).to_be_bytes());
+        value.extend_from_slice(&row_bytes);
+        items.push((sort_key, value));
+    }
+    let seq = SQL_SORT_TMP_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "axion-sql-sort-{}-{seq}",
+        std::process::id()
+    ));
+    let mut env = axion_hal::OsEnv::new(root.clone()).map_err(SchemaError::Io)?;
+    let sorted = crate::exec_mem::external_sort_bytes(&mut env, "runs", max_items, items);
+    let _ = std::fs::remove_dir_all(&root);
+    let sorted = sorted.map_err(SchemaError::Io)?;
+    let mut rows = Vec::with_capacity(sorted.len());
+    for (_, value) in sorted {
+        if value.len() < 8 {
+            return Err(SchemaError::CorruptCatalog(
+                "truncated sort spill record".to_string(),
+            ));
+        }
+        rows.push(crate::codec::decode_row(&value[8..])?);
+    }
+    Ok(rows)
+}
+
+/// Deduplicates rows with collation semantics; spills to a streaming external
+/// sort when estimated in-memory distinct state exceeds `limit`.
+fn dedup_rows_collated_budget(
+    rows: Vec<Vec<Value>>,
+    collations: &[TextCollation],
+    limit: Option<usize>,
+) -> Result<(Vec<Vec<Value>>, bool), SchemaError> {
+    let Some(limit) = limit else {
+        return Ok((dedup_rows_collated(rows, collations), false));
+    };
+    let estimated: usize = rows
+        .iter()
+        .map(|row| row.len().saturating_mul(16) + 64)
+        .sum();
+    if estimated <= limit || rows.len() <= 1 {
+        return Ok((dedup_rows_collated(rows, collations), false));
+    }
+    let avg_row = (estimated / rows.len().max(1)).max(1);
+    let max_items = (limit / avg_row).max(1);
+    let seq = SQL_SORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "axion-sql-distinct-{}-{seq}",
+        std::process::id()
+    ));
+    let mut env = axion_hal::OsEnv::new(root.clone()).map_err(SchemaError::Io)?;
+    let mut sorter = crate::exec_mem::ExternalSorter::new("distinct/runs", max_items);
+    for (idx, row) in rows.iter().enumerate() {
+        let key = crate::codec::encode_row(&collated_row_key(row, collations));
+        let row_bytes = crate::codec::encode_row(row);
+        let mut value = Vec::with_capacity(8 + row_bytes.len());
+        value.extend_from_slice(&(idx as u64).to_be_bytes());
+        value.extend_from_slice(&row_bytes);
+        sorter.push(&mut env, key, value).map_err(SchemaError::Io)?;
+    }
+    let mut cursor = sorter.finish_merge(&mut env).map_err(SchemaError::Io)?;
+    let mut last_key: Option<Vec<u8>> = None;
+    let mut kept: Vec<(u64, Vec<Value>)> = Vec::new();
+    while let Some((key, value)) = cursor.next(&mut env).map_err(SchemaError::Io)? {
+        if last_key.as_deref() == Some(key.as_slice()) {
+            continue;
+        }
+        last_key = Some(key);
+        if value.len() < 8 {
+            cursor.cleanup(&mut env);
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(SchemaError::CorruptCatalog(
+                "truncated distinct spill record".to_string(),
+            ));
+        }
+        let idx = u64::from_be_bytes(value[..8].try_into().unwrap());
+        let row = crate::codec::decode_row(&value[8..])?;
+        kept.push((idx, row));
+    }
+    cursor.cleanup(&mut env);
+    let _ = std::fs::remove_dir_all(&root);
+    kept.sort_by_key(|(idx, _)| *idx);
+    Ok((kept.into_iter().map(|(_, row)| row).collect(), true))
+}
+
+const HIDDEN_SYSTEM_FROM: &str = "_system_from";
+const HIDDEN_SYSTEM_TO: &str = "_system_to";
+const HIDDEN_VALID_FROM: &str = "_valid_from";
+const HIDDEN_VALID_TO: &str = "_valid_to";
+
+fn parse_blob_literal(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)? as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn substitute_sql_params(sql: &str, params: &[Value]) -> Result<String, SchemaError> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(SchemaError::ParseError(
+                    "unterminated quoted SQL literal/identifier".to_string(),
+                ));
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return Err(SchemaError::ParseError(
+                    "unterminated block comment".to_string(),
+                ));
+            }
+            i += 2;
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let idx: usize = sql[start..end].parse().map_err(|_| {
+                SchemaError::ParseError("invalid SQL parameter index".to_string())
+            })?;
+            if idx == 0 || idx > params.len() {
+                return Err(SchemaError::ParseError(format!(
+                    "no value supplied for parameter ${idx}"
+                )));
+            }
+            out.push_str(&render_trigger_literal(&params[idx - 1])?);
+            i = end;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn is_hidden_column_name(name: &str) -> bool {
+    matches!(
+        name,
+        HIDDEN_SYSTEM_FROM | HIDDEN_SYSTEM_TO | HIDDEN_VALID_FROM | HIDDEN_VALID_TO
+    )
+}
+
+fn hidden_columns_enabled() -> bool {
+    SQL_HIDDEN_COLUMNS.with(|cell| cell.get())
+}
+
+fn visible_column_count(columns: &[ColumnDef]) -> usize {
+    columns
+        .iter()
+        .position(|col| is_hidden_column_name(&col.name))
+        .unwrap_or(columns.len())
+}
+
+fn has_hidden_columns(schema: &TableSchema) -> bool {
+    schema.columns.iter().any(|col| is_hidden_column_name(&col.name))
+}
+
+fn strip_hidden_columns(schema: &TableSchema) -> TableSchema {
+    let mut out = schema.clone();
+    let visible = visible_column_count(&schema.columns);
+    out.columns.truncate(visible);
+    out
+}
+
+fn augment_temporal_query_schema(schema: &TableSchema) -> TableSchema {
+    if !hidden_columns_enabled() {
+        return schema.clone();
+    }
+    let mut out = schema.clone();
+    if let Some(valid_time) = &schema.valid_time {
+        if let Some(from_idx) = schema.column_index(&valid_time.from_column) {
+            out.columns.push(ColumnDef {
+                name: HIDDEN_VALID_FROM.to_string(),
+                col_type: schema.columns[from_idx].col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+                collation: schema.columns[from_idx].collation,
+            });
+        }
+        if let Some(to_idx) = schema.column_index(&valid_time.to_column) {
+            out.columns.push(ColumnDef {
+                name: HIDDEN_VALID_TO.to_string(),
+                col_type: schema.columns[to_idx].col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+                collation: schema.columns[to_idx].collation,
+            });
+        }
+    }
+    if schema.system_time.is_some() {
+        for name in [HIDDEN_SYSTEM_FROM, HIDDEN_SYSTEM_TO] {
+            out.columns.push(ColumnDef {
+                name: name.to_string(),
+                col_type: ColumnType::Timestamp,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+                collation: TextCollation::Binary,
+            });
+        }
+    }
+    out
 }
 
 /// Installs the deterministic HAL RNG seed and virtual clock snapshot for one statement.
@@ -1358,6 +1674,10 @@ pub(crate) enum SystemTimeQuery {
         from: SystemTimePoint,
         to: SystemTimePoint,
     },
+    Only {
+        from: SystemTimePoint,
+        to: SystemTimePoint,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1371,6 +1691,7 @@ pub(crate) enum ValidTimeQuery {
     Current,
     All,
     AsOf(Value),
+    Only { from: Value, to: Value },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1408,6 +1729,7 @@ pub(crate) enum Stmt {
         /// Optional explicit index collation (`CREATE INDEX ... (col COLLATE NOCASE)`).
         collation: Option<TextCollation>,
         zone_map: bool,
+        extension_method: Option<String>,
         unique: bool,
         if_not_exists: bool,
     },
@@ -1449,6 +1771,16 @@ pub(crate) enum Stmt {
     },
     Explain(Box<Stmt>),
     ExplainVerbose(Box<Stmt>),
+    ExplainJson(Box<Stmt>),
+    CreateVirtualTable {
+        name: String,
+        module: String,
+        if_not_exists: bool,
+    },
+    DropVirtualTable {
+        name: String,
+        if_exists: bool,
+    },
     ShowTables,
     ShowViews,
     ShowMaterializedViews,
@@ -1781,9 +2113,30 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::AnalyzeTable { table })
             }
             "explain" => {
-                let verbose = self.eat_ident("verbose");
+                let mut json = false;
+                let mut verbose = false;
+                if self.eat(&Token::LParen) {
+                    let _ = self.eat_ident("format");
+                    let format = self.expect_ident()?;
+                    self.expect(&Token::RParen)?;
+                    match format.as_str() {
+                        "json" => json = true,
+                        "text" => {}
+                        other => {
+                            return Err(SchemaError::ParseError(format!(
+                                "unsupported EXPLAIN format \"{other}\""
+                            )))
+                        }
+                    }
+                } else if self.eat_ident("json") {
+                    json = true;
+                } else {
+                    verbose = self.eat_ident("verbose");
+                }
                 let inner = self.parse_stmt()?;
-                if verbose {
+                if json {
+                    Ok(Stmt::ExplainJson(Box::new(inner)))
+                } else if verbose {
                     Ok(Stmt::ExplainVerbose(Box::new(inner)))
                 } else {
                     Ok(Stmt::Explain(Box::new(inner)))
@@ -1979,6 +2332,23 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
+        if self.eat_ident("virtual") {
+            if replace {
+                return Err(SchemaError::ParseError(
+                    "CREATE OR REPLACE VIRTUAL TABLE is not supported".to_string(),
+                ));
+            }
+            self.expect_kw("table")?;
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            self.expect_kw("using")?;
+            let module = self.expect_ident()?;
+            return Ok(Stmt::CreateVirtualTable {
+                name,
+                module,
+                if_not_exists,
+            });
+        }
         if self.eat_ident("changefeed") {
             if replace {
                 return Err(SchemaError::ParseError(
@@ -2355,17 +2725,16 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             self.expect_kw("on")?;
             let table = self.expect_ident()?;
-            let zone_map = if self.eat_ident("using") {
+            let mut zone_map = false;
+            let mut extension_method = None;
+            if self.eat_ident("using") {
                 let kind = self.expect_ident()?;
-                if kind != "zonemap" {
-                    return Err(SchemaError::ParseError(format!(
-                        "unsupported index method '{kind}' (supported: zonemap)"
-                    )));
+                if kind == "zonemap" {
+                    zone_map = true;
+                } else {
+                    extension_method = Some(kind);
                 }
-                true
-            } else {
-                false
-            };
+            }
             self.expect(&Token::LParen)?;
             let first = self.expect_ident()?;
             let (column, expr_func) = if self.eat(&Token::LParen) {
@@ -2418,6 +2787,7 @@ impl<'a> Parser<'a> {
                 expr_func,
                 collation,
                 zone_map,
+                extension_method,
                 unique,
                 if_not_exists,
             });
@@ -2820,7 +3190,10 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RBracket)?;
                 return Ok(Value::Array(items));
             }
-            if matches!(kw.as_str(), "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr") {
+            if matches!(
+                kw.as_str(),
+                "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr" | "blob"
+            ) {
                 self.pos += 1;
                 let Some(Token::Str(s)) = self.next().cloned() else {
                     return Err(SchemaError::ParseError(format!(
@@ -2842,6 +3215,9 @@ impl<'a> Parser<'a> {
                     "inet" | "cidr" => crate::types::parse_inet(&s)
                         .map(Value::Inet)
                         .ok_or_else(|| SchemaError::ParseError(format!("invalid INET literal '{s}'"))),
+                    "blob" => parse_blob_literal(&s).map(Value::Blob).ok_or_else(|| {
+                        SchemaError::ParseError(format!("invalid BLOB literal '{s}'"))
+                    }),
                     _ => parse_uuid(&s).map(Value::Uuid).ok_or_else(|| {
                         SchemaError::ParseError(format!("invalid UUID literal '{s}'"))
                     }),
@@ -3393,7 +3769,10 @@ impl<'a> Parser<'a> {
                 Ok(ScalarArg::Literal(self.parse_value()?))
             }
             Some(Token::Ident(s))
-                if matches!(s.as_str(), "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr")
+                if matches!(
+                    s.as_str(),
+                    "date" | "timestamp" | "timestamptz" | "uuid" | "inet" | "cidr" | "blob"
+                )
                     && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_))) =>
             {
                 Ok(ScalarArg::Literal(self.parse_value()?))
@@ -3714,6 +4093,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_system_time_mode(&mut self) -> Result<SystemTimeQuery, SchemaError> {
+        if self.eat_ident("only") {
+            if self.eat_ident("from") {
+                let from = self.parse_system_time_point()?;
+                self.expect_kw("to")?;
+                let to = self.parse_system_time_point()?;
+                return Ok(SystemTimeQuery::Only { from, to });
+            }
+        }
         if self.eat_ident("all") {
             return Ok(SystemTimeQuery::All);
         }
@@ -3792,6 +4179,12 @@ impl<'a> Parser<'a> {
             Ok(ValidTimeQuery::All)
         } else if self.eat_ident("current") {
             Ok(ValidTimeQuery::Current)
+        } else if self.eat_ident("only") {
+            self.expect_kw("from")?;
+            let from = self.parse_valid_time_value()?;
+            self.expect_kw("to")?;
+            let to = self.parse_valid_time_value()?;
+            Ok(ValidTimeQuery::Only { from, to })
         } else {
             self.expect_kw("as")?;
             self.expect_kw("of")?;
@@ -4416,34 +4809,44 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_drop(&mut self) -> Result<Stmt, SchemaError> {
-        let is_materialized_view = if self.eat_ident("materialized") {
+        let is_virtual_table = if self.eat_ident("virtual") {
+            self.expect_kw("table")?;
+            true
+        } else {
+            false
+        };
+        let is_materialized_view = !is_virtual_table && if self.eat_ident("materialized") {
             self.expect_kw("view")?;
             true
         } else {
             false
         };
-        let is_trigger = !is_materialized_view && self.eat_ident("trigger");
-        let is_view = !is_materialized_view && !is_trigger && self.eat_ident("view");
-        let is_function = !is_materialized_view && !is_trigger && !is_view && self.eat_ident("function");
-        let is_procedure = !is_materialized_view
+        let is_trigger = !is_virtual_table && !is_materialized_view && self.eat_ident("trigger");
+        let is_view = !is_virtual_table && !is_materialized_view && !is_trigger && self.eat_ident("view");
+        let is_function = !is_virtual_table && !is_materialized_view && !is_trigger && !is_view && self.eat_ident("function");
+        let is_procedure = !is_virtual_table
+            && !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
             && self.eat_ident("procedure");
-        let is_table = !is_materialized_view
+        let is_table = !is_virtual_table
+            && !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
             && !is_procedure
             && self.eat_ident("table");
-        let is_index = !is_materialized_view
+        let is_index = !is_virtual_table
+            && !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
             && !is_procedure
             && !is_table
             && self.eat_ident("index");
-        let is_changefeed = !is_materialized_view
+        let is_changefeed = !is_virtual_table
+            && !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
@@ -4451,7 +4854,8 @@ impl<'a> Parser<'a> {
             && !is_table
             && !is_index
             && self.eat_ident("changefeed");
-        if !is_materialized_view
+        if !is_virtual_table
+            && !is_materialized_view
             && !is_trigger
             && !is_view
             && !is_function
@@ -4461,7 +4865,7 @@ impl<'a> Parser<'a> {
             && !is_changefeed
         {
             return Err(SchemaError::ParseError(
-                "expected TABLE, VIEW, MATERIALIZED VIEW, TRIGGER, FUNCTION, INDEX, or CHANGEFEED after DROP"
+                "expected TABLE, VIRTUAL TABLE, VIEW, MATERIALIZED VIEW, TRIGGER, FUNCTION, INDEX, or CHANGEFEED after DROP"
                     .to_string(),
             ));
         }
@@ -4472,6 +4876,9 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
+        if is_virtual_table {
+            return Ok(Stmt::DropVirtualTable { name, if_exists });
+        }
         if is_materialized_view {
             return Ok(Stmt::DropMaterializedView { name, if_exists });
         }
@@ -4962,11 +5369,13 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[derive(Clone)]
 struct BoundPred {
     col_idx: usize,
     kind: BoundPredKind,
 }
 
+#[derive(Clone)]
 enum BoundPredKind {
     Const(Option<bool>),
     Cmp(CmpOp, Value, TextCollation),
@@ -10730,11 +11139,7 @@ fn render_trigger_literal(value: &Value) -> Result<String, SchemaError> {
             let text = value.to_json_string().replace('\'', "''");
             format!("'{text}'::jsonb")
         }
-        Value::Blob(_) => {
-            return Err(SchemaError::ParseError(
-                "BLOB values are not supported in trigger placeholders".to_string(),
-            ))
-        }
+        Value::Blob(bytes) => format!("BLOB '{}'", crate::cdc::hex_bytes(bytes)),
     })
 }
 
@@ -11027,7 +11432,69 @@ fn filter_valid_time_rows(
                 })
                 .collect())
         }
+        ValidTimeQuery::Only { from, to } => {
+            let from_idx = from_idx;
+            let to_idx = to_idx;
+            let mut kept = Vec::new();
+            for row in rows {
+                if valid_time_only_clamp(
+                    schema,
+                    &row,
+                    from_idx,
+                    to_idx,
+                    from,
+                    to,
+                )?
+                .is_some()
+                {
+                    kept.push(row);
+                }
+            }
+            Ok(kept)
+        }
     }
+}
+
+fn valid_time_only_clamp(
+    schema: &TableSchema,
+    row: &[Value],
+    from_idx: usize,
+    to_idx: usize,
+    window_from: &Value,
+    window_to: &Value,
+) -> Result<Option<(Value, Value)>, SchemaError> {
+    let col_type = schema.columns[from_idx].col_type;
+    let wf = window_from.coerce_for_column(col_type)?;
+    let wt = window_to.coerce_for_column(col_type)?;
+    if wf.is_null()
+        || wt.is_null()
+        || cmp_value(&wf, &wt) != Ordering::Less
+    {
+        return Err(SchemaError::ParseError(
+            "FOR VALID_TIME ONLY requires non-NULL FROM < TO".to_string(),
+        ));
+    }
+    let vf = &row[from_idx];
+    let vt = &row[to_idx];
+    if vf.is_null() {
+        return Ok(None);
+    }
+    let overlaps = cmp_value(vf, &wt) == Ordering::Less
+        && (vt.is_null() || cmp_value(vt, &wf) == Ordering::Greater);
+    if !overlaps {
+        return Ok(None);
+    }
+    let clamped_from = if cmp_value(vf, &wf) == Ordering::Less {
+        wf.clone()
+    } else {
+        vf.clone()
+    };
+    let clamped_to = if vt.is_null() || cmp_value(vt, &wt) == Ordering::Greater {
+        wt.clone()
+    } else {
+        vt.clone()
+    };
+    Ok(Some((clamped_from, clamped_to)))
 }
 
 thread_local! {
@@ -11059,6 +11526,8 @@ enum ResolvedSelectSource {
     Table(TableSchema),
     View(String),
     MaterializedView(MaterializedViewDef),
+    #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
+    VirtualTable(String),
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -11075,7 +11544,44 @@ impl<E: Environment> TableEngine<E> {
         if let Some(query_sql) = self.get_view_sql(name)? {
             return Ok(Some(ResolvedSelectSource::View(query_sql)));
         }
+        #[cfg(feature = "extensions")]
+        if self.extensions.virtual_table(name).is_some() {
+            return Ok(Some(ResolvedSelectSource::VirtualTable(name.to_string())));
+        }
         Ok(None)
+    }
+
+    #[cfg(feature = "extensions")]
+    fn virtual_table_schema(&self, name: &str) -> Result<TableSchema, SchemaError> {
+        let Some(vt) = self.extensions.virtual_table(name) else {
+            return Err(SchemaError::TableNotFound(name.to_string()));
+        };
+        let def = vt.schema();
+        Ok(TableSchema {
+            id: 0,
+            name: name.to_string(),
+            columns: def
+                .columns
+                .into_iter()
+                .map(|(col_name, col_type)| ColumnDef {
+                    name: col_name,
+                    col_type,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                    default: None,
+                    generated: None,
+                    collation: TextCollation::Binary,
+                })
+                .collect(),
+            pk_idx: 0,
+            indexes: Vec::new(),
+            next_index_id: 1,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            valid_time: None,
+            system_time: None,
+        })
     }
 
     fn create_materialized_view_sql(
@@ -11111,6 +11617,7 @@ impl<E: Environment> TableEngine<E> {
             name: name.to_string(),
             query_sql: query_sql.to_string(),
             columns,
+            filters: filters.to_vec(),
         };
         self.create_materialized_view(&def, &rows)
     }
@@ -11141,13 +11648,376 @@ impl<E: Environment> TableEngine<E> {
             }
         };
         let stmt = parse_single_query(&def.query_sql)?;
-        let (columns, rows) = self.eval_subquery(&stmt, &BTreeMap::new(), None, filters)?;
+        let effective_filters: &[RowFilter] = if filters.is_empty() {
+            &def.filters
+        } else {
+            filters
+        };
+        let (columns, rows) = self.eval_subquery(&stmt, &BTreeMap::new(), None, effective_filters)?;
         if columns != def.columns {
             return Err(SchemaError::ParseError(format!(
                 "materialized view \"{name}\" query output schema changed; drop and recreate the materialized view"
             )));
         }
         self.refresh_materialized_view(&def, &rows)
+    }
+
+    /// Rebuilds runtime custom extension indexes from current table rows when dirty.
+    #[cfg(feature = "extensions")]
+    fn refresh_extension_indexes(&mut self) -> Result<(), SchemaError> {
+        let defs = self.extensions.index_defs();
+        if defs.is_empty() {
+            self.extensions.mark_indexes_clean();
+            return Ok(());
+        }
+        for def in defs {
+            let schema = match self.get_table(&def.table) {
+                Ok(schema) => schema,
+                Err(SchemaError::TableNotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            let rows = self.scan_table_by_schema(&schema)?;
+            self.extensions.rebuild_index(&def, &rows)?;
+        }
+        self.extensions.mark_indexes_clean();
+        Ok(())
+    }
+
+    /// Sorts keyed rows in memory, or spills sorted runs to reserved storage keys
+    /// when a `sort_memory_limit_bytes` budget is configured.
+    fn sort_keyed_rows(
+        &mut self,
+        mut keyed: Vec<(Vec<Value>, Vec<Value>)>,
+        order_spec: &[(bool, TextCollation)],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let sort_in_memory = |keyed: &mut Vec<(Vec<Value>, Vec<Value>)>| {
+            keyed.sort_by(|(_, a), (_, b)| {
+                for (term, (asc, collation)) in order_spec.iter().enumerate() {
+                    let ord = cmp_values_collated(&a[term], &b[term], *collation);
+                    if ord != Ordering::Equal {
+                        return if *asc { ord } else { ord.reverse() };
+                    }
+                }
+                Ordering::Equal
+            });
+        };
+        let Some(limit) = self.sort_memory_limit_bytes else {
+            sort_in_memory(&mut keyed);
+            return Ok(keyed.into_iter().map(|(row, _)| row).collect());
+        };
+        let estimated: usize = keyed
+            .iter()
+            .map(|(row, keys)| row.len().saturating_mul(16) + keys.len().saturating_mul(16) + 64)
+            .sum();
+        if estimated <= limit {
+            sort_in_memory(&mut keyed);
+            return Ok(keyed.into_iter().map(|(row, _)| row).collect());
+        }
+        let seed = self.sql_seed_seq;
+        let mut run_meta: Vec<(usize, u64)> = Vec::new();
+        let mut run_idx = 0usize;
+        let mut chunk: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        let mut chunk_bytes = 0usize;
+        let flush_chunk = |engine: &mut Self,
+                               chunk: &mut Vec<(Vec<Value>, Vec<Value>)>,
+                               run_idx: usize|
+         -> Result<(usize, u64), SchemaError> {
+            sort_in_memory(chunk);
+            let mut batch = WriteBatch::new();
+            for (seq, (row, keys)) in chunk.iter().enumerate() {
+                let row_bytes = crate::codec::encode_row(row);
+                let key_bytes = crate::codec::encode_row(keys);
+                let mut payload =
+                    Vec::with_capacity(8 + row_bytes.len() + key_bytes.len());
+                payload.extend_from_slice(&(row_bytes.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&row_bytes);
+                payload.extend_from_slice(&key_bytes);
+                let mut spill_key = Vec::with_capacity(32);
+                spill_key.extend_from_slice(b"__sort:");
+                spill_key.extend_from_slice(&seed.to_be_bytes());
+                spill_key.extend_from_slice(&(run_idx as u32).to_be_bytes());
+                spill_key.extend_from_slice(&(seq as u64).to_be_bytes());
+                batch.put(spill_key, payload);
+            }
+            engine
+                .store
+                .apply_batch_owned(batch)
+                .map_err(SchemaError::Io)?;
+            let len = chunk.len();
+            chunk.clear();
+            Ok((run_idx, len as u64))
+        };
+        for (row, keys) in keyed.drain(..) {
+            let item_bytes = row.len().saturating_mul(16) + keys.len().saturating_mul(16) + 64;
+            if !chunk.is_empty() && chunk_bytes + item_bytes > limit {
+                let meta = flush_chunk(self, &mut chunk, run_idx)?;
+                run_meta.push(meta);
+                run_idx += 1;
+                chunk_bytes = 0;
+            }
+            chunk_bytes += item_bytes;
+            chunk.push((row, keys));
+        }
+        if !chunk.is_empty() {
+            let meta = flush_chunk(self, &mut chunk, run_idx)?;
+            run_meta.push(meta);
+        }
+        let decode_item = |payload: &[u8]| -> Result<(Vec<Value>, Vec<Value>), SchemaError> {
+            if payload.len() < 8 {
+                return Err(SchemaError::CorruptCatalog("truncated sort spill".to_string()));
+            }
+            let row_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+            let key_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+            if 8usize.saturating_add(row_len).saturating_add(key_len) != payload.len() {
+                return Err(SchemaError::CorruptCatalog("corrupt sort spill".to_string()));
+            }
+            let row = crate::codec::decode_row(&payload[8..8 + row_len])?;
+            let keys = crate::codec::decode_row(&payload[8 + row_len..])?;
+            Ok((row, keys))
+        };
+        let load_item = |engine: &Self,
+                         run_id: usize,
+                         seq: u64|
+         -> Result<Option<(Vec<Value>, Vec<Value>)>, SchemaError> {
+            let mut spill_key = Vec::with_capacity(32);
+            spill_key.extend_from_slice(b"__sort:");
+            spill_key.extend_from_slice(&seed.to_be_bytes());
+            spill_key.extend_from_slice(&(run_id as u32).to_be_bytes());
+            spill_key.extend_from_slice(&seq.to_be_bytes());
+            match engine.store.get(&spill_key).map_err(SchemaError::Io)? {
+                Some(payload) => Ok(Some(decode_item(&payload)?)),
+                None => Ok(None),
+            }
+        };
+        let mut heads: Vec<Option<(Vec<Value>, Vec<Value>)>> = Vec::with_capacity(run_meta.len());
+        let mut seqs: Vec<u64> = vec![0; run_meta.len()];
+        for (run_id, (_, _)) in run_meta.iter().enumerate() {
+            heads.push(load_item(self, run_id, 0)?);
+        }
+        let mut out_rows: Vec<Vec<Value>> = Vec::new();
+        loop {
+            let mut best: Option<usize> = None;
+            for (idx, head) in heads.iter().enumerate() {
+                let Some((_, keys)) = head else { continue };
+                let replace = match best {
+                    None => true,
+                    Some(b) => {
+                        let (_, bkeys) = heads[b].as_ref().unwrap();
+                        let mut ord = Ordering::Equal;
+                        for (term, (asc, collation)) in order_spec.iter().enumerate() {
+                            let cmp = cmp_values_collated(&keys[term], &bkeys[term], *collation);
+                            if cmp != Ordering::Equal {
+                                ord = if *asc { cmp } else { cmp.reverse() };
+                                break;
+                            }
+                        }
+                        ord == Ordering::Less
+                    }
+                };
+                if replace {
+                    best = Some(idx);
+                }
+            }
+            let Some(idx) = best else { break };
+            let (row, _keys) = heads[idx].take().unwrap();
+            out_rows.push(row);
+            seqs[idx] += 1;
+            let next = if seqs[idx] < run_meta[idx].1 {
+                load_item(self, idx, seqs[idx])?
+            } else {
+                None
+            };
+            heads[idx] = next;
+        }
+        let mut cleanup = WriteBatch::new();
+        for (run_id, (_, len)) in run_meta.iter().enumerate() {
+            for seq in 0..*len {
+                let mut spill_key = Vec::with_capacity(32);
+                spill_key.extend_from_slice(b"__sort:");
+                spill_key.extend_from_slice(&seed.to_be_bytes());
+                spill_key.extend_from_slice(&(run_id as u32).to_be_bytes());
+                spill_key.extend_from_slice(&seq.to_be_bytes());
+                cleanup.delete(spill_key);
+            }
+        }
+        self.store
+            .apply_batch_owned(cleanup)
+            .map_err(SchemaError::Io)?;
+        Ok(out_rows)
+    }
+
+    /// Refreshes all materialized views from their defining queries inside the
+    /// current statement/transaction so DML and maintained rows commit atomically.
+    fn snapshot_tables_for_ivm(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<Vec<Value>>>, SchemaError> {
+        let names = self.list_materialized_views()?;
+        let mut defs = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(def) = self.get_materialized_view(&name)? {
+                defs.push(def);
+            }
+        }
+        let mut snapshots = BTreeMap::new();
+        for table in self.list_tables()? {
+            let referenced = defs.iter().any(|def| {
+                sql_references_table(&def.query_sql, &table).unwrap_or(true)
+            });
+            if !referenced {
+                continue;
+            }
+            let schema = self.get_table(&table)?;
+            snapshots.insert(table, self.scan_table_by_schema(&schema)?);
+        }
+        Ok(snapshots)
+    }
+
+    fn compile_ivm_delta_plan(
+        &self,
+        schema: &TableSchema,
+        predicates: &[Predicate],
+        projection: &Projection,
+    ) -> Result<Option<crate::ivm::CompiledDeltaPlan>, SchemaError> {
+        if predicates
+            .iter()
+            .any(|p| predicate_has_subquery(p) || predicate_has_qualified_column(p))
+        {
+            return Ok(None);
+        }
+        let indices: Vec<usize> = match projection {
+            Projection::All => (0..schema.columns.len()).collect(),
+            Projection::Columns(names) => {
+                let mut indices = Vec::with_capacity(names.len());
+                for name in names {
+                    let Some(idx) = schema.column_index(name) else {
+                        return Ok(None);
+                    };
+                    indices.push(idx);
+                }
+                indices
+            }
+            Projection::Items(_) => return Ok(None),
+        };
+        let funcs = self.all_functions_map()?;
+        let bound = bind_predicates(schema, predicates, &funcs)?;
+        let filter_bound = bound;
+        let filter_funcs = funcs;
+        let plan = crate::ivm::CompiledDeltaPlan::new()
+            .filter(move |row| row_matches(row, &filter_bound, &filter_funcs))
+            .project(move |row| Ok(indices.iter().map(|&idx| row[idx].clone()).collect()));
+        Ok(Some(plan))
+    }
+
+    fn incremental_materialized_view_rows(
+        &self,
+        def: &MaterializedViewDef,
+        stmt: &Stmt,
+        before_tables: &BTreeMap<String, Vec<Vec<Value>>>,
+    ) -> Result<Option<Vec<Vec<Value>>>, SchemaError> {
+        let Stmt::Select {
+            projection,
+            table,
+            alias,
+            as_of,
+            valid_time,
+            joins,
+            predicates,
+            group_by,
+            having,
+            distinct,
+            order_by,
+            limit,
+            offset,
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        if alias.is_some()
+            || as_of.is_some()
+            || valid_time.is_some()
+            || !joins.is_empty()
+            || !group_by.is_empty()
+            || !having.is_empty()
+            || *distinct
+            || !order_by.is_empty()
+            || limit.is_some()
+            || offset.is_some()
+        {
+            return Ok(None);
+        }
+        let schema = self.get_table(table)?;
+        let Some(plan) = self.compile_ivm_delta_plan(&schema, predicates, projection)? else {
+            return Ok(None);
+        };
+        let Some(old_base) = before_tables.get(table) else {
+            return Ok(None);
+        };
+        let new_base = self.scan_table_by_schema(&schema)?;
+        let base_delta =
+            crate::ivm::ZSet::from_rows(old_base).diff(&crate::ivm::ZSet::from_rows(&new_base));
+        let old_view_rows = self.load_materialized_view_rows(def)?;
+        if base_delta.is_empty() {
+            return Ok(Some(old_view_rows));
+        }
+        let view_delta = plan.apply(&base_delta)?;
+        let mut new_view = crate::ivm::ZSet::from_rows(&old_view_rows);
+        for (row, weight) in view_delta {
+            new_view.add(row, weight);
+        }
+        Ok(Some(new_view.rows()))
+    }
+
+    fn maintain_materialized_views_sql(
+        &mut self,
+        filters: &[RowFilter],
+        before_tables: Option<&BTreeMap<String, Vec<Vec<Value>>>>,
+    ) -> Result<(), SchemaError> {
+        let names = self.list_materialized_views()?;
+        for (view_idx, name) in names.into_iter().enumerate() {
+            let Some(def) = self.get_materialized_view(&name)? else {
+                continue;
+            };
+            let stmt = parse_single_query(&def.query_sql)?;
+            if def.filters.is_empty() && filters.is_empty() {
+                if let Some(before) = before_tables {
+                    if let Some(rows) =
+                        self.incremental_materialized_view_rows(&def, &stmt, before)?
+                    {
+                        self.refresh_materialized_view(&def, &rows)?;
+                        self.ivm_incremental_updates =
+                            self.ivm_incremental_updates.saturating_add(1);
+                        crate::yield_hooks::check_point(
+                            self.current_session,
+                            self.sql_seed_seq,
+                            "ivm_view",
+                            view_idx as u32,
+                        )?;
+                        continue;
+                    }
+                }
+            }
+            let effective_filters: &[RowFilter] = if def.filters.is_empty() {
+                filters
+            } else {
+                &def.filters
+            };
+            let (columns, rows) =
+                self.eval_subquery(&stmt, &BTreeMap::new(), None, effective_filters)?;
+            if columns != def.columns {
+                // Schema drift is reported by explicit REFRESH; keep serving the
+                // last materialized rows rather than failing unrelated DML.
+                continue;
+            }
+            self.refresh_materialized_view(&def, &rows)?;
+            crate::yield_hooks::check_point(
+                self.current_session,
+                self.sql_seed_seq,
+                "ivm_view",
+                view_idx as u32,
+            )?;
+        }
+        Ok(())
     }
 
     fn try_exec_fast_insert(&mut self, sql: &str) -> Option<Result<QueryResult, SchemaError>> {
@@ -11237,6 +12107,18 @@ impl<E: Environment> TableEngine<E> {
         self.execute_sql_with_row_filters(sql, &[])
     }
 
+    /// Executes SQL after substituting `$n` parameter tokens with typed SQL
+    /// literals. Supports temporal clauses (`AS OF $1`, `FOR PORTION OF
+    /// VALID_TIME FROM $1 TO $2`, valid-time bounds) as well as ordinary SQL.
+    pub fn execute_sql_with_params(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<QueryResult>, SchemaError> {
+        let rendered = substitute_sql_params(sql, params)?;
+        self.execute_sql_with_row_filters(&rendered, &[])
+    }
+
     /// Executes SQL with equality row-level security filters enforced per table.
     pub fn execute_sql_with_row_filters(
         &mut self,
@@ -11251,8 +12133,20 @@ impl<E: Environment> TableEngine<E> {
         let seed = 0xA710_5EED_0000_0000u64 ^ self.sql_seed_seq;
         self.sql_seed_seq = self.sql_seed_seq.wrapping_add(1);
         let now_micros = self.sql_now_micros;
+        let previous_hidden = SQL_HIDDEN_COLUMNS.with(|cell| {
+            cell.replace(
+                sql.contains(HIDDEN_SYSTEM_FROM)
+                    || sql.contains(HIDDEN_SYSTEM_TO)
+                    || sql.contains(HIDDEN_VALID_FROM)
+                    || sql.contains(HIDDEN_VALID_TO),
+            )
+        });
         let result = with_sql_context(seed, now_micros, || {
-            if row_filters.is_empty() && !self.transaction_aborted() {
+            let has_materialized_views = !self.list_materialized_views()?.is_empty();
+            if row_filters.is_empty()
+                && !self.transaction_aborted()
+                && !has_materialized_views
+            {
                 if let Some(outcome) = self.try_exec_fast_insert(sql) {
                     return match outcome {
                         Ok(result) => Ok(vec![result]),
@@ -11283,7 +12177,7 @@ impl<E: Environment> TableEngine<E> {
             };
             let mut results = Vec::with_capacity(stmts.len());
 
-            for stmt in stmts {
+            for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
                 if self.transaction_aborted()
                     && !matches!(
                         stmt,
@@ -11292,8 +12186,43 @@ impl<E: Environment> TableEngine<E> {
                 {
                     return Err(SchemaError::TransactionAborted);
                 }
+                if let Err(err) = crate::yield_hooks::check_point(
+                    self.current_session,
+                    seed,
+                    "statement",
+                    stmt_idx as u32,
+                ) {
+                    self.mark_transaction_error();
+                    return Err(err);
+                }
+                let is_data_dml = matches!(
+                    &stmt,
+                    Stmt::Insert { .. }
+                        | Stmt::Update { .. }
+                        | Stmt::Delete { .. }
+                        | Stmt::Erase { .. }
+                        | Stmt::TruncateTable { .. }
+                );
+                #[cfg(feature = "extensions")]
+                let marks_extension_indexes_dirty = is_data_dml
+                    || matches!(
+                        &stmt,
+                        Stmt::Begin { .. }
+                            | Stmt::Commit
+                            | Stmt::Rollback
+                            | Stmt::Savepoint(_)
+                            | Stmt::RollbackToSavepoint(_)
+                            | Stmt::ReleaseSavepoint(_)
+                    );
+                #[cfg(feature = "extensions")]
+                if self.extensions.indexes_dirty() {
+                    if let Err(err) = self.refresh_extension_indexes() {
+                        self.mark_transaction_error();
+                        return Err(err);
+                    }
+                }
                 if !matches!(
-                    stmt,
+                    &stmt,
                     Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback
@@ -11306,9 +12235,55 @@ impl<E: Environment> TableEngine<E> {
                 ) {
                     self.mark_transaction_work();
                 }
+                let implicit_txn =
+                    is_data_dml && has_materialized_views && !self.in_transaction();
+                if implicit_txn {
+                    self.begin_transaction()?;
+                }
+                let ivm_before = if is_data_dml && has_materialized_views {
+                    match self.snapshot_tables_for_ivm() {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(err) => {
+                            if implicit_txn {
+                                let _ = self.rollback_transaction();
+                            }
+                            self.mark_transaction_error();
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
                 match self.exec_stmt(stmt, row_filters) {
-                    Ok(result) => results.push(result),
+                    Ok(result) => {
+                        if is_data_dml && has_materialized_views {
+                            if let Err(err) = self.maintain_materialized_views_sql(
+                                row_filters,
+                                ivm_before.as_ref(),
+                            ) {
+                                if implicit_txn {
+                                    let _ = self.rollback_transaction();
+                                }
+                                self.mark_transaction_error();
+                                return Err(err);
+                            }
+                        }
+                        if implicit_txn {
+                            if let Err(err) = self.commit_transaction() {
+                                self.mark_transaction_error();
+                                return Err(err);
+                            }
+                        }
+                        #[cfg(feature = "extensions")]
+                        if marks_extension_indexes_dirty {
+                            self.extensions.mark_indexes_dirty();
+                        }
+                        results.push(result);
+                    }
                     Err(err) => {
+                        if implicit_txn {
+                            let _ = self.rollback_transaction();
+                        }
                         self.mark_transaction_error();
                         return Err(err);
                     }
@@ -11316,6 +12291,7 @@ impl<E: Environment> TableEngine<E> {
             }
             Ok(results)
         });
+        SQL_HIDDEN_COLUMNS.with(|cell| cell.set(previous_hidden));
         self.active_row_filters = previous_filters;
         result
     }
@@ -11818,6 +12794,11 @@ impl<E: Environment> TableEngine<E> {
                 index_id: u16,
                 val: Value,
             },
+            #[cfg(feature = "extensions")]
+            ExtensionIndex {
+                name: String,
+                rows: Vec<Vec<Value>>,
+            },
             FullScan,
         }
 
@@ -11904,6 +12885,19 @@ impl<E: Environment> TableEngine<E> {
             let cost = 1.0 + index_batch_cost;
             if cost < best.0 {
                 best = (cost, AccessPath::JsonbIndexEq { index_id, val });
+            }
+        }
+        #[cfg(feature = "extensions")]
+        for (&col_idx, col) in &bounds {
+            let Some(val) = &col.eq else { continue };
+            if val.is_null() {
+                continue;
+            }
+            if let Some((name, rows)) = self.extensions.lookup_index(&schema.name, col_idx, val) {
+                let cost = 1.0 + rows.len() as f64 * 0.2;
+                if cost < best.0 {
+                    best = (cost, AccessPath::ExtensionIndex { name, rows });
+                }
             }
         }
 
@@ -12122,6 +13116,10 @@ impl<E: Environment> TableEngine<E> {
                 };
                 Ok((rows, ScanPlan::IndexRangeScan(idx_def.name.clone())))
             }
+            #[cfg(feature = "extensions")]
+            AccessPath::ExtensionIndex { name, rows } => {
+                Ok((rows, ScanPlan::IndexScan(format!("extension:{name}"))))
+            }
             AccessPath::JsonbIndexEq { index_id, val } => {
                 let idx_def = schema
                     .indexes
@@ -12285,7 +13283,14 @@ impl<E: Environment> TableEngine<E> {
                 matched = candidates;
             } else {
                 let empty_ctes = BTreeMap::new();
-                for row in candidates {
+                for (row_idx, row) in candidates.into_iter().enumerate() {
+                    crate::yield_hooks::check_rows(
+                        self.current_session,
+                        self.sql_seed_seq,
+                        "select_scan",
+                        0,
+                        row_idx,
+                    )?;
                     if !row_matches(&row, &bound, &funcs)? {
                         continue;
                     }
@@ -12366,7 +13371,7 @@ impl<E: Environment> TableEngine<E> {
             });
         }
         if let Some(schema) = self.table_schema(name)? {
-            return Ok(schema);
+            return Ok(augment_temporal_query_schema(&schema));
         }
         if let Some(def) = self.get_materialized_view(name)? {
             let stmt = parse_single_query(&def.query_sql)?;
@@ -12384,6 +13389,10 @@ impl<E: Environment> TableEngine<E> {
                     .unwrap_or(TextCollation::Binary);
             }
             return Ok(schema);
+        }
+        #[cfg(feature = "extensions")]
+        if self.extensions.virtual_table(name).is_some() {
+            return self.virtual_table_schema(name);
         }
         if let Some(sql) = self.get_view_sql(name)? {
             let stmt = parse_single_query(&sql)?;
@@ -12470,7 +13479,11 @@ impl<E: Environment> TableEngine<E> {
                     columns.extend(join_columns_from_schema(&schema, qualifier));
                 }
                 match projection {
-                    Projection::All => Ok(columns.iter().map(|col| col.collation).collect()),
+                    Projection::All => Ok(columns
+                        .iter()
+                        .filter(|col| !is_hidden_column_name(&col.name))
+                        .map(|col| col.collation)
+                        .collect()),
                     Projection::Columns(names) => names
                         .iter()
                         .map(|name| {
@@ -12634,6 +13647,50 @@ impl<E: Environment> TableEngine<E> {
                     })
                 })
             }
+            ResolvedSelectSource::VirtualTable(vt_name) => {
+                #[cfg(not(feature = "extensions"))]
+                {
+                    let _ = vt_name;
+                    return Err(SchemaError::Unsupported(
+                        "extensions feature is disabled".to_string(),
+                    ));
+                }
+                #[cfg(feature = "extensions")]
+                {
+                    if as_of.is_some() || valid_time.is_some() {
+                        return Err(SchemaError::ParseError(format!(
+                            "AS OF and FOR VALID_TIME are only supported on base tables, not \"{name}\""
+                        )));
+                    }
+                    let vt = self
+                        .extensions
+                        .virtual_table(&vt_name)
+                        .ok_or_else(|| SchemaError::TableNotFound(vt_name.clone()))?;
+                    let schema = self.virtual_table_schema(&vt_name)?;
+                    let rows = vt.scan()?;
+                    for row in &rows {
+                        if row.len() != schema.columns.len() {
+                            return Err(SchemaError::ParseError(format!(
+                                "virtual table \"{vt_name}\" row width does not match its schema"
+                            )));
+                        }
+                    }
+                    let mut filtered = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row_satisfies_filters(name, &schema, &row, filters)? {
+                            filtered.push(row);
+                        }
+                    }
+                    Ok(ResolvedSource {
+                        name: name.to_string(),
+                        schema,
+                        preloaded_rows: Some(filtered),
+                        as_of: None,
+                        valid_time: None,
+                        is_base_table: false,
+                    })
+                }
+            }
             ResolvedSelectSource::View(query_sql) => {
                 if as_of.is_some() || valid_time.is_some() {
                     return Err(SchemaError::ParseError(format!(
@@ -12690,6 +13747,7 @@ impl<E: Environment> TableEngine<E> {
                         "table \"{name}\" does not enable SYSTEM TIME"
                     )));
                 }
+                let schema = augment_temporal_query_schema(&schema);
                 Ok(ResolvedSource {
                     name: name.to_string(),
                     schema,
@@ -12725,7 +13783,282 @@ impl<E: Environment> TableEngine<E> {
                 let to_seq = resolve_point(to)?;
                 self.scan_table_versions_between(&schema.name, from_seq, to_seq)
             }
+            SystemTimeQuery::Only { from, to } => {
+                let from_micros = self.resolve_system_time_point_micros(from)?;
+                let to_micros = self.resolve_system_time_point_micros(to)?;
+                if from_micros >= to_micros {
+                    return Err(SchemaError::ParseError(
+                        "FOR SYSTEM_TIME ONLY requires FROM < TO".to_string(),
+                    ));
+                }
+                let versions = self.system_time_versions(&schema.name, schema)?;
+                Ok(versions
+                    .into_iter()
+                    .filter_map(|(row, version_from, version_to)| {
+                        (version_from < to_micros
+                            && version_to.is_none_or(|end| from_micros < end))
+                        .then_some(row)
+                    })
+                    .collect())
+            }
         }
+    }
+
+    fn system_time_versions(
+        &self,
+        table: &str,
+        base_schema: &TableSchema,
+    ) -> Result<Vec<(Vec<Value>, i64, Option<i64>)>, SchemaError> {
+        let records = self.all_history_records(table)?;
+        let mut seq_times: BTreeMap<u64, i64> = BTreeMap::new();
+        for rec in &records {
+            if !seq_times.contains_key(&rec.seq) {
+                seq_times.insert(rec.seq, self.history_commit_time(rec.seq)?.unwrap_or(0));
+            }
+        }
+        let mut timelines: BTreeMap<Vec<u8>, Vec<(u64, i64)>> = BTreeMap::new();
+        for rec in &records {
+            timelines
+                .entry(crate::catalog::encode_pk_row(base_schema, &rec.row))
+                .or_default()
+                .push((rec.seq, seq_times[&rec.seq]));
+        }
+        let mut out = Vec::new();
+        for rec in &records {
+            if rec.op == HistoryOp::Delete {
+                continue;
+            }
+            let identity = crate::catalog::encode_pk_row(base_schema, &rec.row);
+            let from = seq_times[&rec.seq];
+            let to = timelines.get(&identity).and_then(|timeline| {
+                timeline
+                    .iter()
+                    .find(|(seq, _)| *seq > rec.seq)
+                    .map(|(_, time)| *time)
+            });
+            out.push((rec.row.clone(), from, to));
+        }
+        Ok(out)
+    }
+
+    fn resolve_system_time_point_micros(
+        &self,
+        point: SystemTimePoint,
+    ) -> Result<i64, SchemaError> {
+        match point {
+            SystemTimePoint::Timestamp(micros) => Ok(micros),
+            SystemTimePoint::Seq(seq) => self.history_commit_time(seq)?.ok_or_else(|| {
+                SchemaError::ParseError(format!(
+                    "SYSTEM_TIME ONLY sequence {seq} has no commit timestamp"
+                ))
+            }),
+        }
+    }
+
+    fn append_hidden_columns(
+        &self,
+        source: &ResolvedSource,
+        base_schema: &TableSchema,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = &source.schema;
+        let has_valid = schema.column_index(HIDDEN_VALID_FROM).is_some();
+        let has_system = schema.column_index(HIDDEN_SYSTEM_FROM).is_some();
+        if !has_valid && !has_system {
+            return Ok(rows);
+        }
+        let (valid_from_idx, valid_to_idx) = if has_valid {
+            let (from_idx, to_idx) = valid_time_indices(base_schema)?;
+            (Some(from_idx), Some(to_idx))
+        } else {
+            (None, None)
+        };
+        let build_row = |row: &[Value],
+                         sys_from: Option<i64>,
+                         sys_to: Option<i64>,
+                         clamp: Option<(Value, Value)>|
+         -> Vec<Value> {
+            let mut out = row[..visible_column_count(&base_schema.columns)].to_vec();
+            if has_valid {
+                let (vf, vt) = match clamp {
+                    Some((vf, vt)) => (vf, vt),
+                    None => (
+                        row[valid_from_idx.unwrap()].clone(),
+                        row[valid_to_idx.unwrap()].clone(),
+                    ),
+                };
+                out.push(vf);
+                out.push(vt);
+            }
+            if has_system {
+                out.push(sys_from.map(Value::Timestamp).unwrap_or(Value::Null));
+                out.push(sys_to.map(Value::Timestamp).unwrap_or(Value::Null));
+            }
+            out
+        };
+        let row_clamp = |row: &[Value]| -> Result<Option<(Value, Value)>, SchemaError> {
+            if !has_valid {
+                return Ok(None);
+            }
+            if let Some(ValidTimeQuery::Only { from, to }) = source.valid_time.as_ref() {
+                valid_time_only_clamp(
+                    base_schema,
+                    row,
+                    valid_from_idx.unwrap(),
+                    valid_to_idx.unwrap(),
+                    from,
+                    to,
+                )
+            } else {
+                Ok(None)
+            }
+        };
+        if !has_system {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let clamp = row_clamp(&row)?;
+                out.push(build_row(&row, None, None, clamp));
+            }
+            return Ok(out);
+        }
+        let records = self.all_history_records(&source.name)?;
+        let mut seq_times: BTreeMap<u64, i64> = BTreeMap::new();
+        for rec in &records {
+            if !seq_times.contains_key(&rec.seq) {
+                let time = self.history_commit_time(rec.seq)?.unwrap_or(0);
+                seq_times.insert(rec.seq, time);
+            }
+        }
+        let mut timelines: BTreeMap<Vec<u8>, Vec<(u64, i64, HistoryOp)>> = BTreeMap::new();
+        for rec in &records {
+            timelines
+                .entry(crate::catalog::encode_pk_row(base_schema, &rec.row))
+                .or_default()
+                .push((rec.seq, seq_times[&rec.seq], rec.op));
+        }
+        match source.as_of {
+            Some(SystemTimeQuery::All)
+            | Some(SystemTimeQuery::Between { .. })
+            | Some(SystemTimeQuery::Only { .. }) => {
+                if let Some(SystemTimeQuery::Only { from, to }) = source.as_of {
+                    let from_micros = self.resolve_system_time_point_micros(from)?;
+                    let to_micros = self.resolve_system_time_point_micros(to)?;
+                    if from_micros >= to_micros {
+                        return Err(SchemaError::ParseError(
+                            "FOR SYSTEM_TIME ONLY requires FROM < TO".to_string(),
+                        ));
+                    }
+                    let versions = self.system_time_versions(&source.name, base_schema)?;
+                    let mut out = Vec::new();
+                    for (row, version_from, version_to) in versions {
+                        let overlaps = version_from < to_micros
+                            && version_to.is_none_or(|end| from_micros < end);
+                        if !overlaps {
+                            continue;
+                        }
+                        let clamped_from = if version_from < from_micros {
+                            from_micros
+                        } else {
+                            version_from
+                        };
+                        let clamped_to = match version_to {
+                            Some(end) if end > to_micros => to_micros,
+                            Some(end) => end,
+                            None => to_micros,
+                        };
+                        let clamp = row_clamp(&row)?;
+                        out.push(build_row(&row, Some(clamped_from), Some(clamped_to), clamp));
+                    }
+                    return Ok(out);
+                }
+                let (from_seq, to_seq) = match source.as_of.unwrap() {
+                    SystemTimeQuery::All => (0u64, u64::MAX),
+                    SystemTimeQuery::Between { from, to } => {
+                        let resolve = |point: SystemTimePoint| -> Result<u64, SchemaError> {
+                            match point {
+                                SystemTimePoint::Seq(seq) => Ok(seq),
+                                SystemTimePoint::Timestamp(micros) => {
+                                    self.history_seq_at_time(micros)
+                                }
+                            }
+                        };
+                        (resolve(from)?, resolve(to)?)
+                    }
+                    _ => unreachable!(),
+                };
+                let mut out = Vec::new();
+                for rec in &records {
+                    if rec.seq < from_seq || rec.seq > to_seq || rec.op == HistoryOp::Delete {
+                        continue;
+                    }
+                    let identity =
+                        crate::catalog::encode_pk_row(base_schema, &rec.row);
+                    let sys_from = seq_times[&rec.seq];
+                    let sys_to = timelines.get(&identity).and_then(|timeline| {
+                        timeline
+                            .iter()
+                            .find(|(seq, _, _)| *seq > rec.seq)
+                            .map(|(_, time, _)| *time)
+                    });
+                    let clamp = row_clamp(&rec.row)?;
+                    out.push(build_row(&rec.row, Some(sys_from), sys_to, clamp));
+                }
+                Ok(out)
+            }
+            _ => {
+                let basis_seq = match source.as_of {
+                    Some(SystemTimeQuery::Seq(seq)) => seq,
+                    Some(SystemTimeQuery::Timestamp(micros)) => {
+                        self.history_seq_at_time(micros)?
+                    }
+                    None => self.current_history_seq()?,
+                    _ => self.current_history_seq()?,
+                };
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let identity = crate::catalog::encode_pk_row(base_schema, &row);
+                    let timeline = timelines.get(&identity);
+                    let latest = timeline.and_then(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .find(|(seq, _, _)| *seq <= basis_seq)
+                    });
+                    let sys_from = latest.map(|(_, time, _)| *time);
+                    let sys_to = latest.and_then(|(seq, _, _)| {
+                        timeline.and_then(|entries| {
+                            entries
+                                .iter()
+                                .find(|(next_seq, _, _)| *next_seq > *seq)
+                                .map(|(_, time, _)| *time)
+                        })
+                    });
+                    let clamp = row_clamp(&row)?;
+                    out.push(build_row(&row, sys_from, sys_to, clamp));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn dml_rows_including_hidden(
+        &self,
+        table: &str,
+        base_schema: &TableSchema,
+        binding_schema: &TableSchema,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let source = ResolvedSource {
+            name: table.to_string(),
+            schema: binding_schema.clone(),
+            preloaded_rows: None,
+            as_of: None,
+            valid_time: base_schema
+                .valid_time
+                .as_ref()
+                .map(|_| ValidTimeQuery::All),
+            is_base_table: true,
+        };
+        self.load_table_source_full(&source, &[])
     }
 
     fn load_table_source_full(
@@ -12734,9 +14067,20 @@ impl<E: Environment> TableEngine<E> {
         filters: &[RowFilter],
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = &source.schema;
+        let hidden = has_hidden_columns(schema);
+        let base_schema = if hidden {
+            strip_hidden_columns(schema)
+        } else {
+            schema.clone()
+        };
         let rows = match source.as_of {
-            Some(query) => self.load_system_time_rows(schema, query)?,
-            None => self.scan_table_by_schema(schema)?,
+            Some(query) => self.load_system_time_rows(&base_schema, query)?,
+            None => self.scan_table_by_schema(&base_schema)?,
+        };
+        let rows = if hidden {
+            self.append_hidden_columns(source, &base_schema, rows)?
+        } else {
+            rows
         };
         let rows = filter_valid_time_rows(schema, rows, source.valid_time.as_ref())?;
         let mut filtered = Vec::with_capacity(rows.len());
@@ -12790,6 +14134,10 @@ impl<E: Environment> TableEngine<E> {
             return self.filter_source_rows(source, rows.clone(), ctes, filters, funcs);
         }
         let schema = &resolved.schema;
+        if has_hidden_columns(schema) {
+            let rows = self.load_table_source_full(resolved, filters)?;
+            return self.filter_source_rows(source, rows, ctes, filters, funcs);
+        }
         let temporal = resolved.as_of.is_some()
             || resolved.valid_time.is_some()
             || schema.valid_time.is_some();
@@ -12800,9 +14148,12 @@ impl<E: Environment> TableEngine<E> {
                     Some(SystemTimeQuery::Timestamp(micros)) => {
                         Some(self.history_seq_at_time(micros)?)
                     }
-                    Some(SystemTimeQuery::All | SystemTimeQuery::Between { .. }) | None => {
-                        None
-                    }
+                    Some(
+                        SystemTimeQuery::All
+                        | SystemTimeQuery::Between { .. }
+                        | SystemTimeQuery::Only { .. },
+                    )
+                    | None => None,
                 };
                 if let Some(seq) = seq {
                     let pk_name = &schema.columns[schema.pk_idx].name;
@@ -13390,17 +14741,15 @@ impl<E: Environment> TableEngine<E> {
                             Ok::<_, SchemaError>((row, keys))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let mut keyed = keyed;
-                    keyed.sort_by(|(_, a), (_, b)| {
-                        for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
-                            let ord = cmp_values_collated(&a[term], &b[term], *collation);
-                            if ord != Ordering::Equal {
-                                return if *asc { ord } else { ord.reverse() };
-                            }
-                        }
-                        Ordering::Equal
-                    });
-                    rows = keyed.into_iter().map(|(row, _)| row).collect();
+                    let cmp_spec: Vec<(bool, TextCollation)> = order_spec
+                        .iter()
+                        .map(|(_, asc, collation)| (*asc, *collation))
+                        .collect();
+                    rows = sort_keyed_rows_with_budget(
+                        keyed,
+                        &cmp_spec,
+                        self.sort_memory_limit_bytes,
+                    )?;
                 }
                 let rows = apply_offset_limit(rows, *offset, *limit);
                 Ok((left_cols, rows))
@@ -13614,7 +14963,7 @@ impl<E: Environment> TableEngine<E> {
         )>,
         SchemaError,
     > {
-        if joins.len() != 1 {
+        if joins.len() != 1 || hidden_columns_enabled() {
             return Ok(None);
         }
         let join = &joins[0];
@@ -14319,6 +15668,40 @@ impl<E: Environment> TableEngine<E> {
                 }
                 JoinStrategy::Hash => {
                     let right_rows = right_rows.as_ref().expect("materialized right rows");
+                    let build_estimate = right_rows
+                        .len()
+                        .saturating_mul(
+                            right_rows
+                                .first()
+                                .map_or(0, Vec::len)
+                                .saturating_mul(16)
+                                .saturating_add(64),
+                        );
+                    if let Some(limit) = self
+                        .sort_memory_limit_bytes
+                        .filter(|limit| build_estimate > *limit)
+                    {
+                        self.spill_join_ops
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (spilled_rows, spilled_prov) = self.spilled_hash_join(
+                            &rows,
+                            right_rows,
+                            &on_pairs,
+                            &on_collations,
+                            right_start,
+                            right_col_count,
+                            join.join_type,
+                            join.source.source_id,
+                            provenance.as_ref(),
+                            limit,
+                        )?;
+                        combined.extend(spilled_rows);
+                        if let (Some(prov_out), Some(spilled)) =
+                            (&mut combined_provenance, spilled_prov)
+                        {
+                            prov_out.extend(spilled);
+                        }
+                    } else {
                     let mut right_index: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
                     for (right_idx, right_row) in right_rows.iter().enumerate() {
                         let mut key = Vec::with_capacity(on_pairs.len());
@@ -14375,6 +15758,7 @@ impl<E: Environment> TableEngine<E> {
                                 prov_out.push(left_prov[left_idx].clone());
                             }
                         }
+                    }
                     }
                 }
             }
@@ -14522,12 +15906,18 @@ impl<E: Environment> TableEngine<E> {
                     KeyExpr::Ordinal(ordinal) => {
                         let col_idx = match &projection {
                             Projection::All => {
-                                if *ordinal > columns.len() {
+                                let visible: Vec<usize> = columns
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, col)| !is_hidden_column_name(&col.name))
+                                    .map(|(idx, _)| idx)
+                                    .collect();
+                                if *ordinal > visible.len() {
                                     return Err(SchemaError::ParseError(format!(
                                         "ORDER BY position {ordinal} is out of range"
                                     )));
                                 }
-                                ordinal - 1
+                                visible[*ordinal - 1]
                             }
                             Projection::Columns(names) => {
                                 if *ordinal > names.len() {
@@ -14581,17 +15971,15 @@ impl<E: Environment> TableEngine<E> {
                     Ok::<_, SchemaError>((row, keys))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut keyed = keyed;
-            keyed.sort_by(|(_, a), (_, b)| {
-                for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
-                    let ord = cmp_values_collated(&a[term], &b[term], *collation);
-                    if ord != Ordering::Equal {
-                        return if *asc { ord } else { ord.reverse() };
-                    }
-                }
-                Ordering::Equal
-            });
-            matched = keyed.into_iter().map(|(row, _)| row).collect();
+            let cmp_spec: Vec<(bool, TextCollation)> = order_spec
+                .iter()
+                .map(|(_, asc, collation)| (*asc, *collation))
+                .collect();
+            matched = sort_keyed_rows_with_budget(
+                keyed,
+                &cmp_spec,
+                self.sort_memory_limit_bytes,
+            )?;
         }
         if let Projection::Items(items) = projection {
             let window_values = self.evaluate_windows(&columns, &matched, &items)?;
@@ -14795,7 +16183,16 @@ impl<E: Environment> TableEngine<E> {
                 projected_rows.push(out_row);
             }
             if distinct {
-                projected_rows = dedup_rows_collated(projected_rows, &item_collations);
+                let (rows, spilled) = dedup_rows_collated_budget(
+                    projected_rows,
+                    &item_collations,
+                    self.sort_memory_limit_bytes,
+                )?;
+                projected_rows = rows;
+                if spilled {
+                    self.spill_distinct_ops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             let projected_rows = apply_offset_limit(projected_rows, offset, limit);
             return Ok(QueryResult::Rows {
@@ -14807,13 +16204,19 @@ impl<E: Environment> TableEngine<E> {
 
         let (proj_indices, out_columns): (Vec<usize>, Vec<(String, ColumnType)>) =
             match projection {
-                Projection::All => (
-                    (0..columns.len()).collect(),
-                    columns
+                Projection::All => {
+                    let visible: Vec<usize> = columns
                         .iter()
-                        .map(|col| (col.name.clone(), col.col_type))
-                        .collect(),
-                ),
+                        .enumerate()
+                        .filter(|(_, col)| !is_hidden_column_name(&col.name))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let cols = visible
+                        .iter()
+                        .map(|&idx| (columns[idx].name.clone(), columns[idx].col_type))
+                        .collect();
+                    (visible, cols)
+                }
                 Projection::Columns(names) => {
                     let mut idxs = Vec::with_capacity(names.len());
                     let mut cols = Vec::with_capacity(names.len());
@@ -14835,7 +16238,16 @@ impl<E: Environment> TableEngine<E> {
                 .iter()
                 .map(|&idx| columns[idx].collation)
                 .collect();
-            projected_rows = dedup_rows_collated(projected_rows, &collations);
+            let (rows, spilled) = dedup_rows_collated_budget(
+                projected_rows,
+                &collations,
+                self.sort_memory_limit_bytes,
+            )?;
+            projected_rows = rows;
+            if spilled {
+                self.spill_distinct_ops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let projected_rows = apply_offset_limit(projected_rows, offset, limit);
         Ok(QueryResult::Rows {
@@ -15072,6 +16484,255 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spilled_hash_join(
+        &self,
+        left_rows: &[Vec<Value>],
+        right_rows: &[Vec<Value>],
+        on_pairs: &[(usize, usize)],
+        on_collations: &[TextCollation],
+        right_start: usize,
+        right_col_count: usize,
+        join_type: JoinType,
+        right_source_id: usize,
+        provenance: Option<&Vec<Vec<usize>>>,
+        limit: usize,
+    ) -> Result<(Vec<Vec<Value>>, Option<Vec<Vec<usize>>>), SchemaError> {
+        let right_cols = right_rows.first().map_or(0, Vec::len);
+        let avg_item = (left_rows.first().map_or(0, Vec::len) + right_cols) * 16 + 80;
+        let max_items = (limit.max(1) / avg_item.max(1)).max(1);
+        let seq = SQL_SORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "axion-sql-join-{}-{seq}",
+            std::process::id()
+        ));
+        let mut env = axion_hal::OsEnv::new(root.clone()).map_err(SchemaError::Io)?;
+        let mut left_sorter = crate::exec_mem::ExternalSorter::new("join/left", max_items);
+        let mut right_sorter = crate::exec_mem::ExternalSorter::new("join/right", max_items);
+        for (row_idx, row) in left_rows.iter().enumerate() {
+            let mut key_values = Vec::with_capacity(on_pairs.len());
+            let mut has_null = false;
+            for (&(left_idx, _), &collation) in on_pairs.iter().zip(on_collations) {
+                let value = &row[left_idx];
+                if value.is_null() {
+                    has_null = true;
+                    break;
+                }
+                key_values.push(collation_key_value(value.clone(), collation));
+            }
+            let mut key = Vec::new();
+            if has_null {
+                key.push(0u8);
+            } else {
+                key.push(1u8);
+                key.extend_from_slice(&crate::codec::encode_row(&key_values));
+            }
+            let row_bytes = crate::codec::encode_row(row);
+            let mut value = Vec::with_capacity(8 + row_bytes.len());
+            value.extend_from_slice(&(row_idx as u64).to_be_bytes());
+            value.extend_from_slice(&row_bytes);
+            left_sorter
+                .push(&mut env, key, value)
+                .map_err(SchemaError::Io)?;
+        }
+        for (row_idx, row) in right_rows.iter().enumerate() {
+            let mut key_values = Vec::with_capacity(on_pairs.len());
+            let mut has_null = false;
+            for (&(_, right_idx), &collation) in on_pairs.iter().zip(on_collations) {
+                let value = &row[right_idx - right_start];
+                if value.is_null() {
+                    has_null = true;
+                    break;
+                }
+                key_values.push(collation_key_value(value.clone(), collation));
+            }
+            if has_null {
+                continue;
+            }
+            let mut key = vec![1u8];
+            key.extend_from_slice(&crate::codec::encode_row(&key_values));
+            let row_bytes = crate::codec::encode_row(row);
+            let mut value = Vec::with_capacity(8 + row_bytes.len());
+            value.extend_from_slice(&(row_idx as u64).to_be_bytes());
+            value.extend_from_slice(&row_bytes);
+            right_sorter
+                .push(&mut env, key, value)
+                .map_err(SchemaError::Io)?;
+        }
+        let mut left_cursor = left_sorter.finish_merge(&mut env).map_err(SchemaError::Io)?;
+        let mut right_cursor = right_sorter.finish_merge(&mut env).map_err(SchemaError::Io)?;
+        let mut next_left = left_cursor.next(&mut env).map_err(SchemaError::Io)?;
+        let mut next_right = right_cursor.next(&mut env).map_err(SchemaError::Io)?;
+        let mut out_rows: Vec<Vec<Value>> = Vec::new();
+        let mut out_prov: Vec<Vec<usize>> = Vec::new();
+        let decode_value = |value: &[u8]| -> Result<(u64, Vec<Value>), SchemaError> {
+            if value.len() < 8 {
+                return Err(SchemaError::CorruptCatalog(
+                    "truncated join spill record".to_string(),
+                ));
+            }
+            let idx = u64::from_be_bytes(value[..8].try_into().unwrap());
+            Ok((idx, crate::codec::decode_row(&value[8..])?))
+        };
+        while let Some((left_key, left_value)) = next_left.take() {
+            let (left_idx, left_row) = decode_value(&left_value)?;
+            if left_key.first().copied() == Some(0) {
+                let mut row = left_row;
+                row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                out_rows.push(row);
+                if let Some(prov) = provenance {
+                    out_prov.push(prov[left_idx as usize].clone());
+                }
+                next_left = left_cursor.next(&mut env).map_err(SchemaError::Io)?;
+                continue;
+            }
+            while let Some((right_key, _)) = &next_right {
+                if right_key.as_slice() < left_key.as_slice() {
+                    next_right = right_cursor.next(&mut env).map_err(SchemaError::Io)?;
+                } else {
+                    break;
+                }
+            }
+            let keys_equal = next_right
+                .as_ref()
+                .is_some_and(|(right_key, _)| right_key == &left_key);
+            if !keys_equal {
+                if join_type == JoinType::Left {
+                    let mut row = left_row;
+                    row.extend(std::iter::repeat(Value::Null).take(right_col_count));
+                    out_rows.push(row);
+                    if let Some(prov) = provenance {
+                        out_prov.push(prov[left_idx as usize].clone());
+                    }
+                }
+                next_left = left_cursor.next(&mut env).map_err(SchemaError::Io)?;
+                continue;
+            }
+            // Collect one key group from each spilled side.
+            let mut left_group = vec![(left_idx, left_row)];
+            loop {
+                let next = left_cursor.next(&mut env).map_err(SchemaError::Io)?;
+                match next {
+                    Some((key, value)) if key == left_key => {
+                        left_group.push(decode_value(&value)?);
+                    }
+                    other => {
+                        next_left = other;
+                        break;
+                    }
+                }
+            }
+            let mut right_group = Vec::new();
+            let (first_right_key, first_right_value) = next_right.take().unwrap();
+            let _ = first_right_key;
+            right_group.push(decode_value(&first_right_value)?);
+            loop {
+                let next = right_cursor.next(&mut env).map_err(SchemaError::Io)?;
+                match next {
+                    Some((key, value)) if key == left_key => {
+                        right_group.push(decode_value(&value)?);
+                    }
+                    other => {
+                        next_right = other;
+                        break;
+                    }
+                }
+            }
+            for (left_idx, left_row) in &left_group {
+                for (right_idx, right_row) in &right_group {
+                    let mut row = left_row.clone();
+                    row.extend(right_row.iter().cloned());
+                    out_rows.push(row);
+                    if let Some(prov) = provenance {
+                        let mut slots = prov[*left_idx as usize].clone();
+                        slots[right_source_id] = *right_idx as usize;
+                        out_prov.push(slots);
+                    }
+                }
+            }
+        }
+        left_cursor.cleanup(&mut env);
+        right_cursor.cleanup(&mut env);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok((
+            out_rows,
+            provenance.map(|_| out_prov),
+        ))
+    }
+
+    fn compute_groups_with_budget(
+        &self,
+        input: GroupedRowInput<'_>,
+        group_keys: &[BoundGroupKey],
+        funcs: &BTreeMap<String, FunctionDef>,
+        agg_specs: &[AggSpec],
+        limit: usize,
+    ) -> Result<Vec<GroupData>, SchemaError> {
+        let avg_item = 64usize
+            .saturating_add(group_keys.len().saturating_mul(16))
+            .saturating_add(agg_specs.len().saturating_mul(32));
+        let max_items = (limit.max(1) / avg_item.max(1)).max(1);
+        let seq = SQL_SORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "axion-sql-group-{}-{seq}",
+            std::process::id()
+        ));
+        let mut env = axion_hal::OsEnv::new(root.clone()).map_err(SchemaError::Io)?;
+        let mut sorter = crate::exec_mem::ExternalSorter::new("group/runs", max_items);
+        {
+            let mut push_row = |row: &[Value]| -> Result<(), SchemaError> {
+                let mut key_values = Vec::with_capacity(group_keys.len());
+                for key in group_keys {
+                    key_values.push(key.eval(row, funcs)?);
+                }
+                let key = crate::codec::encode_row(&key_values);
+                let row_bytes = crate::codec::encode_row(row);
+                sorter
+                    .push(&mut env, key, row_bytes)
+                    .map_err(SchemaError::Io)?;
+                Ok(())
+            };
+            match input {
+                GroupedRowInput::Rows(rows) => {
+                    for row in rows {
+                        push_row(row)?;
+                    }
+                }
+                GroupedRowInput::ProjectedScan { schema, selected } => {
+                    self.scan_table_by_schema_projected_visit(schema, selected, |row| {
+                        push_row(row)
+                    })?;
+                }
+            }
+        }
+        let mut cursor = sorter.finish_merge(&mut env).map_err(SchemaError::Io)?;
+        let mut groups = Vec::new();
+        let mut current_key: Option<Vec<u8>> = None;
+        let mut current_group: Option<GroupData> = None;
+        while let Some((key, value)) = cursor.next(&mut env).map_err(SchemaError::Io)? {
+            if current_key.as_deref() != Some(key.as_slice()) {
+                if let Some(group) = current_group.take() {
+                    groups.push(group);
+                }
+                current_key = Some(key);
+            }
+            let row = crate::codec::decode_row(&value)?;
+            if current_group.is_none() {
+                current_group = Some(GroupData::new(&row, agg_specs));
+            }
+            current_group
+                .as_mut()
+                .expect("group initialized")
+                .update(&row, agg_specs, funcs)?;
+        }
+        if let Some(group) = current_group.take() {
+            groups.push(group);
+        }
+        cursor.cleanup(&mut env);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(groups)
     }
 
     fn exec_grouped_select(
@@ -15509,20 +17170,29 @@ impl<E: Environment> TableEngine<E> {
             collect_bound_aggregates(bound, &mut agg_specs);
         }
 
-        let mut builder = GroupTable::new(&group_keys, columns, &agg_specs);
-        match input {
-            GroupedRowInput::Rows(matched) => {
-                for row in matched {
-                    builder.update(row, &group_keys, funcs, &agg_specs)?;
+        let groups = if let Some(limit) = self
+            .sort_memory_limit_bytes
+            .filter(|_| !group_keys.is_empty())
+        {
+            self.spill_group_ops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.compute_groups_with_budget(input, &group_keys, funcs, &agg_specs, limit)?
+        } else {
+            let mut builder = GroupTable::new(&group_keys, columns, &agg_specs);
+            match input {
+                GroupedRowInput::Rows(matched) => {
+                    for row in matched {
+                        builder.update(row, &group_keys, funcs, &agg_specs)?;
+                    }
+                }
+                GroupedRowInput::ProjectedScan { schema, selected } => {
+                    self.scan_table_by_schema_projected_visit(schema, selected, |row| {
+                        builder.update(row, &group_keys, funcs, &agg_specs)
+                    })?;
                 }
             }
-            GroupedRowInput::ProjectedScan { schema, selected } => {
-                self.scan_table_by_schema_projected_visit(schema, selected, |row| {
-                    builder.update(row, &group_keys, funcs, &agg_specs)
-                })?;
-            }
-        }
-        let groups = builder.finish();
+            builder.finish()
+        };
 
         let mut keyed_rows: Vec<(Vec<Value>, Vec<Value>)> =
             Vec::with_capacity(groups.len());
@@ -15610,18 +17280,19 @@ impl<E: Environment> TableEngine<E> {
                 seen.insert(collated_row_key(row, &item_collations))
             });
         }
-        if !order_spec.is_empty() {
-            keyed_rows.sort_by(|(_, a), (_, b)| {
-                for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
-                    let ord = cmp_values_collated(&a[term], &b[term], *collation);
-                    if ord != Ordering::Equal {
-                        return if *asc { ord } else { ord.reverse() };
-                    }
-                }
-                Ordering::Equal
-            });
-        }
-        let out_rows: Vec<Vec<Value>> = keyed_rows.into_iter().map(|(row, _)| row).collect();
+        let out_rows: Vec<Vec<Value>> = if !order_spec.is_empty() {
+            let cmp_spec: Vec<(bool, TextCollation)> = order_spec
+                .iter()
+                .map(|(_, asc, collation)| (*asc, *collation))
+                .collect();
+            sort_keyed_rows_with_budget(
+                keyed_rows,
+                &cmp_spec,
+                self.sort_memory_limit_bytes,
+            )?
+        } else {
+            keyed_rows.into_iter().map(|(row, _)| row).collect()
+        };
         let out_rows = apply_offset_limit(out_rows, offset, limit);
 
         Ok(QueryResult::Rows {
@@ -15714,6 +17385,159 @@ impl<E: Environment> TableEngine<E> {
             self.optimizer_config.clone(),
         );
         Ok(Some(report))
+    }
+
+    fn explain_operation_and_table(
+        stmt: &Stmt,
+    ) -> (&'static str, Option<String>, Option<String>) {
+        match stmt {
+            Stmt::Insert { table, .. } => ("insert", Some(table.clone()), None),
+            Stmt::Select { table, alias, .. } => {
+                ("select", Some(table.clone()), alias.clone())
+            }
+            Stmt::Update { table, .. } => ("update", Some(table.clone()), None),
+            Stmt::Delete { table, .. } => ("delete", Some(table.clone()), None),
+            Stmt::Erase { table, .. } => ("erase", Some(table.clone()), None),
+            Stmt::TruncateTable { table } => ("truncate", Some(table.clone()), None),
+            _ => ("query", None, None),
+        }
+    }
+
+    fn scan_plan_name(plan: &ScanPlan) -> String {
+        match plan {
+            ScanPlan::PrimaryKeyLookup => "PrimaryKeyLookup".to_string(),
+            ScanPlan::PrimaryKeyRangeScan => "PrimaryKeyRangeScan".to_string(),
+            ScanPlan::IndexScan(name) => format!("IndexScan({name})"),
+            ScanPlan::IndexRangeScan(name) => format!("IndexRangeScan({name})"),
+            ScanPlan::FullTableScan => "FullTableScan".to_string(),
+            ScanPlan::JoinScan => "JoinScan".to_string(),
+            ScanPlan::ZoneMapSkip => "ZoneMapSkip".to_string(),
+            ScanPlan::EmptyResult => "EmptyResult".to_string(),
+            ScanPlan::IndexJoinScan => "IndexJoinScan".to_string(),
+            ScanPlan::NestedLoopJoinScan => "NestedLoopJoinScan".to_string(),
+            ScanPlan::Literal => "Literal".to_string(),
+            ScanPlan::Insert => "Insert".to_string(),
+            ScanPlan::InsertSelect => "InsertSelect".to_string(),
+            ScanPlan::Update => "Update".to_string(),
+            ScanPlan::Delete => "Delete".to_string(),
+        }
+    }
+
+    fn explain_json_estimates(
+        &self,
+        stmt: &Stmt,
+        filters: &[RowFilter],
+    ) -> Result<Vec<crate::eqp::EqpSourceEstimate>, SchemaError> {
+        if let Stmt::Select {
+            table,
+            alias,
+            as_of,
+            valid_time,
+            joins,
+            ..
+        } = stmt
+        {
+            let ctes = BTreeMap::new();
+            let (base_schema, base_rows) =
+                self.load_source(table, *as_of, valid_time.as_ref(), &ctes, filters)?;
+            let base_estimate =
+                self.source_row_estimate(table, &base_schema, base_rows.len(), &ctes);
+            let mut out = vec![crate::eqp::EqpSourceEstimate {
+                role: "base_scan".to_string(),
+                table: table.clone(),
+                alias: alias.clone(),
+                estimated_rows: Some(base_estimate),
+            }];
+            for join in joins {
+                let (right_schema, right_rows) = self.load_source(
+                    &join.table,
+                    join.as_of,
+                    join.valid_time.as_ref(),
+                    &ctes,
+                    filters,
+                )?;
+                let estimate = self.source_row_estimate(
+                    &join.table,
+                    &right_schema,
+                    right_rows.len(),
+                    &ctes,
+                );
+                out.push(crate::eqp::EqpSourceEstimate {
+                    role: if join.join_type == JoinType::Left {
+                        "left_join".to_string()
+                    } else {
+                        "inner_join".to_string()
+                    },
+                    table: join.table.clone(),
+                    alias: join.alias.clone(),
+                    estimated_rows: Some(estimate),
+                });
+            }
+            return Ok(out);
+        }
+        let table = match stmt {
+            Stmt::Insert { table, .. }
+            | Stmt::Update { table, .. }
+            | Stmt::Delete { table, .. }
+            | Stmt::Erase { table, .. }
+            | Stmt::TruncateTable { table } => Some(table),
+            _ => None,
+        };
+        if let Some(table) = table {
+            let schema = self.get_table(table)?;
+            let estimate = self.table_row_count_by_schema(&schema)?;
+            return Ok(vec![crate::eqp::EqpSourceEstimate {
+                role: "target".to_string(),
+                table: table.clone(),
+                alias: None,
+                estimated_rows: Some(estimate),
+            }]);
+        }
+        Ok(Vec::new())
+    }
+
+    fn explain_json_for_stmt(
+        &mut self,
+        stmt: &Stmt,
+        filters: &[RowFilter],
+    ) -> Result<String, SchemaError> {
+        let (operation, table, alias) = Self::explain_operation_and_table(stmt);
+        let (plan, report) = if let Some(plan) = self.explain_dml_plan(stmt, filters)? {
+            (plan, None)
+        } else {
+            if !matches!(
+                stmt,
+                Stmt::Select { .. }
+                    | Stmt::With { .. }
+                    | Stmt::SetOp { .. }
+                    | Stmt::SelectLiteral { .. }
+            ) {
+                return Err(SchemaError::ParseError(
+                    "EXPLAIN JSON only supports query statements".to_string(),
+                ));
+            }
+            let report = self.select_optimization_report(stmt, filters)?;
+            let cloned = stmt.clone();
+            match self.exec_stmt(cloned, filters)? {
+                QueryResult::Rows { plan, .. } => (plan, report),
+                QueryResult::Command { .. } => {
+                    return Err(SchemaError::ParseError(
+                        "EXPLAIN JSON only supports query statements".to_string(),
+                    ))
+                }
+            }
+        };
+        let estimates = self.explain_json_estimates(stmt, filters)?;
+        let primary_estimate = estimates.first().and_then(|source| source.estimated_rows);
+        Ok(crate::eqp::eqp_json_with_plan(
+            operation,
+            &Self::scan_plan_name(&plan),
+            table.as_deref(),
+            alias.as_deref(),
+            primary_estimate,
+            report.as_ref(),
+            &estimates,
+        ))
     }
 
     fn explain_dml_plan(
@@ -15873,10 +17697,51 @@ impl<E: Environment> TableEngine<E> {
                 expr_func,
                 collation,
                 zone_map,
+                extension_method,
                 unique,
                 if_not_exists,
             } => {
-                if zone_map {
+                if let Some(method) = extension_method {
+                    if unique {
+                        return Err(SchemaError::ParseError(
+                            "custom index methods must be non-unique".to_string(),
+                        ));
+                    }
+                    #[cfg(not(feature = "extensions"))]
+                    {
+                        let _ = (&name, &table, &column, &method, &jsonb_path, &expr_func, &collation, if_not_exists);
+                        return Err(SchemaError::Unsupported(
+                            "extensions feature is disabled".to_string(),
+                        ));
+                    }
+                    #[cfg(feature = "extensions")]
+                    {
+                        if jsonb_path.is_some() || expr_func.is_some() || collation.is_some() {
+                            return Err(SchemaError::ParseError(
+                                "custom index methods only support plain column indexes".to_string(),
+                            ));
+                        }
+                        let schema = self.get_table(&table)?;
+                        let col_idx = schema
+                            .column_index(&column)
+                            .ok_or_else(|| SchemaError::ColumnNotFound(column.clone()))?;
+                        let rows = self.scan_table_by_schema(&schema)?;
+                        self.extensions
+                            .create_index(&name, &table, col_idx, &method)?;
+                        let def = self
+                            .extensions
+                            .index_defs()
+                            .into_iter()
+                            .find(|def| def.name == name)
+                            .ok_or_else(|| {
+                                SchemaError::CorruptCatalog(
+                                    "custom index definition disappeared".to_string(),
+                                )
+                            })?;
+                        self.extensions.rebuild_index(&def, &rows)?;
+                        self.extensions.mark_indexes_clean();
+                    }
+                } else if zone_map {
                     if unique {
                         return Err(SchemaError::ParseError(
                             "zone-map indexes must be non-unique".to_string(),
@@ -16422,6 +18287,7 @@ impl<E: Environment> TableEngine<E> {
                 let has_table_filters = filters.iter().any(|f| f.table == table);
                 if let Some(schema) = &table_schema {
                     if is_grouped_query
+                        && !hidden_columns_enabled()
                         && as_of.is_none()
                         && valid_time.is_none()
                         && !has_valid_time
@@ -16463,6 +18329,7 @@ impl<E: Environment> TableEngine<E> {
                 }
                 if let Some(schema) = &table_schema {
                     if joins.len() == 1
+                        && !hidden_columns_enabled()
                         && as_of.is_none()
                         && valid_time.is_none()
                         && !has_valid_time
@@ -16498,7 +18365,8 @@ impl<E: Environment> TableEngine<E> {
                         }
                     }
                 }
-                if as_of.is_some()
+                if hidden_columns_enabled()
+                    || as_of.is_some()
                     || valid_time.is_some()
                     || has_valid_time
                     || !joins.is_empty()
@@ -16558,7 +18426,14 @@ impl<E: Environment> TableEngine<E> {
                     candidates
                 } else {
                     let mut matched = Vec::new();
-                    for row in candidates {
+                    for (row_idx, row) in candidates.into_iter().enumerate() {
+                        crate::yield_hooks::check_rows(
+                            self.current_session,
+                            self.sql_seed_seq,
+                            "select_scan",
+                            0,
+                            row_idx,
+                        )?;
                         if row_matches(&row, &bound, &funcs)? {
                             matched.push(row);
                         }
@@ -16654,29 +18529,34 @@ impl<E: Environment> TableEngine<E> {
                             Ok::<_, SchemaError>((row, keys))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let mut keyed = keyed;
-                    keyed.sort_by(|(_, a), (_, b)| {
-                        for (term, (_, asc, collation)) in order_spec.iter().enumerate() {
-                            let ord = cmp_values_collated(&a[term], &b[term], *collation);
-                            if ord != Ordering::Equal {
-                                return if *asc { ord } else { ord.reverse() };
-                            }
-                        }
-                        Ordering::Equal
-                    });
-                    matched = keyed.into_iter().map(|(row, _)| row).collect();
+                    let cmp_spec: Vec<(bool, TextCollation)> = order_spec
+                        .iter()
+                        .map(|(_, asc, collation)| (*asc, *collation))
+                        .collect();
+                    matched = self.sort_keyed_rows(keyed, &cmp_spec)?;
                 }
 
                 let (proj_indices, columns): (Vec<usize>, Vec<(String, ColumnType)>) =
                     match projection {
-                        Projection::All => (
-                            (0..schema.columns.len()).collect(),
-                            schema
+                        Projection::All => {
+                            let visible: Vec<usize> = schema
                                 .columns
                                 .iter()
-                                .map(|c| (c.name.clone(), c.col_type))
-                                .collect(),
-                        ),
+                                .enumerate()
+                                .filter(|(_, c)| !is_hidden_column_name(&c.name))
+                                .map(|(idx, _)| idx)
+                                .collect();
+                            let cols = visible
+                                .iter()
+                                .map(|&idx| {
+                                    (
+                                        schema.columns[idx].name.clone(),
+                                        schema.columns[idx].col_type,
+                                    )
+                                })
+                                .collect();
+                            (visible, cols)
+                        }
                         Projection::Columns(names) => {
                             let mut idxs = Vec::with_capacity(names.len());
                             let mut cols = Vec::with_capacity(names.len());
@@ -16704,7 +18584,16 @@ impl<E: Environment> TableEngine<E> {
                         .iter()
                         .map(|&idx| schema.columns[idx].collation)
                         .collect();
-                    projected_rows = dedup_rows_collated(projected_rows, &collations);
+                    let (rows, spilled) = dedup_rows_collated_budget(
+                        projected_rows,
+                        &collations,
+                        self.sort_memory_limit_bytes,
+                    )?;
+                    projected_rows = rows;
+                    if spilled {
+                        self.spill_distinct_ops
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 let projected_rows = apply_offset_limit(projected_rows, offset, limit);
 
@@ -16752,6 +18641,12 @@ impl<E: Environment> TableEngine<E> {
                     });
                 }
                 let schema = self.get_table(&table)?;
+                let hidden = hidden_columns_enabled();
+                let binding_schema = if hidden {
+                    augment_temporal_query_schema(&schema)
+                } else {
+                    schema.clone()
+                };
                 let funcs = self.all_functions_map()?;
                 let period_indices = if portion.is_some() {
                     Some(valid_time_indices(&schema)?)
@@ -16760,7 +18655,7 @@ impl<E: Environment> TableEngine<E> {
                 };
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let _ = bind_predicates(&binding_schema, &effective_predicates, &funcs)?;
                 let optimized_predicates = if self.optimizer_config.predicate_simplification {
                     simplify_filter_predicates(&effective_predicates)
                 } else {
@@ -16769,8 +18664,8 @@ impl<E: Environment> TableEngine<E> {
                 let optimized_false = optimized_predicates.iter().any(|predicate| {
                     matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
                 });
-                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
-                let columns = join_columns_from_schema(&schema, &table);
+                let bound = bind_predicates(&binding_schema, &optimized_predicates, &funcs)?;
+                let columns = join_columns_from_schema(&binding_schema, &table);
                 let mut bound_assigns = Vec::with_capacity(assignments.len());
                 for (col, expr) in assignments {
                     let idx = schema
@@ -16805,6 +18700,11 @@ impl<E: Environment> TableEngine<E> {
 
                 let (candidates, _) = if optimized_false {
                     (Vec::new(), ScanPlan::EmptyResult)
+                } else if hidden {
+                    (
+                        self.dml_rows_including_hidden(&table, &schema, &binding_schema)?,
+                        ScanPlan::FullTableScan,
+                    )
                 } else {
                     self.fetch_candidates(&schema, &bound, None)?
                 };
@@ -16820,15 +18720,16 @@ impl<E: Environment> TableEngine<E> {
                     let (from, to) = coerce_valid_time_portion(&schema, from_idx, &portion)?;
                     let mut replacements = Vec::new();
                     let mut trigger_pairs = Vec::new();
-                    for old_row in candidates {
-                        if !row_matches(&old_row, &bound, &funcs)? {
+                    for old_full in candidates {
+                        if !row_matches(&old_full, &bound, &funcs)? {
                             continue;
                         }
+                        let old_row = old_full[..schema.columns.len()].to_vec();
                         let mut new_row = old_row.clone();
                         for (idx, expr) in &bound_assigns {
                             let value = eval_scalar_expr_with_subquery(
                                 expr,
-                                &old_row,
+                                &old_full,
                                 &funcs,
                                 0,
                                 &subq_ctx,
@@ -16873,13 +18774,14 @@ impl<E: Environment> TableEngine<E> {
                     });
                 }
                 let mut updates = Vec::new();
-                for old_row in candidates {
-                    if row_matches(&old_row, &bound, &funcs)? {
+                for old_full in candidates {
+                    if row_matches(&old_full, &bound, &funcs)? {
+                        let old_row = old_full[..schema.columns.len()].to_vec();
                         let mut new_row = old_row.clone();
                         for (idx, expr) in &bound_assigns {
                             let value = eval_scalar_expr_with_subquery(
                                 expr,
-                                &old_row,
+                                &old_full,
                                 &funcs,
                                 0,
                                 &subq_ctx,
@@ -16936,10 +18838,16 @@ impl<E: Environment> TableEngine<E> {
                     });
                 }
                 let schema = self.get_table(&table)?;
+                let hidden = hidden_columns_enabled();
+                let binding_schema = if hidden {
+                    augment_temporal_query_schema(&schema)
+                } else {
+                    schema.clone()
+                };
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let _ = bind_predicates(&binding_schema, &effective_predicates, &funcs)?;
                 let optimized_predicates = if self.optimizer_config.predicate_simplification {
                     simplify_filter_predicates(&effective_predicates)
                 } else {
@@ -16948,16 +18856,21 @@ impl<E: Environment> TableEngine<E> {
                 let optimized_false = optimized_predicates.iter().any(|predicate| {
                     matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
                 });
-                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let bound = bind_predicates(&binding_schema, &optimized_predicates, &funcs)?;
                 let (candidates, _) = if optimized_false {
                     (Vec::new(), ScanPlan::EmptyResult)
+                } else if hidden {
+                    (
+                        self.dml_rows_including_hidden(&table, &schema, &binding_schema)?,
+                        ScanPlan::FullTableScan,
+                    )
                 } else {
                     self.fetch_candidates(&schema, &bound, None)?
                 };
                 let matched: Vec<Vec<Value>> = candidates
                     .into_iter()
                     .filter_map(|row| match row_matches(&row, &bound, &funcs) {
-                        Ok(true) => Some(Ok(row)),
+                        Ok(true) => Some(Ok(row[..schema.columns.len()].to_vec())),
                         Ok(false) => None,
                         Err(err) => Some(Err(err)),
                     })
@@ -16995,10 +18908,16 @@ impl<E: Environment> TableEngine<E> {
             }
             Stmt::Erase { table, predicates } => {
                 let schema = self.get_table(&table)?;
+                let hidden = hidden_columns_enabled();
+                let binding_schema = if hidden {
+                    augment_temporal_query_schema(&schema)
+                } else {
+                    schema.clone()
+                };
                 let funcs = self.all_functions_map()?;
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
-                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let _ = bind_predicates(&binding_schema, &effective_predicates, &funcs)?;
                 let optimized_predicates = if self.optimizer_config.predicate_simplification {
                     simplify_filter_predicates(&effective_predicates)
                 } else {
@@ -17007,16 +18926,28 @@ impl<E: Environment> TableEngine<E> {
                 let optimized_false = optimized_predicates.iter().any(|predicate| {
                     matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
                 });
-                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let bound = bind_predicates(&binding_schema, &optimized_predicates, &funcs)?;
                 let (candidates, _) = if optimized_false {
                     (Vec::new(), ScanPlan::EmptyResult)
+                } else if hidden {
+                    (
+                        self.dml_rows_including_hidden(&table, &schema, &binding_schema)?,
+                        ScanPlan::FullTableScan,
+                    )
                 } else {
                     self.fetch_candidates(&schema, &bound, None)?
                 };
                 let mut to_erase: Vec<Vec<Value>> = Vec::new();
-                for row in candidates {
+                for (row_idx, row) in candidates.into_iter().enumerate() {
+                    crate::yield_hooks::check_rows(
+                        self.current_session,
+                        self.sql_seed_seq,
+                        "erase_scan",
+                        0,
+                        row_idx,
+                    )?;
                     if row_matches(&row, &bound, &funcs)? {
-                        to_erase.push(row);
+                        to_erase.push(row[..schema.columns.len()].to_vec());
                     }
                 }
                 let erased = self.erase_rows(&table, &to_erase)?;
@@ -17141,6 +19072,43 @@ impl<E: Environment> TableEngine<E> {
                     tag: "DROP MATERIALIZED VIEW".to_string(),
                 })
             }
+            Stmt::CreateVirtualTable {
+                name,
+                module,
+                if_not_exists,
+            } => {
+                #[cfg(not(feature = "extensions"))]
+                {
+                    let _ = (&name, &module, if_not_exists);
+                    Err(SchemaError::Unsupported(
+                        "extensions feature is disabled".to_string(),
+                    ))
+                }
+                #[cfg(feature = "extensions")]
+                {
+                    self.extensions
+                        .create_virtual_table(&name, &module, if_not_exists)?;
+                    Ok(QueryResult::Command {
+                        tag: "CREATE VIRTUAL TABLE".to_string(),
+                    })
+                }
+            }
+            Stmt::DropVirtualTable { name, if_exists } => {
+                #[cfg(not(feature = "extensions"))]
+                {
+                    let _ = (&name, if_exists);
+                    Err(SchemaError::Unsupported(
+                        "extensions feature is disabled".to_string(),
+                    ))
+                }
+                #[cfg(feature = "extensions")]
+                {
+                    self.extensions.drop_virtual_table(&name, if_exists)?;
+                    Ok(QueryResult::Command {
+                        tag: "DROP VIRTUAL TABLE".to_string(),
+                    })
+                }
+            }
             Stmt::CreateTrigger {
                 name,
                 table,
@@ -17219,6 +19187,12 @@ impl<E: Environment> TableEngine<E> {
                 table,
                 if_exists,
             } => {
+                #[cfg(feature = "extensions")]
+                if self.extensions.drop_index(&name) {
+                    return Ok(QueryResult::Command {
+                        tag: "DROP INDEX".to_string(),
+                    });
+                }
                 if let Some(table) = table {
                     self.drop_index(&table, &name, if_exists)?;
                 } else {
@@ -17238,6 +19212,14 @@ impl<E: Environment> TableEngine<E> {
                 }
                 Ok(QueryResult::Command {
                     tag: "DROP INDEX".to_string(),
+                })
+            }
+            Stmt::ExplainJson(inner) => {
+                let json = self.explain_json_for_stmt(&inner, filters)?;
+                Ok(QueryResult::Rows {
+                    columns: vec![("plan_json".to_string(), ColumnType::Text)],
+                    rows: vec![vec![Value::Text(json)]],
+                    plan: ScanPlan::Literal,
                 })
             }
             Stmt::ExplainVerbose(inner) => {

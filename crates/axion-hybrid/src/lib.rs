@@ -56,7 +56,7 @@ use query::{
     row_matches_filter, scalar_columns, sort_rows, validate_filter_indices, validate_query,
     QueryMeta,
 };
-use sql::plan_sql as build_sql_plan;
+use sql::{historical_select_info, plan_sql as build_sql_plan, strip_historical_clauses, HistoricalBasis};
 
 /// Automatic refresh triggers evaluated on analytical reads / `refresh_if_due`.
 ///
@@ -1267,6 +1267,12 @@ impl<E: Environment> HybridTable<E> {
                 Some("row filters force row fallback".to_string()),
             );
         }
+        #[cfg(feature = "lakehouse")]
+        if consistency != ReadConsistency::Row {
+            if let Some(result) = self.try_cold_historical_sql(sql, consistency)? {
+                return Ok(result);
+            }
+        }
         let plan = build_sql_plan(&schema, &self.table, sql);
         match plan {
             SqlPlan::RowFallback { reason } => {
@@ -1288,8 +1294,15 @@ impl<E: Environment> HybridTable<E> {
             SqlPlan::Analytical {
                 query,
                 output_columns,
-                as_of_seq,
+                as_of,
             } => {
+                let as_of_seq = match as_of {
+                    Some(HistoricalBasis::Seq(seq)) => Some(seq),
+                    Some(HistoricalBasis::Timestamp(micros)) => {
+                        Some(self.engine.history_seq_at_time(micros)?)
+                    }
+                    None => None,
+                };
                 if consistency == ReadConsistency::Row {
                     return self.row_query(
                         sql,
@@ -1418,6 +1431,86 @@ impl<E: Environment> HybridTable<E> {
                         self.row_query(sql, &[], reason, None, Some(err.to_string()))
                     }
                     Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "lakehouse")]
+    fn try_cold_historical_sql(
+        &mut self,
+        sql: &str,
+        consistency: ReadConsistency,
+    ) -> HybridResult<Option<SqlQueryResult>> {
+        let Some(info) = historical_select_info(sql) else {
+            return Ok(None);
+        };
+        let _ = info.has_cte;
+        let seq = match info.basis {
+            HistoricalBasis::Seq(seq) => seq,
+            HistoricalBasis::Timestamp(micros) => {
+                self.engine.history_seq_at_time(micros)?
+            }
+        };
+        let Some(cleaned) = strip_historical_clauses(sql) else {
+            return Ok(None);
+        };
+        let mut snapshots = Vec::with_capacity(info.tables.len());
+        for table in &info.tables {
+            match self.cold_table_snapshot_at_seq(table, seq)? {
+                Some((schema, rows)) => snapshots.push((table.clone(), schema, rows)),
+                None => {
+                    if consistency == ReadConsistency::Cold {
+                        return Err(HybridError::ColdMissing);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        let env = axion_hal::SimEnv::new(0xC01D, axion_hal::FaultConfig::lossless());
+        let mut temp = TableEngine::open_owned(env, "cold_hist")?;
+        for (name, schema, rows) in snapshots {
+            temp.create_table(&name, schema.columns, false)?;
+            if !rows.is_empty() {
+                temp.insert_rows(&name, rows)?;
+            }
+        }
+        let results = match temp.execute_sql(&cleaned) {
+            Ok(results) => results,
+            Err(err) => {
+                if consistency == ReadConsistency::Auto {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+        };
+        if results.len() != 1 {
+            if consistency == ReadConsistency::Auto {
+                return Ok(None);
+            }
+            return Err(HybridError::InvalidQuery(format!(
+                "historical SQL must return one result set, got {}",
+                results.len()
+            )));
+        }
+        match results.into_iter().next().unwrap() {
+            QueryResult::Rows {
+                columns, rows, ..
+            } => Ok(Some(SqlQueryResult {
+                columns,
+                rows,
+                path: ReadPath::Cold,
+                reason: RouteReason::ColdHistory,
+                snapshot_seq: seq,
+                fallback_reason: None,
+            })),
+            QueryResult::Command { tag } => {
+                if consistency == ReadConsistency::Auto {
+                    Ok(None)
+                } else {
+                    Err(HybridError::InvalidQuery(format!(
+                        "historical SQL expected rows, got command {tag}"
+                    )))
                 }
             }
         }

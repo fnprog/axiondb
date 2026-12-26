@@ -188,16 +188,28 @@ fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
 }
 
 const MV_DEF_MAGIC: &[u8; 4] = b"AXMV";
-const MV_DEF_VERSION: u8 = 1;
+const MV_DEF_VERSION_LEGACY: u8 = 1;
+const MV_DEF_VERSION: u8 = 2;
 
 fn encode_materialized_view_def(def: &MaterializedViewDef) -> Vec<u8> {
     let schema_bytes = materialized_view_schema(def).encode();
-    let mut out = Vec::with_capacity(32 + schema_bytes.len() + def.query_sql.len());
+    let mut out = Vec::with_capacity(40 + schema_bytes.len() + def.query_sql.len());
     out.extend_from_slice(MV_DEF_MAGIC);
     out.push(MV_DEF_VERSION);
     out.extend_from_slice(&(schema_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&schema_bytes);
     push_len_str(&mut out, &def.query_sql);
+    out.extend_from_slice(&(def.filters.len() as u32).to_le_bytes());
+    for filter in &def.filters {
+        let row = [
+            Value::Text(filter.table.clone()),
+            Value::Text(filter.column.clone()),
+            filter.value.clone(),
+        ];
+        let encoded = crate::codec::encode_row(&row);
+        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&encoded);
+    }
     let crc = crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
@@ -230,7 +242,10 @@ fn decode_materialized_view_def(bytes: &[u8]) -> Result<MaterializedViewDef, Sch
             "truncated materialized view definition".to_string(),
         ));
     }
-    if &bytes[..4] != MV_DEF_MAGIC || bytes[4] != MV_DEF_VERSION {
+    let version = bytes[4];
+    if &bytes[..4] != MV_DEF_MAGIC
+        || (version != MV_DEF_VERSION && version != MV_DEF_VERSION_LEGACY)
+    {
         return Err(SchemaError::CorruptCatalog(
             "invalid materialized view definition magic or version".to_string(),
         ));
@@ -262,6 +277,43 @@ fn decode_materialized_view_def(bytes: &[u8]) -> Result<MaterializedViewDef, Sch
         "materialized view query",
     )?
     .to_string();
+    let mut filters = Vec::new();
+    if version == MV_DEF_VERSION {
+        let count_end = pos.checked_add(4).filter(|end| *end <= body_end).ok_or_else(|| {
+            SchemaError::CorruptCatalog("truncated materialized view filter count".to_string())
+        })?;
+        let count = u32::from_le_bytes(bytes[pos..count_end].try_into().unwrap()) as usize;
+        pos = count_end;
+        for _ in 0..count {
+            let len_end = pos.checked_add(4).filter(|end| *end <= body_end).ok_or_else(|| {
+                SchemaError::CorruptCatalog("truncated materialized view filter length".to_string())
+            })?;
+            let len = u32::from_le_bytes(bytes[pos..len_end].try_into().unwrap()) as usize;
+            pos = len_end;
+            let end = pos.checked_add(len).filter(|end| *end <= body_end).ok_or_else(|| {
+                SchemaError::CorruptCatalog("truncated materialized view filter".to_string())
+            })?;
+            let row = crate::codec::decode_row(&bytes[pos..end])?;
+            pos = end;
+            if row.len() != 3 {
+                return Err(SchemaError::CorruptCatalog(
+                    "invalid materialized view filter row width".to_string(),
+                ));
+            }
+            let (Value::Text(table), Value::Text(column), value) =
+                (&row[0], &row[1], &row[2])
+            else {
+                return Err(SchemaError::CorruptCatalog(
+                    "invalid materialized view filter encoding".to_string(),
+                ));
+            };
+            filters.push(RowFilter {
+                table: table.clone(),
+                column: column.clone(),
+                value: value.clone(),
+            });
+        }
+    }
     if pos != body_end {
         return Err(SchemaError::CorruptCatalog(
             "trailing bytes in materialized view definition".to_string(),
@@ -276,6 +328,7 @@ fn decode_materialized_view_def(bytes: &[u8]) -> Result<MaterializedViewDef, Sch
         name: schema.name,
         query_sql,
         columns,
+        filters,
     })
 }
 
@@ -609,44 +662,8 @@ fn non_unique_keys_for_row(
     keys
 }
 
-fn index_key_bytes(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
-    let values = index_row_values(idx, row)?;
-    let collations = effective_index_collations(schema, idx);
-    let mut out = Vec::with_capacity(idx.column_count() * 16);
-    for (pos, value) in values.iter().enumerate() {
-        encode_key_value_collated_into(
-            &mut out,
-            value,
-            collations.get(pos).copied().unwrap_or(TextCollation::Binary),
-        );
-    }
-    Some(out)
-}
 
-fn unique_key_for_row(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
-    let values = index_row_values(idx, row)?;
-    if values.iter().any(|value| value.is_null()) {
-        return None;
-    }
-    let collations = effective_index_collations(schema, idx);
-    let mut out = Vec::with_capacity(8 + idx.column_count() * 16);
-    out.push(b'u');
-    out.extend_from_slice(&schema.id.to_be_bytes());
-    out.extend_from_slice(&idx.id.to_be_bytes());
-    out.push(0x00);
-    for (pos, value) in values.iter().enumerate() {
-        encode_key_value_collated_into(
-            &mut out,
-            value,
-            collations.get(pos).copied().unwrap_or(TextCollation::Binary),
-        );
-    }
-    Some(out)
-}
-
-/// Builds the unique-index key for `row` using `out` as scratch storage.
-/// Returns false when the row has no indexable value or contains a NULL key.
-fn unique_key_for_row_into(
+fn append_unique_key_values_into(
     out: &mut Vec<u8>,
     schema: &TableSchema,
     idx: &IndexDef,
@@ -670,6 +687,43 @@ fn unique_key_for_row_into(
             value,
             collations.get(pos).copied().unwrap_or(TextCollation::Binary),
         );
+    }
+    true
+}
+
+fn unique_key_value_for_row(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &[Value],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(8 + idx.column_count() * 16);
+    if !append_unique_key_values_into(&mut out, schema, idx, row) {
+        return None;
+    }
+    Some(out)
+}
+
+fn unique_key_for_row(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> Option<Vec<u8>> {
+    let mut out = unique_key_value_for_row(schema, idx, row)?;
+    if schema.valid_time.is_some() {
+        append_pk_row_into(&mut out, schema, row);
+    }
+    Some(out)
+}
+
+/// Builds the unique-index key for `row` using `out` as scratch storage.
+/// Returns false when the row has no indexable value or contains a NULL key.
+fn unique_key_for_row_into(
+    out: &mut Vec<u8>,
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &[Value],
+) -> bool {
+    if !append_unique_key_values_into(out, schema, idx, row) {
+        return false;
+    }
+    if schema.valid_time.is_some() {
+        append_pk_row_into(out, schema, row);
     }
     true
 }
@@ -964,14 +1018,14 @@ struct TxnMetaCache {
 }
 
 pub struct TableEngine<E: Environment> {
-    store: LsmStore<E>,
+    pub(crate) store: LsmStore<E>,
     defer_flush: bool,
     pending_flush: bool,
     owned_env: Option<E>,
     pub(crate) trigger_depth: usize,
     pub(crate) active_row_filters: Vec<RowFilter>,
     pub(crate) optimizer_config: OptimizerConfig,
-    current_session: u64,
+    pub(crate) current_session: u64,
     has_functions: bool,
     has_triggers: bool,
     has_foreign_keys: bool,
@@ -981,6 +1035,13 @@ pub struct TableEngine<E: Environment> {
     pub(crate) sql_seed_seq: u64,
     default_system_time: bool,
     key_locks: KeyLockTable,
+    #[cfg(feature = "extensions")]
+    pub(crate) extensions: crate::ext::ExtensionRegistry,
+    pub(crate) sort_memory_limit_bytes: Option<usize>,
+    pub(crate) ivm_incremental_updates: u64,
+    pub(crate) spill_distinct_ops: std::sync::atomic::AtomicU64,
+    pub(crate) spill_group_ops: std::sync::atomic::AtomicU64,
+    pub(crate) spill_join_ops: std::sync::atomic::AtomicU64,
 }
 
 impl<E: Environment> TableEngine<E> {
@@ -1013,12 +1074,79 @@ impl<E: Environment> TableEngine<E> {
             sql_seed_seq: 0,
             default_system_time: false,
             key_locks: KeyLockTable::new(),
+            #[cfg(feature = "extensions")]
+            extensions: crate::ext::ExtensionRegistry::default(),
+            sort_memory_limit_bytes: None,
+            ivm_incremental_updates: 0,
+            spill_distinct_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_group_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_join_ops: std::sync::atomic::AtomicU64::new(0),
         };
+        engine.cleanup_stale_sort_spill()?;
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
         engine.has_triggers = has_triggers;
         Ok(engine)
+    }
+
+    /// Removes temporary ORDER BY spill rows left behind by a crash or failed sort.
+    fn cleanup_stale_sort_spill(&mut self) -> Result<(), SchemaError> {
+        let (start, end) = (b"__sort:".to_vec(), b"__sort;".to_vec());
+        let stale = self.store.scan(&start, &end)?;
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        for (key, _) in stale {
+            batch.delete(key);
+        }
+        self.store.apply_batch_owned(batch).map_err(SchemaError::Io)?;
+        Ok(())
+    }
+
+    /// Opt-in, in-process virtual tables and custom index methods.
+    #[cfg(feature = "extensions")]
+    pub fn extensions(&self) -> &crate::ext::ExtensionRegistry {
+        &self.extensions
+    }
+
+    /// Mutable extension registry for registering virtual tables/index methods.
+    #[cfg(feature = "extensions")]
+    pub fn extensions_mut(&mut self) -> &mut crate::ext::ExtensionRegistry {
+        &mut self.extensions
+    }
+
+    /// Sets a byte budget for in-memory SQL ORDER BY before spilling through
+    /// the storage engine. `None` keeps the legacy in-memory sort.
+    pub fn set_sort_memory_limit(&mut self, bytes: Option<usize>) {
+        self.sort_memory_limit_bytes = bytes.map(|b| b.max(1));
+    }
+
+    pub fn sort_memory_limit(&self) -> Option<usize> {
+        self.sort_memory_limit_bytes
+    }
+
+    /// Number of materialized-view maintenance statements that used the
+    /// compiled delta/z-set path instead of full query recomputation.
+    pub fn ivm_incremental_updates(&self) -> u64 {
+        self.ivm_incremental_updates
+    }
+
+    /// Count of bounded-memory spill executions for DISTINCT dedup / GROUP BY / hash join.
+    pub fn spill_distinct_ops(&self) -> u64 {
+        self.spill_distinct_ops
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn spill_group_ops(&self) -> u64 {
+        self.spill_group_ops
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn spill_join_ops(&self) -> u64 {
+        self.spill_join_ops
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Opens a `TableEngine` that owns its `Environment`, enabling automatic memtable
@@ -1054,7 +1182,15 @@ impl<E: Environment> TableEngine<E> {
             sql_seed_seq: 0,
             default_system_time: false,
             key_locks: KeyLockTable::new(),
+            #[cfg(feature = "extensions")]
+            extensions: crate::ext::ExtensionRegistry::default(),
+            sort_memory_limit_bytes: None,
+            ivm_incremental_updates: 0,
+            spill_distinct_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_group_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_join_ops: std::sync::atomic::AtomicU64::new(0),
         };
+        engine.cleanup_stale_sort_spill()?;
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
@@ -1091,7 +1227,15 @@ impl<E: Environment> TableEngine<E> {
             sql_seed_seq: 0,
             default_system_time: false,
             key_locks: KeyLockTable::new(),
+            #[cfg(feature = "extensions")]
+            extensions: crate::ext::ExtensionRegistry::default(),
+            sort_memory_limit_bytes: None,
+            ivm_incremental_updates: 0,
+            spill_distinct_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_group_ops: std::sync::atomic::AtomicU64::new(0),
+            spill_join_ops: std::sync::atomic::AtomicU64::new(0),
         };
+        engine.cleanup_stale_sort_spill()?;
         engine.has_foreign_keys = engine.validate_catalog()?;
         let (has_functions, has_triggers) = engine.detect_optional_entries()?;
         engine.has_functions = has_functions;
@@ -3532,15 +3676,31 @@ impl<E: Environment> TableEngine<E> {
                 )));
             }
         }
+        // Incremental row diff: unchanged row ordinals are not rewritten.
+        let old_rows = self.load_materialized_view_rows(def).unwrap_or_default();
+        let rows_changed = old_rows != rows;
         let (start, end) = catalog_mv_row_bounds(&def.name);
+        let prefix = catalog_mv_row_prefix(&def.name);
         let existing = self.store.scan(&start, &end)?;
         let mut batch = WriteBatch::new();
         for (key, _) in existing {
-            batch.delete(key);
+            if let Some(bytes) = key.strip_prefix(prefix.as_slice()) {
+                if bytes.len() == 8 {
+                    let idx = u64::from_be_bytes(bytes.try_into().unwrap());
+                    if idx >= rows.len() as u64 {
+                        batch.delete(key);
+                    }
+                }
+            }
         }
         batch.put(catalog_mv_key(&def.name), encode_materialized_view_def(def));
-        for (idx, row) in rows.iter().enumerate() {
-            batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
+        if rows_changed {
+            for (idx, row) in rows.iter().enumerate() {
+                let unchanged = old_rows.get(idx) == Some(row);
+                if !unchanged {
+                    batch.put(catalog_mv_row_key(&def.name, idx as u64), encode_row(row));
+                }
+            }
         }
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
@@ -4957,17 +5117,25 @@ impl<E: Environment> TableEngine<E> {
 
         let existing_rows = self.scan_schema_rows(&schema)?;
         let mut batch = WriteBatch::new();
-        let mut seen_unique = BTreeSet::new();
+        let mut seen_unique: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
         for row in existing_rows {
             if idx_def.unique {
                 if let Some(uk) = unique_key_for_row(&schema, &idx_def, &row) {
-                    let key_bytes = index_key_bytes(&schema, &idx_def, &row).unwrap_or_default();
-                    if !seen_unique.insert(key_bytes) {
-                        return Err(SchemaError::UniqueViolation {
-                            table: schema.name.clone(),
-                            index: idx_def.name.clone(),
-                        });
+                    let value_key = unique_key_value_for_row(&schema, &idx_def, &row)
+                        .unwrap_or_else(|| uk.clone());
+                    let logical_pk = encode_pk_value(&schema, &row[schema.pk_idx]);
+                    match seen_unique.get(&value_key) {
+                        Some(existing) if existing != &logical_pk => {
+                            return Err(SchemaError::UniqueViolation {
+                                table: schema.name.clone(),
+                                index: idx_def.name.clone(),
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            seen_unique.insert(value_key, logical_pk);
+                        }
                     }
                     let encoded_pk = encode_pk_row(&schema, &row);
                     batch.put(uk, encoded_pk);
@@ -5884,6 +6052,7 @@ impl<E: Environment> TableEngine<E> {
                 (&fallback_order, &fallback_names)
             }
         };
+        self.ensure_temporal_unique_rows(schema, &BTreeSet::new(), &coerced_rows)?;
         self.lock_transaction_rows(schema, &coerced_rows)?;
         if coerced_rows.len() == 1 && self.store.transaction_active_for(self.current_session) {
             self.stage_single_row_insert_in_txn(schema, &coerced_rows[0], value_order, value_names)?;
@@ -5941,6 +6110,13 @@ impl<E: Environment> TableEngine<E> {
             vec![BTreeSet::new(); schema.indexes.len()];
 
         for (row_index, row) in coerced_rows.iter().enumerate() {
+            crate::yield_hooks::check_rows(
+                self.current_session,
+                0,
+                "insert_rows",
+                0,
+                row_index,
+            )?;
             let pk_start = pk_arena.len();
             append_pk_row_into(&mut pk_arena, schema, row);
             let pk_end = pk_arena.len();
@@ -6327,6 +6503,43 @@ impl<E: Environment> TableEngine<E> {
         };
         let collation = effective_index_collation(schema, idx, 0);
         let encoded_col = encode_key_value_collated(&coerced, collation);
+
+        if idx.unique && schema.valid_time.is_some() {
+            if coerced.is_null() {
+                return Ok(Vec::new());
+            }
+            let prefix = unique_index_key(schema.id, idx.id, &encoded_col);
+            let (start, end) = (prefix.clone(), prefix_end(&prefix));
+            let mut rows = Vec::new();
+            let mut rk_buf = Vec::with_capacity(32);
+            self.store.scan_visit::<SchemaError, _>(&start, &end, |k, _v| {
+                if k.len() <= prefix.len() {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "dangling unique index entry on {}.{}",
+                        schema.name, idx.name
+                    )));
+                }
+                let identity = &k[prefix.len()..];
+                row_key_into(&mut rk_buf, schema.id, identity);
+                let Some(row) = self.store.get_with::<Vec<Value>, SchemaError, _>(
+                    &rk_buf,
+                    |raw| decode_row_for_schema_selected(schema, raw, selected),
+                )? else {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "dangling unique index entry on {}.{}",
+                        schema.name, idx.name
+                    )));
+                };
+                if row.get(idx.column_idx).is_some_and(|value| {
+                    cmp_values_collated(value, &coerced, collation)
+                        == std::cmp::Ordering::Equal
+                }) {
+                    rows.push(row);
+                }
+                Ok(())
+            })?;
+            return Ok(rows);
+        }
 
         if idx.unique {
             if coerced.is_null() {
@@ -6785,6 +6998,25 @@ impl<E: Environment> TableEngine<E> {
             }
         }
 
+        if schemas
+            .values()
+            .any(|schema| schema.valid_time.is_some())
+        {
+            let mut groups: BTreeMap<String, (BTreeSet<Vec<u8>>, Vec<Vec<Value>>)> =
+                BTreeMap::new();
+            for ((planned_table, _), (old_row, new_row)) in &plan {
+                let schema = &schemas[planned_table];
+                let entry = groups
+                    .entry(planned_table.clone())
+                    .or_default();
+                entry.0.insert(encode_pk_row(schema, old_row));
+                entry.1.push(new_row.clone());
+            }
+            for (planned_table, (old_keys, new_rows)) in groups {
+                let schema = &schemas[&planned_table];
+                self.ensure_temporal_unique_rows(schema, &old_keys, &new_rows)?;
+            }
+        }
         for ((planned_table, _), (old_row, new_row)) in &plan {
             let schema = &schemas[planned_table];
             if let Some(pk) = old_row.get(schema.pk_idx) {
@@ -6883,6 +7115,50 @@ impl<E: Environment> TableEngine<E> {
             )?;
         }
         Ok(count)
+    }
+
+    fn ensure_temporal_unique_rows(
+        &self,
+        schema: &TableSchema,
+        old_keys: &BTreeSet<Vec<u8>>,
+        new_rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        if schema.valid_time.is_none()
+            || !schema.indexes.iter().any(|idx| idx.unique)
+        {
+            return Ok(());
+        }
+        for idx in schema.indexes.iter().filter(|idx| idx.unique) {
+            let mut owners: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for row in self.scan_schema_rows(schema)? {
+                let row_key = encode_pk_row(schema, &row);
+                if old_keys.contains(&row_key) {
+                    continue;
+                }
+                if let Some(value_key) = unique_key_value_for_row(schema, idx, &row) {
+                    let logical_pk = encode_pk_value(schema, &row[schema.pk_idx]);
+                    owners.entry(value_key).or_insert(logical_pk);
+                }
+            }
+            for row in new_rows {
+                if let Some(value_key) = unique_key_value_for_row(schema, idx, row) {
+                    let logical_pk = encode_pk_value(schema, &row[schema.pk_idx]);
+                    match owners.get(&value_key) {
+                        Some(existing) if existing != &logical_pk => {
+                            return Err(SchemaError::UniqueViolation {
+                                table: schema.name.clone(),
+                                index: idx.name.clone(),
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            owners.insert(value_key, logical_pk);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Atomically replaces rows with zero or more fragments each (used by
@@ -7166,6 +7442,13 @@ impl<E: Environment> TableEngine<E> {
                 ))
             })?;
             let old_keys: BTreeSet<Vec<u8>> = map.keys().cloned().collect();
+            if schema.valid_time.is_some() {
+                let all_new: Vec<Vec<Value>> = map
+                    .values()
+                    .flat_map(|(_, new_rows)| new_rows.iter().cloned())
+                    .collect();
+                self.ensure_temporal_unique_rows(schema, &old_keys, &all_new)?;
+            }
             let mut new_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
             let mut new_unique: Vec<BTreeSet<Vec<u8>>> =
                 vec![BTreeSet::new(); schema.indexes.len()];

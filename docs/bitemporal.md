@@ -171,6 +171,35 @@ SELECT * FROM rates FOR VALID_TIME AS OF TIMESTAMP '2024-03-01 00:00:00' FOR SYS
   fingerprint compatibility; pre-v13 catalogs decode with system-time history
   enabled and no valid-time metadata unless declared.
 
+## Hidden Period Projection Columns
+
+Queries on temporal base tables can project reserved hidden columns; they are
+never stored as user columns, never appear in `SELECT *`, and are omitted from
+`*` expansion even when present in the same statement:
+
+- `_valid_from` / `_valid_to`: aliases of a table's declared valid-time period
+  columns (present when `WITH VALID_TIME` is declared).
+- `_system_from` / `_system_to`: `TIMESTAMP` commit boundaries (present when
+  `WITH SYSTEM_TIME` is enabled). For current rows `_system_to` is `NULL`; for
+  `AS OF` rows it is the next recorded change time (or `NULL` if none); for
+  `FOR SYSTEM_TIME ALL` / `BETWEEN` each Insert/Update version carries its
+  commit time and next change time.
+- User columns cannot be declared with these reserved names (`ParseError`).
+- `FOR VALID_TIME ONLY FROM <from> TO <to>` filters rows overlapping the
+  half-open window `[from, to)` and returns clamped `_valid_from`/`_valid_to`
+  values within that window; declared period columns keep stored values.
+- `FOR SYSTEM_TIME ONLY FROM <from> TO <to>` filters stored/system versions
+  overlapping the half-open system-time window and clamps projected
+  `_system_from`/`_system_to` to the window; `ONLY AS OF` remains accepted as
+  the exact-basis qualifier spelling.
+- Hidden system/valid columns are available in `SELECT` projections, filters,
+  `UPDATE`/`DELETE`/`ERASE` `WHERE` predicates, and `SET` expressions (their
+  storage values are never mutated directly).
+- Parameterized temporal tokens (`$1`, `$2`, ...) are supported via
+  `TableEngine::execute_sql_with_params(sql, &[Value])`, including `AS OF $1`,
+  `FOR SYSTEM_TIME AS OF $1`, `FOR VALID_TIME ONLY FROM $1 TO $2`,
+  `FOR PORTION OF VALID_TIME FROM $1 TO $2`, and `BLOB` literals/parameters.
+
 ## Valid-Time DML (`FOR PORTION OF VALID_TIME`)
 
 Valid-time tables use `(primary key, valid-from)` as the stored row identity,
@@ -216,17 +245,14 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
 
 ## Limits (follow-ups)
 
-- No managed hidden `_valid_from`/`_valid_to` columns or automatic
-  `_system_from`/`_system_to` projection columns; system history is queryable
-  via `AS OF`, `ALL`, and `BETWEEN` version streams instead.
 - Plain `CURRENT` is deterministic open-ended filtering; explicit
   `FOR VALID_TIME AS OF CURRENT_TIMESTAMP` / `NOW` uses the deterministic
   engine clock (`sql_now_micros`).
-- System-time SQL supports `AS OF`, `FOR SYSTEM_TIME AS OF`, `ALL`,
-  `BETWEEN`, and `FOR ALL SYSTEM_TIME`; parameter placeholders and
-  `FOR SYSTEM_TIME ONLY` forms are not implemented.
-- `FOR SYSTEM_TIME BETWEEN`/`ALL` return stored Insert/Update images (no
-  hidden period columns and no delete-tombstone rows).
+- System-time SQL supports `AS OF`, `FOR SYSTEM_TIME AS OF`, `FOR SYSTEM_TIME
+  ONLY AS OF`, `FOR SYSTEM_TIME ONLY FROM...TO`, `ALL`, `BETWEEN`, and
+  `FOR ALL SYSTEM_TIME`.
+- `FOR SYSTEM_TIME BETWEEN`/`ALL` return stored Insert/Update images (delete
+  records terminate period bounds but do not produce tombstone rows).
 - `AS OF` / `FOR VALID_TIME` are rejected on views and CTE names (`ParseError`);
   apply them to the base tables inside the view/CTE instead.
 - Retention is sequence-window based; old point-in-time reads before the
@@ -236,12 +262,13 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
 - History captures DML performed after a table enables system time (or after
   upgrading legacy tables); pre-existing rows have no earlier history records.
 - Row-engine time-travel pushdown covers primary-key equality/`IN` point
-  lookups and single-table analytical SQL routed to matching hybrid cold
-  lakehouse snapshots (`AS OF <seq>` / `FOR SYSTEM_TIME AS OF <seq>` when a
-  snapshot for that sequence and schema exists; otherwise row history). Joins,
-  CTEs, timestamp bounds, and non-matching historical snapshots replay row
+  lookups and hybrid cold SQL routed to matching lakehouse snapshots
+  (`AS OF <seq|TIMESTAMP>` / `FOR SYSTEM_TIME AS OF <seq|TIMESTAMP>`),
+  including multi-table JOINs and simple CTEs when every referenced base table
+  has a recorded cold snapshot for that sequence. `BETWEEN`, `ONLY FROM...TO`,
+  non-matching snapshots, and unsupported cross-tier shapes fall back to row
   history; lakehouse/sync tiers otherwise expose their own snapshot APIs.
-- Valid-time tables with a non-primary-key `UNIQUE` column cannot split one
-  stored version into multiple fragments that keep the same unique value;
-  use a unique index over the logical entity key or model distinct entities
-  explicitly.
+- Valid-time table unique indexes are split-safe and keyed per stored version
+  while enforcing uniqueness across distinct logical primary keys (multiple
+  temporal versions of the same entity may share a unique value; another
+  entity may not).

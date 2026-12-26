@@ -483,3 +483,188 @@ fn as_of_sql_routes_to_matching_cold_snapshots_and_falls_back_when_absent() {
     assert_eq!(agg.path, ReadPath::Cold);
     assert_eq!(agg.rows, vec![vec![Value::Int(2), Value::Int(30)]]);
 }
+
+#[test]
+fn as_of_timestamp_sql_routes_to_matching_cold_snapshot() {
+    let env = sim_env(940);
+    let mut hybrid = HybridTable::open(env, "db", "events").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE events (id INT PRIMARY KEY, val INT NOT NULL);
+             INSERT INTO events VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+    let ts1 = hybrid.engine().history_commit_time(1).unwrap().unwrap();
+    hybrid.refresh_cold().unwrap();
+    let sql = format!(
+        "SELECT id, val FROM events FOR SYSTEM_TIME AS OF TIMESTAMP '{}' ORDER BY id;",
+        axion_schema::format_timestamp(ts1)
+    );
+    let hit = hybrid
+        .query_sql_with_consistency(&sql, ReadConsistency::Cold)
+        .unwrap();
+    assert_eq!(hit.path, ReadPath::Cold);
+    assert_eq!(hit.reason, RouteReason::ColdHistory);
+    assert_eq!(hit.snapshot_seq, 1);
+    assert_eq!(
+        hit.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)]
+        ]
+    );
+    assert_eq!(
+        hybrid
+            .query_sql(&sql)
+            .unwrap()
+            .rows,
+        hit.rows
+    );
+}
+
+#[test]
+fn historical_timestamp_missing_and_between_fall_back_to_row_history() {
+    let env = sim_env(941);
+    let mut hybrid = HybridTable::open(env, "db", "events").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE events (id INT PRIMARY KEY, val INT NOT NULL);
+             INSERT INTO events VALUES (1, 10);",
+        )
+        .unwrap();
+    hybrid.refresh_cold().unwrap();
+    hybrid
+        .execute_sql("UPDATE events SET val = 11 WHERE id = 1;")
+        .unwrap();
+    let ts2 = hybrid.engine().history_commit_time(2).unwrap().unwrap();
+    let ts_sql = format!(
+        "SELECT id, val FROM events AS OF TIMESTAMP '{}';",
+        axion_schema::format_timestamp(ts2)
+    );
+    assert!(matches!(
+        hybrid.query_sql_with_consistency(&ts_sql, ReadConsistency::Cold),
+        Err(HybridError::ColdMissing)
+    ));
+    let fallback = hybrid.query_sql(&ts_sql).unwrap();
+    assert_eq!(fallback.path, ReadPath::Row);
+    assert_eq!(fallback.reason, RouteReason::ColdHistoryMissing);
+    assert_eq!(fallback.snapshot_seq, 2);
+    assert_eq!(fallback.rows, vec![vec![Value::Int(1), Value::Int(11)]]);
+
+    // Version-stream query forms are parsed conservatively and test row fallback.
+    let between = hybrid
+        .query_sql("SELECT id, val FROM events FOR SYSTEM_TIME BETWEEN 1 AND 2 ORDER BY id;")
+        .unwrap();
+    let expected = match hybrid
+        .engine_mut()
+        .execute_sql("SELECT id, val FROM events FOR SYSTEM_TIME BETWEEN 1 AND 2 ORDER BY id;")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+    {
+        QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(between.path, ReadPath::Row);
+    assert_eq!(between.reason, RouteReason::SqlIneligible);
+    assert!(between
+        .fallback_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("BETWEEN")));
+    assert_eq!(between.rows, expected);
+    assert!(between.rows.contains(&vec![Value::Int(1), Value::Int(11)]));
+
+    let only = hybrid
+        .query_sql(
+            "SELECT id, val FROM events FOR SYSTEM_TIME ONLY
+             FROM TIMESTAMP '1970-01-01 00:00:00'
+             TO   TIMESTAMP '2030-01-01 00:00:00' ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(only.path, ReadPath::Row);
+    assert_eq!(only.reason, RouteReason::SqlIneligible);
+    assert!(only
+        .fallback_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("ONLY")));
+    assert_eq!(
+        only.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(1), Value::Int(11)]
+        ]
+    );
+}
+
+#[test]
+fn historical_join_and_cte_route_through_matching_cold_snapshots() {
+    let env = sim_env(942);
+    let mut hybrid = HybridTable::open(env, "db", "events").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE events (id INT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE tags (event_id INT PRIMARY KEY, tag TEXT NOT NULL);
+             INSERT INTO events VALUES (1, 'a'), (2, 'b');",
+        )
+        .unwrap();
+    hybrid.switch_table("tags").unwrap();
+    hybrid
+        .execute_sql("INSERT INTO tags VALUES (1, 'red'), (2, 'blue');")
+        .unwrap();
+    hybrid.refresh_cold().unwrap();
+    hybrid.switch_table("events").unwrap();
+    hybrid.refresh_cold().unwrap();
+    hybrid
+        .execute_sql("UPDATE events SET name = 'changed' WHERE id = 1;")
+        .unwrap();
+
+    let join_sql = "SELECT e.id, e.name, t.tag
+                    FROM events AS OF 2 e
+                    JOIN tags AS OF 2 t ON e.id = t.event_id
+                    ORDER BY e.id;";
+    let joined = hybrid
+        .query_sql_with_consistency(join_sql, ReadConsistency::Cold)
+        .unwrap();
+    assert_eq!(joined.path, ReadPath::Cold);
+    assert_eq!(joined.reason, RouteReason::ColdHistory);
+    assert_eq!(joined.snapshot_seq, 2);
+    assert_eq!(
+        joined.rows,
+        vec![
+            vec![Value::Int(1), Value::Text("a".into()), Value::Text("red".into())],
+            vec![Value::Int(2), Value::Text("b".into()), Value::Text("blue".into())],
+        ]
+    );
+
+    let cte_sql = "WITH recent AS (SELECT id, name FROM events FOR SYSTEM_TIME AS OF 2)
+                   SELECT r.id, r.name, t.tag
+                   FROM recent r JOIN tags AS OF 2 t ON r.id = t.event_id
+                   ORDER BY r.id;";
+    let cte = hybrid
+        .query_sql_with_consistency(cte_sql, ReadConsistency::Auto)
+        .unwrap();
+    assert_eq!(cte.path, ReadPath::Cold);
+    assert_eq!(cte.reason, RouteReason::ColdHistory);
+    assert_eq!(cte.rows, joined.rows);
+
+    // Missing historical snapshots fall back to authoritative row history.
+    let missing = "SELECT e.id, e.name, t.tag
+                   FROM events AS OF 99 e
+                   JOIN tags AS OF 99 t ON e.id = t.event_id
+                   ORDER BY e.id;";
+    assert!(matches!(
+        hybrid.query_sql_with_consistency(missing, ReadConsistency::Cold),
+        Err(HybridError::ColdMissing)
+    ));
+    let fallback = hybrid.query_sql(missing).unwrap();
+    assert_eq!(fallback.path, ReadPath::Row);
+    assert_eq!(fallback.reason, RouteReason::SqlIneligible);
+    assert_eq!(
+        fallback.rows,
+        vec![
+            vec![Value::Int(1), Value::Text("changed".into()), Value::Text("red".into())],
+            vec![Value::Int(2), Value::Text("b".into()), Value::Text("blue".into())],
+        ]
+    );
+}
