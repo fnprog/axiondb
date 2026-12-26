@@ -1199,36 +1199,39 @@ impl std::fmt::Debug for OsFile {
 
 impl StorageFile for OsFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
-        match &self.async_io {
-            OsFileAsync::Sync { .. } => {
-                let mut f = &self.file;
-                f.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
-                f.read(buf).map_err(map_io_err)
-            }
-            #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => io.sync_read_at(&self.file, offset, buf),
+        if buf.is_empty() {
+            return Ok(0);
         }
+        let limit = self.fault_limit(OsOp::Read, true)?;
+        let buf_len = buf.len();
+        let read_buf: &mut [u8] = match limit {
+            Some(max) => &mut buf[..max.min(buf_len)],
+            None => buf,
+        };
+        if read_buf.is_empty() {
+            return Ok(0);
+        }
+        self.raw_read_at(offset, read_buf)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> IoResult<usize> {
-        match &self.async_io {
-            OsFileAsync::Sync { .. } => {
-                self.file
-                    .seek(SeekFrom::Start(offset))
-                    .map_err(map_io_err)?;
-                self.file.write(data).map_err(map_io_err)
-            }
-            #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => io.sync_write_at(&self.file, offset, data),
+        if data.is_empty() {
+            return Ok(0);
         }
+        let limit = self.fault_limit(OsOp::Write, true)?;
+        let slice = match limit {
+            Some(max) => &data[..max.min(data.len())],
+            None => data,
+        };
+        if slice.is_empty() {
+            return Ok(0);
+        }
+        self.raw_write_at(offset, slice)
     }
 
     fn sync_all(&mut self) -> IoResult<()> {
-        match &self.async_io {
-            OsFileAsync::Sync { .. } => self.file.sync_all().map_err(map_io_err),
-            #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => io.sync_sync_all(&self.file),
-        }
+        self.fault_limit(OsOp::Sync, false)?;
+        self.raw_sync_all()
     }
 
     fn len(&self) -> IoResult<u64> {
@@ -1272,6 +1275,18 @@ impl AsyncStorageFile for OsFile {
                 });
                 return Ok(token);
             }
+            if matches!(&self.async_io, OsFileAsync::Uring(_)) {
+                let limit = self.fault_limit(OsOp::Read, true)?;
+                let effective_len = limit.map_or(len, |max| len.min(max));
+                if let OsFileAsync::Uring(io) = &mut self.async_io {
+                    return io.submit_read_async(
+                        &self.file,
+                        offset,
+                        buffer_id,
+                        effective_len,
+                    );
+                }
+            }
         }
         let token = match &mut self.async_io {
             OsFileAsync::Sync {
@@ -1287,9 +1302,7 @@ impl AsyncStorageFile for OsFile {
                 token
             }
             #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => {
-                return io.submit_read_async(&self.file, offset, buffer_id, len);
-            }
+            OsFileAsync::Uring(_) => unreachable!(),
         };
         let mut data = vec![0u8; len];
         let result = match self.read_at(offset, &mut data) {
@@ -1340,6 +1353,19 @@ impl AsyncStorageFile for OsFile {
                 });
                 return Ok(token);
             }
+            if matches!(&self.async_io, OsFileAsync::Uring(_)) {
+                let limit = self.fault_limit(OsOp::Write, true)?;
+                let write_len = limit.map_or(data.len(), |max| data.len().min(max));
+                if let OsFileAsync::Uring(io) = &mut self.async_io {
+                    return io.submit_write_owned_async(
+                        &self.file,
+                        offset,
+                        buffer_id,
+                        data,
+                        write_len,
+                    );
+                }
+            }
         }
         let token = match &mut self.async_io {
             OsFileAsync::Sync {
@@ -1355,9 +1381,7 @@ impl AsyncStorageFile for OsFile {
                 token
             }
             #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => {
-                return io.submit_write_owned_async(&self.file, offset, buffer_id, data);
-            }
+            OsFileAsync::Uring(_) => unreachable!(),
         };
         let result = self.write_at(offset, &data);
         if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
@@ -1385,6 +1409,12 @@ impl AsyncStorageFile for OsFile {
                 });
                 return Ok(token);
             }
+            if matches!(&self.async_io, OsFileAsync::Uring(_)) {
+                self.fault_limit(OsOp::Sync, false)?;
+                if let OsFileAsync::Uring(io) = &mut self.async_io {
+                    return io.submit_sync_async(&self.file);
+                }
+            }
         }
         let token = match &mut self.async_io {
             OsFileAsync::Sync { next_token, .. } => {
@@ -1393,7 +1423,7 @@ impl AsyncStorageFile for OsFile {
                 token
             }
             #[cfg(target_os = "linux")]
-            OsFileAsync::Uring(io) => return io.submit_sync_async(&self.file),
+            OsFileAsync::Uring(_) => unreachable!(),
         };
         let result = self.sync_all();
         if let OsFileAsync::Sync { pending, .. } = &mut self.async_io {
@@ -1430,6 +1460,42 @@ impl AsyncStorageFile for OsFile {
             OsFileAsync::Uring(io) => io.poll_completion_async(),
         }
     }
+
+    fn poll_completions(&mut self, max: usize) -> IoResult<Vec<IoCompletion>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let direct = matches!(&self.async_io, OsFileAsync::Uring(io) if io.is_direct());
+            if direct {
+                return Ok(self.direct_async.poll_batch(max));
+            }
+        }
+        match &mut self.async_io {
+            OsFileAsync::Sync {
+                pending, in_flight, ..
+            } => {
+                let mut out = Vec::new();
+                while out.len() < max {
+                    let Some(done) = pending.pop_front() else {
+                        break;
+                    };
+                    match &done {
+                        IoCompletion::Read { buffer_id, .. }
+                        | IoCompletion::Write { buffer_id, .. } => {
+                            in_flight.remove(buffer_id);
+                        }
+                        IoCompletion::Sync { .. } => {}
+                    }
+                    out.push(done);
+                }
+                Ok(out)
+            }
+            #[cfg(target_os = "linux")]
+            OsFileAsync::Uring(io) => io.poll_completions_async(max),
+        }
+    }
 }
 
 /// Real OS environment rooted at a directory path.
@@ -1443,6 +1509,7 @@ pub struct OsEnv {
     backend: OsIoBackend,
     #[cfg(target_os = "linux")]
     io: Option<Arc<OsIo>>,
+    faults: Option<Arc<Mutex<FaultInjector>>>,
 }
 
 impl OsEnv {
@@ -1455,6 +1522,28 @@ impl OsEnv {
     }
 
     pub fn new_with_backend(root: PathBuf, backend: OsIoBackend) -> IoResult<Self> {
+        Self::build(root, backend, None)
+    }
+
+    /// Creates an environment with a deterministic fault script attached to all files
+    /// and file-manager operations. Uses the synchronous backend.
+    pub fn with_faults(root: PathBuf, faults: FaultInjector) -> IoResult<Self> {
+        Self::with_faults_and_backend(root, faults, OsIoBackend::Sync)
+    }
+
+    pub fn with_faults_and_backend(
+        root: PathBuf,
+        faults: FaultInjector,
+        backend: OsIoBackend,
+    ) -> IoResult<Self> {
+        Self::build(root, backend, Some(Arc::new(Mutex::new(faults))))
+    }
+
+    fn build(
+        root: PathBuf,
+        backend: OsIoBackend,
+        faults: Option<Arc<Mutex<FaultInjector>>>,
+    ) -> IoResult<Self> {
         create_dir_all_durable(&root)?;
 
         #[cfg(target_os = "linux")]
@@ -1479,6 +1568,7 @@ impl OsEnv {
             backend,
             #[cfg(target_os = "linux")]
             io,
+            faults,
         })
     }
 
@@ -1488,6 +1578,24 @@ impl OsEnv {
 
     fn resolve(&self, path: &str) -> PathBuf {
         self.root.join(path)
+    }
+
+    /// Applies scripted env-level faults: retries `Interrupted`, fails before mutation on
+    /// `NoSpace`/`Io`, and ignores short-I/O caps on metadata operations.
+    fn env_fault(&self, op: OsOp) -> IoResult<()> {
+        let Some(faults) = &self.faults else {
+            return Ok(());
+        };
+        let mut guard = faults.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match guard.next_fault(op) {
+                None => return Ok(()),
+                Some(OsFault::Interrupted) => continue,
+                Some(OsFault::NoSpace) => return Err(IoError::NoSpace),
+                Some(OsFault::Io) => return Err(IoError::Other("injected EIO".to_string())),
+                Some(OsFault::ShortRead(_)) | Some(OsFault::ShortWrite(_)) => return Ok(()),
+            }
+        }
     }
 }
 
@@ -1506,6 +1614,7 @@ impl Environment for OsEnv {
     }
 
     fn open_file(&mut self, path: &str) -> IoResult<Self::File> {
+        self.env_fault(OsOp::Open)?;
         let full = self.resolve(path);
         let existed = full.exists();
         if let Some(parent) = full.parent() {
@@ -1515,25 +1624,30 @@ impl Environment for OsEnv {
         options.create(true).read(true).write(true);
         let file = {
             #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                const O_DIRECT: i32 = 0x4000;
-                let direct_required = self.io.as_ref().is_some_and(|io| io.is_direct());
-                if direct_required {
-                    match options.clone().custom_flags(O_DIRECT).open(&full) {
-                        Ok(file) => file,
-                        Err(err) if err.raw_os_error() == Some(22) => {
-                            options.open(&full).map_err(map_io_err)?
+            let direct_required = self.io.as_ref().is_some_and(|io| io.is_direct());
+            loop {
+                let opened = (|| -> io::Result<File> {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        const O_DIRECT: i32 = 0x4000;
+                        if direct_required {
+                            return match options.clone().custom_flags(O_DIRECT).open(&full) {
+                                Ok(file) => Ok(file),
+                                Err(err) if err.raw_os_error() == Some(22) => {
+                                    options.open(&full)
+                                }
+                                Err(err) => Err(err),
+                            };
                         }
-                        Err(err) => return Err(map_io_err(err)),
                     }
-                } else {
-                    options.open(&full).map_err(map_io_err)?
+                    options.open(&full)
+                })();
+                match opened {
+                    Ok(file) => break file,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(map_io_err(err)),
                 }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                options.open(&full).map_err(map_io_err)?
             }
         };
         let async_io = {
@@ -1558,6 +1672,7 @@ impl Environment for OsEnv {
             file,
             async_io,
             direct_async: DirectAsyncState::new(),
+            faults: self.faults.as_ref().map(Arc::clone),
         })
     }
 
@@ -1566,8 +1681,15 @@ impl Environment for OsEnv {
     }
 
     fn remove_file(&mut self, path: &str) -> IoResult<()> {
+        self.env_fault(OsOp::Remove)?;
         let full = self.resolve(path);
-        fs::remove_file(&full).map_err(map_io_err)?;
+        loop {
+            match fs::remove_file(&full) {
+                Ok(()) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_err(err)),
+            }
+        }
         if let Some(parent) = full.parent() {
             sync_directory(parent)?;
         }
@@ -1575,12 +1697,19 @@ impl Environment for OsEnv {
     }
 
     fn rename_file(&mut self, from: &str, to: &str) -> IoResult<()> {
+        self.env_fault(OsOp::Rename)?;
         let src = self.resolve(from);
         let dst = self.resolve(to);
         if let Some(parent) = dst.parent() {
             create_dir_all_durable(parent)?;
         }
-        fs::rename(&src, &dst).map_err(map_io_err)?;
+        loop {
+            match fs::rename(&src, &dst) {
+                Ok(()) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_err(err)),
+            }
+        }
         if let Some(parent) = dst.parent() {
             sync_directory(parent)?;
         }
