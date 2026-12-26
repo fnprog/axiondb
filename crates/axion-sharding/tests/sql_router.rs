@@ -499,3 +499,54 @@ fn routing_table_metadata_supports_reshard_ops() {
         );
     }
 }
+
+#[test]
+fn quoted_identifiers_parse_in_routed_dml_select_and_aggregates() {
+    let mut cluster = SqlShardCluster::new(7, 2).unwrap();
+    cluster
+        .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, grp TEXT NOT NULL, qty INT)")
+        .unwrap();
+    for id in 1..=6_i64 {
+        cluster
+            .execute_sql(&format!(
+                "INSERT INTO \"items\" (\"id\", \"grp\", \"qty\") VALUES ({id}, 'g{}', {})",
+                id % 2,
+                id * 10
+            ))
+            .unwrap();
+    }
+    let grouped = rows(query_one(
+        &mut cluster,
+        "SELECT \"grp\", SUM(\"qty\") AS total FROM \"items\" GROUP BY \"grp\" ORDER BY \"grp\"",
+    ));
+    assert_eq!(
+        grouped,
+        vec![
+            vec![Value::Text("g0".into()), Value::Int(120)],
+            vec![Value::Text("g1".into()), Value::Int(90)],
+        ]
+    );
+    let point = rows(query_one(
+        &mut cluster,
+        "SELECT \"qty\" FROM \"items\" WHERE \"id\" = 3",
+    ));
+    assert_eq!(point, vec![vec![Value::Int(30)]]);
+
+    cluster
+        .execute_sql("UPDATE \"items\" SET \"qty\" = 99 WHERE \"id\" = 3")
+        .unwrap();
+    let updated = rows(query_one(
+        &mut cluster,
+        "SELECT \"qty\" FROM \"items\" WHERE \"id\" = 3",
+    ));
+    assert_eq!(updated, vec![vec![Value::Int(99)]]);
+
+    cluster
+        .execute_sql("DELETE FROM \"items\" WHERE \"id\" = 3")
+        .unwrap();
+    let gone = rows(query_one(
+        &mut cluster,
+        "SELECT COUNT(*) FROM \"items\" WHERE \"id\" = 3",
+    ));
+    assert_eq!(gone, vec![vec![Value::Int(0)]]);
+}

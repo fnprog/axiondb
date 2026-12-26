@@ -222,3 +222,78 @@ fn sharded_pgwire_simple_extended_params_transactions_errors_and_persistence() {
     assert_eq!(p.rows, vec![vec![Some("txn".into())]]);
     server2.stop().unwrap();
 }
+
+#[test]
+fn sharded_pgwire_copy_to_and_from_text_csv_and_transactions() {
+    let dir = TempDir::new("copy");
+    let (shards, coords) = dirs(&dir, 3);
+    let mut server = start_pg(&shards, &coords, pg_config());
+    let addr = server.local_pg_addr().unwrap();
+    let mut admin = connect(addr, "admin", "admin-pw");
+    assert!(admin
+        .query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL)")
+        .unwrap()
+        .error
+        .is_none());
+    let mut app = connect(addr, "app", "app-pw");
+
+    let copy_in = app
+        .copy_in(
+            "COPY items FROM STDIN WITH (FORMAT text);",
+            b"1\talpha\t10\n2\tbeta\t20\n3\tgamma\t30\n",
+        )
+        .unwrap();
+    assert!(copy_in.error.is_none(), "{:?}", copy_in.error);
+    assert_eq!(copy_in.rows, 3);
+    assert_eq!(copy_in.command.as_deref(), Some("COPY 3"));
+
+    let out = app.copy_out("COPY items TO STDOUT WITH (FORMAT text);").unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.command.as_deref(), Some("COPY 3"));
+    let text = String::from_utf8(out.data.clone()).unwrap();
+    assert_eq!(text, "1\talpha\t10\n2\tbeta\t20\n3\tgamma\t30\n");
+
+    let csv = app
+        .copy_out("COPY (SELECT id, name FROM items ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true);")
+        .unwrap();
+    assert!(csv.error.is_none(), "{:?}", csv.error);
+    assert_eq!(
+        String::from_utf8(csv.data.clone()).unwrap(),
+        "id,name\n1,alpha\n2,beta\n3,gamma\n"
+    );
+
+    // COPY FROM inside an explicit transaction participates in buffered commit/rollback.
+    assert!(app.query("BEGIN").unwrap().error.is_none());
+    let txn_in = app
+        .copy_in("COPY items FROM STDIN;", b"4\ttxn-rollback\t40\n")
+        .unwrap();
+    assert!(txn_in.error.is_none(), "{:?}", txn_in.error);
+    assert_eq!(txn_in.rows, 1);
+    assert_eq!(app.query("ROLLBACK").unwrap().commands, vec!["ROLLBACK"]);
+    let after_rb = app.query("SELECT COUNT(*) FROM items").unwrap();
+    assert_eq!(after_rb.rows, vec![vec![Some("3".into())]]);
+
+    assert!(app.query("BEGIN").unwrap().error.is_none());
+    let txn_in = app
+        .copy_in("COPY items FROM STDIN;", b"5\ttxn-commit\t50\n")
+        .unwrap();
+    assert!(txn_in.error.is_none(), "{:?}", txn_in.error);
+    assert_eq!(app.query("COMMIT").unwrap().commands, vec!["COMMIT"]);
+    let committed = app
+        .query("SELECT name, qty FROM items WHERE id = 5")
+        .unwrap();
+    assert_eq!(
+        committed.rows,
+        vec![vec![Some("txn-commit".into()), Some("50".into())]]
+    );
+
+    // Read-only sessions may COPY TO but not COPY FROM.
+    let mut ro = connect(addr, "ro", "ro-pw");
+    assert!(ro.copy_out("COPY items TO STDOUT;").unwrap().error.is_none());
+    let denied = ro
+        .copy_in("COPY items FROM STDIN;", b"9\tdenied\t90\n")
+        .unwrap();
+    assert_eq!(denied.error.as_ref().unwrap().0, "42501");
+
+    server.stop().unwrap();
+}

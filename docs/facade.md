@@ -346,7 +346,8 @@ the existing complete-HA-config requirement and HA startup.
   RBAC/RLS policy checks, simple + extended query protocol, positional
   parameters, COPY, QoS/audit/metrics) with SQL execution delegated to a
   callback. Sharded PGWire serves the same `SqlShardCluster` SQL subset with
-  simple and extended queries/params; SQLSTATEs map unsupported statements to
+  simple/extended queries/params and text/CSV `COPY TO/FROM` (including buffered
+  transaction participation and quoted table/column identifiers); SQLSTATEs map unsupported statements to
   `0A000`, conflict to `40001`, invalid transaction state to `25001`, read-only/
   permission/RLS rejection to `42501`, transaction-aborted to `25P02`, and
   common router SQL errors heuristically to `23505`/`23502`/`42P01`/`42601`.
@@ -437,7 +438,7 @@ the existing complete-HA-config requirement and HA startup.
   tables are columns-only; sharded SQL server does not support
   joins/CTEs/subqueries/set ops/HAVING/params over SQL HTTP; sharded PGWire has
   no DDL-in-transaction/isolation beyond committed reads + buffered commit
-  (savepoints cover buffered DML only); control plane has no dynamic voter reconfiguration/automatic snapshot
+  (savepoints cover buffered DML only; COPY text/CSV works); control plane has no dynamic voter reconfiguration/automatic snapshot
   restore after state loss (TLS is available only when configured; token
   authentication remains required for non-loopback listeners/peers); shard
   replication is bounded manual-failover WAL/snapshot mirroring without replica

@@ -337,6 +337,7 @@ fn schema_err(err: RouterError, ctx: &str) -> RouterError {
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
     Word(String),
+    Quoted(String),
     Str(String),
     Number(String),
     Sym(String),
@@ -357,6 +358,13 @@ impl Token {
     fn word(&self) -> Option<&str> {
         match &self.kind {
             TokKind::Word(w) => Some(w.as_str()),
+            _ => None,
+        }
+    }
+
+    fn identifier(&self) -> Option<&str> {
+        match &self.kind {
+            TokKind::Word(w) | TokKind::Quoted(w) => Some(w.as_str()),
             _ => None,
         }
     }
@@ -458,9 +466,43 @@ fn tokenize(sql: &str) -> Result<Vec<Token>, RouterError> {
             continue;
         }
         if b == b'"' {
-            return Err(RouterError::Unsupported(
-                "quoted identifiers are not supported by the shard router".to_string(),
-            ));
+            let start = i;
+            i += 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..].chars().next().ok_or_else(|| {
+                    RouterError::Unsupported("invalid UTF-8 in quoted identifier".to_string())
+                })?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(RouterError::Unsupported(
+                    "unterminated quoted identifier".to_string(),
+                ));
+            }
+            if out.is_empty() {
+                return Err(RouterError::Unsupported(
+                    "zero-length delimited identifier".to_string(),
+                ));
+            }
+            tokens.push(Token {
+                kind: TokKind::Quoted(out),
+                start,
+                end: i,
+            });
+            continue;
         }
         let two = if i + 1 < bytes.len() {
             &sql[i..i + 2]
@@ -586,9 +628,13 @@ fn unqualify_column(name: &str) -> String {
 
 fn parse_column_ref(tokens: &[Token]) -> Option<String> {
     match tokens {
-        [tok] if tok.word().is_some() => Some(unqualify_column(tok.word().unwrap())),
-        [a, dot, b] if a.word().is_some() && dot.is_sym(".") && b.word().is_some() => {
-            Some(b.word().unwrap().to_string())
+        [tok] => match &tok.kind {
+            TokKind::Word(w) => Some(unqualify_column(w)),
+            TokKind::Quoted(q) => Some(q.clone()),
+            _ => None,
+        },
+        [a, dot, b] if a.identifier().is_some() && dot.is_sym(".") && b.identifier().is_some() => {
+            Some(b.identifier().unwrap().to_string())
         }
         _ => None,
     }
@@ -657,7 +703,7 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, RouterError> {
         .get(from_idx + 1)
         .ok_or_else(|| RouterError::Unsupported("SELECT missing table name".to_string()))?;
     let table = table_tok
-        .word()
+        .identifier()
         .ok_or_else(|| RouterError::Unsupported("SELECT table must be an identifier".to_string()))?
         .to_string();
     let select_tokens = &tokens[1..from_idx];
@@ -775,7 +821,11 @@ fn point_predicate(where_raw: &str, pk_name: &str) -> Result<Option<Value>, Rout
     if tokens.len() < 3 {
         return Ok(None);
     }
-    if !tokens[0].is_word(pk_name) || !tokens[1].is_sym("=") {
+    if !tokens[0]
+        .identifier()
+        .map_or(false, |w| w.eq_ignore_ascii_case(pk_name))
+        || !tokens[1].is_sym("=")
+    {
         return Ok(None);
     }
     let (value, next) = match parse_literal(&tokens, 2) {
@@ -835,7 +885,7 @@ fn parse_insert(sql: &str) -> Result<InsertParsed, RouterError> {
         return Err(RouterError::Unsupported("expected INSERT INTO".to_string()));
     }
     let table = tokens[2]
-        .word()
+        .identifier()
         .ok_or_else(|| RouterError::Unsupported("INSERT table must be an identifier".to_string()))?
         .to_string();
     let mut i = 3usize;
@@ -847,7 +897,7 @@ fn parse_insert(sql: &str) -> Result<InsertParsed, RouterError> {
             let tok = tokens.get(i).ok_or_else(|| {
                 RouterError::Unsupported("unterminated INSERT column list".to_string())
             })?;
-            let name = tok.word().ok_or_else(|| {
+            let name = tok.identifier().ok_or_else(|| {
                 RouterError::Unsupported("INSERT column list must contain identifiers".to_string())
             })?;
             cols.push(name.to_string());
@@ -934,7 +984,7 @@ fn parse_update_delete(sql: &str, is_update: bool) -> Result<(String, String), R
         2
     };
     let table = tokens[table_idx]
-        .word()
+        .identifier()
         .ok_or_else(|| RouterError::Unsupported("DML table must be an identifier".to_string()))?
         .to_string();
     let mut depth = 0usize;
@@ -980,7 +1030,10 @@ fn rewrite_dml_table(sql: &str, table: &str, new_table: &str) -> Result<String, 
     let tok = tokens.get(table_idx).ok_or_else(|| {
         RouterError::Unsupported("DML statement is missing its table name".to_string())
     })?;
-    if tok.word().map_or(true, |w| !w.eq_ignore_ascii_case(table)) {
+    if tok
+        .identifier()
+        .map_or(true, |w| !w.eq_ignore_ascii_case(table))
+    {
         return Err(RouterError::Unsupported(format!(
             "DML table mismatch while routing dual write for `{table}`"
         )));
@@ -1846,7 +1899,7 @@ impl<E: Environment> SqlShardCluster<E> {
     fn broadcast_ddl(&mut self, sql: &str) -> Result<QueryResult, RouterError> {
         let tokens = tokenize(sql)?;
         if tokens.len() >= 3 && tokens[0].is_word("CREATE") && tokens[1].is_word("TABLE") {
-            if let Some(name) = tokens[2].word() {
+            if let Some(name) = tokens[2].identifier() {
                 if name.starts_with("__axion_sql_") {
                     return Err(RouterError::Unsupported(format!(
                         "reserved internal table `{name}`"
@@ -1858,7 +1911,7 @@ impl<E: Environment> SqlShardCluster<E> {
             && tokens[0].is_word("DROP")
             && tokens[1].is_word("TABLE")
             && tokens[2]
-                .word()
+                .identifier()
                 .map_or(false, |n| n.starts_with("__axion_sql_"))
         {
             return Err(RouterError::Unsupported(
@@ -2250,7 +2303,7 @@ impl<E: Environment> SqlShardCluster<E> {
                     ));
                 }
                 let alias_word = slice[pos + 1]
-                    .word()
+                    .identifier()
                     .ok_or_else(|| {
                         RouterError::Unsupported("alias must be an identifier".to_string())
                     })?
@@ -3032,6 +3085,7 @@ fn parse_order_terms(raw: &str) -> Result<Vec<OrderTerm>, RouterError> {
                     OrderKey::Ordinal(ord - 1)
                 }
                 TokKind::Word(w) => OrderKey::Name(w.clone()),
+                TokKind::Quoted(w) => OrderKey::Name(w.clone()),
                 _ => {
                     return Err(RouterError::Unsupported(
                         "ORDER BY term must be a column/alias or ordinal".to_string(),
