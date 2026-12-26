@@ -355,8 +355,9 @@ fn sharded_pgwire_cluster_tls_scram_control_plane_status_and_restart() {
     let config = write_config(
         &dir,
         &format!(
-            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_shard_count":2,"cluster_control_addr":"127.0.0.1:0","cluster_node_id":1,"cluster_token":"ctl-token","users":["alice:admin:pw"],"tls_cert":{},"tls_key":{},"require_tls":true,"shutdown_grace_ms":500}}"#,
+            r#"{{"addr":"127.0.0.1:0","data_dir":{},"maintenance_interval_ms":0,"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_shard_count":2,"cluster_control_addr":"127.0.0.1:0","cluster_node_id":1,"cluster_token":"ctl-token","cluster_tls_ca":{},"users":["alice:admin:pw"],"tls_cert":{},"tls_key":{},"require_tls":true,"shutdown_grace_ms":500}}"#,
             json_string(data_dir.to_str().unwrap()),
+            json_string(ca.to_str().unwrap()),
             json_string(cert.to_str().unwrap()),
             json_string(key.to_str().unwrap()),
         ),
@@ -434,6 +435,8 @@ fn sharded_pgwire_cluster_tls_scram_control_plane_status_and_restart() {
         .arg(&control_addr)
         .arg("--token")
         .arg("ctl-token")
+        .arg("--tls-ca")
+        .arg(&ca)
         .arg("--json")
         .output()
         .unwrap();
@@ -456,6 +459,8 @@ fn sharded_pgwire_cluster_tls_scram_control_plane_status_and_restart() {
         .arg(&control_addr)
         .arg("--token")
         .arg("wrong")
+        .arg("--tls-ca")
+        .arg(&ca)
         .output()
         .unwrap();
     assert!(!bad_status.status.success());
