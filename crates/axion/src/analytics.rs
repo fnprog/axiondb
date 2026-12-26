@@ -208,6 +208,8 @@ fn route_reason_name(reason: axion_hybrid::RouteReason) -> &'static str {
         R::SqlIneligible => "sql_ineligible",
         R::RowFilters => "row_filters",
         R::ColdFresh => "cold_fresh",
+        R::ColumnarHistory => "columnar_history",
+        R::ColumnarHistoryMissing => "columnar_history_missing",
         R::ColdHistory => "cold_history",
         R::ColdHistoryMissing => "cold_history_missing",
         R::ColdCorrupt => "cold_corrupt",
