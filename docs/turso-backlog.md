@@ -128,15 +128,21 @@ Delete gate: `inspo/turso` was removed after all P0/P1/P2 items below landed wit
   Cargo feature (default on; `cargo check -p axion-schema --no-default-features` strips it and
   SQL fails closed). Evidence: `extension_virtual_tables_and_custom_index_methods`.
 - Item 6: `crates/axion-schema/src/yield_hooks.rs` adds scoped `YieldInjector`/`FailureInjector`
-  hooks with deterministic `YieldPoint`s, wired into statement boundaries and SQL scan loops.
-  Evidence: `yield_and_failure_hooks_cancel_long_scans_deterministically`.
+  hooks with deterministic `YieldPoint`s, wired into statement boundaries, SQL scan loops,
+  multi-row inserts and IVM view maintenance; injected mid-IVM/mid-insert faults roll back
+  and reopen durably consistent. Evidence:
+  `yield_and_failure_hooks_cancel_long_scans_deterministically` and
+  `injected_faults_keep_durable_state_consistent_after_reopen`.
 - Item 7: `EXPLAIN (FORMAT JSON)` / `EXPLAIN JSON` returns stable EQP JSON v1 from
-  `crates/axion-schema/src/eqp.rs`, matching the executor plan; `axion-compiler`
-  `WorkloadStats`/`WorkloadTracker::record_eqp_json` consumes it. Evidence:
-  `structured_eqp_json_matches_executor_plan_and_parses`, `tests/eqp_advisor.rs`.
+  `crates/axion-schema/src/eqp.rs` with `estimated_rows` and `plan_tree` source estimates
+  matching the executor plan; `axion-compiler` `WorkloadStats`/`WorkloadTracker::record_eqp_json`
+  consumes it. Evidence: `structured_eqp_json_matches_executor_plan_and_parses`,
+  `tests/eqp_advisor.rs`.
 - Item 8: `axion-hal` adds deterministic `OsFault`/`FaultInjector`, `OsEnv::with_faults`,
   EINTR/short-I/O retries and fail-clean ENOSPC/EIO paths, plus
-  `AsyncStorageFile::poll_completions` batching. Evidence: `tests/os_fault_matrix.rs`.
+  `AsyncStorageFile::poll_completions` batching. Evidence: `tests/os_fault_matrix.rs` and
+  `tests/io_batch_bench.rs` (256 completions drained in one batch; batch 148 us vs
+  single-completion 175 us average on this host).
 
 ## Explicitly skipped from Turso (do not mine)
 
