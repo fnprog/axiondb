@@ -112,6 +112,8 @@ struct PgTxnState {
     in_txn: bool,
     aborted: bool,
     pending: Vec<String>,
+    /// Pending DML length at each active savepoint, in creation order.
+    savepoints: Vec<(String, usize)>,
 }
 
 struct ClusterRuntime {
@@ -660,6 +662,151 @@ fn map_router_error(err: RouterError) -> SchemaError {
     }
 }
 
+enum SavepointCmd {
+    Savepoint(String),
+    RollbackTo(String),
+    Release(String),
+}
+
+fn next_sql_word(input: &str, pos: &mut usize) -> Result<Option<String>, SchemaError> {
+    let bytes = input.as_bytes();
+    loop {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos + 1 < bytes.len() && bytes[*pos] == b'-' && bytes[*pos + 1] == b'-' {
+            *pos += 2;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+            continue;
+        }
+        if *pos + 1 < bytes.len() && bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
+            let Some(end) = input[*pos + 2..].find("*/") else {
+                return Err(SchemaError::ParseError(
+                    "unterminated block comment in savepoint statement".to_string(),
+                ));
+            };
+            *pos += 2 + end + 2;
+            continue;
+        }
+        break;
+    }
+    if *pos >= bytes.len() {
+        return Ok(None);
+    }
+    let b = bytes[*pos];
+    if b == b'"' {
+        *pos += 1;
+        let mut out = String::new();
+        loop {
+            if *pos >= bytes.len() {
+                return Err(SchemaError::ParseError(
+                    "unterminated quoted savepoint name".to_string(),
+                ));
+            }
+            if bytes[*pos] == b'"' {
+                if *pos + 1 < bytes.len() && bytes[*pos + 1] == b'"' {
+                    out.push('"');
+                    *pos += 2;
+                    continue;
+                }
+                *pos += 1;
+                break;
+            }
+            let ch = input[*pos..].chars().next().unwrap();
+            out.push(ch);
+            *pos += ch.len_utf8();
+        }
+        if out.is_empty() {
+            return Err(SchemaError::ParseError(
+                "empty savepoint name".to_string(),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    if b.is_ascii_alphabetic() || b == b'_' {
+        let start = *pos;
+        *pos += 1;
+        while *pos < bytes.len() && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_') {
+            *pos += 1;
+        }
+        return Ok(Some(input[start..*pos].to_ascii_lowercase()));
+    }
+    Err(SchemaError::ParseError(
+        "unexpected token in savepoint statement".to_string(),
+    ))
+}
+
+fn expect_savepoint_end(input: &str, pos: &mut usize) -> Result<(), SchemaError> {
+    if next_sql_word(input, pos)?.is_some() {
+        return Err(SchemaError::ParseError(
+            "unexpected trailing tokens in savepoint statement".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_savepoint_command(stmt: &str) -> Result<Option<SavepointCmd>, SchemaError> {
+    let mut pos = 0usize;
+    let Some(first) = next_sql_word(stmt, &mut pos)? else {
+        return Ok(None);
+    };
+    match first.as_str() {
+        "savepoint" => {
+            let Some(name) = next_sql_word(stmt, &mut pos)? else {
+                return Err(SchemaError::ParseError(
+                    "SAVEPOINT requires a name".to_string(),
+                ));
+            };
+            expect_savepoint_end(stmt, &mut pos)?;
+            Ok(Some(SavepointCmd::Savepoint(name)))
+        }
+        "rollback" => {
+            let Some(second) = next_sql_word(stmt, &mut pos)? else {
+                return Ok(None);
+            };
+            if second != "to" {
+                // Plain `ROLLBACK [WORK | TRANSACTION]` keeps its existing path.
+                return Ok(None);
+            }
+            let Some(mut name) = next_sql_word(stmt, &mut pos)? else {
+                return Err(SchemaError::ParseError(
+                    "ROLLBACK TO SAVEPOINT requires a name".to_string(),
+                ));
+            };
+            if name == "savepoint" {
+                let Some(after) = next_sql_word(stmt, &mut pos)? else {
+                    return Err(SchemaError::ParseError(
+                        "ROLLBACK TO SAVEPOINT requires a name".to_string(),
+                    ));
+                };
+                name = after;
+            }
+            expect_savepoint_end(stmt, &mut pos)?;
+            Ok(Some(SavepointCmd::RollbackTo(name)))
+        }
+        "release" => {
+            let Some(mut name) = next_sql_word(stmt, &mut pos)? else {
+                return Err(SchemaError::ParseError(
+                    "RELEASE SAVEPOINT requires a name".to_string(),
+                ));
+            };
+            if name == "savepoint" {
+                let Some(after) = next_sql_word(stmt, &mut pos)? else {
+                    return Err(SchemaError::ParseError(
+                        "RELEASE SAVEPOINT requires a name".to_string(),
+                    ));
+                };
+                name = after;
+            }
+            expect_savepoint_end(stmt, &mut pos)?;
+            Ok(Some(SavepointCmd::Release(name)))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn session_status(sess: &PgTxnState) -> u8 {
     if sess.aborted {
         b'E'
@@ -729,6 +876,15 @@ fn execute_session_sql(
             continue;
         }
         let keyword = first_keyword(&stmt);
+        let savepoint_cmd = match parse_savepoint_command(&stmt) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                if sess.in_txn {
+                    sess.aborted = true;
+                }
+                return (Err(err), session_status(sess));
+            }
+        };
         if sess.aborted && !matches!(keyword.as_str(), "ROLLBACK" | "ABORT" | "COMMIT" | "END") {
             return (Err(SchemaError::TransactionAborted), b'E');
         }
@@ -745,11 +901,13 @@ fn execute_session_sql(
                 sess.in_txn = true;
                 sess.aborted = false;
                 sess.pending.clear();
+                sess.savepoints.clear();
                 results.push(QueryResult::Command {
                     tag: "BEGIN".to_string(),
                 });
             }
             "COMMIT" | "END" => {
+                sess.savepoints.clear();
                 if !sess.in_txn {
                     results.push(QueryResult::Command {
                         tag: "COMMIT".to_string(),
@@ -785,12 +943,107 @@ fn execute_session_sql(
                 }
             }
             "ROLLBACK" | "ABORT" => {
-                sess.in_txn = false;
-                sess.aborted = false;
-                sess.pending.clear();
+                if let Some(SavepointCmd::RollbackTo(name)) = savepoint_cmd {
+                    if !sess.in_txn {
+                        return (
+                            Err(SchemaError::NoActiveTransaction(
+                                "ROLLBACK TO SAVEPOINT can only be used in a transaction block"
+                                    .to_string(),
+                            )),
+                            session_status(sess),
+                        );
+                    }
+                    match sess
+                        .savepoints
+                        .iter()
+                        .rposition(|(savepoint, _)| savepoint == &name)
+                    {
+                        Some(pos) => {
+                            let pending_len = sess.savepoints[pos].1;
+                            sess.pending.truncate(pending_len);
+                            sess.savepoints.truncate(pos + 1);
+                            sess.aborted = false;
+                            results.push(QueryResult::Command {
+                                tag: "ROLLBACK".to_string(),
+                            });
+                        }
+                        None => {
+                            sess.aborted = true;
+                            return (
+                                Err(SchemaError::SavepointNotFound(name)),
+                                session_status(sess),
+                            );
+                        }
+                    }
+                } else {
+                    sess.in_txn = false;
+                    sess.aborted = false;
+                    sess.pending.clear();
+                    sess.savepoints.clear();
+                    results.push(QueryResult::Command {
+                        tag: "ROLLBACK".to_string(),
+                    });
+                }
+            }
+            "SAVEPOINT" => {
+                let Some(SavepointCmd::Savepoint(name)) = savepoint_cmd else {
+                    return (
+                        Err(SchemaError::ParseError(
+                            "SAVEPOINT requires a name".to_string(),
+                        )),
+                        session_status(sess),
+                    );
+                };
+                if !sess.in_txn {
+                    return (
+                        Err(SchemaError::NoActiveTransaction(
+                            "SAVEPOINT can only be used in a transaction block".to_string(),
+                        )),
+                        session_status(sess),
+                    );
+                }
+                sess.savepoints.push((name, sess.pending.len()));
                 results.push(QueryResult::Command {
-                    tag: "ROLLBACK".to_string(),
+                    tag: "SAVEPOINT".to_string(),
                 });
+            }
+            "RELEASE" => {
+                let Some(SavepointCmd::Release(name)) = savepoint_cmd else {
+                    return (
+                        Err(SchemaError::ParseError(
+                            "RELEASE SAVEPOINT requires a name".to_string(),
+                        )),
+                        session_status(sess),
+                    );
+                };
+                if !sess.in_txn {
+                    return (
+                        Err(SchemaError::NoActiveTransaction(
+                            "RELEASE SAVEPOINT can only be used in a transaction block"
+                                .to_string(),
+                        )),
+                        session_status(sess),
+                    );
+                }
+                match sess
+                    .savepoints
+                    .iter()
+                    .rposition(|(savepoint, _)| savepoint == &name)
+                {
+                    Some(pos) => {
+                        sess.savepoints.truncate(pos);
+                        results.push(QueryResult::Command {
+                            tag: "RELEASE".to_string(),
+                        });
+                    }
+                    None => {
+                        sess.aborted = true;
+                        return (
+                            Err(SchemaError::SavepointNotFound(name)),
+                            session_status(sess),
+                        );
+                    }
+                }
             }
             _ if sess.in_txn => match keyword.as_str() {
                 "INSERT" | "UPDATE" | "DELETE" => {
@@ -1717,4 +1970,176 @@ fn respond(
         let _ = stream.write_all(body);
     }
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axion_schema::QueryResult;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDirs(PathBuf);
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup() -> (TempDirs, SqlShardCluster<OsEnv>) {
+        let root = std::env::temp_dir().join(format!(
+            "axion_sharded_savepoint_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let shard0 = root.join("shard-0");
+        let shard1 = root.join("shard-1");
+        let coord = root.join("coordinator");
+        std::fs::create_dir_all(&shard0).unwrap();
+        std::fs::create_dir_all(&shard1).unwrap();
+        std::fs::create_dir_all(&coord).unwrap();
+        let mut cluster =
+            SqlShardCluster::open_disk_dirs(&[shard0, shard1], &[coord]).unwrap();
+        cluster
+            .execute_sql("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        (TempDirs(root), cluster)
+    }
+
+    fn run(
+        cluster: &mut SqlShardCluster<OsEnv>,
+        sess: &mut PgTxnState,
+        sql: &str,
+    ) -> (Result<Vec<QueryResult>, SchemaError>, u8) {
+        execute_session_sql(cluster, sess, false, None, sql, &[])
+    }
+
+    fn ok_status(
+        cluster: &mut SqlShardCluster<OsEnv>,
+        sess: &mut PgTxnState,
+        sql: &str,
+    ) -> (Vec<QueryResult>, u8) {
+        let (result, status) = run(cluster, sess, sql);
+        (result.unwrap_or_else(|e| panic!("{sql}: {e}")), status)
+    }
+
+    fn row_ids(cluster: &mut SqlShardCluster<OsEnv>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for result in cluster
+            .execute_sql("SELECT id FROM items ORDER BY id")
+            .unwrap()
+        {
+            if let QueryResult::Rows { rows, .. } = result {
+                for row in rows {
+                    if let axion_schema::Value::Int(id) = row[0] {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn buffered_savepoint_rollback_release_and_commit() {
+        let (_dirs, mut cluster) = setup();
+        let mut sess = PgTxnState::default();
+        assert_eq!(ok_status(&mut cluster, &mut sess, "BEGIN").1, b'T');
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (1, 10)");
+        ok_status(&mut cluster, &mut sess, "SAVEPOINT a");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (2, 20)");
+        ok_status(&mut cluster, &mut sess, "SAVEPOINT b");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (3, 30)");
+        let (results, status) =
+            ok_status(&mut cluster, &mut sess, "ROLLBACK TO SAVEPOINT a");
+        assert_eq!(status, b'T');
+        assert!(matches!(
+            results.as_slice(),
+            [QueryResult::Command { tag }] if tag == "ROLLBACK"
+        ));
+        // Rolling back to `a` destroyed the later savepoint `b`.
+        let (err, status) = run(&mut cluster, &mut sess, "ROLLBACK TO SAVEPOINT b");
+        assert_eq!(err.unwrap_err().sqlstate(), "3B001");
+        assert_eq!(status, b'E');
+        let err = run(&mut cluster, &mut sess, "INSERT INTO items VALUES (9, 9)")
+            .0
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "25P02");
+        // Recovery through the still-active savepoint clears the aborted state.
+        let (_, status) = ok_status(&mut cluster, &mut sess, "ROLLBACK TO a");
+        assert_eq!(status, b'T');
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (4, 40)");
+        let (results, status) = ok_status(&mut cluster, &mut sess, "RELEASE SAVEPOINT a");
+        assert_eq!(status, b'T');
+        assert!(matches!(
+            results.as_slice(),
+            [QueryResult::Command { tag }] if tag == "RELEASE"
+        ));
+        let (_, status) = ok_status(&mut cluster, &mut sess, "COMMIT");
+        assert_eq!(status, b'I');
+        assert_eq!(row_ids(&mut cluster), vec![1, 4]);
+    }
+
+    #[test]
+    fn savepoint_recovers_aborted_buffered_transaction_without_losing_prior_dml() {
+        let (_dirs, mut cluster) = setup();
+        let mut sess = PgTxnState::default();
+        ok_status(&mut cluster, &mut sess, "BEGIN");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (10, 1)");
+        ok_status(&mut cluster, &mut sess, "SAVEPOINT keep");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (11, 1)");
+        let (err, status) = run(&mut cluster, &mut sess, "SELECT * FROM missing_table");
+        assert!(err.is_err());
+        assert_eq!(status, b'E');
+        let err = run(&mut cluster, &mut sess, "INSERT INTO items VALUES (12, 1)")
+            .0
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "25P02");
+        ok_status(&mut cluster, &mut sess, "ROLLBACK TO keep");
+        let (_, status) = ok_status(&mut cluster, &mut sess, "COMMIT");
+        assert_eq!(status, b'I');
+        assert_eq!(row_ids(&mut cluster), vec![10]);
+    }
+
+    #[test]
+    fn savepoint_requires_transaction_and_supports_quoted_names_and_comments() {
+        let (_dirs, mut cluster) = setup();
+        let mut sess = PgTxnState::default();
+        let (err, status) = run(&mut cluster, &mut sess, "SAVEPOINT a");
+        assert_eq!(err.unwrap_err().sqlstate(), "25P01");
+        assert_eq!(status, b'I');
+        let err = run(&mut cluster, &mut sess, "ROLLBACK TO a")
+            .0
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "25P01");
+        let err = run(&mut cluster, &mut sess, "RELEASE a")
+            .0
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "25P01");
+
+        ok_status(&mut cluster, &mut sess, "BEGIN");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (1, 1)");
+        ok_status(
+            &mut cluster,
+            &mut sess,
+            "/* before */ SAVEPOINT \"Mixed Case\" -- trailing",
+        );
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (2, 2)");
+        ok_status(
+            &mut cluster,
+            &mut sess,
+            "ROLLBACK TO SAVEPOINT \"Mixed Case\"",
+        );
+        ok_status(&mut cluster, &mut sess, "ROLLBACK WORK");
+        assert_eq!(row_ids(&mut cluster), Vec::<i64>::new());
+
+        ok_status(&mut cluster, &mut sess, "BEGIN");
+        ok_status(&mut cluster, &mut sess, "INSERT INTO items VALUES (3, 3)");
+        ok_status(&mut cluster, &mut sess, "COMMIT WORK");
+        assert_eq!(row_ids(&mut cluster), vec![3]);
+    }
 }

@@ -353,7 +353,9 @@ the existing complete-HA-config requirement and HA startup.
   `BEGIN`/`COMMIT`/`ROLLBACK` are handled per connection: buffered DML commits
   atomically through `SqlShardCluster::execute_transaction` (shard-local engine
   transaction or cross-shard 2PC via the coordinator journal); SELECTs see only
-  committed state; DDL/savepoints are unsupported in explicit transactions;
+  committed state; `SAVEPOINT`/`ROLLBACK TO [SAVEPOINT]`/`RELEASE [SAVEPOINT]`
+  track buffered DML positions and rollback-to-savepoint clears the aborted
+  transaction state; DDL is unsupported in explicit transactions;
   buffered DML command tags are generic until COMMIT; aborted transactions reject
   further statements until ROLLBACK; at most 4096 session states are retained
   (idle entries cleared). Sessions buffer client-side; commit serializes on the
@@ -432,8 +434,8 @@ the existing complete-HA-config requirement and HA startup.
   requires single-PK user tables, one reshard operation in flight, and staging
   tables are columns-only; sharded SQL server does not support
   joins/CTEs/subqueries/set ops/HAVING/params over SQL HTTP; sharded PGWire has
-  no savepoints/DDL-in-transaction/isolation beyond committed reads + buffered
-  commit; control plane has no dynamic voter reconfiguration/automatic snapshot
+  no DDL-in-transaction/isolation beyond committed reads + buffered commit
+  (savepoints cover buffered DML only); control plane has no dynamic voter reconfiguration/automatic snapshot
   restore after state loss (TLS is available only when configured; token
   authentication remains required for non-loopback listeners/peers); shard
   replication is bounded manual-failover WAL/snapshot mirroring without replica
