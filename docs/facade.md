@@ -324,8 +324,13 @@ the existing complete-HA-config requirement and HA startup.
   `cluster_control_data_dir`, default `<cluster_data_dir>/control-<node_id>`)
   enable the networked control plane. `cluster_shard_replicas` (`shard=addr`
   entries) and `cluster_replica_token*` enable synchronous shard replication;
-  `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir>`
-  launches a replica process.
+  `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir>
+  [--tls-cert <pem> --tls-key <pem>]` launches a replica process. When
+  `tls_cert`/`tls_key` are configured, the control-plane listener, peer RPCs,
+  client/bridge transports, and configured shard replicas are TLS-only with
+  certificate verification; `cluster_tls_ca` (JSON/`--cluster-tls-ca`) supplies
+  the CA bundle for peer verification (default: system roots), and replica/status
+  TLS flags use `--tls-cert`/`--tls-key`/`--tls-ca`/`--tls-server-name`.
 - SQL HTTP frontend: dedicated SQL HTTP listener (not the single-engine SQL
   HTTP listener): `POST /query` accepts `{"sql":"...","max_rows":N}` (no
   positional `params`; inline literals), `GET /health` is public, and
@@ -380,8 +385,12 @@ the existing complete-HA-config requirement and HA startup.
   requests cap/timeout, and reads pay a barrier log entry (no ReadIndex lease
   optimization). Control-plane wire auth is an optional shared token checked in
   constant time (peer/client frames); non-loopback listener/peer config fails
-  closed without a token, but this transport has no TLS/encryption or replay
-  protection, so use loopback or an authenticated tunnel. Local pending reshard
+  closed without a token. With the optional `tls` feature and
+  `ControlPlaneConfig::with_tls(server, client, server_name)`, the listener,
+  peer RPCs, and clients are TLS-only (no plaintext fallback) using rustls
+  certificate verification; tokens remain required for non-loopback listeners
+  and peers, and there is still no application-frame replay protection beyond
+  TLS, so use loopback or a trusted TLS network. Local pending reshard
   progress still lives in local coordinator dirs while completed routing-table
   versions replicate through the control plane.
 - Bounded synchronous shard replication (`axion-sharding::shard_replica`):
@@ -393,8 +402,11 @@ the existing complete-HA-config requirement and HA startup.
   shard engine prefix (`axion_sql_shard_N`), apply raw WAL frames with LSN
   continuity checks and flush, and bootstrap from an exported CRC32C snapshot
   when behind (on the next replicated mutation; no background catch-up).
-  Non-loopback replica addrs require `cluster_replica_token` (optional shared
-  token, no TLS). Replication failure fails closed but the local primary engine
+  Non-loopback replica addrs require `cluster_replica_token` (shared token);
+  with the optional `tls` feature, `ShardReplicaConfig::tls_server` and
+  `TcpShardReplicator::with_tls` make the listener/client transports TLS-only
+  with certificate verification (CLI `tls_cert`/`tls_key` + `cluster_tls_ca`, or
+  replica `--tls-cert`/`--tls-key`). Replication failure fails closed but the local primary engine
   may already have applied the mutation (no rollback; operator repair/retry or
   snapshot catch-up is required); replicas are failover copies and do not serve
   SQL reads; promotion is manual (stop the replica server and point a new
@@ -407,11 +419,11 @@ the existing complete-HA-config requirement and HA startup.
   sharded SQL HTTP is TLS-only when configured);
   non-loopback `cluster_pg_addr` requires TLS with `require_tls` or explicit
   `--allow-insecure`; non-loopback control-plane/shard-replica listeners require
-  tokens. SIGINT/SIGTERM stops accepting, drains in-flight HTTP requests and
+  tokens (TLS is additionally TLS-only when configured). SIGINT/SIGTERM stops accepting, drains in-flight HTTP requests and
   active PGWire connections up to `shutdown_grace_ms` (detaching beyond),
   checkpoints shard engines, then stops the control-plane node; SIGHUP reload is
   not implemented in sharded mode. `axion cluster status --addr ... [--token*]
-  [--json]` prints per-node topology/leader/term/epoch/commit/applied/log/
+  [--tls-ca <pem>] [--tls-server-name <name>] [--json]` prints per-node topology/leader/term/epoch/commit/applied/log/
   snapshot/metadata revision/routing version/high-water/intent/member/quorum
   diagnostics.
 - Remaining limits: SQL subset above; online SQL resharding is exposed through
@@ -421,9 +433,11 @@ the existing complete-HA-config requirement and HA startup.
   tables are columns-only; sharded SQL server does not support
   joins/CTEs/subqueries/set ops/HAVING/params over SQL HTTP; sharded PGWire has
   no savepoints/DDL-in-transaction/isolation beyond committed reads + buffered
-  commit; control plane has no TLS/dynamic voter reconfiguration/automatic
-  snapshot restore after state loss; shard replication is bounded manual-failover
-  WAL/snapshot mirroring without replica reads or automatic failover.
+  commit; control plane has no dynamic voter reconfiguration/automatic snapshot
+  restore after state loss (TLS is available only when configured; token
+  authentication remains required for non-loopback listeners/peers); shard
+  replication is bounded manual-failover WAL/snapshot mirroring without replica
+  reads or automatic failover.
 
 ## Capability profiles and Cargo features
 

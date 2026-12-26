@@ -101,6 +101,9 @@ pub struct ServeConfig {
     pub cluster_replica_token: Option<String>,
     pub cluster_replica_token_file: Option<PathBuf>,
     pub cluster_replica_token_env: Option<String>,
+    /// CA PEM used to verify peer certificates for TLS-enabled control-plane and
+    /// shard-replica transports (defaults to system roots).
+    pub cluster_tls_ca: Option<PathBuf>,
     /// Optional read-only analytics HTTP listener (requires profile `analytics`).
     pub analytics_addr: Option<String>,
     pub analytics_token: Option<String>,
@@ -281,6 +284,7 @@ impl Default for ServeConfig {
             cluster_replica_token: None,
             cluster_replica_token_file: None,
             cluster_replica_token_env: None,
+            cluster_tls_ca: None,
             analytics_addr: None,
             analytics_token: None,
             analytics_token_file: None,
@@ -459,6 +463,7 @@ impl std::fmt::Debug for ServeConfig {
                     || self.cluster_replica_token_file.is_some()
                     || self.cluster_replica_token_env.is_some()),
             )
+            .field("cluster_tls_ca", &self.cluster_tls_ca)
             .field("analytics_addr", &self.analytics_addr)
             .field(
                 "analytics_token_configured",
@@ -700,6 +705,7 @@ pub struct PreparedCluster {
     pub control: Option<axion::ShardedControlPlaneConfig>,
     pub shard_replicas: Vec<Vec<String>>,
     pub shard_replica_token: Option<String>,
+    pub cluster_tls_client: Option<Arc<rustls::ClientConfig>>,
     pub shard_dirs: Vec<PathBuf>,
     pub coordinator_dirs: Vec<PathBuf>,
     pub sql_http: SqlHttpConfig,
@@ -716,6 +722,7 @@ impl std::fmt::Debug for PreparedCluster {
             .field("control", &self.control)
             .field("shard_replicas", &self.shard_replicas)
             .field("shard_replica_token_configured", &self.shard_replica_token.is_some())
+            .field("cluster_tls_client_configured", &self.cluster_tls_client.is_some())
             .field("shard_dirs", &self.shard_dirs)
             .field("coordinator_dirs", &self.coordinator_dirs)
             .field("sql_http", &self.sql_http)
@@ -1318,6 +1325,9 @@ fn parse_config_json(text: &str) -> Result<ServeConfig, String> {
             "cluster_replica_token_env" => {
                 cfg.cluster_replica_token_env = Some(json_string(&value, &key)?)
             }
+            "cluster_tls_ca" => {
+                cfg.cluster_tls_ca = Some(PathBuf::from(json_string(&value, &key)?))
+            }
             "analytics_addr" => cfg.analytics_addr = Some(json_string(&value, &key)?),
             "analytics_token" => cfg.analytics_token = Some(json_string(&value, &key)?),
             "analytics_token_file" => {
@@ -1810,6 +1820,13 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
             "--cluster-replica-token-env" => {
                 cfg.cluster_replica_token_env =
                     Some(require_value(args, &mut i, "--cluster-replica-token-env")?)
+            }
+            "--cluster-tls-ca" => {
+                cfg.cluster_tls_ca = Some(PathBuf::from(require_value(
+                    args,
+                    &mut i,
+                    "--cluster-tls-ca",
+                )?))
             }
             "--analytics-addr" => {
                 cfg.analytics_addr = Some(require_value(args, &mut i, "--analytics-addr")?)
@@ -4078,6 +4095,7 @@ fn has_sharded_cluster_options(cfg: &ServeConfig) -> bool {
         || cfg.cluster_replica_token.is_some()
         || cfg.cluster_replica_token_file.is_some()
         || cfg.cluster_replica_token_env.is_some()
+        || cfg.cluster_tls_ca.is_some()
 }
 
 fn has_ha_options(cfg: &ServeConfig) -> bool {
@@ -4278,7 +4296,7 @@ fn parse_shard_replica_entries(
         }
         if !is_loopback_addr(addr, "cluster_shard_replicas")? && token.is_none() {
             return Err(format!(
-                "refusing non-loopback shard replica {addr} without cluster_replica_token (shard replication has no TLS)"
+                "refusing non-loopback shard replica {addr} without cluster_replica_token"
             ));
         }
         if out[shard].contains(&addr.to_string()) {
@@ -4422,6 +4440,29 @@ fn prepare_sharded_cluster(
             Some(loaded)
         }
     };
+    if cfg.cluster_tls_ca.is_some() && tls.is_none() {
+        return Err(
+            "cluster_tls_ca requires tls_cert and tls_key (control-plane/replica TLS is enabled with the cluster TLS certificate)"
+                .to_string(),
+        );
+    }
+    let cluster_tls_client = if tls.is_some() {
+        let client = match &cfg.cluster_tls_ca {
+            Some(ca_path) => {
+                let ca = fs::read(ca_path).map_err(|e| {
+                    format!("failed to read cluster_tls_ca {}: {e}", ca_path.display())
+                })?;
+                load_client_tls_config(&ca)
+                    .map_err(|e| format!("invalid cluster_tls_ca configuration: {e}"))?
+            }
+            None => load_system_client_tls_config().map_err(|e| {
+                format!("failed to load system TLS roots for cluster transport: {e}")
+            })?,
+        };
+        Some(client)
+    } else {
+        None
+    };
     let require_tls = cfg.require_tls.unwrap_or(tls.is_some());
     if require_tls && tls.is_none() {
         return Err("require_tls is enabled but tls_cert and tls_key are not configured".to_string());
@@ -4507,6 +4548,9 @@ fn prepare_sharded_cluster(
         let mut cc = axion::ShardedControlPlaneConfig::new(node_id, addr, control_data_dir);
         cc.peers = peers;
         cc.token = token;
+        if let (Some(server), Some(client)) = (&tls, &cluster_tls_client) {
+            cc = cc.with_tls(Arc::clone(server), Arc::clone(client), None);
+        }
         cc.validate()
             .map_err(|e| format!("invalid cluster control plane configuration: {e}"))?;
         Some(cc)
@@ -4578,6 +4622,7 @@ fn prepare_sharded_cluster(
         control,
         shard_replicas,
         shard_replica_token: replica_token,
+        cluster_tls_client,
         shard_dirs,
         coordinator_dirs,
         sql_http,
@@ -5060,6 +5105,7 @@ fn validate_reload_immutable(old: &ServeConfig, new: &ServeConfig) -> Result<(),
     check_immutable!(cluster_replica_token);
     check_immutable!(cluster_replica_token_file);
     check_immutable!(cluster_replica_token_env);
+    check_immutable!(cluster_tls_ca);
     check_immutable!(analytics_addr);
     check_immutable!(analytics_token);
     check_immutable!(analytics_token_file);
@@ -5280,6 +5326,7 @@ fn run_sharded_cluster_serve(
         control,
         shard_replicas,
         shard_replica_token,
+        cluster_tls_client,
         shard_dirs,
         coordinator_dirs,
         sql_http,
@@ -5310,6 +5357,7 @@ fn run_sharded_cluster_serve(
         control,
         shard_replicas,
         shard_replica_token,
+        shard_replica_tls: cluster_tls_client,
         shutdown_grace,
     };
     let mut server = axion::ShardedSqlServer::bind_node_disk(
@@ -5363,7 +5411,7 @@ fn run_sharded_cluster_serve(
         .map_err(|e| format!("sharded cluster server error: {e}"))
 }
 
-/// `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir>`
+/// `axion cluster replica --shard <n> --addr <host:port> --data-dir <dir> [--tls-cert <pem> --tls-key <pem>]`
 /// runs a synchronous shard replica process for the sharded cluster serve mode.
 pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
     let mut shard: Option<usize> = None;
@@ -5372,6 +5420,8 @@ pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut token_env: Option<String> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -5423,6 +5473,20 @@ pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
                         .clone(),
                 );
             }
+            "--tls-cert" => {
+                i += 1;
+                tls_cert = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --tls-cert".to_string())?,
+                ));
+            }
+            "--tls-key" => {
+                i += 1;
+                tls_key = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --tls-key".to_string())?,
+                ));
+            }
             other => return Err(format!("unknown cluster replica option: {other}")),
         }
         i += 1;
@@ -5459,11 +5523,28 @@ pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
         }
         token = Some(value);
     }
+    let tls_server = match (&tls_cert, &tls_key) {
+        (None, None) => None,
+        (Some(_), None) => return Err("--tls-cert requires --tls-key".to_string()),
+        (None, Some(_)) => return Err("--tls-key requires --tls-cert".to_string()),
+        (Some(cert_path), Some(key_path)) => {
+            let cert = fs::read(cert_path)
+                .map_err(|e| format!("failed to read --tls-cert {}: {e}", cert_path.display()))?;
+            check_secret_file_permissions(key_path, "tls_key")?;
+            let key = fs::read(key_path)
+                .map_err(|e| format!("failed to read --tls-key {}: {e}", key_path.display()))?;
+            Some(
+                load_tls_config(&cert, &key)
+                    .map_err(|e| format!("invalid replica TLS cert/key configuration: {e}"))?,
+            )
+        }
+    };
     let cfg = axion::ShardedReplicaConfig {
         shard_index: shard,
         listen_addr: addr,
         data_dir: data_dir.clone(),
         token: token.clone(),
+        tls_server,
     };
     let shutdown = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -5471,11 +5552,12 @@ pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
     let mut server = axion::ShardedReplicaServer::start_with_shutdown(cfg, Arc::clone(&shutdown))
         .map_err(|e| format!("start shard replica: {e}"))?;
     println!(
-        "AxionDB shard replica listening on {} (shard: {}, data-dir: {}, token_required: {})",
+        "AxionDB shard replica listening on {} (shard: {}, data-dir: {}, token_required: {}, tls: {})",
         server.local_addr(),
         server.shard_index(),
         data_dir.display(),
-        token.is_some()
+        token.is_some(),
+        tls_cert.is_some()
     );
     while !shutdown.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(25));
@@ -5484,7 +5566,7 @@ pub fn run_cluster_replica(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `axion cluster status --addr <host:port> [--addr ...] [--token ...]`
+/// `axion cluster status --addr <host:port> [--addr ...] [--token ...] [--tls-ca <pem>]`
 /// queries local diagnostic status from control-plane nodes and prints
 /// topology/leader/epoch/journal state (text or `--json`).
 pub fn run_cluster_status(args: &[String]) -> Result<(), String> {
@@ -5492,6 +5574,8 @@ pub fn run_cluster_status(args: &[String]) -> Result<(), String> {
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut token_env: Option<String> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_server_name: Option<String> = None;
     let mut timeout_ms: u64 = 1500;
     let mut json = false;
     let mut i = 0usize;
@@ -5545,6 +5629,21 @@ pub fn run_cluster_status(args: &[String]) -> Result<(), String> {
                     return Err("--timeout-ms must be > 0".to_string());
                 }
             }
+            "--tls-ca" => {
+                i += 1;
+                tls_ca = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --tls-ca".to_string())?,
+                ));
+            }
+            "--tls-server-name" => {
+                i += 1;
+                tls_server_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --tls-server-name".to_string())?
+                        .clone(),
+                );
+            }
             "--json" => json = true,
             other => return Err(format!("unknown cluster status option: {other}")),
         }
@@ -5590,15 +5689,42 @@ pub fn run_cluster_status(args: &[String]) -> Result<(), String> {
             return Err("cluster token must be 1..=512 bytes".to_string());
         }
     }
+    if tls_server_name.is_some() && tls_ca.is_none() {
+        return Err("--tls-server-name requires --tls-ca".to_string());
+    }
+    if tls_server_name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+        return Err("--tls-server-name must not be empty".to_string());
+    }
+    let tls_client = match &tls_ca {
+        Some(path) => {
+            let ca = fs::read(path)
+                .map_err(|e| format!("failed to read --tls-ca {}: {e}", path.display()))?;
+            Some(
+                load_client_tls_config(&ca)
+                    .map_err(|e| format!("invalid --tls-ca configuration: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let timeout = Duration::from_millis(timeout_ms);
     let mut statuses = Vec::new();
     let mut errors = Vec::new();
     for addr in &addrs {
-        match axion::ShardedControlPlaneClient::request_status_at(
-            addr,
-            token.as_deref(),
-            timeout,
-        ) {
+        let status = match &tls_client {
+            Some(client) => axion::ShardedControlPlaneClient::request_status_at_with_tls(
+                addr,
+                token.as_deref(),
+                timeout,
+                Arc::clone(client),
+                tls_server_name.clone(),
+            ),
+            None => axion::ShardedControlPlaneClient::request_status_at(
+                addr,
+                token.as_deref(),
+                timeout,
+            ),
+        };
+        match status {
             Ok(status) => statuses.push(status),
             Err(err) => errors.push(format!("{addr}: {err}")),
         }
@@ -8427,13 +8553,14 @@ mod tests {
             .contains("requires cluster_shard_replicas"));
 
         // Strict JSON accepts the new keys with typed values.
-        let json = r#"{"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_control_addr":"127.0.0.1:0","cluster_node_id":2,"cluster_peers":["1=127.0.0.1:7001"],"cluster_token":"tok","cluster_shard_replicas":["0=127.0.0.1:9000"],"cluster_replica_token":"rtok","cluster_control_data_dir":"/tmp/control-x"}"#;
+        let json = r#"{"profile":"cluster","cluster_pg_addr":"127.0.0.1:0","cluster_control_addr":"127.0.0.1:0","cluster_node_id":2,"cluster_peers":["1=127.0.0.1:7001"],"cluster_token":"tok","cluster_shard_replicas":["0=127.0.0.1:9000"],"cluster_replica_token":"rtok","cluster_tls_ca":"/tmp/cluster-ca.pem","cluster_control_data_dir":"/tmp/control-x"}"#;
         let parsed = parse_config_json(json).unwrap();
         assert_eq!(parsed.cluster_pg_addr.as_deref(), Some("127.0.0.1:0"));
         assert_eq!(parsed.cluster_node_id, Some(2));
         assert_eq!(parsed.cluster_peers, vec!["1=127.0.0.1:7001"]);
         assert_eq!(parsed.cluster_shard_replicas, vec!["0=127.0.0.1:9000"]);
         assert_eq!(parsed.cluster_replica_token.as_deref(), Some("rtok"));
+        assert_eq!(parsed.cluster_tls_ca, Some(PathBuf::from("/tmp/cluster-ca.pem")));
     }
 
     #[test]
@@ -9273,12 +9400,39 @@ mod tests {
         // TLS also satisfies the non-loopback requirement for sharded SQL HTTP.
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../axion-pgwire/tests/fixtures");
+        let tls_cert = write_file(
+            &dir,
+            "cluster_server_cert.pem",
+            include_bytes!("../../axion-pgwire/tests/fixtures/server_cert.pem"),
+        );
+        let tls_key = write_file(
+            &dir,
+            "cluster_server_key.pem",
+            include_bytes!("../../axion-pgwire/tests/fixtures/server_key.pem"),
+        );
         let mut tls_remote = generated.clone();
         tls_remote.cluster_http_addr = Some("0.0.0.0:8789".into());
-        tls_remote.tls_cert = Some(fixtures.join("server_cert.pem"));
-        tls_remote.tls_key = Some(fixtures.join("server_key.pem"));
+        tls_remote.tls_cert = Some(tls_cert);
+        tls_remote.tls_key = Some(tls_key);
         let prepared = prepare_serve(&tls_remote).expect("remote sharded TLS");
         assert!(prepared.cluster.unwrap().sql_http.tls_enabled());
+
+        // cluster_tls_ca requires the cluster TLS cert/key; with them it enables
+        // TLS on the control plane and replica transports via the same identity.
+        let mut ca_without_tls = generated.clone();
+        ca_without_tls.cluster_tls_ca = Some(fixtures.join("ca_cert.pem"));
+        let err = prepare_serve(&ca_without_tls).unwrap_err();
+        assert!(err.contains("cluster_tls_ca requires tls_cert and tls_key"), "{err}");
+        let mut tls_control = tls_remote.clone();
+        tls_control.cluster_tls_ca = Some(fixtures.join("ca_cert.pem"));
+        tls_control.cluster_control_addr = Some("127.0.0.1:0".into());
+        tls_control.cluster_node_id = Some(1);
+        let prepared = prepare_serve(&tls_control).expect("sharded TLS control plane");
+        let cluster = prepared.cluster.unwrap();
+        assert!(cluster.cluster_tls_client.is_some());
+        let control = cluster.control.expect("control config");
+        assert!(control.tls_server.is_some());
+        assert!(control.tls_client.is_some());
 
         let cases: Vec<Box<dyn Fn(&mut ServeConfig)>> = vec![
             Box::new(|c| c.profile = Some("server".into())),
@@ -9394,10 +9548,16 @@ mod tests {
     #[test]
     fn tls_cert_wires_into_sql_http_and_analytics_and_allows_remote_tls() {
         let dir = TempDir::new("tls_frontends");
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../axion-pgwire/tests/fixtures");
-        let cert = fixtures.join("server_cert.pem");
-        let key = fixtures.join("server_key.pem");
+        let cert = write_file(
+            &dir,
+            "server_cert.pem",
+            include_bytes!("../../axion-pgwire/tests/fixtures/server_cert.pem"),
+        );
+        let key = write_file(
+            &dir,
+            "server_key.pem",
+            include_bytes!("../../axion-pgwire/tests/fixtures/server_key.pem"),
+        );
 
         let mut cfg = cfg_with_dir(&dir);
         cfg.addr = "127.0.0.1:0".into();

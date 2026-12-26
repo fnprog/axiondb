@@ -27,8 +27,8 @@ snapshot. The repository holds the exhaustive engineering record:
   persisted statistics, search/vector and bounded graph SQL.
 - **Server shape:** PGWire v3 simple/extended/COPY, TLS/mTLS, SCRAM, JWT/OIDC, LDAP, API
   keys/tenant tokens, RBAC/RLS, quotas/QoS, audit log, metrics, admin HTTP(S), strict config
-  validation, graceful shutdown/SIGHUP, SQL HTTP + Arrow IPC, sync SQL mirror and encrypted
-  at-rest storage.
+  validation, graceful shutdown/SIGHUP, SQL HTTP + Arrow IPC, sync SQL mirror, sharded
+  cluster frontends/control plane/replicas with optional TLS, and encrypted at-rest storage.
 - **Operations artifacts:** release tar packaging + checksums + SBOM, Dockerfile, Compose,
   systemd units/timers, Kubernetes manifest, Helm chart, backup/verify/restore/rekey tooling,
   online backups, backup DR agent.
@@ -71,7 +71,8 @@ snapshot. The repository holds the exhaustive engineering record:
   `tls_cert`/`tls_key` are configured (the standalone crate/facade APIs also expose TLS config
   builders); active handlers are drained on shutdown for up to 5 s. Without TLS, bind loopback
   or put them behind a TLS proxy. Analytics and sharded cluster HTTP still have no bound SQL
-  parameters, and the cluster control-plane/replica TCP transports remain token-only (no TLS).
+  parameters; cluster control-plane/replica TCP transports require tokens and are TLS-only
+  when `tls_cert`/`tls_key` plus `cluster_tls_ca`/system roots are configured (no plaintext fallback).
 - Sync without token/TLS on loopback is plaintext/unauthenticated by design; non-loopback
   requires token or TLS unless `--allow-insecure`.
 - HA payloads are plaintext on the wire unless TLS/mTLS is enabled; snapshots transfer
@@ -103,9 +104,10 @@ snapshot. The repository holds the exhaustive engineering record:
   lz4/zstd), no SASLprep/NFC normalization and poll-driven heartbeats; PostgreSQL logical
   replication is a subset.
 - sharded cluster mode has a dedicated SQL HTTP/PGWire frontend, an optional std-TCP Raft
-  metadata/2PC control plane and bounded synchronous shard replication, but still has fixed
-  startup voters, token-only control/replica transports (no TLS), manual shard promotion,
-  no replica reads/background catch-up, and sharded PGWire buffered-transaction/MVCC limits.
+  metadata/2PC control plane and bounded synchronous shard replication, with optional
+  TLS-only control/replica transports (tokens remain required), but still has fixed
+  startup voters, manual shard promotion, no replica reads/background catch-up, no
+  dynamic voter reconfiguration, and sharded PGWire buffered-transaction/MVCC limits.
 
 ## Roadmap
 

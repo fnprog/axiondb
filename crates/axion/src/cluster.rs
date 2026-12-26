@@ -88,6 +88,8 @@ pub struct ShardedClusterNodeServeConfig {
     /// Optional per-shard synchronous replica address lists (empty inner vec = no replicas).
     pub shard_replicas: Vec<Vec<String>>,
     pub shard_replica_token: Option<String>,
+    /// Optional client TLS config for replicating to TLS-only shard replicas.
+    pub shard_replica_tls: Option<Arc<rustls::ClientConfig>>,
     pub shutdown_grace: Duration,
 }
 
@@ -99,6 +101,7 @@ impl std::fmt::Debug for ShardedClusterNodeServeConfig {
             .field("control", &self.control)
             .field("shard_replicas", &self.shard_replicas)
             .field("shard_replica_token_configured", &self.shard_replica_token.is_some())
+            .field("shard_replica_tls_configured", &self.shard_replica_tls.is_some())
             .field("shutdown_grace", &self.shutdown_grace)
             .finish()
     }
@@ -157,6 +160,7 @@ impl ShardedSqlServer {
             control: None,
             shard_replicas: Vec::new(),
             shard_replica_token: None,
+            shard_replica_tls: None,
             shutdown_grace: grace,
         };
         Self::bind_node_disk(shard_dirs, coordinator_dirs, node, shutdown)
@@ -227,7 +231,7 @@ impl ShardedSqlServer {
                         shard_dirs.len()
                     )));
                 }
-                let repl = TcpShardReplicator::new(
+                let mut repl = TcpShardReplicator::new(
                     config.shard_replicas.clone(),
                     config.shard_replica_token.clone(),
                     Duration::from_secs(5),
@@ -239,6 +243,9 @@ impl ShardedSqlServer {
                     }
                     AxionError::ServerConfig(format!("invalid shard replication config: {e}"))
                 })?;
+                if let Some(tls) = config.shard_replica_tls.clone() {
+                    repl = repl.with_tls(tls, None);
+                }
                 Some(Arc::new(repl) as Arc<dyn ShardReplication>)
             } else {
                 None

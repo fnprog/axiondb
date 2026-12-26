@@ -44,6 +44,8 @@ fn start_replica(
             listen_addr: "127.0.0.1:0".to_string(),
             data_dir: dir,
             token: token.map(str::to_string),
+            #[cfg(feature = "tls")]
+            tls_server: None,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -216,6 +218,8 @@ fn shard_replica_auth_rejects_wrong_token() {
         listen_addr: "127.0.0.1:0".to_string(),
         data_dir: dir,
         token: Some("repl-secret".to_string()),
+        #[cfg(feature = "tls")]
+        tls_server: None,
     })
     .unwrap();
     let addr = replica.local_addr().to_string();
@@ -247,6 +251,8 @@ fn shard_replicator_config_validation() {
         listen_addr: "0.0.0.0:9000".to_string(),
         data_dir: PathBuf::from("/tmp/x"),
         token: None,
+        #[cfg(feature = "tls")]
+        tls_server: None,
     }
     .validate()
     .is_err());

@@ -15,8 +15,10 @@
 //! at process startup (membership commands replicate metadata/placement only);
 //! there is no online joint-consensus reconfiguration here (that lives in
 //! `axion-ha`). The control-plane wire protocol uses optional shared-token auth
-//! and fails closed on non-loopback binds without a token; TLS is not added to
-//! this std-only crate.
+//! and fails closed on non-loopback binds without a token. With the optional
+//! `tls` feature, configuring a server/client rustls config makes both listener
+//! and peer/client transports TLS-only (no plaintext fallback) on top of the
+//! token check.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -29,8 +31,13 @@ use std::time::{Duration, Instant};
 
 use axion_consensus::{LogEntry, NodeId, RaftConfig, RaftMessage, RaftNode, Role};
 use axion_hal::OsEnv;
+#[cfg(feature = "tls")]
+use rustls::{ClientConfig, ServerConfig};
 
 use crate::routing::RoutingTable;
+#[cfg(feature = "tls")]
+use crate::stream::server_name_for;
+use crate::stream::Stream;
 
 const FRAME_MAGIC: &[u8; 4] = b"AXCP";
 const FRAME_VERSION: u8 = 1;
@@ -344,6 +351,17 @@ pub struct ControlPlaneConfig {
     pub peers: BTreeMap<NodeId, String>,
     pub data_dir: PathBuf,
     pub token: Option<String>,
+    /// Optional rustls server identity for the listener; must be paired with
+    /// `tls_client`. When set, the listener is TLS-only.
+    #[cfg(feature = "tls")]
+    pub tls_server: Option<Arc<ServerConfig>>,
+    /// Optional rustls client config for outbound peer RPCs and the node's own
+    /// client; must be paired with `tls_server`.
+    #[cfg(feature = "tls")]
+    pub tls_client: Option<Arc<ClientConfig>>,
+    /// Optional TLS SNI/verification name override for all outbound peer RPCs.
+    #[cfg(feature = "tls")]
+    pub tls_server_name: Option<String>,
     /// 0 selects rank-derived defaults (200ms base + 130ms per sorted rank).
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
@@ -363,6 +381,12 @@ impl ControlPlaneConfig {
             peers: BTreeMap::new(),
             data_dir: data_dir.into(),
             token: None,
+            #[cfg(feature = "tls")]
+            tls_server: None,
+            #[cfg(feature = "tls")]
+            tls_client: None,
+            #[cfg(feature = "tls")]
+            tls_server_name: None,
             election_timeout_min_ms: 0,
             election_timeout_max_ms: 0,
             heartbeat_interval_ms: 20,
@@ -377,6 +401,20 @@ impl ControlPlaneConfig {
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Enables TLS-only control-plane listener and outbound/client transport.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(
+        mut self,
+        server: Arc<ServerConfig>,
+        client: Arc<ClientConfig>,
+        server_name: Option<String>,
+    ) -> Self {
+        self.tls_server = Some(server);
+        self.tls_client = Some(client);
+        self.tls_server_name = server_name;
         self
     }
 
@@ -422,6 +460,19 @@ impl ControlPlaneConfig {
         }
         if self.snapshot_after_entries == 0 {
             return Err("control plane snapshot_after_entries must be > 0".to_string());
+        }
+        #[cfg(feature = "tls")]
+        {
+            if self.tls_server.is_some() != self.tls_client.is_some() {
+                return Err(
+                    "control plane TLS requires both tls_server and tls_client config".to_string(),
+                );
+            }
+            if let Some(name) = &self.tls_server_name {
+                if name.trim().is_empty() {
+                    return Err("control plane tls_server_name must not be empty".to_string());
+                }
+            }
         }
         let loopback = is_loopback_addr(&self.listen_addr);
         if !loopback && self.token.is_none() {
@@ -853,6 +904,10 @@ pub struct ControlPlaneClient {
     token: Option<String>,
     timeout: Duration,
     cached_leader: Mutex<Option<String>>,
+    #[cfg(feature = "tls")]
+    tls_client: Option<Arc<ClientConfig>>,
+    #[cfg(feature = "tls")]
+    tls_server_name: Option<String>,
 }
 
 impl Clone for ControlPlaneClient {
@@ -867,6 +922,10 @@ impl Clone for ControlPlaneClient {
             token: self.token.clone(),
             timeout: self.timeout,
             cached_leader: Mutex::new(cached),
+            #[cfg(feature = "tls")]
+            tls_client: self.tls_client.clone(),
+            #[cfg(feature = "tls")]
+            tls_server_name: self.tls_server_name.clone(),
         }
     }
 }
@@ -877,6 +936,7 @@ impl std::fmt::Debug for ControlPlaneClient {
             .field("addrs", &self.addrs)
             .field("token_configured", &self.token.is_some())
             .field("timeout_ms", &self.timeout.as_millis())
+            .field("tls_configured", &self.tls_configured())
             .finish()
     }
 }
@@ -903,13 +963,50 @@ impl ControlPlaneClient {
             token,
             timeout,
             cached_leader: Mutex::new(None),
+            #[cfg(feature = "tls")]
+            tls_client: None,
+            #[cfg(feature = "tls")]
+            tls_server_name: None,
         })
     }
 
+    #[cfg(feature = "tls")]
+    pub fn with_tls(mut self, client: Arc<ClientConfig>, server_name: Option<String>) -> Self {
+        self.tls_client = Some(client);
+        self.tls_server_name = server_name;
+        self
+    }
+
+    fn tls_configured(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls_client.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
+    }
+
+    fn wrap_client_stream(
+        &self,
+        tcp: TcpStream,
+        addr: &str,
+    ) -> Result<Stream, ControlError> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls_client {
+            let name = server_name_for(addr, self.tls_server_name.as_deref());
+            return Stream::client(tcp, tls, name).map_err(ControlError::Protocol);
+        }
+        let _ = addr;
+        Ok(Stream::plain(tcp))
+    }
+
     fn request_once(&self, addr: &str, req: &ControlRequest) -> Result<ControlResponse, ControlError> {
-        let mut stream = connect_addr(addr, self.timeout).map_err(ControlError::Unavailable)?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let tcp = connect_addr(addr, self.timeout).map_err(ControlError::Unavailable)?;
+        let _ = tcp.set_read_timeout(Some(self.timeout));
+        let _ = tcp.set_write_timeout(Some(self.timeout));
+        let mut stream = self.wrap_client_stream(tcp, addr)?;
         let body = req.encode();
         write_frame(
             &mut stream,
@@ -1067,6 +1164,20 @@ impl ControlPlaneClient {
     pub fn request_status_at(addr: &str, token: Option<&str>, timeout: Duration) -> Result<ControlStatus, ControlError> {
         let client = Self::new(vec![addr.to_string()], token.map(str::to_string), timeout)
             .map_err(ControlError::Protocol)?;
+        client.status()
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn request_status_at_with_tls(
+        addr: &str,
+        token: Option<&str>,
+        timeout: Duration,
+        tls_client: Arc<ClientConfig>,
+        tls_server_name: Option<String>,
+    ) -> Result<ControlStatus, ControlError> {
+        let client = Self::new(vec![addr.to_string()], token.map(str::to_string), timeout)
+            .map_err(ControlError::Protocol)?
+            .with_tls(tls_client, tls_server_name);
         client.status()
     }
 }
@@ -1503,6 +1614,10 @@ pub struct ControlPlaneNode {
     addr: SocketAddr,
     node_id: NodeId,
     token: Option<String>,
+    #[cfg(feature = "tls")]
+    tls_client: Option<Arc<ClientConfig>>,
+    #[cfg(feature = "tls")]
+    tls_server_name: Option<String>,
     shutdown: Arc<AtomicBool>,
     status_slot: Arc<Mutex<Option<ControlStatus>>>,
     listener_thread: Option<JoinHandle<()>>,
@@ -1517,6 +1632,7 @@ impl std::fmt::Debug for ControlPlaneNode {
             .field("node_id", &self.node_id)
             .field("addr", &self.addr)
             .field("token_configured", &self.token.is_some())
+            .field("tls_configured", &self.tls_configured())
             .field("status", &self.status())
             .finish()
     }
@@ -1570,6 +1686,8 @@ impl ControlPlaneNode {
         let listener_shutdown = Arc::clone(&shutdown);
         let listener_token = ncfg.token.clone();
         let listener_cfg = ncfg.peers.clone();
+        #[cfg(feature = "tls")]
+        let listener_tls = config.tls_server.clone();
         let listener_thread = thread::Builder::new()
             .name("axion-cluster-control-listen".to_string())
             .spawn(move || {
@@ -1577,6 +1695,8 @@ impl ControlPlaneNode {
                     listener,
                     listener_token,
                     listener_cfg,
+                    #[cfg(feature = "tls")]
+                    listener_tls,
                     inbox_tx,
                     client_tx,
                     listener_shutdown,
@@ -1588,6 +1708,10 @@ impl ControlPlaneNode {
         let sender_token = ncfg.token.clone();
         let sender_peers = ncfg.peers.clone();
         let sender_local_id = ncfg.node_id;
+        #[cfg(feature = "tls")]
+        let sender_tls = config.tls_client.clone();
+        #[cfg(feature = "tls")]
+        let sender_tls_name = config.tls_server_name.clone();
         let sender_thread = thread::Builder::new()
             .name("axion-cluster-control-send".to_string())
             .spawn(move || {
@@ -1596,6 +1720,10 @@ impl ControlPlaneNode {
                     sender_local_id,
                     sender_peers,
                     sender_token,
+                    #[cfg(feature = "tls")]
+                    sender_tls,
+                    #[cfg(feature = "tls")]
+                    sender_tls_name,
                     sender_shutdown,
                 )
             })
@@ -1626,6 +1754,10 @@ impl ControlPlaneNode {
             addr,
             node_id: config.node_id,
             token: config.token,
+            #[cfg(feature = "tls")]
+            tls_client: config.tls_client,
+            #[cfg(feature = "tls")]
+            tls_server_name: config.tls_server_name,
             shutdown,
             status_slot,
             listener_thread: Some(listener_thread),
@@ -1633,6 +1765,17 @@ impl ControlPlaneNode {
             sender_thread: Some(sender_thread),
             stopped: false,
         })
+    }
+
+    fn tls_configured(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls_client.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -1651,11 +1794,16 @@ impl ControlPlaneNode {
     }
 
     pub fn client(&self) -> Result<ControlPlaneClient, String> {
-        ControlPlaneClient::new(
+        let client = ControlPlaneClient::new(
             vec![self.addr.to_string()],
             self.token.clone(),
             Duration::from_secs(5),
-        )
+        )?;
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls_client {
+            return Ok(client.with_tls(Arc::clone(tls), self.tls_server_name.clone()));
+        }
+        Ok(client)
     }
 
     /// Gracefully stops accepting, drains the worker, compacts a final metadata
@@ -1689,6 +1837,7 @@ fn listener_loop(
     listener: TcpListener,
     token: Option<String>,
     peers: BTreeMap<NodeId, String>,
+    #[cfg(feature = "tls")] tls_server: Option<Arc<ServerConfig>>,
     inbox_tx: mpsc::Sender<(NodeId, RaftMessage)>,
     client_tx: mpsc::Sender<ClientEnvelope>,
     shutdown: Arc<AtomicBool>,
@@ -1704,10 +1853,21 @@ fn listener_loop(
                 let inbox_tx = inbox_tx.clone();
                 let client_tx = client_tx.clone();
                 let shutdown = Arc::clone(&shutdown);
+                #[cfg(feature = "tls")]
+                let tls_server = tls_server.clone();
                 let _ = thread::Builder::new()
                     .name("axion-cluster-control-conn".to_string())
                     .spawn(move || {
-                        handle_connection(stream, token, peers, inbox_tx, client_tx, shutdown)
+                        handle_connection(
+                            stream,
+                            token,
+                            peers,
+                            #[cfg(feature = "tls")]
+                            tls_server,
+                            inbox_tx,
+                            client_tx,
+                            shutdown,
+                        )
                     });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -1724,9 +1884,10 @@ fn listener_loop(
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     token: Option<String>,
     peers: BTreeMap<NodeId, String>,
+    #[cfg(feature = "tls")] tls_server: Option<Arc<ServerConfig>>,
     inbox_tx: mpsc::Sender<(NodeId, RaftMessage)>,
     client_tx: mpsc::Sender<ClientEnvelope>,
     shutdown: Arc<AtomicBool>,
@@ -1734,6 +1895,16 @@ fn handle_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_nodelay(true);
+    #[cfg(feature = "tls")]
+    let mut stream = match tls_server.as_ref() {
+        Some(tls) => match Stream::server(stream, tls) {
+            Ok(stream) => stream,
+            Err(_) => return,
+        },
+        None => Stream::plain(stream),
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = Stream::plain(stream);
     let frame = match read_frame(&mut stream) {
         Ok(Some(frame)) => frame,
         _ => return,
@@ -1809,6 +1980,8 @@ fn sender_loop(
     local_id: NodeId,
     peers: BTreeMap<NodeId, String>,
     token: Option<String>,
+    #[cfg(feature = "tls")] tls_client: Option<Arc<ClientConfig>>,
+    #[cfg(feature = "tls")] tls_server_name: Option<String>,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
@@ -1824,7 +1997,16 @@ fn sender_loop(
         let Some(addr) = peers.get(&to) else {
             continue;
         };
-        let _ = send_peer_message(local_id, addr, &msg, token.as_deref());
+        let _ = send_peer_message(
+            local_id,
+            addr,
+            &msg,
+            token.as_deref(),
+            #[cfg(feature = "tls")]
+            tls_client.as_ref(),
+            #[cfg(feature = "tls")]
+            tls_server_name.as_deref(),
+        );
     }
 }
 
@@ -1833,13 +2015,22 @@ fn send_peer_message(
     addr: &str,
     msg: &RaftMessage,
     token: Option<&str>,
+    #[cfg(feature = "tls")] tls_client: Option<&Arc<ClientConfig>>,
+    #[cfg(feature = "tls")] tls_server_name: Option<&str>,
 ) -> Result<(), String> {
     let mut body = Vec::with_capacity(8 + 64);
     body.extend_from_slice(&from.to_le_bytes());
     body.extend_from_slice(&msg.encode());
-    let mut stream = connect_addr(addr, Duration::from_millis(120))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let tcp = connect_addr(addr, Duration::from_millis(120))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_millis(500)));
+    #[cfg(feature = "tls")]
+    let mut stream = match tls_client {
+        Some(tls) => Stream::client(tcp, tls, server_name_for(addr, tls_server_name))?,
+        None => Stream::plain(tcp),
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = Stream::plain(tcp);
     write_frame(
         &mut stream,
         KIND_PEER,

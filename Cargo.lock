@@ -413,6 +413,7 @@ dependencies = [
  "axion-sync",
  "axion-sync-server",
  "axion-wal",
+ "rustls",
 ]
 
 [[package]]
@@ -638,6 +639,8 @@ dependencies = [
  "axion-hal",
  "axion-schema",
  "axion-storage",
+ "rustls",
+ "rustls-pemfile",
 ]
 
 [[package]]

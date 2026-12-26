@@ -6,9 +6,14 @@ publish = false
 edition = "2021"
 description = "Deterministic shard router and multi-Raft sharded cluster simulation for AxionDB"
 
+[features]
+tls = ["dep:rustls", "dep:rustls-pemfile"]
+
 [dependencies]
 axion-consensus = { path = "../axion-consensus" }
 axion-db = { path = "../axion-db" }
 axion-hal = { path = "../axion-hal" }
 axion-schema = { path = "../axion-schema" }
 axion-storage = { path = "../axion-storage" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }

@@ -32,6 +32,7 @@ axion-sql-http = { path = "../axion-sql-http" }
 axion-sync-server = { path = "../axion-sync-server" }
 axion-storage = { path = "../axion-storage" }
 axion-wal = { path = "../axion-wal" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 axion-lakehouse = { path = "../axion-lakehouse", optional = true }
 axion-arrow = { path = "../axion-arrow", optional = true, default-features = false }
 

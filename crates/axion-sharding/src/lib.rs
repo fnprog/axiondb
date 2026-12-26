@@ -9,6 +9,7 @@ pub mod routing;
 pub mod shard_replica;
 pub mod sql_router;
 mod sql_reshard;
+mod stream;
 
 pub use cluster::{ShardedCluster, TransactionOutcome};
 pub use control::{
@@ -22,6 +23,8 @@ pub use reshard::{
 };
 pub use router::ShardRouter;
 pub use routing::{ReshardOp, RoutingTable, TokenRange};
+#[cfg(feature = "tls")]
+pub use shard_replica::shard_replica_status_with_tls;
 pub use shard_replica::{
     shard_replica_status, ShardReplicaConfig, ShardReplicaServer, ShardReplicaStatus,
     ShardReplication, TcpShardReplicator,

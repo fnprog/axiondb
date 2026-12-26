@@ -78,6 +78,7 @@ fn start_pg(
             control: None,
             shard_replicas: Vec::new(),
             shard_replica_token: None,
+            shard_replica_tls: None,
             shutdown_grace: Duration::from_secs(2),
         },
         shutdown,

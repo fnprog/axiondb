@@ -33,7 +33,7 @@ doc = ["dep:axion-doc"]
 compiler = ["dep:axion-compiler"]
 hybrid = ["dep:axion-hybrid"]
 hybrid-lakehouse = ["hybrid", "axion-hybrid/lakehouse"]
-cluster = ["server", "ha", "dep:axion-sharding"]
+cluster = ["server", "ha", "dep:axion-sharding", "axion-sharding/tls"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }

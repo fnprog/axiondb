@@ -16,7 +16,9 @@
 //! reads in this mode, and replication failure fails closed after the local
 //! engine may already have applied the mutation (operator repair / snapshot
 //! catch-up is required). The wire protocol has an optional shared token and
-//! rejects non-loopback addrs without a token (no TLS here).
+//! rejects non-loopback addrs without a token. With the optional `tls` feature,
+//! configuring a rustls config makes the replica listener and replicator
+//! transport TLS-only (no plaintext fallback).
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -29,6 +31,12 @@ use std::time::Duration;
 use axion_hal::OsEnv;
 use axion_schema::TableEngine;
 use axion_storage::{StorageEngine, WalFrame};
+#[cfg(feature = "tls")]
+use rustls::{ClientConfig, ServerConfig};
+
+#[cfg(feature = "tls")]
+use crate::stream::server_name_for;
+use crate::stream::Stream;
 
 const MAGIC: &[u8; 4] = b"AXSR";
 const VERSION: u8 = 1;
@@ -66,6 +74,9 @@ pub struct ShardReplicaConfig {
     pub listen_addr: String,
     pub data_dir: PathBuf,
     pub token: Option<String>,
+    /// Optional rustls server identity; when set the listener is TLS-only.
+    #[cfg(feature = "tls")]
+    pub tls_server: Option<Arc<ServerConfig>>,
 }
 
 impl std::fmt::Debug for ShardReplicaConfig {
@@ -75,7 +86,21 @@ impl std::fmt::Debug for ShardReplicaConfig {
             .field("listen_addr", &self.listen_addr)
             .field("data_dir", &self.data_dir)
             .field("token_configured", &self.token.is_some())
+            .field("tls_configured", &self.tls_configured())
             .finish()
+    }
+}
+
+impl ShardReplicaConfig {
+    fn tls_configured(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls_server.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 }
 
@@ -276,10 +301,19 @@ fn send_request(
     token: Option<&str>,
     body: &[u8],
     timeout: Duration,
+    #[cfg(feature = "tls")] tls_client: Option<&Arc<ClientConfig>>,
+    #[cfg(feature = "tls")] tls_server_name: Option<&str>,
 ) -> Result<ReplicaReply, String> {
-    let mut stream = connect_addr(addr, timeout)?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let tcp = connect_addr(addr, timeout)?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    #[cfg(feature = "tls")]
+    let mut stream = match tls_client {
+        Some(tls) => Stream::client(tcp, tls, server_name_for(addr, tls_server_name))?,
+        None => Stream::plain(tcp),
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = Stream::plain(tcp);
     write_frame(&mut stream, token.unwrap_or("").as_bytes(), body)
         .map_err(|e| format!("send replica request: {e}"))?;
     let Some((_reply_token, reply_body)) =
@@ -295,6 +329,10 @@ pub struct TcpShardReplicator {
     shard_addrs: Vec<Vec<String>>,
     token: Option<String>,
     timeout: Duration,
+    #[cfg(feature = "tls")]
+    tls_client: Option<Arc<ClientConfig>>,
+    #[cfg(feature = "tls")]
+    tls_server_name: Option<String>,
 }
 
 impl std::fmt::Debug for TcpShardReplicator {
@@ -302,6 +340,7 @@ impl std::fmt::Debug for TcpShardReplicator {
         f.debug_struct("TcpShardReplicator")
             .field("shard_addrs", &self.shard_addrs)
             .field("token_configured", &self.token.is_some())
+            .field("tls_configured", &self.tls_configured())
             .field("timeout_ms", &self.timeout.as_millis())
             .finish()
     }
@@ -335,7 +374,29 @@ impl TcpShardReplicator {
             shard_addrs,
             token,
             timeout,
+            #[cfg(feature = "tls")]
+            tls_client: None,
+            #[cfg(feature = "tls")]
+            tls_server_name: None,
         })
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_tls(mut self, client: Arc<ClientConfig>, server_name: Option<String>) -> Self {
+        self.tls_client = Some(client);
+        self.tls_server_name = server_name;
+        self
+    }
+
+    fn tls_configured(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls_client.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 
     pub fn shard_count(&self) -> usize {
@@ -355,7 +416,16 @@ impl TcpShardReplicator {
             body.extend_from_slice(&frame.lsn.to_le_bytes());
             put_bytes(&mut body, &frame.payload);
         }
-        let reply = send_request(addr, self.token.as_deref(), &body, self.timeout)?;
+        let reply = send_request(
+            addr,
+            self.token.as_deref(),
+            &body,
+            self.timeout,
+            #[cfg(feature = "tls")]
+            self.tls_client.as_ref(),
+            #[cfg(feature = "tls")]
+            self.tls_server_name.as_deref(),
+        )?;
         match reply {
             ReplicaReply::Ack { lsn, checksum } => Ok(ShardReplicaStatus {
                 shard_index: 0,
@@ -368,7 +438,16 @@ impl TcpShardReplicator {
                 body.push(TAG_SNAPSHOT);
                 body.extend_from_slice(&lsn.to_le_bytes());
                 put_bytes(&mut body, &snap);
-                match send_request(addr, self.token.as_deref(), &body, self.timeout)? {
+                match send_request(
+                    addr,
+                    self.token.as_deref(),
+                    &body,
+                    self.timeout,
+                    #[cfg(feature = "tls")]
+                    self.tls_client.as_ref(),
+                    #[cfg(feature = "tls")]
+                    self.tls_server_name.as_deref(),
+                )? {
                     ReplicaReply::Ack { lsn, checksum } => Ok(ShardReplicaStatus {
                         shard_index: 0,
                         latest_lsn: lsn,
@@ -434,7 +513,40 @@ pub fn shard_replica_status(
     token: Option<&str>,
     timeout: Duration,
 ) -> Result<(u64, u64), String> {
-    let reply = send_request(addr, token, &[TAG_STATUS], timeout)?;
+    let reply = send_request(
+        addr,
+        token,
+        &[TAG_STATUS],
+        timeout,
+        #[cfg(feature = "tls")]
+        None,
+        #[cfg(feature = "tls")]
+        None,
+    )?;
+    decode_status_reply(reply)
+}
+
+/// Query one TLS-enabled shard replica's local applied LSN/checksum.
+#[cfg(feature = "tls")]
+pub fn shard_replica_status_with_tls(
+    addr: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_client: Option<&Arc<ClientConfig>>,
+    tls_server_name: Option<&str>,
+) -> Result<(u64, u64), String> {
+    let reply = send_request(
+        addr,
+        token,
+        &[TAG_STATUS],
+        timeout,
+        tls_client,
+        tls_server_name,
+    )?;
+    decode_status_reply(reply)
+}
+
+fn decode_status_reply(reply: ReplicaReply) -> Result<(u64, u64), String> {
     match reply {
         ReplicaReply::Ack { lsn, checksum } => Ok((lsn, checksum)),
         ReplicaReply::NeedSnapshot { lsn } => Err(format!("replica needs snapshot at lsn {lsn}")),
@@ -503,10 +615,19 @@ impl ShardReplicaServer {
         let worker_state = Arc::clone(&state);
         let worker_shutdown = Arc::clone(&shutdown);
         let token = config.token.clone();
+        #[cfg(feature = "tls")]
+        let tls_server = config.tls_server.clone();
         let accept_thread = thread::Builder::new()
             .name("axion-shard-replica".to_string())
             .spawn(move || {
-                replica_accept_loop(listener, worker_state, token, worker_shutdown)
+                replica_accept_loop(
+                    listener,
+                    worker_state,
+                    token,
+                    #[cfg(feature = "tls")]
+                    tls_server,
+                    worker_shutdown,
+                )
             })
             .map_err(|e| format!("spawn shard replica listener: {e}"))?;
         Ok(Self {
@@ -560,6 +681,7 @@ fn replica_accept_loop(
     listener: TcpListener,
     state: Arc<Mutex<ReplicaState>>,
     token: Option<String>,
+    #[cfg(feature = "tls")] tls_server: Option<Arc<ServerConfig>>,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
@@ -570,10 +692,18 @@ fn replica_accept_loop(
                 }
                 let state = Arc::clone(&state);
                 let token = token.clone();
+                #[cfg(feature = "tls")]
+                let tls_server = tls_server.clone();
                 let _ = thread::Builder::new()
                     .name("axion-shard-replica-conn".to_string())
                     .spawn(move || {
-                        let _ = handle_replica_connection(stream, state, token);
+                        let _ = handle_replica_connection(
+                            stream,
+                            state,
+                            token,
+                            #[cfg(feature = "tls")]
+                            tls_server,
+                        );
                     });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -590,13 +720,21 @@ fn replica_accept_loop(
 }
 
 fn handle_replica_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     state: Arc<Mutex<ReplicaState>>,
     token: Option<String>,
+    #[cfg(feature = "tls")] tls_server: Option<Arc<ServerConfig>>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    #[cfg(feature = "tls")]
+    let mut stream = match tls_server.as_ref() {
+        Some(tls) => Stream::server(stream, tls).map_err(|e| e.to_string())?,
+        None => Stream::plain(stream),
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = Stream::plain(stream);
     let Some((supplied, body)) = read_frame(&mut stream).map_err(|e| format!("read frame: {e}"))?
     else {
         return Ok(());
