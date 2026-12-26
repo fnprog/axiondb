@@ -52,9 +52,18 @@ impl Axion {
     pub fn analytics_query(&mut self, sql: &str) -> Result<AnalyticsQueryResult, AxionError> {
         self.require_analytics_capability()?;
         validate_read_only_sql(sql)?;
+        #[cfg(feature = "hybrid")]
         let mut route_path = None;
+        #[cfg(not(feature = "hybrid"))]
+        let route_path = None;
+        #[cfg(feature = "hybrid")]
         let mut route_reason = None;
+        #[cfg(not(feature = "hybrid"))]
+        let route_reason = None;
+        #[cfg(feature = "hybrid")]
         let mut fallback_reason = None;
+        #[cfg(not(feature = "hybrid"))]
+        let fallback_reason = None;
         let results: Vec<QueryResult> = {
             #[cfg(feature = "hybrid")]
             let routed = if self.profile.capabilities().contains(CapabilityId::Hybrid)
@@ -374,7 +383,7 @@ pub trait AnalyticsSqlRouter<E: axion_hal::Environment>: Send + Sync {
 }
 
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
-pub use http_server::{AnalyticsHttpConfig, AnalyticsHttpServer};
+pub use http_server::{load_tls_config, AnalyticsHttpConfig, AnalyticsHttpServer};
 
 #[cfg(any(feature = "server", feature = "sql-http", feature = "sync"))]
 mod http_server {
@@ -382,9 +391,11 @@ mod http_server {
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
     use axion_hal::Environment;
     use axion_schema::{ColumnType, QueryResult, SchemaError, TableEngine, Value};
@@ -392,14 +403,32 @@ mod http_server {
     use super::{validate_read_only_sql, AnalyticsSqlRouter};
 
     /// Limits/auth configuration for the opt-in analytics HTTP listener.
-    #[derive(Clone, PartialEq, Eq)]
+    #[derive(Clone)]
     pub struct AnalyticsHttpConfig {
         pub auth_token: Option<String>,
         pub max_request_bytes: usize,
         pub max_sql_bytes: usize,
         pub max_result_rows: usize,
         pub max_response_bytes: usize,
+        /// How long server shutdown waits for active connection handlers to finish.
+        pub drain_timeout: Duration,
+        /// Optional rustls server configuration; when set the listener is TLS-only.
+        pub tls: Option<Arc<ServerConfig>>,
     }
+
+    impl PartialEq for AnalyticsHttpConfig {
+        fn eq(&self, other: &Self) -> bool {
+            self.auth_token == other.auth_token
+                && self.max_request_bytes == other.max_request_bytes
+                && self.max_sql_bytes == other.max_sql_bytes
+                && self.max_result_rows == other.max_result_rows
+                && self.max_response_bytes == other.max_response_bytes
+                && self.drain_timeout == other.drain_timeout
+                && self.tls.is_some() == other.tls.is_some()
+        }
+    }
+
+    impl Eq for AnalyticsHttpConfig {}
 
     impl Default for AnalyticsHttpConfig {
         fn default() -> Self {
@@ -409,6 +438,8 @@ mod http_server {
                 max_sql_bytes: 64 * 1024,
                 max_result_rows: 1000,
                 max_response_bytes: 1024 * 1024,
+                drain_timeout: Duration::from_secs(5),
+                tls: None,
             }
         }
     }
@@ -421,8 +452,206 @@ mod http_server {
                 .field("max_sql_bytes", &self.max_sql_bytes)
                 .field("max_result_rows", &self.max_result_rows)
                 .field("max_response_bytes", &self.max_response_bytes)
+                .field("drain_timeout", &self.drain_timeout)
+                .field("tls_configured", &self.tls.is_some())
                 .finish()
         }
+    }
+
+    impl AnalyticsHttpConfig {
+        /// Enables TLS from a prebuilt rustls server configuration in place.
+        pub fn set_tls_config(&mut self, tls: Arc<ServerConfig>) {
+            self.tls = Some(tls);
+        }
+
+        /// Enables TLS from a prebuilt rustls server configuration.
+        pub fn with_tls_config(mut self, tls: Arc<ServerConfig>) -> Self {
+            self.tls = Some(tls);
+            self
+        }
+
+        /// True when accepted connections are wrapped with TLS.
+        pub fn tls_enabled(&self) -> bool {
+            self.tls.is_some()
+        }
+    }
+
+    /// Loads a PEM certificate chain and key into a rustls server configuration.
+    #[allow(deprecated)]
+    pub fn load_tls_config(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<ServerConfig>> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_pem[..])
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}"))
+            })?;
+        if certs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no certificates found in PEM",
+            ));
+        }
+        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut &key_pem[..])
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid key PEM: {e}"))
+            })?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "no private key found in PEM")
+            })?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(Arc::new(config))
+    }
+
+    struct ConnectionTracker {
+        active: Mutex<usize>,
+        idle: Condvar,
+    }
+
+    impl ConnectionTracker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                active: Mutex::new(0),
+                idle: Condvar::new(),
+            })
+        }
+
+        fn lock_active(&self) -> std::sync::MutexGuard<'_, usize> {
+            self.active
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+
+        fn enter(self: &Arc<Self>) -> ConnectionGuard {
+            *self.lock_active() += 1;
+            ConnectionGuard {
+                tracker: Arc::clone(self),
+            }
+        }
+
+        fn wait_idle(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut active = self.lock_active();
+            while *active > 0 {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, wait) = self
+                    .idle
+                    .wait_timeout(active, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                active = next;
+                if wait.timed_out() && *active > 0 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    struct ConnectionGuard {
+        tracker: Arc<ConnectionTracker>,
+    }
+
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            let mut active = self.tracker.lock_active();
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                self.tracker.idle.notify_all();
+            }
+        }
+    }
+
+    enum StreamInner {
+        Plain(TcpStream),
+        Tls(StreamOwned<ServerConnection, TcpStream>),
+    }
+
+    impl Drop for StreamInner {
+        fn drop(&mut self) {
+            if let StreamInner::Tls(stream) = self {
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+                let _ = stream.sock.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+
+    /// Cloneable analytics connection stream supporting plain TCP and rustls TLS.
+    struct HttpStream(Arc<Mutex<StreamInner>>);
+
+    impl HttpStream {
+        fn plain(stream: TcpStream) -> Self {
+            Self(Arc::new(Mutex::new(StreamInner::Plain(stream))))
+        }
+
+        fn tls(stream: StreamOwned<ServerConnection, TcpStream>) -> Self {
+            Self(Arc::new(Mutex::new(StreamInner::Tls(stream))))
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, StreamInner> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            match &*self.lock() {
+                StreamInner::Plain(stream) => stream.set_read_timeout(timeout),
+                StreamInner::Tls(stream) => stream.sock.set_read_timeout(timeout),
+            }
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            match &*self.lock() {
+                StreamInner::Plain(stream) => stream.set_write_timeout(timeout),
+                StreamInner::Tls(stream) => stream.sock.set_write_timeout(timeout),
+            }
+        }
+    }
+
+    impl Read for HttpStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match &mut *self.lock() {
+                StreamInner::Plain(stream) => stream.read(buf),
+                StreamInner::Tls(stream) => stream.read(buf),
+            }
+        }
+    }
+
+    impl Write for HttpStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match &mut *self.lock() {
+                StreamInner::Plain(stream) => stream.write(buf),
+                StreamInner::Tls(stream) => stream.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match &mut *self.lock() {
+                StreamInner::Plain(stream) => stream.flush(),
+                StreamInner::Tls(stream) => stream.flush(),
+            }
+        }
+    }
+
+    fn wrap_connection(stream: TcpStream, config: &AnalyticsHttpConfig) -> io::Result<HttpStream> {
+        if let Some(tls) = &config.tls {
+            let conn = ServerConnection::new(Arc::clone(tls))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            return Ok(HttpStream::tls(StreamOwned::new(conn, stream)));
+        }
+        Ok(HttpStream::plain(stream))
     }
 
     struct ServerState<E: Environment> {
@@ -439,6 +668,8 @@ mod http_server {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
         accept_thread: Option<thread::JoinHandle<()>>,
+        tracker: Arc<ConnectionTracker>,
+        drain_timeout: Duration,
     }
 
     impl AnalyticsHttpServer {
@@ -455,6 +686,7 @@ mod http_server {
             let listener = TcpListener::bind(addr)?;
             let local_addr = listener.local_addr()?;
             listener.set_nonblocking(true)?;
+            let drain_timeout = config.drain_timeout;
             let state = Arc::new(ServerState {
                 engine,
                 router,
@@ -462,13 +694,19 @@ mod http_server {
             });
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
+            let tracker = ConnectionTracker::new();
+            let loop_tracker = Arc::clone(&tracker);
             let accept_thread = thread::Builder::new()
                 .name("axion-analytics-http".to_string())
-                .spawn(move || accept_loop(listener, state, thread_stop, shutdown))?;
+                .spawn(move || {
+                    accept_loop(listener, state, thread_stop, shutdown, loop_tracker)
+                })?;
             Ok(Self {
                 addr: local_addr,
                 stop,
                 accept_thread: Some(accept_thread),
+                tracker,
+                drain_timeout,
             })
         }
 
@@ -488,6 +726,7 @@ mod http_server {
             if let Some(handle) = self.accept_thread.take() {
                 let _ = handle.join();
             }
+            let _ = self.tracker.wait_idle(self.drain_timeout);
         }
     }
 
@@ -496,6 +735,7 @@ mod http_server {
         state: Arc<ServerState<E>>,
         stop: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
+        tracker: Arc<ConnectionTracker>,
     ) where
         E::File: Send,
     {
@@ -506,9 +746,17 @@ mod http_server {
                         break;
                     }
                     let state = Arc::clone(&state);
+                    let guard = tracker.enter();
+                    let stream = match wrap_connection(stream, &state.config) {
+                        Ok(stream) => stream,
+                        Err(_) => continue,
+                    };
                     let _ = thread::Builder::new()
                         .name("axion-analytics-conn".to_string())
-                        .spawn(move || handle_connection(stream, state));
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle_connection(stream, state);
+                        });
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -530,7 +778,7 @@ mod http_server {
         body: Vec<u8>,
     }
 
-    fn read_request(stream: &mut TcpStream, config: &AnalyticsHttpConfig) -> Result<Request, ApiError> {
+    fn read_request(stream: &mut HttpStream, config: &AnalyticsHttpConfig) -> Result<Request, ApiError> {
         let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
         let header_limit = config.max_request_bytes.min(64 * 1024).max(8192);
@@ -1121,7 +1369,7 @@ mod http_server {
     }
 
     fn respond(
-        stream: &mut TcpStream,
+        stream: &mut HttpStream,
         status: &str,
         content_type: &str,
         body: &[u8],
@@ -1145,7 +1393,7 @@ mod http_server {
         let _ = stream.flush();
     }
 
-    fn respond_error(stream: &mut TcpStream, status: &'static str, sqlstate: &str, msg: &str) {
+    fn respond_error(stream: &mut HttpStream, status: &'static str, sqlstate: &str, msg: &str) {
         let mut body = String::from("{\"ok\":false,\"error\":");
         json_escape_into(&mut body, msg);
         body.push_str(",\"sqlstate\":");
@@ -1209,7 +1457,7 @@ mod http_server {
         ApiError::new(status, err.sqlstate(), err.to_string())
     }
 
-    fn handle_connection<E: Environment>(mut stream: TcpStream, state: Arc<ServerState<E>>) {
+    fn handle_connection<E: Environment>(mut stream: HttpStream, state: Arc<ServerState<E>>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let request = match read_request(&mut stream, &state.config) {

@@ -25,9 +25,12 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "tls")]
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use axion_arrow::rows_to_ipc_stream;
 use axion_hal::Environment;
@@ -77,6 +80,13 @@ pub struct SqlHttpConfig {
     pub max_response_bytes: usize,
     /// Maximum number of semicolon-separated statements accepted in one request.
     pub max_statements: usize,
+    /// How long server shutdown waits for active connection handlers to finish
+    /// before detaching any that are still blocked (default 5 seconds).
+    pub drain_timeout: Duration,
+    /// Optional rustls server configuration; when set the listener is TLS-only
+    /// (no plaintext HTTP fallback). Requires the `tls` Cargo feature.
+    #[cfg(feature = "tls")]
+    pub tls: Option<Arc<ServerConfig>>,
     /// Optional graph SQL hook; when absent graph SQL is rejected by the row engine and
     /// `/graph/query` fails closed with "graph capability not enabled".
     pub graph_hook: Option<Arc<dyn GraphSqlHook>>,
@@ -84,16 +94,18 @@ pub struct SqlHttpConfig {
 
 impl std::fmt::Debug for SqlHttpConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlHttpConfig")
-            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+        let mut out = f.debug_struct("SqlHttpConfig");
+        out.field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .field("read_only", &self.read_only)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_sql_bytes", &self.max_sql_bytes)
             .field("max_result_rows", &self.max_result_rows)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_statements", &self.max_statements)
-            .field("graph_enabled", &self.graph_hook.is_some())
-            .finish()
+            .field("drain_timeout", &self.drain_timeout);
+        #[cfg(feature = "tls")]
+        out.field("tls_configured", &self.tls.is_some());
+        out.field("graph_enabled", &self.graph_hook.is_some()).finish()
     }
 }
 
@@ -107,7 +119,136 @@ impl Default for SqlHttpConfig {
             max_result_rows: 1000,
             max_response_bytes: 1024 * 1024,
             max_statements: 16,
+            drain_timeout: Duration::from_secs(5),
+            #[cfg(feature = "tls")]
+            tls: None,
             graph_hook: None,
+        }
+    }
+}
+
+/// Loads a PEM certificate chain and private key into a rustls server configuration.
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+pub fn load_tls_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no certificates found in PEM",
+        ));
+    }
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid key PEM: {e}")))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key found in PEM"))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Arc::new(config))
+}
+
+impl SqlHttpConfig {
+    /// Enables TLS from PEM certificate chain + private key bytes.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(mut self, cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
+        self.tls = Some(load_tls_config(cert_pem, key_pem)?);
+        Ok(self)
+    }
+
+    /// Enables TLS from a prebuilt rustls server configuration.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_config(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Enables TLS from a prebuilt rustls server configuration in place.
+    #[cfg(feature = "tls")]
+    pub fn set_tls_config(&mut self, tls: Arc<rustls::ServerConfig>) {
+        self.tls = Some(tls);
+    }
+
+    /// True when the server will wrap accepted connections with TLS.
+    #[cfg(feature = "tls")]
+    pub fn tls_enabled(&self) -> bool {
+        self.tls.is_some()
+    }
+}
+
+/// Tracks in-flight connection handlers so shutdown can drain them instead of detaching.
+struct ConnectionTracker {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl ConnectionTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            idle: Condvar::new(),
+        })
+    }
+
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.active.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn enter(self: &Arc<Self>) -> ConnectionGuard {
+        *self.lock_active() += 1;
+        ConnectionGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut active = self.lock_active();
+        while *active > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait) = self
+                .idle
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            active = next;
+            if wait.timed_out() && *active > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        *self.lock_active()
+    }
+}
+
+struct ConnectionGuard {
+    tracker: Arc<ConnectionTracker>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut active = self.tracker.lock_active();
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.tracker.idle.notify_all();
         }
     }
 }
@@ -123,6 +264,8 @@ pub struct SqlHttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    tracker: Arc<ConnectionTracker>,
+    drain_timeout: Duration,
 }
 
 impl SqlHttpServer {
@@ -194,16 +337,21 @@ impl SqlHttpServer {
         if shutdown.is_some() {
             listener.set_nonblocking(true)?;
         }
+        let drain_timeout = config.drain_timeout;
         let state = Arc::new(ServerState { engine, config, router });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let tracker = ConnectionTracker::new();
+        let loop_tracker = Arc::clone(&tracker);
         let accept_thread = thread::Builder::new()
             .name("axion-sql-http".to_string())
-            .spawn(move || accept_loop(listener, state, thread_stop, shutdown))?;
+            .spawn(move || accept_loop(listener, state, thread_stop, shutdown, loop_tracker))?;
         Ok(Self {
             addr: local_addr,
             stop,
             accept_thread: Some(accept_thread),
+            tracker,
+            drain_timeout,
         })
     }
 
@@ -224,6 +372,9 @@ impl Drop for SqlHttpServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        // Drain normal in-flight requests before the caller flushes/reopens the engine.
+        // Connections still blocked after the grace period are left to their socket timeouts.
+        let _ = self.tracker.wait_idle(self.drain_timeout);
     }
 }
 
@@ -232,6 +383,7 @@ fn accept_loop<E: Environment + Send + 'static>(
     state: Arc<ServerState<E>>,
     stop: Arc<AtomicBool>,
     shutdown: Option<Arc<AtomicBool>>,
+    tracker: Arc<ConnectionTracker>,
 ) where
     E::File: Send,
 {
@@ -248,9 +400,17 @@ fn accept_loop<E: Environment + Send + 'static>(
                     break;
                 }
                 let state = Arc::clone(&state);
+                let guard = tracker.enter();
+                let stream = match wrap_connection(stream, &state.config) {
+                    Ok(stream) => stream,
+                    Err(_) => continue,
+                };
                 let _ = thread::Builder::new()
                     .name("axion-sql-http-conn".to_string())
-                    .spawn(move || handle_connection(stream, state));
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_connection(stream, state);
+                    });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -286,8 +446,102 @@ impl ApiError {
     }
 }
 
+enum StreamInner {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(StreamOwned<ServerConnection, TcpStream>),
+}
+
+#[cfg(feature = "tls")]
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        if let StreamInner::Tls(stream) = self {
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+            let _ = stream.sock.shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
+/// Cloneable connection stream supporting plain TCP and optional rustls TLS.
+struct HttpStream(Arc<Mutex<StreamInner>>);
+
+impl HttpStream {
+    fn plain(stream: TcpStream) -> Self {
+        Self(Arc::new(Mutex::new(StreamInner::Plain(stream))))
+    }
+
+    #[cfg(feature = "tls")]
+    fn tls(stream: StreamOwned<ServerConnection, TcpStream>) -> Self {
+        Self(Arc::new(Mutex::new(StreamInner::Tls(stream))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamInner> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(Arc::clone(&self.0)))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &*self.lock() {
+            StreamInner::Plain(stream) => stream.set_read_timeout(timeout),
+            #[cfg(feature = "tls")]
+            StreamInner::Tls(stream) => stream.sock.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &*self.lock() {
+            StreamInner::Plain(stream) => stream.set_write_timeout(timeout),
+            #[cfg(feature = "tls")]
+            StreamInner::Tls(stream) => stream.sock.set_write_timeout(timeout),
+        }
+    }
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut *self.lock() {
+            StreamInner::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "tls")]
+            StreamInner::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut *self.lock() {
+            StreamInner::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "tls")]
+            StreamInner::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut *self.lock() {
+            StreamInner::Plain(stream) => stream.flush(),
+            #[cfg(feature = "tls")]
+            StreamInner::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn wrap_connection(stream: TcpStream, config: &SqlHttpConfig) -> io::Result<HttpStream> {
+    #[cfg(feature = "tls")]
+    if let Some(tls) = &config.tls {
+        let conn = ServerConnection::new(Arc::clone(tls))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        return Ok(HttpStream::tls(StreamOwned::new(conn, stream)));
+    }
+    let _ = config;
+    Ok(HttpStream::plain(stream))
+}
+
 fn handle_connection<E: Environment + Send + 'static>(
-    mut stream: TcpStream,
+    mut stream: HttpStream,
     state: Arc<ServerState<E>>,
 ) {
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
@@ -721,7 +975,7 @@ fn read_line_limited<R: BufRead>(
 }
 
 fn respond_error(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     status: &'static str,
     sqlstate: &str,
     message: impl AsRef<str>,
@@ -730,7 +984,7 @@ fn respond_error(
 }
 
 fn respond_error_with_headers(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     status: &'static str,
     sqlstate: &str,
     message: impl AsRef<str>,
@@ -751,7 +1005,7 @@ fn respond_error_with_headers(
 }
 
 fn respond(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -1014,7 +1268,7 @@ fn execute_request<E: Environment>(
     }
 }
 
-fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
+fn handle_query<E: Environment>(stream: &mut HttpStream, state: &ServerState<E>, body: &[u8]) {
     let prepared = match prepare_request(state, body) {
         Ok(prepared) => prepared,
         Err(err) => {
@@ -1058,7 +1312,7 @@ fn handle_query<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, 
 }
 
 fn handle_graph_query<E: Environment>(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     state: &ServerState<E>,
     body: &[u8],
 ) {
@@ -1123,7 +1377,7 @@ fn handle_graph_query<E: Environment>(
     );
 }
 
-fn handle_query_arrow<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>, body: &[u8]) {
+fn handle_query_arrow<E: Environment>(stream: &mut HttpStream, state: &ServerState<E>, body: &[u8]) {
     let prepared = match prepare_request(state, body) {
         Ok(prepared) => prepared,
         Err(err) => {
@@ -1250,7 +1504,7 @@ fn query_param(query: &str, wanted: &str) -> Option<String> {
 }
 
 fn handle_schema_arrow<E: Environment>(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     state: &ServerState<E>,
     query: &str,
 ) {
@@ -1322,7 +1576,7 @@ fn handle_schema_arrow<E: Environment>(
     );
 }
 
-fn handle_metadata<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+fn handle_metadata<E: Environment>(stream: &mut HttpStream, state: &ServerState<E>) {
     let config = &state.config;
     let body = format!(
         "{{\"ok\":true,\"service\":\"axion-sql-http\",\"arrow_ipc\":true,\"arrow_feature_enabled\":{},\"endpoints\":[\"/query\",\"/query-arrow\",\"/adbc\",\"/schema-arrow\",\"/metadata\",\"/health\",\"/tables\",\"/schema\"],\"limits\":{{\"max_request_bytes\":{},\"max_sql_bytes\":{},\"max_result_rows\":{},\"max_response_bytes\":{},\"max_statements\":{}}},\"auth_required\":{},\"read_only\":{}}}",
@@ -1353,7 +1607,7 @@ fn handle_metadata<E: Environment>(stream: &mut TcpStream, state: &ServerState<E
     );
 }
 
-fn respond_engine_error(stream: &mut TcpStream, err: &SchemaError) {
+fn respond_engine_error(stream: &mut HttpStream, err: &SchemaError) {
     let status = match err {
         SchemaError::PermissionDenied(_) => "403 Forbidden",
         _ => "400 Bad Request",
@@ -1479,7 +1733,7 @@ fn column_type_name(col_type: ColumnType) -> &'static str {
     }
 }
 
-fn handle_tables<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+fn handle_tables<E: Environment>(stream: &mut HttpStream, state: &ServerState<E>) {
     let engine = match state.engine.lock() {
         Ok(guard) => guard,
         Err(_) => {
@@ -1528,7 +1782,7 @@ fn handle_tables<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>)
     );
 }
 
-fn handle_schema<E: Environment>(stream: &mut TcpStream, state: &ServerState<E>) {
+fn handle_schema<E: Environment>(stream: &mut HttpStream, state: &ServerState<E>) {
     let engine = match state.engine.lock() {
         Ok(guard) => guard,
         Err(_) => {
@@ -1916,6 +2170,26 @@ mod security_tests {
             sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn connection_tracker_drains_active_handlers_with_timeout() {
+        let tracker = ConnectionTracker::new();
+        assert!(tracker.wait_idle(Duration::from_millis(1)));
+
+        let guard = tracker.enter();
+        assert_eq!(tracker.active(), 1);
+        // A blocked handler makes the bounded drain return false, not hang forever.
+        assert!(!tracker.wait_idle(Duration::from_millis(5)));
+
+        let waiter = {
+            let tracker = Arc::clone(&tracker);
+            thread::spawn(move || tracker.wait_idle(Duration::from_secs(2)))
+        };
+        drop(guard);
+        assert!(waiter.join().expect("waiter thread"));
+        assert_eq!(tracker.active(), 0);
+        assert!(tracker.wait_idle(Duration::from_millis(1)));
     }
 
     #[test]

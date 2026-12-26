@@ -62,12 +62,15 @@ snapshot. The repository holds the exhaustive engineering record:
   real systemd-PID1 validation, and full source-build Docker runs remain host/cluster-only or
   not executed in hosted CI (artifacts were validated via prebuilt Docker smoke, Helm
   lint/template/kubeconform and rendered-config startup).
-- `OsEnv` does not `fsync` parent directories after rename/unlink (documented durability gap).
+- `OsEnv` fsyncs affected parent directories after rename/unlink; creating new nested
+  directories still relies on the filesystem journal.
 
 **Server, protocols & security**
 
-- **SQL HTTP has no TLS** and detaches in-flight handlers on shutdown; bind loopback or use a
-  TLS proxy. The read-only analytics listener likewise has no TLS/params.
+- **SQL HTTP and analytics HTTP are plaintext by default** and are TLS-only when `tls_cert`/
+  `tls_key` (or the programmatic TLS config) are configured; active handlers are drained on
+  shutdown for up to 5 s. Without TLS, bind loopback or put them behind a TLS proxy. Analytics
+  and sharded cluster HTTP still have no bound SQL parameters.
 - Sync without token/TLS on loopback is plaintext/unauthenticated by design; non-loopback
   requires token or TLS unless `--allow-insecure`.
 - HA payloads are plaintext on the wire unless TLS/mTLS is enabled; snapshots transfer

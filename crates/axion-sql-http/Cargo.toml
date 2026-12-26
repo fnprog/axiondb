@@ -17,9 +17,13 @@ path = "src/main.rs"
 [features]
 default = []
 arrow = ["axion-arrow/arrow"]
+tls = ["dep:ring", "dep:rustls", "dep:rustls-pemfile"]
 
 [dependencies]
 axion-hal = { path = "../axion-hal" }
 axion-json = { path = "../axion-json" }
 axion-schema = { path = "../axion-schema" }
 axion-arrow = { path = "../axion-arrow", default-features = false }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }

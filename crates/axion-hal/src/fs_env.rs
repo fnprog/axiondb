@@ -1340,15 +1340,30 @@ impl Environment for OsEnv {
     }
 
     fn remove_file(&mut self, path: &str) -> IoResult<()> {
-        fs::remove_file(self.resolve(path)).map_err(map_io_err)
+        let full = self.resolve(path);
+        fs::remove_file(&full).map_err(map_io_err)?;
+        if let Some(parent) = full.parent() {
+            sync_directory(parent)?;
+        }
+        Ok(())
     }
 
     fn rename_file(&mut self, from: &str, to: &str) -> IoResult<()> {
+        let src = self.resolve(from);
         let dst = self.resolve(to);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(map_io_err)?;
         }
-        fs::rename(self.resolve(from), dst).map_err(map_io_err)
+        fs::rename(&src, &dst).map_err(map_io_err)?;
+        if let Some(parent) = dst.parent() {
+            sync_directory(parent)?;
+        }
+        if let Some(src_parent) = src.parent() {
+            if dst.parent() != Some(src_parent) {
+                sync_directory(src_parent)?;
+            }
+        }
+        Ok(())
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -1364,6 +1379,29 @@ impl Environment for OsEnv {
 
     fn network(&mut self) -> &mut dyn Network {
         &mut self.network
+    }
+}
+
+/// Makes a directory entry update durable by fsyncing the directory that contains it.
+///
+/// `OsEnv` calls this after `rename_file` and `remove_file` so a power loss cannot revert
+/// an atomic manifest/SST replacement or resurrect a deleted file unexpectedly.
+fn sync_directory(dir: &std::path::Path) -> IoResult<()> {
+    #[cfg(unix)]
+    {
+        let file = File::open(dir).map_err(map_io_err)?;
+        loop {
+            match file.sync_all() {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_err(err)),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 

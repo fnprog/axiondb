@@ -184,8 +184,9 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   `sql_http_addr`, `analytics` for `analytics_addr`); `admin_addr` requires
   `pg_addr` because admin is served by `PgServer`; analytics-only endpoints
   work with `without_pg()` and a profile containing `analytics`; non-loopback
-  `analytics_addr` fails closed without `analytics_auth_token` (analytics HTTP
-  has no TLS), and analytics options without `analytics_addr` are rejected; at
+  `analytics_addr` fails closed without `analytics_auth_token` or a configured
+  `tls_cert`/`tls_key` pair (analytics HTTP is TLS-only when TLS is configured, otherwise
+  plaintext loopback/token-gated), and analytics options without `analytics_addr` are rejected; at
   least one endpoint is required. If the validated profile includes `hybrid`,
   the server builds one shared `HybridServerRouter` (placeholder engine plus
   sidecar state) and passes routing hooks to PGWire/SQL HTTP/analytics while
@@ -283,12 +284,13 @@ server.stop()?;                           // shared shutdown flag, join/drain, f
   sharded SQL HTTP frontend instead); `search`
   is validated as a compiled/profile capability and works through PGWire's
   existing `SEARCH` SQL routing (and sync `/search/*` uses its own snapshot dir);
-  SQL HTTP has no TLS (use loopback or a token, and the CLI enforces a token for
-  non-loopback `sql_http_addr`); SQL HTTP connection handler threads are detached,
-  so `stop()` joins the accept loop but does not drain in-flight HTTP requests;
-  admin accepts stop via the shared flag without a join handle; analytics HTTP
-  connection handlers are detached like SQL HTTP, so `stop()` closes the accept
-  loop without draining in-flight analytics requests; sync `stop()` drains active
+  SQL HTTP is TLS-only when `tls_cert`/`tls_key` (or `SqlHttpConfig::with_tls`) are configured,
+  otherwise plaintext (use loopback or a token; the CLI requires a token or TLS for
+  non-loopback `sql_http_addr`); SQL HTTP `stop()`/`Drop` joins the accept loop and
+  drains active connection handlers up to `drain_timeout` (default 5 s; handlers still
+  blocked past the deadline are left to their socket timeouts);
+  admin accepts stop via the shared flag without a join handle; analytics HTTP drains
+  active handlers the same way (default 5 s) before the accept loop returns; sync `stop()` drains active
   connections up to 2 s then detaches long-lived handlers. Hybrid server routing
   is limited to the conservative single-statement SELECT subset with `Auto`
   consistency; active transactions, row filters, search SQL, writes, and
@@ -432,9 +434,9 @@ build.
 | Profile/capability | Dependencies | Cargo feature | Status | Notes |
 | --- | --- | --- | --- | --- |
 | `embedded` | — | always compiled | Stable | Row SQL engine, transactions, WAL/LSM |
-| `sql-http` | `embedded` | `sql-http` → `axion-sql-http` | Stable | JSON-over-HTTP SQL frontend |
+| `sql-http` | `embedded` | `sql-http` → `axion-sql-http` (`tls` feature adds optional rustls TLS) | Stable | JSON-over-HTTP SQL frontend; TLS-only when `SqlHttpConfig::with_tls`/`ServeConfig` `tls_cert`+`tls_key` configured |
 | `server` | `embedded`, `sql-http` | `server` → `axion-pgwire`, `axion-sql-http` | Stable | Local server profile |
-| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse`; `analytics-parquet` also enables Parquet | Experimental | Strict read-only SQL validation + facade `analytics_query`/`analytics_table_batch` Arrow IPC APIs (with hybrid route metadata), optional `analytics-parquet` facade/HTTP Parquet export, and opt-in `analytics_addr` HTTP listener (JSON rows + Arrow IPC stream + optional `/export-parquet`, bearer token, loopback/token fail-closed; routes hybrid warm/cold when profile also has `hybrid`; no TLS/params/multi-statement) |
+| `analytics` | `embedded` | `analytics` → `axion-columnar`, `axion-arrow`, `axion-lakehouse`; `analytics-parquet` also enables Parquet | Experimental | Strict read-only SQL validation + facade `analytics_query`/`analytics_table_batch` Arrow IPC APIs (with hybrid route metadata), optional `analytics-parquet` facade/HTTP Parquet export, and opt-in `analytics_addr` HTTP listener (JSON rows + Arrow IPC stream + optional `/export-parquet`, bearer token, loopback/token or TLS fail-closed; optional TLS via `AnalyticsHttpConfig::with_tls_config`/`ServeConfig` `tls_cert`+`tls_key`; routes hybrid warm/cold when profile also has `hybrid`; no bound params/multi-statement) |
 | `search` | `embedded` | `search` → `axion-search` | Stable | Search index crate compiled |
 | `sync` | `embedded` | `sync` → `axion-sync`, `axion-sync-server` | Stable | Sync state machines + HTTP/WS/SSE authority server with optional auth/TLS/encryption and SQL mirror bridge |
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
@@ -488,7 +490,8 @@ frontend. Analytics is compiled and profile-validated; `axion serve
 --analytics-addr ...` (or strict config key `analytics_addr`, optional
 `analytics_token`/`_file`/`_env`) starts the separate read-only analytics HTTP
 listener only when profile includes `analytics` (non-loopback requires an
-analytics token; no TLS), serving JSON rows or Arrow IPC for strictly validated
+analytics token or TLS via `tls_cert`/`tls_key`; TLS-only when configured),
+serving JSON rows or Arrow IPC for strictly validated
 read-only SQL, and routes eligible SELECTs through `HybridTable` when profile
 also includes `hybrid` (warm/cold tier). Lakehouse remains a separate tier/API
 feature until later phases.

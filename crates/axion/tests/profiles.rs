@@ -52,6 +52,17 @@ fn parsing_profiles_and_dependency_closure() {
         Profile::parse("server,nope"),
         Err(AxionError::UnknownCapability(name)) if name == "nope"
     ));
+
+    // Cargo feature names are not profile capability tokens.
+    for feature_name in ["compiler", "hybrid-lakehouse"] {
+        assert!(
+            matches!(
+                Profile::parse(feature_name),
+                Err(AxionError::UnknownCapability(name)) if name == feature_name
+            ),
+            "{feature_name} must not silently parse as a capability"
+        );
+    }
 }
 
 #[test]

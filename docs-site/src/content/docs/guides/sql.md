@@ -163,8 +163,9 @@ curl -s http://127.0.0.1:8080/query \
 - `GET /schema-arrow?table=<name>`, `GET /metadata`, `GET /health`, `GET /tables`,
   `GET /schema`.
 - Auth via bearer token / API key when configured; read-only mode, statement/request/result
-  limits and SQLSTATE errors. **No TLS on SQL HTTP** — bind to loopback or put it behind a
-  TLS-terminating proxy.
+  limits and SQLSTATE errors. `axion serve` makes SQL HTTP TLS-only when `tls_cert`/`tls_key`
+  are configured (programmatic callers can use `SqlHttpConfig::with_tls`); without TLS, bind
+  to loopback or put it behind a TLS-terminating proxy.
 
 There is also a minimal CLI client:
 

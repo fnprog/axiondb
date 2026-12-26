@@ -126,7 +126,7 @@ const statusReady = [
 const statusOpen = [
   "Not independently security-audited; the internal audit is not a certification, and FIPS mode is operator-attested policy only (no FIPS 140 certification or HSM client)",
   "Not yet recommended as the only copy of production data; alpha APIs, formats and behavior can change",
-  "SQL-over-HTTP has no TLS; bind to loopback or put it behind a TLS proxy. Loopback sync without a token/TLS is plaintext by design",
+  "SQL-over-HTTP and analytics listeners are plaintext on loopback unless tls_cert/tls_key are configured. Loopback sync without a token/TLS is plaintext by design",
   "24-hour soak, live multi-host HA/network fault runs, live Kubernetes/Compose/systemd-PID1 validation and full source Docker builds are host/cluster-only and not proven by hosted CI",
   "Some optional surfaces remain partial: Kafka CDC transaction/compression subset, in-memory HA snapshot cap, derivative analytics/lakehouse serving beyond the conservative hybrid SQL subset, and no Flight SQL/JDBC/gRPC adapters yet",
   "External audit/pentest, long-duration production soak and additional language bindings are still open roadmap work",

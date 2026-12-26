@@ -552,6 +552,7 @@ impl AxionServer {
         let mut sql_http_addr: Option<SocketAddr> = None;
         #[cfg(feature = "sql-http")]
         if let Some(addr) = &config.sql_http_addr {
+            #[allow(unused_mut)]
             let mut http_config = config.sql_http.clone();
             #[cfg(feature = "graph")]
             if let Some(graph) = config
@@ -792,7 +793,7 @@ impl AxionServer {
 
     /// Consumes a facade handle, validates/serves its profile over the same
     /// engine, and keeps committed data visible to both frontends.
-    pub fn from_axion(mut db: Axion, mut config: ServeConfig) -> Result<Self, AxionError> {
+    pub fn from_axion(#[allow(unused_mut)] mut db: Axion, mut config: ServeConfig) -> Result<Self, AxionError> {
         if config.profile.is_none() {
             config.profile = Some(db.profile().source().to_string());
         }

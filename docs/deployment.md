@@ -476,15 +476,17 @@ Example config shape:
   `sql_http_token_env` auth source (mutually exclusive; files require mode `0600`),
   `sql_http_read_only`, and `sql_http_max_request_bytes` / `sql_http_max_sql_bytes` /
   `sql_http_max_result_rows` / `sql_http_max_response_bytes` / `sql_http_max_statements`
-  limits (all `> 0`). Other `sql_http_*` keys require `sql_http_addr`. SQL HTTP has no TLS:
-  non-loopback `sql_http_addr` is refused unless a token is configured (no
-  `--allow-insecure` bypass); bind it to loopback or front it with a TLS proxy. Both
-  listeners share the SIGINT/SIGTERM shutdown flag, so graceful stop drains/flushes both;
-  in-flight SQL HTTP handlers are detached, and `http://<sql_http_addr>/health` is its
-  readiness endpoint. `profile`, `sql_http_addr`, token sources, read-only, and limits are
-  immutable across SIGHUP (restart required).
-  Optional shared-engine SQL HTTP example (loopback only; omit `sql_http_token*`; use
-  `0.0.0.0:8080` only with `sql_http_token_file`/`sql_http_token_env` and a TLS proxy):
+  limits (all `> 0`). Other `sql_http_*` keys require `sql_http_addr`. SQL HTTP is TLS-only
+  when the shared `tls_cert`/`tls_key` pair is configured (no plaintext fallback); otherwise it
+  is plaintext and non-loopback `sql_http_addr` is refused unless a token is configured (no
+  `--allow-insecure` bypass). The analytics listener uses the same TLS pair (TLS-only when
+  configured). Both listeners share the SIGINT/SIGTERM shutdown flag, so graceful stop drains/flushes both;
+  active SQL HTTP and analytics connection handlers are drained up to 5 s on shutdown
+  (still-blocked handlers fall back to socket timeouts), and `http://<sql_http_addr>/health`
+  (or `https://` when TLS is enabled) is its readiness endpoint. `profile`, `sql_http_addr`,
+  token sources, read-only, and limits are immutable across SIGHUP (restart required).
+  Optional shared-engine SQL HTTP example (loopback only; omit `sql_http_token*`; configure
+  `tls_cert`/`tls_key` for HTTPS or use `0.0.0.0:8080` only with `sql_http_token_file`/`sql_http_token_env` and TLS):
   `"sql_http_addr": "127.0.0.1:8080", "sql_http_read_only": true,
   "sql_http_max_result_rows": 1000`. See the facade server section of
   [docs/facade.md](facade.md) for the library API and limits.

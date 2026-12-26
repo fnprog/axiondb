@@ -1,9 +1,11 @@
 //! Compiled capability registry and profile resolution.
 //!
 //! Profiles are comma/whitespace-separated capability names:
-//! `embedded` (default), `server`, `analytics`, `search`, `sync`, `ha`,
-//! `graph`, `hybrid`, `cluster`, or `full`. Parsing expands dependency closure; validation fails
-//! closed when a requested capability was not compiled under Cargo features.
+//! `embedded` (default), `sql-http`, `server`, `analytics`, `search`, `sync`, `ha`,
+//! `graph`, `hybrid`, `doc`, `lakehouse`, `cluster`, or `full`. `compiler` and
+//! `hybrid-lakehouse` are Cargo features, not profile tokens. Parsing expands
+//! dependency closure; validation fails closed when a requested capability was not
+//! compiled under Cargo features.
 
 use std::collections::BTreeSet;
 

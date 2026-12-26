@@ -269,13 +269,13 @@ were already synced before the host observed the ACK pipe (allowed). Full output
   modeled beyond `fsync` and SimEnv's partial-sync model.
 
 ### Directory fsync and rename atomicity
-- `OsEnv` has no directory-sync API and does not `fsync` parent directories after `rename` or
-  `unlink`. File contents are synced and same-directory `rename` is atomic on the OS, but after a
-  true power loss the directory entry update (e.g. `manifest.tmp -> manifest`, SST tmp -> final,
-  or old-WAL deletion) is not guaranteed durable until the filesystem journal/commit happens.
-  This is a real durability gap for strict crash-consistency on non-journaling/power-loss disks;
-  adding a `sync_dir`/`fsync` of parent directories to `Environment` and calling it after
-  manifest/SST/backup renames is the remaining hardening step.
+- `OsEnv::rename_file` and `OsEnv::remove_file` now fsync every affected parent directory after
+  the OS rename/unlink succeeds (both source and destination parents for a cross-directory
+  rename, retrying `Interrupted`). File contents are synced and same-directory `rename` is atomic
+  on the OS; directory entries for manifest/SST/backup replacements and deletions are now durable
+  before success is returned. Creating new nested directories via `open_file`/target-parent
+  `create_dir_all` still does not fsync every ancestor directory; those entries rely on the
+  filesystem journal until a later rename/unlink or explicit sync.
 - `Backup` helpers retry `Interrupted` renames; LSM `write_manifest_atomic`/`write_flush_sst`
   currently surface `Interrupted`/rename errors to the caller (checkpoint may fail transiently
   and be retried). SimEnv's rename fault injection validates failure without partial mutation.

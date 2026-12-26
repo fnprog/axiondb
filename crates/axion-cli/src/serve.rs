@@ -4048,9 +4048,10 @@ fn prepare_sql_http(
     }
     let loopback = is_loopback_addr(addr, "sql_http_addr")?;
     let config = load_sql_http_config(cfg)?;
-    if !loopback && config.auth_token.is_none() {
+    let has_tls = cfg.tls_cert.is_some() && cfg.tls_key.is_some();
+    if !loopback && config.auth_token.is_none() && !has_tls {
         return Err(format!(
-            "refusing to bind non-loopback sql_http_addr {addr} without sql_http_token (SQL HTTP has no TLS)"
+            "refusing to bind non-loopback sql_http_addr {addr} without sql_http_token or TLS (configure tls_cert/tls_key)"
         ));
     }
     Ok(Some(PreparedSqlHttp {
@@ -4665,9 +4666,10 @@ fn prepare_analytics(
     }
     let loopback = is_loopback_addr(addr, "analytics_addr")?;
     let token = load_analytics_token(cfg)?;
-    if !loopback && token.is_none() {
+    let has_tls = cfg.tls_cert.is_some() && cfg.tls_key.is_some();
+    if !loopback && token.is_none() && !has_tls {
         return Err(format!(
-            "refusing to bind non-loopback analytics_addr {addr} without analytics_token (analytics HTTP has no TLS)"
+            "refusing to bind non-loopback analytics_addr {addr} without analytics_token or TLS (configure tls_cert/tls_key)"
         ));
     }
     let mut config = axion::analytics::AnalyticsHttpConfig::default();
@@ -4876,9 +4878,9 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             cluster: Some(cluster),
         });
     }
-    let sql_http = prepare_sql_http(cfg, &profile)?;
+    let mut sql_http = prepare_sql_http(cfg, &profile)?;
     let graph_enabled = profile.capabilities().contains(axion::CapabilityId::Graph);
-    let analytics = prepare_analytics(cfg, &profile)?;
+    let mut analytics = prepare_analytics(cfg, &profile)?;
     let addr_loopback = is_loopback_addr(&cfg.addr, "addr")?;
     let (admin_token, admin_tokens) = load_admin_tokens(cfg)?;
 
@@ -4904,6 +4906,12 @@ pub fn prepare_serve(cfg: &ServeConfig) -> Result<PreparedServe, String> {
             Some(loaded)
         }
     };
+    if let (Some(prepared), Some(tls_config)) = (sql_http.as_mut(), tls.as_ref()) {
+        prepared.config.set_tls_config(Arc::clone(tls_config));
+    }
+    if let (Some(prepared), Some(tls_config)) = (analytics.as_mut(), tls.as_ref()) {
+        prepared.config.set_tls_config(Arc::clone(tls_config));
+    }
     let require_tls = cfg.require_tls.unwrap_or(tls.is_some());
     if require_tls && tls.is_none() {
         return Err(
@@ -9376,6 +9384,34 @@ mod tests {
         assert!(prepare_serve(&both)
             .unwrap_err()
             .contains("specify only one of analytics_token"));
+    }
+
+    #[test]
+    fn tls_cert_wires_into_sql_http_and_analytics_and_allows_remote_tls() {
+        let dir = TempDir::new("tls_frontends");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../axion-pgwire/tests/fixtures");
+        let cert = fixtures.join("server_cert.pem");
+        let key = fixtures.join("server_key.pem");
+
+        let mut cfg = cfg_with_dir(&dir);
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.profile = Some("server,analytics".into());
+        cfg.sql_http_addr = Some("127.0.0.1:0".into());
+        cfg.analytics_addr = Some("127.0.0.1:0".into());
+        cfg.tls_cert = Some(cert.clone());
+        cfg.tls_key = Some(key.clone());
+        let prepared = prepare_serve(&cfg).expect("prepare TLS frontends");
+        assert!(prepared.sql_http.as_ref().expect("sql http").config.tls_enabled());
+        assert!(prepared.analytics.as_ref().expect("analytics").config.tls_enabled());
+
+        // TLS satisfies the non-loopback requirement for these plaintext-capable listeners.
+        let mut remote = cfg.clone();
+        remote.sql_http_addr = Some("0.0.0.0:8088".into());
+        remote.analytics_addr = Some("0.0.0.0:8089".into());
+        let prepared = prepare_serve(&remote).expect("prepare remote TLS frontends");
+        assert!(prepared.sql_http.as_ref().unwrap().config.tls_enabled());
+        assert!(prepared.analytics.as_ref().unwrap().config.tls_enabled());
     }
 
 }

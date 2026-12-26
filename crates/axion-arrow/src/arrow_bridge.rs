@@ -316,11 +316,6 @@ pub(crate) fn record_batch_to_column_batch(
                     validity,
                 }
             }
-            other => {
-                return Err(IoError::InvalidInput(format!(
-                    "unsupported Arrow import column type {other:?}"
-                )))
-            }
         };
         schema.push((field.name().clone(), ty));
         nullables.push(field.is_nullable());

@@ -9,9 +9,16 @@ description = "Embedded-first facade for AxionDB with compiled capability profil
 [features]
 default = []
 server = ["sql-http", "dep:axion-pgwire", "dep:axion-sql-http"]
-sql-http = ["dep:axion-sql-http"]
+sql-http = ["dep:axion-sql-http", "axion-sql-http/tls"]
 search = ["dep:axion-search"]
-analytics = ["dep:axion-columnar", "dep:axion-arrow", "dep:axion-lakehouse"]
+analytics = [
+    "dep:axion-columnar",
+    "dep:axion-arrow",
+    "dep:axion-lakehouse",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:ring",
+]
 analytics-parquet = ["analytics", "axion-arrow/parquet"]
 sync = ["dep:axion-sync", "dep:axion-sync-server"]
 ha = ["dep:axion-ha"]
@@ -41,6 +48,9 @@ axion-doc = { path = "../axion-doc", optional = true }
 axion-compiler = { path = "../axion-compiler", optional = true }
 axion-hybrid = { path = "../axion-hybrid", optional = true }
 axion-sharding = { path = "../axion-sharding", optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [[example]]
 name = "analytics_bench"

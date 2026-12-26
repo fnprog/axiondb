@@ -97,8 +97,10 @@ When the process profile includes `analytics` and `--analytics-addr <host:port>`
 - `POST /query` JSON rows, `POST /query-arrow` (and `/adbc`) deterministic Arrow IPC streams,
   `GET /metadata`, public `GET /health`;
 - routes hybrid warm/cold when profile includes `hybrid`;
-- **no TLS and no bound query parameters** on this listener; non-loopback binds require an
-  analytics token via `analytics_token*`. Bind to loopback/private networks or front it with TLS.
+- **TLS-only when `tls_cert`/`tls_key` are configured** and **no bound query parameters** on
+  this listener (programmatic callers can use `AnalyticsHttpConfig::with_tls_config`).
+  Non-loopback binds require an analytics token or TLS; otherwise bind to loopback/private
+  networks or front it with TLS.
 
 ## Running it
 
