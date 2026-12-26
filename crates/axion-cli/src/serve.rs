@@ -4372,10 +4372,7 @@ fn prepare_sharded_cluster(
     }
     let has_pg = cfg.cluster_pg_addr.is_some();
     if !has_pg {
-        if cfg.tls_cert.is_some()
-            || cfg.tls_key.is_some()
-            || cfg.require_tls.unwrap_or(false)
-            || cfg.require_auth
+        if cfg.require_auth
             || !cfg.users.is_empty()
             || cfg.user_file.is_some()
             || cfg.jwt_hs256_secret.is_some()
@@ -4385,7 +4382,7 @@ fn prepare_sharded_cluster(
             || cfg.ldap_url.is_some()
         {
             return Err(
-                "sharded cluster mode only supports the sharded SQL HTTP frontend; PGWire TLS/auth/admin options are not supported (use sql_http_token*/sql_http_read_only/sql_http_max_* or configure cluster_pg_addr)"
+                "sharded cluster mode only supports the sharded SQL HTTP frontend; PGWire auth/admin options are not supported (use sql_http_token*/sql_http_read_only/sql_http_max_* or configure cluster_pg_addr)"
                     .to_string(),
             );
         }
@@ -4406,47 +4403,47 @@ fn prepare_sharded_cluster(
                 .to_string(),
         );
     }
+    let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("tls_cert is set without tls_key; both are required".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("tls_key is set without tls_cert; both are required".to_string())
+        }
+        (Some(cert_path), Some(key_path)) => {
+            let cert = fs::read(cert_path)
+                .map_err(|e| format!("failed to read tls_cert {}: {e}", cert_path.display()))?;
+            check_secret_file_permissions(key_path, "tls_key")?;
+            let key = fs::read(key_path)
+                .map_err(|e| format!("failed to read tls_key {}: {e}", key_path.display()))?;
+            let loaded = load_tls_config(&cert, &key)
+                .map_err(|e| format!("invalid TLS cert/key configuration: {e}"))?;
+            Some(loaded)
+        }
+    };
+    let require_tls = cfg.require_tls.unwrap_or(tls.is_some());
+    if require_tls && tls.is_none() {
+        return Err("require_tls is enabled but tls_cert and tls_key are not configured".to_string());
+    }
+    let mut sql_http = load_sql_http_config(cfg)?;
+    if let Some(tls_config) = &tls {
+        sql_http.set_tls_config(Arc::clone(tls_config));
+    }
     if let Some(http_addr) = &cfg.cluster_http_addr {
         let loopback = is_loopback_addr(http_addr, "cluster_http_addr")?;
-        let sql_http = load_sql_http_config(cfg)?;
-        if !loopback && sql_http.auth_token.is_none() {
+        if !loopback && sql_http.auth_token.is_none() && tls.is_none() {
             return Err(format!(
-                "refusing to bind non-loopback cluster_http_addr {http_addr} without sql_http_token (sharded SQL HTTP has no TLS)"
+                "refusing to bind non-loopback cluster_http_addr {http_addr} without sql_http_token or TLS (configure tls_cert/tls_key)"
             ));
         }
     }
-    let sql_http = load_sql_http_config(cfg)?;
     let pg_max_sql_bytes = sql_http_limit(cfg.sql_http_max_sql_bytes, "sql_http_max_sql_bytes")?;
 
     let pg_config = if let Some(pg_addr) = &cfg.cluster_pg_addr {
         let loopback = is_loopback_addr(pg_addr, "cluster_pg_addr")?;
         let mut pg = PgServerConfig::default();
-        let tls = match (&cfg.tls_cert, &cfg.tls_key) {
-            (None, None) => None,
-            (Some(_), None) => {
-                return Err("tls_cert is set without tls_key; both are required".to_string())
-            }
-            (None, Some(_)) => {
-                return Err("tls_key is set without tls_cert; both are required".to_string())
-            }
-            (Some(cert_path), Some(key_path)) => {
-                let cert = fs::read(cert_path).map_err(|e| {
-                    format!("failed to read tls_cert {}: {e}", cert_path.display())
-                })?;
-                check_secret_file_permissions(key_path, "tls_key")?;
-                let key = fs::read(key_path).map_err(|e| {
-                    format!("failed to read tls_key {}: {e}", key_path.display())
-                })?;
-                let loaded = load_tls_config(&cert, &key)
-                    .map_err(|e| format!("invalid TLS cert/key configuration: {e}"))?;
-                Some(loaded)
-            }
-        };
-        let require_tls = cfg.require_tls.unwrap_or(tls.is_some());
-        if require_tls && tls.is_none() {
-            return Err("require_tls is enabled but tls_cert and tls_key are not configured".to_string());
-        }
-        pg.tls = tls;
+        pg.tls = tls.clone();
         pg.require_tls = require_tls;
         if !loopback && !cfg.allow_insecure && !(pg.tls.is_some() && pg.require_tls) {
             return Err(format!(
@@ -9273,6 +9270,16 @@ mod tests {
         remote.sql_http_token = Some("token".into());
         assert!(prepare_serve(&remote).is_ok());
 
+        // TLS also satisfies the non-loopback requirement for sharded SQL HTTP.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../axion-pgwire/tests/fixtures");
+        let mut tls_remote = generated.clone();
+        tls_remote.cluster_http_addr = Some("0.0.0.0:8789".into());
+        tls_remote.tls_cert = Some(fixtures.join("server_cert.pem"));
+        tls_remote.tls_key = Some(fixtures.join("server_key.pem"));
+        let prepared = prepare_serve(&tls_remote).expect("remote sharded TLS");
+        assert!(prepared.cluster.unwrap().sql_http.tls_enabled());
+
         let cases: Vec<Box<dyn Fn(&mut ServeConfig)>> = vec![
             Box::new(|c| c.profile = Some("server".into())),
             Box::new(|c| c.cluster_shard_dirs = vec![shard_a.clone(), shard_b.clone()]),
@@ -9290,7 +9297,6 @@ mod tests {
             Box::new(|c| c.data_key_file = Some(dir.path().join("data.key"))),
             Box::new(|c| c.online_backup_repo = Some(dir.path().join("backups"))),
             Box::new(|c| c.users = vec!["alice:admin:pw".into()]),
-            Box::new(|c| c.tls_cert = Some(dir.path().join("cert.pem"))),
         ];
         let expected = [
             "require the `cluster` capability",
@@ -9305,7 +9311,6 @@ mod tests {
             "does not support admin_addr or sync_addr",
             "does not support encrypted data directories",
             "does not support online_backup_repo",
-            "only supports the sharded SQL HTTP frontend",
             "only supports the sharded SQL HTTP frontend",
         ];
         for (mutate, needle) in cases.into_iter().zip(expected) {

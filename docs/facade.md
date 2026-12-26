@@ -403,7 +403,8 @@ the existing complete-HA-config requirement and HA startup.
 - Safety/lifecycle: sharded mode requires profile `cluster` (compiled
   capability), fails closed if combined with HA options, `sql_http_addr`,
   admin/sync listeners, `data_key_*` encryption, or online backup options;
-  non-loopback `cluster_http_addr` requires `sql_http_token` (no TLS);
+  non-loopback `cluster_http_addr` requires `sql_http_token` or TLS (`tls_cert`/`tls_key`;
+  sharded SQL HTTP is TLS-only when configured);
   non-loopback `cluster_pg_addr` requires TLS with `require_tls` or explicit
   `--allow-insecure`; non-loopback control-plane/shard-replica listeners require
   tokens. SIGINT/SIGTERM stops accepting, drains in-flight HTTP requests and
@@ -442,7 +443,7 @@ build.
 | `ha` | `embedded` | `ha` → `axion-ha` | Stable | Synchronous HA adapter compiled; `ha`/`cluster` profiles require complete HA config and start HA when no sharded `cluster_*` options are present (sharded profile `cluster` starts the dedicated SQL HTTP frontend instead) |
 | `graph` | `embedded` | `graph` → `axion-graph` | Experimental | Property graph facade/sidecar + typed `GraphQuery` + bounded SQL/PGQ/Cypher-like engine (pattern-level SET/DELETE, DISTINCT/GROUP BY/HAVING, CASE/IN/LIKE/BETWEEN/IS, list/map indexing, correlated EXISTS, MERGE NODE/EDGE, label DDL with optional property schemas, `$param` bindings, WITH ORDER/LIMIT/OFFSET, UNION type checks, snapshot v2 catalog with v1 decode, mutations/transactions/prepared plans, CLI `axion graph query|exec|plan --param`); PGWire/SQL HTTP hooks route graph SQL when profile includes `graph` with RBAC/read-only/RLS fail-closed checks (no SQL-table joins/full Cypher/general subqueries, no graph WAL/HA replication) |
 | `hybrid` | `embedded` | `hybrid` → `axion-hybrid` (`hybrid-lakehouse` adds cold tier) | Experimental | Facade normal-SQL routing to warm/cold projections plus shared `HybridServerRouter` routing for PGWire/SQL HTTP/analytics/`axion serve` single-table SELECTs; writes/txns/row filters fall back to row engine |
-| `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP and/or PGWire frontend over `SqlShardCluster` with disk shards, optional networked Raft metadata/2PC control plane, and bounded synchronous shard replication (`cluster_http_addr`/`cluster_pg_addr`/`cluster_control_*`/`cluster_shard_replicas`); PGWire reuses SCRAM/TLS/RBAC/extended query/params, explicit txns buffer and commit via 2PC; limits documented above; without sharded options `cluster` remains the server+HA composition gate requiring complete HA config |
+| `cluster` | `server`, `ha` | `cluster` (implies `server` + `ha`, adds `axion-sharding`) | Experimental | Sharded SQL HTTP (TLS-only when `tls_cert`/`tls_key` configured) and/or PGWire frontend over `SqlShardCluster` with disk shards, optional networked Raft metadata/2PC control plane, and bounded synchronous shard replication (`cluster_http_addr`/`cluster_pg_addr`/`cluster_control_*`/`cluster_shard_replicas`); PGWire reuses SCRAM/TLS/RBAC/extended query/params, explicit txns buffer and commit via 2PC; limits documented above; without sharded options `cluster` remains the server+HA composition gate requiring complete HA config |
 | `full` | all capabilities | all of the above | — | Profile alias expanding to every capability |
 
 Parsing accepts comma- or whitespace-separated tokens (case-insensitive),

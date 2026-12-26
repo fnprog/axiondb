@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustls::{ServerConnection, StreamOwned};
+
 use axion_hal::{IoError, OsEnv};
 use axion_pgwire::auth::check_sql_read_only;
 use axion_pgwire::{PgBackendOutcome, PgBackendServer, PgServerConfig};
@@ -513,6 +515,10 @@ fn accept_loop(
                 state.active.fetch_add(1, Ordering::SeqCst);
                 let guard = ActiveGuard(Arc::clone(&state.active));
                 let state = Arc::clone(&state);
+                let stream = match wrap_http_connection(stream, &state.config) {
+                    Ok(stream) => stream,
+                    Err(_) => continue,
+                };
                 if thread::Builder::new()
                     .name("axion-sharded-http-conn".to_string())
                     .spawn(move || {
@@ -976,7 +982,91 @@ fn pg_accept_loop(
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<HttpState>) {
+enum ShardedStreamInner {
+    Plain(TcpStream),
+    Tls(StreamOwned<ServerConnection, TcpStream>),
+}
+
+impl Drop for ShardedStreamInner {
+    fn drop(&mut self) {
+        if let ShardedStreamInner::Tls(stream) = self {
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+            let _ = stream.sock.shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
+/// Cloneable connection stream for the sharded HTTP frontend (plain or TLS-only).
+struct ClusterHttpStream(Arc<Mutex<ShardedStreamInner>>);
+
+impl ClusterHttpStream {
+    fn plain(stream: TcpStream) -> Self {
+        Self(Arc::new(Mutex::new(ShardedStreamInner::Plain(stream))))
+    }
+
+    fn tls(stream: StreamOwned<ServerConnection, TcpStream>) -> Self {
+        Self(Arc::new(Mutex::new(ShardedStreamInner::Tls(stream))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ShardedStreamInner> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(Arc::clone(&self.0)))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &*self.lock() {
+            ShardedStreamInner::Plain(stream) => stream.set_read_timeout(timeout),
+            ShardedStreamInner::Tls(stream) => stream.sock.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &*self.lock() {
+            ShardedStreamInner::Plain(stream) => stream.set_write_timeout(timeout),
+            ShardedStreamInner::Tls(stream) => stream.sock.set_write_timeout(timeout),
+        }
+    }
+}
+
+impl Read for ClusterHttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut *self.lock() {
+            ShardedStreamInner::Plain(stream) => stream.read(buf),
+            ShardedStreamInner::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for ClusterHttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut *self.lock() {
+            ShardedStreamInner::Plain(stream) => stream.write(buf),
+            ShardedStreamInner::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut *self.lock() {
+            ShardedStreamInner::Plain(stream) => stream.flush(),
+            ShardedStreamInner::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn wrap_http_connection(stream: TcpStream, config: &SqlHttpConfig) -> io::Result<ClusterHttpStream> {
+    if let Some(tls) = &config.tls {
+        let conn = ServerConnection::new(Arc::clone(tls))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        return Ok(ClusterHttpStream::tls(StreamOwned::new(conn, stream)));
+    }
+    Ok(ClusterHttpStream::plain(stream))
+}
+
+fn handle_connection(mut stream: ClusterHttpStream, state: Arc<HttpState>) {
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
     let mut reader = match stream.try_clone() {
@@ -1247,7 +1337,7 @@ fn leading_keyword(statement: &str) -> Option<String> {
     }
 }
 
-fn handle_query(stream: &mut TcpStream, state: &Arc<HttpState>, body: &[u8]) {
+fn handle_query(stream: &mut ClusterHttpStream, state: &Arc<HttpState>, body: &[u8]) {
     let request = match parse_query_request(body) {
         Ok(request) => request,
         Err(err) => {
@@ -1352,7 +1442,7 @@ fn handle_query(stream: &mut TcpStream, state: &Arc<HttpState>, body: &[u8]) {
     respond(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes(), &[]);
 }
 
-fn handle_metadata(stream: &mut TcpStream, state: &Arc<HttpState>) {
+fn handle_metadata(stream: &mut ClusterHttpStream, state: &Arc<HttpState>) {
     let (shards, version) = match state.runtime.lock() {
         Ok(runtime) => (
             runtime.cluster.shard_count(),
@@ -1406,7 +1496,7 @@ fn handle_metadata(stream: &mut TcpStream, state: &Arc<HttpState>) {
     respond(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes(), &[]);
 }
 
-fn handle_tables(stream: &mut TcpStream, state: &Arc<HttpState>) {
+fn handle_tables(stream: &mut ClusterHttpStream, state: &Arc<HttpState>) {
     let tables = match state.runtime.lock() {
         Ok(runtime) => runtime.cluster.list_tables(),
         Err(_) => {
@@ -1574,7 +1664,7 @@ fn read_line_limited<R: BufRead>(reader: &mut R, remaining: &mut usize) -> io::R
 }
 
 fn respond_error(
-    stream: &mut TcpStream,
+    stream: &mut ClusterHttpStream,
     status: &'static str,
     sqlstate: &str,
     message: impl AsRef<str>,
@@ -1583,7 +1673,7 @@ fn respond_error(
 }
 
 fn respond_error_with_headers(
-    stream: &mut TcpStream,
+    stream: &mut ClusterHttpStream,
     status: &'static str,
     sqlstate: &str,
     message: impl AsRef<str>,
@@ -1598,7 +1688,7 @@ fn respond_error_with_headers(
 }
 
 fn respond(
-    stream: &mut TcpStream,
+    stream: &mut ClusterHttpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
