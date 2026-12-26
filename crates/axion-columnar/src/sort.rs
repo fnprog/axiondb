@@ -2,7 +2,11 @@
 
 use std::cmp::Ordering;
 
-use axion_hal::{IoError, IoResult};
+use axion_hal::{Environment, IoError, IoResult};
+use axion_schema::{
+    codec::{decode_row, encode_key_value, encode_row},
+    ColumnDef, ColumnType, TableSchema, TextCollation, Value,
+};
 
 use crate::array::{ColumnArray, ColumnBatch};
 
@@ -214,3 +218,117 @@ pub fn top_k_batch(batch: &ColumnBatch, keys: &[SortKey], k: usize) -> IoResult<
     let rows = top_k(batch, keys, k);
     take_batch(batch, &rows)
 }
+
+fn batch_row_values(batch: &ColumnBatch, row: usize) -> Vec<Value> {
+    (0..batch.columns.len())
+        .map(|col| batch.get_value(col, row))
+        .collect()
+}
+
+/// Sorts a batch in memory, or spills sorted runs through `Environment` when
+/// the estimated working set exceeds `max_bytes`.
+pub fn sort_batch_with_memory_limit<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    batch: &ColumnBatch,
+    keys: &[SortKey],
+    max_bytes: usize,
+) -> IoResult<ColumnBatch> {
+    validate_keys(batch, keys);
+    let n = batch.num_rows;
+    if n <= 1 || max_bytes == 0 {
+        return sort_batch(batch, keys);
+    }
+    let avg_row_bytes = batch.columns.len().saturating_mul(16) + 64;
+    let estimated = n.saturating_mul(avg_row_bytes);
+    if estimated <= max_bytes {
+        return sort_batch(batch, keys);
+    }
+    let max_items = (max_bytes / avg_row_bytes.max(1)).max(1);
+    let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
+    for row in 0..n {
+        let values = batch_row_values(batch, row);
+        let mut sort_key = Vec::new();
+        for key in keys {
+            let value = &values[key.col];
+            let is_null = value.is_null();
+            let null_byte = if key.nulls_first {
+                u8::from(!is_null)
+            } else {
+                u8::from(is_null)
+            };
+            sort_key.push(null_byte);
+            if !is_null {
+                let mut encoded = encode_key_value(value);
+                if !key.ascending {
+                    for byte in &mut encoded {
+                        *byte = 255 - *byte;
+                    }
+                }
+                sort_key.extend_from_slice(&encoded);
+            } else {
+                // Equal nulls: preserve original order via the trailing row ordinal.
+                sort_key.push(0);
+            }
+        }
+        let mut value_bytes = Vec::with_capacity(8 + values.len() * 16);
+        value_bytes.extend_from_slice(&(row as u64).to_be_bytes());
+        value_bytes.extend_from_slice(&encode_row(&values));
+        items.push((sort_key, value_bytes));
+    }
+    let sorted = axion_schema::external_sort_bytes(env, prefix, max_items, items)?;
+    let mut rows = Vec::with_capacity(sorted.len());
+    for (_, value) in sorted {
+        if value.len() < 8 {
+            return Err(IoError::Other("truncated columnar sort spill".to_string()));
+        }
+        rows.push(
+            decode_row(&value[8..])
+                .map_err(|err| IoError::Other(format!("columnar sort spill row: {err}")))?,
+        );
+    }
+    let schema = TableSchema {
+        id: 0,
+        name: "columnar_sort".to_string(),
+        columns: batch
+            .schema
+            .iter()
+            .map(|(name, col_type)| ColumnDef {
+                name: name.clone(),
+                col_type: *col_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                default: None,
+                generated: None,
+                collation: TextCollation::Binary,
+            })
+            .collect(),
+        pk_idx: 0,
+        indexes: Vec::new(),
+        next_index_id: 1,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        valid_time: None,
+        system_time: None,
+    };
+    let projected: Vec<usize> = (0..batch.columns.len()).collect();
+    Ok(crate::export::pivot_rows_to_batch(&schema, &rows, &projected))
+}
+
+/// Materializes the top `k` rows with the same spill budget as
+/// [`sort_batch_with_memory_limit`].
+pub fn top_k_batch_with_memory_limit<E: Environment>(
+    env: &mut E,
+    prefix: &str,
+    batch: &ColumnBatch,
+    keys: &[SortKey],
+    k: usize,
+    max_bytes: usize,
+) -> IoResult<ColumnBatch> {
+    let sorted = sort_batch_with_memory_limit(env, prefix, batch, keys, max_bytes)?;
+    top_k_batch(&sorted, keys, k)
+}
+
+#[allow(dead_code)]
+fn _sort_key_type_anchor(_: ColumnType) {}

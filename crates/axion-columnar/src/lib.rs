@@ -27,4 +27,7 @@ pub use segment::{
     RowGroupStats, SegmentReader, SegmentStats, DEFAULT_AXCOL_ROW_GROUP_ROWS,
 };
 pub use selection::SelectionBitmap;
-pub use sort::{sort_batch, sort_indices, sort_selection, take_batch, top_k, top_k_batch, SortKey};
+pub use sort::{
+    sort_batch, sort_batch_with_memory_limit, sort_indices, sort_selection, take_batch, top_k,
+    top_k_batch, top_k_batch_with_memory_limit, SortKey,
+};
