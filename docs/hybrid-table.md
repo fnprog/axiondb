@@ -557,3 +557,16 @@ Prototype limits (intentional):
   (physical segments referenced by retained heads remain until compaction is implemented).
 - Single-threaded ownership assumes `Environment`/`TableEngine` synchronization is handled by
   the caller; sidecar and cold I/O go only through `Environment` (deterministic SimEnv/OsEnv).
+
+## Historical SQL routing matrix
+
+| Path | Supported historical forms | Fallback |
+| --- | --- | --- |
+| Hot row engine (`TableEngine`) | `AS OF <seq\|TIMESTAMP>`, `FOR SYSTEM_TIME AS OF/ALL/BETWEEN/ONLY FROM...TO`, hidden period columns, temporal DML | authoritative semantics |
+| Warm columnar projection | none (current state only) | historical SQL uses row/cold path |
+| Cold lakehouse snapshot | single-table analytical `AS OF` / `FOR SYSTEM_TIME AS OF` with matching recorded snapshot (seq or timestamp), plus multi-table `JOIN` and simple `CTE` `AS OF` when every referenced base table has a matching cold snapshot for the same sequence | `Auto` falls back to row history; strict `Cold` returns `ColdMissing` for unmatched snapshots and errors for unsupported shapes |
+| `BETWEEN` / `ONLY FROM...TO` in hybrid SQL | not served from cold snapshots (version-stream/window semantics require row history) | row-engine fallback with explicit reason |
+| `axion-lakehouse` direct APIs | branches, tags, explicit snapshot ids, retention | no SQL AS OF rewrite |
+| `axion-sync` authority | `row_as_of`, `branch_view`, row history | separate sync snapshot API |
+
+Cold JOIN/CTE historical routing materializes the matched immutable lakehouse snapshots into a temporary in-memory row engine and executes the normalized query there; it chooses the lakehouse tier for data access but does not preserve warm columnar pushdown. A matching snapshot is selected by the recorded `history_seq -> snapshot_id` map (or the active sidecar manifest for the same sequence). Schema mismatch, missing objects, or unsupported SQL shapes never corrupt the hot tier and fall back according to the requested consistency mode.
