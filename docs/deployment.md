@@ -801,7 +801,7 @@ create/verify/prune plus restart on both success and failure.
   SCRAM/JWT plus network controls.
 - **SCRAM / JWT**: enable at least SCRAM users or JWT/OIDC. With neither, the server's
   legacy behavior is unauthenticated plaintext. Existing authenticated sessions are not
-  terminated when a key is revoked; revoke and reconnect.
+  created/revoked; existing authenticated API-key sessions fail subsequent queries with SQLSTATE `42501` after revocation/expiry.
 - **Admin HTTP/HTTPS**: `/health` is intentionally unauthenticated; all other admin routes
   require a bearer token when `admin_token` or scoped `admin_tokens` are configured
   (`401` missing/wrong, `403` insufficient scope; scopes `read`, `ops`, `keys`, `backup`,
@@ -1502,8 +1502,9 @@ restart window, and test client retry/reconnect behavior.
   graceful shutdown, not on every counter/query update, so a hard crash can lose up to
   roughly one interval of recent quota/metrics changes. QoS/session state is always in
   memory.
-  Revoking a key blocks new logins but does not terminate existing authenticated
-  sessions. Corrupt existing state fails startup closed.
+  Revoking a key blocks new logins and causes subsequent SQL on existing authenticated
+  API-key sessions to fail with SQLSTATE `42501`; the connection itself remains open.
+  Corrupt existing state fails startup closed.
 - **Graceful shutdown/hot reload/online backup limits**: `SIGINT`/`SIGTERM` drain is
   bounded by `shutdown_grace_ms`; handlers still blocked beyond the grace are detached.
   `SIGHUP` reloads TLS/admin TLS, SCRAM users, JWT/OIDC, LDAP settings/bind credentials/TLS

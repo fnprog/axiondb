@@ -2572,6 +2572,8 @@ pub struct PgSession {
     pub table_scopes: Vec<String>,
     pub index_scopes: Vec<String>,
     pub key_id: Option<String>,
+    /// Set only for sessions authenticated with a scoped API key/tenant token.
+    pub api_key_id: Option<String>,
 }
 
 impl PgSession {
@@ -2584,6 +2586,7 @@ impl PgSession {
             table_scopes: Vec::new(),
             index_scopes: Vec::new(),
             key_id: None,
+            api_key_id: None,
         }
     }
 
@@ -2604,6 +2607,7 @@ impl PgSession {
             table_scopes: metadata.tables.clone(),
             index_scopes: metadata.indexes.clone(),
             key_id: Some(metadata.id.clone()),
+            api_key_id: Some(metadata.id.clone()),
         }
     }
 
@@ -2626,6 +2630,7 @@ impl PgSession {
             table_scopes: identity.table_scopes.clone(),
             index_scopes: identity.index_scopes.clone(),
             key_id: identity.key_id.clone(),
+            api_key_id: None,
         }
     }
 
@@ -2648,6 +2653,7 @@ impl PgSession {
             table_scopes: identity.table_scopes.clone(),
             index_scopes: identity.index_scopes.clone(),
             key_id: None,
+            api_key_id: None,
         }
     }
 
@@ -3675,6 +3681,7 @@ mod tests {
             table_scopes: vec!["docs".into(), "idx_*".into()],
             index_scopes: vec!["idx_docs".into()],
             key_id: Some("k".into()),
+            api_key_id: None,
         };
         assert!(check_session_sql_permission(&admin, "SELECT * FROM docs;").is_ok());
         let denied = check_session_sql_permission(&admin, "SELECT * FROM secrets;").unwrap_err();
@@ -3711,6 +3718,7 @@ mod tests {
             table_scopes: vec!["docs".into()],
             index_scopes: Vec::new(),
             key_id: None,
+            api_key_id: None,
         };
         let filters = config
             .resolve_row_filters(&session, "SELECT * FROM docs WHERE id = 1;")

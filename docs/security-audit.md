@@ -35,7 +35,7 @@ certification (see "Explicit non-certification and residual risk" below).
 | JWT/OIDC | `jwt.rs`, `oidc.rs` alg allowlist (HS256/RS256/ES256 only), signature/claims/time checks, redirects, proxy, TLS, cache fail-closed | Existing hardening verified: alg confusion/`none`/malformed/base64/JSON depth reject; OIDC TLS/proxy/redirect tests pass; no revocation/OCSP (documented) |
 | LDAP | `ldap.rs` BER filter/search/bind/referrals/paging/TLS, `serve.rs` config validation | Fixed DN injection in direct `bind_dn_template` (`{user}` escaped RFC 4514), added SASL PLAIN over TLS only; malformed filter fuzz existing; EXTERNAL remains unsupported |
 | Static authenticator | `ldap.rs` | Fixed password length timing leak by hashing both sides (SHA-256) before fixed-length compare |
-| API keys / tenant tokens | `auth.rs` key format/PBKDF2/salt/hash/expiry/revocation, `SHOW API_KEYS`, table/index scope extraction | No secret storage/leak found; token comparisons on fixed-size hashes; table/index/RLS extraction tests pass; existing sessions survive revocation (documented) |
+| API keys / tenant tokens | `auth.rs` key format/PBKDF2/salt/hash/expiry/revocation, `SHOW API_KEYS`, table/index scope extraction | No secret storage/leak found; token comparisons on fixed-size hashes; table/index/RLS extraction tests pass; revocation/expiry is re-checked per query for existing API-key sessions (42501) |
 | PGWire RLS/tenant scopes | `auth.rs` row filter resolution, CTE/view/materialized-view/search/COPY/SHOW CHANGES coverage | Existing tests + bug-hunt2 regression tests pass; no new bypass found |
 | Admin HTTP | `admin.rs`, `admin_auth.rs` auth/scopes/body/header parsing/headers/TLS/audit/metrics | Fixed token length timing leak; hardened malformed/duplicate header rejection; added security headers; existing route scopes + audit/metrics verified |
 | SQL HTTP | `axion-sql-http` auth, body/statement/row/response limits, read-only gate, headers | Fixed token length timing leak (std-only SHA-256); hardened duplicate/control headers; added security headers; `WITH` parser currently supports only SELECT CTE bodies (checked); wildcard CORS remains residual |
@@ -223,5 +223,6 @@ This audit does **not** constitute or imply independent certification. In partic
   only). Config files containing inline secrets (`--config`, inline tokens) are not
   permission-checked themselves; prefer env/file secret sources and `chmod 600` them.
 - **Known non-security product limits** remain documented in `docs/enterprise.md` and
-  `docs/operations.md` (e.g., no `jti` replay cache, existing sessions survive API-key
+  `docs/operations.md` (e.g., no `jti` replay cache, API-key revocation/expiry checked
+  per query but does not actively close the client connection
   revocation, synchronous SQL HTTP/auth threads, QoS timeout observed after execution).

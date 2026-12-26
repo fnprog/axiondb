@@ -37,7 +37,8 @@ Some examples of documented non-certified/known limits (see
 - `fips_mode` is fail-closed operator-attested policy only; no FIPS 140 certification/HSM client.
 - Loopback SQL HTTP/SQL analytics/sync defaults can be plaintext/unauthenticated; bind them
   privately or configure TLS/auth.
-- Revoking an API key does not kill existing authenticated sessions; failed-login lockout is
+- Revoking or expiring an API key rejects subsequent SQL on existing API-key sessions with
+  SQLSTATE `42501` (the connection itself stays open); failed-login lockout is
   in-memory per process.
 - Admin token scopes are route-level, not per-resource ACLs.
 

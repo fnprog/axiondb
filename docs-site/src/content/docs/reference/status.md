@@ -78,7 +78,8 @@ snapshot. The repository holds the exhaustive engineering record:
   auto-election is rejected (use explicit promotion with external fencing).
 - OIDC lacks revocation checks, HTTPS proxy support and proxy auth; LDAP supports simple bind +
   SASL PLAIN over TLS only (no SASL EXTERNAL/recursive referrals); failed-login lockout is
-  in-memory per process; revoking a key does not terminate existing sessions; admin token
+  in-memory per process; revoking/expiring a key causes subsequent queries on existing
+  API-key sessions to fail with 42501 (connection itself stays open); admin token
   scopes are route-level, not per-resource ACLs; there is no admin UI.
 - No Flight SQL/JDBC/gRPC adapters; language bindings beyond the in-repo TypeScript client and
   C/WASM/NAPI FFI surface are not built; `@axiondb/sync-client` is not yet published to npm.

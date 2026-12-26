@@ -172,6 +172,21 @@ fn check_permission_for(
     session: &PgSession,
     sql: &str,
 ) -> Result<(), String> {
+    if let Some(key_id) = &session.api_key_id {
+        let now = unix_now_secs();
+        match config.api_keys.get(key_id) {
+            Some(meta) if meta.revoked => {
+                return Err(format!("permission denied: API key {key_id} revoked"));
+            }
+            Some(meta) if meta.expires_at.is_some_and(|expires| expires <= now) => {
+                return Err(format!("permission denied: API key {key_id} expired"));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!("permission denied: API key {key_id} revoked or unknown"));
+            }
+        }
+    }
     if let Some(hook) = config.graph_hook.as_ref().filter(|h| h.handles(sql)) {
         if !session.table_scopes.is_empty() || !session.index_scopes.is_empty() {
             return Err(
@@ -3401,6 +3416,7 @@ where
             table_scopes: Vec::new(),
             index_scopes: Vec::new(),
             key_id: None,
+            api_key_id: None,
         }
     } else if config.auth_required() {
         if let Some(metrics) = metrics {
@@ -3425,6 +3441,7 @@ where
             table_scopes: Vec::new(),
             index_scopes: Vec::new(),
             key_id: None,
+            api_key_id: None,
         }
     };
     if send_auth_ok_flag {
