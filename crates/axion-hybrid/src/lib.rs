@@ -1318,6 +1318,7 @@ impl<E: Environment> HybridTable<E> {
                         );
                     }
                     let meta = validate_query(&schema, &query)?;
+                    let _ = &meta;
                     let snapshot_id: Option<u64> = {
                         #[cfg(feature = "lakehouse")]
                         {
@@ -1329,6 +1330,7 @@ impl<E: Environment> HybridTable<E> {
                         }
                     };
                     if let Some(snapshot_id) = snapshot_id {
+                        let _ = snapshot_id;
                         let eval = {
                             #[cfg(feature = "lakehouse")]
                             {

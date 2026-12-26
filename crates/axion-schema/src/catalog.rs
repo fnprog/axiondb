@@ -2622,6 +2622,42 @@ impl<E: Environment> TableEngine<E> {
         Ok(rows)
     }
 
+    /// Every retained system-time history record for `table`, ordered by
+    /// `(seq, encoded row identity)`.
+    pub fn all_history_records(
+        &self,
+        table: &str,
+    ) -> Result<Vec<HistoryRecord>, SchemaError> {
+        let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                schema.name
+            )));
+        }
+        let (start, end) = history_table_bounds(schema.id);
+        let pairs = self.store.scan(&start, &end)?;
+        let mut out = Vec::new();
+        for (key, value) in pairs {
+            let (seq, _) = decode_history_key(&key)?;
+            let op_byte = *value.first().ok_or_else(|| {
+                SchemaError::CorruptCatalog("empty history record value".to_string())
+            })?;
+            let (op, mut row) = decode_history_value(op_byte, &value[1..])?;
+            if row.len() > schema.columns.len() {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "history row has {} columns but table \"{}\" has {}",
+                    row.len(),
+                    schema.name,
+                    schema.columns.len()
+                )));
+            }
+            row.resize(schema.columns.len(), Value::Null);
+            out.push(HistoryRecord { seq, op, row });
+        }
+        Ok(out)
+    }
+
     /// Returns every retained committed Insert/Update row version for `table`.
     pub fn scan_table_all_versions(&self, table: &str) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
@@ -3053,6 +3089,15 @@ impl<E: Environment> TableEngine<E> {
         let mut seen_cols = BTreeSet::new();
         let mut pk_idx: Option<usize> = None;
         for (i, col) in columns.iter_mut().enumerate() {
+            if matches!(
+                col.name.as_str(),
+                "_system_from" | "_system_to" | "_valid_from" | "_valid_to"
+            ) {
+                return Err(SchemaError::ParseError(format!(
+                    "column name \"{}\" is reserved for temporal period projection",
+                    col.name
+                )));
+            }
             if !seen_cols.insert(col.name.clone()) {
                 return Err(SchemaError::DuplicateColumn(col.name.clone()));
             }
@@ -6835,8 +6880,9 @@ impl<E: Environment> TableEngine<E> {
     }
 
     /// Atomically replaces rows with zero or more fragments each (used by
-    /// temporal `FOR PORTION OF VALID_TIME` DML). The table must be a plain
-    /// table without foreign-key actions; constraints and indexes are validated.
+    /// temporal `FOR PORTION OF VALID_TIME` DML), validating foreign-key
+    /// references and applying referencing-table ON DELETE/ON UPDATE actions
+    /// in the same WAL batch.
     pub fn replace_rows_by_pk(
         &mut self,
         table: &str,
@@ -6845,199 +6891,530 @@ impl<E: Environment> TableEngine<E> {
         if replacements.is_empty() {
             return Ok(0);
         }
-        let schema = self.get_table(table)?;
-        if !schema.foreign_keys.is_empty() || self.table_referenced_by_foreign_key(table)? {
-            return Err(SchemaError::Unsupported(
-                "temporal period DML on tables with foreign keys is not supported".to_string(),
-            ));
-        }
-        for (old_row, new_rows) in &replacements {
-            if old_row.len() != schema.columns.len() {
+        let root_schema = self.get_table(table)?;
+        let root_count = replacements.len();
+        let mut plans: BTreeMap<String, BTreeMap<Vec<u8>, (Vec<Value>, Vec<Vec<Value>>)>> =
+            BTreeMap::new();
+        let mut root_map: BTreeMap<Vec<u8>, (Vec<Value>, Vec<Vec<Value>>)> = BTreeMap::new();
+        for (old_row, new_raw_rows) in replacements {
+            if old_row.len() != root_schema.columns.len() {
                 return Err(SchemaError::CorruptCatalog(
                     "replacement old row column count mismatch".to_string(),
                 ));
             }
-            self.lock_transaction_row(&schema, &old_row[schema.pk_idx])?;
-            for new_row in new_rows {
-                if new_row.len() != schema.columns.len() {
+            self.lock_transaction_row(&root_schema, &old_row[root_schema.pk_idx])?;
+            let mut new_rows = Vec::with_capacity(new_raw_rows.len());
+            for raw in new_raw_rows {
+                if raw.len() != root_schema.columns.len() {
                     return Err(SchemaError::ParseError(format!(
                         "column count mismatch for \"{table}\": expected {}, got {}",
-                        schema.columns.len(),
-                        new_row.len()
+                        root_schema.columns.len(),
+                        raw.len()
                     )));
                 }
-                self.lock_transaction_row(&schema, &new_row[schema.pk_idx])?;
+                self.lock_transaction_row(&root_schema, &raw[root_schema.pk_idx])?;
+                new_rows.push(self.validate_row_constraints(&root_schema, raw)?);
+            }
+            let old_key = encode_pk_row(&root_schema, &old_row);
+            if root_map.insert(old_key, (old_row, new_rows)).is_some() {
+                return Err(SchemaError::PrimaryKeyViolation {
+                    table: root_schema.name.clone(),
+                });
             }
         }
-        let old_keys: BTreeSet<Vec<u8>> = replacements
+        plans.insert(table.to_string(), root_map);
+
+        // Expand referential actions (Cascade/SetNull/Restrict) until settled.
+        let all_schemas = self.all_schemas()?;
+        let schemas_by_name: BTreeMap<String, TableSchema> = all_schemas
             .iter()
-            .map(|(old, _)| encode_pk_row(&schema, old))
+            .cloned()
+            .map(|schema| (schema.name.clone(), schema))
             .collect();
-        let mut validated: Vec<(Vec<Value>, Vec<Vec<Value>>)> =
-            Vec::with_capacity(replacements.len());
-        let mut new_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let mut new_unique_keys: Vec<BTreeSet<Vec<u8>>> =
-            vec![BTreeSet::new(); schema.indexes.len()];
-        for (old_row, new_raw_rows) in replacements {
-            let mut new_rows = Vec::with_capacity(new_raw_rows.len());
-            for new_raw in new_raw_rows {
-                let new_row = self.validate_row_constraints(&schema, new_raw)?;
-                let key = encode_pk_row(&schema, &new_row);
-                if !new_keys.insert(key.clone()) {
-                    return Err(SchemaError::PrimaryKeyViolation {
-                        table: schema.name.clone(),
-                    });
+        let mut processed: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+        loop {
+            let next = plans.iter().find_map(|(tname, rows)| {
+                rows.iter().find_map(|(key, (old, new))| {
+                    if processed.contains(&(tname.clone(), key.clone())) {
+                        None
+                    } else {
+                        Some((tname.clone(), key.clone(), old.clone(), new.clone()))
+                    }
+                })
+            });
+            let Some((tname, key, old_row, new_rows)) = next else {
+                break;
+            };
+            processed.insert((tname.clone(), key.clone()));
+            if !self.has_foreign_keys {
+                continue;
+            }
+            let changed_schema = schemas_by_name
+                .get(&tname)
+                .ok_or_else(|| {
+                    SchemaError::CorruptCatalog(format!(
+                        "table \"{tname}\" missing during temporal FK planning"
+                    ))
+                })?
+                .clone();
+            let changed_plan = plans
+                .get(&tname)
+                .cloned()
+                .unwrap_or_default();
+            let changed_old_keys: BTreeSet<Vec<u8>> =
+                changed_plan.keys().cloned().collect();
+            let mut additions: Vec<(String, Vec<u8>, Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
+            for child_schema in &all_schemas {
+                for fk in &child_schema.foreign_keys {
+                    if fk.ref_table != tname {
+                        continue;
+                    }
+                    let parent_indices =
+                        resolve_fk_columns(&changed_schema, fk.all_ref_columns(), true)?;
+                    let old_tuple: Vec<Value> = parent_indices
+                        .iter()
+                        .map(|&idx| old_row[idx].clone())
+                        .collect();
+                    if old_tuple.iter().any(Value::is_null) {
+                        continue;
+                    }
+                    let mut still_exists = false;
+                    for row in self.scan_schema_rows(&changed_schema)? {
+                        let row_key = encode_pk_row(&changed_schema, &row);
+                        if changed_old_keys.contains(&row_key) {
+                            continue;
+                        }
+                        let tuple: Vec<Value> =
+                            parent_indices.iter().map(|&idx| row[idx].clone()).collect();
+                        if fk_tuples_equal(
+                            &changed_schema,
+                            &parent_indices,
+                            &old_tuple,
+                            &tuple,
+                        ) {
+                            still_exists = true;
+                            break;
+                        }
+                    }
+                    if !still_exists {
+                        'new_rows: for (_, new_rows) in changed_plan.values() {
+                            for row in new_rows {
+                                let tuple: Vec<Value> = parent_indices
+                                    .iter()
+                                    .map(|&idx| row[idx].clone())
+                                    .collect();
+                                if !tuple.iter().any(Value::is_null)
+                                    && fk_tuples_equal(
+                                        &changed_schema,
+                                        &parent_indices,
+                                        &old_tuple,
+                                        &tuple,
+                                    )
+                                {
+                                    still_exists = true;
+                                    break 'new_rows;
+                                }
+                            }
+                        }
+                    }
+                    if still_exists {
+                        continue;
+                    }
+                    let is_update = !new_rows.is_empty();
+                    let action = if is_update {
+                        fk.on_update
+                    } else {
+                        fk.on_delete
+                    };
+                    let child_indices =
+                        resolve_fk_columns(child_schema, fk.all_columns(), true)?;
+                    let new_tuples: Vec<Vec<Value>> = if is_update {
+                        let mut tuples: Vec<Vec<Value>> = Vec::new();
+                        for row in &new_rows {
+                            let tuple: Vec<Value> =
+                                parent_indices.iter().map(|&idx| row[idx].clone()).collect();
+                            if tuple.iter().any(Value::is_null) {
+                                continue;
+                            }
+                            if !tuples.iter().any(|existing| {
+                                fk_tuples_equal(
+                                    &changed_schema,
+                                    &parent_indices,
+                                    existing,
+                                    &tuple,
+                                )
+                            }) {
+                                tuples.push(tuple);
+                            }
+                        }
+                        tuples
+                    } else {
+                        Vec::new()
+                    };
+                    let child_plan_old: BTreeSet<Vec<u8>> = plans
+                        .get(&child_schema.name)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    for child_row in self.scan_schema_rows(child_schema)? {
+                        let child_key = encode_pk_row(child_schema, &child_row);
+                        if child_plan_old.contains(&child_key) {
+                            continue;
+                        }
+                        let child_tuple: Vec<Value> = child_indices
+                            .iter()
+                            .map(|&idx| child_row[idx].clone())
+                            .collect();
+                        if child_tuple.iter().any(Value::is_null)
+                            || !fk_tuples_equal(
+                                &changed_schema,
+                                &parent_indices,
+                                &child_tuple,
+                                &old_tuple,
+                            )
+                        {
+                            continue;
+                        }
+                        match action {
+                            FkAction::Restrict => {
+                                return Err(SchemaError::ForeignKeyViolation {
+                                    table: child_schema.name.clone(),
+                                    constraint: fk.name.clone(),
+                                });
+                            }
+                            FkAction::Cascade => {
+                                let updated_rows = if is_update {
+                                    if new_tuples.len() != 1 {
+                                        return Err(SchemaError::Unsupported(format!(
+                                            "ON UPDATE CASCADE for constraint \"{}\" cannot target multiple temporal replacements",
+                                            fk.name
+                                        )));
+                                    }
+                                    let mut updated = child_row.clone();
+                                    for (pos, &child_idx) in child_indices.iter().enumerate() {
+                                        updated[child_idx] = new_tuples[0][pos].coerce_for_column(
+                                            child_schema.columns[child_idx].col_type,
+                                        )?;
+                                    }
+                                    vec![self.validate_row_constraints(child_schema, updated)?]
+                                } else {
+                                    Vec::new()
+                                };
+                                additions.push((
+                                    child_schema.name.clone(),
+                                    child_key,
+                                    child_row,
+                                    updated_rows,
+                                ));
+                            }
+                            FkAction::SetNull => {
+                                let mut updated = child_row.clone();
+                                for &child_idx in &child_indices {
+                                    updated[child_idx] = Value::Null;
+                                }
+                                let updated =
+                                    self.validate_row_constraints(child_schema, updated)?;
+                                additions.push((
+                                    child_schema.name.clone(),
+                                    child_key,
+                                    child_row,
+                                    vec![updated],
+                                ));
+                            }
+                        }
+                    }
                 }
-                let row_key = row_key(schema.id, &key);
-                if let Some(existing) = self.store.get(&row_key)? {
-                    let _ = existing;
-                    if !old_keys.contains(&key) {
+            }
+            for (child_name, child_key, old_child, new_children) in additions {
+                plans
+                    .entry(child_name)
+                    .or_default()
+                    .entry(child_key)
+                    .or_insert((old_child, new_children));
+            }
+        }
+
+        // Validate new-row constraints, uniqueness, and FK references against
+        // the post-statement state of every table involved.
+        let mut post_rows: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+        for schema in &all_schemas {
+            let old_keys: BTreeSet<Vec<u8>> = plans
+                .get(&schema.name)
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut rows: Vec<Vec<Value>> = self
+                .scan_schema_rows(schema)?
+                .into_iter()
+                .filter(|row| !old_keys.contains(&encode_pk_row(schema, row)))
+                .collect();
+            if let Some(map) = plans.get(&schema.name) {
+                for (_, new_rows) in map.values() {
+                    rows.extend(new_rows.iter().cloned());
+                }
+            }
+            post_rows.insert(schema.name.clone(), rows);
+        }
+        for (tname, map) in &plans {
+            let schema = schemas_by_name.get(tname).ok_or_else(|| {
+                SchemaError::CorruptCatalog(format!(
+                    "table \"{tname}\" missing during temporal validation"
+                ))
+            })?;
+            let old_keys: BTreeSet<Vec<u8>> = map.keys().cloned().collect();
+            let mut new_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let mut new_unique: Vec<BTreeSet<Vec<u8>>> =
+                vec![BTreeSet::new(); schema.indexes.len()];
+            for (old_row, new_rows) in map.values() {
+                let _ = old_row;
+                for raw_row in new_rows {
+                    let new_row = self.validate_row_constraints(schema, raw_row.clone())?;
+                    let key = encode_pk_row(schema, &new_row);
+                    if !new_keys.insert(key.clone()) {
                         return Err(SchemaError::PrimaryKeyViolation {
                             table: schema.name.clone(),
                         });
                     }
-                }
-                for (pos, idx) in schema.indexes.iter().enumerate() {
-                    if idx.unique {
-                        if let Some(uk) = unique_key_for_row(&schema, idx, &new_row) {
-                            if !new_unique_keys[pos].insert(uk.clone()) {
-                                return Err(SchemaError::UniqueViolation {
-                                    table: schema.name.clone(),
-                                    index: idx.name.clone(),
-                                });
-                            }
-                            if let Some(existing) = self.store.get(&uk)? {
-                                if !old_keys.contains(&existing) {
+                    let rk = row_key(schema.id, &key);
+                    if self.store.get(&rk)?.is_some() && !old_keys.contains(&key) {
+                        return Err(SchemaError::PrimaryKeyViolation {
+                            table: schema.name.clone(),
+                        });
+                    }
+                    for (pos, idx) in schema.indexes.iter().enumerate() {
+                        if idx.unique {
+                            if let Some(uk) = unique_key_for_row(schema, idx, &new_row) {
+                                if !new_unique[pos].insert(uk.clone()) {
                                     return Err(SchemaError::UniqueViolation {
                                         table: schema.name.clone(),
                                         index: idx.name.clone(),
                                     });
                                 }
+                                if let Some(existing) = self.store.get(&uk)? {
+                                    if !old_keys.contains(&existing) {
+                                        return Err(SchemaError::UniqueViolation {
+                                            table: schema.name.clone(),
+                                            index: idx.name.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for fk in &schema.foreign_keys {
+                        let child_indices =
+                            resolve_fk_columns(schema, fk.all_columns(), true)?;
+                        let child_tuple: Vec<Value> = child_indices
+                            .iter()
+                            .map(|&idx| new_row[idx].clone())
+                            .collect();
+                        if child_tuple.iter().any(Value::is_null) {
+                            continue;
+                        }
+                        let parent_schema = schemas_by_name
+                            .get(&fk.ref_table)
+                            .ok_or_else(|| SchemaError::TableNotFound(fk.ref_table.clone()))?;
+                        let parent_indices =
+                            resolve_fk_columns(parent_schema, fk.all_ref_columns(), true)?;
+                        let parent_rows = post_rows
+                            .get(&fk.ref_table)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let exists = parent_rows.iter().any(|parent_row| {
+                            let tuple: Vec<Value> = parent_indices
+                                .iter()
+                                .map(|&idx| parent_row[idx].clone())
+                                .collect();
+                            fk_tuples_equal(
+                                parent_schema,
+                                &parent_indices,
+                                &child_tuple,
+                                &tuple,
+                            )
+                        });
+                        if !exists {
+                            return Err(SchemaError::ForeignKeyViolation {
+                                table: schema.name.clone(),
+                                constraint: fk.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build one atomic WAL batch for every table replacement.
+        let mut batch = WriteBatch::new();
+        let base_seq = self.current_history_seq()?;
+        let mut next_seq = base_seq;
+        let mut last_time = if base_seq == 0 {
+            self.sql_now_micros
+        } else {
+            self.next_history_time(base_seq.saturating_add(1))?
+        };
+        let mut history_seqs: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        for (tname, map) in &plans {
+            let schema = schemas_by_name.get(tname).unwrap();
+            if map.is_empty() {
+                history_seqs.insert(tname.clone(), None);
+                continue;
+            }
+            if schema.system_time.is_some() {
+                let seq = next_seq.checked_add(1).ok_or_else(|| {
+                    SchemaError::CorruptCatalog("history sequence overflow".to_string())
+                })?;
+                next_seq = seq;
+                if seq > base_seq + 1 || base_seq == 0 {
+                    if seq > base_seq {
+                        let delta = i64::try_from(
+                            seq.saturating_sub(base_seq).saturating_sub(1),
+                        )
+                        .unwrap_or(i64::MAX);
+                        last_time = last_time.max(
+                            self.sql_now_micros.saturating_add(delta),
+                        );
+                    }
+                }
+                batch.put(history_seq_key(), seq.to_be_bytes().to_vec());
+                batch.put(history_time_key(seq), last_time.to_be_bytes().to_vec());
+                history_seqs.insert(tname.clone(), Some(seq));
+            } else {
+                history_seqs.insert(tname.clone(), None);
+            }
+        }
+
+        let mut pending: Vec<PendingChange> = Vec::new();
+        for (tname, map) in &plans {
+            let schema = schemas_by_name.get(tname).unwrap();
+            let history_seq = history_seqs.get(tname).copied().flatten();
+            batch.delete(column_stats_key(schema.id));
+            let old_count = map.values().map(|(_, rows)| rows.len() as u64).sum::<u64>();
+            let mut new_count = 0u64;
+            for (old_row, new_rows) in map.values() {
+                let old_pk = encode_pk_row(schema, old_row);
+                batch.delete(row_key(schema.id, &old_pk));
+                for idx in &schema.indexes {
+                    if idx.unique {
+                        if let Some(uk) = unique_key_for_row(schema, idx, old_row) {
+                            batch.delete(uk);
+                        }
+                    } else {
+                        for key in non_unique_keys_for_row(schema, idx, old_row, &old_pk) {
+                            batch.delete(key);
+                        }
+                    }
+                }
+                new_count = new_count.saturating_add(new_rows.len() as u64);
+                let same_identity = new_rows
+                    .iter()
+                    .find(|row| encode_pk_row(schema, row) == old_pk);
+                if new_rows.is_empty() {
+                    pending.push(pending_change(schema, ChangeOp::Delete, Some(old_row), None));
+                    if let Some(history_seq) = history_seq {
+                        Self::record_history(
+                            &mut batch,
+                            schema,
+                            history_seq,
+                            HistoryOp::Delete,
+                            old_row,
+                        );
+                    }
+                } else {
+                    if let Some(history_seq) = history_seq {
+                        if let Some(updated) = same_identity {
+                            Self::record_history(
+                                &mut batch,
+                                schema,
+                                history_seq,
+                                HistoryOp::Update,
+                                updated,
+                            );
+                        } else {
+                            Self::record_history(
+                                &mut batch,
+                                schema,
+                                history_seq,
+                                HistoryOp::Delete,
+                                old_row,
+                            );
+                        }
+                        for row in new_rows {
+                            if same_identity.is_some_and(|updated| {
+                                encode_pk_row(schema, row) == encode_pk_row(schema, updated)
+                            }) {
+                                continue;
+                            }
+                            Self::record_history(
+                                &mut batch,
+                                schema,
+                                history_seq,
+                                HistoryOp::Insert,
+                                row,
+                            );
+                        }
+                    }
+                    if new_rows.len() == 1 && same_identity.is_some() {
+                        pending.push(pending_change(
+                            schema,
+                            ChangeOp::Update,
+                            Some(old_row),
+                            Some(&new_rows[0]),
+                        ));
+                    } else {
+                        pending.push(pending_change(schema, ChangeOp::Delete, Some(old_row), None));
+                        for row in new_rows {
+                            pending.push(pending_change(schema, ChangeOp::Insert, None, Some(row)));
+                        }
+                    }
+                }
+                for new_row in new_rows {
+                    let new_pk = encode_pk_row(schema, new_row);
+                    batch.put(row_key(schema.id, &new_pk), encode_row(new_row));
+                    for idx in &schema.indexes {
+                        if idx.unique {
+                            if let Some(uk) = unique_key_for_row(schema, idx, new_row) {
+                                batch.put(uk, new_pk.clone());
+                            }
+                        } else {
+                            for key in non_unique_keys_for_row(schema, idx, new_row, &new_pk) {
+                                batch.put(key, Vec::new());
                             }
                         }
                     }
                 }
-                new_rows.push(new_row);
             }
-            validated.push((old_row, new_rows));
+            let current = self.table_row_count_by_schema(schema)?;
+            let updated = current
+                .saturating_sub(map.len() as u64)
+                .saturating_add(new_count);
+            let _ = old_count;
+            batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         }
-        let mut batch = WriteBatch::new();
-        let temporal = schema.system_time.is_some();
-        let history_seq = if temporal {
-            Some(self.allocate_history_seq(&mut batch)?)
-        } else {
-            None
-        };
-        batch.delete(column_stats_key(schema.id));
-        for (old_row, _) in &validated {
-            let old_pk = encode_pk_row(&schema, old_row);
-            batch.delete(row_key(schema.id, &old_pk));
-            for idx in &schema.indexes {
-                if idx.unique {
-                    if let Some(uk) = unique_key_for_row(&schema, idx, old_row) {
-                        batch.delete(uk);
-                    }
-                } else {
-                    for key in non_unique_keys_for_row(&schema, idx, old_row, &old_pk) {
-                        batch.delete(key);
-                    }
-                }
-            }
-        }
-        let mut pending: Vec<PendingChange> = Vec::new();
-        for (old_row, new_rows) in &validated {
-            let old_pk = encode_pk_row(&schema, old_row);
-            if new_rows.is_empty() {
-                pending.push(pending_change(&schema, ChangeOp::Delete, Some(old_row), None));
-                if let Some(history_seq) = history_seq {
-                    Self::record_history(
-                        &mut batch,
-                        &schema,
-                        history_seq,
-                        HistoryOp::Delete,
-                        old_row,
-                    );
-                }
-                continue;
-            }
-            let same_identity = new_rows
-                .iter()
-                .find(|row| encode_pk_row(&schema, row) == old_pk);
-            if let Some(history_seq) = history_seq {
-                if let Some(updated) = same_identity {
-                    Self::record_history(
-                        &mut batch,
-                        &schema,
-                        history_seq,
-                        HistoryOp::Update,
-                        updated,
-                    );
-                } else {
-                    Self::record_history(
-                        &mut batch,
-                        &schema,
-                        history_seq,
-                        HistoryOp::Delete,
-                        old_row,
-                    );
-                }
-                for row in new_rows {
-                    if let Some(updated) = same_identity {
-                        if encode_pk_row(&schema, row) == encode_pk_row(&schema, updated) {
-                            continue;
-                        }
-                    }
-                    Self::record_history(
-                        &mut batch,
-                        &schema,
-                        history_seq,
-                        HistoryOp::Insert,
-                        row,
-                    );
-                }
-            }
-            if new_rows.len() == 1 && same_identity.is_some() {
-                pending.push(pending_change(
-                    &schema,
-                    ChangeOp::Update,
-                    Some(old_row),
-                    Some(&new_rows[0]),
-                ));
-            } else {
-                pending.push(pending_change(&schema, ChangeOp::Delete, Some(old_row), None));
-                for row in new_rows {
-                    pending.push(pending_change(&schema, ChangeOp::Insert, None, Some(row)));
-                }
-            }
-            for new_row in new_rows {
-                let new_pk = encode_pk_row(&schema, new_row);
-                batch.put(row_key(schema.id, &new_pk), encode_row(new_row));
-                for idx in &schema.indexes {
-                    if idx.unique {
-                        if let Some(uk) = unique_key_for_row(&schema, idx, new_row) {
-                            batch.put(uk, new_pk.clone());
-                        }
-                    } else {
-                        for key in non_unique_keys_for_row(&schema, idx, new_row, &new_pk) {
-                            batch.put(key, Vec::new());
-                        }
-                    }
-                }
-            }
-        }
-        let old_count = validated.len() as u64;
-        let new_count: u64 = validated.iter().map(|(_, rows)| rows.len() as u64).sum();
-        let current = self.table_row_count_by_schema(&schema)?;
-        let updated = current.saturating_sub(old_count).saturating_add(new_count);
-        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
         self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
-        if let Some(history_seq) = history_seq {
-            let _ = history_seq;
-            self.prune_history_retention_for_schema(&schema)?;
+        for (tname, map) in &plans {
+            let schema = schemas_by_name.get(tname).unwrap();
+            if schema.system_time.is_some() {
+                self.prune_history_retention_for_schema(schema)?;
+            }
+            if tname != table && self.has_triggers {
+                for (old_row, new_rows) in map.values() {
+                    if new_rows.is_empty() {
+                        self.fire_triggers(tname, TriggerEvent::Delete, Some(old_row), None)?;
+                    } else if new_rows.len() == 1
+                        && encode_pk_row(schema, &new_rows[0])
+                            == encode_pk_row(schema, old_row)
+                    {
+                        self.fire_triggers(
+                            tname,
+                            TriggerEvent::Update,
+                            Some(old_row),
+                            Some(&new_rows[0]),
+                        )?;
+                    }
+                }
+            }
         }
-        Ok(validated.len())
+        Ok(root_count)
     }
 
     pub fn delete_rows(&mut self, table: &str, rows: &[Vec<Value>]) -> Result<usize, SchemaError> {

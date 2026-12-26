@@ -465,6 +465,7 @@ worker.stop()?;
   `cold_scan` cross-checks lakehouse manifest segment stats against the authoritative segment
   header; mismatch/corruption fails closed (`ColdStale(Corrupt)`/`ColdCorrupt`; Auto falls back
   to rows). `ColdManifest::decode` also validates summary shape/types/row-count sums.
+- Cold historical SQL: hybrid cold sidecar records `history_seq -> snapshot_id` mappings (alongside schema CRC); `query_sql` / `query_sql_with_consistency` routes single-table analytical `AS OF <seq>` / `FOR SYSTEM_TIME AS OF <seq>` queries to the matching immutable lakehouse snapshot (`RouteReason::ColdHistory`), even when the active cold head is stale; missing/unmatched snapshots fall back to row history in `Auto` (`ColdHistoryMissing`) and fail `Cold` reads with `ColdMissing`. Timestamp/other temporal forms remain row-based.
 - Cold retention/GC: `axion_lakehouse::RetentionPolicy` (`keep_last_snapshots`,
   `retain_tag_history`, `retain_branch_history`, `protect_snapshots`) and
   `Lakehouse::{plan_retention, prune_retention, retention_metrics}` are exposed through

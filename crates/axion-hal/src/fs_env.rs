@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -88,6 +87,76 @@ pub enum OsIoBackend {
     Sync,
     IoUring,
     IoUringDirect,
+}
+
+/// File operation that can receive a deterministic fault from a `FaultInjector`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OsOp {
+    Read,
+    Write,
+    Sync,
+    Open,
+    Remove,
+    Rename,
+}
+
+/// A deterministic fault consumed from a `FaultInjector` for one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsFault {
+    /// Perform a read of at most this many bytes.
+    ShortRead(usize),
+    /// Perform a write of at most this many bytes.
+    ShortWrite(usize),
+    /// Fail with `IoError::Interrupted` (callers retry transparently).
+    Interrupted,
+    /// Fail with `IoError::NoSpace` before mutating anything.
+    NoSpace,
+    /// Fail with an EIO-style `IoError::Other` before mutating anything.
+    Io,
+}
+
+/// Scripted, deterministic fault injector for `OsEnv` file operations.
+///
+/// Each operation pops the next queued fault for its `OsOp`; when the queue for an
+/// operation is empty it runs normally. Default `OsEnv::new` carries no injector.
+/// On the `io_uring` async submission path, non-retryable faults are returned directly
+/// from `submit_*`; the synchronous/Sync backend reports them in the completion.
+#[derive(Debug, Clone, Default)]
+pub struct FaultInjector {
+    queues: BTreeMap<OsOp, VecDeque<OsFault>>,
+    injected: BTreeMap<OsOp, u64>,
+}
+
+impl FaultInjector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder-style variant of [`FaultInjector::inject`].
+    pub fn with(mut self, op: OsOp, fault: OsFault) -> Self {
+        self.inject(op, fault);
+        self
+    }
+
+    pub fn inject(&mut self, op: OsOp, fault: OsFault) -> &mut Self {
+        self.queues.entry(op).or_default().push_back(fault);
+        self
+    }
+
+    /// Pops the next scripted fault for `op`, if any.
+    pub fn next_fault(&mut self, op: OsOp) -> Option<OsFault> {
+        let fault = self.queues.get_mut(&op)?.pop_front()?;
+        *self.injected.entry(op).or_default() += 1;
+        Some(fault)
+    }
+
+    pub fn injected_count(&self, op: OsOp) -> u64 {
+        self.injected.get(&op).copied().unwrap_or(0)
+    }
+
+    pub fn remaining(&self, op: OsOp) -> usize {
+        self.queues.get(&op).map_or(0, VecDeque::len)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -819,8 +888,9 @@ mod uring {
             offset: u64,
             buffer_id: BufferId,
             data: Vec<u8>,
+            write_len: usize,
         ) -> IoResult<IoToken> {
-            let len_u32 = u32::try_from(data.len())
+            let len_u32 = u32::try_from(write_len)
                 .map_err(|_| IoError::InvalidInput("write buffer exceeds u32::MAX".to_string()))?;
             let mut state = self.lock();
             if !state.in_flight_buffers.insert(buffer_id) {
@@ -896,6 +966,52 @@ mod uring {
                 }
             }
         }
+
+        /// Drains up to `max` completions, blocking only until the first one is ready and
+        /// then opportunistically harvesting any other CQEs already posted to the ring.
+        pub(super) fn poll_completions_async(&self, max: usize) -> IoResult<Vec<IoCompletion>> {
+            let mut out = Vec::new();
+            if max == 0 {
+                return Ok(out);
+            }
+            let mut state = self.lock();
+            while out.len() < max {
+                let Some(done) = state.ready.pop_front() else {
+                    break;
+                };
+                out.push(done);
+            }
+            if out.is_empty() {
+                if state.pending.is_empty() {
+                    return Ok(out);
+                }
+                loop {
+                    let (user_data, res) = state.ring.wait_cqe()?;
+                    if state.complete_cqe(user_data, res) {
+                        break;
+                    }
+                }
+                while out.len() < max {
+                    let Some(done) = state.ready.pop_front() else {
+                        break;
+                    };
+                    out.push(done);
+                }
+            }
+            while out.len() < max && !state.pending.is_empty() {
+                let Some((user_data, res)) = state.ring.try_cqe() else {
+                    break;
+                };
+                state.complete_cqe(user_data, res);
+                while out.len() < max {
+                    let Some(done) = state.ready.pop_front() else {
+                        break;
+                    };
+                    out.push(done);
+                }
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -962,6 +1078,17 @@ impl DirectAsyncState {
         }
         completion
     }
+
+    fn poll_batch(&mut self, max: usize) -> Vec<IoCompletion> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let Some(done) = self.poll() else {
+                break;
+            };
+            out.push(done);
+        }
+        out
+    }
 }
 
 /// OS-backed storage file using `std::fs::File` or a Linux `io_uring` ring.
@@ -969,6 +1096,99 @@ pub struct OsFile {
     file: File,
     async_io: OsFileAsync,
     direct_async: DirectAsyncState,
+    faults: Option<Arc<Mutex<FaultInjector>>>,
+}
+
+impl OsFile {
+    fn next_fault(&self, op: OsOp) -> Option<OsFault> {
+        let faults = self.faults.as_ref()?;
+        faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_fault(op)
+    }
+
+    /// Consumes scripted faults for `op`: `Interrupted` is retried transparently,
+    /// `NoSpace`/`Io` fail before mutation, and short I/O returns a byte cap.
+    fn fault_limit(&self, op: OsOp, allow_short: bool) -> IoResult<Option<usize>> {
+        loop {
+            match self.next_fault(op) {
+                None => return Ok(None),
+                Some(OsFault::Interrupted) => continue,
+                Some(OsFault::NoSpace) => return Err(IoError::NoSpace),
+                Some(OsFault::Io) => return Err(IoError::Other("injected EIO".to_string())),
+                Some(OsFault::ShortRead(limit)) if allow_short && op == OsOp::Read => {
+                    return Ok(Some(limit));
+                }
+                Some(OsFault::ShortWrite(limit)) if allow_short && op == OsOp::Write => {
+                    return Ok(Some(limit));
+                }
+                Some(other) => {
+                    return Err(IoError::Other(format!(
+                        "invalid injected fault {other:?} for {op:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn raw_read_at(&self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
+        loop {
+            let res = match &self.async_io {
+                OsFileAsync::Sync { .. } => {
+                    let mut f = &self.file;
+                    match f.seek(SeekFrom::Start(offset)).map_err(map_io_err) {
+                        Ok(_) => {}
+                        Err(IoError::Interrupted) => continue,
+                        Err(err) => return Err(err),
+                    }
+                    f.read(buf).map_err(map_io_err)
+                }
+                #[cfg(target_os = "linux")]
+                OsFileAsync::Uring(io) => io.sync_read_at(&self.file, offset, buf),
+            };
+            match res {
+                Err(IoError::Interrupted) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn raw_write_at(&mut self, offset: u64, data: &[u8]) -> IoResult<usize> {
+        loop {
+            let res = match &self.async_io {
+                OsFileAsync::Sync { .. } => {
+                    let mut f = &self.file;
+                    match f.seek(SeekFrom::Start(offset)).map_err(map_io_err) {
+                        Ok(_) => {}
+                        Err(IoError::Interrupted) => continue,
+                        Err(err) => return Err(err),
+                    }
+                    f.write(data).map_err(map_io_err)
+                }
+                #[cfg(target_os = "linux")]
+                OsFileAsync::Uring(io) => io.sync_write_at(&self.file, offset, data),
+            };
+            match res {
+                Err(IoError::Interrupted) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn raw_sync_all(&mut self) -> IoResult<()> {
+        loop {
+            let res = match &self.async_io {
+                OsFileAsync::Sync { .. } => self.file.sync_all().map_err(map_io_err),
+                #[cfg(target_os = "linux")]
+                OsFileAsync::Uring(io) => io.sync_sync_all(&self.file),
+            };
+            match res {
+                Err(IoError::Interrupted) => continue,
+                other => return other,
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for OsFile {

@@ -458,3 +458,128 @@ fn no_op_portion_update_coalesces_back_to_single_row() {
         ]]
     );
 }
+
+#[test]
+fn temporal_dml_enforces_parent_foreign_keys_and_actions_atomically() {
+    let mut env = SimEnv::new(8806, FaultConfig::lossless());
+    let mut engine = TableEngine::open(&mut env, "temporal_dml_fk").unwrap();
+    exec(
+        &mut engine,
+        "CREATE TABLE rates (
+            id INT PRIMARY KEY,
+            price INT NOT NULL,
+            vf TIMESTAMP NOT NULL,
+            vt TIMESTAMP,
+            WITH VALID TIME (vf, vt),
+            WITH SYSTEM_TIME
+         );
+         CREATE TABLE restrict_child (
+            id INT PRIMARY KEY,
+            rate_id INT NOT NULL REFERENCES rates(id)
+         );
+         CREATE TABLE cascade_child (
+            id INT PRIMARY KEY,
+            rate_id INT NOT NULL REFERENCES rates(id) ON DELETE CASCADE
+         );
+         CREATE TABLE setnull_child (
+            id INT PRIMARY KEY,
+            rate_id INT REFERENCES rates(id) ON DELETE SET NULL
+         );
+         CREATE TABLE update_child (
+            id INT PRIMARY KEY,
+            rate_id INT NOT NULL REFERENCES rates(id) ON UPDATE CASCADE
+         );
+         INSERT INTO rates VALUES
+            (1, 10, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-12-01 00:00:00');
+         INSERT INTO restrict_child VALUES (1, 1);
+         INSERT INTO cascade_child VALUES (1, 1);
+         INSERT INTO setnull_child VALUES (1, 1);",
+    );
+
+    // Partial split keeps the referenced primary key alive, so no FK action fires.
+    assert_eq!(
+        exec(
+            &mut engine,
+            "DELETE FROM rates FOR PORTION OF VALID_TIME
+                FROM TIMESTAMP '2024-03-01 00:00:00'
+                TO   TIMESTAMP '2024-06-01 00:00:00'
+             WHERE id = 1;"
+        ),
+        "DELETE 1"
+    );
+    assert_eq!(rows(&mut engine, "SELECT id FROM restrict_child;"), vec![vec![Value::Int(1)]]);
+    assert_eq!(rows(&mut engine, "SELECT id FROM cascade_child;"), vec![vec![Value::Int(1)]]);
+    assert_eq!(rows(&mut engine, "SELECT id, rate_id FROM setnull_child;"), vec![vec![Value::Int(1), Value::Int(1)]]);
+
+    // Complete removal hits RESTRICT first and fails atomically.
+    let before_rates = rows(
+        &mut engine,
+        "SELECT id, vf, vt FROM rates FOR VALID_TIME ALL ORDER BY vf;",
+    );
+    assert!(matches!(
+        engine.execute_sql(
+            "DELETE FROM rates FOR PORTION OF VALID_TIME
+                FROM TIMESTAMP '2024-01-01 00:00:00'
+                TO   TIMESTAMP '2024-12-01 00:00:00';"
+        ),
+        Err(SchemaError::ForeignKeyViolation { .. })
+    ));
+    assert_eq!(
+        rows(
+            &mut engine,
+            "SELECT id, vf, vt FROM rates FOR VALID_TIME ALL ORDER BY vf;"
+        ),
+        before_rates
+    );
+
+    // Remove the restrict child, then complete removal cascades/deletes and nulls
+    // all referencing rows in the same statement.
+    exec(&mut engine, "DELETE FROM restrict_child WHERE id = 1;");
+    assert_eq!(
+        exec(
+            &mut engine,
+            "DELETE FROM rates FOR PORTION OF VALID_TIME
+                FROM TIMESTAMP '2024-01-01 00:00:00'
+                TO   TIMESTAMP '2024-12-01 00:00:00';"
+        ),
+        "DELETE 2"
+    );
+    assert!(rows(&mut engine, "SELECT id FROM rates FOR VALID_TIME ALL;").is_empty());
+    assert!(rows(&mut engine, "SELECT id FROM cascade_child;").is_empty());
+    assert_eq!(
+        rows(&mut engine, "SELECT id, rate_id FROM setnull_child;"),
+        vec![vec![Value::Int(1), Value::Null]]
+    );
+
+    // ON UPDATE CASCADE acts when a period replacement removes the old key.
+    exec(
+        &mut engine,
+        "INSERT INTO rates VALUES
+            (2, 20, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-03-01 00:00:00');
+         INSERT INTO update_child VALUES (1, 2);",
+    );
+    assert_eq!(
+        exec(
+            &mut engine,
+            "UPDATE rates FOR PORTION OF VALID_TIME
+                FROM TIMESTAMP '2024-01-01 00:00:00'
+                TO   TIMESTAMP '2024-03-01 00:00:00'
+             SET id = 5 WHERE id = 2;"
+        ),
+        "UPDATE 1"
+    );
+    assert_eq!(
+        rows(&mut engine, "SELECT id, price FROM rates FOR VALID_TIME ALL ORDER BY vf;"),
+        vec![vec![Value::Int(5), Value::Int(20)]]
+    );
+    assert_eq!(
+        rows(&mut engine, "SELECT id, rate_id FROM update_child;"),
+        vec![vec![Value::Int(1), Value::Int(5)]]
+    );
+
+    // Child-side FK validation rejects an insert that does not reference a parent.
+    assert!(matches!(
+        engine.execute_sql("INSERT INTO setnull_child VALUES (2, 99);"),
+        Err(SchemaError::ForeignKeyViolation { .. })
+    ));
+}

@@ -208,9 +208,11 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
   CDC events, RLS filters (`UPDATE` checks every fragment), row counts, and
   AFTER triggers (one UPDATE trigger per affected logical row with the updated
   middle version, or one DELETE trigger per affected row for portion deletes).
-- Tables with foreign keys (as child or referenced parent) are currently
-  rejected for period DML with `Unsupported`; run explicit row-level DML
-  instead.
+- Foreign keys are checked atomically for new fragments, and parent period
+  replacement/deletion triggers referencing-table `RESTRICT`, `CASCADE`,
+  `SET NULL` (on delete) and single-target `ON UPDATE CASCADE`/`SET NULL`
+  actions in the same WAL batch, including recursive cascades. A split that
+  keeps the referenced parent key present does not fire child actions.
 
 ## Limits (follow-ups)
 
@@ -233,6 +235,13 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
 - `ERASE` covers the live engine only (not backups/replicas/external sinks).
 - History captures DML performed after a table enables system time (or after
   upgrading legacy tables); pre-existing rows have no earlier history records.
-- Time-travel pushdown is limited to primary-key equality point lookups and
-  live row scans; joins/aggregates/other predicates replay table history, and
-  columnar/lakehouse/sync tiers use their own snapshot/time-travel APIs.
+- Row-engine time-travel pushdown covers primary-key equality/`IN` point
+  lookups and single-table analytical SQL routed to matching hybrid cold
+  lakehouse snapshots (`AS OF <seq>` / `FOR SYSTEM_TIME AS OF <seq>` when a
+  snapshot for that sequence and schema exists; otherwise row history). Joins,
+  CTEs, timestamp bounds, and non-matching historical snapshots replay row
+  history; lakehouse/sync tiers otherwise expose their own snapshot APIs.
+- Valid-time tables with a non-primary-key `UNIQUE` column cannot split one
+  stored version into multiple fragments that keep the same unique value;
+  use a unique index over the logical entity key or model distinct entities
+  explicitly.
