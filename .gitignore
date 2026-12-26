@@ -19,3 +19,7 @@ node_modules/
 /docs-site/node_modules/
 /docs-site/dist/
 /docs-site/.astro/
+
+# Python bytecode from local scripts
+__pycache__/
+*.py[cod]
