@@ -26,6 +26,8 @@ pub enum SqlPlan {
         query: AnalyticalQuery,
         /// Output column names/types as the row SQL engine reports them.
         output_columns: Vec<(String, ColumnType)>,
+        /// Explicit integer system-time basis (`AS OF n` / `FOR SYSTEM_TIME AS OF n`).
+        as_of_seq: Option<u64>,
     },
     RowFallback {
         reason: String,
@@ -320,6 +322,7 @@ struct RawSelect {
     distinct: bool,
     items: Vec<RawItem>,
     table: String,
+    as_of_seq: Option<u64>,
     where_expr: Option<Cond>,
     group_by: Vec<RawKey>,
     having: Option<Cond>,
@@ -464,9 +467,36 @@ impl Parser {
         }
         self.expect_kw("from")?;
         let table = self.expect_ident("table name")?;
-        if self.next_is_ident("as") {
-            return Err("table aliases are not eligible".to_string());
-        }
+        let as_of_seq = if self.eat_ident("as") {
+            if self.eat_ident("of") {
+                match self.next() {
+                    Some(Token::Int(n)) if n >= 0 => Some(n as u64),
+                    _ => return Err("historical SQL requires integer AS OF sequence".to_string()),
+                }
+            } else {
+                return Err("table aliases are not eligible".to_string());
+            }
+        } else if self.eat_ident("for") {
+            if self.eat_ident("system_time")
+                || (self.eat_ident("system") && self.eat_ident("time"))
+            {
+                self.expect_kw("as")?;
+                self.expect_kw("of")?;
+                match self.next() {
+                    Some(Token::Int(n)) if n >= 0 => Some(n as u64),
+                    _ => {
+                        return Err(
+                            "historical SQL requires integer FOR SYSTEM_TIME AS OF sequence"
+                                .to_string(),
+                        )
+                    }
+                }
+            } else {
+                return Err("unsupported FROM clause after FOR".to_string());
+            }
+        } else {
+            None
+        };
         if let Some(Token::Ident(s)) = self.peek() {
             if matches!(
                 s.as_str(),
@@ -576,6 +606,7 @@ impl Parser {
             distinct,
             items,
             table,
+            as_of_seq,
             where_expr,
             group_by,
             having,
@@ -1987,7 +2018,7 @@ fn plan_sql_inner(
     schema: &TableSchema,
     table: &str,
     sql: &str,
-) -> Result<(AnalyticalQuery, Vec<(String, ColumnType)>), String> {
+) -> Result<(AnalyticalQuery, Vec<(String, ColumnType)>, Option<u64>), String> {
     let tokens = tokenize(sql)?;
     if tokens.is_empty() {
         return Err("empty SQL".to_string());
@@ -2360,14 +2391,15 @@ fn plan_sql_inner(
     }
 
     validate_query(schema, &query).map_err(|e| format!("validation: {e}"))?;
-    Ok((query, output_columns))
+    Ok((query, output_columns, raw.as_of_seq))
 }
 
 pub fn plan_sql(schema: &TableSchema, table: &str, sql: &str) -> SqlPlan {
     match plan_sql_inner(schema, table, sql) {
-        Ok((query, output_columns)) => SqlPlan::Analytical {
+        Ok((query, output_columns, as_of_seq)) => SqlPlan::Analytical {
             query,
             output_columns,
+            as_of_seq,
         },
         Err(reason) => fallback(reason),
     }

@@ -225,7 +225,8 @@ fn insert_hot_path_preserves_history_cdc_constraints_and_transactions() {
             "CREATE TABLE t (
                 id INT PRIMARY KEY,
                 grp INT NOT NULL CHECK (grp >= 0),
-                payload TEXT
+                payload TEXT,
+                WITH SYSTEM_TIME
              );
              CREATE INDEX idx_t_grp ON t (grp);",
         )

@@ -1222,6 +1222,14 @@ pub struct ValidTimeDef {
     pub to_column: String,
 }
 
+/// Per-table temporal capability. `None` preserves atemporal (zero-overhead) storage.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SystemTimeDef {
+    /// Retain history for the most recent `N` history sequences, keeping one
+    /// baseline version per primary key at the prune boundary. `None` keeps all.
+    pub retention: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     pub id: u32,
@@ -1233,10 +1241,11 @@ pub struct TableSchema {
     pub checks: Vec<CheckDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
     pub valid_time: Option<ValidTimeDef>,
+    pub system_time: Option<SystemTimeDef>,
 }
 
 const SCHEMA_MAGIC: u32 = 0x4158_5453; // "AXTS"
-const SCHEMA_VERSION: u8 = 12;
+pub(crate) const SCHEMA_VERSION: u8 = 13;
 const SCHEMA_VERSION_V1: u8 = 1;
 const SCHEMA_VERSION_V2: u8 = 2;
 const SCHEMA_VERSION_V3: u8 = 3;
@@ -1249,6 +1258,7 @@ const SCHEMA_VERSION_V9: u8 = 9;
 const SCHEMA_VERSION_V10: u8 = 10;
 const SCHEMA_VERSION_V11: u8 = 11;
 const SCHEMA_VERSION_V12: u8 = 12;
+const SCHEMA_VERSION_V13: u8 = 13;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyV5Layout {
@@ -1482,6 +1492,21 @@ impl TableSchema {
                 }
             }
         }
+        if version >= SCHEMA_VERSION_V13 {
+            match &self.system_time {
+                None => buf.push(0),
+                Some(system_time) => {
+                    buf.push(1);
+                    match system_time.retention {
+                        None => buf.push(0),
+                        Some(retention) => {
+                            buf.push(1);
+                            buf.extend_from_slice(&retention.to_be_bytes());
+                        }
+                    }
+                }
+            }
+        }
 
         buf
     }
@@ -1546,7 +1571,8 @@ impl TableSchema {
             | SCHEMA_VERSION_V9
             | SCHEMA_VERSION_V10
             | SCHEMA_VERSION_V11
-            | SCHEMA_VERSION_V12 => Self::decode_with_layout(bytes, CURRENT_LAYOUT),
+            | SCHEMA_VERSION_V12
+            | SCHEMA_VERSION_V13 => Self::decode_with_layout(bytes, CURRENT_LAYOUT),
             _ => Err(SchemaError::CorruptCatalog(
                 "invalid TableSchema magic or version".to_string(),
             )),
@@ -1825,6 +1851,39 @@ impl TableSchema {
             None
         };
 
+        // Tables written before v13 recorded system-time history unconditionally,
+        // so legacy catalogs keep the capability enabled on upgrade.
+        let system_time = if version >= SCHEMA_VERSION_V13 {
+            match r.read_u8()? {
+                0 => None,
+                1 => {
+                    let retention = match r.read_u8()? {
+                        0 => None,
+                        1 => Some(u64::from_be_bytes(
+                            r.take(8)?.try_into().map_err(|_| {
+                                SchemaError::CorruptCatalog(
+                                    "invalid system-time retention".to_string(),
+                                )
+                            })?,
+                        )),
+                        tag => {
+                            return Err(SchemaError::CorruptCatalog(format!(
+                                "invalid system-time retention tag {tag}"
+                            )))
+                        }
+                    };
+                    Some(SystemTimeDef { retention })
+                }
+                tag => {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "invalid system-time tag {tag}"
+                    )))
+                }
+            }
+        } else {
+            Some(SystemTimeDef::default())
+        };
+
         if r.pos != bytes.len() {
             return Err(SchemaError::CorruptCatalog(
                 "trailing bytes in TableSchema".to_string(),
@@ -1841,6 +1900,7 @@ impl TableSchema {
             checks,
             foreign_keys,
             valid_time,
+            system_time,
         })
     }
 }
@@ -2124,12 +2184,15 @@ mod tests {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             valid_time: None,
+            system_time: None,
         }
     }
 
     #[test]
     fn decodes_legacy_v5_layouts_and_v6() {
         let base = sample_schema();
+        let mut legacy_base = base.clone();
+        legacy_base.system_time = Some(SystemTimeDef::default());
         for layout in [
             LegacyV5Layout::Composite,
             LegacyV5Layout::Generated,
@@ -2137,14 +2200,16 @@ mod tests {
         ] {
             let encoded = base.encode_legacy_v5(layout);
             let decoded = TableSchema::decode(&encoded).unwrap();
-            assert_eq!(decoded, base);
+            assert_eq!(decoded, legacy_base);
         }
 
         let mut generated = base.clone();
         generated.columns[1].generated = Some("abs(id)".to_string());
         let decoded = TableSchema::decode(&generated.encode_legacy_v5(LegacyV5Layout::Generated))
             .unwrap();
-        assert_eq!(decoded, generated);
+        let mut expected_generated = generated.clone();
+        expected_generated.system_time = Some(SystemTimeDef::default());
+        assert_eq!(decoded, expected_generated);
 
         let mut with_fk = base.clone();
         with_fk.foreign_keys.push(ForeignKeyDef {
@@ -2161,7 +2226,9 @@ mod tests {
         assert_eq!(decoded_v6.foreign_keys[0].on_update, FkAction::Restrict);
         assert_eq!(decoded_v6.foreign_keys[0].extra_columns, vec!["name"]);
         let decoded_v7 = TableSchema::decode(&with_fk.encode_version(7)).unwrap();
-        assert_eq!(decoded_v7, with_fk);
+        let mut legacy_fk = with_fk.clone();
+        legacy_fk.system_time = Some(SystemTimeDef::default());
+        assert_eq!(decoded_v7, legacy_fk);
         assert_eq!(decoded_v7.valid_time, None);
         let decoded_v8 = TableSchema::decode(&with_fk.encode()).unwrap();
         assert_eq!(decoded_v8, with_fk);
@@ -2179,7 +2246,9 @@ mod tests {
         composite_v5.foreign_keys[0].on_update = FkAction::Restrict;
         composite_v5.indexes[0].extra_column_indices = vec![1];
         let decoded = TableSchema::decode(&composite_v5.encode_version(5)).unwrap();
-        assert_eq!(decoded, composite_v5);
+        let mut legacy_composite = composite_v5.clone();
+        legacy_composite.system_time = Some(SystemTimeDef::default());
+        assert_eq!(decoded, legacy_composite);
     }
 
     #[test]

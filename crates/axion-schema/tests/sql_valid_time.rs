@@ -40,7 +40,7 @@ fn valid_time_ddl_insert_update_current_all_and_as_of_queries() {
             price INT NOT NULL,
             vf TIMESTAMP NOT NULL,
             vt TIMESTAMP,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );",
     );
     let schema = engine.get_table("rates").unwrap();
@@ -201,7 +201,7 @@ fn valid_time_overlaps_adjacent_boundaries_and_interval_validation() {
             resource TEXT NOT NULL,
             vf TIMESTAMP NOT NULL,
             vt TIMESTAMP,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );
          INSERT INTO bookings VALUES
             (1, 'a', TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 01:00:00'),
@@ -345,7 +345,7 @@ fn valid_time_date_columns_joins_aggregates_and_ctes() {
             price INT NOT NULL,
             vf DATE NOT NULL,
             vt DATE,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );
          CREATE TABLE orders (
             id INT PRIMARY KEY,
@@ -459,7 +459,7 @@ fn bitemporal_system_time_and_valid_time_combinations() {
             amount INT NOT NULL,
             vf TIMESTAMP NOT NULL,
             vt TIMESTAMP,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );",
     );
     // seq 1
@@ -593,7 +593,7 @@ fn valid_time_persists_checkpoint_reopen_and_legacy_schema_version() {
             label TEXT NOT NULL,
             vf TIMESTAMP NOT NULL,
             vt TIMESTAMP,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );
          INSERT INTO events VALUES
             (1, 'old', TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-06-01 00:00:00'),
@@ -682,7 +682,7 @@ fn valid_time_constraints_triggers_cdc_and_history_interactions() {
             amount INT NOT NULL CHECK (amount > 0),
             vf TIMESTAMP NOT NULL,
             vt TIMESTAMP,
-            WITH VALID TIME (vf, vt)
+            WITH VALID TIME (vf, vt), WITH SYSTEM_TIME
          );
          CREATE TABLE offer_audit (id INT PRIMARY KEY, amount INT NOT NULL);
          CREATE TRIGGER offers_audit_trg AFTER UPDATE ON offers FOR EACH ROW
@@ -784,11 +784,11 @@ fn valid_time_syntax_and_ddl_errors() {
         &mut engine,
         "CREATE TABLE plain (id INT PRIMARY KEY, v INT NOT NULL, vf TIMESTAMP NOT NULL, vt TIMESTAMP);
          CREATE TABLE vt (id INT PRIMARY KEY, vf TIMESTAMP NOT NULL, vt TIMESTAMP,
-                          WITH VALID TIME (vf, vt));
+                          WITH VALID TIME (vf, vt), WITH SYSTEM_TIME);
          INSERT INTO vt VALUES
             (1, TIMESTAMP '2024-01-01 00:00:00', NULL);
          CREATE TABLE vt_bare (id INT PRIMARY KEY, vf DATE NOT NULL, vt DATE,
-                               VALID_TIME (vf, vt));
+                               VALID_TIME (vf, vt), WITH SYSTEM_TIME);
          INSERT INTO vt_bare VALUES (1, DATE '2024-01-01', NULL);
          CREATE VIEW vt_view AS SELECT * FROM vt;",
     );

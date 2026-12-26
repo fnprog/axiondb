@@ -281,7 +281,8 @@ fn on_conflict_expressions_preserve_triggers_history_cdc_indexes_rls_txn() {
                 id INT PRIMARY KEY,
                 qty INT NOT NULL CHECK (qty >= 0),
                 tag TEXT NOT NULL,
-                doubled INT GENERATED ALWAYS AS (qty * 2) STORED
+                doubled INT GENERATED ALWAYS AS (qty * 2) STORED,
+                WITH SYSTEM_TIME
              );
              CREATE INDEX idx_items_qty ON items (qty);
              CREATE TABLE audit (id INT PRIMARY KEY, old_qty INT NOT NULL, new_qty INT NOT NULL);

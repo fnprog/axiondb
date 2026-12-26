@@ -146,7 +146,7 @@ fn fast_path_preserves_pk_changes_and_foreign_key_cascades_with_history() {
     let mut engine = TableEngine::open(&mut env, "update_fastpath_pk_fk").unwrap();
     exec(
         &mut engine,
-        "CREATE TABLE parents (id INT PRIMARY KEY, label TEXT NOT NULL);
+        "CREATE TABLE parents (id INT PRIMARY KEY, label TEXT NOT NULL, WITH SYSTEM_TIME);
          CREATE TABLE children (
             id INT PRIMARY KEY,
             pid INT NOT NULL REFERENCES parents(id) ON UPDATE CASCADE
@@ -192,7 +192,7 @@ fn fast_path_fires_triggers_and_records_history_and_cdc() {
     let mut engine = TableEngine::open(&mut env, "update_fastpath_logs").unwrap();
     exec(
         &mut engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, val INT NOT NULL);
+        "CREATE TABLE items (id INT PRIMARY KEY, val INT NOT NULL, WITH SYSTEM_TIME);
          CREATE TABLE audit (id INT PRIMARY KEY, old_val INT NOT NULL, new_val INT NOT NULL);
          CREATE TRIGGER audit_items AFTER UPDATE ON items FOR EACH ROW
              EXECUTE 'INSERT INTO audit (id, old_val, new_val)

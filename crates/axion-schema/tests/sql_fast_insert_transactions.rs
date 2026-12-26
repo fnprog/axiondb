@@ -30,10 +30,11 @@ fn single_row_literal_and_column_list_fast_paths_preserve_semantics() {
                 id INT PRIMARY KEY,
                 grp INT NOT NULL,
                 qty INT CHECK (qty > 0),
-                note TEXT DEFAULT 'dflt'
+                note TEXT DEFAULT 'dflt',
+                WITH SYSTEM_TIME
              );
              CREATE INDEX idx_items_grp ON items (grp);
-             CREATE TABLE audit (id INT PRIMARY KEY, msg TEXT NOT NULL);
+             CREATE TABLE audit (id INT PRIMARY KEY, msg TEXT NOT NULL, WITH SYSTEM_TIME);
              CREATE TRIGGER trg_items AFTER INSERT ON items FOR EACH ROW
                  EXECUTE 'INSERT INTO audit VALUES (:NEW.id, :NEW.note)';
              CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED);",
@@ -195,7 +196,7 @@ fn transaction_fast_inserts_preserve_savepoints_rls_rebases_and_rollback() {
     let mut engine = TableEngine::open(&mut env, "fast_insert_txn").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, note TEXT);
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, note TEXT, WITH SYSTEM_TIME);
              CREATE INDEX idx_items_grp ON items (grp);",
         )
         .unwrap();
@@ -319,7 +320,7 @@ fn fast_transaction_insert_mixes_with_updates_deletes_savepoints_and_reopen() {
     let mut engine = TableEngine::open(&mut env, "fast_mixed_txn").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, note TEXT);
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, note TEXT, WITH SYSTEM_TIME);
              CREATE INDEX idx_items_grp ON items (grp);
              CREATE UNIQUE INDEX idx_items_val ON items (val);",
         )

@@ -59,6 +59,56 @@ pub fn history_scan_bounds(table_id: u32, max_seq: u64) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
+/// Point-history index: `v | table_id | encoded_pk | seq` (empty value).
+/// Lets per-row history reads avoid scanning the whole table log.
+pub fn history_index_key(table_id: u32, encoded_pk: &[u8], seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + encoded_pk.len());
+    out.push(b'v');
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out.extend_from_slice(encoded_pk);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
+}
+
+pub fn history_index_table_bounds(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(5);
+    start.push(b'v');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    let end = prefix_end(&start);
+    (start, end)
+}
+
+pub fn history_index_pk_bounds(table_id: u32, encoded_pk: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(5 + encoded_pk.len());
+    start.push(b'v');
+    start.extend_from_slice(&table_id.to_be_bytes());
+    start.extend_from_slice(encoded_pk);
+    let end = prefix_end(&start);
+    (start, end)
+}
+
+/// Commit timestamp mapping for a history sequence (microseconds since Unix epoch).
+pub fn history_time_key(seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(b"__cat:htime:");
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
+}
+
+pub fn history_time_bounds() -> (Vec<u8>, Vec<u8>) {
+    let start = b"__cat:htime:".to_vec();
+    let end = prefix_end(&start);
+    (start, end)
+}
+
+/// Highest sequence whose history has been pruned for a table.
+pub fn history_pruned_key(table_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(21);
+    out.extend_from_slice(b"__cat:hprune:");
+    out.extend_from_slice(&table_id.to_be_bytes());
+    out
+}
+
 pub fn table_stats_key(table_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(20);
     out.extend_from_slice(b"__cat:stat:");

@@ -71,6 +71,7 @@ fn test_row_and_schema_decoders_fuzz_never_panic() {
             on_update: FkAction::SetNull,
         }],
         valid_time: None,
+        system_time: None,
     };
     let valid_schema = schema.encode();
 

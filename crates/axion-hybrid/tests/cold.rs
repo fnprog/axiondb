@@ -391,3 +391,95 @@ fn cold_parquet_export_roundtrips_snapshot() {
     );
     assert_eq!(data.schema.len(), 4);
 }
+
+#[test]
+fn as_of_sql_routes_to_matching_cold_snapshots_and_falls_back_when_absent() {
+    let env = sim_env(939);
+    let mut hybrid = HybridTable::open(env, "db", "events").unwrap();
+    hybrid
+        .execute_sql(
+            "CREATE TABLE events (id INT PRIMARY KEY, val INT NOT NULL);
+             INSERT INTO events VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+    let c1 = hybrid.refresh_cold().unwrap();
+    assert_eq!(c1.history_seq, 1);
+
+    let historical = "SELECT id, val FROM events AS OF 1 ORDER BY id;";
+    let hit = hybrid
+        .query_sql_with_consistency(historical, ReadConsistency::Cold)
+        .unwrap();
+    assert_eq!(hit.path, ReadPath::Cold);
+    assert_eq!(hit.reason, RouteReason::ColdHistory);
+    assert_eq!(hit.snapshot_seq, 1);
+    assert_eq!(
+        hit.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)]
+        ]
+    );
+
+    // Mutate the hot tier; the old cold snapshot must still serve AS OF 1
+    // even though the active cold sidecar is stale.
+    hybrid
+        .execute_sql("UPDATE events SET val = 11 WHERE id = 1;")
+        .unwrap();
+    let stale_manifest = hybrid.cold_manifest().unwrap().clone();
+    assert_eq!(stale_manifest.history_seq, 1);
+    assert!(matches!(
+        hybrid.cold_status().unwrap(),
+        ColdStatus::Stale(ColdStaleReason::HistorySeq { .. })
+    ));
+    let hit_again = hybrid
+        .query_sql_with_consistency(
+            "SELECT id, val FROM events FOR SYSTEM_TIME AS OF 1 ORDER BY id;",
+            ReadConsistency::Cold,
+        )
+        .unwrap();
+    assert_eq!(hit_again.path, ReadPath::Cold);
+    assert_eq!(hit_again.reason, RouteReason::ColdHistory);
+    assert_eq!(hit_again.rows, hit.rows);
+
+    // No cold snapshot exists for seq 2 yet: Auto falls back to row history,
+    // strict Cold errors.
+    let future = "SELECT id, val FROM events AS OF 2 ORDER BY id;";
+    assert!(matches!(
+        hybrid.query_sql_with_consistency(future, ReadConsistency::Cold),
+        Err(HybridError::ColdMissing)
+    ));
+    let fallback = hybrid.query_sql(future).unwrap();
+    assert_eq!(fallback.path, ReadPath::Row);
+    assert_eq!(fallback.reason, RouteReason::ColdHistoryMissing);
+    assert_eq!(fallback.snapshot_seq, 2);
+    assert_eq!(
+        fallback.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(11)],
+            vec![Value::Int(2), Value::Int(20)]
+        ]
+    );
+
+    // Refreshing cold records seq 2 while keeping seq 1 addressable.
+    let c2 = hybrid.refresh_cold().unwrap();
+    assert_eq!(c2.history_seq, 2);
+    let both_old = hybrid
+        .query_sql_with_consistency(historical, ReadConsistency::Cold)
+        .unwrap();
+    assert_eq!(both_old.reason, RouteReason::ColdHistory);
+    assert_eq!(both_old.rows, hit.rows);
+    let now_cold = hybrid
+        .query_sql_with_consistency(future, ReadConsistency::Cold)
+        .unwrap();
+    assert_eq!(now_cold.reason, RouteReason::ColdHistory);
+    assert_eq!(now_cold.rows, fallback.rows);
+    // Historical aggregates push down to the matching cold snapshot too.
+    let agg = hybrid
+        .query_sql_with_consistency(
+            "SELECT COUNT(*), SUM(val) FROM events AS OF 1;",
+            ReadConsistency::Cold,
+        )
+        .unwrap();
+    assert_eq!(agg.path, ReadPath::Cold);
+    assert_eq!(agg.rows, vec![vec![Value::Int(2), Value::Int(30)]]);
+}

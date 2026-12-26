@@ -23,9 +23,11 @@ use crate::codec::{
     catalog_view_bounds, catalog_view_key, cdc_log_bounds, cdc_log_key, cdc_meta_key,
     column_stats_key, decode_row, decode_row_projected_into,
     decode_row_projected_into_reuse, encode_key_value_collated, encode_key_value_collated_into,
-    encode_row, encode_row_into, encoded_value_len, history_key, history_scan_bounds,
-    history_seq_key, history_table_bounds, index_scan_bounds, non_unique_index_prefix_bounds,
-    prefix_end, row_key, row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
+    encode_row, encode_row_into, encoded_value_len, history_index_key,
+    history_index_pk_bounds, history_index_table_bounds, history_key, history_pruned_key,
+    history_scan_bounds, history_seq_key, history_table_bounds, history_time_bounds,
+    history_time_key, index_scan_bounds, non_unique_index_prefix_bounds, prefix_end, row_key,
+    row_key_into, row_scan_bounds, table_stats_key, unique_index_key,
 };
 use crate::optimizer::OptimizerConfig;
 use crate::sql::render_trigger_sql;
@@ -33,8 +35,8 @@ use crate::stats::{compute_table_stats as compute_stats_snapshot, TableStats};
 use crate::types::{
     PartitionBound, PartitionStrategy,
     cmp_value, cmp_values_collated, CheckDef, ColumnDef, ColumnType, FkAction, ForeignKeyDef,
-    FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema, TextCollation,
-    TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError, SystemTimeDef, TableSchema,
+    TextCollation, TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 /// Maximum number of nested trigger invocations allowed for one SQL statement.
@@ -67,6 +69,7 @@ fn is_commit_derived_key(key: &[u8]) -> bool {
         || key == b"__cat:cdc:meta"
         || key.starts_with(b"__cat:stat:")
         || key.starts_with(b"__cat:cstat:")
+        || key.starts_with(b"__cat:htime:")
 }
 
 fn encode_catalog_info(info: &CatalogInfo) -> Vec<u8> {
@@ -153,7 +156,7 @@ fn schema_fingerprint_v5_layout(
 }
 
 fn schema_fingerprint(schemas: &[TableSchema]) -> u64 {
-    schema_fingerprint_version(schemas, 12)
+    schema_fingerprint_version(schemas, crate::types::SCHEMA_VERSION)
 }
 
 fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
@@ -180,6 +183,7 @@ fn materialized_view_schema(def: &MaterializedViewDef) -> TableSchema {
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         valid_time: None,
+        system_time: None,
     }
 }
 
@@ -489,8 +493,29 @@ fn encode_pk_value(schema: &TableSchema, value: &Value) -> Vec<u8> {
     encode_key_value_collated(value, schema.columns[schema.pk_idx].collation)
 }
 
+fn append_pk_row_into(out: &mut Vec<u8>, schema: &TableSchema, row: &[Value]) {
+    encode_key_value_collated_into(
+        out,
+        &row[schema.pk_idx],
+        schema.columns[schema.pk_idx].collation,
+    );
+    if let Some(valid_time) = &schema.valid_time {
+        if let Some(col_idx) = schema.column_index(&valid_time.from_column) {
+            if let Some(value) = row.get(col_idx) {
+                encode_key_value_collated_into(
+                    out,
+                    value,
+                    schema.columns[col_idx].collation,
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn encode_pk_row(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
-    encode_pk_value(schema, &row[schema.pk_idx])
+    let mut out = Vec::with_capacity(16);
+    append_pk_row_into(&mut out, schema, row);
+    out
 }
 
 /// Values this index stores for `row`, or `None` when a JSONB path index has no
@@ -954,6 +979,7 @@ pub struct TableEngine<E: Environment> {
     txn_meta_cache: Option<TxnMetaCache>,
     pub(crate) sql_now_micros: i64,
     pub(crate) sql_seed_seq: u64,
+    default_system_time: bool,
     key_locks: KeyLockTable,
 }
 
@@ -985,6 +1011,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            default_system_time: false,
             key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
@@ -1025,6 +1052,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            default_system_time: false,
             key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
@@ -1061,6 +1089,7 @@ impl<E: Environment> TableEngine<E> {
             txn_meta_cache: None,
             sql_now_micros,
             sql_seed_seq: 0,
+            default_system_time: false,
             key_locks: KeyLockTable::new(),
         };
         engine.has_foreign_keys = engine.validate_catalog()?;
@@ -1180,7 +1209,7 @@ impl<E: Environment> TableEngine<E> {
                 let current = fingerprint_with_mvs(&schemas, &mvs);
                 let legacy_match = mvs.is_empty()
                     && info.fingerprint != current
-                    && ((1..=11u8)
+                    && ((1..=12u8)
                         .any(|v| info.fingerprint == schema_fingerprint_version(&schemas, v))
                         || [
                             crate::types::LegacyV5Layout::Composite,
@@ -1550,6 +1579,26 @@ impl<E: Environment> TableEngine<E> {
                     out.insert(new_key, value.clone());
                     continue;
                 }
+                if key.first() == Some(&b'v') && key.len() >= 13 {
+                    let old_seq = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+                    let new_seq = old_seq.checked_add(delta).ok_or_else(|| {
+                        SchemaError::CorruptCatalog("history sequence overflow".to_string())
+                    })?;
+                    let mut new_key = key.to_vec();
+                    new_key[key.len() - 8..].copy_from_slice(&new_seq.to_be_bytes());
+                    out.insert(new_key, value.clone());
+                    continue;
+                }
+                if key.len() == 20 && key.starts_with(b"__cat:htime:") {
+                    let old_seq = u64::from_be_bytes(key[12..20].try_into().unwrap());
+                    let new_seq = old_seq.checked_add(delta).ok_or_else(|| {
+                        SchemaError::CorruptCatalog("history sequence overflow".to_string())
+                    })?;
+                    let mut new_key = key[..12].to_vec();
+                    new_key.extend_from_slice(&new_seq.to_be_bytes());
+                    out.insert(new_key.to_vec(), value.clone());
+                    continue;
+                }
                 if let Some((first_seq, cdc_delta, _, _)) = &cdc_rebase {
                     if *cdc_delta != 0 && key.len() == 18 && key.starts_with(cdc_prefix) {
                         let old_seq = u64::from_be_bytes(key[10..18].try_into().unwrap());
@@ -1652,6 +1701,7 @@ impl<E: Environment> TableEngine<E> {
             Ok(()) => {
                 self.key_locks.release_session(session);
                 self.finish_write()?;
+                self.prune_all_history_retention()?;
                 Ok(())
             }
             Err(err) => {
@@ -2150,6 +2200,10 @@ impl<E: Environment> TableEngine<E> {
 
     /// Current durable history sequence; `0` means no recorded writes yet.
     pub fn current_history_seq(&self) -> Result<u64, SchemaError> {
+        self.current_history_seq_raw()
+    }
+
+    fn current_history_seq_raw(&self) -> Result<u64, SchemaError> {
         match self.store.get(&history_seq_key())? {
             Some(bytes) if bytes.len() == 8 => Ok(u64::from_be_bytes(bytes.try_into().unwrap())),
             Some(_) => Err(SchemaError::CorruptCatalog(
@@ -2159,12 +2213,157 @@ impl<E: Environment> TableEngine<E> {
         }
     }
 
+    /// Refreshes the statement clock from the owned environment when available.
+    pub(crate) fn refresh_clock_from_owned_env(&mut self) {
+        if let Some(env) = self.owned_env.as_ref() {
+            self.sql_now_micros =
+                i64::try_from(env.now().as_ticks() / 1000).unwrap_or(i64::MAX);
+        }
+    }
+
+    /// Enables or disables the engine default for newly created tables.
+    /// Ordinary engines default to atemporal tables; hosted hybrid engines opt in.
+    pub fn set_default_system_time(&mut self, enabled: bool) {
+        self.default_system_time = enabled;
+    }
+
+    /// Enable (or update retention for) system-time history on an existing table.
+    pub fn set_table_system_time(
+        &mut self,
+        table: &str,
+        retention: Option<u64>,
+    ) -> Result<TableSchema, SchemaError> {
+        if retention == Some(0) {
+            return Err(SchemaError::ParseError(
+                "SYSTEM_TIME RETENTION must be >= 1".to_string(),
+            ));
+        }
+        let mut schema = self.get_table(table)?;
+        let next = Some(SystemTimeDef { retention });
+        if schema.system_time == next {
+            return Ok(schema);
+        }
+        schema.system_time = next;
+        let meta = self.next_catalog_info(schema.clone())?;
+        let mut batch = WriteBatch::new();
+        batch.put(catalog_table_key(table), schema.encode());
+        batch.put(catalog_meta_key(), encode_catalog_info(&meta));
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(schema)
+    }
+
+    /// Highest sequence whose history was pruned for `table` (0 if none).
+    pub fn history_pruned_through(&self, table: &str) -> Result<u64, SchemaError> {
+        let schema = self.get_table(table)?;
+        self.history_pruned_through_by_id(schema.id)
+    }
+
+    fn history_pruned_through_by_id(&self, table_id: u32) -> Result<u64, SchemaError> {
+        match self.store.get(&history_pruned_key(table_id))? {
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+            }
+            Some(_) => Err(SchemaError::CorruptCatalog(
+                "invalid history prune watermark".to_string(),
+            )),
+            None => Ok(0),
+        }
+    }
+
+    fn prune_history_retention_for_schema(
+        &mut self,
+        schema: &TableSchema,
+    ) -> Result<(), SchemaError> {
+        let Some(retention) = schema
+            .system_time
+            .as_ref()
+            .and_then(|policy| policy.retention)
+        else {
+            return Ok(());
+        };
+        let current = self.current_history_seq_raw()?;
+        if current <= retention {
+            return Ok(());
+        }
+        let cutoff = current - retention;
+        let previous = self.history_pruned_through_by_id(schema.id)?;
+        if cutoff <= previous {
+            return Ok(());
+        }
+        let (start, end) = history_scan_bounds(schema.id, cutoff);
+        let pairs = self.store.scan(&start, &end)?;
+        let mut keep: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for (key, _) in &pairs {
+            let (_, pk) = decode_history_key(key)?;
+            keep.insert(pk.to_vec(), key.clone());
+        }
+        let keep_keys: BTreeSet<Vec<u8>> = keep.into_values().collect();
+        let mut batch = WriteBatch::new();
+        for (key, _) in &pairs {
+            if keep_keys.contains(key) {
+                continue;
+            }
+            let (seq, pk) = decode_history_key(key)?;
+            batch.delete(key.clone());
+            batch.delete(history_index_key(schema.id, pk, seq));
+        }
+        batch.put(
+            history_pruned_key(schema.id),
+            cutoff.to_be_bytes().to_vec(),
+        );
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(())
+    }
+
+    fn prune_all_history_retention(&mut self) -> Result<(), SchemaError> {
+        let schemas: Vec<TableSchema> = self
+            .all_schemas()?
+            .into_iter()
+            .filter(|schema| {
+                schema
+                    .system_time
+                    .as_ref()
+                    .is_some_and(|policy| policy.retention.is_some())
+            })
+            .collect();
+        for schema in schemas {
+            self.prune_history_retention_for_schema(&schema)?;
+        }
+        Ok(())
+    }
+
+    /// Commit timestamp recorded for history sequence `seq`, if present.
+    pub fn history_commit_time(&self, seq: u64) -> Result<Option<i64>, SchemaError> {
+        match self.store.get(&history_time_key(seq))? {
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(Some(i64::from_be_bytes(bytes.as_slice().try_into().unwrap())))
+            }
+            Some(_) => Err(SchemaError::CorruptCatalog(
+                "invalid history commit timestamp".to_string(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn next_history_time(&self, seq: u64) -> Result<i64, SchemaError> {
+        let base = self.sql_now_micros;
+        if seq <= 1 {
+            return Ok(base);
+        }
+        let prev = self.history_commit_time(seq - 1)?.unwrap_or(base);
+        Ok(base.max(prev.saturating_add(1)))
+    }
+
     fn allocate_history_seq(&self, batch: &mut WriteBatch) -> Result<u64, SchemaError> {
         let seq = self
             .current_history_seq()?
             .checked_add(1)
             .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
+        let time = self.next_history_time(seq)?;
         batch.put(history_seq_key(), seq.to_be_bytes().to_vec());
+        batch.put(history_time_key(seq), time.to_be_bytes().to_vec());
         Ok(seq)
     }
 
@@ -2175,6 +2374,9 @@ impl<E: Environment> TableEngine<E> {
         op: HistoryOp,
         row: &[Value],
     ) {
+        if schema.system_time.is_none() {
+            return;
+        }
         let encoded_pk = encode_pk_row(schema, row);
         let encoded_row = encode_row(row);
         Self::record_history_encoded(
@@ -2184,6 +2386,10 @@ impl<E: Environment> TableEngine<E> {
             op,
             &encoded_pk,
             &encoded_row,
+        );
+        batch.put(
+            history_index_key(schema.id, &encoded_pk, seq),
+            Vec::new(),
         );
     }
 
@@ -2212,10 +2418,125 @@ impl<E: Environment> TableEngine<E> {
         );
     }
 
+    /// Resolves a commit timestamp (microseconds since Unix epoch) to the
+    /// greatest history sequence committed at or before it; 0 if none.
+    pub fn history_seq_at_time(&self, micros: i64) -> Result<u64, SchemaError> {
+        let (start, end) = history_time_bounds();
+        let pairs = self.store.scan(&start, &end)?;
+        let mut best = 0u64;
+        for (key, value) in pairs {
+            if key.len() != 20 || value.len() != 8 {
+                return Err(SchemaError::CorruptCatalog(
+                    "invalid history timestamp entry".to_string(),
+                ));
+            }
+            let seq = u64::from_be_bytes(key[12..20].try_into().unwrap());
+            let time = i64::from_be_bytes(value.as_slice().try_into().unwrap());
+            if time <= micros && seq > best {
+                best = seq;
+            }
+        }
+        Ok(best)
+    }
+
     /// Reconstructs the table's rows as they existed immediately after history sequence `seq`.
     pub fn scan_table_as_of(&self, table: &str, seq: u64) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = self.get_table(table)?;
         self.scan_table_as_of_by_schema(&schema, seq)
+    }
+
+    /// Point system-time lookup using the per-primary-key history index.
+    pub fn get_by_pk_as_of(
+        &self,
+        table: &str,
+        pk: &Value,
+        seq: u64,
+    ) -> Result<Option<Vec<Value>>, SchemaError> {
+        let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{table}\" does not enable SYSTEM TIME"
+            )));
+        }
+        let pruned = self.history_pruned_through_by_id(schema.id)?;
+        if seq < pruned {
+            return Err(SchemaError::ParseError(format!(
+                "history for table \"{table}\" before sequence {pruned} has been pruned"
+            )));
+        }
+        let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
+        let encoded_pk = encode_pk_value(&schema, &coerced);
+        let (start, end) = history_index_pk_bounds(schema.id, &encoded_pk);
+        let mut best: Option<(u64, Vec<u8>)> = None;
+        for (key, _) in self.store.scan(&start, &end)? {
+            if key.len() < 18 {
+                return Err(SchemaError::CorruptCatalog(
+                    "truncated history index key".to_string(),
+                ));
+            }
+            let identity = &key[5..key.len() - 8];
+            if !identity.starts_with(&encoded_pk) {
+                continue;
+            }
+            let entry_seq = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+            if entry_seq <= seq {
+                best = Some((entry_seq, identity.to_vec()));
+            }
+        }
+        let Some((entry_seq, identity)) = best else {
+            // Legacy history written before the point index: scan the log.
+            let (start, end) = history_scan_bounds(schema.id, seq);
+            let mut latest: Option<(HistoryOp, Vec<Value>)> = None;
+            for (key, value) in self.store.scan(&start, &end)? {
+                let (_, key_pk) = decode_history_key(&key)?;
+                if !key_pk.starts_with(&encoded_pk) {
+                    continue;
+                }
+                let op_byte = *value.first().ok_or_else(|| {
+                    SchemaError::CorruptCatalog("empty history record value".to_string())
+                })?;
+                let (op, row) = decode_history_value(op_byte, &value[1..])?;
+                latest = Some((op, row));
+            }
+            return Ok(match latest {
+                Some((HistoryOp::Delete, _)) | None => None,
+                Some((HistoryOp::Insert | HistoryOp::Update, mut row)) => {
+                    if row.len() > schema.columns.len() {
+                        return Err(SchemaError::CorruptCatalog(format!(
+                            "history row has {} columns but table \"{}\" has {}",
+                            row.len(),
+                            schema.name,
+                            schema.columns.len()
+                        )));
+                    }
+                    row.resize(schema.columns.len(), Value::Null);
+                    Some(row)
+                }
+            });
+        };
+        let log_key = history_key(schema.id, entry_seq, &identity);
+        let Some(value) = self.store.get(&log_key)? else {
+            return Ok(None);
+        };
+        let op_byte = *value.first().ok_or_else(|| {
+            SchemaError::CorruptCatalog("empty history record value".to_string())
+        })?;
+        let (op, mut row) = decode_history_value(op_byte, &value[1..])?;
+        match op {
+            HistoryOp::Delete => Ok(None),
+            HistoryOp::Insert | HistoryOp::Update => {
+                if row.len() > schema.columns.len() {
+                    return Err(SchemaError::CorruptCatalog(format!(
+                        "history row has {} columns but table \"{}\" has {}",
+                        row.len(),
+                        schema.name,
+                        schema.columns.len()
+                    )));
+                }
+                row.resize(schema.columns.len(), Value::Null);
+                Ok(Some(row))
+            }
+        }
     }
 
     /// Append-only history records for `table` with `seq > after_seq`, ordered by
@@ -2226,6 +2547,19 @@ impl<E: Environment> TableEngine<E> {
         after_seq: u64,
     ) -> Result<Vec<HistoryRecord>, SchemaError> {
         let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                table
+            )));
+        }
+        let pruned = self.history_pruned_through_by_id(schema.id)?;
+        if after_seq < pruned {
+            return Err(SchemaError::ParseError(format!(
+                "history for table \"{}\" before sequence {pruned} has been pruned",
+                schema.name
+            )));
+        }
         let Some(next_seq) = after_seq.checked_add(1) else {
             return Ok(Vec::new());
         };
@@ -2257,6 +2591,93 @@ impl<E: Environment> TableEngine<E> {
         Ok(out)
     }
 
+    fn history_record_rows(
+        &self,
+        schema: &TableSchema,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let pairs = self.store.scan(start, end)?;
+        let mut rows = Vec::new();
+        for (key, value) in pairs {
+            let _ = decode_history_key(&key)?;
+            let op_byte = *value.first().ok_or_else(|| {
+                SchemaError::CorruptCatalog("empty history record value".to_string())
+            })?;
+            let (op, mut row) = decode_history_value(op_byte, &value[1..])?;
+            if op == HistoryOp::Delete {
+                continue;
+            }
+            if row.len() > schema.columns.len() {
+                return Err(SchemaError::CorruptCatalog(format!(
+                    "history row has {} columns but table \"{}\" has {}",
+                    row.len(),
+                    schema.name,
+                    schema.columns.len()
+                )));
+            }
+            row.resize(schema.columns.len(), Value::Null);
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Returns every retained committed Insert/Update row version for `table`.
+    pub fn scan_table_all_versions(&self, table: &str) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                schema.name
+            )));
+        }
+        let (start, end) = history_table_bounds(schema.id);
+        self.history_record_rows(&schema, &start, &end)
+    }
+
+    /// Returns committed Insert/Update row versions in the inclusive sequence range.
+    pub fn scan_table_versions_between(
+        &self,
+        table: &str,
+        from_seq: u64,
+        to_seq: u64,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                schema.name
+            )));
+        }
+        if from_seq > to_seq {
+            return Err(SchemaError::ParseError(
+                "SYSTEM_TIME BETWEEN requires FROM <= TO".to_string(),
+            ));
+        }
+        let pruned = self.history_pruned_through_by_id(schema.id)?;
+        if from_seq < pruned {
+            return Err(SchemaError::ParseError(format!(
+                "history for table \"{}\" before sequence {pruned} has been pruned",
+                schema.name
+            )));
+        }
+        let mut start = Vec::with_capacity(13);
+        start.push(b'h');
+        start.extend_from_slice(&schema.id.to_be_bytes());
+        start.extend_from_slice(&from_seq.to_be_bytes());
+        let end = if to_seq == u64::MAX {
+            let (_, end) = history_table_bounds(schema.id);
+            end
+        } else {
+            let mut end = Vec::with_capacity(13);
+            end.push(b'h');
+            end.extend_from_slice(&schema.id.to_be_bytes());
+            end.extend_from_slice(&(to_seq + 1).to_be_bytes());
+            end
+        };
+        self.history_record_rows(&schema, &start, &end)
+    }
+
     /// Append-only history records for one primary key, oldest first.
     pub fn row_history(
         &self,
@@ -2264,14 +2685,48 @@ impl<E: Environment> TableEngine<E> {
         pk: &Value,
     ) -> Result<Vec<HistoryRecord>, SchemaError> {
         let schema = self.get_table(table)?;
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                table
+            )));
+        }
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_pk_value(&schema, &coerced);
+        let (start, end) = history_index_pk_bounds(schema.id, &encoded_pk);
+        let index_pairs = self.store.scan(&start, &end)?;
+        let mut out = Vec::new();
+        for (key, _) in index_pairs {
+            if key.len() < 18 {
+                return Err(SchemaError::CorruptCatalog(
+                    "truncated history index key".to_string(),
+                ));
+            }
+            let identity = &key[5..key.len() - 8];
+            if !identity.starts_with(&encoded_pk) {
+                continue;
+            }
+            let seq = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+            let log_key = history_key(schema.id, seq, identity);
+            if let Some(value) = self.store.get(&log_key)? {
+                let op_byte = *value.first().ok_or_else(|| {
+                    SchemaError::CorruptCatalog("empty history record value".to_string())
+                })?;
+                let (op, row) = decode_history_value(op_byte, &value[1..])?;
+                out.push(HistoryRecord { seq, op, row });
+            }
+        }
+        if !out.is_empty() {
+            out.sort_by_key(|record| record.seq);
+            return Ok(out);
+        }
+        // Legacy catalogs created before the point-history index fall back to
+        // scanning the append-only log.
         let (start, end) = history_table_bounds(schema.id);
         let pairs = self.store.scan(&start, &end)?;
-        let mut out = Vec::new();
         for (key, value) in pairs {
             let (seq, key_pk) = decode_history_key(&key)?;
-            if key_pk != encoded_pk.as_slice() {
+            if !key_pk.starts_with(&encoded_pk) {
                 continue;
             }
             let op_byte = *value.first().ok_or_else(|| {
@@ -2280,6 +2735,7 @@ impl<E: Environment> TableEngine<E> {
             let (op, row) = decode_history_value(op_byte, &value[1..])?;
             out.push(HistoryRecord { seq, op, row });
         }
+        out.sort_by_key(|record| record.seq);
         Ok(out)
     }
 
@@ -2523,9 +2979,35 @@ impl<E: Environment> TableEngine<E> {
     }
 
     /// Creates a table, optionally declaring a valid-time period over two
-    /// DATE/TIMESTAMP columns.
+    /// DATE/TIMESTAMP columns and/or enabling durable system-time history.
     #[allow(clippy::too_many_arguments)]
     pub fn create_table_with_valid_time_and_constraints(
+        &mut self,
+        name: &str,
+        columns: Vec<ColumnDef>,
+        checks: Vec<CheckDef>,
+        unique_constraints: Vec<Vec<String>>,
+        foreign_keys: Vec<ForeignKeyDef>,
+        valid_time: Option<ValidTimeDef>,
+        if_not_exists: bool,
+    ) -> Result<TableSchema, SchemaError> {
+        self.create_table_with_temporal_and_constraints(
+            name,
+            columns,
+            checks,
+            unique_constraints,
+            foreign_keys,
+            valid_time,
+            None,
+            if_not_exists,
+        )
+    }
+
+    /// Creates a table with opt-in temporal capabilities. A `None` `system_time`
+    /// uses the engine default (off for ordinary engines, on for hybrid hosted
+    /// engines that rely on history for incremental cold maintenance).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_table_with_temporal_and_constraints(
         &mut self,
         name: &str,
         mut columns: Vec<ColumnDef>,
@@ -2533,8 +3015,21 @@ impl<E: Environment> TableEngine<E> {
         unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         valid_time: Option<ValidTimeDef>,
+        mut system_time: Option<SystemTimeDef>,
         if_not_exists: bool,
     ) -> Result<TableSchema, SchemaError> {
+        if system_time.is_none() && self.default_system_time {
+            system_time = Some(SystemTimeDef::default());
+        }
+        if system_time
+            .as_ref()
+            .and_then(|policy| policy.retention)
+            .is_some_and(|n| n == 0)
+        {
+            return Err(SchemaError::ParseError(
+                "SYSTEM_TIME RETENTION must be >= 1".to_string(),
+            ));
+        }
         if self.store.get(&catalog_table_key(name))?.is_some() {
             if if_not_exists {
                 return self.get_table(name);
@@ -2709,6 +3204,7 @@ impl<E: Environment> TableEngine<E> {
             checks: normalized_checks,
             foreign_keys: Vec::new(),
             valid_time,
+            system_time,
         };
         for fk in &normalized_fks {
             self.validate_foreign_key(name, &schema.columns, fk, Some(&schema))?;
@@ -3153,7 +3649,7 @@ impl<E: Environment> TableEngine<E> {
         Ok(())
     }
 
-    fn fire_triggers(
+    pub(crate) fn fire_triggers(
         &mut self,
         table: &str,
         event: TriggerEvent,
@@ -3869,6 +4365,11 @@ impl<E: Environment> TableEngine<E> {
         }
         batch.delete(table_stats_key(schema.id));
         batch.delete(column_stats_key(schema.id));
+        let (history_start, history_end) = history_table_bounds(schema.id);
+        batch.delete_range(history_start, history_end);
+        let (index_start, index_end) = history_index_table_bounds(schema.id);
+        batch.delete_range(index_start, index_end);
+        batch.delete(history_pruned_key(schema.id));
         batch.delete(catalog_table_key(table));
         for trigger in self.list_triggers()? {
             if trigger.table == table {
@@ -5350,13 +5851,24 @@ impl<E: Environment> TableEngine<E> {
             .saturating_mul(300 + schema.columns.len() * 32 + schema.indexes.len() * 84)
             .saturating_add(256);
         let mut batch = EncodedBatch::with_capacity(estimated_bytes);
-        let history_seq = self
-            .current_history_seq()?
-            .checked_add(1)
-            .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
-        batch
-            .put(b"__cat:hseq", &history_seq.to_be_bytes())
-            .map_err(SchemaError::Io)?;
+        let temporal = schema.system_time.is_some();
+        let history_seq = if temporal {
+            let seq = self
+                .current_history_seq()?
+                .checked_add(1)
+                .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
+            batch
+                .put(b"__cat:hseq", &seq.to_be_bytes())
+                .map_err(SchemaError::Io)?;
+            let time_key = history_time_key(seq);
+            let time = self.next_history_time(seq)?;
+            batch
+                .put(&time_key, &time.to_be_bytes())
+                .map_err(SchemaError::Io)?;
+            Some(seq)
+        } else {
+            None
+        };
         let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
             self.prepare_changes_begin(coerced_rows.len())?;
         let mut cdc_batch =
@@ -5379,7 +5891,7 @@ impl<E: Environment> TableEngine<E> {
 
         for (row_index, row) in coerced_rows.iter().enumerate() {
             let pk_start = pk_arena.len();
-            encode_key_value_collated_into(&mut pk_arena, &row[schema.pk_idx], schema.columns[schema.pk_idx].collation);
+            append_pk_row_into(&mut pk_arena, schema, row);
             let pk_end = pk_arena.len();
             let pk_len = pk_end - pk_start;
             rk_buf.clear();
@@ -5444,15 +5956,20 @@ impl<E: Environment> TableEngine<E> {
                     .map_err(SchemaError::Io)?;
             }
             batch.put(&rk_buf, &row_buf).map_err(SchemaError::Io)?;
-            key_buf.clear();
-            key_buf.push(b'h');
-            key_buf.extend_from_slice(&schema.id.to_be_bytes());
-            key_buf.extend_from_slice(&history_seq.to_be_bytes());
-            key_buf.extend_from_slice(&pk_arena[pk_start..pk_end]);
-            value_buf.clear();
-            value_buf.push(1);
-            value_buf.extend_from_slice(&row_buf);
-            batch.put(&key_buf, &value_buf).map_err(SchemaError::Io)?;
+            if let Some(history_seq) = history_seq {
+                key_buf.clear();
+                key_buf.push(b'h');
+                key_buf.extend_from_slice(&schema.id.to_be_bytes());
+                key_buf.extend_from_slice(&history_seq.to_be_bytes());
+                key_buf.extend_from_slice(&pk_arena[pk_start..pk_end]);
+                value_buf.clear();
+                value_buf.push(1);
+                value_buf.extend_from_slice(&row_buf);
+                batch.put(&key_buf, &value_buf).map_err(SchemaError::Io)?;
+                let index_key =
+                    history_index_key(schema.id, &pk_arena[pk_start..pk_end], history_seq);
+                batch.put(&index_key, &[]).map_err(SchemaError::Io)?;
+            }
         }
 
         let current = self.table_row_count_by_schema(schema)?;
@@ -5484,6 +6001,7 @@ impl<E: Environment> TableEngine<E> {
             .apply_encoded_batch_owned(batch.into_payload())?;
         self.refresh_schema_cache_epoch();
         self.finish_write()?;
+        self.prune_history_retention_for_schema(schema)?;
         for row in &coerced_rows {
             self.fire_triggers(&schema.name, TriggerEvent::Insert, None, Some(row))?;
         }
@@ -5509,15 +6027,28 @@ impl<E: Environment> TableEngine<E> {
                 row_counts: BTreeMap::new(),
             },
         };
-        let history_seq = meta_cache
-            .history_seq
-            .checked_add(1)
-            .ok_or_else(|| SchemaError::CorruptCatalog("history sequence overflow".to_string()))?;
+        let temporal = schema.system_time.is_some();
+        let history_seq = if temporal {
+            Some(
+                meta_cache
+                    .history_seq
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        SchemaError::CorruptCatalog("history sequence overflow".to_string())
+                    })?,
+            )
+        } else {
+            None
+        };
+        let history_time = match history_seq {
+            Some(seq) => Some(self.next_history_time(seq)?),
+            None => None,
+        };
         let (cdc_meta, cdc_first_seq, cdc_original_pruned, cdc_delete_through) =
             Self::advance_cdc_meta(meta_cache.cdc_meta, 1)?;
 
-        let mut pk_buf = Vec::with_capacity(16);
-        encode_key_value_collated_into(&mut pk_buf, &row[schema.pk_idx], schema.columns[schema.pk_idx].collation);
+        let mut pk_buf = Vec::with_capacity(24);
+        append_pk_row_into(&mut pk_buf, schema, row);
         let mut rk_buf = Vec::with_capacity(40);
         rk_buf.push(b'r');
         rk_buf.extend_from_slice(&schema.id.to_be_bytes());
@@ -5556,7 +6087,14 @@ impl<E: Environment> TableEngine<E> {
 
         self.store
             .with_transaction_stage(session, |stage| {
-                stage.put(b"__cat:hseq", Some(&history_seq.to_be_bytes()));
+                if let Some(history_seq) = history_seq {
+                    stage.put(b"__cat:hseq", Some(&history_seq.to_be_bytes()));
+                    let time_key = history_time_key(history_seq);
+                    stage.put(
+                        &time_key,
+                        Some(&history_time.unwrap_or(self.sql_now_micros).to_be_bytes()),
+                    );
+                }
                 for idx in &schema.indexes {
                     if idx.unique {
                         if unique_key_for_row_into(&mut uk_buf, schema, idx, row) {
@@ -5588,15 +6126,19 @@ impl<E: Environment> TableEngine<E> {
                     stage.insert(&key_buf, Some(&cdc_value_buf));
                 }
                 stage.insert(&rk_buf, Some(&row_buf));
-                key_buf.clear();
-                key_buf.push(b'h');
-                key_buf.extend_from_slice(&schema.id.to_be_bytes());
-                key_buf.extend_from_slice(&history_seq.to_be_bytes());
-                key_buf.extend_from_slice(&pk_buf);
-                let mut value_buf = Vec::with_capacity(1 + row_buf.len());
-                value_buf.push(1);
-                value_buf.extend_from_slice(&row_buf);
-                stage.insert(&key_buf, Some(&value_buf));
+                if let Some(history_seq) = history_seq {
+                    key_buf.clear();
+                    key_buf.push(b'h');
+                    key_buf.extend_from_slice(&schema.id.to_be_bytes());
+                    key_buf.extend_from_slice(&history_seq.to_be_bytes());
+                    key_buf.extend_from_slice(&pk_buf);
+                    let mut value_buf = Vec::with_capacity(1 + row_buf.len());
+                    value_buf.push(1);
+                    value_buf.extend_from_slice(&row_buf);
+                    stage.insert(&key_buf, Some(&value_buf));
+                    let index_key = history_index_key(schema.id, &pk_buf, history_seq);
+                    stage.insert(&index_key, Some(&[]));
+                }
                 key_buf.clear();
                 key_buf.extend_from_slice(b"__cat:stat:");
                 key_buf.extend_from_slice(&schema.id.to_be_bytes());
@@ -5618,7 +6160,9 @@ impl<E: Environment> TableEngine<E> {
                 stage.put(b"__cat:cdc:meta", Some(&cdc_meta_buf));
             })
             .map_err(SchemaError::Io)?;
-        meta_cache.history_seq = history_seq;
+        if let Some(history_seq) = history_seq {
+            meta_cache.history_seq = history_seq;
+        }
         meta_cache.cdc_meta = cdc_meta;
         meta_cache.row_counts.insert(schema.id, updated);
         meta_cache.epoch = self.store.mutation_epoch();
@@ -5657,6 +6201,17 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Option<Vec<Value>>, SchemaError> {
         let coerced = pk.coerce_for_column(schema.columns[schema.pk_idx].col_type)?;
         let encoded_pk = encode_pk_value(schema, &coerced);
+        if schema.valid_time.is_some() {
+            let start = row_key(schema.id, &encoded_pk);
+            let end = prefix_end(&start);
+            for (_, raw) in self.store.scan(&start, &end)? {
+                let row = decode_row_for_schema_selected(schema, &raw, selected)?;
+                if cmp_value(&row[schema.pk_idx], &coerced) == std::cmp::Ordering::Equal {
+                    return Ok(Some(row));
+                }
+            }
+            return Ok(None);
+        }
         let rk = row_key(schema.id, &encoded_pk);
         self.store.get_with(&rk, |bytes| {
             decode_row_for_schema_selected(schema, bytes, selected)
@@ -6094,6 +6649,19 @@ impl<E: Environment> TableEngine<E> {
         schema: &TableSchema,
         seq: u64,
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        if schema.system_time.is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "table \"{}\" does not enable SYSTEM TIME",
+                schema.name
+            )));
+        }
+        let pruned = self.history_pruned_through_by_id(schema.id)?;
+        if seq < pruned {
+            return Err(SchemaError::ParseError(format!(
+                "history for table \"{}\" before sequence {pruned} has been pruned",
+                schema.name
+            )));
+        }
         let (start, end) = history_scan_bounds(schema.id, seq);
         let pairs = self.store.scan(&start, &end)?;
         let mut rows: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
@@ -6176,7 +6744,12 @@ impl<E: Environment> TableEngine<E> {
             }
         }
         let mut batch = WriteBatch::new();
-        let history_seq = self.allocate_history_seq(&mut batch)?;
+        let temporal = schemas.values().any(|schema| schema.system_time.is_some());
+        let history_seq = if temporal {
+            Some(self.allocate_history_seq(&mut batch)?)
+        } else {
+            None
+        };
         for schema in schemas.values() {
             batch.delete(column_stats_key(schema.id));
         }
@@ -6212,11 +6785,13 @@ impl<E: Environment> TableEngine<E> {
                 }
             }
             let old_pk = encode_pk_row(schema, &old_row);
-            if old_pk != new_pk {
-                Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, old_row);
-                Self::record_history(&mut batch, schema, history_seq, HistoryOp::Update, new_row);
-            } else {
-                Self::record_history(&mut batch, schema, history_seq, HistoryOp::Update, new_row);
+            if let Some(history_seq) = history_seq {
+                if old_pk != new_pk {
+                    Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, old_row);
+                    Self::record_history(&mut batch, schema, history_seq, HistoryOp::Update, new_row);
+                } else {
+                    Self::record_history(&mut batch, schema, history_seq, HistoryOp::Update, new_row);
+                }
             }
         }
 
@@ -6235,6 +6810,19 @@ impl<E: Environment> TableEngine<E> {
         self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
+        let retention_schemas: Vec<TableSchema> = schemas
+            .values()
+            .filter(|schema| {
+                schema
+                    .system_time
+                    .as_ref()
+                    .is_some_and(|policy| policy.retention.is_some())
+            })
+            .cloned()
+            .collect();
+        for schema in &retention_schemas {
+            self.prune_history_retention_for_schema(schema)?;
+        }
         for ((planned_table, _), (old_row, new_row)) in &plan {
             self.fire_triggers(
                 planned_table,
@@ -6244,6 +6832,212 @@ impl<E: Environment> TableEngine<E> {
             )?;
         }
         Ok(count)
+    }
+
+    /// Atomically replaces rows with zero or more fragments each (used by
+    /// temporal `FOR PORTION OF VALID_TIME` DML). The table must be a plain
+    /// table without foreign-key actions; constraints and indexes are validated.
+    pub fn replace_rows_by_pk(
+        &mut self,
+        table: &str,
+        replacements: Vec<(Vec<Value>, Vec<Vec<Value>>)>,
+    ) -> Result<usize, SchemaError> {
+        if replacements.is_empty() {
+            return Ok(0);
+        }
+        let schema = self.get_table(table)?;
+        if !schema.foreign_keys.is_empty() || self.table_referenced_by_foreign_key(table)? {
+            return Err(SchemaError::Unsupported(
+                "temporal period DML on tables with foreign keys is not supported".to_string(),
+            ));
+        }
+        for (old_row, new_rows) in &replacements {
+            if old_row.len() != schema.columns.len() {
+                return Err(SchemaError::CorruptCatalog(
+                    "replacement old row column count mismatch".to_string(),
+                ));
+            }
+            self.lock_transaction_row(&schema, &old_row[schema.pk_idx])?;
+            for new_row in new_rows {
+                if new_row.len() != schema.columns.len() {
+                    return Err(SchemaError::ParseError(format!(
+                        "column count mismatch for \"{table}\": expected {}, got {}",
+                        schema.columns.len(),
+                        new_row.len()
+                    )));
+                }
+                self.lock_transaction_row(&schema, &new_row[schema.pk_idx])?;
+            }
+        }
+        let old_keys: BTreeSet<Vec<u8>> = replacements
+            .iter()
+            .map(|(old, _)| encode_pk_row(&schema, old))
+            .collect();
+        let mut validated: Vec<(Vec<Value>, Vec<Vec<Value>>)> =
+            Vec::with_capacity(replacements.len());
+        let mut new_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut new_unique_keys: Vec<BTreeSet<Vec<u8>>> =
+            vec![BTreeSet::new(); schema.indexes.len()];
+        for (old_row, new_raw_rows) in replacements {
+            let mut new_rows = Vec::with_capacity(new_raw_rows.len());
+            for new_raw in new_raw_rows {
+                let new_row = self.validate_row_constraints(&schema, new_raw)?;
+                let key = encode_pk_row(&schema, &new_row);
+                if !new_keys.insert(key.clone()) {
+                    return Err(SchemaError::PrimaryKeyViolation {
+                        table: schema.name.clone(),
+                    });
+                }
+                let row_key = row_key(schema.id, &key);
+                if let Some(existing) = self.store.get(&row_key)? {
+                    let _ = existing;
+                    if !old_keys.contains(&key) {
+                        return Err(SchemaError::PrimaryKeyViolation {
+                            table: schema.name.clone(),
+                        });
+                    }
+                }
+                for (pos, idx) in schema.indexes.iter().enumerate() {
+                    if idx.unique {
+                        if let Some(uk) = unique_key_for_row(&schema, idx, &new_row) {
+                            if !new_unique_keys[pos].insert(uk.clone()) {
+                                return Err(SchemaError::UniqueViolation {
+                                    table: schema.name.clone(),
+                                    index: idx.name.clone(),
+                                });
+                            }
+                            if let Some(existing) = self.store.get(&uk)? {
+                                if !old_keys.contains(&existing) {
+                                    return Err(SchemaError::UniqueViolation {
+                                        table: schema.name.clone(),
+                                        index: idx.name.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                new_rows.push(new_row);
+            }
+            validated.push((old_row, new_rows));
+        }
+        let mut batch = WriteBatch::new();
+        let temporal = schema.system_time.is_some();
+        let history_seq = if temporal {
+            Some(self.allocate_history_seq(&mut batch)?)
+        } else {
+            None
+        };
+        batch.delete(column_stats_key(schema.id));
+        for (old_row, _) in &validated {
+            let old_pk = encode_pk_row(&schema, old_row);
+            batch.delete(row_key(schema.id, &old_pk));
+            for idx in &schema.indexes {
+                if idx.unique {
+                    if let Some(uk) = unique_key_for_row(&schema, idx, old_row) {
+                        batch.delete(uk);
+                    }
+                } else {
+                    for key in non_unique_keys_for_row(&schema, idx, old_row, &old_pk) {
+                        batch.delete(key);
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<PendingChange> = Vec::new();
+        for (old_row, new_rows) in &validated {
+            let old_pk = encode_pk_row(&schema, old_row);
+            if new_rows.is_empty() {
+                pending.push(pending_change(&schema, ChangeOp::Delete, Some(old_row), None));
+                if let Some(history_seq) = history_seq {
+                    Self::record_history(
+                        &mut batch,
+                        &schema,
+                        history_seq,
+                        HistoryOp::Delete,
+                        old_row,
+                    );
+                }
+                continue;
+            }
+            let same_identity = new_rows
+                .iter()
+                .find(|row| encode_pk_row(&schema, row) == old_pk);
+            if let Some(history_seq) = history_seq {
+                if let Some(updated) = same_identity {
+                    Self::record_history(
+                        &mut batch,
+                        &schema,
+                        history_seq,
+                        HistoryOp::Update,
+                        updated,
+                    );
+                } else {
+                    Self::record_history(
+                        &mut batch,
+                        &schema,
+                        history_seq,
+                        HistoryOp::Delete,
+                        old_row,
+                    );
+                }
+                for row in new_rows {
+                    if let Some(updated) = same_identity {
+                        if encode_pk_row(&schema, row) == encode_pk_row(&schema, updated) {
+                            continue;
+                        }
+                    }
+                    Self::record_history(
+                        &mut batch,
+                        &schema,
+                        history_seq,
+                        HistoryOp::Insert,
+                        row,
+                    );
+                }
+            }
+            if new_rows.len() == 1 && same_identity.is_some() {
+                pending.push(pending_change(
+                    &schema,
+                    ChangeOp::Update,
+                    Some(old_row),
+                    Some(&new_rows[0]),
+                ));
+            } else {
+                pending.push(pending_change(&schema, ChangeOp::Delete, Some(old_row), None));
+                for row in new_rows {
+                    pending.push(pending_change(&schema, ChangeOp::Insert, None, Some(row)));
+                }
+            }
+            for new_row in new_rows {
+                let new_pk = encode_pk_row(&schema, new_row);
+                batch.put(row_key(schema.id, &new_pk), encode_row(new_row));
+                for idx in &schema.indexes {
+                    if idx.unique {
+                        if let Some(uk) = unique_key_for_row(&schema, idx, new_row) {
+                            batch.put(uk, new_pk.clone());
+                        }
+                    } else {
+                        for key in non_unique_keys_for_row(&schema, idx, new_row, &new_pk) {
+                            batch.put(key, Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+        let old_count = validated.len() as u64;
+        let new_count: u64 = validated.iter().map(|(_, rows)| rows.len() as u64).sum();
+        let current = self.table_row_count_by_schema(&schema)?;
+        let updated = current.saturating_sub(old_count).saturating_add(new_count);
+        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
+        self.stage_changes(&mut batch, pending)?;
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        if let Some(history_seq) = history_seq {
+            let _ = history_seq;
+            self.prune_history_retention_for_schema(&schema)?;
+        }
+        Ok(validated.len())
     }
 
     pub fn delete_rows(&mut self, table: &str, rows: &[Vec<Value>]) -> Result<usize, SchemaError> {
@@ -6285,6 +7079,67 @@ impl<E: Environment> TableEngine<E> {
         Ok(requested_count)
     }
 
+    /// Irrevocably removes matching rows and all their live history/CDC records.
+    /// Backups, HA replicas, and external sinks are outside this live-engine scope.
+    pub fn erase_rows(&mut self, table: &str, rows: &[Vec<Value>]) -> Result<usize, SchemaError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let schema = self.get_table(table)?;
+        self.lock_transaction_rows(&schema, rows)?;
+        let pk_set: BTreeSet<Vec<u8>> = rows
+            .iter()
+            .map(|row| encode_pk_row(&schema, row))
+            .collect();
+        let mut batch = WriteBatch::new();
+        for row in rows {
+            let encoded_pk = encode_pk_row(&schema, row);
+            batch.delete(row_key(schema.id, &encoded_pk));
+            for idx in &schema.indexes {
+                if idx.unique {
+                    if let Some(uk) = unique_key_for_row(&schema, idx, row) {
+                        batch.delete(uk);
+                    }
+                } else {
+                    for key in non_unique_keys_for_row(&schema, idx, row, &encoded_pk) {
+                        batch.delete(key);
+                    }
+                }
+            }
+            let (start, end) = history_index_pk_bounds(schema.id, &encoded_pk);
+            batch.delete_range(start, end);
+        }
+        let (history_start, history_end) = history_table_bounds(schema.id);
+        for (key, _) in self.store.scan(&history_start, &history_end)? {
+            let (seq, encoded_pk) = decode_history_key(&key)?;
+            if pk_set.contains(encoded_pk) {
+                let index_key = history_index_key(schema.id, encoded_pk, seq);
+                batch.delete(key);
+                batch.delete(index_key);
+            }
+        }
+        let (cdc_start, cdc_end) = cdc_log_bounds();
+        for (key, value) in self.store.scan(&cdc_start, &cdc_end)? {
+            let event = decode_change_event(&value)?;
+            if event.table_id == schema.id
+                && (pk_set.contains(&event.row_key)
+                    || event
+                        .new_row_key
+                        .as_ref()
+                        .is_some_and(|pk| pk_set.contains(pk)))
+            {
+                batch.delete(key);
+            }
+        }
+        let current = self.table_row_count_by_schema(&schema)?;
+        let updated = current.saturating_sub(rows.len() as u64);
+        batch.put(table_stats_key(schema.id), updated.to_le_bytes().to_vec());
+        batch.delete(column_stats_key(schema.id));
+        self.store.apply_batch_owned(batch)?;
+        self.finish_write()?;
+        Ok(rows.len())
+    }
+
     fn delete_rows_unchecked(
         &mut self,
         table: &str,
@@ -6296,7 +7151,11 @@ impl<E: Environment> TableEngine<E> {
         }
         self.lock_transaction_rows(schema, rows)?;
         let mut batch = WriteBatch::new();
-        let history_seq = self.allocate_history_seq(&mut batch)?;
+        let history_seq = if schema.system_time.is_some() {
+            Some(self.allocate_history_seq(&mut batch)?)
+        } else {
+            None
+        };
         for row in rows {
             let encoded_pk = encode_pk_row(schema, row);
             batch.delete(row_key(schema.id, &encoded_pk));
@@ -6311,7 +7170,9 @@ impl<E: Environment> TableEngine<E> {
                     }
                 }
             }
-            Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, row);
+            if let Some(history_seq) = history_seq {
+                Self::record_history(&mut batch, schema, history_seq, HistoryOp::Delete, row);
+            }
         }
         let current = self.table_row_count_by_schema(schema)?;
         let updated = current.saturating_sub(rows.len() as u64);
@@ -6324,6 +7185,7 @@ impl<E: Environment> TableEngine<E> {
         self.stage_changes(&mut batch, pending)?;
         self.store.apply_batch_owned(batch)?;
         self.finish_write()?;
+        self.prune_history_retention_for_schema(schema)?;
         for row in rows {
             self.fire_triggers(table, TriggerEvent::Delete, Some(row), None)?;
         }

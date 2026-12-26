@@ -1281,7 +1281,7 @@ make it clean, restore the latest verified backup and PITR to the best LSN.
 ## Upgrades
 
 Schema/catalog format changes are not automatically reversible: the current catalog
-rejects unknown format versions, and schema encoding v8 decodes v1–v7 but an older
+rejects unknown format versions, and schema encoding v13 decodes v1–v12 but an older
 binary may reject data written by a newer schema. Always take a verified backup before
 changing the binary or image.
 

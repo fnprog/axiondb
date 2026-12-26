@@ -478,7 +478,7 @@ fn column_collation_checks_foreign_keys_joins_alter_views_triggers_stats_and_his
     // History/AS OF uses collated primary key identity.
     exec(
         &mut engine,
-        "CREATE TABLE hist (k TEXT PRIMARY KEY COLLATE NOCASE, v INT);",
+        "CREATE TABLE hist (k TEXT PRIMARY KEY COLLATE NOCASE, v INT, WITH SYSTEM_TIME);",
     );
     exec(&mut engine, "INSERT INTO hist VALUES ('Alpha', 1);");
     let after_insert = engine.current_history_seq().unwrap();

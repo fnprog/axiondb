@@ -54,8 +54,8 @@ use crate::types::{
     PartitionBound, PartitionStrategy,
     format_timestamp, format_timestamptz, format_uuid, parse_date, parse_timestamp,
     parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType, FkAction,
-    ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter, SchemaError, TableSchema,
-    TextCollation, TriggerDef, TriggerEvent, ValidTimeDef, Value,
+    ForeignKeyDef, FunctionDef, MaterializedViewDef, RowFilter, SchemaError, SystemTimeDef,
+    TableSchema, TextCollation, TriggerDef, TriggerEvent, ValidTimeDef, Value,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1341,6 +1341,31 @@ pub(crate) enum OnConflict {
     },
 }
 
+/// One bound of a system-time query: history sequence or commit timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemTimePoint {
+    Seq(u64),
+    Timestamp(i64),
+}
+
+/// System-time query selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemTimeQuery {
+    Seq(u64),
+    Timestamp(i64),
+    All,
+    Between {
+        from: SystemTimePoint,
+        to: SystemTimePoint,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ValidTimePortion {
+    pub from: Value,
+    pub to: Value,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ValidTimeQuery {
     Current,
@@ -1352,7 +1377,7 @@ pub(crate) enum ValidTimeQuery {
 pub(crate) struct JoinClause {
     pub(crate) table: String,
     pub(crate) alias: Option<String>,
-    pub(crate) as_of: Option<u64>,
+    pub(crate) as_of: Option<SystemTimeQuery>,
     pub(crate) valid_time: Option<ValidTimeQuery>,
     pub(crate) join_type: JoinType,
     pub(crate) on: Vec<(String, String)>,
@@ -1367,6 +1392,7 @@ pub(crate) enum Stmt {
         unique_constraints: Vec<Vec<String>>,
         foreign_keys: Vec<ForeignKeyDef>,
         valid_time: Option<ValidTimeDef>,
+        system_time: Option<SystemTimeDef>,
         partition_by: Option<(PartitionStrategy, Vec<String>)>,
         partition_of: Option<(String, PartitionBound)>,
         if_not_exists: bool,
@@ -1395,7 +1421,7 @@ pub(crate) enum Stmt {
         projection: Projection,
         table: String,
         alias: Option<String>,
-        as_of: Option<u64>,
+        as_of: Option<SystemTimeQuery>,
         valid_time: Option<ValidTimeQuery>,
         joins: Vec<JoinClause>,
         predicates: Vec<Predicate>,
@@ -1410,8 +1436,14 @@ pub(crate) enum Stmt {
         table: String,
         assignments: Vec<(String, ScalarArg)>,
         predicates: Vec<Predicate>,
+        portion: Option<ValidTimePortion>,
     },
     Delete {
+        table: String,
+        predicates: Vec<Predicate>,
+        portion: Option<ValidTimePortion>,
+    },
+    Erase {
         table: String,
         predicates: Vec<Predicate>,
     },
@@ -1739,6 +1771,7 @@ impl<'a> Parser<'a> {
             "with" => self.parse_with(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
+            "erase" => self.parse_erase(),
             "alter" => self.parse_alter(),
             "truncate" => self.parse_truncate(),
             "drop" => self.parse_drop(),
@@ -2153,6 +2186,7 @@ impl<'a> Parser<'a> {
                     unique_constraints: Vec::new(),
                     foreign_keys: Vec::new(),
                     valid_time: None,
+                    system_time: None,
                     partition_by: None,
                     partition_of: Some((parent, bound)),
                     if_not_exists,
@@ -2164,7 +2198,48 @@ impl<'a> Parser<'a> {
             let mut unique_constraints = Vec::new();
             let mut foreign_keys = Vec::new();
             let mut valid_time: Option<ValidTimeDef> = None;
+            let mut system_time: Option<SystemTimeDef> = None;
             loop {
+                let system_clause_start = match self.peek() {
+                    Some(Token::Ident(s)) if s == "with" => matches!(
+                        self.tokens.get(self.pos + 1),
+                        Some(Token::Ident(v)) if v == "system" || v == "system_time"
+                    ),
+                    Some(Token::Ident(s)) if s == "system_time" => true,
+                    Some(Token::Ident(s)) if s == "system" => {
+                        matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(v)) if v == "time")
+                    }
+                    _ => false,
+                };
+                if system_clause_start {
+                    if system_time.is_some() {
+                        return Err(SchemaError::ParseError(
+                            "duplicate SYSTEM TIME clause".to_string(),
+                        ));
+                    }
+                    let _ = self.eat_ident("with");
+                    if !self.eat_ident("system_time") {
+                        self.expect_kw("system")?;
+                        self.expect_kw("time")?;
+                    }
+                    let retention = if self.eat_ident("retention") {
+                        match self.next() {
+                            Some(Token::Int(n)) if *n >= 1 => Some(*n as u64),
+                            other => {
+                                return Err(SchemaError::ParseError(format!(
+                                    "SYSTEM_TIME RETENTION requires a positive integer, got {other:?}"
+                                )))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    system_time = Some(SystemTimeDef { retention });
+                    if self.eat(&Token::Comma) {
+                        continue;
+                    }
+                    break;
+                }
                 let valid_clause_start = match self.peek() {
                     Some(Token::Ident(s)) if s == "with" => matches!(
                         self.tokens.get(self.pos + 1),
@@ -2267,6 +2342,7 @@ impl<'a> Parser<'a> {
                 unique_constraints,
                 foreign_keys,
                 valid_time,
+                system_time,
                 partition_by,
                 partition_of: None,
                 if_not_exists,
@@ -3593,16 +3669,79 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_as_of_seq(&mut self) -> Result<u64, SchemaError> {
-        match self.next().cloned() {
-            Some(Token::Int(v)) if v >= 0 => Ok(v as u64),
+    fn parse_system_time_point(&mut self) -> Result<SystemTimePoint, SchemaError> {
+        match self.peek().cloned() {
+            Some(Token::Ident(word))
+                if matches!(word.as_str(), "current_timestamp" | "now") =>
+            {
+                self.pos += 1;
+                Ok(SystemTimePoint::Timestamp(SQL_NOW_MICROS.with(|cell| cell.get())))
+            }
+            Some(Token::Ident(word))
+                if matches!(word.as_str(), "timestamp" | "timestamptz" | "date") =>
+            {
+                let value = self.parse_value()?;
+                match value {
+                    Value::Timestamp(us) | Value::TimestampTz(us) => {
+                        Ok(SystemTimePoint::Timestamp(us))
+                    }
+                    Value::Date(days) => Ok(SystemTimePoint::Timestamp(
+                        i64::from(days) * 86_400_000_000,
+                    )),
+                    other => Err(SchemaError::ParseError(format!(
+                        "SYSTEM_TIME requires a {word} literal, got {other:?}"
+                    ))),
+                }
+            }
+            Some(Token::Int(v)) if v >= 0 => {
+                self.pos += 1;
+                Ok(SystemTimePoint::Seq(v as u64))
+            }
             Some(Token::Int(v)) => Err(SchemaError::ParseError(format!(
-                "AS OF sequence must be non-negative, got {v}"
+                "system-time sequence must be non-negative, got {v}"
             ))),
             other => Err(SchemaError::ParseError(format!(
-                "AS OF requires a non-negative integer sequence number, got {other:?}"
+                "SYSTEM_TIME requires a non-negative integer sequence or TIMESTAMP literal, got {other:?}"
             ))),
         }
+    }
+
+    fn parse_as_of_query(&mut self) -> Result<SystemTimeQuery, SchemaError> {
+        match self.parse_system_time_point()? {
+            SystemTimePoint::Seq(seq) => Ok(SystemTimeQuery::Seq(seq)),
+            SystemTimePoint::Timestamp(us) => Ok(SystemTimeQuery::Timestamp(us)),
+        }
+    }
+
+    fn parse_system_time_mode(&mut self) -> Result<SystemTimeQuery, SchemaError> {
+        if self.eat_ident("all") {
+            return Ok(SystemTimeQuery::All);
+        }
+        if self.eat_ident("between") {
+            let from = self.parse_system_time_point()?;
+            self.expect_kw("and")?;
+            let to = self.parse_system_time_point()?;
+            return Ok(SystemTimeQuery::Between { from, to });
+        }
+        self.expect_kw("as")?;
+        self.expect_kw("of")?;
+        self.parse_as_of_query()
+    }
+
+    fn eat_system_time_keyword(&mut self) -> bool {
+        if self.eat_ident("system_time") {
+            return true;
+        }
+        if matches!(self.peek(), Some(Token::Ident(s)) if s == "system")
+            && matches!(
+                self.tokens.get(self.pos + 1),
+                Some(Token::Ident(t)) if t == "time"
+            )
+        {
+            self.pos += 2;
+            return true;
+        }
+        false
     }
 
     fn peek_valid_time_keyword(&self) -> bool {
@@ -3633,6 +3772,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_valid_time_value(&mut self) -> Result<Value, SchemaError> {
+        if let Some(Token::Ident(word)) = self.peek() {
+            if matches!(word.as_str(), "current_timestamp" | "now") {
+                self.pos += 1;
+                return Ok(Value::Timestamp(SQL_NOW_MICROS.with(|cell| cell.get())));
+            }
+        }
         let value = self.parse_value()?;
         if value.is_null() {
             return Err(SchemaError::ParseError(
@@ -3656,7 +3801,7 @@ impl<'a> Parser<'a> {
 
     fn parse_table_ref(
         &mut self,
-    ) -> Result<(String, Option<String>, Option<u64>, Option<ValidTimeQuery>), SchemaError> {
+    ) -> Result<(String, Option<String>, Option<SystemTimeQuery>, Option<ValidTimeQuery>), SchemaError> {
         let table = self.expect_ident()?;
         let mut alias = None;
         let mut as_of = None;
@@ -3679,7 +3824,7 @@ impl<'a> Parser<'a> {
                                 "duplicate AS OF clause".to_string(),
                             ));
                         }
-                        as_of = Some(self.parse_as_of_seq()?);
+                        as_of = Some(self.parse_as_of_query()?);
                     }
                 } else {
                     if alias.is_some() {
@@ -3692,9 +3837,27 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat_ident("for") {
+                if self.eat_ident("all") && self.eat_system_time_keyword() {
+                    if as_of.is_some() {
+                        return Err(SchemaError::ParseError(
+                            "duplicate SYSTEM TIME query clause".to_string(),
+                        ));
+                    }
+                    as_of = Some(SystemTimeQuery::All);
+                    continue;
+                }
+                if self.eat_system_time_keyword() {
+                    if as_of.is_some() {
+                        return Err(SchemaError::ParseError(
+                            "duplicate SYSTEM TIME query clause".to_string(),
+                        ));
+                    }
+                    as_of = Some(self.parse_system_time_mode()?);
+                    continue;
+                }
                 if !self.eat_valid_time_keyword() {
                     return Err(SchemaError::ParseError(format!(
-                        "expected VALID TIME after FOR, got {:?}",
+                        "expected VALID TIME or SYSTEM_TIME after FOR, got {:?}",
                         self.peek()
                     )));
                 }
@@ -3728,6 +3891,8 @@ impl<'a> Parser<'a> {
                             | "except"
                             | "for"
                             | "valid_time"
+                            | "system_time"
+                            | "system"
                     )
                 } else {
                     false
@@ -4105,8 +4270,31 @@ impl<'a> Parser<'a> {
         Ok((limit, offset))
     }
 
+    fn parse_valid_time_portion(&mut self) -> Result<Option<ValidTimePortion>, SchemaError> {
+        if !self.eat_ident("for") {
+            return Ok(None);
+        }
+        let portion = self.eat_ident("portion");
+        if portion {
+            self.expect_kw("of")?;
+        }
+        if !self.eat_valid_time_keyword() {
+            return Err(SchemaError::ParseError(format!(
+                "expected VALID TIME after FOR{}, got {:?}",
+                if portion { " PORTION OF" } else { "" },
+                self.peek()
+            )));
+        }
+        self.expect_kw("from")?;
+        let from = self.parse_valid_time_value()?;
+        self.expect_kw("to")?;
+        let to = self.parse_valid_time_value()?;
+        Ok(Some(ValidTimePortion { from, to }))
+    }
+
     fn parse_update(&mut self) -> Result<Stmt, SchemaError> {
         let table = self.expect_ident()?;
+        let portion = self.parse_valid_time_portion()?;
         self.expect_kw("set")?;
         let mut assignments = Vec::new();
         loop {
@@ -4128,10 +4316,27 @@ impl<'a> Parser<'a> {
             table,
             assignments,
             predicates,
+            portion,
         })
     }
 
     fn parse_delete(&mut self) -> Result<Stmt, SchemaError> {
+        self.expect_kw("from")?;
+        let table = self.expect_ident()?;
+        let portion = self.parse_valid_time_portion()?;
+        let predicates = if self.eat_ident("where") {
+            self.parse_predicates()?
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::Delete {
+            table,
+            predicates,
+            portion,
+        })
+    }
+
+    fn parse_erase(&mut self) -> Result<Stmt, SchemaError> {
         self.expect_kw("from")?;
         let table = self.expect_ident()?;
         let predicates = if self.eat_ident("where") {
@@ -4139,7 +4344,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        Ok(Stmt::Delete { table, predicates })
+        Ok(Stmt::Erase { table, predicates })
     }
 
     fn parse_alter(&mut self) -> Result<Stmt, SchemaError> {
@@ -6311,7 +6516,7 @@ struct ResolvedSource {
     name: String,
     schema: TableSchema,
     preloaded_rows: Option<Vec<Vec<Value>>>,
-    as_of: Option<u64>,
+    as_of: Option<SystemTimeQuery>,
     valid_time: Option<ValidTimeQuery>,
     is_base_table: bool,
 }
@@ -10274,6 +10479,7 @@ pub(crate) fn materialized_view_table_schema(def: &MaterializedViewDef) -> Table
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         valid_time: None,
+        system_time: None,
     }
 }
 
@@ -10639,6 +10845,137 @@ pub(crate) fn render_trigger_sql(
     })
 }
 
+fn source_pk_candidates(
+    preds: &[Predicate],
+    pk_name: &str,
+    _schema: &TableSchema,
+) -> Option<Vec<Value>> {
+    fn find(pred: &Predicate, pk_name: &str) -> Option<Vec<Value>> {
+        match pred {
+            Predicate::And(subs) => subs.iter().find_map(|p| find(p, pk_name)),
+            Predicate::Cmp { col, op, val } if *op == CmpOp::Eq && !val.is_null() => {
+                let unqualified = col.rsplit('.').next().unwrap_or(col);
+                (unqualified == pk_name).then(|| vec![val.clone()])
+            }
+            Predicate::InList {
+                col,
+                negated: false,
+                values,
+            } if !values.is_empty() && values.iter().all(|v| !v.is_null()) => {
+                let unqualified = col.rsplit('.').next().unwrap_or(col);
+                (unqualified == pk_name).then(|| values.clone())
+            }
+            _ => None,
+        }
+    }
+    preds.iter().find_map(|p| find(p, pk_name))
+}
+
+fn valid_time_indices(schema: &TableSchema) -> Result<(usize, usize), SchemaError> {
+    let def = schema.valid_time.as_ref().ok_or_else(|| {
+        SchemaError::ParseError(format!(
+            "table \"{}\" does not define a VALID TIME period",
+            schema.name
+        ))
+    })?;
+    let from_idx = schema.column_index(&def.from_column).ok_or_else(|| {
+        SchemaError::CorruptCatalog(format!(
+            "VALID TIME FROM column \"{}\" is missing on table \"{}\"",
+            def.from_column, schema.name
+        ))
+    })?;
+    let to_idx = schema.column_index(&def.to_column).ok_or_else(|| {
+        SchemaError::CorruptCatalog(format!(
+            "VALID TIME TO column \"{}\" is missing on table \"{}\"",
+            def.to_column, schema.name
+        ))
+    })?;
+    Ok((from_idx, to_idx))
+}
+
+fn coerce_valid_time_portion(
+    schema: &TableSchema,
+    from_idx: usize,
+    portion: &ValidTimePortion,
+) -> Result<(Value, Value), SchemaError> {
+    let col_type = schema.columns[from_idx].col_type;
+    let from = portion.from.coerce_for_column(col_type)?;
+    let to = portion.to.coerce_for_column(col_type)?;
+    if from.is_null() || to.is_null() || cmp_value(&from, &to) != Ordering::Less {
+        return Err(SchemaError::ParseError(
+            "FOR PORTION OF VALID_TIME requires non-NULL FROM < TO".to_string(),
+        ));
+    }
+    Ok((from, to))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_valid_time_row(
+    old_row: &[Value],
+    from_idx: usize,
+    to_idx: usize,
+    from: &Value,
+    to: &Value,
+    replacement: Option<&[Value]>,
+) -> Result<Option<Vec<Vec<Value>>>, SchemaError> {
+    let vf = &old_row[from_idx];
+    let vt = &old_row[to_idx];
+    if vf.is_null() {
+        return Err(SchemaError::CorruptCatalog(
+            "stored valid-time row has NULL FROM column".to_string(),
+        ));
+    }
+    let overlap_start = if cmp_value(vf, from) == Ordering::Less {
+        from.clone()
+    } else {
+        vf.clone()
+    };
+    let mut overlap_end = to.clone();
+    if !vt.is_null() && cmp_value(vt, &overlap_end) == Ordering::Less {
+        overlap_end = vt.clone();
+    }
+    if cmp_value(&overlap_start, &overlap_end) != Ordering::Less {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    if cmp_value(vf, &overlap_start) == Ordering::Less {
+        let mut before = old_row.to_vec();
+        before[to_idx] = overlap_start.clone();
+        out.push(before);
+    }
+    if let Some(updated) = replacement {
+        let mut middle = updated.to_vec();
+        middle[from_idx] = overlap_start.clone();
+        middle[to_idx] = overlap_end.clone();
+        out.push(middle);
+    }
+    if vt.is_null() || cmp_value(&overlap_end, vt) == Ordering::Less {
+        let mut after = old_row.to_vec();
+        after[from_idx] = overlap_end;
+        out.push(after);
+    }
+    // Coalesce adjacent equal-data fragments (for example an update that sets
+    // the same values, or a contiguous boundary correction).
+    let mut merged: Vec<Vec<Value>> = Vec::with_capacity(out.len());
+    for fragment in out {
+        if let Some(last) = merged.last_mut() {
+            let contiguous = !last[to_idx].is_null()
+                && cmp_value(&last[to_idx], &fragment[from_idx]) == Ordering::Equal;
+            let same_data = last.iter().enumerate().all(|(idx, value)| {
+                idx == from_idx
+                    || idx == to_idx
+                    || cmp_value(value, &fragment[idx]) == Ordering::Equal
+            });
+            if contiguous && same_data {
+                last[to_idx] = fragment[to_idx].clone();
+                continue;
+            }
+        }
+        merged.push(fragment);
+    }
+    Ok(Some(merged))
+}
+
 fn filter_valid_time_rows(
     schema: &TableSchema,
     rows: Vec<Vec<Value>>,
@@ -10906,6 +11243,7 @@ impl<E: Environment> TableEngine<E> {
         sql: &str,
         row_filters: &[RowFilter],
     ) -> Result<Vec<QueryResult>, SchemaError> {
+        self.refresh_clock_from_owned_env();
         let previous_filters = std::mem::replace(
             &mut self.active_row_filters,
             row_filters.to_vec(),
@@ -11300,6 +11638,13 @@ impl<E: Environment> TableEngine<E> {
         bound: &[BoundPred],
         selected: Option<&[usize]>,
     ) -> Result<(Vec<Vec<Value>>, ScanPlan), SchemaError> {
+        if schema.valid_time.is_some() {
+            let rows = match selected {
+                Some(selected) => self.scan_table_by_schema_projected(schema, selected)?,
+                None => self.scan_table_by_schema(schema)?,
+            };
+            return Ok((rows, ScanPlan::FullTableScan));
+        }
         #[derive(Default)]
         struct ColBounds {
             eq: Option<Value>,
@@ -12017,6 +12362,7 @@ impl<E: Environment> TableEngine<E> {
                 checks: Vec::new(),
                 foreign_keys: Vec::new(),
                 valid_time: None,
+                system_time: None,
             });
         }
         if let Some(schema) = self.table_schema(name)? {
@@ -12076,6 +12422,7 @@ impl<E: Environment> TableEngine<E> {
                 checks: Vec::new(),
                 foreign_keys: Vec::new(),
                 valid_time: None,
+                system_time: None,
             });
         }
         Err(SchemaError::TableNotFound(name.to_string()))
@@ -12185,7 +12532,7 @@ impl<E: Environment> TableEngine<E> {
     fn resolve_source_schema(
         &self,
         name: &str,
-        as_of: Option<u64>,
+        as_of: Option<SystemTimeQuery>,
         valid_time: Option<&ValidTimeQuery>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
@@ -12224,6 +12571,7 @@ impl<E: Environment> TableEngine<E> {
                 checks: Vec::new(),
                 foreign_keys: Vec::new(),
                 valid_time: None,
+                system_time: None,
             };
             return Ok(ResolvedSource {
                 name: name.to_string(),
@@ -12324,6 +12672,7 @@ impl<E: Environment> TableEngine<E> {
                         checks: Vec::new(),
                         foreign_keys: Vec::new(),
                         valid_time: None,
+                        system_time: None,
                     };
                     Ok(ResolvedSource {
                         name: name.to_string(),
@@ -12335,14 +12684,47 @@ impl<E: Environment> TableEngine<E> {
                     })
                 })
             }
-            ResolvedSelectSource::Table(schema) => Ok(ResolvedSource {
-                name: name.to_string(),
-                schema,
-                preloaded_rows: None,
-                as_of,
-                valid_time: valid_time.cloned(),
-                is_base_table: true,
-            }),
+            ResolvedSelectSource::Table(schema) => {
+                if as_of.is_some() && schema.system_time.is_none() {
+                    return Err(SchemaError::ParseError(format!(
+                        "table \"{name}\" does not enable SYSTEM TIME"
+                    )));
+                }
+                Ok(ResolvedSource {
+                    name: name.to_string(),
+                    schema,
+                    preloaded_rows: None,
+                    as_of,
+                    valid_time: valid_time.cloned(),
+                    is_base_table: true,
+                })
+            }
+        }
+    }
+
+    fn load_system_time_rows(
+        &self,
+        schema: &TableSchema,
+        query: SystemTimeQuery,
+    ) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let resolve_point = |point: SystemTimePoint| -> Result<u64, SchemaError> {
+            match point {
+                SystemTimePoint::Seq(seq) => Ok(seq),
+                SystemTimePoint::Timestamp(micros) => self.history_seq_at_time(micros),
+            }
+        };
+        match query {
+            SystemTimeQuery::Seq(seq) => self.scan_table_as_of_by_schema(schema, seq),
+            SystemTimeQuery::Timestamp(micros) => {
+                let seq = self.history_seq_at_time(micros)?;
+                self.scan_table_as_of_by_schema(schema, seq)
+            }
+            SystemTimeQuery::All => self.scan_table_all_versions(&schema.name),
+            SystemTimeQuery::Between { from, to } => {
+                let from_seq = resolve_point(from)?;
+                let to_seq = resolve_point(to)?;
+                self.scan_table_versions_between(&schema.name, from_seq, to_seq)
+            }
         }
     }
 
@@ -12353,7 +12735,7 @@ impl<E: Environment> TableEngine<E> {
     ) -> Result<Vec<Vec<Value>>, SchemaError> {
         let schema = &source.schema;
         let rows = match source.as_of {
-            Some(seq) => self.scan_table_as_of_by_schema(schema, seq)?,
+            Some(query) => self.load_system_time_rows(schema, query)?,
             None => self.scan_table_by_schema(schema)?,
         };
         let rows = filter_valid_time_rows(schema, rows, source.valid_time.as_ref())?;
@@ -12412,6 +12794,37 @@ impl<E: Environment> TableEngine<E> {
             || resolved.valid_time.is_some()
             || schema.valid_time.is_some();
         if temporal {
+            if resolved.valid_time.is_none() && schema.valid_time.is_none() {
+                let seq = match resolved.as_of {
+                    Some(SystemTimeQuery::Seq(seq)) => Some(seq),
+                    Some(SystemTimeQuery::Timestamp(micros)) => {
+                        Some(self.history_seq_at_time(micros)?)
+                    }
+                    Some(SystemTimeQuery::All | SystemTimeQuery::Between { .. }) | None => {
+                        None
+                    }
+                };
+                if let Some(seq) = seq {
+                    let pk_name = &schema.columns[schema.pk_idx].name;
+                    if let Some(pks) = source_pk_candidates(&source.pushed, pk_name, schema) {
+                        let mut rows: Vec<Vec<Value>> = Vec::new();
+                        for pk in pks {
+                            if let Some(row) = self.get_by_pk_as_of(&resolved.name, &pk, seq)? {
+                                if !rows.iter().any(|existing| existing == &row) {
+                                    rows.push(row);
+                                }
+                            }
+                        }
+                        let mut rls_filtered = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            if row_satisfies_filters(&resolved.name, schema, &row, filters)? {
+                                rls_filtered.push(row);
+                            }
+                        }
+                        return self.filter_source_rows(source, rls_filtered, ctes, filters, funcs);
+                    }
+                }
+            }
             let rows = self.load_table_source_full(resolved, filters)?;
             return self.filter_source_rows(source, rows, ctes, filters, funcs);
         }
@@ -12480,7 +12893,7 @@ impl<E: Environment> TableEngine<E> {
     fn load_source(
         &self,
         name: &str,
-        as_of: Option<u64>,
+        as_of: Option<SystemTimeQuery>,
         valid_time: Option<&ValidTimeQuery>,
         ctes: &BTreeMap<String, CteTable>,
         filters: &[RowFilter],
@@ -13404,7 +13817,7 @@ impl<E: Environment> TableEngine<E> {
         projection: Projection,
         table: &str,
         alias: Option<&str>,
-        base_as_of: Option<u64>,
+        base_as_of: Option<SystemTimeQuery>,
         base_valid_time: Option<&ValidTimeQuery>,
         joins: &[JoinClause],
         predicates: &[Predicate],
@@ -15333,6 +15746,7 @@ impl<E: Environment> TableEngine<E> {
                 table,
                 assignments,
                 predicates,
+                portion: _,
             } => {
                 let schema = self.get_table(table)?;
                 let funcs = self.all_functions_map()?;
@@ -15364,7 +15778,11 @@ impl<E: Environment> TableEngine<E> {
                 }
                 Ok(Some(ScanPlan::Update))
             }
-            Stmt::Delete { table, predicates } => {
+            Stmt::Delete {
+                table,
+                predicates,
+                portion: _,
+            } => {
                 let schema = self.get_table(table)?;
                 let funcs = self.all_functions_map()?;
                 let mut effective = predicates.clone();
@@ -15385,6 +15803,7 @@ impl<E: Environment> TableEngine<E> {
                 unique_constraints,
                 foreign_keys,
                 valid_time,
+                system_time,
                 partition_by,
                 partition_of,
                 if_not_exists,
@@ -15392,13 +15811,14 @@ impl<E: Environment> TableEngine<E> {
                 if let Some((parent, bound)) = partition_of {
                     self.create_partition(&name, &parent, bound, if_not_exists)?;
                 } else {
-                    self.create_table_with_valid_time_and_constraints(
+                    self.create_table_with_temporal_and_constraints(
                         &name,
                         columns,
                         checks,
                         unique_constraints,
                         foreign_keys,
                         valid_time,
+                        system_time,
                         if_not_exists,
                     )?;
                     if let Some((strategy, columns)) = partition_by {
@@ -16298,6 +16718,7 @@ impl<E: Environment> TableEngine<E> {
                 table,
                 assignments,
                 predicates,
+                portion,
             } => {
                 if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
                     let children = self.partition_children(&table)?;
@@ -16316,6 +16737,7 @@ impl<E: Environment> TableEngine<E> {
                                 table: child.clone(),
                                 assignments: assignments.clone(),
                                 predicates: predicates.clone(),
+                                portion: portion.clone(),
                             },
                             filters,
                         )?;
@@ -16331,6 +16753,11 @@ impl<E: Environment> TableEngine<E> {
                 }
                 let schema = self.get_table(&table)?;
                 let funcs = self.all_functions_map()?;
+                let period_indices = if portion.is_some() {
+                    Some(valid_time_indices(&schema)?)
+                } else {
+                    None
+                };
                 let mut effective_predicates = predicates;
                 effective_predicates.extend(table_filter_predicates(&table, filters));
                 let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
@@ -16353,6 +16780,13 @@ impl<E: Environment> TableEngine<E> {
                         return Err(SchemaError::ParseError(format!(
                             "cannot update generated column \"{col}\""
                         )));
+                    }
+                    if let Some((from_idx, to_idx)) = period_indices {
+                        if idx == from_idx || idx == to_idx {
+                            return Err(SchemaError::ParseError(format!(
+                                "cannot update valid-time period column \"{col}\" in FOR PORTION OF VALID_TIME"
+                            )));
+                        }
                     }
                     if scalar_arg_contains_aggregate(&expr) {
                         return Err(SchemaError::ParseError(
@@ -16381,6 +16815,63 @@ impl<E: Environment> TableEngine<E> {
                     ctes: &empty_ctes,
                     filters,
                 };
+                if let Some(portion) = portion {
+                    let (from_idx, to_idx) = period_indices.unwrap();
+                    let (from, to) = coerce_valid_time_portion(&schema, from_idx, &portion)?;
+                    let mut replacements = Vec::new();
+                    let mut trigger_pairs = Vec::new();
+                    for old_row in candidates {
+                        if !row_matches(&old_row, &bound, &funcs)? {
+                            continue;
+                        }
+                        let mut new_row = old_row.clone();
+                        for (idx, expr) in &bound_assigns {
+                            let value = eval_scalar_expr_with_subquery(
+                                expr,
+                                &old_row,
+                                &funcs,
+                                0,
+                                &subq_ctx,
+                            )?;
+                            new_row[*idx] = value.coerce_for_column(schema.columns[*idx].col_type)?;
+                        }
+                        compute_generated_columns(self, &schema, &mut new_row)?;
+                        let Some(mut fragments) = split_valid_time_row(
+                            &old_row,
+                            from_idx,
+                            to_idx,
+                            &from,
+                            &to,
+                            Some(&new_row),
+                        )? else {
+                            continue;
+                        };
+                        for fragment in &mut fragments {
+                            compute_generated_columns(self, &schema, fragment)?;
+                            if !row_satisfies_filters(&table, &schema, fragment, filters)? {
+                                return Err(SchemaError::PermissionDenied(format!(
+                                    "updated row violates row-level security policy for table \"{table}\""
+                                )));
+                            }
+                        }
+                        let middle_idx = if fragments.len() == 1 {
+                            0
+                        } else if cmp_value(&old_row[from_idx], &from) == Ordering::Less {
+                            1
+                        } else {
+                            0
+                        };
+                        trigger_pairs.push((old_row.clone(), fragments[middle_idx].clone()));
+                        replacements.push((old_row, fragments));
+                    }
+                    let updated = self.replace_rows_by_pk(&table, replacements)?;
+                    for (old_row, new_row) in trigger_pairs {
+                        self.fire_triggers(&table, TriggerEvent::Update, Some(&old_row), Some(&new_row))?;
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("UPDATE {updated}"),
+                    });
+                }
                 let mut updates = Vec::new();
                 for old_row in candidates {
                     if row_matches(&old_row, &bound, &funcs)? {
@@ -16409,7 +16900,11 @@ impl<E: Environment> TableEngine<E> {
                     tag: format!("UPDATE {updated}"),
                 })
             }
-            Stmt::Delete { table, predicates } => {
+            Stmt::Delete {
+                table,
+                predicates,
+                portion,
+            } => {
                 if let Some((strategy, part_cols)) = self.partition_parent(&table)? {
                     let children = self.partition_children(&table)?;
                     if children.is_empty() {
@@ -16426,6 +16921,7 @@ impl<E: Environment> TableEngine<E> {
                             Stmt::Delete {
                                 table: child.clone(),
                                 predicates: predicates.clone(),
+                                portion: portion.clone(),
                             },
                             filters,
                         )?;
@@ -16458,15 +16954,74 @@ impl<E: Environment> TableEngine<E> {
                 } else {
                     self.fetch_candidates(&schema, &bound, None)?
                 };
-                let mut to_delete: Vec<Vec<Value>> = Vec::new();
-                for row in candidates {
-                    if row_matches(&row, &bound, &funcs)? {
-                        to_delete.push(row);
+                let matched: Vec<Vec<Value>> = candidates
+                    .into_iter()
+                    .filter_map(|row| match row_matches(&row, &bound, &funcs) {
+                        Ok(true) => Some(Ok(row)),
+                        Ok(false) => None,
+                        Err(err) => Some(Err(err)),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(portion) = portion {
+                    let (from_idx, to_idx) = valid_time_indices(&schema)?;
+                    let (from, to) = coerce_valid_time_portion(&schema, from_idx, &portion)?;
+                    let mut replacements = Vec::new();
+                    let mut trigger_rows = Vec::new();
+                    for old_row in matched {
+                        if let Some(fragments) = split_valid_time_row(
+                            &old_row,
+                            from_idx,
+                            to_idx,
+                            &from,
+                            &to,
+                            None,
+                        )? {
+                            trigger_rows.push(old_row.clone());
+                            replacements.push((old_row, fragments));
+                        }
                     }
+                    let deleted = self.replace_rows_by_pk(&table, replacements)?;
+                    for old_row in trigger_rows {
+                        self.fire_triggers(&table, TriggerEvent::Delete, Some(&old_row), None)?;
+                    }
+                    return Ok(QueryResult::Command {
+                        tag: format!("DELETE {deleted}"),
+                    });
                 }
-                let deleted = self.delete_rows(&table, &to_delete)?;
+                let deleted = self.delete_rows(&table, &matched)?;
                 Ok(QueryResult::Command {
                     tag: format!("DELETE {deleted}"),
+                })
+            }
+            Stmt::Erase { table, predicates } => {
+                let schema = self.get_table(&table)?;
+                let funcs = self.all_functions_map()?;
+                let mut effective_predicates = predicates;
+                effective_predicates.extend(table_filter_predicates(&table, filters));
+                let _ = bind_predicates(&schema, &effective_predicates, &funcs)?;
+                let optimized_predicates = if self.optimizer_config.predicate_simplification {
+                    simplify_filter_predicates(&effective_predicates)
+                } else {
+                    effective_predicates
+                };
+                let optimized_false = optimized_predicates.iter().any(|predicate| {
+                    matches!(predicate, Predicate::Const(Some(false)) | Predicate::Const(None))
+                });
+                let bound = bind_predicates(&schema, &optimized_predicates, &funcs)?;
+                let (candidates, _) = if optimized_false {
+                    (Vec::new(), ScanPlan::EmptyResult)
+                } else {
+                    self.fetch_candidates(&schema, &bound, None)?
+                };
+                let mut to_erase: Vec<Vec<Value>> = Vec::new();
+                for row in candidates {
+                    if row_matches(&row, &bound, &funcs)? {
+                        to_erase.push(row);
+                    }
+                }
+                let erased = self.erase_rows(&table, &to_erase)?;
+                Ok(QueryResult::Command {
+                    tag: format!("ERASE {erased}"),
                 })
             }
             Stmt::SetOp {

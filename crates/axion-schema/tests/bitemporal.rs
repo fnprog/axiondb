@@ -32,7 +32,7 @@ fn history_captures_insert_update_delete_and_as_of_queries() {
     let mut engine = TableEngine::open(&mut env, "bitemp_basic").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL);",
+            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL, WITH SYSTEM_TIME);",
         )
         .unwrap();
     assert_eq!(engine.current_history_seq().unwrap(), 0);
@@ -129,7 +129,7 @@ fn history_survives_checkpoint_wal_and_reopen() {
     let mut env = SimEnv::new(7002, FaultConfig::lossless());
     let mut engine = TableEngine::open(&mut env, "bitemp_reopen").unwrap();
     engine
-        .execute_sql("CREATE TABLE kv (id INT PRIMARY KEY, v TEXT NOT NULL);")
+        .execute_sql("CREATE TABLE kv (id INT PRIMARY KEY, v TEXT NOT NULL, WITH SYSTEM_TIME);")
         .unwrap();
     engine
         .execute_sql("INSERT INTO kv VALUES (1, 'one');")
@@ -191,8 +191,8 @@ fn rls_constraints_triggers_and_indexes_interact_cleanly_with_history() {
     engine
         .execute_sql(
             "CREATE TABLE docs (id INT PRIMARY KEY, tenant INT NOT NULL, v INT NOT NULL,
-               CHECK (v >= 0));
-             CREATE TABLE audit (id INT PRIMARY KEY, doc_id INT NOT NULL);
+               CHECK (v >= 0), WITH SYSTEM_TIME);
+             CREATE TABLE audit (id INT PRIMARY KEY, doc_id INT NOT NULL, WITH SYSTEM_TIME);
              CREATE TRIGGER trg_docs AFTER UPDATE ON docs FOR EACH ROW
                EXECUTE 'INSERT INTO audit (id, doc_id) VALUES (:NEW.v, :NEW.id)';",
         )
@@ -292,9 +292,9 @@ fn foreign_key_cascade_delete_records_child_history() {
     let mut engine = TableEngine::open(&mut env, "bitemp_fk").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE parents (id INT PRIMARY KEY);
+            "CREATE TABLE parents (id INT PRIMARY KEY, WITH SYSTEM_TIME);
              CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL
-               REFERENCES parents (id) ON DELETE CASCADE);
+               REFERENCES parents (id) ON DELETE CASCADE, WITH SYSTEM_TIME);
              INSERT INTO parents VALUES (1), (2);
              INSERT INTO children VALUES (10, 1), (11, 1), (12, 2);",
         )
@@ -320,8 +320,8 @@ fn as_of_query_supports_where_joins_aggregates_and_subqueries() {
     let mut engine = TableEngine::open(&mut env, "bitemp_query").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL);
-             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, dept TEXT NOT NULL, WITH SYSTEM_TIME);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL, WITH SYSTEM_TIME);
              INSERT INTO users VALUES (1, 'alice', 'eng'), (2, 'bob', 'eng'), (3, 'carol', 'sales');
              INSERT INTO orders VALUES (10, 1, 100), (11, 2, 40);
              UPDATE users SET dept = 'ops' WHERE id = 2;
@@ -408,7 +408,7 @@ fn as_of_syntax_and_errors_are_deterministic() {
     let mut engine = TableEngine::open(&mut env, "bitemp_syntax").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE t (id INT PRIMARY KEY);
+            "CREATE TABLE t (id INT PRIMARY KEY, WITH SYSTEM_TIME);
              INSERT INTO t VALUES (1);
              CREATE VIEW v AS SELECT * FROM t;",
         )

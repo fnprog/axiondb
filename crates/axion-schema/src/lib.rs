@@ -24,7 +24,7 @@ pub use types::{
     parse_timestamp, parse_timestamptz, parse_uuid, CheckDef, CheckOp, ColumnDef, ColumnType,
     TextCollation,
     FkAction, ForeignKeyDef, FunctionDef, IndexDef, MaterializedViewDef, RowFilter, SchemaError,
-    TableSchema, TriggerDef, TriggerEvent, ValidTimeDef, Value, InetAddr, PartitionBound,
+    TableSchema, TriggerDef, TriggerEvent, SystemTimeDef, ValidTimeDef, Value, InetAddr, PartitionBound,
     PartitionStrategy,
 };
 pub use axion_storage::IsolationLevel;

@@ -267,6 +267,7 @@ fn trait_prototypes_are_object_safe_or_implementable() {
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         valid_time: None,
+        system_time: None,
     };
     assert_eq!(Stub(schema).layout(), TableLayout::Row);
 }

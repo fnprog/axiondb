@@ -656,6 +656,7 @@ fn build_table_entry(
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         valid_time: None,
+        system_time: None,
     };
 
     let mut descriptors = builder.descriptors;

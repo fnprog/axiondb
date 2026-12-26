@@ -183,7 +183,7 @@ fn commit_order_determines_history_and_cdc_sequence_order() {
     exec(
         &mut engine,
         0,
-        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, WITH SYSTEM_TIME);
          INSERT INTO items VALUES (1, 'base');",
     );
     let base_seq = engine.current_history_seq().unwrap();

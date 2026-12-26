@@ -1272,6 +1272,89 @@ pub(crate) fn cold_manifest_path(prefix: &str, table: &str) -> String {
     )
 }
 
+pub(crate) fn cold_history_map_path(prefix: &str, table: &str) -> String {
+    format!(
+        "{prefix}.hybridcold.{}.history",
+        hex_encode(table.as_bytes())
+    )
+}
+
+const COLD_HISTORY_MAGIC: &[u8; 4] = b"AXHT";
+const COLD_HISTORY_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColdTimeEntry {
+    history_seq: u64,
+    snapshot_id: u64,
+    schema_crc: u32,
+}
+
+fn encode_cold_history(entries: &[ColdTimeEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + entries.len() * 20);
+    out.extend_from_slice(COLD_HISTORY_MAGIC);
+    out.extend_from_slice(&COLD_HISTORY_VERSION.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.history_seq.to_le_bytes());
+        out.extend_from_slice(&entry.snapshot_id.to_le_bytes());
+        out.extend_from_slice(&entry.schema_crc.to_le_bytes());
+    }
+    out
+}
+
+fn decode_cold_history(bytes: &[u8]) -> HybridResult<Vec<ColdTimeEntry>> {
+    if bytes.len() < 12 || &bytes[..4] != COLD_HISTORY_MAGIC {
+        return Err(HybridError::ManifestCorrupt(
+            "invalid cold history map magic".into(),
+        ));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != COLD_HISTORY_VERSION {
+        return Err(HybridError::ManifestCorrupt(format!(
+            "unsupported cold history map version {version}"
+        )));
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if bytes.len() != 12 + count.saturating_mul(20) {
+        return Err(HybridError::ManifestCorrupt(
+            "cold history map length mismatch".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 12;
+    for _ in 0..count {
+        let history_seq = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let snapshot_id = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let schema_crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
+        out.push(ColdTimeEntry {
+            history_seq,
+            snapshot_id,
+            schema_crc,
+        });
+        pos += 20;
+    }
+    Ok(out)
+}
+
+fn read_env_file<E: Environment>(env: &mut E, path: &str) -> HybridResult<Option<Vec<u8>>> {
+    if !env.file_exists(path) {
+        return Ok(None);
+    }
+    let file = env.open_file(path).map_err(|e| {
+        HybridError::ColdCorrupt(format!("cold history map read failed: {e}"))
+    })?;
+    let len = file.len().map_err(|e| {
+        HybridError::ColdCorrupt(format!("cold history map len failed: {e}"))
+    })?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| HybridError::ColdCorrupt("cold history map too large".into()))?;
+    let mut buf = vec![0u8; len_usize];
+    file.read_exact_at(0, &mut buf).map_err(|e| {
+        HybridError::ColdCorrupt(format!("cold history map read failed: {e}"))
+    })?;
+    Ok(Some(buf))
+}
+
 fn cold_root(prefix: &str, table: &str) -> String {
     format!("{prefix}.hybridcold.{}/", hex_encode(table.as_bytes()))
 }
@@ -2416,6 +2499,37 @@ impl<E: Environment> HybridTable<E> {
         self.cold.manifest.as_ref()
     }
 
+    /// Finds an immutable cold snapshot recorded for a history sequence and
+    /// matching the current schema CRC. Returns `None` when unavailable.
+    pub(crate) fn cold_snapshot_for_history_seq(
+        &mut self,
+        history_seq: u64,
+        schema: &axion_schema::TableSchema,
+    ) -> HybridResult<Option<u64>> {
+        let current_crc = schema_crc(schema);
+        if let Some(manifest) = &self.cold.manifest {
+            if manifest.history_seq == history_seq
+                && manifest.schema_crc == current_crc
+                && manifest.columns == schema_pairs(schema)
+            {
+                return Ok(Some(manifest.snapshot_id));
+            }
+        }
+        let path = cold_history_map_path(&self.prefix, &self.table);
+        let bytes = self.with_env(move |env| read_env_file(env, &path))?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let entries = decode_cold_history(&bytes)?;
+        Ok(entries
+            .into_iter()
+            .rev()
+            .find(|entry| {
+                entry.history_seq == history_seq && entry.schema_crc == current_crc
+            })
+            .map(|entry| entry.snapshot_id))
+    }
+
     pub fn cold_manifest_error(&self) -> Option<&str> {
         self.cold.error.as_deref()
     }
@@ -2915,6 +3029,23 @@ impl<E: Environment> HybridTable<E> {
             crate::atomic_write_file(env, &path, &encoded)?;
             Ok(())
         })?;
+        let history_map = cold_history_map_path(&self.prefix, &self.table);
+        let entry = ColdTimeEntry {
+            history_seq: manifest.history_seq,
+            snapshot_id: manifest.snapshot_id,
+            schema_crc: manifest.schema_crc,
+        };
+        self.with_env(move |env| -> HybridResult<()> {
+            let mut entries = match read_env_file(env, &history_map)? {
+                Some(bytes) => decode_cold_history(&bytes).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            entries.retain(|e| e.history_seq != entry.history_seq);
+            entries.push(entry);
+            entries.sort_by_key(|e| e.history_seq);
+            let encoded = encode_cold_history(&entries);
+            crate::atomic_write_file(env, &history_map, &encoded)
+        })?;
         self.cold.manifest = Some(manifest.clone());
         self.cold.error = None;
         self.cold.last_snapshot_id = Some(manifest.snapshot_id);
@@ -2933,6 +3064,13 @@ impl<E: Environment> HybridTable<E> {
         let root = cold_root(&self.prefix, &self.table);
         self.with_env(move |env| -> HybridResult<()> {
             wipe_cold_namespace(env, &root);
+            Ok(())
+        })?;
+        let history_map = cold_history_map_path(&self.prefix, &self.table);
+        self.with_env(move |env| -> HybridResult<()> {
+            if env.file_exists(&history_map) {
+                let _ = env.remove_file(&history_map);
+            }
             Ok(())
         })?;
         self.cold.manifest = None;
@@ -3056,6 +3194,16 @@ impl<E: Environment> HybridTable<E> {
         query: &AnalyticalQuery,
     ) -> HybridResult<Vec<Vec<Value>>> {
         let (snapshot_id, _) = self.require_cold_fresh()?;
+        self.cold_eval_at_snapshot(snapshot_id, schema, meta, query)
+    }
+
+    pub(crate) fn cold_eval_at_snapshot(
+        &mut self,
+        snapshot_id: u64,
+        schema: &axion_schema::TableSchema,
+        meta: &QueryMeta,
+        query: &AnalyticalQuery,
+    ) -> HybridResult<Vec<Vec<Value>>> {
         if meta.aggregation && query.group_by.is_empty() && query.filter.is_none() {
             if let Some(rows) =
                 self.try_cold_aggregate_pushdown(snapshot_id, schema, meta, query)?

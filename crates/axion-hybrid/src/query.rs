@@ -118,6 +118,10 @@ pub enum RouteReason {
     RowFilters,
     /// A fresh cold lakehouse snapshot served the read.
     ColdFresh,
+    /// A historical cold snapshot matched the requested system-time sequence.
+    ColdHistory,
+    /// No cold snapshot matched the requested historical system-time sequence.
+    ColdHistoryMissing,
     /// The cold lakehouse snapshot failed verification/read and Auto fell back.
     ColdCorrupt,
 }
@@ -1599,6 +1603,7 @@ pub(crate) fn output_table_schema(columns: &[(String, ColumnType)]) -> TableSche
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         valid_time: None,
+        system_time: None,
     }
 }
 

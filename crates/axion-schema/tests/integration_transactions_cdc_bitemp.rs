@@ -15,7 +15,7 @@ fn transaction_overlay_reverts_and_commits_cdc_and_history_atomically() {
     let mut engine = TableEngine::open(&mut env, "txn_cdc_bitemp").unwrap();
     engine
         .execute_sql(
-            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL);
+            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, WITH SYSTEM_TIME);
              INSERT INTO items VALUES (1, 'base');",
         )
         .unwrap();

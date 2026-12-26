@@ -78,7 +78,7 @@ fn pgwire_multi_client_concurrency_stress_invariants() {
 
     let mut setup = connect(&pg, &key);
     for sql in [
-        "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL);",
+        "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL, WITH SYSTEM_TIME);",
         "INSERT INTO accounts VALUES (1, 1000), (2, 1000);",
         "CREATE TABLE ledger (id INT PRIMARY KEY, worker INT NOT NULL);",
         "CREATE TABLE audit (id INT PRIMARY KEY, worker INT NOT NULL);",

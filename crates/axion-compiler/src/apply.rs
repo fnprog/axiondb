@@ -123,6 +123,7 @@ fn schema_base_matches(existing: &TableSchema, desired: &TableSchema) -> bool {
         && existing.checks == desired.checks
         && existing.foreign_keys == desired.foreign_keys
         && existing.valid_time == desired.valid_time
+        && existing.system_time == desired.system_time
 }
 
 fn is_auto_unique(schema: &TableSchema, spec: &IndexSpec) -> bool {
@@ -244,13 +245,14 @@ pub fn apply_manifest<E: Environment>(
         let entry = &manifest.tables[table_name];
         let schema = &entry.schema;
         engine
-            .create_table_with_valid_time_and_constraints(
+            .create_table_with_temporal_and_constraints(
                 table_name,
                 schema.columns.clone(),
                 schema.checks.clone(),
                 Vec::new(),
                 schema.foreign_keys.clone(),
                 schema.valid_time.clone(),
+                schema.system_time.clone(),
                 false,
             )
             .map_err(schema_error)?;

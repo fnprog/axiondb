@@ -248,11 +248,19 @@ impl<E: Environment> HybridTable<E> {
     /// facade) without reopening storage. `table` may be empty to defer table
     /// selection until [`HybridTable::switch_table`] is called.
     pub fn from_engine(
-        engine: TableEngine<E>,
+        mut engine: TableEngine<E>,
         prefix: &str,
         table: &str,
         policy: RefreshPolicy,
     ) -> HybridResult<Self> {
+        engine.set_default_system_time(true);
+        if !table.is_empty() {
+            if let Ok(schema) = engine.get_table(table) {
+                if schema.system_time.is_none() {
+                    engine.set_table_system_time(table, None)?;
+                }
+            }
+        }
         let mut hybrid = Self {
             engine,
             prefix: prefix.to_string(),
@@ -1280,9 +1288,95 @@ impl<E: Environment> HybridTable<E> {
             SqlPlan::Analytical {
                 query,
                 output_columns,
+                as_of_seq,
             } => {
                 if consistency == ReadConsistency::Row {
-                    return self.row_query(sql, &[], RouteReason::ForcedRow, None, None);
+                    return self.row_query(
+                        sql,
+                        &[],
+                        RouteReason::ForcedRow,
+                        as_of_seq,
+                        None,
+                    );
+                }
+                if let Some(seq) = as_of_seq {
+                    if consistency == ReadConsistency::Columnar {
+                        return Err(HybridError::Unsupported(
+                            "historical SQL requires row or cold snapshot execution".to_string(),
+                        ));
+                    }
+                    if self.engine.any_transaction_active() {
+                        if consistency == ReadConsistency::Cold {
+                            return Err(HybridError::TransactionActive);
+                        }
+                        return self.row_query(
+                            sql,
+                            &[],
+                            RouteReason::TransactionActive,
+                            Some(seq),
+                            Some("transaction active; using row history".to_string()),
+                        );
+                    }
+                    let meta = validate_query(&schema, &query)?;
+                    let snapshot_id: Option<u64> = {
+                        #[cfg(feature = "lakehouse")]
+                        {
+                            self.cold_snapshot_for_history_seq(seq, &schema)?
+                        }
+                        #[cfg(not(feature = "lakehouse"))]
+                        {
+                            None
+                        }
+                    };
+                    if let Some(snapshot_id) = snapshot_id {
+                        let eval = {
+                            #[cfg(feature = "lakehouse")]
+                            {
+                                self.cold_eval_at_snapshot(snapshot_id, &schema, &meta, &query)
+                            }
+                            #[cfg(not(feature = "lakehouse"))]
+                            {
+                                Err(HybridError::ColdMissing)
+                            }
+                        };
+                        match eval {
+                            Ok(rows) => {
+                                return Ok(SqlQueryResult {
+                                    columns: output_columns,
+                                    rows,
+                                    path: ReadPath::Cold,
+                                    reason: RouteReason::ColdHistory,
+                                    snapshot_seq: seq,
+                                    fallback_reason: None,
+                                })
+                            }
+                            Err(err)
+                                if consistency == ReadConsistency::Auto
+                                    && err.is_projection_error() =>
+                            {
+                                return self.row_query(
+                                    sql,
+                                    &[],
+                                    RouteReason::ColdCorrupt,
+                                    Some(seq),
+                                    Some(err.to_string()),
+                                )
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    return match consistency {
+                        ReadConsistency::Cold => Err(HybridError::ColdMissing),
+                        _ => self.row_query(
+                            sql,
+                            &[],
+                            RouteReason::ColdHistoryMissing,
+                            Some(seq),
+                            Some(format!(
+                                "no cold snapshot for history sequence {seq}"
+                            )),
+                        ),
+                    };
                 }
                 let meta = validate_query(&schema, &query)?;
                 let route = self.choose_path(consistency, true)?;
@@ -1332,7 +1426,7 @@ impl<E: Environment> HybridTable<E> {
         sql: &str,
         row_filters: &[RowFilter],
         reason: RouteReason,
-        _snapshot_seq: Option<u64>,
+        snapshot_seq: Option<u64>,
         fallback_reason: Option<String>,
     ) -> HybridResult<SqlQueryResult> {
         let results = if row_filters.is_empty() {
@@ -1348,7 +1442,10 @@ impl<E: Environment> HybridTable<E> {
         }
         match results.into_iter().next().unwrap() {
             QueryResult::Rows { columns, rows, .. } => {
-                let snapshot_seq = self.engine.current_history_seq()?;
+                let snapshot_seq = match snapshot_seq {
+                    Some(seq) => seq,
+                    None => self.engine.current_history_seq()?,
+                };
                 Ok(SqlQueryResult {
                     columns,
                     rows,
