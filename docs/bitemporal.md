@@ -265,11 +265,20 @@ DELETE FROM rates FOR PORTION OF VALID_TIME
   lookups and hybrid cold SQL routed to matching lakehouse snapshots
   (`AS OF <seq|TIMESTAMP>` / `FOR SYSTEM_TIME AS OF <seq|TIMESTAMP>`),
   including multi-table JOINs and simple CTEs when every referenced base table
-  has a recorded cold snapshot for that sequence; matching warm columnar
-  manifests also serve single-table historical analytical queries via
-  `RouteReason::ColumnarHistory`. `BETWEEN`, `ONLY FROM...TO`,
-  non-matching snapshots, and unsupported cross-tier shapes fall back to row
-  history; lakehouse/sync tiers otherwise expose their own snapshot APIs.
+  has a recorded cold snapshot for that sequence. `FOR SYSTEM_TIME BETWEEN`
+  and `ONLY FROM...TO` version streams also route through cold snapshots: each
+  stored Insert/Update version is read from the earliest recorded snapshot at
+  or after its commit sequence and before that primary key's next change
+  (append-only schema evolution pads trailing columns with `NULL`); single
+  table analytical queries support hidden `_system_from`/`_system_to`, while
+  JOIN/CTE version streams materialize rows in a temporary row engine without
+  hidden-column pushdown. Matching warm columnar manifests serve single-table
+  `AS OF` historical analytical queries via `RouteReason::ColumnarHistory`;
+  warm manifests do not serve multi-version `BETWEEN`/`ONLY` streams.
+  Non-matching or missing snapshots and unsupported cross-tier shapes fall
+  back to row history in `Auto` (strict `Cold` reports `ColdMissing`/
+  `ColdCorrupt`; strict `Columnar` rejects multi-version streams);
+  lakehouse/sync tiers otherwise expose their own snapshot APIs.
 - Valid-time table unique indexes are split-safe and keyed per stored version
   while enforcing uniqueness across distinct logical primary keys (multiple
   temporal versions of the same entity may share a unique value; another

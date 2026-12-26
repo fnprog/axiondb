@@ -25,6 +25,8 @@ use axion_schema::{
     cmp_value, codec, ColumnType, HistoryOp, QueryResult, RowFilter, ScanPlan, SchemaError,
     TableEngine, TableSchema, Value,
 };
+#[cfg(feature = "lakehouse")]
+use axion_schema::{ColumnDef, TextCollation};
 
 pub mod sql;
 
@@ -58,7 +60,7 @@ use query::{
 };
 use sql::{plan_sql as build_sql_plan, HistoricalBasis};
 #[cfg(feature = "lakehouse")]
-use sql::{historical_select_info, strip_historical_clauses};
+use sql::{historical_select_info, strip_historical_clauses, HistoricalForm, HistoricalSqlInfo};
 
 /// Automatic refresh triggers evaluated on analytical reads / `refresh_if_due`.
 ///
@@ -229,6 +231,13 @@ pub struct HybridTable<E: Environment> {
     cold: cold::ColdState,
     /// Per-table projection state saved when routing normal SQL across tables.
     saved: BTreeMap<String, TableState>,
+}
+
+#[cfg(feature = "lakehouse")]
+struct ColdVersionData {
+    schema: TableSchema,
+    rows: Vec<Vec<Value>>,
+    reported_seq: u64,
 }
 
 impl<E: Environment> HybridTable<E> {
@@ -1496,6 +1505,424 @@ impl<E: Environment> HybridTable<E> {
     }
 
     #[cfg(feature = "lakehouse")]
+    fn cold_version_row(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        entries: &[(u64, u64)],
+        change_seq: u64,
+        next_same_change_seq: Option<u64>,
+        pk: &[u8],
+        cache: &mut BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Value>>>,
+    ) -> HybridResult<Vec<Value>> {
+        let Some((_entry_seq, snapshot_id)) = entries.iter().find(|(seq, _)| {
+            *seq >= change_seq && next_same_change_seq.is_none_or(|next| *seq < next)
+        }) else {
+            return Err(HybridError::ColdMissing);
+        };
+        let snapshot_id = *snapshot_id;
+        if !cache.contains_key(&snapshot_id) {
+            let Some((snapshot_schema, rows)) =
+                self.cold_table_snapshot_by_id(table, snapshot_id)?
+            else {
+                return Err(HybridError::ColdMissing);
+            };
+            if snapshot_schema.columns.len() > schema.columns.len()
+                || snapshot_schema
+                    .columns
+                    .iter()
+                    .zip(&schema.columns)
+                    .any(|(left, right)| {
+                        left.name != right.name || left.col_type != right.col_type
+                    })
+            {
+                return Err(HybridError::ColdCorrupt(format!(
+                    "cold snapshot {snapshot_id} for table \"{table}\" has an incompatible schema"
+                )));
+            }
+            let snapshot_width = snapshot_schema.columns.len();
+            let width = schema.columns.len();
+            let mut state = BTreeMap::new();
+            for mut row in rows {
+                if row.len() != snapshot_width {
+                    return Err(HybridError::ColdCorrupt(format!(
+                        "cold snapshot {snapshot_id} for table \"{table}\" has a malformed row"
+                    )));
+                }
+                row.resize(width, Value::Null);
+                let pk = codec::encode_key_value(&row[schema.pk_idx]);
+                state.insert(pk, row);
+            }
+            cache.insert(snapshot_id, state);
+        }
+        cache
+            .get(&snapshot_id)
+            .and_then(|state| state.get(pk))
+            .cloned()
+            .ok_or_else(|| {
+                HybridError::ColdCorrupt(format!(
+                    "cold snapshot {snapshot_id} for table \"{table}\" is missing a historical row"
+                ))
+            })
+    }
+
+    #[cfg(feature = "lakehouse")]
+    fn cold_table_version_rows(
+        &mut self,
+        table: &str,
+        form: HistoricalForm,
+        append_hidden: bool,
+    ) -> HybridResult<Option<ColdVersionData>> {
+        let schema = self.engine.get_table(table)?;
+        if schema.valid_time.is_some() || schema.system_time.is_none() {
+            return Ok(None);
+        }
+        if self.engine.history_pruned_through(table)? > 0 {
+            return Ok(None);
+        }
+        let records = self.engine.all_history_records(table)?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let entries = self.cold_history_entries_for_table(table)?;
+        let mut seq_times: BTreeMap<u64, i64> = BTreeMap::new();
+        for rec in &records {
+            if !seq_times.contains_key(&rec.seq) {
+                let Some(time) = self.engine.history_commit_time(rec.seq)? else {
+                    return Ok(None);
+                };
+                seq_times.insert(rec.seq, time);
+            }
+        }
+        let mut timelines: BTreeMap<Vec<u8>, Vec<(u64, i64)>> = BTreeMap::new();
+        for rec in &records {
+            if rec.row.len() <= schema.pk_idx {
+                return Ok(None);
+            }
+            let pk = codec::encode_key_value(&rec.row[schema.pk_idx]);
+            timelines
+                .entry(pk)
+                .or_default()
+                .push((rec.seq, seq_times[&rec.seq]));
+        }
+        let resolve_seq = |basis: HistoricalBasis| -> HybridResult<u64> {
+            match basis {
+                HistoricalBasis::Seq(seq) => Ok(seq),
+                HistoricalBasis::Timestamp(micros) => {
+                    Ok(self.engine.history_seq_at_time(micros)?)
+                }
+            }
+        };
+        let resolve_micros = |basis: HistoricalBasis| -> HybridResult<i64> {
+            match basis {
+                HistoricalBasis::Timestamp(micros) => Ok(micros),
+                HistoricalBasis::Seq(seq) => self
+                    .engine
+                    .history_commit_time(seq)?
+                    .ok_or_else(|| {
+                        HybridError::Schema(SchemaError::ParseError(format!(
+                            "SYSTEM_TIME ONLY sequence {seq} has no commit timestamp"
+                        )))
+                    }),
+            }
+        };
+        let mut state_cache: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Value>>> = BTreeMap::new();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let reported_seq;
+        match form {
+            HistoricalForm::Between { from, to } => {
+                let from_seq = resolve_seq(from)?;
+                let to_seq = resolve_seq(to)?;
+                if from_seq > to_seq {
+                    return Err(HybridError::Schema(SchemaError::ParseError(
+                        "SYSTEM_TIME BETWEEN requires FROM <= TO".to_string(),
+                    )));
+                }
+                reported_seq = to_seq;
+                for rec in &records {
+                    if rec.seq < from_seq || rec.seq > to_seq || rec.op == HistoryOp::Delete {
+                        continue;
+                    }
+                    let pk = codec::encode_key_value(&rec.row[schema.pk_idx]);
+                    let next = timelines
+                        .get(&pk)
+                        .and_then(|timeline| timeline.iter().find(|(seq, _)| *seq > rec.seq))
+                        .copied();
+                    let mut row = self.cold_version_row(
+                        table,
+                        &schema,
+                        &entries,
+                        rec.seq,
+                        next.map(|(seq, _)| seq),
+                        &pk,
+                        &mut state_cache,
+                    )?;
+                    if append_hidden {
+                        row.push(Value::Timestamp(seq_times[&rec.seq]));
+                        row.push(
+                            next.map(|(_, time)| Value::Timestamp(time))
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    rows.push(row);
+                }
+            }
+            HistoricalForm::Only { from, to } => {
+                let from_micros = resolve_micros(from)?;
+                let to_micros = resolve_micros(to)?;
+                if from_micros >= to_micros {
+                    return Err(HybridError::Schema(SchemaError::ParseError(
+                        "FOR SYSTEM_TIME ONLY requires FROM < TO".to_string(),
+                    )));
+                }
+                reported_seq = self.engine.history_seq_at_time(to_micros)?;
+                for rec in &records {
+                    if rec.op == HistoryOp::Delete {
+                        continue;
+                    }
+                    let pk = codec::encode_key_value(&rec.row[schema.pk_idx]);
+                    let version_from = seq_times[&rec.seq];
+                    let next = timelines
+                        .get(&pk)
+                        .and_then(|timeline| timeline.iter().find(|(seq, _)| *seq > rec.seq))
+                        .copied();
+                    let version_to = next.map(|(_, time)| time);
+                    let overlaps = version_from < to_micros
+                        && version_to.is_none_or(|end| from_micros < end);
+                    if !overlaps {
+                        continue;
+                    }
+                    let mut row = self.cold_version_row(
+                        table,
+                        &schema,
+                        &entries,
+                        rec.seq,
+                        next.map(|(seq, _)| seq),
+                        &pk,
+                        &mut state_cache,
+                    )?;
+                    if append_hidden {
+                        let clamped_from = version_from.max(from_micros);
+                        let clamped_to = match version_to {
+                            Some(end) if end > to_micros => to_micros,
+                            Some(end) => end,
+                            None => to_micros,
+                        };
+                        row.push(Value::Timestamp(clamped_from));
+                        row.push(Value::Timestamp(clamped_to));
+                    }
+                    rows.push(row);
+                }
+            }
+            HistoricalForm::AsOf(_) => return Ok(None),
+        }
+        Ok(Some(ColdVersionData {
+            schema,
+            rows,
+            reported_seq,
+        }))
+    }
+
+    #[cfg(feature = "lakehouse")]
+    fn try_cold_version_stream_sql(
+        &mut self,
+        sql: &str,
+        info: &HistoricalSqlInfo,
+        consistency: ReadConsistency,
+    ) -> HybridResult<Option<SqlQueryResult>> {
+        let sql_lower = sql.to_ascii_lowercase();
+        if sql_lower.contains("_valid_from") || sql_lower.contains("_valid_to") {
+            return Ok(None);
+        }
+        let Some(cleaned) = strip_historical_clauses(sql) else {
+            return Ok(None);
+        };
+        let wants_hidden =
+            sql_lower.contains("_system_from") || sql_lower.contains("_system_to");
+        if wants_hidden || (info.tables.len() == 1 && !info.has_cte) {
+            let Some(table) = info.tables.first() else {
+                return Ok(None);
+            };
+            let schema = self.engine.get_table(table)?;
+            let mut eval_schema = schema.clone();
+            if wants_hidden {
+                for name in ["_system_from", "_system_to"] {
+                    eval_schema.columns.push(ColumnDef {
+                        name: name.to_string(),
+                        col_type: ColumnType::Timestamp,
+                        nullable: true,
+                        primary_key: false,
+                        unique: false,
+                        default: None,
+                        generated: None,
+                        collation: TextCollation::Binary,
+                    });
+                }
+            }
+            let plan = build_sql_plan(&eval_schema, table, &cleaned);
+            let SqlPlan::Analytical {
+                query,
+                output_columns,
+                as_of,
+            } = plan
+            else {
+                return Ok(None);
+            };
+            if as_of.is_some() {
+                return Ok(None);
+            }
+            if wants_hidden && query.projection.is_none() && query.select_exprs.is_empty() {
+                return Ok(None);
+            }
+            let meta = validate_query(&eval_schema, &query)?;
+            let Some(data) = self.cold_table_version_rows(table, info.form, wants_hidden)?
+            else {
+                return Ok(None);
+            };
+            let rows = if meta.aggregation {
+                row_eval_aggregate(&eval_schema, &data.rows, &query, &meta)
+            } else {
+                row_eval_rows(&eval_schema, &data.rows, &query, &meta)
+            };
+            return Ok(Some(SqlQueryResult {
+                columns: output_columns,
+                rows,
+                path: ReadPath::Cold,
+                reason: RouteReason::ColdHistory,
+                snapshot_seq: data.reported_seq,
+                fallback_reason: None,
+            }));
+        }
+
+        let mut tables = Vec::with_capacity(info.tables.len());
+        let mut reported_seq = None;
+        for table in &info.tables {
+            let Some(data) = self.cold_table_version_rows(table, info.form, false)? else {
+                return Ok(None);
+            };
+            reported_seq = Some(data.reported_seq);
+            tables.push((table.clone(), data));
+        }
+        let Some(reported_seq) = reported_seq else {
+            return Ok(None);
+        };
+        let mut synthetic = "__axion_cold_version_id".to_string();
+        let mut suffix = 0usize;
+        while tables.iter().any(|(_, data)| {
+            data.schema
+                .columns
+                .iter()
+                .any(|col| col.name.eq_ignore_ascii_case(&synthetic))
+        }) {
+            suffix += 1;
+            synthetic = format!("__axion_cold_version_id_{suffix}");
+        }
+        if sql_lower.contains(&synthetic.to_ascii_lowercase()) {
+            return Ok(None);
+        }
+        let env = axion_hal::SimEnv::new(0xC01D, axion_hal::FaultConfig::lossless());
+        let mut temp = TableEngine::open_owned(env, "cold_hist")?;
+        for (name, data) in tables {
+            let mut columns = data.schema.columns.clone();
+            for col in &mut columns {
+                col.primary_key = false;
+                col.unique = false;
+                col.nullable = true;
+                col.default = None;
+                col.generated = None;
+            }
+            columns.push(ColumnDef {
+                name: synthetic.clone(),
+                col_type: ColumnType::Int,
+                nullable: false,
+                primary_key: true,
+                unique: false,
+                default: None,
+                generated: None,
+                collation: TextCollation::Binary,
+            });
+            temp.create_table(&name, columns, false)?;
+            if !data.rows.is_empty() {
+                let rows: Vec<Vec<Value>> = data
+                    .rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, mut row)| {
+                        row.push(Value::Int(idx as i64));
+                        row
+                    })
+                    .collect();
+                temp.insert_rows(&name, rows)?;
+            }
+        }
+        let results = match temp.execute_sql(&cleaned) {
+            Ok(results) => results,
+            Err(err) => {
+                if consistency == ReadConsistency::Auto {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+        };
+        if results.len() != 1 {
+            if consistency == ReadConsistency::Auto {
+                return Ok(None);
+            }
+            return Err(HybridError::InvalidQuery(format!(
+                "historical SQL must return one result set, got {}",
+                results.len()
+            )));
+        }
+        match results.into_iter().next().unwrap() {
+            QueryResult::Rows {
+                mut columns,
+                mut rows,
+                ..
+            } => {
+                let synthetic_indices: Vec<usize> = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, _))| name == &synthetic)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if !synthetic_indices.is_empty() {
+                    columns = columns
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !synthetic_indices.contains(idx))
+                        .map(|(_, column)| column)
+                        .collect();
+                    for row in &mut rows {
+                        let mut idx = 0usize;
+                        row.retain(|_| {
+                            let keep = !synthetic_indices.contains(&idx);
+                            idx += 1;
+                            keep
+                        });
+                    }
+                }
+                Ok(Some(SqlQueryResult {
+                    columns,
+                    rows,
+                    path: ReadPath::Cold,
+                    reason: RouteReason::ColdHistory,
+                    snapshot_seq: reported_seq,
+                    fallback_reason: None,
+                }))
+            }
+            QueryResult::Command { tag } => {
+                if consistency == ReadConsistency::Auto {
+                    Ok(None)
+                } else {
+                    Err(HybridError::InvalidQuery(format!(
+                        "historical SQL expected rows, got command {tag}"
+                    )))
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "lakehouse")]
     fn try_cold_historical_sql(
         &mut self,
         sql: &str,
@@ -1504,8 +1931,52 @@ impl<E: Environment> HybridTable<E> {
         let Some(info) = historical_select_info(sql) else {
             return Ok(None);
         };
+        if matches!(
+            info.form,
+            HistoricalForm::Between { .. } | HistoricalForm::Only { .. }
+        ) {
+            if consistency == ReadConsistency::Columnar {
+                return Ok(None);
+            }
+            if self.engine.any_transaction_active() {
+                if consistency == ReadConsistency::Cold {
+                    return Err(HybridError::TransactionActive);
+                }
+                return Ok(Some(self.row_query(
+                    sql,
+                    &[],
+                    RouteReason::TransactionActive,
+                    None,
+                    Some("transaction active; using row history".to_string()),
+                )?));
+            }
+            return match self.try_cold_version_stream_sql(sql, &info, consistency) {
+                Ok(result) => Ok(result),
+                Err(err)
+                    if consistency == ReadConsistency::Auto && err.is_projection_error() =>
+                {
+                    let reason = if matches!(err, HybridError::ColdMissing) {
+                        RouteReason::ColdHistoryMissing
+                    } else {
+                        RouteReason::ColdCorrupt
+                    };
+                    let detail = err.to_string();
+                    Ok(Some(self.row_query(
+                        sql,
+                        &[],
+                        reason,
+                        None,
+                        Some(detail),
+                    )?))
+                }
+                Err(err) => Err(err),
+            };
+        }
+        let HistoricalForm::AsOf(basis) = info.form else {
+            return Ok(None);
+        };
         let _ = info.has_cte;
-        let seq = match info.basis {
+        let seq = match basis {
             HistoricalBasis::Seq(seq) => seq,
             HistoricalBasis::Timestamp(micros) => {
                 self.engine.history_seq_at_time(micros)?

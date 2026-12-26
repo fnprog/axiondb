@@ -2534,6 +2534,37 @@ impl<E: Environment> HybridTable<E> {
         Ok((manifest.history_seq == history_seq).then_some(manifest.snapshot_id))
     }
 
+    /// Recorded cold history entries `(history_seq, snapshot_id)` for a table,
+    /// sorted by sequence, including sidecar manifest fallback.
+    pub(crate) fn cold_history_entries_for_table(
+        &mut self,
+        table: &str,
+    ) -> HybridResult<Vec<(u64, u64)>> {
+        let mut entries = Vec::new();
+        let path = cold_history_map_path(&self.prefix, table);
+        let bytes = self.with_env(move |env| read_env_file(env, &path))?;
+        if let Some(bytes) = bytes {
+            for entry in decode_cold_history(&bytes)? {
+                entries.push((entry.history_seq, entry.snapshot_id));
+            }
+        }
+        let manifest_path = cold_manifest_path(&self.prefix, table);
+        let bytes = self.with_env(move |env| read_env_file(env, &manifest_path))?;
+        if let Some(bytes) = bytes {
+            if let Ok(manifest) = ColdManifest::decode(&bytes) {
+                if !entries
+                    .iter()
+                    .any(|(seq, snap)| *seq == manifest.history_seq && *snap == manifest.snapshot_id)
+                {
+                    entries.push((manifest.history_seq, manifest.snapshot_id));
+                }
+            }
+        }
+        entries.sort_by_key(|(seq, _)| *seq);
+        entries.dedup_by_key(|(seq, _)| *seq);
+        Ok(entries)
+    }
+
     /// Loads schema and rows for an arbitrary table's cold snapshot at a history sequence.
     pub(crate) fn cold_table_snapshot_at_seq(
         &mut self,
@@ -2543,6 +2574,15 @@ impl<E: Environment> HybridTable<E> {
         let Some(snapshot_id) = self.cold_snapshot_for_table_history_seq(table, history_seq)? else {
             return Ok(None);
         };
+        self.cold_table_snapshot_by_id(table, snapshot_id)
+    }
+
+    /// Loads schema and rows for an explicit cold snapshot id of a table.
+    pub(crate) fn cold_table_snapshot_by_id(
+        &mut self,
+        table: &str,
+        snapshot_id: u64,
+    ) -> HybridResult<Option<(axion_schema::TableSchema, Vec<Vec<Value>>)>> {
         let prefix = self.prefix.clone();
         let table_name = table.to_string();
         let mut cache = ColdCache::default();

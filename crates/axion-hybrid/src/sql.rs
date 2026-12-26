@@ -2513,11 +2513,25 @@ pub fn single_select_table(sql: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "lakehouse")]
+pub(crate) enum HistoricalForm {
+    AsOf(HistoricalBasis),
+    Between {
+        from: HistoricalBasis,
+        to: HistoricalBasis,
+    },
+    Only {
+        from: HistoricalBasis,
+        to: HistoricalBasis,
+    },
+}
+
 #[derive(Debug, Clone)]
 #[cfg(feature = "lakehouse")]
 pub(crate) struct HistoricalSqlInfo {
     pub tables: Vec<String>,
-    pub basis: HistoricalBasis,
+    pub form: HistoricalForm,
     pub has_cte: bool,
 }
 
@@ -2609,6 +2623,13 @@ pub(crate) fn historical_select_info(sql: &str) -> Option<HistoricalSqlInfo> {
         if !is_ref {
             continue;
         }
+        // `FOR SYSTEM_TIME ONLY FROM <point>` uses FROM as part of the
+        // temporal clause, not as a table reference.
+        if matches!(tokens.get(i), Some(Token::Ident(s)) if s == "from")
+            && matches!(tokens.get(i.wrapping_sub(1)), Some(Token::Ident(prev)) if prev == "only")
+        {
+            continue;
+        }
         if let Some(Token::Ident(name)) = tokens.get(i + 1) {
             if !cte_names.contains(name) && seen_tables.insert(name.clone()) {
                 tables.push(name.clone());
@@ -2619,56 +2640,85 @@ pub(crate) fn historical_select_info(sql: &str) -> Option<HistoricalSqlInfo> {
         return None;
     }
 
-    let mut basis: Option<HistoricalBasis> = None;
-    let mut saw_temporal = false;
+    let mut form: Option<HistoricalForm> = None;
     let mut i = 0usize;
     while i < tokens.len() {
-        let mut clause_start = None;
-        let mut after = 0usize;
+        let mut found: Option<(HistoricalForm, usize)> = None;
         if is_token_ident(&tokens, i, "for") {
-            if is_token_ident(&tokens, i + 1, "system_time") {
-                clause_start = Some(i + 2);
+            let after_system = if is_token_ident(&tokens, i + 1, "system_time") {
+                Some(i + 2)
             } else if is_token_ident(&tokens, i + 1, "system")
                 && is_token_ident(&tokens, i + 2, "time")
             {
-                clause_start = Some(i + 3);
-            }
-        } else if is_token_ident(&tokens, i, "as") && is_token_ident(&tokens, i + 1, "of") {
-            clause_start = Some(i);
-        }
-        if let Some(mut j) = clause_start {
-            if is_token_ident(&tokens, j, "only") {
-                if is_token_ident(&tokens, j + 1, "as") && is_token_ident(&tokens, j + 2, "of") {
-                    j += 3;
+                Some(i + 3)
+            } else {
+                None
+            };
+            if let Some(mut j) = after_system {
+                if is_token_ident(&tokens, j, "between") {
+                    j += 1;
+                    let (from, next) = parse_basis_tokens(&tokens, j)?;
+                    j = next;
+                    if !is_token_ident(&tokens, j, "and") {
+                        return None;
+                    }
+                    j += 1;
+                    let (to, next) = parse_basis_tokens(&tokens, j)?;
+                    found = Some((HistoricalForm::Between { from, to }, next));
+                } else if is_token_ident(&tokens, j, "only") {
+                    j += 1;
+                    if is_token_ident(&tokens, j, "from") {
+                        j += 1;
+                        let (from, next) = parse_basis_tokens(&tokens, j)?;
+                        j = next;
+                        if !is_token_ident(&tokens, j, "to") {
+                            return None;
+                        }
+                        j += 1;
+                        let (to, next) = parse_basis_tokens(&tokens, j)?;
+                        found = Some((HistoricalForm::Only { from, to }, next));
+                    } else if is_token_ident(&tokens, j, "as")
+                        && is_token_ident(&tokens, j + 1, "of")
+                    {
+                        j += 2;
+                        let (basis, next) = parse_basis_tokens(&tokens, j)?;
+                        found = Some((HistoricalForm::AsOf(basis), next));
+                    } else {
+                        return None;
+                    }
+                } else if is_token_ident(&tokens, j, "all") {
+                    return None;
+                } else if is_token_ident(&tokens, j, "as")
+                    && is_token_ident(&tokens, j + 1, "of")
+                {
+                    j += 2;
+                    let (basis, next) = parse_basis_tokens(&tokens, j)?;
+                    found = Some((HistoricalForm::AsOf(basis), next));
                 } else {
                     return None;
                 }
-            } else if is_token_ident(&tokens, j, "as") && is_token_ident(&tokens, j + 1, "of") {
-                j += 2;
-            } else {
-                return None;
             }
-            let (found, next) = parse_basis_tokens(&tokens, j)?;
-            if let Some(existing) = basis {
-                if existing != found {
+        } else if is_token_ident(&tokens, i, "as") && is_token_ident(&tokens, i + 1, "of") {
+            let (basis, next) = parse_basis_tokens(&tokens, i + 2)?;
+            found = Some((HistoricalForm::AsOf(basis), next));
+        }
+        if let Some((found_form, next)) = found {
+            if let Some(previous) = form {
+                if previous != found_form {
                     return None;
                 }
             } else {
-                basis = Some(found);
+                form = Some(found_form);
             }
-            saw_temporal = true;
-            after = next;
-        }
-        if after > 0 {
-            i = after;
+            i = next;
         } else {
             i += 1;
         }
     }
-    let basis = if saw_temporal { basis? } else { return None };
+    let form = form?;
     Some(HistoricalSqlInfo {
         tables,
-        basis,
+        form,
         has_cte,
     })
 }
@@ -2827,14 +2877,53 @@ pub(crate) fn strip_historical_clauses(sql: &str) -> Option<String> {
             };
             if is_system {
                 skip_sql_ws(bytes, &mut p);
+                if ascii_kw_at(bytes, p, "between") {
+                    p += "between".len();
+                    let end1 = parse_basis_span(bytes, p)?;
+                    p = end1;
+                    skip_sql_ws(bytes, &mut p);
+                    if !ascii_kw_at(bytes, p, "and") {
+                        return None;
+                    }
+                    p += 3;
+                    let end2 = parse_basis_span(bytes, p)?;
+                    removed = true;
+                    out.push(' ');
+                    i = end2;
+                    continue;
+                }
                 if ascii_kw_at(bytes, p, "only") {
                     p += 4;
                     skip_sql_ws(bytes, &mut p);
+                    if ascii_kw_at(bytes, p, "from") {
+                        p += 4;
+                        let end1 = parse_basis_span(bytes, p)?;
+                        p = end1;
+                        skip_sql_ws(bytes, &mut p);
+                        if !ascii_kw_at(bytes, p, "to") {
+                            return None;
+                        }
+                        p += 2;
+                        let end2 = parse_basis_span(bytes, p)?;
+                        removed = true;
+                        out.push(' ');
+                        i = end2;
+                        continue;
+                    }
                     if !ascii_kw_at(bytes, p, "as") {
                         return None;
                     }
                     p += 2;
                     skip_sql_ws(bytes, &mut p);
+                    if !ascii_kw_at(bytes, p, "of") {
+                        return None;
+                    }
+                    p += 2;
+                    let end = parse_basis_span(bytes, p)?;
+                    removed = true;
+                    out.push(' ');
+                    i = end;
+                    continue;
                 }
                 if ascii_kw_at(bytes, p, "as") {
                     p += 2;
