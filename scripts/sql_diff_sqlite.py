@@ -33,14 +33,20 @@ Methodology:
 - Known dialect differences are skipped with an explicit reason and reported:
   ILIKE (SQLite lacks it), typed DATE/TIMESTAMP literals (SQLite rejects
   ``DATE '...'`` syntax), raw boolean literal output (PG ``t``/``f`` vs
-  SQLite ``1``/``0``), and INTERSECT ALL/EXCEPT ALL. Scalar subqueries in the
-  SELECT projection list, COUNT(DISTINCT ...), ON CONFLICT expression updates
-  with ``excluded`` references, ASCII ``COLLATE NOCASE`` expressions, and
+  SQLite ``1``/``0``), INTERSECT ALL/EXCEPT ALL, LIMIT ALL, standalone OFFSET,
+  UNICODE_NOCASE, and JSONB operators (SQLite grammar/feature gaps; Axion
+  coverage lives in the Rust tests named in each skip reason). Scalar subqueries
+  in the SELECT projection list, COUNT(DISTINCT ...), ON CONFLICT expression
+  updates with ``excluded`` references, ASCII ``COLLATE NOCASE`` expressions, and
   column/index DDL ``COLLATE NOCASE``/``BINARY`` (including unique/PK/index
   storage) are covered in the main matrix.
+- ``--fuzz N`` adds deterministic seeded generated query and stateful DML/
+  transaction cases (``--fuzz-seeds s1,s2`` selects multiple seeds). Failures are
+  classified (column/row/order/error mismatch); ``--minimize`` greedily shrinks
+  each failure to a minimal SQL or step/row sequence reproducer recorded in JSON.
 
 This is a focused, non-exhaustive differential matrix, not a complete SQL
-conformance suite.
+conformance suite; see docs/sql-conformance.md for the honest feature matrix.
 
 Usage:
   python3 scripts/sql_diff_sqlite.py --axion-bin target/debug/axion \\
@@ -76,7 +82,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 PROTOCOL_V3 = 196608
 BOOL_OID = 16
@@ -606,30 +612,49 @@ def normalize_sqlite_result(columns: list[str], raw_rows: list[tuple[Any, ...]],
     return NormalizedResult(columns=norm_columns, rows=rows)
 
 
-def compare_normalized(axion: NormalizedResult, sqlite: NormalizedResult,
-                       ordered: bool) -> tuple[bool, str | None, dict[str, Any] | None]:
+EQUIVALENCE_CLASSES = (
+    "equivalent",
+    "column_count_mismatch",
+    "column_name_mismatch",
+    "row_count_mismatch",
+    "row_order_mismatch",
+    "row_value_mismatch",
+    "engine_error_mismatch",
+    "both_error",
+)
+
+
+def classify_normalized(axion: NormalizedResult, sqlite: NormalizedResult,
+                        ordered: bool) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Classify two normalized result sets deterministically."""
     if len(axion.columns) != len(sqlite.columns):
         return (
-            False,
+            "column_count_mismatch",
             f"column count differs: axion={len(axion.columns)} sqlite={len(sqlite.columns)}",
             None,
         )
     if normalize_columns(axion.columns) != normalize_columns(sqlite.columns):
         return (
-            False,
+            "column_name_mismatch",
             f"column names differ: axion={axion.columns} sqlite={sqlite.columns}",
             None,
         )
     if len(axion.rows) != len(sqlite.rows):
         return (
-            False,
+            "row_count_mismatch",
             f"row count differs: axion={len(axion.rows)} sqlite={len(sqlite.rows)}",
             {"axion_rows": len(axion.rows), "sqlite_rows": len(sqlite.rows)},
         )
     for idx, (left, right) in enumerate(zip(axion.rows, sqlite.rows)):
         if left != right:
+            if ordered and sorted(axion.rows, key=row_sort_key) == sorted(
+                sqlite.rows, key=row_sort_key
+            ):
+                classification = "row_order_mismatch"
+            else:
+                classification = "row_value_mismatch"
             return (
-                False,
+                classification,
                 f"row {idx} differs" + ("" if ordered else " (after canonical sort)"),
                 {
                     "row_index": idx,
@@ -637,7 +662,13 @@ def compare_normalized(axion: NormalizedResult, sqlite: NormalizedResult,
                     "sqlite": list(right),
                 },
             )
-    return True, None, None
+    return "equivalent", None, None
+
+
+def compare_normalized(axion: NormalizedResult, sqlite: NormalizedResult,
+                       ordered: bool) -> tuple[bool, str | None, dict[str, Any] | None]:
+    classification, reason, detail = classify_normalized(axion, sqlite, ordered)
+    return classification == "equivalent", reason, detail
 
 
 # ---------------------------------------------------------------------------
@@ -1104,8 +1135,8 @@ def build_cases() -> list[Case]:
         category=cat,
         notes=(
             "SQLite has no materialized views; SQLite side uses a plain VIEW that "
-            "updates on query, while Axion side runs REFRESH MATERIALIZED VIEW "
-            "before post-change comparisons."
+            "updates on query, while Axion runs explicit REFRESH MATERIALIZED VIEW "
+            "in this legacy compatibility case."
         ),
         steps=[
             exec_step("CREATE TABLE mv_base (id INT PRIMARY KEY, grp TEXT, val INT)"),
@@ -1125,6 +1156,51 @@ def build_cases() -> list[Case]:
             exec_step("UPDATE mv_base SET val = 99 WHERE id = 1"),
             exec_step("REFRESH MATERIALIZED VIEW mv_test", only="axion"),
             Step(sql="SELECT grp, n, total FROM mv_test ORDER BY grp"),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="materialized_view_auto_maintenance",
+        category=cat,
+        notes=(
+            "Axion auto-maintains materialized views after DML without REFRESH, "
+            "compared against SQLite's plain VIEW over the same base changes "
+            "(including transaction rollback/savepoint and RLS-shaped predicates)."
+        ),
+        steps=[
+            exec_step("CREATE TABLE mv_auto_base (id INT PRIMARY KEY, grp TEXT, val INT)"),
+            exec_step("INSERT INTO mv_auto_base VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 5)"),
+            exec_step({
+                "axion": "CREATE MATERIALIZED VIEW mv_auto_filter AS "
+                         "SELECT id, grp, val FROM mv_auto_base WHERE val >= 10",
+                "sqlite": "CREATE VIEW mv_auto_filter AS "
+                          "SELECT id, grp, val FROM mv_auto_base WHERE val >= 10",
+            }),
+            exec_step({
+                "axion": "CREATE MATERIALIZED VIEW mv_auto_agg AS "
+                         "SELECT grp, COUNT(*) AS n, SUM(val) AS total "
+                         "FROM mv_auto_base WHERE grp IS NOT NULL GROUP BY grp",
+                "sqlite": "CREATE VIEW mv_auto_agg AS "
+                          "SELECT grp, COUNT(*) AS n, SUM(val) AS total "
+                          "FROM mv_auto_base WHERE grp IS NOT NULL GROUP BY grp",
+            }),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            Step(sql="SELECT grp, n, total FROM mv_auto_agg ORDER BY grp"),
+            exec_step("INSERT INTO mv_auto_base VALUES (4, 'a', 30), (5, NULL, 99)"),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            Step(sql="SELECT grp, n, total FROM mv_auto_agg ORDER BY grp"),
+            exec_step("UPDATE mv_auto_base SET val = 1, grp = 'c' WHERE id = 2"),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            Step(sql="SELECT grp, n, total FROM mv_auto_agg ORDER BY grp"),
+            exec_step("DELETE FROM mv_auto_base WHERE id = 3"),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            Step(sql="SELECT grp, n, total FROM mv_auto_agg ORDER BY grp"),
+            exec_step("BEGIN"),
+            exec_step("INSERT INTO mv_auto_base VALUES (6, 'a', 50)"),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            exec_step("ROLLBACK"),
+            Step(sql="SELECT id, grp, val FROM mv_auto_filter ORDER BY id"),
+            Step(sql="SELECT grp, n, total FROM mv_auto_agg ORDER BY grp"),
         ],
         ordered=True,
     ))
@@ -1540,6 +1616,246 @@ def build_cases() -> list[Case]:
                    ordered=True),
     ]
 
+    # -- Conformance gap sweep: targeted SQLite/Postgres edge cases --------
+    cases += [
+        query_case("null_double_negation", "null_3vl",
+                   "SELECT id FROM employees WHERE NOT NOT (bonus = 1000) ORDER BY id",
+                   ordered=True),
+        query_case("null_not_over_or", "null_3vl",
+                   "SELECT id FROM employees WHERE NOT (grade = 'A' OR bonus IS NULL) "
+                   "ORDER BY id",
+                   ordered=True),
+        query_case("null_not_in_subquery_with_null", "null_3vl",
+                   "SELECT id FROM employees WHERE dept_id NOT IN "
+                   "(SELECT bonus FROM employees WHERE id <= 5) ORDER BY id",
+                   ordered=True),
+        query_case("like_single_char_excludes_null", "like",
+                   "SELECT id, grade FROM employees WHERE grade LIKE '_' ORDER BY id",
+                   ordered=True),
+        query_case("between_reversed_bounds", "in_between",
+                   "SELECT id FROM employees WHERE bonus BETWEEN 1500 AND 500 ORDER BY id",
+                   ordered=True),
+        query_case("join_left_antijoin", "joins",
+                   "SELECT e.id, d.id AS dept_id FROM employees e "
+                   "LEFT JOIN departments d ON e.dept_id = d.id "
+                   "WHERE d.id IS NULL ORDER BY e.id",
+                   ordered=True),
+        query_case("aggregate_all_null_inputs", "group_by",
+                   "SELECT COUNT(bonus) AS cb, SUM(bonus) AS sb, MIN(bonus) AS mn, "
+                   "MAX(bonus) AS mx, AVG(bonus) AS av FROM employees WHERE id = 3",
+                   ordered=True),
+        query_case("aggregate_empty_group_by", "group_by",
+                   "SELECT dept_id, COUNT(*) AS n FROM employees WHERE id < 0 "
+                   "GROUP BY dept_id ORDER BY dept_id",
+                   ordered=True),
+        query_case("aggregate_empty_having", "group_by",
+                   "SELECT COUNT(*) AS n FROM employees WHERE id < 0 HAVING COUNT(*) = 0",
+                   ordered=True),
+        query_case("order_nulls_asc", "distinct_order_limit",
+                   "SELECT id, bonus FROM employees ORDER BY bonus ASC, id ASC",
+                   ordered=True),
+        query_case("order_nulls_desc", "distinct_order_limit",
+                   "SELECT id, bonus FROM employees ORDER BY bonus DESC, id DESC",
+                   ordered=True),
+        query_case("limit_offset_past_end", "distinct_order_limit",
+                   "SELECT id FROM employees ORDER BY id LIMIT 5 OFFSET 100",
+                   ordered=True),
+        query_case("set_union_null_dedup", "set_ops",
+                   "SELECT grade AS x FROM employees UNION SELECT grade AS x FROM employees "
+                   "ORDER BY x",
+                   ordered=True),
+        query_case("set_intersect_duplicates", "set_ops",
+                   "SELECT dept_id AS x FROM employees WHERE dept_id IS NOT NULL "
+                   "INTERSECT SELECT dept_id AS x FROM employees WHERE dept_id <= 3 "
+                   "ORDER BY x",
+                   ordered=True),
+        query_case("set_except_null", "set_ops",
+                   "SELECT grade AS x FROM employees "
+                   "EXCEPT SELECT 'A' AS x FROM departments WHERE id = 1 ORDER BY x",
+                   ordered=True),
+        query_case("set_op_limit_pagination", "set_ops",
+                   "SELECT id AS x FROM departments UNION SELECT id AS x FROM departments "
+                   "WHERE id <= 3 ORDER BY x LIMIT 2 OFFSET 1",
+                   ordered=True),
+        query_case("date_min_max", "dates",
+                   "SELECT MIN(hired_on) AS min_d, MAX(hired_on) AS max_d, "
+                   "MIN(hired_ts) AS min_ts, MAX(hired_ts) AS max_ts FROM employees",
+                   ordered=True),
+        query_case("timestamp_between", "dates",
+                   "SELECT id, hired_ts FROM employees WHERE hired_ts BETWEEN "
+                   "'2020-01-01 00:00:00' AND '2022-12-31 23:59:59' ORDER BY id",
+                   ordered=True),
+    ]
+    cases.append(Case(
+        name="foreign_key_actions_cascade_and_set_null",
+        category="constraints_upsert",
+        notes="FK ON DELETE/ON UPDATE CASCADE and SET NULL across parent/child tables.",
+        steps=[
+            exec_step("CREATE TABLE cfk_parent (id INT PRIMARY KEY, label TEXT NOT NULL)"),
+            exec_step(
+                "CREATE TABLE cfk_child (id INT PRIMARY KEY, parent_id INT, "
+                "FOREIGN KEY (parent_id) REFERENCES cfk_parent(id) "
+                "ON DELETE CASCADE ON UPDATE CASCADE)"
+            ),
+            exec_step("CREATE TABLE cfk_sn_parent (id INT PRIMARY KEY, label TEXT)"),
+            exec_step(
+                "CREATE TABLE cfk_sn_child (id INT PRIMARY KEY, parent_id INT, "
+                "FOREIGN KEY (parent_id) REFERENCES cfk_sn_parent(id) "
+                "ON DELETE SET NULL ON UPDATE SET NULL)"
+            ),
+            exec_step("INSERT INTO cfk_parent VALUES (1, 'a'), (2, 'b')"),
+            exec_step("INSERT INTO cfk_child VALUES (10, 1), (11, 1), (12, 2), (13, NULL)"),
+            exec_step("INSERT INTO cfk_sn_parent VALUES (1, 'a'), (2, 'b')"),
+            exec_step("INSERT INTO cfk_sn_child VALUES (20, 1), (21, 2), (22, NULL)"),
+            Step(sql="SELECT id, parent_id FROM cfk_child ORDER BY id", ordered=True),
+            exec_step("UPDATE cfk_parent SET id = 3 WHERE id = 1"),
+            Step(sql="SELECT id, parent_id FROM cfk_child ORDER BY id", ordered=True),
+            exec_step("DELETE FROM cfk_parent WHERE id = 3"),
+            Step(sql="SELECT id, parent_id FROM cfk_child ORDER BY id", ordered=True),
+            exec_step("UPDATE cfk_sn_parent SET id = 5 WHERE id = 1"),
+            Step(sql="SELECT id, parent_id FROM cfk_sn_child ORDER BY id", ordered=True),
+            exec_step("DELETE FROM cfk_sn_parent WHERE id = 2"),
+            Step(sql="SELECT id, parent_id FROM cfk_sn_child ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="unique_composite_null_skips",
+        category="constraints_upsert",
+        notes="Composite UNIQUE permits repeated tuples containing NULL, rejects full duplicates.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cs_uniq_null (id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b))"
+            ),
+            exec_step(
+                "INSERT INTO cs_uniq_null VALUES "
+                "(1, NULL, 1), (2, NULL, 1), (3, 1, NULL), (4, 1, NULL), (5, 1, 2)"
+            ),
+            Step(sql="SELECT id, a, b FROM cs_uniq_null ORDER BY id", ordered=True),
+            expect_error_step("INSERT INTO cs_uniq_null VALUES (6, 1, 2)"),
+            expect_error_step("UPDATE cs_uniq_null SET b = 2 WHERE id = 3"),
+            Step(sql="SELECT id, a, b FROM cs_uniq_null ORDER BY id", ordered=True),
+            exec_step("INSERT INTO cs_uniq_null VALUES (6, 1, 3)"),
+            Step(sql="SELECT id, a, b FROM cs_uniq_null ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="check_constraints_null_and_updates",
+        category="constraints_upsert",
+        notes="CHECK constraints pass on NULL, reject violating INSERT/UPDATE atomically.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cg_check (id INT PRIMARY KEY, "
+                "a INT CHECK (a >= 0), b INT CHECK (b < 100))"
+            ),
+            exec_step("INSERT INTO cg_check VALUES (1, NULL, NULL), (2, 0, 99), (3, 5, -5)"),
+            Step(sql="SELECT id, a, b FROM cg_check ORDER BY id", ordered=True),
+            expect_error_step("INSERT INTO cg_check VALUES (4, -1, 0)"),
+            expect_error_step("INSERT INTO cg_check VALUES (4, 0, 100)"),
+            expect_error_step("UPDATE cg_check SET a = -2 WHERE id = 2"),
+            expect_error_step("UPDATE cg_check SET b = 100 WHERE id = 2"),
+            Step(sql="SELECT id, a, b FROM cg_check ORDER BY id", ordered=True),
+            exec_step("UPDATE cg_check SET a = NULL, b = NULL WHERE id = 3"),
+            Step(sql="SELECT id, a, b FROM cg_check ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="generated_columns_stored_and_errors",
+        category="constraints_upsert",
+        notes="STORED generated columns compute on insert/update and reject direct writes.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cg_gen (id INT PRIMARY KEY, name TEXT NOT NULL, "
+                "qty INT NOT NULL, "
+                "abs_qty INT GENERATED ALWAYS AS (ABS(qty)) STORED, "
+                "lower_name TEXT GENERATED ALWAYS AS (LOWER(name)) STORED)"
+            ),
+            exec_step(
+                "INSERT INTO cg_gen (id, name, qty) VALUES (1, 'Apple', -5), (2, 'Pear', 3)"
+            ),
+            Step(sql="SELECT id, name, qty, abs_qty, lower_name FROM cg_gen ORDER BY id",
+                 ordered=True),
+            expect_error_step(
+                "INSERT INTO cg_gen (id, name, qty, abs_qty) VALUES (3, 'x', 1, 1)"
+            ),
+            expect_error_step("UPDATE cg_gen SET lower_name = 'x' WHERE id = 1"),
+            exec_step("UPDATE cg_gen SET name = 'Plum', qty = 10 WHERE id = 1"),
+            Step(sql="SELECT id, abs_qty, lower_name FROM cg_gen ORDER BY id",
+                 ordered=True),
+            Step(sql="SELECT id FROM cg_gen WHERE abs_qty = 3 ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="upsert_multirow_targetless_and_excluded_edges",
+        category="constraints_upsert",
+        notes="Multi-row targetless DO NOTHING and multi-row targeted DO UPDATE with excluded.",
+        steps=[
+            exec_step(
+                "CREATE TABLE cs_up_edge (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
+                "qty INT NOT NULL CHECK (qty >= 0))"
+            ),
+            exec_step(
+                "INSERT INTO cs_up_edge VALUES (1, 'a@x', 10), (2, 'b@x', 20)"
+            ),
+            exec_step(
+                "INSERT INTO cs_up_edge VALUES "
+                "(1, 'x@x', 99), (2, 'y@x', 98), (3, 'c@x', 30) "
+                "ON CONFLICT DO NOTHING"
+            ),
+            Step(sql="SELECT id, email, qty FROM cs_up_edge ORDER BY id", ordered=True),
+            exec_step(
+                "INSERT INTO cs_up_edge VALUES (1, 'z@x', 5), (2, 'w@x', 7) "
+                "ON CONFLICT (id) DO UPDATE SET qty = cs_up_edge.qty + excluded.qty"
+            ),
+            Step(sql="SELECT id, email, qty FROM cs_up_edge ORDER BY id", ordered=True),
+            expect_error_step(
+                "INSERT INTO cs_up_edge VALUES (4, 'd@x', -1) "
+                "ON CONFLICT (id) DO NOTHING"
+            ),
+            Step(sql="SELECT id, email, qty FROM cs_up_edge ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="transaction_nested_savepoint_release",
+        category="transactions",
+        steps=[
+            exec_step("CREATE TABLE tx_nested (id INT PRIMARY KEY, v INT)"),
+            exec_step("INSERT INTO tx_nested VALUES (1, 10)"),
+            exec_step("BEGIN"),
+            exec_step("INSERT INTO tx_nested VALUES (2, 20)"),
+            exec_step("SAVEPOINT sp1"),
+            exec_step("INSERT INTO tx_nested VALUES (3, 30)"),
+            exec_step("SAVEPOINT sp2"),
+            exec_step("INSERT INTO tx_nested VALUES (4, 40)"),
+            exec_step("ROLLBACK TO SAVEPOINT sp2"),
+            exec_step("INSERT INTO tx_nested VALUES (5, 50)"),
+            exec_step("RELEASE SAVEPOINT sp1"),
+            exec_step("COMMIT"),
+            Step(sql="SELECT id, v FROM tx_nested ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+    cases.append(Case(
+        name="transaction_ddl_rollback",
+        category="transactions",
+        notes="DDL inside an explicit transaction is rolled back on both engines.",
+        steps=[
+            exec_step("CREATE TABLE tx_ddl_base (id INT PRIMARY KEY)"),
+            exec_step("BEGIN"),
+            exec_step("CREATE TABLE tx_ddl_temp (id INT PRIMARY KEY)"),
+            exec_step("INSERT INTO tx_ddl_temp VALUES (1)"),
+            exec_step("ROLLBACK"),
+            exec_step("CREATE TABLE tx_ddl_temp (id INT PRIMARY KEY)"),
+            exec_step("INSERT INTO tx_ddl_temp VALUES (2)"),
+            Step(sql="SELECT id FROM tx_ddl_temp ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    ))
+
     # -- Explicitly skipped known dialect differences ----------------------
     cases += [
         skip_case(
@@ -1569,6 +1885,49 @@ def build_cases() -> list[Case]:
             "SELECT id AS x FROM departments ORDER BY x",
             "SQLite lacks INTERSECT ALL / EXCEPT ALL multiset variants; "
             "INTERSECT and EXCEPT are covered in set_ops category.",
+        ),
+        skip_case(
+            "limit_all",
+            "skipped",
+            "SELECT id FROM employees ORDER BY id LIMIT ALL",
+            "SQLite lacks LIMIT ALL; Axion supports it (covered by "
+            "crates/axion-schema/tests/sql_explain_limit_all.rs).",
+        ),
+        skip_case(
+            "offset_without_limit",
+            "skipped",
+            "SELECT id FROM employees ORDER BY id OFFSET 2",
+            "SQLite grammar requires LIMIT before OFFSET; Axion supports standalone "
+            "OFFSET (covered by crates/axion-schema/tests/sql_distinct_offset.rs).",
+        ),
+        skip_case(
+            "unicode_nocase_collation",
+            "skipped",
+            "SELECT id FROM employees ORDER BY name COLLATE UNICODE_NOCASE, id",
+            "SQLite lacks UNICODE_NOCASE; Axion-only coverage in sql_column_collation.rs, "
+            "ASCII NOCASE/BINARY are covered in collation cases.",
+        ),
+        skip_case(
+            "jsonb_operators",
+            "skipped",
+            "SELECT '{\"a\":1}'::jsonb ->> 'a' AS value",
+            "SQLite lacks Axion JSONB cast/operators; Axion-only coverage in sql_jsonb.rs.",
+        ),
+        skip_case(
+            "compound_select_precedence",
+            "skipped",
+            "SELECT id AS x FROM departments WHERE id <= 2 "
+            "UNION SELECT id AS x FROM departments WHERE id = 2 "
+            "INTERSECT SELECT id AS x FROM departments WHERE id = 2 ORDER BY x",
+            "SQLite evaluates compound SELECT operators left-to-right; Axion uses standard "
+            "precedence (INTERSECT binds tighter than UNION), covered by sql_set_ops.rs.",
+        ),
+        skip_case(
+            "select_without_from",
+            "skipped",
+            "SELECT 'A' AS x ORDER BY x",
+            "Axion SELECT parser currently requires a FROM clause (fail-closed SQLSTATE 42601); "
+            "SQLite/PostgreSQL allow expression-only SELECT.",
         ),
     ]
 
@@ -1955,7 +2314,8 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
     rng = random.Random(f"fuzz-stateful:{seed}")
     cases: list[Case] = []
     for idx in range(count):
-        table = f"fz_st_{abs(seed)}_{idx}"
+        seed_tag = str(seed) if seed >= 0 else f"m{abs(seed)}"
+        table = f"fz_st_{seed_tag}_{idx}"
         steps: list[Step] = [
             exec_step(
                 f"CREATE TABLE {table} "
@@ -1974,6 +2334,44 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
             rows = ["(1, 1, 2, 'a', TRUE)"]
             used.add(1)
         steps.append(exec_step(f"INSERT INTO {table} VALUES {', '.join(rows)}"))
+        view: str | None = None
+        view_query: str | None = None
+        if rng.random() < 0.75:
+            view = f"fzv_{seed_tag}_{idx}"
+            if rng.random() < 0.5:
+                pred = rng.choice([
+                    "a IS NULL", "a >= 0", "a < b", "flag = TRUE",
+                    f"c LIKE 'a%'", "b IS NOT NULL",
+                ])
+                proj = rng.choice([
+                    "id, a, b",
+                    "id, c, (a + b) AS ab",
+                    "id, COALESCE(a, 0) AS av, UPPER(COALESCE(c, '')) AS cu",
+                ])
+                axion_ddl = (
+                    f"CREATE MATERIALIZED VIEW {view} AS "
+                    f"SELECT {proj} FROM {table} WHERE {pred}"
+                )
+                sqlite_ddl = (
+                    f"CREATE VIEW {view} AS "
+                    f"SELECT {proj} FROM {table} WHERE {pred}"
+                )
+                view_query = f"SELECT * FROM {view} ORDER BY 1, 2"
+            else:
+                group_col = rng.choice(["a", "b", "flag"])
+                agg_col = rng.choice(["a", "b"])
+                axion_ddl = (
+                    f"CREATE MATERIALIZED VIEW {view} AS "
+                    f"SELECT {group_col}, COUNT(*) AS n, SUM({agg_col}) AS s "
+                    f"FROM {table} WHERE {group_col} IS NOT NULL GROUP BY {group_col}"
+                )
+                sqlite_ddl = (
+                    f"CREATE VIEW {view} AS "
+                    f"SELECT {group_col}, COUNT(*) AS n, SUM({agg_col}) AS s "
+                    f"FROM {table} WHERE {group_col} IS NOT NULL GROUP BY {group_col}"
+                )
+                view_query = f"SELECT {group_col}, n, s FROM {view} ORDER BY 1"
+            steps.append(exec_step({"axion": axion_ddl, "sqlite": sqlite_ddl}))
         next_id = max(used) + 1
         in_tx = False
         sp_counter = 0
@@ -2083,12 +2481,16 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
                 sql=f"SELECT id, a, b, c, flag FROM {table} ORDER BY id",
                 ordered=True,
             ))
+            if view is not None and view_query is not None:
+                steps.append(Step(sql=view_query, ordered=True))
         if in_tx:
             steps.append(exec_step("COMMIT"))
             steps.append(Step(
                 sql=f"SELECT id, a, b, c, flag FROM {table} ORDER BY id",
                 ordered=True,
             ))
+            if view is not None and view_query is not None:
+                steps.append(Step(sql=view_query, ordered=True))
         cases.append(Case(
             name=f"fuzz_stateful_{idx:03d}",
             category="fuzz_stateful",
@@ -2096,6 +2498,471 @@ def fuzz_stateful_cases(seed: int, count: int) -> list[Case]:
             ordered=True,
         ))
     return cases
+
+
+# ---------------------------------------------------------------------------
+# Failure shrinking / minimization (--minimize, offline --self-check)
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _sql_depth_map(sql: str) -> list[int]:
+    """Paren depth per char at top level; -1 inside single-quoted strings."""
+    depths: list[int] = []
+    depth = 0
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote:
+            depths.append(-1)
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    depths.append(-1)
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            depths.append(-1)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            depths.append(depth)
+            i += 1
+            continue
+        if ch == ")":
+            depths.append(depth)
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        depths.append(depth)
+        i += 1
+    return depths
+
+
+def _find_top_level_phrase(sql: str, phrase: str, start: int = 0) -> tuple[int, int]:
+    depths = _sql_depth_map(sql)
+    words = phrase.split()
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])"
+        + r"\s+".join(re.escape(word) for word in words)
+        + r"(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(sql, max(0, start)):
+        if match.start() < len(depths) and depths[match.start()] == 0:
+            return match.start(), match.end()
+    return -1, -1
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    if not text.strip():
+        return []
+    depths = _sql_depth_map(text)
+    parts: list[str] = []
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "," and depths[idx] == 0:
+            parts.append(text[start:idx].strip())
+            start = idx + 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _split_top_level_boolean(text: str, operator: str) -> list[str] | None:
+    depths = _sql_depth_map(text)
+    target = operator.upper()
+    parts: list[str] = []
+    start = 0
+    between_pending = 0
+    for match in _TOKEN_RE.finditer(text):
+        if match.start() >= len(depths) or depths[match.start()] != 0:
+            continue
+        token = match.group(0).upper()
+        if token == "BETWEEN":
+            between_pending += 1
+        elif token == "AND" and between_pending > 0:
+            between_pending -= 1
+        elif token == target and between_pending == 0:
+            parts.append(text[start:match.start()].strip())
+            start = match.end()
+    if not parts:
+        return None
+    parts.append(text[start:].strip())
+    if any(not part for part in parts):
+        return None
+    return parts
+
+
+def _strip_outer_parens(text: str) -> str:
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depths = _sql_depth_map(text)
+        if len(depths) < 2 or any(depth == 0 for depth in depths[1:-1]):
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _replace_span(sql: str, start: int, end: int, replacement: str) -> str:
+    before = sql[:start].rstrip()
+    after = sql[end:].lstrip()
+    parts = [part for part in (before, replacement.strip(), after) if part]
+    return " ".join(parts)
+
+
+def _remove_top_level_clause(sql: str, clause: str, stop_phrases: list[str]) -> str | None:
+    start, end = _find_top_level_phrase(sql, clause)
+    if start < 0:
+        return None
+    stop = len(sql)
+    for phrase in stop_phrases:
+        pos, _ = _find_top_level_phrase(sql, phrase, end)
+        if pos >= 0 and pos < stop:
+            stop = pos
+    candidate = _replace_span(sql, start, stop, "")
+    return candidate if candidate and candidate != sql else None
+
+
+def _dedupe_candidates(candidates: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        result.append(candidate)
+    return result
+
+
+def _shrink_in_list(predicate: str) -> list[str]:
+    stripped = _strip_outer_parens(predicate)
+    match = re.match(
+        r"^([A-Za-z_][A-Za-z0-9_.]*)\s+(NOT\s+)?IN\s*\(([\s\S]*)\)$",
+        stripped,
+        re.IGNORECASE,
+    )
+    if not match:
+        return []
+    values = _split_top_level_commas(match.group(3))
+    if len(values) <= 1:
+        return []
+    lhs = match.group(1)
+    negated = "NOT " if match.group(2) else ""
+    candidates: list[str] = []
+    for idx in range(len(values) - 1, -1, -1):
+        rest = values[:idx] + values[idx + 1:]
+        if rest:
+            candidates.append(f"{lhs} {negated}IN ({', '.join(rest)})")
+    return candidates
+
+
+def _predicate_shrink_candidates(predicate: str) -> list[str]:
+    pred = predicate.strip()
+    candidates: list[str] = []
+    inner = _strip_outer_parens(pred)
+    if inner != pred:
+        candidates.append(inner)
+        candidates.extend(_predicate_shrink_candidates(inner))
+    and_parts = _split_top_level_boolean(pred, "AND")
+    if and_parts and len(and_parts) > 1:
+        for idx in range(len(and_parts) - 1, -1, -1):
+            rest = and_parts[:idx] + and_parts[idx + 1:]
+            if rest:
+                candidates.append(" AND ".join(rest))
+        candidates.extend(and_parts)
+    or_parts = _split_top_level_boolean(pred, "OR")
+    if or_parts and len(or_parts) > 1:
+        for idx in range(len(or_parts) - 1, -1, -1):
+            rest = or_parts[:idx] + or_parts[idx + 1:]
+            if rest:
+                candidates.append(" OR ".join(rest))
+        candidates.extend(or_parts)
+    match = re.match(r"^NOT\s+([\s\S]+)$", inner, re.IGNORECASE)
+    if match:
+        candidates.append(match.group(1).strip())
+    candidates.extend(_shrink_in_list(inner))
+    candidates.append("TRUE")
+    return _dedupe_candidates(candidates)
+
+
+def _parse_values_tuples(text: str) -> tuple[list[str], str]:
+    """Parse `(...), (...) [tail]` after VALUES; returns (tuples, tail)."""
+    tuples: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] != "(":
+            break
+        start = i
+        depth = 0
+        in_quote = False
+        j = i
+        while j < n:
+            ch = text[j]
+            if in_quote:
+                if ch == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_quote = False
+            elif ch == "'":
+                in_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        if depth != 0:
+            break
+        tuples.append(text[start:j])
+        i = j
+        while i < n and text[i].isspace():
+            i += 1
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        break
+    return tuples, text[i:].strip()
+
+
+def _dml_shrink_candidates(sql: str) -> list[str]:
+    candidates: list[str] = []
+    values_start, values_end = _find_top_level_phrase(sql, "VALUES")
+    if values_start >= 0:
+        tuples, tail = _parse_values_tuples(sql[values_end:].lstrip())
+        if len(tuples) > 1:
+            for idx in range(len(tuples) - 1, -1, -1):
+                rest = tuples[:idx] + tuples[idx + 1:]
+                if not rest:
+                    continue
+                body = ", ".join(rest)
+                if tail:
+                    body += " " + tail
+                candidates.append(_replace_span(sql, values_end, len(sql), body))
+
+    set_start, set_end = _find_top_level_phrase(sql, "SET")
+    if set_start >= 0:
+        stop = len(sql)
+        for phrase in ("WHERE", "RETURNING"):
+            pos, _ = _find_top_level_phrase(sql, phrase, set_end)
+            if pos >= 0 and pos < stop:
+                stop = pos
+        assignments = _split_top_level_commas(sql[set_end:stop])
+        if len(assignments) > 1:
+            for idx in range(len(assignments) - 1, -1, -1):
+                rest = assignments[:idx] + assignments[idx + 1:]
+                if rest:
+                    candidates.append(
+                        _replace_span(sql, set_end, stop, ", ".join(rest))
+                    )
+    return candidates
+
+
+def sql_shrink_candidates(sql: str) -> list[str]:
+    """Deterministic syntactic reductions of one SQL statement."""
+    candidates: list[str] = []
+    base = sql.strip()
+    stripped = base.rstrip(";").strip()
+    if stripped and stripped != sql:
+        candidates.append(stripped)
+    sql = stripped or base
+
+    select_start, select_end = _find_top_level_phrase(sql, "SELECT")
+    if select_start >= 0:
+        distinct = re.match(r"\s+DISTINCT\b", sql[select_end:], re.IGNORECASE)
+        if distinct:
+            candidates.append(
+                _replace_span(sql, select_end, select_end + distinct.end(), "")
+            )
+
+    for clause, stop_phrases in (
+        ("ORDER BY", ["LIMIT", "OFFSET", "FETCH", "FOR"]),
+        ("LIMIT", ["OFFSET"]),
+        ("OFFSET", []),
+        ("HAVING", ["ORDER BY", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT"]),
+        ("WHERE", ["GROUP BY", "HAVING", "ORDER BY", "LIMIT", "OFFSET",
+                   "UNION", "INTERSECT", "EXCEPT"]),
+        ("GROUP BY", ["HAVING", "ORDER BY", "LIMIT", "OFFSET",
+                      "UNION", "INTERSECT", "EXCEPT"]),
+    ):
+        candidate = _remove_top_level_clause(sql, clause, stop_phrases)
+        if candidate:
+            candidates.append(candidate)
+
+    limit_start, _ = _find_top_level_phrase(sql, "LIMIT")
+    if limit_start >= 0:
+        candidate = _replace_span(sql, limit_start, len(sql), "")
+        if candidate:
+            candidates.append(candidate)
+
+    for clause, stop_phrases in (
+        ("WHERE", ["GROUP BY", "HAVING", "ORDER BY", "LIMIT", "OFFSET",
+                   "UNION", "INTERSECT", "EXCEPT"]),
+        ("HAVING", ["ORDER BY", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT"]),
+    ):
+        start, end = _find_top_level_phrase(sql, clause)
+        if start < 0:
+            continue
+        stop = len(sql)
+        for phrase in stop_phrases:
+            pos, _ = _find_top_level_phrase(sql, phrase, end)
+            if pos >= 0 and pos < stop:
+                stop = pos
+        body = sql[end:stop].strip()
+        for reduced in _predicate_shrink_candidates(body):
+            candidates.append(_replace_span(sql, end, stop, reduced))
+
+    if select_start >= 0:
+        from_start, _ = _find_top_level_phrase(sql, "FROM", select_end)
+        proj_end = from_start if from_start >= 0 else len(sql)
+        projection = sql[select_end:proj_end].strip()
+        items = _split_top_level_commas(projection)
+        if len(items) > 1:
+            for idx in range(len(items) - 1, -1, -1):
+                rest = items[:idx] + items[idx + 1:]
+                if rest:
+                    candidates.append(
+                        _replace_span(sql, select_end, proj_end, ", ".join(rest))
+                    )
+
+    for op in ("UNION ALL", "UNION", "INTERSECT", "EXCEPT"):
+        start, end = _find_top_level_phrase(sql, op)
+        if start < 0:
+            continue
+        left = sql[:start].strip()
+        right = sql[end:].strip()
+        if left:
+            candidates.append(left)
+        if right:
+            candidates.append(right)
+
+    candidates.extend(_dml_shrink_candidates(sql))
+    return [c for c in _dedupe_candidates(candidates) if c != base]
+
+
+@dataclass
+class SqlMinimization:
+    original: str
+    minimized: str
+    evaluations: int
+
+
+@dataclass
+class CaseMinimization:
+    original_steps: int
+    minimized_case: Case
+    evaluations: int
+
+
+def minimize_sql(sql: str, still_fails: Callable[[str], bool],
+                 max_evaluations: int = 400) -> SqlMinimization:
+    """Greedy deterministic delta-debugging over SQL shrink candidates."""
+    evaluations = 1
+    if not still_fails(sql):
+        raise ValueError("initial SQL does not fail the oracle")
+    current = sql
+    seen = {sql}
+    while evaluations < max_evaluations:
+        next_sql: str | None = None
+        for candidate in sql_shrink_candidates(current):
+            if candidate in seen:
+                continue
+            if evaluations >= max_evaluations:
+                break
+            evaluations += 1
+            if still_fails(candidate):
+                next_sql = candidate
+                break
+        if next_sql is None:
+            break
+        current = next_sql
+        seen.add(current)
+    return SqlMinimization(original=sql, minimized=current, evaluations=evaluations)
+
+
+def _copy_case_with_steps(case: Case, steps: list[Step]) -> Case:
+    return Case(
+        name=case.name,
+        category=case.category,
+        steps=steps,
+        ordered=case.ordered,
+        skip=case.skip,
+        notes=case.notes,
+    )
+
+
+def case_shrink_candidates(case: Case) -> list[Case]:
+    """Deterministic reductions of a multi-step case."""
+    candidates: list[Case] = []
+    steps = case.steps
+    if len(steps) > 1:
+        for idx in range(len(steps) - 1, -1, -1):
+            new_steps = steps[:idx] + steps[idx + 1:]
+            if new_steps:
+                candidates.append(_copy_case_with_steps(case, new_steps))
+    for idx, step in enumerate(steps):
+        if isinstance(step.sql, str):
+            for reduced_sql in sql_shrink_candidates(step.sql):
+                new_steps = list(steps)
+                new_steps[idx] = Step(
+                    sql=reduced_sql,
+                    compare=step.compare,
+                    expect_error=step.expect_error,
+                    ordered=step.ordered,
+                    only=step.only,
+                )
+                candidates.append(_copy_case_with_steps(case, new_steps))
+        elif isinstance(step.sql, dict) and step.sql.get("axion") == step.sql.get("sqlite"):
+            for reduced_sql in sql_shrink_candidates(step.sql["axion"]):
+                new_steps = list(steps)
+                new_steps[idx] = Step(
+                    sql=reduced_sql,
+                    compare=step.compare,
+                    expect_error=step.expect_error,
+                    ordered=step.ordered,
+                    only=step.only,
+                )
+                candidates.append(_copy_case_with_steps(case, new_steps))
+    return candidates
+
+
+def minimize_case(case: Case, still_fails: Callable[[Case], bool],
+                  max_evaluations: int = 300) -> CaseMinimization:
+    evaluations = 1
+    if not still_fails(case):
+        raise ValueError("initial case does not fail the oracle")
+    current = case
+    while evaluations < max_evaluations:
+        next_case: Case | None = None
+        for candidate in case_shrink_candidates(current):
+            if evaluations >= max_evaluations:
+                break
+            evaluations += 1
+            if still_fails(candidate):
+                next_case = candidate
+                break
+        if next_case is None:
+            break
+        current = next_case
+    return CaseMinimization(
+        original_steps=len(case.steps),
+        minimized_case=current,
+        evaluations=evaluations,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2160,12 +3027,14 @@ def run_case(case: Case, client: PgWireClient,
         def record_failure(kind: str, reason: str,
                            axion_info: dict[str, Any] | None,
                            sqlite_info: dict[str, Any] | None,
-                           first_diff: dict[str, Any] | None = None) -> None:
+                           first_diff: dict[str, Any] | None = None,
+                           classification: str | None = None) -> None:
             failures.append({
                 "case": case.name,
                 "category": case.category,
                 "step_index": step_index,
                 "kind": kind,
+                "classification": classification,
                 "ordered": ordered,
                 "sql": sql_display,
                 "reason": reason,
@@ -2207,6 +3076,7 @@ def run_case(case: Case, client: PgWireClient,
                 f"expected error but succeeded on: {', '.join(missing)}",
                 {"error": axion_error} if axion_error else {"rows": "succeeded"},
                 {"error": sqlite_error} if sqlite_error else {"rows": "succeeded"},
+                classification="expect_error_mismatch",
             )
             break
 
@@ -2223,6 +3093,11 @@ def run_case(case: Case, client: PgWireClient,
                 "; ".join(errors),
                 {"error": axion_error} if axion_error is not None else {"ok": True},
                 {"error": sqlite_error} if sqlite_error is not None else {"ok": True},
+                classification=(
+                    "both_errors"
+                    if axion_error is not None and sqlite_error is not None
+                    else "engine_error_mismatch"
+                ),
             )
             break
 
@@ -2244,8 +3119,10 @@ def run_case(case: Case, client: PgWireClient,
         assert axion_result is not None and sqlite_result is not None
         axion_norm = normalize_axion_result(axion_result, ordered)
         sqlite_norm = normalize_sqlite_result(sqlite_result[0], sqlite_result[1], ordered)
-        ok, reason, first_diff = compare_normalized(axion_norm, sqlite_norm, ordered)
-        if ok:
+        classification, reason, first_diff = classify_normalized(
+            axion_norm, sqlite_norm, ordered
+        )
+        if classification == "equivalent":
             checks_passed += 1
             continue
         checks_failed += 1
@@ -2255,6 +3132,7 @@ def run_case(case: Case, client: PgWireClient,
             result_summary(axion_norm),
             result_summary(sqlite_norm),
             first_diff,
+            classification=classification,
         )
         break
 
@@ -2285,6 +3163,176 @@ def run_matrix(cases: list[Case], client: PgWireClient,
     return failures, skipped, checks_passed, checks_failed
 
 
+def evaluate_query_pair(client: PgWireClient, conn: sqlite3.Connection,
+                        sql: str, ordered: bool) -> tuple[
+                            bool, str, str | None, dict[str, Any] | None]:
+    """Run one query on both engines and classify equivalence.
+
+    Both engines erroring is treated as equivalent (not a differential failure)
+    so shrinking cannot accept newly-invalid SQL on both sides.
+    """
+    axion_result: PgResult | None = None
+    axion_error: str | None = None
+    try:
+        axion_result = execute_axion(client, sql)
+    except Exception as exc:  # noqa: BLE001
+        axion_error = str(exc)
+    sqlite_result: tuple[list[str], list[tuple[Any, ...]]] | None = None
+    sqlite_error: str | None = None
+    try:
+        sqlite_result = execute_sqlite(conn, sql)
+    except Exception as exc:  # noqa: BLE001
+        sqlite_error = str(exc)
+    if axion_error is not None and sqlite_error is not None:
+        return True, "both_error", None, {
+            "axion_error": axion_error,
+            "sqlite_error": sqlite_error,
+        }
+    if axion_error is not None or sqlite_error is not None:
+        reason = (
+            f"axion error: {axion_error}"
+            if axion_error is not None
+            else f"sqlite error: {sqlite_error}"
+        )
+        return False, "engine_error_mismatch", reason, {
+            "axion": {"error": axion_error} if axion_error is not None else {"ok": True},
+            "sqlite": {"error": sqlite_error} if sqlite_error is not None else {"ok": True},
+        }
+    assert axion_result is not None and sqlite_result is not None
+    axion_norm = normalize_axion_result(axion_result, ordered)
+    sqlite_norm = normalize_sqlite_result(sqlite_result[0], sqlite_result[1], ordered)
+    classification, reason, detail = classify_normalized(axion_norm, sqlite_norm, ordered)
+    return classification == "equivalent", classification, reason, detail
+
+
+def _owned_tables(case: Case) -> list[str]:
+    tables: list[str] = []
+    seen: set[str] = set()
+    for step in case.steps:
+        sqls = (
+            [step.sql]
+            if isinstance(step.sql, str)
+            else list(step.sql.values())
+        )
+        for sql in sqls:
+            for name in re.findall(
+                r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+                r"([A-Za-z_][A-Za-z0-9_]*)",
+                sql,
+                re.IGNORECASE,
+            ):
+                key = name.lower()
+                if key not in seen:
+                    seen.add(key)
+                    tables.append(name)
+    return tables
+
+
+def _reset_owned_tables(client: PgWireClient, conn: sqlite3.Connection,
+                        tables: list[str]) -> None:
+    for engine in ("axion", "sqlite"):
+        try:
+            if engine == "axion":
+                client.query("ROLLBACK")
+            else:
+                conn.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001 - no open transaction is fine
+            pass
+    for table in reversed(tables):
+        for engine in ("axion", "sqlite"):
+            try:
+                if engine == "axion":
+                    client.query(f"DROP TABLE IF EXISTS {table}")
+                else:
+                    conn.execute(f"DROP TABLE IF EXISTS {table}")
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+
+def _case_has_differential_failure(case: Case, client: PgWireClient,
+                                   conn: sqlite3.Connection) -> bool:
+    _, _, _, failures = run_case(case, client, conn)
+    for failure in failures:
+        axion_info = failure.get("axion") or {}
+        sqlite_info = failure.get("sqlite") or {}
+        if "error" in axion_info and "error" in sqlite_info:
+            continue
+        return True
+    return False
+
+
+def minimize_failures_live(failures: list[dict[str, Any]], cases: list[Case],
+                           client: PgWireClient,
+                           conn: sqlite3.Connection) -> None:
+    """Attach deterministic minimized reproducers to each failure."""
+    by_name = {case.name: case for case in cases}
+    for failure in failures:
+        case = by_name.get(failure.get("case", ""))
+        if case is None or case.skip is not None:
+            continue
+        try:
+            step_index = min(int(failure.get("step_index", 0)), len(case.steps) - 1)
+            step = case.steps[step_index] if case.steps else None
+            single_query = (
+                len(case.steps) == 1
+                and step is not None
+                and step.compare
+                and step.only is None
+                and isinstance(step.sql, str)
+            )
+            if single_query:
+                assert step is not None and isinstance(step.sql, str)
+                ordered = case.ordered if step.ordered is None else step.ordered
+                equivalent, _, _, _ = evaluate_query_pair(
+                    client, conn, step.sql, ordered
+                )
+                if equivalent:
+                    continue
+
+                def still_fails_sql(candidate: str) -> bool:
+                    return not evaluate_query_pair(client, conn, candidate, ordered)[0]
+
+                minimized = minimize_sql(step.sql, still_fails_sql)
+                _, final_class, final_reason, final_detail = evaluate_query_pair(
+                    client, conn, minimized.minimized, ordered
+                )
+                failure["reproducer"] = {
+                    "kind": "query",
+                    "sql": minimized.minimized,
+                    "original_sql": minimized.original,
+                    "evaluations": minimized.evaluations,
+                    "classification": final_class,
+                    "reason": final_reason,
+                    "first_difference": final_detail,
+                }
+            else:
+                truncated = _copy_case_with_steps(case, case.steps[:step_index + 1])
+                tables = _owned_tables(truncated)
+
+                def still_fails_case(candidate: Case) -> bool:
+                    _reset_owned_tables(client, conn, tables)
+                    return _case_has_differential_failure(candidate, client, conn)
+
+                minimized_case = minimize_case(truncated, still_fails_case)
+                failure["reproducer"] = {
+                    "kind": "case",
+                    "original_steps": minimized_case.original_steps,
+                    "evaluations": minimized_case.evaluations,
+                    "steps": [
+                        {
+                            "sql": step_item.sql,
+                            "compare": step_item.compare,
+                            "expect_error": step_item.expect_error,
+                            "ordered": step_item.ordered,
+                            "only": step_item.only,
+                        }
+                        for step_item in minimized_case.minimized_case.steps
+                    ],
+                }
+        except Exception as exc:  # noqa: BLE001 - minimization is best effort
+            failure["reproducer"] = {"kind": "error", "error": str(exc)}
+
+
 # ---------------------------------------------------------------------------
 # CLI / reporting / self-check
 # ---------------------------------------------------------------------------
@@ -2298,6 +3346,22 @@ def positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError(f"expected positive integer, got {value!r}")
     return parsed
+
+
+def parse_seed_list(value: str) -> list[int]:
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("expected comma-separated integer seeds")
+    seeds: list[int] = []
+    try:
+        seeds = [int(part) for part in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated integer seeds, got {value!r}"
+        ) from exc
+    if len(set(seeds)) != len(seeds):
+        raise argparse.ArgumentTypeError(f"duplicate seeds in {value!r}")
+    return seeds
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2317,9 +3381,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fuzz", nargs="?", const=200, default=0, type=positive_int,
                         metavar="N",
                         help="generate N deterministic random query cases plus N/10 "
-                             "stateful DML/transaction scenarios (default N=200)")
+                             "stateful DML/transaction scenarios per seed (default N=200)")
+    parser.add_argument("--fuzz-seeds", type=parse_seed_list, default=None,
+                        metavar="S1,S2,...",
+                        help="comma-separated seeds for --fuzz (default: use --seed only)")
+    parser.add_argument("--minimize", action="store_true",
+                        help="shrink each failing query/case deterministically and attach "
+                             "a reproducer to text/JSON output")
     parser.add_argument("--self-check", action="store_true",
-                        help="run stdlib-only normalization/determinism helper checks and exit")
+                        help="run stdlib-only normalization/determinism/shrinker checks and exit")
     return parser
 
 
@@ -2396,6 +3466,90 @@ def self_check() -> int:
     ], "stateful fuzz generation must be deterministic"
     assert len(state_a) == 5
     assert all(c.category == "fuzz_stateful" and len(c.steps) >= 3 for c in state_a)
+    assert parse_seed_list("42, 2026") == [42, 2026]
+
+    # Equivalence classification covers every mismatch class.
+    base = NormalizedResult(columns=["a"], rows=[("1",)])
+    assert classify_normalized(base, base, False)[0] == "equivalent"
+    assert classify_normalized(
+        NormalizedResult(columns=["a", "b"], rows=[("1", "2")]), base, False
+    )[0] == "column_count_mismatch"
+    assert classify_normalized(
+        NormalizedResult(columns=["b"], rows=[("1",)]), base, False
+    )[0] == "column_name_mismatch"
+    assert classify_normalized(
+        NormalizedResult(columns=["a"], rows=[("1",), ("2",)]), base, False
+    )[0] == "row_count_mismatch"
+    assert classify_normalized(
+        NormalizedResult(columns=["a"], rows=[("2",)]), base, False
+    )[0] == "row_value_mismatch"
+    ordered_a = NormalizedResult(columns=["a"], rows=[("2",), ("1",)])
+    ordered_b = NormalizedResult(columns=["a"], rows=[("1",), ("2",)])
+    assert classify_normalized(ordered_a, ordered_b, True)[0] == "row_order_mismatch"
+
+    # Shrinker preserves a mismatch, removes irrelevant SQL, and is deterministic.
+    shrink_sql = (
+        "SELECT id, salary, bonus FROM employees "
+        "WHERE dept_id = 1 AND salary > 40000 AND bonus IS NOT NULL ORDER BY id"
+    )
+
+    def shrink_oracle(candidate: str) -> bool:
+        return "salary > 40000" in candidate and "bonus IS NOT NULL" in candidate
+
+    first_shrink = minimize_sql(shrink_sql, shrink_oracle)
+    second_shrink = minimize_sql(shrink_sql, shrink_oracle)
+    assert first_shrink.minimized == second_shrink.minimized
+    assert shrink_oracle(first_shrink.minimized)
+    assert len(first_shrink.minimized) < len(shrink_sql)
+    assert "ORDER BY" not in first_shrink.minimized
+    assert "dept_id = 1" not in first_shrink.minimized
+    assert "salary > 40000" in first_shrink.minimized
+    assert "bonus IS NOT NULL" in first_shrink.minimized
+
+    insert_candidates = sql_shrink_candidates(
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING"
+    )
+    assert any(
+        "(1, 'a')" in candidate
+        and "(2, 'b')" not in candidate
+        and "ON CONFLICT DO NOTHING" in candidate
+        for candidate in insert_candidates
+    ), "INSERT VALUES shrinker should drop rows while preserving conflict tail"
+    update_candidates = sql_shrink_candidates(
+        "UPDATE t SET a = 1, b = 2 WHERE id = 1"
+    )
+    assert any(
+        "a = 1" in candidate and "b = 2" not in candidate
+        for candidate in update_candidates
+    ), "UPDATE shrinker should drop SET assignments"
+
+    shrink_case = Case(
+        name="shrink_case_demo",
+        category="self_check",
+        steps=[
+            exec_step("CREATE TABLE shrink_t (id INT PRIMARY KEY, v INT)"),
+            exec_step("INSERT INTO shrink_t VALUES (1, 10), (2, 20), (3, 30)"),
+            Step(sql="SELECT id, v FROM shrink_t WHERE id > 1 ORDER BY id", ordered=True),
+        ],
+        ordered=True,
+    )
+
+    def shrink_case_oracle(candidate: Case) -> bool:
+        return any(
+            isinstance(step.sql, str)
+            and step.compare
+            and "id > 1" in step.sql
+            for step in candidate.steps
+        )
+
+    minimized_a = minimize_case(shrink_case, shrink_case_oracle)
+    minimized_b = minimize_case(shrink_case, shrink_case_oracle)
+    assert minimized_a.original_steps == 3
+    assert minimized_a.minimized_case.steps == minimized_b.minimized_case.steps
+    assert len(minimized_a.minimized_case.steps) == 1
+    minimized_sql = minimized_a.minimized_case.steps[0].sql
+    assert isinstance(minimized_sql, str)
+    assert "id > 1" in minimized_sql and "ORDER BY" not in minimized_sql
     print("self-check: OK")
     return 0
 
@@ -2419,14 +3573,20 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
             entry["skipped"] += 1
 
     fuzz_n = getattr(args, "fuzz", 0) or 0
+    fuzz_seeds = getattr(args, "fuzz_seeds", None) or [args.seed]
+    stateful_per_seed = max(1, fuzz_n // 10) if fuzz_n else 0
     payload: dict[str, Any] = {
         "ok": not failures,
         "config": {
             "seed": args.seed,
             "rows": args.rows,
-            "fuzz_query_cases": fuzz_n,
-            "fuzz_stateful_cases": max(1, fuzz_n // 10) if fuzz_n else 0,
+            "fuzz": fuzz_n,
+            "fuzz_seeds": fuzz_seeds,
+            "fuzz_query_cases": fuzz_n * len(fuzz_seeds) if fuzz_n else 0,
+            "fuzz_stateful_cases": stateful_per_seed * len(fuzz_seeds) if fuzz_n else 0,
+            "minimize": bool(getattr(args, "minimize", False)),
         },
+        "equivalence_classes": list(EQUIVALENCE_CLASSES),
         "engines": {
             "axion": axion_info,
             "sqlite": {"python_module": "sqlite3", "sqlite_version": sqlite3.sqlite_version},
@@ -2459,7 +3619,9 @@ def build_report(cases: list[Case], failures: list[dict[str, Any]],
             "literal output, multi-argument COUNT(DISTINCT ...).",
             "With --fuzz the same normalization/dialect rules apply to deterministic generated "
             "SQL expressions, joins, aggregates, CTE/set operations, and stateful DML/savepoint "
-            "sequences seeded by --seed.",
+            "sequences seeded by --seed or --fuzz-seeds; --minimize deterministically shrinks "
+            "each failure to a minimal SQL/case reproducer (greedy predicate/projection/"
+            "clause/step/row deletion).",
         ],
     }
     return payload
@@ -2488,7 +3650,8 @@ def print_text_report(report: dict[str, Any]) -> None:
         assert failure is not None
         print("first differing query/result:")
         print(f"  case: {failure['case']} [{failure['category']}] step {failure['step_index']}")
-        print(f"  kind: {failure['kind']} ordered={failure['ordered']}")
+        print(f"  kind: {failure['kind']} ordered={failure['ordered']} "
+              f"classification={failure.get('classification')}")
         if isinstance(failure["sql"], dict):
             print(f"  sql (axion): {failure['sql']['axion']}")
             print(f"  sql (sqlite): {failure['sql']['sqlite']}")
@@ -2507,6 +3670,20 @@ def print_text_report(report: dict[str, Any]) -> None:
                 print(f"  {engine}: {info}")
         if failure.get("first_difference") is not None:
             print(f"  first_difference: {failure['first_difference']}")
+        reproducer = failure.get("reproducer")
+        if reproducer:
+            print("  minimized reproducer:")
+            if reproducer.get("kind") == "query":
+                print(f"    sql: {reproducer['sql']}")
+                print(f"    evaluations: {reproducer['evaluations']} "
+                      f"classification={reproducer.get('classification')}")
+            elif reproducer.get("kind") == "case":
+                print(f"    steps ({len(reproducer['steps'])}), "
+                      f"evaluations: {reproducer['evaluations']}")
+                for idx, step in enumerate(reproducer["steps"]):
+                    print(f"    [{idx}] {step['sql']}")
+            else:
+                print(f"    error: {reproducer.get('error')}")
         if len(report["failures"]) > 1:
             print(f"  ... and {len(report['failures']) - 1} more failure(s)")
     if report["skipped"]:
@@ -2523,8 +3700,17 @@ def main(argv: list[str] | None = None) -> int:
     departments, employees = generate_dataset(args.rows, args.seed)
     cases = build_cases()
     if args.fuzz:
-        cases = cases + fuzz_query_cases(args.seed, args.fuzz)
-        cases = cases + fuzz_stateful_cases(args.seed, max(1, args.fuzz // 10))
+        fuzz_seeds = args.fuzz_seeds or [args.seed]
+        multi_seed = len(fuzz_seeds) > 1
+        for fuzz_seed in fuzz_seeds:
+            query_cases = fuzz_query_cases(fuzz_seed, args.fuzz)
+            stateful_cases = fuzz_stateful_cases(
+                fuzz_seed, max(1, args.fuzz // 10)
+            )
+            if multi_seed:
+                for case in query_cases + stateful_cases:
+                    case.name = f"{case.name}_seed{fuzz_seed}"
+            cases = cases + query_cases + stateful_cases
 
     binary = args.axion_bin
     resolved = shutil.which(binary) if os.sep not in binary else binary
@@ -2546,6 +3732,8 @@ def main(argv: list[str] | None = None) -> int:
         conn.execute("PRAGMA case_sensitive_like = ON")
         setup_engines(client, conn, departments, employees)
         failures, skipped, checks_passed, checks_failed = run_matrix(cases, client, conn)
+        if args.minimize and failures:
+            minimize_failures_live(failures, cases, client, conn)
         axion_info = {
             "mode": "launched `axion serve` on ephemeral loopback with temp data dir",
             "binary": resolved,

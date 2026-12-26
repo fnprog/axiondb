@@ -3,18 +3,41 @@
 pub mod catalog;
 pub mod cdc;
 pub mod codec;
+pub mod eqp;
+pub mod exec_mem;
+#[cfg(feature = "extensions")]
+pub mod ext;
+pub mod ivm;
 pub mod optimizer;
 pub mod sql;
 pub mod stats;
 pub mod types;
+pub mod yield_hooks;
 
 pub use catalog::{CatalogInfo, HistoryOp, HistoryRecord, TableEngine, MAX_TRIGGER_DEPTH};
 pub use cdc::{
     CdcMeta, ChangeBatch, ChangeEvent, ChangeOp, ChangeSink, ChangefeedDef, JsonlSink,
     MemorySink,
 };
+pub use eqp::{
+    eqp_json, eqp_json_with_plan, parse_eqp_json, EqpSourceEstimate, EqpSummary,
+    EQP_JSON_VERSION,
+};
+pub use exec_mem::{
+    external_sort_bytes, BloomFilter, ExternalMergeCursor, ExternalSorter, MemoryBudget, RowSet,
+};
+#[cfg(feature = "extensions")]
+pub use ext::{
+    EqualityIndexMethod, ExtensionRegistry, IndexLookup, IndexMethod, MemoryVirtualTable,
+    VirtualTable, VirtualTableSchema,
+};
+pub use ivm::{CompiledDeltaPlan, ZSet};
 pub use optimizer::{OptimizationReport, OptimizerConfig};
 pub use sql::{QueryResult, ScanPlan};
+pub use yield_hooks::{
+    check_point, check_point_io, check_rows, with_execution_hooks, ExecutionHooks,
+    FailureInjector, RecordingHooks, YieldInjector, YieldPoint,
+};
 pub use stats::{
     estimate_join_rows, ColumnStats, HistogramBucket, TableStats,
 };

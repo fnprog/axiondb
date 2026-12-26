@@ -439,6 +439,7 @@ version = "0.1.0"
 dependencies = [
  "axion-codegen",
  "axion-hal",
+ "axion-json",
  "axion-manifest",
  "axion-schema",
 ]

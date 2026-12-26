@@ -47,6 +47,31 @@ impl WorkloadStats {
     pub fn record_sql(&mut self, sql: &str) {
         self.merge(&analyze_sql(sql));
     }
+
+    /// Consumes structured EQP JSON from `EXPLAIN (FORMAT JSON)`.
+    pub fn record_eqp_json(&mut self, json: &str) -> Result<(), CompileError> {
+        let summary = axion_schema::parse_eqp_json(json).map_err(CompileError::Validation)?;
+        if let Some(table) = &summary.table {
+            match summary.operation.as_str() {
+                "select" => {
+                    *self.table_scans.entry(table.clone()).or_insert(0) += 1;
+                    let cols = self.column_reads.entry(table.clone()).or_default();
+                    for col in &summary.required_columns {
+                        *cols.entry(col.clone()).or_insert(0) += 1;
+                    }
+                }
+                "insert" | "update" => {
+                    *self.writes.entry(table.clone()).or_insert(0) += 1;
+                }
+                "delete" | "erase" | "truncate" => {
+                    *self.writes.entry(table.clone()).or_insert(0) += 1;
+                    *self.deletes.entry(table.clone()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 fn merge_flat_map(target: &mut BTreeMap<String, u64>, source: &BTreeMap<String, u64>) {
@@ -176,6 +201,11 @@ impl WorkloadTracker {
         }
         self.stats.record_sql(sql);
         true
+    }
+
+    /// Records EQP JSON produced by the schema engine into workload statistics.
+    pub fn record_eqp_json(&mut self, json: &str) -> Result<(), CompileError> {
+        self.stats.record_eqp_json(json)
     }
 
     pub fn merge_stats(&mut self, stats: &WorkloadStats) {

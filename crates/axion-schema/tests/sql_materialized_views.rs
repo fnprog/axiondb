@@ -79,14 +79,14 @@ fn materialized_view_create_query_join_refresh_and_drop() {
         &vec![vec![Value::Int(3), Value::Int(235)]]
     );
 
-    // Base-table changes do not alter the materialized result until REFRESH.
+    // Base-table changes automatically maintain the materialized result atomically.
     engine
         .execute_sql("INSERT INTO orders VALUES (14, 1, 1000);")
         .unwrap();
-    let stale = engine
+    let fresh = engine
         .execute_sql("SELECT total FROM user_totals WHERE user_id = 1;")
         .unwrap();
-    assert_eq!(rows(&stale[0]), &vec![vec![Value::Int(140)]]);
+    assert_eq!(rows(&fresh[0]), &vec![vec![Value::Int(1140)]]);
 
     let refresh = engine
         .execute_sql("REFRESH MATERIALIZED VIEW user_totals;")

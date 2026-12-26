@@ -5,7 +5,7 @@
 //! filters, or catalog checks.
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::codec::encode_key_value;
 use crate::types::{ColumnType, SchemaError, Value};
@@ -19,7 +19,7 @@ pub struct VirtualTableSchema {
 
 /// Read-only virtual table provider. `scan` is called per query so providers can
 /// reflect external state without going through DML.
-pub trait VirtualTable {
+pub trait VirtualTable: Send + Sync {
     fn schema(&self) -> VirtualTableSchema;
     fn scan(&self) -> Result<Vec<Vec<Value>>, SchemaError>;
 }
@@ -69,13 +69,13 @@ impl VirtualTable for MemoryVirtualTable {
 }
 
 /// Lookup handle returned by a built custom index.
-pub trait IndexLookup {
+pub trait IndexLookup: Send + Sync {
     /// Returns row ordinals (positions in the input row slice) matching `key`.
     fn lookup(&self, key: &Value) -> Vec<usize>;
 }
 
 /// Custom index method provider. `build` receives the indexed column values in row order.
-pub trait IndexMethod {
+pub trait IndexMethod: Send + Sync {
     fn name(&self) -> &str;
     fn build(&self, key_column: usize, rows: &[Vec<Value>]) -> Result<Box<dyn IndexLookup>, SchemaError>;
 }
@@ -129,10 +129,27 @@ impl IndexMethod for EqualityIndexMethod {
     }
 }
 
-/// Runtime registry of virtual tables and custom index methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionIndexDef {
+    pub name: String,
+    pub table: String,
+    pub column_idx: usize,
+    pub method: String,
+}
+
+struct BuiltExtensionIndex {
+    def: ExtensionIndexDef,
+    rows: Vec<Vec<Value>>,
+    lookup: Box<dyn IndexLookup>,
+}
+
+/// Runtime registry of virtual tables, custom index methods, and built indexes.
 pub struct ExtensionRegistry {
-    virtual_tables: BTreeMap<String, Rc<dyn VirtualTable>>,
-    index_methods: BTreeMap<String, Rc<dyn IndexMethod>>,
+    virtual_tables: BTreeMap<String, Arc<dyn VirtualTable>>,
+    index_methods: BTreeMap<String, Arc<dyn IndexMethod>>,
+    index_defs: BTreeMap<String, ExtensionIndexDef>,
+    built_indexes: BTreeMap<String, BuiltExtensionIndex>,
+    indexes_dirty: bool,
 }
 
 impl std::fmt::Debug for ExtensionRegistry {
@@ -149,6 +166,9 @@ impl Default for ExtensionRegistry {
         Self {
             virtual_tables: BTreeMap::new(),
             index_methods: BTreeMap::new(),
+            index_defs: BTreeMap::new(),
+            built_indexes: BTreeMap::new(),
+            indexes_dirty: false,
         }
     }
 }
@@ -158,18 +178,18 @@ impl ExtensionRegistry {
     pub fn register_virtual_table(
         &mut self,
         name: impl Into<String>,
-        table: Rc<dyn VirtualTable>,
+        table: Arc<dyn VirtualTable>,
     ) {
         self.virtual_tables.insert(name.into(), table);
     }
 
     /// Registers a custom index method by its `name()`.
-    pub fn register_index_method(&mut self, method: Rc<dyn IndexMethod>) {
+    pub fn register_index_method(&mut self, method: Arc<dyn IndexMethod>) {
         self.index_methods
             .insert(method.name().to_string(), method);
     }
 
-    pub fn virtual_table(&self, name: &str) -> Option<Rc<dyn VirtualTable>> {
+    pub fn virtual_table(&self, name: &str) -> Option<Arc<dyn VirtualTable>> {
         self.virtual_tables.get(name).cloned()
     }
 
@@ -177,7 +197,7 @@ impl ExtensionRegistry {
         self.virtual_tables.keys().cloned().collect()
     }
 
-    pub fn index_method(&self, name: &str) -> Option<Rc<dyn IndexMethod>> {
+    pub fn index_method(&self, name: &str) -> Option<Arc<dyn IndexMethod>> {
         self.index_methods.get(name).cloned()
     }
 
@@ -205,7 +225,7 @@ impl ExtensionRegistry {
         schema.name = name.to_string();
         self.virtual_tables.insert(
             name.to_string(),
-            Rc::new(AliasedVirtualTable { schema, inner: template }),
+            Arc::new(AliasedVirtualTable { schema, inner: template }),
         );
         Ok(())
     }
@@ -236,11 +256,112 @@ impl ExtensionRegistry {
         let lookup = provider.build(key_column, rows)?;
         Ok(lookup.lookup(key))
     }
+
+    /// Registers a SQL-created custom index (runtime, rebuilt when dirty).
+    pub fn create_index(
+        &mut self,
+        name: &str,
+        table: &str,
+        column_idx: usize,
+        method: &str,
+    ) -> Result<(), SchemaError> {
+        if self.index_method(method).is_none() {
+            return Err(SchemaError::ParseError(format!(
+                "index method \"{method}\" is not registered"
+            )));
+        }
+        if self.index_defs.contains_key(name) {
+            return Err(SchemaError::ParseError(format!(
+                "index \"{name}\" already exists"
+            )));
+        }
+        self.index_defs.insert(
+            name.to_string(),
+            ExtensionIndexDef {
+                name: name.to_string(),
+                table: table.to_string(),
+                column_idx,
+                method: method.to_string(),
+            },
+        );
+        self.indexes_dirty = true;
+        Ok(())
+    }
+
+    pub fn drop_index(&mut self, name: &str) -> bool {
+        let removed = self.index_defs.remove(name).is_some();
+        self.built_indexes.remove(name);
+        removed
+    }
+
+    pub fn index_defs(&self) -> Vec<ExtensionIndexDef> {
+        self.index_defs.values().cloned().collect()
+    }
+
+    pub fn indexes_dirty(&self) -> bool {
+        self.indexes_dirty
+    }
+
+    /// Marks all runtime custom indexes stale (call after DML/transaction changes).
+    pub fn mark_indexes_dirty(&mut self) {
+        if !self.index_defs.is_empty() {
+            self.indexes_dirty = true;
+        }
+    }
+
+    /// Rebuilds one index from current table rows using its registered method.
+    pub fn rebuild_index(
+        &mut self,
+        def: &ExtensionIndexDef,
+        rows: &[Vec<Value>],
+    ) -> Result<(), SchemaError> {
+        let Some(method) = self.index_method(&def.method) else {
+            return Err(SchemaError::ParseError(format!(
+                "index method \"{}\" is not registered",
+                def.method
+            )));
+        };
+        let lookup = method.build(def.column_idx, rows)?;
+        self.built_indexes.insert(
+            def.name.clone(),
+            BuiltExtensionIndex {
+                def: def.clone(),
+                rows: rows.to_vec(),
+                lookup,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn mark_indexes_clean(&mut self) {
+        self.indexes_dirty = false;
+    }
+
+    /// Probes a built custom index for a table column equality value.
+    /// Returns `(index_name, matching_rows)`.
+    pub fn lookup_index(
+        &self,
+        table: &str,
+        column_idx: usize,
+        key: &Value,
+    ) -> Option<(String, Vec<Vec<Value>>)> {
+        for (name, built) in &self.built_indexes {
+            if built.def.table == table && built.def.column_idx == column_idx {
+                let ordinals = built.lookup.lookup(key);
+                let rows = ordinals
+                    .into_iter()
+                    .filter_map(|idx| built.rows.get(idx).cloned())
+                    .collect();
+                return Some((name.clone(), rows));
+            }
+        }
+        None
+    }
 }
 
 struct AliasedVirtualTable {
     schema: VirtualTableSchema,
-    inner: Rc<dyn VirtualTable>,
+    inner: Arc<dyn VirtualTable>,
 }
 
 impl VirtualTable for AliasedVirtualTable {
@@ -273,14 +394,14 @@ mod tests {
             ],
         )
         .unwrap();
-        registry.register_virtual_table("people_module", Rc::new(template));
+        registry.register_virtual_table("people_module", Arc::new(template));
         registry.create_virtual_table("people", "people_module", false).unwrap();
         assert!(registry.create_virtual_table("people", "people_module", false).is_err());
         let vt = registry.virtual_table("people").unwrap();
         assert_eq!(vt.schema().name, "people");
         assert_eq!(vt.scan().unwrap().len(), 3);
 
-        registry.register_index_method(Rc::new(EqualityIndexMethod));
+        registry.register_index_method(Arc::new(EqualityIndexMethod));
         let rows = vt.scan().unwrap();
         assert_eq!(
             registry

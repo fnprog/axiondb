@@ -46,6 +46,12 @@ jobs:
           python3 scripts/sql_diff_sqlite.py
           --rows 64 --seed 42 --axion-bin target/release/axion
           --json-out sql-diff-soak.json
+      - name: SQL differential fuzz (Axion vs SQLite, 3 seeds)
+        run: >-
+          python3 scripts/sql_diff_sqlite.py
+          --rows 32 --seed 42 --axion-bin target/release/axion
+          --fuzz 100 --fuzz-seeds 42,2026,777 --minimize
+          --json-out sql-fuzz-soak.json
       - name: Bounded embedded mixed soak (8 clients x 2000 ops)
         env:
           SOAK_REPORT_DIR: soak-reports
@@ -67,6 +73,7 @@ jobs:
           name: soak-qa-reports
           path: |
             sql-diff-soak.json
+            sql-fuzz-soak.json
             soak-reports/*.json
             bench-soak.json
             bench-soak.md

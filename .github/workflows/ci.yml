@@ -59,6 +59,12 @@ jobs:
         run: python3 scripts/sql_diff_sqlite.py --self-check
       - name: Quick SQL differential smoke (Axion vs SQLite)
         run: python3 scripts/sql_diff_sqlite.py --rows 12 --seed 42 --axion-bin target/debug/axion --json-out sql-diff-ci.json
+      - name: Deterministic SQL differential fuzz (2 seeds)
+        run: >-
+          python3 scripts/sql_diff_sqlite.py
+          --rows 12 --seed 42 --axion-bin target/debug/axion
+          --fuzz 20 --fuzz-seeds 42,2026 --minimize
+          --json-out sql-fuzz-ci.json
       - name: Quick embedded loadtest smoke
         run: >-
           ./target/debug/axion-loadtest
@@ -71,6 +77,7 @@ jobs:
           name: ci-qa-reports
           path: |
             sql-diff-ci.json
+            sql-fuzz-ci.json
             loadtest-ci.json
           if-no-files-found: ignore
 
