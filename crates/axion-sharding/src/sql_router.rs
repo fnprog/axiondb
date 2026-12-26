@@ -1896,8 +1896,15 @@ impl<E: Environment> SqlShardCluster<E> {
         )))
     }
 
-    fn broadcast_ddl(&mut self, sql: &str) -> Result<QueryResult, RouterError> {
+    fn validate_ddl_sql(&self, sql: &str) -> Result<(), RouterError> {
         let tokens = tokenize(sql)?;
+        if tokens.is_empty()
+            || !(tokens[0].is_word("CREATE") || tokens[0].is_word("DROP"))
+        {
+            return Err(RouterError::Unsupported(
+                "transactional DDL only supports CREATE/DROP statements".to_string(),
+            ));
+        }
         if tokens.len() >= 3 && tokens[0].is_word("CREATE") && tokens[1].is_word("TABLE") {
             if let Some(name) = tokens[2].identifier() {
                 if name.starts_with("__axion_sql_") {
@@ -1918,6 +1925,19 @@ impl<E: Environment> SqlShardCluster<E> {
                 "cannot drop reserved internal table".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn broadcast_ddl_batch(
+        &mut self,
+        statements: &[String],
+    ) -> Result<Option<QueryResult>, RouterError> {
+        if statements.is_empty() {
+            return Ok(None);
+        }
+        for sql in statements {
+            self.validate_ddl_sql(sql)?;
+        }
         let mut started: Vec<usize> = Vec::new();
         for shard in 0..self.shard_count {
             if let Err(err) = self.shards[shard].begin_transaction() {
@@ -1930,31 +1950,53 @@ impl<E: Environment> SqlShardCluster<E> {
         }
         let mut last = None;
         for &shard in &started {
-            match self.shards[shard].execute_sql(sql) {
-                Ok(mut results) => {
-                    if let Some(res) = results.pop() {
-                        last = Some(res);
+            for sql in statements {
+                match self.shards[shard].execute_sql(sql) {
+                    Ok(mut results) => {
+                        if let Some(res) = results.pop() {
+                            last = Some(res);
+                        }
                     }
-                }
-                Err(err) => {
-                    for &s in &started {
-                        let _ = self.shards[s].rollback_transaction();
+                    Err(err) => {
+                        for &s in &started {
+                            let _ = self.shards[s].rollback_transaction();
+                        }
+                        return Err(schema_err(err.into(), "DDL broadcast"));
                     }
-                    return Err(schema_err(err.into(), "DDL broadcast"));
                 }
             }
         }
         for &shard in &started {
             if let Err(err) = self.shards[shard].commit_transaction() {
+                for &remaining in &started {
+                    let _ = self.shards[remaining].rollback_transaction();
+                }
                 return Err(schema_err(err.into(), "DDL broadcast commit"));
             }
         }
-        if let Some(res) = last {
-            return Ok(res);
-        }
-        Ok(QueryResult::Command {
+        Ok(last)
+    }
+
+    fn broadcast_ddl(&mut self, sql: &str) -> Result<QueryResult, RouterError> {
+        let last = self.broadcast_ddl_batch(&[sql.to_string()])?;
+        Ok(last.unwrap_or(QueryResult::Command {
             tag: "OK".to_string(),
-        })
+        }))
+    }
+
+    /// Atomically applies a batch of DDL statements to every shard in one
+    /// per-shard transaction, rolling all shards back if any statement fails.
+    pub fn execute_ddl_transaction(
+        &mut self,
+        statements: &[String],
+    ) -> Result<(), RouterError> {
+        let tracked = self.begin_shard_capture()?;
+        let result = (|| {
+            self.ensure_idle()?;
+            self.broadcast_ddl_batch(statements)?;
+            Ok(())
+        })();
+        self.finish_shard_capture(tracked, result)
     }
 
     fn route_insert(&mut self, parsed: &InsertParsed) -> Result<RoutedDml, RouterError> {

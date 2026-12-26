@@ -108,8 +108,9 @@ snapshot. The repository holds the exhaustive engineering record:
   metadata/2PC control plane and bounded synchronous shard replication, with optional
   TLS-only control/replica transports (tokens remain required), but still has fixed
   startup voters, manual shard promotion, no replica reads/background catch-up, no
-  dynamic voter reconfiguration, and sharded PGWire DDL-in-transaction/MVCC limits
-  (sharded savepoints over buffered DML and text/CSV COPY are supported).
+  dynamic voter reconfiguration, and sharded PGWire mixed DDL+DML/MVCC limits
+  (sharded savepoints over buffered DML, text/CSV COPY, and DDL-only CREATE/DROP
+  transactions are supported).
 
 ## Roadmap
 

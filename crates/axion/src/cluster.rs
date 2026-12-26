@@ -807,6 +807,12 @@ fn parse_savepoint_command(stmt: &str) -> Result<Option<SavepointCmd>, SchemaErr
     }
 }
 
+fn pending_is_transactional_ddl(pending: &[String]) -> bool {
+    pending
+        .iter()
+        .any(|stmt| matches!(first_keyword(stmt).as_str(), "CREATE" | "DROP"))
+}
+
 fn session_status(sess: &PgTxnState) -> u8 {
     if sess.aborted {
         b'E'
@@ -926,9 +932,14 @@ fn execute_session_sql(
                     });
                 } else {
                     let pending = std::mem::take(&mut sess.pending);
-                    let refs: Vec<&str> = pending.iter().map(String::as_str).collect();
-                    match cluster.execute_transaction(&refs) {
-                        Ok(_) => {
+                    let commit_result = if pending_is_transactional_ddl(&pending) {
+                        cluster.execute_ddl_transaction(&pending)
+                    } else {
+                        let refs: Vec<&str> = pending.iter().map(String::as_str).collect();
+                        cluster.execute_transaction(&refs).map(|_| ())
+                    };
+                    match commit_result {
+                        Ok(()) => {
                             sess.in_txn = false;
                             results.push(QueryResult::Command {
                                 tag: "COMMIT".to_string(),
@@ -1047,6 +1058,16 @@ fn execute_session_sql(
             }
             _ if sess.in_txn => match keyword.as_str() {
                 "INSERT" | "UPDATE" | "DELETE" => {
+                    if pending_is_transactional_ddl(&sess.pending) {
+                        sess.aborted = true;
+                        return (
+                            Err(SchemaError::Unsupported(
+                                "cannot mix DML with pending transactional DDL in a sharded transaction"
+                                    .to_string(),
+                            )),
+                            b'E',
+                        );
+                    }
                     sess.pending.push(stmt);
                     let tag = match keyword.as_str() {
                         "INSERT" => "INSERT 0 0",
@@ -1057,13 +1078,41 @@ fn execute_session_sql(
                         tag: tag.to_string(),
                     });
                 }
-                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" => match cluster.execute_sql(&stmt) {
-                    Ok(mut rows) => results.append(&mut rows),
-                    Err(err) => {
+                "CREATE" | "DROP" => {
+                    if !sess.pending.is_empty() && !pending_is_transactional_ddl(&sess.pending) {
                         sess.aborted = true;
-                        return (Err(map_router_error(err)), b'E');
+                        return (
+                            Err(SchemaError::Unsupported(
+                                "cannot mix DDL with pending DML in a sharded transaction"
+                                    .to_string(),
+                            )),
+                            b'E',
+                        );
                     }
-                },
+                    sess.pending.push(stmt);
+                    results.push(QueryResult::Command {
+                        tag: keyword,
+                    });
+                }
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" => {
+                    if pending_is_transactional_ddl(&sess.pending) {
+                        sess.aborted = true;
+                        return (
+                            Err(SchemaError::Unsupported(
+                                "reads cannot observe pending transactional DDL before COMMIT in a sharded transaction"
+                                    .to_string(),
+                            )),
+                            b'E',
+                        );
+                    }
+                    match cluster.execute_sql(&stmt) {
+                        Ok(mut rows) => results.append(&mut rows),
+                        Err(err) => {
+                            sess.aborted = true;
+                            return (Err(map_router_error(err)), b'E');
+                        }
+                    }
+                }
                 other => {
                     sess.aborted = true;
                     return (

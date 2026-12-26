@@ -297,3 +297,120 @@ fn sharded_pgwire_copy_to_and_from_text_csv_and_transactions() {
 
     server.stop().unwrap();
 }
+
+#[test]
+fn sharded_pgwire_ddl_only_transactions_commit_rollback_and_atomicity() {
+    let dir = TempDir::new("ddl_txn");
+    let (shards, coords) = dirs(&dir, 3);
+    let mut server = start_pg(&shards, &coords, pg_config());
+    let addr = server.local_pg_addr().unwrap();
+    let mut admin = connect(addr, "admin", "admin-pw");
+
+    // Rollback discards buffered CREATE TABLE without touching shards.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE discarded (id INT PRIMARY KEY)")
+        .unwrap()
+        .error
+        .is_none());
+    assert_eq!(admin.query("ROLLBACK").unwrap().commands, vec!["ROLLBACK"]);
+    let absent = admin.query("SELECT * FROM discarded").unwrap();
+    assert_eq!(absent.error.as_ref().unwrap().0, "42P01");
+
+    // Multiple DDL statements commit atomically across all shards.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE t1 (id INT PRIMARY KEY, name TEXT)")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(admin
+        .query("CREATE TABLE t2 (id INT PRIMARY KEY, qty INT)")
+        .unwrap()
+        .error
+        .is_none());
+    let commit = admin.query("COMMIT").unwrap();
+    assert_eq!(commit.error, None);
+    assert_eq!(commit.commands, vec!["COMMIT"]);
+    assert!(admin
+        .query("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')")
+        .unwrap()
+        .error
+        .is_none());
+    let count = admin.query("SELECT COUNT(*) FROM t1").unwrap();
+    assert_eq!(count.rows, vec![vec![Some("2".into())]]);
+
+    // Rollback discards buffered DROP TABLE.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("DROP TABLE t1")
+        .unwrap()
+        .error
+        .is_none());
+    assert_eq!(admin.query("ROLLBACK").unwrap().commands, vec!["ROLLBACK"]);
+    let still_there = admin.query("SELECT COUNT(*) FROM t1").unwrap();
+    assert_eq!(still_there.rows, vec![vec![Some("2".into())]]);
+
+    // A failure in a later DDL statement rolls back the entire transaction.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE atomic_first (id INT PRIMARY KEY)")
+        .unwrap()
+        .error
+        .is_none());
+    let bad = admin
+        .query("CREATE TABLE t1 (id INT PRIMARY KEY)")
+        .unwrap();
+    assert_eq!(bad.error, None);
+    let failed_commit = admin.query("COMMIT").unwrap();
+    assert!(failed_commit.error.is_some(), "{failed_commit:?}");
+    let rolled_back = admin.query("SELECT * FROM atomic_first").unwrap();
+    assert_eq!(rolled_back.error.as_ref().unwrap().0, "42P01");
+
+    // Savepoint rollback drops a buffered CREATE TABLE.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin.query("SAVEPOINT s").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE dropped_by_sp (id INT PRIMARY KEY)")
+        .unwrap()
+        .error
+        .is_none());
+    assert!(admin
+        .query("ROLLBACK TO SAVEPOINT s")
+        .unwrap()
+        .error
+        .is_none());
+    assert_eq!(admin.query("COMMIT").unwrap().commands, vec!["COMMIT"]);
+    let gone = admin.query("SELECT * FROM dropped_by_sp").unwrap();
+    assert_eq!(gone.error.as_ref().unwrap().0, "42P01");
+
+    // Mixing buffered DDL with DML is rejected fail-closed.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE mixed (id INT PRIMARY KEY)")
+        .unwrap()
+        .error
+        .is_none());
+    let mix = admin
+        .query("INSERT INTO mixed VALUES (1)")
+        .unwrap();
+    assert_eq!(mix.error.as_ref().unwrap().0, "0A000");
+    assert_eq!(admin.query("ROLLBACK").unwrap().commands, vec!["ROLLBACK"]);
+    let mixed_absent = admin.query("SELECT * FROM mixed").unwrap();
+    assert_eq!(mixed_absent.error.as_ref().unwrap().0, "42P01");
+
+    // Reads cannot observe pending transactional DDL before COMMIT.
+    assert!(admin.query("BEGIN").unwrap().error.is_none());
+    assert!(admin
+        .query("CREATE TABLE pending_read (id INT PRIMARY KEY)")
+        .unwrap()
+        .error
+        .is_none());
+    let read = admin.query("SELECT * FROM pending_read").unwrap();
+    assert_eq!(read.error.as_ref().unwrap().0, "0A000");
+    assert_eq!(admin.query("ROLLBACK").unwrap().commands, vec!["ROLLBACK"]);
+    let pending_absent = admin.query("SELECT * FROM pending_read").unwrap();
+    assert_eq!(pending_absent.error.as_ref().unwrap().0, "42P01");
+
+    server.stop().unwrap();
+}

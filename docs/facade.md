@@ -356,7 +356,10 @@ the existing complete-HA-config requirement and HA startup.
   transaction or cross-shard 2PC via the coordinator journal); SELECTs see only
   committed state; `SAVEPOINT`/`ROLLBACK TO [SAVEPOINT]`/`RELEASE [SAVEPOINT]`
   track buffered DML positions and rollback-to-savepoint clears the aborted
-  transaction state; DDL is unsupported in explicit transactions;
+  transaction state; DDL-only transactions buffer `CREATE`/`DROP` statements
+  and commit them atomically across all shards at COMMIT (rolling all shards
+  back on any failure, with savepoints able to discard pending DDL), while
+  mixing DDL with DML or reading pending DDL fails closed with `0A000`;
   buffered DML command tags are generic until COMMIT; aborted transactions reject
   further statements until ROLLBACK; at most 4096 session states are retained
   (idle entries cleared). Sessions buffer client-side; commit serializes on the
@@ -437,8 +440,9 @@ the existing complete-HA-config requirement and HA startup.
   requires single-PK user tables, one reshard operation in flight, and staging
   tables are columns-only; sharded SQL server does not support
   joins/CTEs/subqueries/set ops/HAVING/params over SQL HTTP; sharded PGWire has
-  no DDL-in-transaction/isolation beyond committed reads + buffered commit
-  (savepoints cover buffered DML only; COPY text/CSV works); control plane has no dynamic voter reconfiguration/automatic snapshot
+  no mixed DDL+DML transactions, reads of pending DDL, or isolation beyond
+  committed reads + buffered commit (savepoints cover buffered DML only; COPY
+  text/CSV and DDL-only CREATE/DROP transactions work); control plane has no dynamic voter reconfiguration/automatic snapshot
   restore after state loss (TLS is available only when configured; token
   authentication remains required for non-loopback listeners/peers); shard
   replication is bounded manual-failover WAL/snapshot mirroring without replica
