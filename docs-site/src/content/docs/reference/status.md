@@ -67,10 +67,11 @@ snapshot. The repository holds the exhaustive engineering record:
 
 **Server, protocols & security**
 
-- **SQL HTTP and analytics HTTP are plaintext by default** and are TLS-only when `tls_cert`/
-  `tls_key` (or the programmatic TLS config) are configured; active handlers are drained on
-  shutdown for up to 5 s. Without TLS, bind loopback or put them behind a TLS proxy. Analytics
-  and sharded cluster HTTP still have no bound SQL parameters.
+- **SQL HTTP, analytics, and sharded SQL HTTP are plaintext by default** and are TLS-only when
+  `tls_cert`/`tls_key` are configured (the standalone crate/facade APIs also expose TLS config
+  builders); active handlers are drained on shutdown for up to 5 s. Without TLS, bind loopback
+  or put them behind a TLS proxy. Analytics and sharded cluster HTTP still have no bound SQL
+  parameters, and the cluster control-plane/replica TCP transports remain token-only (no TLS).
 - Sync without token/TLS on loopback is plaintext/unauthenticated by design; non-loopback
   requires token or TLS unless `--allow-insecure`.
 - HA payloads are plaintext on the wire unless TLS/mTLS is enabled; snapshots transfer
@@ -91,9 +92,9 @@ snapshot. The repository holds the exhaustive engineering record:
 
 - Hybrid SQL routing is a conservative single-table subset; general DataFusion/planner
   pushdown, broader hybrid SQL shapes and lakehouse serving beyond that subset remain roadmap.
-- Graph SQL is a bounded PGQ/Cypher-like subset (no `MERGE`, most pattern `CREATE`, `GROUP BY`/
-  `DISTINCT`, subqueries, etc.) and full Cypher/SQL/PGQ is not implemented; graph WAL/HA
-  replication is open.
+- Graph SQL is a bounded PGQ/Cypher-like subset (no full Cypher/PGQ, graph↔SQL-table join
+  bridge, or per-session graph transactions); graph WAL/backup/HA replication now exists, but
+  the broader graph SQL surface remains incomplete.
 - Search is deterministic/in-process (no bundled embedding/reranker service); direct CLI/HTTP
   search snapshots are independent of SQL table indexes.
 - SQL: no locale-specific collations; `ON CONFLICT` targets one PK/UNIQUE column and rejects
@@ -101,8 +102,10 @@ snapshot. The repository holds the exhaustive engineering record:
 - CDC: Kafka remains at-least-once with a limited transaction subset, gzip/snappy only (no
   lz4/zstd), no SASLprep/NFC normalization and poll-driven heartbeats; PostgreSQL logical
   replication is a subset.
-- sharded cluster mode is a dedicated limited SQL HTTP frontend using in-process mirrored
-  coordinator journals, not a turnkey networked Raft cluster.
+- sharded cluster mode has a dedicated SQL HTTP/PGWire frontend, an optional std-TCP Raft
+  metadata/2PC control plane and bounded synchronous shard replication, but still has fixed
+  startup voters, token-only control/replica transports (no TLS), manual shard promotion,
+  no replica reads/background catch-up, and sharded PGWire buffered-transaction/MVCC limits.
 
 ## Roadmap
 
