@@ -1,0 +1,81 @@
+@import "@fontsource-variable/instrument-sans";
+@import "@fontsource-variable/jetbrains-mono";
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+  --font-display: "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, sans-serif;
+
+  --color-bg: #090a09;
+  --color-surface: #0f110f;
+  --color-ink: #ecebe5;
+  --color-muted: #a0a39c;
+  --color-faint: #70746d;
+  --color-line: rgba(236, 235, 229, 0.14);
+  --color-line-strong: rgba(236, 235, 229, 0.3);
+  --color-accent: #df6a45;
+  --color-accent-muted: #b85537;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    color-scheme: dark;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background: var(--color-ink);
+    color: var(--color-bg);
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--color-accent);
+    outline-offset: 4px;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    font-weight: 500;
+    letter-spacing: -0.04em;
+    line-height: 1.02;
+  }
+
+  a {
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+  }
+}
+
+/* Very quiet grid used behind the hero diagram. */
+.bg-grid {
+  background-image:
+    linear-gradient(to right, rgba(236, 235, 229, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(236, 235, 229, 0.045) 1px, transparent 1px);
+  background-size: 72px 72px;
+}
+
+.bg-dots {
+  background-image: radial-gradient(rgba(236, 235, 229, 0.16) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.code-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}

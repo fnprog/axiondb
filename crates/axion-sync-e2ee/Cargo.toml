@@ -1,6 +1,7 @@
 [package]
 name = "axion-sync-e2ee"
 version = "0.1.0"
+license = "Apache-2.0"
 publish = false
 edition = "2021"
 description = "Field-level end-to-end encryption helpers for axion-sync rows using axion-crypto"

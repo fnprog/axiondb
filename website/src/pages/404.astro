@@ -1,0 +1,21 @@
+---
+import Base from "../layouts/Base.astro";
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+---
+
+<Base title="Page not found — AxionDB" description="The requested page was not found.">
+  <main class="flex min-h-screen items-center justify-center px-6 py-20">
+    <div class="max-w-lg">
+      <p class="font-mono text-[11px] uppercase tracking-[0.15em] text-faint">404 / not found</p>
+      <h1 class="mt-5 text-4xl font-medium tracking-[-0.04em] text-ink sm:text-5xl">No row returned.</h1>
+      <p class="mt-5 text-base leading-relaxed text-muted">
+        The page you are looking for does not exist or moved. Try the landing page or the docs.
+      </p>
+      <div class="mt-8 flex flex-wrap gap-5 font-mono text-[11px] uppercase tracking-[0.12em]">
+        <a class="text-ink underline decoration-line-strong underline-offset-4 hover:decoration-accent" href={base}>Home</a>
+        <a class="text-muted underline decoration-line underline-offset-4 hover:text-ink" href={`${base}docs/`}>Documentation</a>
+      </div>
+    </div>
+  </main>
+</Base>

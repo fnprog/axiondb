@@ -1,6 +1,7 @@
 [package]
 name = "axion-columnar"
 version = "0.1.0"
+license = "Apache-2.0"
 publish = false
 edition = "2021"
 description = "Arrow-layout columnar buffers, .axcol segments, and vectorized execution for AxionDB"

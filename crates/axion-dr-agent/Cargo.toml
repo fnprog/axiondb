@@ -1,6 +1,7 @@
 [package]
 name = "axion-dr-agent"
 version = "0.1.0"
+license = "Apache-2.0"
 publish = false
 edition = "2021"
 description = "Std-only network DR replication agent for AxionDB backup repositories"

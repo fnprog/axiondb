@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible bug or unexpected behavior
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve AxionDB! This is alpha software; please include exact reproduction steps.
+        **Do not report security vulnerabilities here** — follow [SECURITY.md](https://github.com/fnprog/axiondb/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Release tag or commit SHA (`git rev-parse HEAD`)
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How are you running AxionDB?
+      options:
+        - Embedded Rust API
+        - axion serve (PGWire / SQL HTTP / admin)
+        - Local-first sync
+        - HA / cluster
+        - Search / vector / graph
+        - Hybrid / analytics / lakehouse
+        - CLI tool / simulator / backup
+        - Website or documentation site
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform / toolchain
+      placeholder: "Linux x86_64, rustc 1.96.0, Node 24, ..."
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps / minimal code
+      description: Exact commands, SQL, config, or smallest code that reproduces the problem.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior / logs
+      description: Error output, panic backtrace, metrics, or screenshots. Remove secrets first.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Related docs, feature flags/profile, workarounds, or suspected cause.

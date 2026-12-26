@@ -1,0 +1,28 @@
+---
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+const docsUrl = `${base}docs/`;
+const repoUrl = "https://github.com/fnprog/axiondb";
+const releaseUrl = `${repoUrl}/releases`;
+---
+
+<header class="border-b border-line">
+  <div class="mx-auto flex max-w-6xl items-center justify-between gap-6 px-5 py-5 sm:px-8">
+    <a href={base} class="flex items-center gap-2.5" aria-label="AxionDB home">
+      <svg viewBox="0 0 64 64" class="h-6 w-6 shrink-0" aria-hidden="true">
+        <rect width="64" height="64" fill="#ecebe5" />
+        <path d="M14 48 L32 14 L50 48" stroke="#090a09" stroke-width="6" fill="none" />
+        <rect x="26" y="35" width="20" height="6" fill="#df6a45" />
+      </svg>
+      <span class="font-display text-[17px] font-semibold tracking-[-0.03em]">AxionDB</span>
+    </a>
+
+    <nav class="flex items-center gap-5 font-mono text-[11px] uppercase tracking-[0.14em] sm:gap-7" aria-label="Primary">
+      <a class="hidden text-muted transition-colors hover:text-ink sm:inline" href="#capabilities">Capabilities</a>
+      <a class="hidden text-muted transition-colors hover:text-ink sm:inline" href="#quickstart">Quickstart</a>
+      <a class="text-muted transition-colors hover:text-ink" href={docsUrl}>Docs</a>
+      <a class="text-accent transition-colors hover:text-ink" href={repoUrl}>GitHub ↗</a>
+      <a class="hidden text-muted transition-colors hover:text-ink md:inline" href={releaseUrl}>Releases</a>
+    </nav>
+  </div>
+</header>
