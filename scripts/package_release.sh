@@ -128,6 +128,7 @@ ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
 required_paths=(
     Cargo.toml
     README.md
+    LICENSE
     deploy/axion.example.json
     deploy/healthcheck.sh
     deploy/docker-compose.yml
@@ -172,7 +173,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ -n "$SIGN_OPENSSL" ]]; then
         echo "package_release: openssl-sign=$SIGN_OPENSSL (detached .sig for archive, SBOM, SHA256SUMS)"
     fi
-    echo "package_release: contents=bin/axion bin/axion-healthcheck etc/axion/axion.example.json deploy/{systemd,kubernetes,helm,docker-compose.yml} docs README.md"
+    echo "package_release: contents=bin/axion bin/axion-healthcheck etc/axion/axion.example.json deploy/{systemd,kubernetes,helm,docker-compose.yml} docs README.md LICENSE"
     if [[ -n "$BINARY" ]]; then
         echo "package_release: binary=$BINARY"
     elif [[ "$SKIP_BUILD" -eq 1 ]]; then
@@ -206,6 +207,7 @@ install -m 0755 "$BINARY" "$PKG_DIR/bin/axion"
 install -m 0755 "$ROOT_DIR/deploy/healthcheck.sh" "$PKG_DIR/bin/axion-healthcheck"
 install -m 0644 "$ROOT_DIR/deploy/axion.example.json" "$PKG_DIR/etc/axion/axion.example.json"
 install -m 0644 "$ROOT_DIR/README.md" "$PKG_DIR/README.md"
+install -m 0644 "$ROOT_DIR/LICENSE" "$PKG_DIR/LICENSE"
 
 for dir in systemd kubernetes helm; do
     cp -R "$ROOT_DIR/deploy/$dir" "$PKG_DIR/deploy/$dir"

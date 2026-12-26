@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerabilities
+    url: https://github.com/fnprog/axiondb/security/advisories/new
+    about: Report security issues privately. Do not open public issues.
+  - name: Documentation
+    url: https://fnprog.github.io/axiondb/docs/
+    about: Quickstart, guides, status, and known limitations.
+  - name: Contributing guide
+    url: https://github.com/fnprog/axiondb/blob/main/CONTRIBUTING.md
+    about: Development setup, invariants, and pull request guidance.

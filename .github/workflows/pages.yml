@@ -1,0 +1,72 @@
+name: Deploy website and docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "docs-site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            website/package-lock.json
+            docs-site/package-lock.json
+
+      - name: Build landing website
+        working-directory: website
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build documentation site
+        working-directory: docs-site
+        run: |
+          npm ci
+          npm run build
+
+      - name: Merge docs into website artifact
+        run: |
+          mkdir -p website/dist/docs
+          cp -R docs-site/dist/. website/dist/docs/
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

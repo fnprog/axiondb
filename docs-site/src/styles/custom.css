@@ -1,0 +1,81 @@
+@import "@fontsource-variable/instrument-sans";
+@import "@fontsource-variable/jetbrains-mono";
+
+/* Warm paper / moss palette matched to the landing website. */
+:root {
+  --sl-font: "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, sans-serif;
+  --sl-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+  --sl-color-accent-low: #f1d4c7;
+  --sl-color-accent: #c84a25;
+  --sl-color-accent-high: #8f2e12;
+  --sl-color-text-accent: #9e3517;
+}
+
+:root[data-theme="light"] {
+  --sl-color-bg: #f4eee1;
+  --sl-color-bg-nav: #f4eee1;
+  --sl-color-bg-sidebar: #ebe3d3;
+  --sl-color-bg-inline-code: #e9dfcc;
+  --sl-color-hairline: #c9bda7;
+  --sl-color-hairline-light: #dcd2bf;
+  --sl-color-text: #172019;
+  --sl-color-text-accent: #9e3517;
+  --sl-color-white: #fbf8f1;
+}
+
+:root[data-theme="dark"] {
+  --sl-color-bg: #121914;
+  --sl-color-bg-nav: #172019;
+  --sl-color-bg-sidebar: #172019;
+  --sl-color-bg-inline-code: #223027;
+  --sl-color-accent-low: #4a1f12;
+  --sl-color-accent: #e7754b;
+  --sl-color-accent-high: #f7c4af;
+  --sl-color-text-accent: #f7c4af;
+  --sl-color-hairline: #31443a;
+  --sl-color-hairline-light: #24342b;
+}
+
+.site-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4) {
+  letter-spacing: -0.025em;
+}
+
+.sl-markdown-content table {
+  font-size: var(--sl-text-sm);
+}
+
+.sl-markdown-content blockquote {
+  border-inline-start-color: var(--sl-color-accent);
+}
+
+/* Splash hero: warm editorial first impression. */
+.hero {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.hero .title {
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+
+.card {
+  border-radius: 0 !important;
+  box-shadow: 4px 4px 0 0 var(--sl-color-hairline) !important;
+}
+
+.sl-link-card:hover {
+  border-color: var(--sl-color-accent) !important;
+}
+
+/* Code blocks inherit our warm dark green instead of pure black. */
+:root[data-theme="dark"] .expressive-code .frame pre {
+  background-color: #172019 !important;
+}

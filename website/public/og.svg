@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#f4eee1"/>
+  <g stroke="#172019" stroke-opacity="0.08" stroke-width="1">
+    <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200M0 300H1200M0 360H1200M0 420H1200M0 480H1200M0 540H1200M0 600H1200"/>
+    <path d="M60 0V630M120 0V630M180 0V630M240 0V630M300 0V630M360 0V630M420 0V630M480 0V630M540 0V630M600 0V630M660 0V630M720 0V630M780 0V630M840 0V630M900 0V630M960 0V630M1020 0V630M1080 0V630M1140 0V630"/>
+  </g>
+  <rect x="0" y="0" width="1200" height="18" fill="#172019"/>
+  <rect x="70" y="68" width="250" height="34" fill="none" stroke="#c84a25" stroke-width="2"/>
+  <text x="82" y="91" font-family="DejaVu Sans Mono, monospace" font-size="16" font-weight="700" letter-spacing="2" fill="#9e3517">ALPHA / DEV PREVIEW</text>
+  <g transform="translate(70 122)">
+    <rect width="84" height="84" fill="#172019"/>
+    <path d="M18 64 L42 18 L66 64" stroke="#f4eee1" stroke-width="8" fill="none"/>
+    <rect x="34" y="47" width="26" height="8" fill="#c84a25"/>
+    <text x="104" y="63" font-family="DejaVu Sans, sans-serif" font-size="52" font-weight="700" fill="#172019">AxionDB</text>
+  </g>
+  <text x="70" y="292" font-family="DejaVu Serif, serif" font-size="64" font-weight="700" fill="#172019">A database built</text>
+  <text x="70" y="366" font-family="DejaVu Serif, serif" font-size="64" font-weight="700" fill="#172019">from the <tspan fill="#c84a25">simulator</tspan></text>
+  <text x="70" y="440" font-family="DejaVu Serif, serif" font-size="64" font-weight="700" fill="#172019">outward.</text>
+  <text x="72" y="500" font-family="DejaVu Sans, sans-serif" font-size="22" fill="#3d4a40">Embedded-first Rust engine.</text>
+  <text x="72" y="530" font-family="DejaVu Sans, sans-serif" font-size="22" fill="#3d4a40">Deterministic simulation testing at the kernel.</text>
+  <rect x="70" y="540" width="1060" height="2" fill="#172019"/>
+  <text x="70" y="588" font-family="DejaVu Sans Mono, monospace" font-size="19" font-weight="700" letter-spacing="1" fill="#2d4637">fnprog.github.io/axiondb</text>
+  <text x="1128" y="588" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="19" letter-spacing="1" fill="#6b7469">APACHE-2.0 · v0.1.0-alpha.1</text>
+  <g transform="translate(780 220)">
+    <rect width="350" height="270" fill="#1f3127"/>
+    <rect x="0" y="0" width="350" height="42" fill="#172019"/>
+    <circle cx="24" cy="21" r="6" fill="#c84a25"/>
+    <text x="44" y="27" font-family="DejaVu Sans Mono, monospace" font-size="14" fill="#f4eee1" opacity="0.7">axion sim · seed 42</text>
+    <text x="22" y="82" font-family="DejaVu Sans Mono, monospace" font-size="18" font-weight="700" fill="#c79a3b">WAL DST PASSED</text>
+    <text x="22" y="120" font-family="DejaVu Sans Mono, monospace" font-size="15" fill="#f4eee1" opacity="0.85">ops      100000</text>
+    <text x="22" y="148" font-family="DejaVu Sans Mono, monospace" font-size="15" fill="#f4eee1" opacity="0.85">crashes   13102</text>
+    <text x="22" y="176" font-family="DejaVu Sans Mono, monospace" font-size="15" fill="#f4eee1" opacity="0.85">recovered 731245</text>
+    <text x="22" y="204" font-family="DejaVu Sans Mono, monospace" font-size="15" fill="#f4eee1" opacity="0.85">torn-tail  1013</text>
+    <text x="22" y="244" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#f4eee1" opacity="0.55">same seed → same schedule</text>
+  </g>
+</svg>

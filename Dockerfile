@@ -2,7 +2,7 @@
 # Base images are ARGs so release pipelines can pin immutable digests, e.g.:
 #   docker build --build-arg RUST_IMAGE=rust:1.85-bookworm@sha256:<digest> \
 #                --build-arg DEBIAN_IMAGE=debian:bookworm-slim@sha256:<digest> .
-ARG RUST_IMAGE=rust:1.85-bookworm
+ARG RUST_IMAGE=rust:1.96-bookworm
 ARG DEBIAN_IMAGE=debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS builder
@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.title="AxionDB" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}" \
-      org.opencontainers.image.licenses="NOASSERTION"
+      org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /src
 # Strip build-host paths from the binary for reproducible builds.
 ENV RUSTFLAGS="--remap-path-prefix=/src=/axion"
@@ -30,7 +30,7 @@ LABEL org.opencontainers.image.title="AxionDB" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}" \
-      org.opencontainers.image.licenses="NOASSERTION"
+      org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 openssl \
     && rm -rf /var/lib/apt/lists/* \

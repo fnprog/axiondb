@@ -11,3 +11,11 @@ node_modules/
 
 # Release packaging output
 /dist/
+
+# Website and documentation site build artifacts
+/website/node_modules/
+/website/dist/
+/website/.astro/
+/docs-site/node_modules/
+/docs-site/dist/
+/docs-site/.astro/

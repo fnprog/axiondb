@@ -1,0 +1,535 @@
+---
+import Base from "../layouts/Base.astro";
+import Header from "../components/Header.astro";
+import Footer from "../components/Footer.astro";
+import SimTerminal from "../components/SimTerminal.tsx";
+import CommandDeck from "../components/CommandDeck.tsx";
+import ProfileComposer from "../components/ProfileComposer.tsx";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+const docsUrl = `${base}docs/`;
+const repoUrl = "https://github.com/fnprog/axiondb";
+const releasesUrl = `${repoUrl}/releases`;
+const limitationsUrl = `${docsUrl}reference/status/`;
+
+const tickerItems = [
+  "Deterministic simulation testing",
+  "PostgreSQL wire protocol v3",
+  "Embedded Rust · std-only kernel",
+  "Local-first sync",
+  "BM25 + vector + hybrid search",
+  "Property graph + SQL/PGQ",
+  "Synchronous HA + fencing",
+  "Hybrid row / columnar / lakehouse",
+  "Backup · PITR · rekey · DR",
+  "Apache-2.0",
+];
+
+const capabilities = [
+  {
+    n: "01",
+    title: "One SQL engine, grown in layers",
+    tags: ["embedded", "server", "pgwire", "sql"],
+    body: "Start with Axion::open in-process. Add PGWire v3, SQL-over-HTTP, Arrow IPC, or the sharded cluster frontend over the same disk engine. Transactions, savepoints, isolation levels, joins, CTEs, windows, set operations, views, triggers, foreign keys, generated columns, rich types, JSONB, and bitemporal history are built in.",
+  },
+  {
+    n: "02",
+    title: "Deterministic from the storage block up",
+    tags: ["SimEnv", "DST", "WAL", "LSM"],
+    body: "The kernel talks to an injectable Environment for time, entropy, files, scheduling, and network. Lawful SimEnv schedules reproduce torn writes, bit-flips, I/O errors, and crashes from a seed. The same seed replays the same history; invariants are asserted inline.",
+  },
+  {
+    n: "03",
+    title: "Local-first sync without a second database",
+    tags: ["sync", "E2EE", "TypeScript"],
+    body: "Query-driven sync with content-addressed shapes, persisted pending commits, HLC transaction ids, idempotent replay, serializable read proofs, RLS policies, migration lenses, field-level E2EE, blind indexes, and multi-authority sharding — with HTTP/WS/SSE transports and a TypeScript client package.",
+  },
+  {
+    n: "04",
+    title: "Search, vectors, and graph inside SQL",
+    tags: ["BM25", "HNSW", "SQL/PGQ"],
+    body: "Deterministic BM25 with phrase/prefix/trigram boosts, IVF/HNSW-style vector search, hybrid RRF fusion, facets, geo, regex, and filters over SQL tables, files, HTTP, and CLI. The property-graph capability ships CSR adjacency, shortest paths, PageRank, triangles, snapshots, and a bounded SQL/PGQ subset with mutations and transactions.",
+  },
+  {
+    n: "05",
+    title: "One logical table across hot, warm, and cold",
+    tags: ["HybridTable", "columnar", "lakehouse"],
+    body: "HybridTable keeps an authoritative row store hot, materializes checksummed .axcol projections warm, and optionally tiers cold data into a versioned lakehouse with time travel, schema evolution, cache and zone-map pruning. Eligible SQL SELECTs route across tiers automatically with fallback when stale or corrupt.",
+  },
+  {
+    n: "06",
+    title: "Availability spine for the day you need it",
+    tags: ["HA", "backup", "DR", "cluster"],
+    body: "Synchronous majority-quorum WAL replication with epoch fencing, fail-closed TLS/mTLS, encrypted HA files, snapshot bootstrap, opt-in election and leases, dynamic membership, and read-only standbys. Backup/PITR/rekey tooling, remote backup DR, and a deterministic multi-Raft sharding simulator round out the operations story.",
+  },
+  {
+    n: "07",
+    title: "Security surface built for real deployments",
+    tags: ["SCRAM", "JWT/OIDC", "LDAP", "RLS"],
+    body: "SCRAM-SHA-256, TLS/mTLS, JWT/OIDC discovery and JWKS, LDAP bind/search with TLS, scoped API keys and tenant tokens, RBAC, claim-bound row-level security, quotas, QoS classes, audit logs, admin HTTP(S) with scoped tokens, rate-limited logins, and XChaCha20-Poly1305 / AES-256-GCM encryption at rest with KMS and rekey workflows.",
+  },
+  {
+    n: "08",
+    title: "A schema/workload compiler, not just DDL",
+    tags: ["manifest", "codegen", "advisor"],
+    body: "Compile .axion annotations or SQL DDL into a canonical, versioned AxionManifest v1 with layout, index, projection, policy, replication, tiering, and retention descriptors; emit typed Rust through axion-codegen; validate capabilities and profiles; and run durable advisor jobs with query history and migration reporting.",
+  },
+];
+
+const statusReady = [
+  "Single-node embedded engine, SQL, transactions, MVCC, WAL/LSM, PITR and deterministic simulation harnesses",
+  "PGWire server with TLS, SCRAM/JWT/OIDC/LDAP, RBAC/RLS, quotas, audit, admin HTTP and strict JSON config",
+  "Backup / verify / restore / rekey tooling, at-rest encryption, deployment artifacts for Docker, systemd, Kubernetes and Helm",
+  "Local-first sync authority + TypeScript client + offline browser example, including SQL mirror, auth/TLS and E2EE helpers",
+  "Search, vector, graph, hybrid columnar routing, lakehouse cold tier, compiler/manifest and advisor prototypes",
+  "Bounded soak/load/durability harnesses, decoder fuzzing, Kani proofs and a SQL differential harness in CI",
+];
+
+const statusOpen = [
+  "Not independently security-audited; the internal audit is not a certification, and FIPS mode is operator-attested policy only (no FIPS 140 certification or HSM client)",
+  "Not yet recommended as the only copy of production data; alpha APIs, formats and behavior can change",
+  "SQL-over-HTTP has no TLS; bind to loopback or put it behind a TLS proxy. Loopback sync without a token/TLS is plaintext by design",
+  "24-hour soak, live multi-host HA/network fault runs, live Kubernetes/Compose/systemd-PID1 validation and full source Docker builds are host/cluster-only and not proven by hosted CI",
+  "Some optional surfaces remain partial: Kafka CDC transaction/compression subset, in-memory HA snapshot cap, derivative analytics/lakehouse serving beyond the conservative hybrid SQL subset, and no Flight SQL/JDBC/gRPC adapters yet",
+  "External audit/pentest, long-duration production soak and additional language bindings are still open roadmap work",
+];
+---
+
+<Base
+  title="AxionDB — the database built from the simulator outward"
+  description="AxionDB is an alpha, embedded-first Rust database engine with deterministic simulation testing at its kernel: SQL, PGWire serving, local-first sync, search/vector, graph, hybrid analytics, HA and backup as compiled capabilities."
+>
+  <Header />
+
+  <main>
+    <!-- HERO -->
+    <section class="paper-grid relative overflow-hidden border-b border-ink">
+      <div class="mx-auto grid max-w-7xl gap-12 px-4 pb-16 pt-12 sm:px-6 sm:pb-20 sm:pt-16 lg:grid-cols-12 lg:gap-8 lg:pb-24 lg:pt-20">
+        <div class="relative lg:col-span-7">
+          <div class="flex flex-wrap items-center gap-3">
+            <span class="stamp bg-paper-light px-2.5 py-1.5">Alpha / developer preview</span>
+            <span class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
+              v0.1.0-alpha.1 · Apache-2.0
+            </span>
+          </div>
+
+          <h1 class="mt-7 max-w-[12ch] text-[clamp(3.2rem,8.6vw,6.9rem)] font-bold leading-[0.88] tracking-[-0.055em] text-ink">
+            A database built from the <span class="text-vermilion">simulator</span> outward.
+          </h1>
+
+          <p class="mt-7 max-w-xl text-lg leading-relaxed text-ink-soft sm:text-xl">
+            AxionDB is an embedded-first Rust engine where deterministic simulation testing is the
+            kernel — not an afterthought. Start with SQL, then turn on PGWire serving, local-first
+            sync, analytics, search, vector, graph, and HA as compiled capabilities.
+          </p>
+
+          <div class="mt-8 flex flex-wrap items-center gap-3">
+            <a
+              href={docsUrl}
+              class="inline-flex items-center gap-2 border border-ink bg-ink px-5 py-3 text-sm font-semibold text-paper ink-shadow-sm transition-transform hover:-translate-x-0.5 hover:-translate-y-0.5"
+            >
+              Read the docs <span aria-hidden="true">→</span>
+            </a>
+            <a
+              href="#quickstart"
+              class="inline-flex items-center gap-2 border border-ink bg-paper-light px-5 py-3 text-sm font-semibold text-ink transition-colors hover:bg-paper-deep"
+            >
+              Quickstart
+            </a>
+            <a
+              href={repoUrl}
+              class="inline-flex items-center gap-2 px-2 py-3 text-sm font-semibold text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark"
+            >
+              GitHub <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+
+          <div class="mt-10 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
+            <span>std-only kernel</span>
+            <span class="text-rule-dark">/</span>
+            <span>seed-reproducible crashes</span>
+            <span class="text-rule-dark">/</span>
+            <span>fails closed by default</span>
+          </div>
+        </div>
+
+        <div class="relative lg:col-span-5">
+          <div class="mb-3 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
+            <span>Fig. 01 — crash replay</span>
+            <span>deterministic / replayable</span>
+          </div>
+          <SimTerminal client:visible />
+          <p class="mt-4 max-w-md border-l-2 border-vermilion pl-3 text-xs leading-relaxed text-ink-soft">
+            A real <code class="font-mono">axion sim</code> run from the repository: 100,000
+            operations, 13,102 injected crashes, 3,270 torn writes and 1,013 corrupted tails
+            recovered. Try another seed yourself — same seed, same schedule.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TICKER -->
+    <div class="overflow-hidden border-b border-ink bg-paper-deep py-2.5" aria-hidden="true">
+      <div class="ticker font-mono text-[11px] uppercase tracking-[0.14em] text-ink-soft">
+        {[0, 1].map((copy) => (
+          <div class="flex shrink-0 items-center" aria-hidden={copy === 1 ? "true" : undefined}>
+            {tickerItems.map((item) => (
+              <span class="flex shrink-0 items-center">
+                <span class="px-4">{item}</span>
+                <span class="text-vermilion">✳</span>
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+
+    <!-- THESIS -->
+    <section class="border-b border-ink bg-paper-light">
+      <div class="mx-auto grid max-w-7xl gap-10 px-4 py-16 sm:px-6 sm:py-20 lg:grid-cols-12 lg:gap-8">
+        <div class="lg:col-span-3">
+          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
+            01 / The idea
+          </p>
+        </div>
+        <div class="lg:col-span-6">
+          <h2 class="max-w-3xl text-[clamp(2.2rem,5vw,4.2rem)] font-bold leading-[0.94] tracking-[-0.045em]">
+            SQLite-like simplicity. A full database surface area. Failures simulated before they ship.
+          </h2>
+        </div>
+        <div class="lg:col-span-3">
+          <p class="text-base leading-relaxed text-ink-soft">
+            Most databases bolt reliability on at the edge. AxionDB starts with an injectable
+            storage, clock, entropy, scheduler, and network layer, then grows the engine on top.
+          </p>
+          <p class="mt-4 text-base leading-relaxed text-ink-soft">
+            Every capability is a crate and a profile gate. If a feature is not compiled or a
+            boundary is misconfigured, the process refuses to start.
+          </p>
+        </div>
+      </div>
+
+      <div class="border-t border-ink">
+        <div class="mx-auto grid max-w-7xl divide-y divide-rule px-4 sm:px-6 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
+          <div class="py-8 lg:pr-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Kernel rule</p>
+            <p class="mt-3 font-display text-2xl font-bold leading-tight">
+              No hidden time, entropy, I/O, or async runtime in kernel code.
+            </p>
+          </div>
+          <div class="py-8 lg:px-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Failure model</p>
+            <p class="mt-3 font-display text-2xl font-bold leading-tight">
+              Torn writes, crashes, partitions, drops and bit-flips are first-class test inputs.
+            </p>
+          </div>
+          <div class="py-8 lg:pl-8">
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Boundary model</p>
+            <p class="mt-3 font-display text-2xl font-bold leading-tight">
+              Capabilities compile in or fail closed. Optional stacks never leak into the kernel.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VERIFICATION -->
+    <section id="verification" class="scroll-mt-24 border-b border-ink bg-moss-dark text-paper">
+      <div class="mx-auto grid max-w-7xl gap-12 px-4 py-16 sm:px-6 sm:py-24 lg:grid-cols-12 lg:gap-8">
+        <div class="lg:col-span-5">
+          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-gold">
+            02 / Verification
+          </p>
+          <h2 class="mt-5 text-[clamp(2.4rem,5.5vw,4.8rem)] font-bold leading-[0.92] tracking-[-0.045em] text-paper">
+            Failures belong in the test schedule, not in an incident channel.
+          </h2>
+          <p class="mt-6 max-w-lg text-base leading-relaxed text-paper/70">
+            Reliability claims need evidence, not adjectives. AxionDB carries a layered evidence
+            battery across storage, network, SQL, protocols, sync and edge inputs — and its docs
+            state where that evidence ends.
+          </p>
+          <div class="mt-8 border border-paper/20 bg-black/15 p-5">
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-gold">No fake badges</p>
+            <p class="mt-2 text-sm leading-relaxed text-paper/65">
+              This is alpha software. Deterministic tests are not an external security audit or a
+              certification. There is no FIPS 140 certification, no promise of 24/7 support, and
+              no claim that every listed capability is production-grade today.
+            </p>
+          </div>
+        </div>
+
+        <div class="lg:col-span-7 lg:pt-10">
+          <dl class="divide-y divide-paper/15 border-y border-paper/15">
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Deterministic simulator</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                SimEnv and SimNetwork inject crashes, torn writes, bit-flips, I/O errors, packet
+                loss, duplication, reordering, partitions and asymmetric links under a seed.
+              </dd>
+            </div>
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Crash &amp; recovery DST</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                WAL torn-tail truncation, LSM/journal crash recovery, checkpoint/PITR replay,
+                per-seed regression tests and a 100,000+ operation CLI simulator schedule.
+              </dd>
+            </div>
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Decoder fuzzing</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                Malformed WAL frames, row/schema bytes, snapshots, LSM manifests/SSTs, .axcol
+                segments, Raft messages and sync wire fixtures are rejected without panics.
+              </dd>
+            </div>
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Differential oracles</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                SQL results compared against SQLite through a Python harness; sync local-query
+                evaluation compared against authority output; optimizer-on vs optimizer-off checks.
+              </dd>
+            </div>
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Load, soak, durability</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                PGWire loadtest workloads, sync-policy durability matrices, embedded mixed soak
+                scripts, online backup/verify/restore drills and nightly multi-seed simulations in CI.
+              </dd>
+            </div>
+            <div class="grid gap-2 py-5 sm:grid-cols-[190px_1fr] sm:gap-6">
+              <dt class="font-mono text-[11px] uppercase tracking-[0.1em] text-gold">Proof &amp; supply chain</dt>
+              <dd class="text-sm leading-relaxed text-paper/75">
+                Kani proofs for kernel invariants, cargo-deny policy checks, deterministic
+                CycloneDX SBOM generation and optional detached release signing hooks.
+              </dd>
+            </div>
+          </dl>
+          <p class="mt-5 font-mono text-[10px] uppercase tracking-[0.12em] text-paper/40">
+            Details, exact counts and caveats: docs → testing &amp; benchmarks
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- CAPABILITIES -->
+    <section id="capabilities" class="scroll-mt-24 border-b border-ink">
+      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
+        <div class="grid gap-6 lg:grid-cols-12 lg:items-end">
+          <div class="lg:col-span-3">
+            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
+              03 / Capabilities
+            </p>
+          </div>
+          <div class="lg:col-span-6">
+            <h2 class="text-[clamp(2.3rem,5vw,4.3rem)] font-bold leading-[0.93] tracking-[-0.045em]">
+              One engine that grows with the problem.
+            </h2>
+          </div>
+          <div class="lg:col-span-3">
+            <p class="text-base leading-relaxed text-ink-soft">
+              Each row below is a real crate or capability surface in this repository. The docs
+              site covers the exact SQL, config, CLI and limits.
+            </p>
+          </div>
+        </div>
+
+        <div class="mt-12 border-t border-ink">
+          {capabilities.map((cap, index) => (
+            <article
+              class:list={[
+                "group grid gap-4 border-b border-ink px-1 py-8 transition-colors hover:bg-paper-light sm:gap-6 sm:px-3 md:grid-cols-[64px_1.05fr_1.5fr] md:items-start",
+                index % 2 === 1 ? "bg-paper-light/45" : "",
+              ]}
+            >
+              <div class="font-mono text-sm font-semibold text-vermilion-dark">{cap.n}</div>
+              <div>
+                <h3 class="max-w-md text-2xl font-bold leading-[1.05] tracking-[-0.025em] sm:text-3xl">
+                  {cap.title}
+                </h3>
+                <div class="mt-3 flex flex-wrap gap-1.5">
+                  {cap.tags.map((tag) => (
+                    <span class="border border-rule-dark px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.08em] text-ink-faint">
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <p class="max-w-2xl text-[15px] leading-relaxed text-ink-soft">{cap.body}</p>
+            </article>
+          ))}
+        </div>
+
+        <div class="mt-16">
+          <div class="mb-5 flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
+                Try the profile gate
+              </p>
+              <h3 class="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
+                Build your own axion serve command
+              </h3>
+            </div>
+            <a
+              href={`${docsUrl}reference/cli/`}
+              class="font-mono text-[11px] uppercase tracking-[0.12em] text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark"
+            >
+              Full CLI reference →
+            </a>
+          </div>
+          <ProfileComposer client:visible />
+        </div>
+      </div>
+    </section>
+
+    <!-- MODES BAND -->
+    <section class="border-b border-ink bg-ink text-paper">
+      <div class="mx-auto max-w-7xl px-4 py-12 sm:px-6 sm:py-16">
+        <div class="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
+          <h2 class="max-w-xl text-[clamp(2rem,4vw,3.4rem)] font-bold leading-[0.95] tracking-[-0.04em]">
+            From one embedded file to a replicated cluster.
+          </h2>
+          <p class="max-w-sm text-sm leading-relaxed text-paper/60">
+            Same conceptual model, different compiled surface. Nothing is silently downgraded —
+            consistency and durability choices are documented per mode.
+          </p>
+        </div>
+        <ol class="mt-10 grid gap-px border border-paper/20 bg-paper/20 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            ["01", "Embedded", "axion::open — SQL, MVCC, WAL/LSM, bitemporal, sync primitives"],
+            ["02", "Server", "PGWire v3 + SQL HTTP + admin + optional analytics/sync over one engine"],
+            ["03", "Replicated", "Synchronous HA quorum, fencing, standby reads, backup/PITR/DR"],
+            ["04", "Cluster", "Sharded SQL HTTP, multi-Raft simulation, cross-shard coordination"],
+          ].map(([n, title, body]) => (
+            <li class="bg-ink p-5">
+              <span class="font-mono text-[10px] tracking-[0.14em] text-vermilion">{n}</span>
+              <h3 class="mt-3 font-display text-2xl font-bold">{title}</h3>
+              <p class="mt-2 text-sm leading-relaxed text-paper/60">{body}</p>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+
+    <!-- QUICKSTART -->
+    <section id="quickstart" class="scroll-mt-24 border-b border-ink paper-grid-fine">
+      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
+        <div class="grid gap-8 lg:grid-cols-12">
+          <div class="lg:col-span-4">
+            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
+              04 / Quickstart
+            </p>
+            <h2 class="mt-5 text-[clamp(2.4rem,5vw,4.4rem)] font-bold leading-[0.92] tracking-[-0.045em]">
+              Start in minutes. Read the fine print.
+            </h2>
+            <p class="mt-5 text-base leading-relaxed text-ink-soft">
+              Build from source today, or grab the latest Linux archive from GitHub Releases.
+              For TLS, auth, encrypted storage and HA, follow the production runbook instead of
+              exposing the loopback examples.
+            </p>
+            <div class="mt-7 flex flex-wrap gap-x-5 gap-y-2 text-sm font-semibold">
+              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={`${docsUrl}start/quickstart/`}>
+                Full quickstart
+              </a>
+              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={`${docsUrl}start/install/`}>
+                Install &amp; deploy
+              </a>
+              <a class="text-ink underline decoration-vermilion decoration-2 underline-offset-4 hover:text-vermilion-dark" href={releasesUrl}>
+                Downloads
+              </a>
+            </div>
+          </div>
+          <div class="min-w-0 lg:col-span-8">
+            <CommandDeck client:visible />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STATUS -->
+    <section id="status" class="scroll-mt-24 border-b border-ink bg-paper-deep">
+      <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">
+        <div class="grid gap-8 lg:grid-cols-12">
+          <div class="lg:col-span-4">
+            <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion-dark">
+              05 / Status
+            </p>
+            <h2 class="mt-5 text-[clamp(2.5rem,5.5vw,4.8rem)] font-bold leading-[0.9] tracking-[-0.05em]">
+              Alpha, and honest about it.
+            </h2>
+            <p class="mt-5 max-w-md text-base leading-relaxed text-ink-soft">
+              We would rather you know the edges before you trust it with data. Everything here is
+              the current snapshot of a fast-moving developer preview.
+            </p>
+            <a
+              href={limitationsUrl}
+              class="mt-7 inline-flex items-center gap-2 border border-ink bg-paper-light px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-ink hover:text-paper"
+            >
+              Read full status &amp; limitations <span aria-hidden="true">→</span>
+            </a>
+          </div>
+
+          <div class="grid gap-8 lg:col-span-8 md:grid-cols-2">
+            <div class="border-t-2 border-moss pt-5">
+              <h3 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-moss">
+                Ready to try today
+              </h3>
+              <ul class="mt-4 space-y-3">
+                {statusReady.map((item) => (
+                  <li class="flex gap-3 text-sm leading-relaxed text-ink-soft">
+                    <span class="mt-0.5 font-mono text-moss" aria-hidden="true">+</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div class="border-t-2 border-vermilion pt-5">
+              <h3 class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-vermilion-dark">
+                Still open / not production-proven
+              </h3>
+              <ul class="mt-4 space-y-3">
+                {statusOpen.map((item) => (
+                  <li class="flex gap-3 text-sm leading-relaxed text-ink-soft">
+                    <span class="mt-0.5 font-mono text-vermilion-dark" aria-hidden="true">−</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-14 grid gap-4 border-t border-rule-dark pt-8 sm:grid-cols-3">
+          <div>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Next architecture plan</p>
+            <a
+              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              href={`${repoUrl}/blob/main/docs/adaptive-plan.md`}
+            >
+              Read docs/adaptive-plan.md →
+            </a>
+          </div>
+          <div>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Security disclosure</p>
+            <a
+              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              href={`${repoUrl}/blob/main/SECURITY.md`}
+            >
+              Report vulnerabilities privately →
+            </a>
+          </div>
+          <div>
+            <p class="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">Open source</p>
+            <a
+              class="mt-2 block font-display text-xl font-bold underline decoration-rule-dark decoration-1 underline-offset-4 hover:decoration-vermilion"
+              href={`${repoUrl}/blob/main/CONTRIBUTING.md`}
+            >
+              Contribute under Apache-2.0 →
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <Footer />
+</Base>

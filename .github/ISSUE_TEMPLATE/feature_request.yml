@@ -1,0 +1,53 @@
+name: Feature request
+description: Suggest a new capability, integration, or docs improvement
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AxionDB has a documented roadmap and many deliberate limits/deferrals. Please check the docs site and `docs/adaptive-plan.md` first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do, and why is the current behavior insufficient?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: API, SQL syntax, CLI/config change, deployment shape, or docs page you have in mind.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - SQL / planner / execution
+        - Storage / WAL / durability
+        - Server / PGWire / protocols
+        - Security / auth / RLS
+        - Local-first sync
+        - HA / cluster / backup / DR
+        - Search / vector / graph / AI
+        - Hybrid / analytics / lakehouse
+        - Compiler / manifest / SDK
+        - Deployment / packaging / ops
+        - Documentation / website
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / existing limitations
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and docs first.
+          required: true
+        - label: This is not a security vulnerability (those follow SECURITY.md).
+          required: true

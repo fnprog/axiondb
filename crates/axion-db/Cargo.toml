@@ -1,6 +1,7 @@
 [package]
 name = "axion-db"
 version = "0.1.0"
+license = "Apache-2.0"
 publish = false
 edition = "2021"
 description = "Replicated transactional KV engine wiring axion-consensus and axion-storage"

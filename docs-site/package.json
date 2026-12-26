@@ -1,0 +1,19 @@
+{
+  "name": "axiondb-docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AxionDB documentation site (Astro Starlight)",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "@fontsource-variable/instrument-sans": "^6.0.0",
+    "@fontsource-variable/jetbrains-mono": "^6.0.0",
+    "astro": "^7.5.3"
+  }
+}

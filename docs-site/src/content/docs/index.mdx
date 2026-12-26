@@ -1,0 +1,78 @@
+---
+title: AxionDB Documentation
+description: Quickstart, guides, and reference for AxionDB — an alpha, deterministically tested Rust database engine.
+template: splash
+hero:
+  tagline: An embedded-first Rust database engine with deterministic simulation testing at its kernel. Start with SQL; turn on serving, sync, search, graph, analytics and HA as compiled capabilities.
+  actions:
+    - text: Quickstart
+      link: start/quickstart/
+      icon: right-arrow
+      variant: primary
+    - text: GitHub
+      link: https://github.com/fnprog/axiondb
+      icon: external
+      variant: secondary
+    - text: Website
+      link: https://fnprog.github.io/axiondb/
+      icon: star
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+:::caution[Alpha / developer preview]
+AxionDB `0.1.0-alpha.1` is early software. Do not use it as the only copy of production data yet.
+It has not been independently security-audited or FIPS-certified, and some capabilities carry
+documented limits. Read [Status & limitations](/axiondb/docs/reference/status/).
+:::
+
+## Start here
+
+<CardGrid>
+  <Card title="Quickstart" icon="rocket">
+    Build from source, run the deterministic simulator, start a local PGWire server, and run
+    your first SQL query in a few minutes. [Open quickstart →](/axiondb/docs/start/quickstart/)
+  </Card>
+  <Card title="Installation & deployment" icon="seti:docker">
+    Release archives, container images, systemd, Docker Compose, Kubernetes and Helm — plus
+    the strict production configuration runbook. [Open install guide →](/axiondb/docs/start/install/)
+  </Card>
+  <Card title="SQL & protocols" icon="seti:db">
+    The SQL surface, transactions, rich types, JSONB, bitemporal queries, PGWire v3, SQL HTTP
+    and Arrow IPC. [Open SQL guide →](/axiondb/docs/guides/sql/)
+  </Card>
+  <Card title="Local-first sync" icon="laptop">
+    Deterministic sync authority/replica state machines, query subscriptions, offline writes,
+    E2EE, HTTP/WS/SSE server and TypeScript client. [Open sync guide →](/axiondb/docs/guides/sync/)
+  </Card>
+  <Card title="Search, graph & analytics" icon="puzzle">
+    BM25 and vector search, property graph and SQL/PGQ, hybrid row/columnar/lakehouse routing,
+    and the schema/workload compiler. [Browse guides →](/axiondb/docs/guides/search/)
+  </Card>
+  <Card title="Architecture & verification" icon="approve-check">
+    Why "simulator outward" matters: `Environment`, `SimEnv`, DST, decoder fuzzing, differential
+    oracles and Kani proofs. [Open architecture →](/axiondb/docs/reference/architecture/)
+  </Card>
+</CardGrid>
+
+## The one-minute model
+
+1. **Embedded first.** `axion::open("./app")` gives you SQL, MVCC transactions, WAL/LSM storage,
+   indexes and checkpoints with a standard-library-only default build.
+2. **Compiled capabilities.** `axion serve --profile server,search,sync,...` turns on extra
+   frontends and crates. Unknown or uncompiled capabilities fail closed before the listener binds.
+3. **Evidence over adjectives.** Kernel logic runs against an injectable time, entropy, disk,
+   scheduler and network layer, so crashes, torn writes, partitions and bit-flips are reproducible
+   from a seed. Claimed results have harnesses; limits are documented.
+
+## Source of truth
+
+This site is the friendly path. The repository's [`docs/`](https://github.com/fnprog/axiondb/tree/main/docs)
+directory contains the exhaustive engineering references, runbooks and measured results, and
+[`README.md`](https://github.com/fnprog/axiondb#readme) tracks the crate surface.
+
+- **Project:** [github.com/fnprog/axiondb](https://github.com/fnprog/axiondb)
+- **Releases:** [github.com/fnprog/axiondb/releases](https://github.com/fnprog/axiondb/releases)
+- **Security policy:** [SECURITY.md](https://github.com/fnprog/axiondb/blob/main/SECURITY.md)
+- **License:** [Apache-2.0](https://github.com/fnprog/axiondb/blob/main/LICENSE)
