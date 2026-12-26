@@ -1,53 +1,86 @@
 @import "@fontsource-variable/instrument-sans";
 @import "@fontsource-variable/jetbrains-mono";
 
-/* Simple dark theme matched to the landing site. */
+/* Obsidian dark theme matched to the AxionDB marketing site. */
 :root,
 :root[data-theme="light"],
 :root[data-theme="dark"] {
   --sl-font: "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, sans-serif;
   --sl-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
 
-  --sl-color-bg: #090a09;
-  --sl-color-bg-nav: #090a09;
-  --sl-color-bg-sidebar: #0c0e0c;
-  --sl-color-bg-inline-code: #141714;
-  --sl-color-hairline: rgba(236, 235, 229, 0.14);
-  --sl-color-hairline-light: rgba(236, 235, 229, 0.09);
-  --sl-color-text: #ecebe5;
+  --sl-color-bg: #050505;
+  --sl-color-bg-nav: #050505;
+  --sl-color-bg-sidebar: #080908;
+  --sl-color-bg-inline-code: #121412;
+  --sl-color-hairline: rgba(244, 244, 240, 0.11);
+  --sl-color-hairline-light: rgba(244, 244, 240, 0.08);
+  --sl-color-text: #f4f4f0;
   --sl-color-text-accent: #df6a45;
-  --sl-color-white: #f4f3ee;
-  --sl-color-black: #090a09;
+  --sl-color-white: #f4f4f0;
+  --sl-color-black: #050505;
 
-  --sl-color-accent-low: #35180f;
+  --sl-color-accent-low: #2c140c;
   --sl-color-accent: #df6a45;
-  --sl-color-accent-high: #f4c4b4;
+  --sl-color-accent-high: #f5c3b1;
 
-  --sl-color-gray-1: #ecebe5;
+  --sl-color-gray-1: #f4f4f0;
   --sl-color-gray-2: #c9cbc5;
-  --sl-color-gray-3: #a0a39c;
-  --sl-color-gray-4: #70746d;
-  --sl-color-gray-5: #3d423d;
-  --sl-color-gray-6: #1a1e1a;
-  --sl-color-gray-7: #111411;
+  --sl-color-gray-3: #939690;
+  --sl-color-gray-4: #5e615c;
+  --sl-color-gray-5: #2c2f2c;
+  --sl-color-gray-6: #141614;
+  --sl-color-gray-7: #0b0c0b;
+
+  /* Match Starlight callouts to obsidian + ember aesthetic */
+  --sl-color-blue-low: #12100f;
+  --sl-color-blue: #df6a45;
+  --sl-color-blue-high: #f4f4f0;
+}
+
+/* Refined sidebar active item */
+nav.sidebar a[aria-current="page"] {
+  background: rgba(223, 106, 69, 0.14) !important;
+  color: #f4f4f0 !important;
+  border-inline-start: 2px solid #df6a45;
+  border-radius: 0 !important;
+}
+
+/* Crisp sharp edges on card icon badges and callouts */
+.card .icon,
+.starlight-aside {
+  border-radius: 0 !important;
 }
 
 html {
   color-scheme: dark;
+  -webkit-font-smoothing: antialiased;
 }
 
-/* Keep the site consistently dark and quiet: no theme picker. */
+/* Keep the docs consistently dark — no light toggle. */
 starlight-theme-select {
   display: none;
 }
 
+/* Crisp real SVG lockup in navbar */
 .site-title {
-  font-weight: 600;
-  letter-spacing: -0.03em;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.site-title img {
+  height: 1.7rem;
+  width: auto;
+}
+
+header.header {
+  background: rgba(5, 5, 5, 0.88);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--sl-color-hairline);
 }
 
 .sl-markdown-content :is(h1, h2, h3, h4) {
-  letter-spacing: -0.035em;
+  letter-spacing: -0.038em;
   font-weight: 500;
 }
 
@@ -59,48 +92,98 @@ starlight-theme-select {
   border-inline-start-color: var(--sl-color-accent);
 }
 
-/* Splash hero: quiet grid, lots of air. */
+/* Splash hero: obsidian diamond grid + crisp spacing */
 .hero {
   background-image:
-    linear-gradient(to right, rgba(236, 235, 229, 0.05) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(236, 235, 229, 0.05) 1px, transparent 1px);
-  background-size: 72px 72px;
+    radial-gradient(circle 520px at 82% 38%, rgba(223, 106, 69, 0.16), transparent 70%),
+    linear-gradient(to right, rgba(244, 244, 240, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(244, 244, 240, 0.045) 1px, transparent 1px);
+  background-size: auto, 84px 84px, 84px 84px;
+  padding-block: clamp(3.5rem, 8vw, 6.5rem) !important;
+  border-bottom: 1px solid var(--sl-color-hairline);
 }
 
-.hero .title {
+.hero h1 {
   letter-spacing: -0.055em;
-  font-weight: 500;
-  font-size: clamp(2.6rem, 5vw, 4.4rem) !important;
+  font-weight: 600;
+  font-size: clamp(2.8rem, 5.6vw, 4.7rem) !important;
+  line-height: 1.01 !important;
   text-wrap: balance;
 }
 
 .hero .tagline {
   color: var(--sl-color-gray-3);
+  font-size: clamp(1.05rem, 1.5vw, 1.25rem) !important;
+  line-height: 1.6;
+  max-width: 40rem;
 }
 
-/* Flat, thin-bordered emphasis instead of cards with shadows/rounding. */
+/* Sharp architectural action buttons matching marketing site */
+.sl-link-button {
+  border-radius: 0 !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem !important;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 0.85rem 1.4rem !important;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.sl-link-button.primary {
+  background: #f4f4f0 !important;
+  border-color: #f4f4f0 !important;
+  color: #050505 !important;
+  font-weight: 600;
+}
+
+.sl-link-button.primary:hover {
+  background: #df6a45 !important;
+  border-color: #df6a45 !important;
+  color: #f4f4f0 !important;
+}
+
+.sl-link-button.secondary {
+  border-color: rgba(244, 244, 240, 0.26) !important;
+  color: #f4f4f0 !important;
+}
+
+.sl-link-button.secondary:hover {
+  border-color: #f4f4f0 !important;
+}
+
+/* Flat, sharp-edged cards with subtle hover lift */
 .card {
   border-radius: 0 !important;
   box-shadow: none !important;
-  background-color: var(--sl-color-bg) !important;
+  background-color: #0b0c0b !important;
+  border-color: rgba(244, 244, 240, 0.12) !important;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.card:hover {
+  border-color: rgba(223, 106, 69, 0.55) !important;
+  background-color: #101210 !important;
 }
 
 .sl-link-card {
   border-radius: 0 !important;
   box-shadow: none !important;
+  background-color: #0b0c0b !important;
+  border-color: rgba(244, 244, 240, 0.12) !important;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 
 .sl-link-card:hover {
   border-color: var(--sl-color-accent) !important;
+  background-color: #101210 !important;
 }
 
-/* Code frames stay near-black instead of pure black. */
+/* Code frames stay dark obsidian with clean hairline */
 .expressive-code .frame pre {
-  background-color: #0f110f !important;
-  border: 1px solid rgba(236, 235, 229, 0.1);
+  background-color: #0b0c0b !important;
+  border: 1px solid rgba(244, 244, 240, 0.11);
 }
 
-/* Make the right-hand "on this page" and sidebar blend into the background. */
 starlight-toc a {
   letter-spacing: 0;
 }

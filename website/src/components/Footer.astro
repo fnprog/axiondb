@@ -5,26 +5,32 @@ const docsUrl = `${base}docs/`;
 const year = new Date().getFullYear();
 ---
 
-<footer class="border-t border-line">
-  <div class="mx-auto flex max-w-6xl flex-col gap-5 px-5 py-10 sm:px-8 md:flex-row md:items-center md:justify-between">
-    <div class="flex items-center gap-3">
-      <svg viewBox="0 0 64 64" class="h-5 w-5" aria-hidden="true">
-        <rect width="64" height="64" fill="#ecebe5" />
-        <path d="M14 48 L32 14 L50 48" stroke="#090a09" stroke-width="6" fill="none" />
-        <rect x="26" y="35" width="20" height="6" fill="#df6a45" />
-      </svg>
+<footer class="border-t border-line bg-bg">
+  <div class="mx-auto flex max-w-6xl flex-col gap-6 px-5 py-12 sm:px-8 md:flex-row md:items-center md:justify-between">
+    <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+      <a href={base} aria-label="AxionDB home">
+        <img
+          src={`${base}brand/axion-logo.svg`}
+          alt="AxionDB"
+          class="h-5 w-auto"
+          width="66"
+          height="20"
+        />
+      </a>
       <span class="font-mono text-[11px] uppercase tracking-[0.14em] text-faint">
-        AxionDB · alpha / developer preview · Apache-2.0
+        Apache-2.0 · Pure Rust
       </span>
     </div>
 
-    <nav class="flex flex-wrap gap-x-5 gap-y-2 font-mono text-[11px] uppercase tracking-[0.12em] text-faint" aria-label="Footer">
+    <nav class="flex flex-wrap gap-x-6 gap-y-2 font-mono text-[11px] uppercase tracking-[0.12em] text-faint" aria-label="Footer">
       <a class="transition-colors hover:text-ink" href={docsUrl}>Docs</a>
+      <a class="transition-colors hover:text-ink" href={`${docsUrl}start/quickstart/`}>Quickstart</a>
+      <a class="transition-colors hover:text-ink" href={`${docsUrl}reference/status/`}>Status</a>
       <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb">GitHub</a>
       <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/releases">Releases</a>
       <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/blob/main/LICENSE">License</a>
       <a class="transition-colors hover:text-ink" href="https://github.com/fnprog/axiondb/blob/main/SECURITY.md">Security</a>
-      <span class="text-faint/70">© {year}</span>
+      <span class="text-faint/60">© {year}</span>
     </nav>
   </div>
 </footer>

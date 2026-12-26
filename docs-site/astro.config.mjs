@@ -10,10 +10,11 @@ export default defineConfig({
     starlight({
       title: "AxionDB Docs",
       description:
-        "Start with one embedded SQL file and add Postgres wire serving, offline-first sync, search, graph, analytics and HA as your product grows — one engine, no rewrite.",
+        "One database instead of six. Start embedded and add Postgres wire serving, search and vectors, offline-first sync, graph, analytics, and HA — zero migrations.",
       logo: {
         src: "./src/assets/logo.svg",
         alt: "AxionDB",
+        replacesTitle: true,
       },
       social: [
         {
@@ -37,7 +38,7 @@ export default defineConfig({
         },
         {
           tag: "meta",
-          attrs: { name: "theme-color", content: "#090a09" },
+          attrs: { name: "theme-color", content: "#050505" },
         },
         {
           tag: "script",
@@ -70,7 +71,7 @@ export default defineConfig({
           label: "Reference",
           items: [
             { label: "Status & limitations", slug: "reference/status" },
-            { label: "Architecture & DST", slug: "reference/architecture" },
+            { label: "Architecture", slug: "reference/architecture" },
             { label: "CLI & configuration", slug: "reference/cli" },
             { label: "Security, community & license", slug: "reference/security" },
           ],
