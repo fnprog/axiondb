@@ -161,6 +161,21 @@ pub trait AsyncStorageFile {
     }
     fn submit_sync_all(&mut self) -> IoResult<IoToken>;
     fn poll_completion(&mut self) -> IoResult<Option<IoCompletion>>;
+
+    /// Drains up to `max` completions, blocking only until at least one completion is
+    /// available when requests are in flight. Backends may return fewer than `max`
+    /// completions even with requests still in flight, so callers should loop until
+    /// they have collected the expected count.
+    fn poll_completions(&mut self, max: usize) -> IoResult<Vec<IoCompletion>> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            match self.poll_completion()? {
+                Some(completion) => out.push(completion),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Deterministic task/timer scheduler interface.
