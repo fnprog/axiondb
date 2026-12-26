@@ -149,7 +149,9 @@ dependency in `axion-crypto`.
       followed with a fresh connection that always binds anonymously (credentials are
       stripped across all referral hops); TLS->plain downgrade is refused when the primary
       mode is StartTLS/LDAPS, `ldaps://` requires `tls_client_config`, non-LDAP schemes are
-      denied, and nested referrals are not followed recursively.
+      denied, and nested referrals are followed recursively up to 16 total hops per search
+      with loop detection (repeated server/base/scope/filter referrals fail closed) and the
+      total search-entry cap enforced across all hops.
     - group→role/tenant mapping uses `.with_group_role(group, role)` (highest mapped role
       wins, unknown groups ignored, `default_role` fallback), `.with_group_tenant(group,
       tenant)` (lexicographically first matching tenant), plus optional
@@ -269,8 +271,8 @@ evidence, and limitations. Summary:
   OS bundle paths are not probed); no certificate revocation checking. HTTP discovery/JWKS
   documents are cached separately; discovery expiry alone does not force a JWKS refresh
   while the cached JWKS is still fresh.
-- LDAP: SASL PLAIN is supported only over StartTLS/LDAPS (`with_sasl_plain`, `ldap_sasl: "plain"`); SASL EXTERNAL, other SASL mechanisms, password change, and recursive referral chasing are not implemented;
-  referrals require opting in and always use anonymous binds on the referral connection.
+- LDAP: SASL PLAIN is supported only over StartTLS/LDAPS (`with_sasl_plain`, `ldap_sasl: "plain"`); SASL EXTERNAL, other SASL mechanisms, and password change are not implemented;
+  referrals require opting in, follow nested hops recursively up to bounded per-response and total-hop limits with loop detection, and always use anonymous binds on referral connections.
   Paged search does not reuse the paging cookie across reconnect; search scope is fixed to
   wholeSubtree for primary searches (referral URLs may specify base/one/sub). StartTLS/LDAPS
   require an explicit rustls `ClientConfig` at the library layer; `axion serve` builds it

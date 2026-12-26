@@ -584,7 +584,7 @@ Example config shape:
   `ldap_io_timeout_secs` default 5, `ldap_page_size` enables RFC 2696 paging (0 disables),
   `ldap_max_search_entries`/`ldap_max_search_pages` default 1024/64, and
   `ldap_follow_referrals` (default false) follows `ldap://`/`ldaps://` referrals
-  anonymously. Keep `ldap_search_bind_password` out of world-readable config files
+  anonymously, recursively with loop detection and bounded hops/entries. Keep `ldap_search_bind_password` out of world-readable config files
   (mode `0640 root:axion` or a Secret-rendered config; prefer a read-only service account).
   Invalid URLs/TLS modes/CA/client files/filters/maps/timeouts/caps fail startup before bind.
   Auth precedence: API key/tenant token, JWT startup token, LDAP password (pluggable
@@ -1544,9 +1544,9 @@ restart window, and test client retry/reconnect behavior.
   on the next interval, proxy support is plain HTTP only (`CONNECT` for HTTPS) with no HTTPS
   proxy endpoint, proxy auth, HTTP/2, or certificate revocation checking; LDAP supports simple
   bind, StartTLS/LDAPS, search/bind-or-search, compound filters, RFC 2696 paged search, and
-  opt-in anonymous non-recursive referrals, and optional SASL PLAIN over StartTLS/LDAPS
-  (`ldap_sasl: "plain"`), but no SASL EXTERNAL/other mechanisms, no recursive referral
-  chasing, no nested groups, and default role `read_only`. `axion serve` exposes LDAP in the `serve`
+  opt-in anonymous recursive referrals (bounded hops, per-response limits, and loop
+  detection), and optional SASL PLAIN over StartTLS/LDAPS (`ldap_sasl: "plain"`), but no
+  SASL EXTERNAL/other mechanisms, no nested groups, and default role `read_only`. `axion serve` exposes LDAP in the `serve`
   schema (strict fail-closed validation, CA/system-roots/mTLS, SIGHUP reload); library
   callers must still supply an explicit rustls `ClientConfig`. When LDAP and SCRAM are both
   configured, LDAP shadows SCRAM password authentication (JWT/API-key startup params are

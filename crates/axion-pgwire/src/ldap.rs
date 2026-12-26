@@ -3,9 +3,10 @@
 //! LDAP subset implemented here: LDAP v3 simple bind, StartTLS/LDAPS via `rustls`,
 //! search/bind-or-search group lookup (BER-encoded BindRequest, ExtendedRequest
 //! StartTLS, SearchRequest with equality/present/substring/>=/<= and AND/OR/NOT
-//! compound filters, RFC 2696 paged results, optional anonymous referral following,
-//! and SearchResultEntry/Done parsing). SASL PLAIN bind is supported over StartTLS
-//! or LDAPS only; SASL EXTERNAL and password modification are not implemented.
+//! compound filters, RFC 2696 paged results, optional bounded recursive anonymous
+//! referral following with loop/hop limits, and SearchResultEntry/Done parsing).
+//! SASL PLAIN bind is supported over StartTLS or LDAPS only; SASL EXTERNAL and
+//! password modification are not implemented.
 //! Static `user_groups` mapping remains supported; directory groups/attributes
 //! map to roles/tenant via `group_roles`/`group_tenants`.
 
@@ -375,8 +376,9 @@ pub struct LdapConfig {
     pub max_search_entries: usize,
     /// Maximum pages followed in a paged search (default 64).
     pub max_search_pages: usize,
-    /// Follow SearchResultReference referrals (default false: ignored, never followed).
-    /// Referral connections always bind anonymously (credentials are never sent).
+    /// Follow SearchResultReference referrals recursively up to bounded hop/loop
+    /// limits (default false: ignored, never followed). Referral connections always
+    /// bind anonymously (credentials are never sent).
     pub follow_referrals: bool,
 }
 
@@ -577,7 +579,8 @@ impl LdapConfig {
         self
     }
 
-    /// Enables following `ldap://`/`ldaps://` referrals with anonymous bind.
+    /// Enables following `ldap://`/`ldaps://` referrals recursively with anonymous
+    /// bind, loop detection, and bounded referral hops.
     pub fn with_follow_referrals(mut self, follow: bool) -> Self {
         self.follow_referrals = follow;
         self
@@ -968,6 +971,34 @@ impl LdapAuthenticator {
         size_limit: u32,
         attributes: &[&str],
     ) -> Result<Vec<LdapEntry>, AuthError> {
+        let mut visited = BTreeSet::new();
+        let mut followed = 0usize;
+        self.search_with_scope_follow(
+            conn,
+            base,
+            scope,
+            filter,
+            size_limit,
+            attributes,
+            &mut visited,
+            &mut followed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_scope_follow(
+        &self,
+        conn: &mut LdapConnection,
+        base: &str,
+        scope: u8,
+        filter: &str,
+        size_limit: u32,
+        attributes: &[&str],
+        visited: &mut BTreeSet<String>,
+        followed: &mut usize,
+    ) -> Result<Vec<LdapEntry>, AuthError> {
+        const MAX_REFERRALS_PER_RESPONSE: usize = 8;
+        const MAX_REFERRAL_HOPS: usize = 16;
         let options = self.search_options();
         let response = conn.search_with_scope(
             base,
@@ -978,13 +1009,17 @@ impl LdapAuthenticator {
             &options,
         )?;
         let mut entries = response.entries;
+        if entries.len() > self.config.max_search_entries {
+            return Err(AuthError::Denied(
+                "LDAP search returned too many entries".to_string(),
+            ));
+        }
         if !self.config.follow_referrals || response.referrals.is_empty() {
             return Ok(entries);
         }
-        const MAX_REFERRALS: usize = 8;
-        if response.referrals.len() > MAX_REFERRALS {
+        if response.referrals.len() > MAX_REFERRALS_PER_RESPONSE {
             return Err(AuthError::Denied(format!(
-                "LDAP search returned more than {MAX_REFERRALS} referrals"
+                "LDAP search returned more than {MAX_REFERRALS_PER_RESPONSE} referrals"
             )));
         }
         for referral in response.referrals {
@@ -1000,32 +1035,45 @@ impl LdapAuthenticator {
                 LdapTlsMode::Plain
             };
             let server = url.server_string();
-            let mut referral_conn = self.open_connection_for(
-                &server,
-                referral_mode,
-                Some(url.host.clone()),
-            )?;
-            // Credentials are stripped across referral hops: always anonymous bind.
-            let bind_result = referral_conn.bind("", "")?;
-            self.check_bind(bind_result, "LDAP referral anonymous bind")?;
             let referral_base = if url.dn.is_empty() { base } else { &url.dn };
             let referral_filter = url.filter.as_deref().unwrap_or(filter);
             let referral_scope = url.scope.unwrap_or(scope);
+            let visit_key = format!(
+                "{server}|{referral_base}|{referral_scope}|{referral_filter}"
+            );
+            if !visited.insert(visit_key) {
+                return Err(AuthError::Denied(format!(
+                    "LDAP referral loop detected ({referral})"
+                )));
+            }
+            if *followed >= MAX_REFERRAL_HOPS {
+                return Err(AuthError::Denied(format!(
+                    "LDAP search followed more than {MAX_REFERRAL_HOPS} referrals"
+                )));
+            }
+            *followed += 1;
+            let mut referral_conn =
+                self.open_connection_for(&server, referral_mode, Some(url.host.clone()))?;
+            // Credentials are stripped across referral hops: always anonymous bind.
+            let bind_result = referral_conn.bind("", "")?;
+            self.check_bind(bind_result, "LDAP referral anonymous bind")?;
             let attr_storage: Vec<String> = url.attributes.clone();
             let attr_refs: Vec<&str> = if attr_storage.is_empty() {
                 attributes.to_vec()
             } else {
                 attr_storage.iter().map(String::as_str).collect()
             };
-            let referral_response = referral_conn.search_with_scope(
+            let nested = self.search_with_scope_follow(
+                &mut referral_conn,
                 referral_base,
                 referral_scope,
                 referral_filter,
                 size_limit,
                 &attr_refs,
-                &options,
+                visited,
+                followed,
             )?;
-            for entry in referral_response.entries {
+            for entry in nested {
                 entries.push(entry);
                 if entries.len() > self.config.max_search_entries {
                     return Err(AuthError::Denied(

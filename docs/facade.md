@@ -374,7 +374,9 @@ the existing complete-HA-config requirement and HA startup.
   quorum; metadata/journal reads use a quorum-confirmed barrier log entry;
   leader election/failover, client NotLeader redirection/address retry,
   crash/restart replay, snapshot compaction (default every 32 entries and on
-  shutdown), and quorum-loss fail-closed behavior are implemented. Client-facing
+  shutdown), snapshot-install catch-up (workers materialize the replicated
+  `ClusterMetadata` snapshot before applying suffix entries), and
+  quorum-loss fail-closed behavior are implemented. Client-facing
   APIs: `ControlPlaneClient` (`status`, `metadata`, `propose`, `allocate_txn_id`,
   `put_intent`, `delete_intent`, `set_routing_table`, `upsert_member`,
   `remove_member`) and `RemoteCoordinator` attached to `SqlShardCluster` via

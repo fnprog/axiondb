@@ -79,7 +79,8 @@ snapshot. The repository holds the exhaustive engineering record:
   in-memory (512 MiB cap); follower reads are asynchronous and not linearizable; 2-node
   auto-election is rejected (use explicit promotion with external fencing).
 - OIDC lacks revocation checks, HTTPS proxy support and proxy auth; LDAP supports simple bind +
-  SASL PLAIN over TLS only (no SASL EXTERNAL/recursive referrals); failed-login lockout is
+  SASL PLAIN over TLS only and bounded recursive anonymous referrals with loop detection (no
+  SASL EXTERNAL); failed-login lockout is
   in-memory per process; revoking/expiring a key causes subsequent queries on existing
   API-key sessions to fail with 42501 (connection itself stays open); admin token
   scopes are route-level, not per-resource ACLs; there is no admin UI.

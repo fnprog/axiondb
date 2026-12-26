@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -560,4 +560,190 @@ fn ldap_referrals_ignored_by_default_and_followed_anonymously_when_enabled() {
     assert_eq!(err, AuthError::InvalidCredentials);
     assert!(discarded_ref.accept().is_err(), "referral followed by default");
     server.join().unwrap();
+}
+
+#[test]
+fn ldap_recursive_referrals_follow_chain_and_fail_closed_on_loop() {
+    // Chain: root -> mid -> leaf, with anonymous binds at each referral hop.
+    let leaf_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let leaf_addr = leaf_listener.local_addr().unwrap();
+    let leaf = thread::spawn(move || {
+        let (mut stream, _) = leaf_listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, op, _) = split_message(&body);
+        assert_eq!(op_tag, 0x60);
+        let (dn, password) = parse_bind_request(&op);
+        assert!(dn.is_empty() && password.is_empty());
+        stream.write_all(&ldap_result(&id, 0x61, 0)).unwrap();
+        stream.flush().unwrap();
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, op, _) = split_message(&body);
+        assert_eq!(op_tag, 0x63);
+        assert_eq!(parse_search_request_base(&op), "ou=people,dc=example,dc=org");
+        stream
+            .write_all(&search_entry(
+                &id,
+                "uid=alice,ou=people,dc=example,dc=org",
+                &[("memberOf".to_string(), vec!["editors".to_string()])],
+            ))
+            .unwrap();
+        stream.write_all(&ldap_result(&id, 0x65, 0)).unwrap();
+        stream.flush().unwrap();
+    });
+    let mid_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mid_addr = mid_listener.local_addr().unwrap();
+    let leaf_url = format!(
+        "ldap://127.0.0.1:{}/ou=people,dc=example,dc=org",
+        leaf_addr.port()
+    );
+    let mid = thread::spawn(move || {
+        let (mut stream, _) = mid_listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, op, _) = split_message(&body);
+        assert_eq!(op_tag, 0x60);
+        let (dn, password) = parse_bind_request(&op);
+        assert!(dn.is_empty() && password.is_empty());
+        stream.write_all(&ldap_result(&id, 0x61, 0)).unwrap();
+        stream.flush().unwrap();
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, _, _) = split_message(&body);
+        assert_eq!(op_tag, 0x63);
+        stream.write_all(&search_reference(&id, &leaf_url)).unwrap();
+        stream.write_all(&ldap_result(&id, 0x65, 0)).unwrap();
+        stream.flush().unwrap();
+    });
+    let root_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root_addr = root_listener.local_addr().unwrap();
+    let mid_url = format!(
+        "ldap://127.0.0.1:{}/ou=people,dc=example,dc=org",
+        mid_addr.port()
+    );
+    let root = thread::spawn(move || {
+        let (mut stream, _) = root_listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, _, _) = split_message(&body);
+        assert_eq!(op_tag, 0x60);
+        stream.write_all(&ldap_result(&id, 0x61, 0)).unwrap();
+        stream.flush().unwrap();
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, _, _) = split_message(&body);
+        assert_eq!(op_tag, 0x63);
+        stream.write_all(&search_reference(&id, &mid_url)).unwrap();
+        stream.write_all(&ldap_result(&id, 0x65, 0)).unwrap();
+        stream.flush().unwrap();
+        let body = read_ldap(&mut stream).unwrap();
+        let (id, op_tag, op, _) = split_message(&body);
+        assert_eq!(op_tag, 0x60);
+        let (dn, password) = parse_bind_request(&op);
+        assert_eq!(dn, "uid=alice,ou=people,dc=example,dc=org");
+        assert_eq!(password, "secret");
+        stream.write_all(&ldap_result(&id, 0x61, 0)).unwrap();
+        stream.flush().unwrap();
+    });
+    let ldap = LdapAuthenticator::new(
+        LdapConfig::new(root_addr.to_string(), "dc=example,dc=org")
+            .with_user_search("ou=people,dc=example,dc=org", "(uid={user})")
+            .with_follow_referrals(true)
+            .with_group_role("editors", PgRole::ReadWrite)
+            .with_connect_timeout(Duration::from_secs(1))
+            .with_io_timeout(Duration::from_secs(2)),
+    );
+    let identity = ldap.authenticate("alice", "secret").unwrap();
+    assert_eq!(identity.role, PgRole::ReadWrite);
+    root.join().unwrap();
+    mid.join().unwrap();
+    leaf.join().unwrap();
+
+    // Loop: A refers B and B refers back to A with the same base/filter.
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let url_a = format!(
+        "ldap://127.0.0.1:{}/ou=people,dc=example,dc=org",
+        addr_a.port()
+    );
+    let url_b = format!(
+        "ldap://127.0.0.1:{}/ou=people,dc=example,dc=org",
+        addr_b.port()
+    );
+    listener_a.set_nonblocking(true).unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let stop_a_thread = Arc::clone(&stop_a);
+    let stop_b_thread = Arc::clone(&stop_b);
+    let url_a_thread = url_a.clone();
+    let url_b_thread = url_b.clone();
+    let a_thread = thread::spawn(move || {
+        while !stop_a_thread.load(Ordering::SeqCst) {
+            match listener_a.accept() {
+                Ok((mut stream, _)) => {
+                    let url = url_b_thread.clone();
+                    let _ = thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Ok(body) = read_ldap(&mut stream) else { return };
+                        let (id, op_tag, _, _) = split_message(&body);
+                        assert_eq!(op_tag, 0x60);
+                        let _ = stream.write_all(&ldap_result(&id, 0x61, 0));
+                        let _ = stream.flush();
+                        let Ok(body) = read_ldap(&mut stream) else { return };
+                        let (id, op_tag, _, _) = split_message(&body);
+                        assert_eq!(op_tag, 0x63);
+                        let _ = stream.write_all(&search_reference(&id, &url));
+                        let _ = stream.write_all(&ldap_result(&id, 0x65, 0));
+                        let _ = stream.flush();
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let b_thread = thread::spawn(move || {
+        while !stop_b_thread.load(Ordering::SeqCst) {
+            match listener_b.accept() {
+                Ok((mut stream, _)) => {
+                    let url = url_a_thread.clone();
+                    let _ = thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Ok(body) = read_ldap(&mut stream) else { return };
+                        let (id, op_tag, _, _) = split_message(&body);
+                        assert_eq!(op_tag, 0x60);
+                        let _ = stream.write_all(&ldap_result(&id, 0x61, 0));
+                        let _ = stream.flush();
+                        let Ok(body) = read_ldap(&mut stream) else { return };
+                        let (id, op_tag, _, _) = split_message(&body);
+                        assert_eq!(op_tag, 0x63);
+                        let _ = stream.write_all(&search_reference(&id, &url));
+                        let _ = stream.write_all(&ldap_result(&id, 0x65, 0));
+                        let _ = stream.flush();
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let ldap_loop = LdapAuthenticator::new(
+        LdapConfig::new(addr_a.to_string(), "dc=example,dc=org")
+            .with_user_search("ou=people,dc=example,dc=org", "(uid={user})")
+            .with_follow_referrals(true)
+            .with_connect_timeout(Duration::from_secs(1))
+            .with_io_timeout(Duration::from_secs(2)),
+    );
+    let err = ldap_loop.authenticate("alice", "secret").unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("referral loop detected"), "{message}");
+    stop_a.store(true, Ordering::SeqCst);
+    stop_b.store(true, Ordering::SeqCst);
+    a_thread.join().unwrap();
+    b_thread.join().unwrap();
 }

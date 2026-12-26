@@ -33,7 +33,7 @@ certification (see "Explicit non-certification and residual risk" below).
 | PGWire startup/auth framing | `protocol.rs` startup packets, length caps (startup ≤1 MiB, frontend message ≤16 MiB), startup parameter NUL parsing, SASL/SCRAM and cleartext password flows | No panic/overflow found in malformed framing; fixed SCRAM auth failure metrics/audit + failed-login limiting |
 | SCRAM-SHA-256 | `auth.rs` nonce/PBKDF2/HMAC/SCRAM server/client, stored-key comparison | Uses `ring` + `subtle` constant-time comparisons on fixed-length hashes; added success/failure metrics + failure audit + limiter hooks |
 | JWT/OIDC | `jwt.rs`, `oidc.rs` alg allowlist (HS256/RS256/ES256 only), signature/claims/time checks, redirects, proxy, TLS, cache fail-closed | Existing hardening verified: alg confusion/`none`/malformed/base64/JSON depth reject; OIDC TLS/proxy/redirect tests pass; no revocation/OCSP (documented) |
-| LDAP | `ldap.rs` BER filter/search/bind/referrals/paging/TLS, `serve.rs` config validation | Fixed DN injection in direct `bind_dn_template` (`{user}` escaped RFC 4514), added SASL PLAIN over TLS only; malformed filter fuzz existing; EXTERNAL remains unsupported |
+| LDAP | `ldap.rs` BER filter/search/bind/referrals/paging/TLS, `serve.rs` config validation | Fixed DN injection in direct `bind_dn_template` (`{user}` escaped RFC 4514), added SASL PLAIN over TLS only, recursive referral following with loop/hop/entry caps; malformed filter fuzz existing; EXTERNAL remains unsupported |
 | Static authenticator | `ldap.rs` | Fixed password length timing leak by hashing both sides (SHA-256) before fixed-length compare |
 | API keys / tenant tokens | `auth.rs` key format/PBKDF2/salt/hash/expiry/revocation, `SHOW API_KEYS`, table/index scope extraction | No secret storage/leak found; token comparisons on fixed-size hashes; table/index/RLS extraction tests pass; revocation/expiry is re-checked per query for existing API-key sessions (42501) |
 | PGWire RLS/tenant scopes | `auth.rs` row filter resolution, CTE/view/materialized-view/search/COPY/SHOW CHANGES coverage | Existing tests + bug-hunt2 regression tests pass; no new bypass found |
@@ -204,7 +204,8 @@ This audit does **not** constitute or imply independent certification. In partic
   encrypted sync subtree with key/marker preflight and verification.
 - **LDAP/OIDC limitations:** LDAP supports simple bind and SASL PLAIN only over
   StartTLS/LDAPS; SASL EXTERNAL (client-certificate identity mapping), other SASL
-  mechanisms, password change, and recursive referrals are not implemented. OIDC supports
+  mechanisms and password change are not implemented; referrals follow recursively only
+  when opted in, with anonymous binds, loop detection, and bounded hops/entries. OIDC supports
   plain HTTP proxies (`CONNECT` for HTTPS) only — no HTTPS proxy endpoints, proxy
   authentication, HTTP/2, or certificate revocation checking; discovery/JWKS cache is
   in-process only. LDAP shadows SCRAM password login when both are configured.

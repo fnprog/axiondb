@@ -49,7 +49,7 @@ is a **template with placeholders** — never run it unchanged.
 | SCRAM-SHA-256 | Native PostgreSQL password auth; `user_file` (`user:role:password`, mode 0600) or `users`; roles `read_only`, `read_write`, `admin`. TLS strongly recommended. |
 | TLS / mTLS | rustls (fail-closed certificate/key validation); `require_tls`; client cert hooks on supported listeners. |
 | JWT / OIDC | HS256/RS256/ES256 static keys, JWKS files or OIDC discovery + JWKS fetch with caching, rotation, bounded redirects, proxies and CA/system roots; claim mapping to role/tenant/RLS/service class. |
-| LDAP v3 | Simple bind (with RFC 4514-escaped user injection), StartTLS/LDAPS, search/bind-or-search, paging, referrals policy, SASL PLAIN over TLS only. |
+| LDAP v3 | Simple bind (with RFC 4514-escaped user injection), StartTLS/LDAPS, search/bind-or-search, paging, optional recursive anonymous referrals with loop/hop limits, SASL PLAIN over TLS only. |
 | API keys / tenant tokens | Scoped salted-hash keys (`axk_<id>_<secret>`) with role, table/index scopes, claims, expiry and revocation; startup parameters; admin mint/revoke endpoints. |
 
 Authorization layers:
@@ -65,7 +65,7 @@ Authorization layers:
 
 Limits to know: failed-login lockout is an in-memory per-process map; revoking a key blocks new
 logins but does not terminate already-authenticated sessions; admin tokens are route-level
-scopes, not per-resource ACLs; LDAP SASL EXTERNAL/recursive referrals are unsupported; OIDC
+scopes, not per-resource ACLs; LDAP SASL EXTERNAL is unsupported (recursive referrals are loop/hop bounded); OIDC
 does not implement revocation checks or HTTPS proxy CONNECT authentication.
 
 ## Encryption at rest & keys
