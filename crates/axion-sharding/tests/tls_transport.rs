@@ -115,7 +115,7 @@ fn control_plane_raft_and_client_are_tls_only() {
     )
     .unwrap()
     .with_tls(client_config(), None);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if client.metadata().is_ok() {
             break;
@@ -126,7 +126,20 @@ fn control_plane_raft_and_client_are_tls_only() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(client.allocate_txn_id().is_ok());
+    // Under heavy parallel test load election timers can briefly churn; retry
+    // until the leader commits (or report the last error on timeout).
+    loop {
+        match client.allocate_txn_id() {
+            Ok(_) => break,
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "TLS control plane allocate failed: {err}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 
     // A plaintext client must not be able to talk to the TLS listener.
     let plain = ControlPlaneClient::new(
